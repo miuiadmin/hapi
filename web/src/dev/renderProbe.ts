@@ -46,6 +46,8 @@ export function probeRenderStart(name: string): number | undefined {
     const now = performance.now()
     probe.counts[name] = (probe.counts[name] ?? 0) + 1
     probe.renderStart[name] = now
+    // One small event per render, so the analysis can bucket renders per commit.
+    probe.events.push({ k: 'render', name, t: now })
     return now
 }
 
