@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import type { SyntaxHighlighterProps } from '@assistant-ui/react-markdown'
 import type { CSSProperties, ReactNode } from 'react'
 import { useShikiHighlightedLines, splitCodeLines } from '@/lib/shiki'
@@ -11,6 +12,7 @@ import { useCodeWrap } from '@/hooks/useCodeWrap'
 // CodeBlock: a line-number cell and a code cell share each grid row, so the
 // number stays aligned with its line even when the code cell wraps.
 export function SyntaxHighlighter(props: SyntaxHighlighterProps) {
+    probeRenderStart('SyntaxHighlighter') // research probe (dev/renderProbe.ts)
     const highlightedLines = useShikiHighlightedLines(props.code, props.language)
     const { codeWrap } = useCodeWrap()
     const codeLines: ReactNode[] = highlightedLines ?? splitCodeLines(props.code)

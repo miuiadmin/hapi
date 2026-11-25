@@ -1,3 +1,4 @@
+import { probeMark, probeStack, probeTime } from '@/dev/renderProbe'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 import { sanitizeTelemetryText } from '@hapi/protocol/telemetry'
 import { getReasoningStreamId, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
@@ -254,6 +255,7 @@ function scheduleNotify(sessionId: string): void {
 function flushNotifications(): void {
     notifyRafId = null
     lastNotifyAt = Date.now()
+    probeMark('store.flushNotifications', { sessionIds: [...pendingNotifySessionIds].map((id) => id.slice(0, 8)) })
     const sessionIds = [...pendingNotifySessionIds]
     pendingNotifySessionIds.clear()
     for (const sessionId of sessionIds) {
@@ -379,7 +381,8 @@ function persistState(sessionId: string, state: InternalState): void {
             removePersistedRaw(sessionId)
             return
         }
-        writePersistedRaw(sessionId, JSON.stringify(buildPersistedPayload(state)))
+        const raw = probeTime('store.persist.stringify', () => JSON.stringify(buildPersistedPayload(state)), { sid: sessionId.slice(0, 8), rows: state.messages.length })
+        probeTime('store.persist.write', () => writePersistedRaw(sessionId, raw), { sid: sessionId.slice(0, 8), chars: raw.length })
     } catch {
     }
 }
@@ -632,16 +635,18 @@ function hydrateState(sessionId: string): InternalState | null {
         return null
     }
     try {
-        const raw = readPersistedRaw(sessionId)
+        const raw = probeTime('store.hydrate.read', () => readPersistedRaw(sessionId), { sid: sessionId.slice(0, 8) })
         if (!raw) {
+            probeMark('store.hydrate.miss', { sid: sessionId.slice(0, 8) })
             return null
         }
         if (windowStorage) touchLru(sessionId)
-        const parsed = JSON.parse(raw) as Partial<PersistedMessageWindowState> | null
+        const parsed = probeTime('store.hydrate.parse', () => JSON.parse(raw) as Partial<PersistedMessageWindowState> | null, { sid: sessionId.slice(0, 8), chars: raw.length })
         if (!parsed || !Array.isArray(parsed.messages)) {
             clearPersistedState(sessionId)
             return null
         }
+        const persistedMessages: DecryptedMessage[] = parsed.messages
         const restoreMessage = (message: DecryptedMessage): DecryptedMessage => {
             if (message.status !== 'sending') {
                 return message
@@ -663,8 +668,8 @@ function hydrateState(sessionId: string): InternalState | null {
         const requiresLatestReset = typeof parsed.requiresLatestReset === 'boolean'
             ? parsed.requiresLatestReset
             : parsed.messages.length > 0 && (newest === null || epoch === null)
-        return buildState(createState(sessionId), {
-            messages: mergeMessages([], parsed.messages.map(restoreMessage)),
+        return probeTime('store.hydrate.build', () => buildState(createState(sessionId), {
+            messages: mergeMessages([], persistedMessages.map(restoreMessage)),
             hasMore: parsed.hasMore === true,
             oldestPositionAt: oldest?.at ?? null,
             oldestPositionSeq: oldest?.seq ?? null,
@@ -679,7 +684,7 @@ function hydrateState(sessionId: string): InternalState | null {
                 && comparePosition(contextNewest, newest) < 0,
             epoch,
             requiresLatestReset
-        })
+        }), { sid: sessionId.slice(0, 8), rows: persistedMessages.length })
     } catch {
         clearPersistedState(sessionId)
         return null
@@ -701,6 +706,7 @@ function getState(sessionId: string): InternalState {
 function notifyImmediate(sessionId: string): void {
     const subscribers = listeners.get(sessionId)
     if (!subscribers) return
+    probeMark('store.notifyImmediate', { sid: sessionId.slice(0, 8), listeners: subscribers.size })
     for (const listener of subscribers) {
         listener()
     }
@@ -708,6 +714,24 @@ function notifyImmediate(sessionId: string): void {
 
 function setState(sessionId: string, next: InternalState, immediate = false): void {
     touchSessionAccess(sessionId)
+    // Research probe (see dev/renderProbe.ts): which fields this write changed.
+    if (typeof window !== 'undefined' && (window as unknown as { __hapiProbe?: unknown }).__hapiProbe) {
+        const before = states.get(sessionId)
+        const changed: string[] = []
+        if (before) {
+            for (const key of Object.keys(next) as (keyof InternalState)[]) {
+                if (key === 'sessionId') continue
+                if (!Object.is(before[key], next[key])) changed.push(key)
+            }
+        }
+        probeMark('store.set', {
+            sid: sessionId.slice(0, 8), immediate, changed,
+            rows: next.messages.length,
+            sameRows: before ? before.messages === next.messages : null,
+            syncing: next.isSyncingTail,
+            stack: immediate || next.isSyncingTail || changed.includes('messages') || changed.includes('isSyncingTail') || changed.includes('preferLatestOnActivation') || changed.includes('pendingGapRecovery') ? probeStack(5) : undefined
+        })
+    }
     states.set(sessionId, next)
     // A latest-reset state still contains the previous server snapshot. Do not
     // persist that stale window while the authoritative replacement is in

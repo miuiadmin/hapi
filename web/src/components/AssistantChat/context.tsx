@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import type { ReactNode } from 'react'
 import { createContext, useContext, useState } from 'react'
 import type { ApiClient } from '@/api/client'
@@ -41,6 +42,7 @@ export type HappyChatContextValue = {
 const HappyChatContext = createContext<HappyChatContextValue | null>(null)
 
 export function HappyChatProvider(props: { value: HappyChatContextValue; children: ReactNode }) {
+    probeRenderStart('HappyChatProvider') // research probe (dev/renderProbe.ts)
     // Keep dismissal outside virtualized cards so recycling cannot revive a menu.
     const [continued, setContinued] = useState<{ sessionId: string; ids: ReadonlySet<string> }>({
         sessionId: props.value.sessionId, ids: new Set()

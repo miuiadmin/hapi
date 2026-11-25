@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import { memo } from 'react'
 import { MessagePrimitive, useAuiState, type TextMessagePart } from '@assistant-ui/react'
 import { useHappyChatContext } from '@/components/AssistantChat/context'
@@ -14,6 +15,7 @@ import { MessageTimestamp } from '@/components/AssistantChat/messages/MessageTim
 // See AssistantMessage.tsx: prop-less row rendered per message id; memo()
 // keeps unrelated thread re-renders from walking every user row.
 export const HappyUserMessage = memo(function HappyUserMessage() {
+    probeRenderStart('row.user') // research probe (dev/renderProbe.ts)
     const ctx = useHappyChatContext()
     const { t } = useTranslation()
     const role = useAuiState((s) => s.message.role)

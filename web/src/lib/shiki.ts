@@ -1,3 +1,4 @@
+import { probeCount, probeTime } from '@/dev/renderProbe'
 import { getLanguageHighlighter } from './shiki-loader'
 import type { HighlighterCore } from 'shiki/core'
 import type { Root, RootContent } from 'hast'
@@ -98,6 +99,7 @@ export function splitHastLines(hast: Root): RootContent[][] {
 }
 
 function highlightToLineNodes(highlighter: HighlighterCore, code: string, lang: string): ReactNode[] {
+    probeCount('shiki.highlightToLineNodes')
     const hast = highlighter.codeToHast(stripTrailingNewline(code), {
         lang,
         themes: SHIKI_THEMES,
@@ -105,10 +107,10 @@ function highlightToLineNodes(highlighter: HighlighterCore, code: string, lang: 
         structure: 'inline',
     })
 
-    return splitHastLines(hast as Root).map((children) => {
+    return probeTime('shiki.lineToJsx', () => splitHastLines(hast as Root).map((children) => {
         const lineRoot: Root = { type: 'root', children }
         return toJsxRuntime(lineRoot, { jsx, jsxs, Fragment }) as ReactNode
-    })
+    }), { chars: code.length, lang })
 }
 
 function highlightToNode(highlighter: HighlighterCore, code: string, lang: string): ReactNode {

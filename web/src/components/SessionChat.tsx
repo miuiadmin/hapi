@@ -1,5 +1,6 @@
+import { probeCommit, probeDiffProps, probeRenderStart } from '@/dev/renderProbe'
 import { BranchConversationDialog } from '@/components/BranchConversationDialog'
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react'
 import { flushSync } from 'react-dom'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
@@ -768,6 +769,12 @@ export function SessionChat(props: SessionChatProps) {
 }
 
 function SessionChatInner(props: SessionChatProps) {
+    // Research probe (dev/renderProbe.ts).
+    const probeStart = probeRenderStart('SessionChat')
+    probeDiffProps('SessionChat', props)
+    useLayoutEffect(() => {
+        probeCommit('SessionChat', probeStart)
+    })
     const { haptic } = usePlatform()
     const { t } = useTranslation()
     const { codexExplorationCollapsed } = useCodexExplorationCollapse()

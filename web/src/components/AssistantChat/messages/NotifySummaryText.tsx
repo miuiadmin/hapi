@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import { useRef } from 'react'
 import type { TextMessagePartComponent, TextMessagePartProps } from '@assistant-ui/react'
 import type { ReactNode } from 'react'
@@ -128,6 +129,7 @@ function withSearchSourceMarker(source: SearchSourceMarker, content: ReactNode):
 
 /** Render the machine footer as a compact row when display is on; otherwise strip it. */
 export const NotifySummaryText: TextMessagePartComponent = (props) => {
+    probeRenderStart('NotifySummaryText') // research probe (dev/renderProbe.ts)
     const { text, status } = props
     const sourceMessageId = (props as SourceAwareTextMessagePartProps).sourceMessageId
     const sourceMessageIds = (props as SourceAwareTextMessagePartProps).sourceMessageIds

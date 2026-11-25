@@ -1,4 +1,5 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type LazyExoticComponent, type ComponentType } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type LazyExoticComponent, type ComponentType } from 'react'
+import { probeCommit, probeDiffFields, probeMark, probeRenderStart } from '@/dev/renderProbe'
 import { NativeAppPromoButton, NativeAppPromoSheet } from '@/components/NativeAppPromo'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -500,6 +501,8 @@ function classifySendError(
 }
 
 function SessionPage() {
+    const probeStart = probeRenderStart('SessionPage')
+    if (probeStart !== undefined) probeMark('render.SessionPage')
     const { api, titleSuggestionAvailable = false } = useAppContext()
     const { t } = useTranslation()
     const goBack = useAppGoBack()
@@ -571,6 +574,17 @@ function SessionPage() {
         jumpToTail,
     } = useMessages(api, sessionId, {
         skipInitialTailSync: hasCompleteInitialMessageTarget
+    })
+    // Research probe (dev/renderProbe.ts): what changed since the previous render, and when this commit ends.
+    probeDiffFields('SessionPage.useMessages', {
+        api, session,
+        messages, warning: messagesWarning, isSyncingTail: messagesSyncingTail,
+        isCatchingUpFromCache: messagesCatchingUpFromCache, cachedTailFirstFrame: messagesCachedTailFirstFrame,
+        isLoadingMore: messagesLoadingMore, hasMore: messagesHasMore, hasMoreNewer: messagesHasMoreNewer,
+        viewMode: messagesViewMode, messagesVersion, historyVersion, tailRevision, readThroughRevision,
+    })
+    useLayoutEffect(() => {
+        probeCommit('SessionPage', probeStart)
     })
 
     // Must stay above the `if (!session)` early return below: declaring it

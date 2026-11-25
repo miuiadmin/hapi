@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { NativeAppPromoButton } from '@/components/NativeAppPromo'
 import { useIsMutating, useQueryClient } from '@tanstack/react-query'
@@ -191,6 +192,7 @@ export function SessionHeader(props: {
     onSessionDeleted?: () => void
     onSessionReopened?: (newSessionId: string) => void | Promise<void>
 }) {
+    probeRenderStart('SessionHeader') // research probe (dev/renderProbe.ts)
     const { t, locale } = useTranslation()
     const queryClient = useQueryClient()
     const { addToast } = useToast()

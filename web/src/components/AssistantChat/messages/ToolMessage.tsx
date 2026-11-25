@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { ToolCallMessagePartProps } from '@assistant-ui/react'
 import type { ChatBlock } from '@/chat/types'
@@ -350,6 +351,7 @@ function HappyNestedBlockList(props: {
 }
 
 export function HappyToolMessage(props: ToolCallMessagePartProps) {
+    probeRenderStart('HappyToolMessage') // research probe (dev/renderProbe.ts)
     const ctx = useHappyChatContext()
     const artifact = props.artifact
 

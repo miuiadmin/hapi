@@ -1,3 +1,4 @@
+import { probeCommit, probeDiffProps, probeEnabled, probeMark, probeRenderStart } from '@/dev/renderProbe'
 import { useSelectedSessionSeen } from '@/hooks/useSelectedSessionSeen'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ThreadPrimitive, unstable_useThreadMessageIds, useAuiState } from '@assistant-ui/react'
@@ -579,7 +580,12 @@ type ThreadMessageComponents = ComponentProps<typeof ThreadPrimitive.Unstable_Me
  * unmount removed rows without consulting a stale index.
  */
 export function ThreadMessagesById({ components }: { components: ThreadMessageComponents }) {
+    // Research probe (dev/renderProbe.ts): the message list — render count and render→commit time.
+    const probeStart = probeRenderStart('ThreadMessagesById')
     const messageIds = unstable_useThreadMessageIds()
+    useLayoutEffect(() => {
+        probeCommit('ThreadMessagesById', probeStart, { rows: messageIds.length })
+    })
 
     return (
         <>
@@ -785,6 +791,30 @@ export function HappyThread(props: {
     onInitialTargetConsumed?: () => void
     onSearchTargetDismissed?: () => void
 }) {
+    // Research probe (dev/renderProbe.ts).
+    const probeStart = probeRenderStart('HappyThread')
+    probeDiffProps('HappyThread', props as unknown as Record<string, unknown>)
+    useLayoutEffect(() => {
+        probeCommit('HappyThread', probeStart)
+    })
+    // Research probe: DOM mutations inside the thread content, bucketed by time.
+    useEffect(() => {
+        if (!probeEnabled() || !contentRef.current) return
+        const target = contentRef.current
+        const record = (records: MutationRecord[]) => {
+            let added = 0, removed = 0, text = 0, attrs = 0
+            for (const m of records) {
+                added += m.addedNodes.length
+                removed += m.removedNodes.length
+                if (m.type === 'characterData') text += 1
+                if (m.type === 'attributes') attrs += 1
+            }
+            probeMark('dom.mutations', { added, removed, text, attrs })
+        }
+        const observer = new MutationObserver(record)
+        observer.observe(target, { childList: true, subtree: true, characterData: true, attributes: true })
+        return () => observer.disconnect()
+    }, [])
     const { t, locale } = useTranslation()
     const { preferences: headerMetadata } = useSessionHeaderMetadata()
     const { machines } = useMachines(props.api, true)

@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import {
     getCodexCollaborationModeOptions,
     getCopilotAgentModeOptions,
@@ -420,6 +421,7 @@ export function HappyComposer(props: {
     /** Chip hover / aria-label resolver (SessionChat → useSessions). */
     resolveSessionMentionTooltip?: (id: string, title: string) => SessionMentionResolveResult
 }) {
+    probeRenderStart('HappyComposer') // research probe (dev/renderProbe.ts)
     const { t } = useTranslation()
     const {
         sessionId,

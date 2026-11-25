@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import type { MarkdownTextPrimitiveProps } from '@assistant-ui/react-markdown'
 import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown'
 import { TextMessagePartProvider } from '@assistant-ui/react'
@@ -115,6 +116,7 @@ function StandaloneMarkdownContent(props: MarkdownRendererProps) {
 }
 
 function MarkdownContent(props: MarkdownRendererProps) {
+    probeRenderStart('MarkdownRenderer') // research probe (dev/renderProbe.ts)
     const mergedComponents = props.components
         ? { ...defaultComponents, ...props.components }
         : defaultComponents

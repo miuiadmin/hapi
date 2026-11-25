@@ -1,3 +1,4 @@
+import { probeRenderStart } from '@/dev/renderProbe'
 import { memo } from 'react'
 import { MessagePrimitive, useAuiState, type TextMessagePart } from '@assistant-ui/react'
 import { Reasoning, ReasoningGroup } from '@/components/assistant-ui/reasoning'
@@ -28,6 +29,7 @@ const MESSAGE_PART_COMPONENTS = {
 // re-renders for unrelated reasons (scroll state, dialogs, polling). Data
 // updates still flow through the useAuiState subscriptions below.
 export const HappyAssistantMessage = memo(function HappyAssistantMessage() {
+    probeRenderStart('row.assistant') // research probe (dev/renderProbe.ts)
     const ctx = useHappyChatContext()
     const showSessionSummaryInChat = useSessionSummaryInChat()
     const messageId = useAuiState((s) => s.message.id)
