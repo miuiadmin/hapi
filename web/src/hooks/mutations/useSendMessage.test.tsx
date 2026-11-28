@@ -1337,6 +1337,33 @@ describe('a live session', () => {
             expect(posts).toHaveLength(1)
         })
 
+        it('a send cut off as the page went away is not taken for one the hub had, though its row never came to say it failed', async () => {
+            const { posts, api } = holdingApi()
+            const { makeClientSideId } = await import('@/lib/messages')
+            const { appendOptimisticMessage, updateMessageStatus } = await import('@/lib/message-window-store')
+            vi.mocked(makeClientSideId).mockReset().mockReturnValueOnce('local-a')
+            const first = mount(api)
+            await act(async () => { await first.result.current.sendMessage('and once more') })
+            // The page goes away while the request is out. The request is cut off and its failure is
+            // written to the outbox; the window keeps the row as it last stored it, still on its way.
+            await act(async () => { posts[0]!.reject(new DOMException('The user aborted a request.', 'AbortError')) })
+            expect(listSends('session-A')[0]?.failed).not.toBeNull()
+            vi.mocked(updateMessageStatus).mockClear()
+            const rowAsTheWindowKeptIt = vi.mocked(appendOptimisticMessage).mock.calls[0]![1]
+            expect(rowAsTheWindowKeptIt.id).toBe('local-a')
+            expect(rowAsTheWindowKeptIt.status).toBe('sending')
+
+            resetSendPipelines()
+            window.listeners.clear()
+            window.messages = [{ ...rowAsTheWindowKeptIt, localId: 'local-a', invokedAt: null }]
+            mount(api)
+            // Still this device's own copy: it is the failed send the outbox says it is, not a message the hub took.
+            expect(updateMessageStatus).toHaveBeenCalledWith('session-A', 'local-a', 'failed')
+            expect(listSends('session-A').map((send) => send.input.localId)).toEqual(['local-a'])
+            // Nothing is posted again on its own: the user decides whether to retry.
+            expect(posts).toHaveLength(1)
+        })
+
         it('a failed row is brought back only when the window has lost it', async () => {
             const { posts, api } = holdingApi()
             const { makeClientSideId } = await import('@/lib/messages')

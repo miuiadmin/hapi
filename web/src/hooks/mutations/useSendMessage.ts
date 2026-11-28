@@ -471,10 +471,16 @@ function recoverSends(pipeline: SendPipeline, sessionId: string): void {
         const row = findMessageByLocalId(sessionId, input.localId)
         if (send.failed === null) {
             dispatchSend(pipeline, input)
-        } else if (row && row.status !== 'failed') {
+        } else if (row && row.status !== 'failed' && row.id !== input.localId) {
             // The hub had it after all.
             forgetSend(sessionId, input.localId)
-        } else if (!row) {
+        } else if (row) {
+            // Still this device's own copy, and not yet saying it failed: the page went away as its
+            // request was cut off, before the row could be told. It is the failed send the outbox
+            // says it is — not, for not being marked, a message the hub took.
+            updateMessageStatus(sessionId, input.localId, 'failed')
+            noteSendFailure(sessionId, input.localId, send.failed)
+        } else {
             appendOptimisticMessage(sessionId, createOptimisticMessage(input, 'failed'))
             noteSendFailure(sessionId, input.localId, send.failed)
         }
