@@ -5,11 +5,11 @@ import { getSendFailure } from '@/lib/sendFailures'
 import { useTranslation } from '@/lib/use-translation'
 import type { QueuedRowActions } from '@/components/AssistantChat/queuedMessageActions'
 import {
-    CANCEL_BUTTON_CLASS,
+    BUBBLE_BUTTON_CLASS,
+    BUBBLE_CANCEL_BUTTON_CLASS,
     ClockIcon,
     CrossIcon,
     EditIcon,
-    ROW_BUTTON_CLASS,
     SteerIcon,
 } from '@/components/AssistantChat/queuedRowParts'
 
@@ -75,8 +75,20 @@ export type UserSendStateProps = {
     onRetry?: () => void
 }
 
-/** Inside the bubble, under the text: a spinner while the message is on its way, the clock once it
- *  waits for the agent, and the failure with its retry. */
+/** Inside the bubble, under the text: what is happening to the message and, at the end of the same line, what
+ *  can still be done with it. The line is as wide as the bubble, so the buttons cost the text no room: a long
+ *  message wraps at the width of the bubble and not at the width of what is left beside it. */
+export function UserSendLine(props: UserSendStateProps) {
+    return (
+        <div data-testid="user-send-line" className="mt-1 flex min-w-0 items-center gap-2 text-[11px] leading-4">
+            <UserSendStatus {...props} />
+            <UserSendActions {...props} />
+        </div>
+    )
+}
+
+/** A spinner while the message is on its way, the clock once it waits for the agent, and the failure with its
+ *  retry. It gives way first when the line is too narrow, so that the buttons stay within reach. */
 export function UserSendStatus(props: UserSendStateProps) {
     const { t } = useTranslation()
     const phase = getUserSendPhase(props.row, props.agentBusy)
@@ -92,7 +104,7 @@ export function UserSendStatus(props: UserSendStateProps) {
             data-testid="user-send-status"
             data-phase={phase}
             title={reason ?? undefined}
-            className={`mt-0.5 flex items-center gap-1.5 text-[11px] leading-4 ${phase === 'failed' ? 'text-red-500' : 'text-[var(--app-chat-user-fg)] opacity-60'}`}
+            className={`flex min-w-0 items-center gap-1.5 ${phase === 'failed' ? 'text-red-500' : 'text-[var(--app-chat-user-fg)] opacity-60'}`}
         >
             {phase === 'failed' ? (
                 <svg className="block h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -129,9 +141,12 @@ export function UserSendStatus(props: UserSendStateProps) {
 }
 
 /**
- * Beside the bubble, on the side away from the screen edge: what can still be done with a message
- * the agent does not have yet (or one that failed on the way). Cancel is always last, next to the
- * bubble, and red.
+ * At the end of the line under the text: what can still be done with a message the agent does not have yet (or
+ * one that failed on the way). Cancel is always last, at the edge of the bubble, and red.
+ *
+ * They are the same size and shape as the ones in the queue panel, in the bubble's own colours. Each overhangs
+ * the 16 px line above and below, so the hit area is a full 24 px, 32 px under a finger, while the line a sent
+ * message adds to its bubble stays one line high.
  */
 export function UserSendActions(props: UserSendStateProps) {
     const { t } = useTranslation()
@@ -144,7 +159,7 @@ export function UserSendActions(props: UserSendStateProps) {
     return (
         <div
             data-testid="user-send-actions"
-            className="flex min-w-0 shrink-0 items-center gap-1 pointer-coarse:gap-1.5"
+            className="ml-auto flex shrink-0 items-center gap-1 pointer-coarse:gap-1.5"
         >
             {actions.needsResolution && !actions.waitingForCompaction ? (
                 <button
@@ -153,7 +168,7 @@ export function UserSendActions(props: UserSendStateProps) {
                     title={t('queuedMessages.retryOutcome')}
                     disabled={actions.retryPending}
                     onClick={actions.retryOutcome}
-                    className={ROW_BUTTON_CLASS}
+                    className={BUBBLE_BUTTON_CLASS}
                 >
                     <span aria-hidden="true" className="text-sm leading-none font-semibold">↻</span>
                 </button>
@@ -165,7 +180,7 @@ export function UserSendActions(props: UserSendStateProps) {
                     title={t('queuedMessages.steer')}
                     disabled={actions.steerPending}
                     onClick={actions.steer}
-                    className={ROW_BUTTON_CLASS}
+                    className={BUBBLE_BUTTON_CLASS}
                 >
                     <SteerIcon />
                 </button>
@@ -177,13 +192,13 @@ export function UserSendActions(props: UserSendStateProps) {
                     title={t('queuedMessages.deliverNow')}
                     disabled={actions.deliverNowPending}
                     onClick={actions.deliverNow}
-                    className={ROW_BUTTON_CLASS}
+                    className={BUBBLE_BUTTON_CLASS}
                 >
                     <span aria-hidden="true" className="text-sm leading-none font-semibold">↑</span>
                 </button>
             ) : null}
-            {/* Edit and cancel keep their place while a request for this row is on its way: a control
-                that comes and goes makes the bubble lurch. The task-specific ones only exist when they apply. */}
+            {/* Edit and cancel keep their place while a request for this row is on its way: a control that comes
+                and goes makes the line lurch. The task-specific ones only exist when they apply. */}
             {actions.fromTask ? null : (
                 <button
                     type="button"
@@ -191,7 +206,7 @@ export function UserSendActions(props: UserSendStateProps) {
                     title={t('queuedMessages.edit')}
                     disabled={!actions.canEdit}
                     onClick={actions.edit}
-                    className={ROW_BUTTON_CLASS}
+                    className={BUBBLE_BUTTON_CLASS}
                 >
                     <EditIcon />
                 </button>
@@ -203,7 +218,7 @@ export function UserSendActions(props: UserSendStateProps) {
                     title={cancelLabel}
                     disabled={actions.failed ? !actions.canDismiss : !actions.canCancel}
                     onClick={actions.failed ? actions.dismiss : actions.cancel}
-                    className={CANCEL_BUTTON_CLASS}
+                    className={BUBBLE_CANCEL_BUTTON_CLASS}
                     data-testid="user-send-cancel"
                 >
                     <CrossIcon />

@@ -336,6 +336,29 @@ describe('PendingUserMessages', () => {
         expect(screen.queryByRole('button', { name: 'queuedMessages.edit' })).toBeNull()
     })
 
+    it('keeps the buttons inside the bubble, on the line under the text, so a long message keeps the width of the bubble', () => {
+        ingestIncomingMessages(sid, [serverRow('这是一条很长很长的消息，发出去的时候还在路上，看它旁边的按钮会不会把它挤窄')])
+        mount()
+        const bubble = screen.getByText(/这是一条很长很长的消息/).closest<HTMLElement>('.happy-user-bubble')!
+        // The row holds the bubble and nothing beside it.
+        expect(bubble.parentElement!.children).toHaveLength(1)
+        const line = within(bubble).getByTestId('user-send-line')
+        expect(within(line).getByTestId('user-send-status')).toBeTruthy()
+        expect(line.className.split(/\s+/)).toEqual(expect.arrayContaining(['leading-4']))
+
+        const actions = within(line).getByTestId('user-send-actions')
+        expect(within(actions).getByRole('button', { name: 'queuedMessages.edit' })).toBeTruthy()
+        // Edit and cancel are the same size and shape; only the cancel is red.
+        const geometry = (classes: string[]) => classes.filter((name) => /^(h-|w-|-my|rounded|flex$|items-|justify-|pointer-coarse:[hw]|pointer-coarse:-my)/.test(name))
+        const edit = within(actions).getByRole('button', { name: 'queuedMessages.edit' }).className.split(/\s+/)
+        const cancel = within(actions).getByTestId('user-send-cancel').className.split(/\s+/)
+        expect(geometry(cancel)).toEqual(geometry(edit))
+        expect(cancel).toContain('text-red-500')
+        expect(edit).not.toContain('text-red-500')
+        // The buttons overhang their line instead of making it taller: 24 px here, 32 px under a finger.
+        expect(edit).toEqual(expect.arrayContaining(['h-6', 'w-6', '-my-1', 'pointer-coarse:h-8', 'pointer-coarse:w-8', 'pointer-coarse:-my-2']))
+    })
+
     it('shows the attachments of a message on its way', () => {
         ingestIncomingMessages(sid, [{
             ...serverRow('look at this'),

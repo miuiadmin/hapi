@@ -8,7 +8,7 @@ import { useTranslation } from '@/lib/use-translation'
 import { useOptionalQueuedMessageActions } from '@/components/AssistantChat/queuedMessageActions'
 import { FromTaskChip, getUserBubbleClassName, UserBubbleContent } from '@/components/AssistantChat/messages/user-bubble'
 import { MessageAttachments } from '@/components/AssistantChat/messages/MessageAttachments'
-import { getUserSendPhase, UserSendActions, UserSendStatus } from '@/components/AssistantChat/messages/UserSendState'
+import { getUserSendPhase, UserSendLine } from '@/components/AssistantChat/messages/UserSendState'
 
 /** What a row offers outside a session (a test that renders it on its own): its state, and nothing to click. */
 const NO_ACTIONS: QueuedRowActions = {
@@ -55,26 +55,24 @@ function PendingUserMessage(props: { row: DecryptedMessage; sessionId: string; a
             data-hapi-local-send={arrived ? 'true' : undefined}
             data-hapi-send-phase={getUserSendPhase(row, props.agentBusy)}
         >
-            <div className="flex min-w-0 max-w-full items-center justify-end gap-2">
-                <UserSendActions {...sendState} />
-                <div className={getUserBubbleClassName(row.status)}>
-                    {fromTask ? (
-                        <div className="mb-1.5">
-                            <FromTaskChip label={t('queuedMessages.fromTask')} />
-                        </div>
-                    ) : null}
-                    <div className="min-w-0">
-                        {text.length > 0 ? <UserBubbleContent text={text} /> : null}
-                        {attachments.length > 0 ? (
-                            // A preview the page left out is fetched by the hub's row id, which a send still on this device has not got.
-                            <MessageAttachments
-                                attachments={attachments}
-                                messageId={row.id === row.localId ? undefined : row.id}
-                            />
-                        ) : null}
+            <div className={getUserBubbleClassName(row.status)}>
+                {fromTask ? (
+                    <div className="mb-1.5">
+                        <FromTaskChip label={t('queuedMessages.fromTask')} />
                     </div>
-                    <UserSendStatus {...sendState} />
+                ) : null}
+                <div className="min-w-0">
+                    {text.length > 0 ? <UserBubbleContent text={text} /> : null}
+                    {attachments.length > 0 ? (
+                        // A preview the page left out is fetched by the hub's row id, which a send still on this device has not got.
+                        <MessageAttachments
+                            attachments={attachments}
+                            messageId={row.id === row.localId ? undefined : row.id}
+                        />
+                    ) : null}
                 </div>
+                {/* Under the text, inside the bubble: the line with the state on the left and the buttons at its end. */}
+                <UserSendLine {...sendState} />
             </div>
         </div>
     )

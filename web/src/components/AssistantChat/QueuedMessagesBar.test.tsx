@@ -977,9 +977,12 @@ describe('QueuedMessagesBar prompts inserted by a task', () => {
             const classes = screen.getByRole('button', { name }).className.split(/\s+/)
             expect(classes, name).toEqual(expect.arrayContaining(['h-6', 'w-6', 'pointer-coarse:h-8', 'pointer-coarse:w-8']))
         }
-        // Cancel is the one red control, and a little larger to begin with.
+        // Cancel is red, and that is the only difference: the same size and shape as the others, with no ring
+        // of its own (2026-11-28, the user: it stood out too much next to them).
+        const geometry = (classes: string[]) => classes.filter((name) => /^(h-|w-|rounded|flex$|items-|justify-|pointer-coarse:[hw])/.test(name))
         const cancel = screen.getByRole('button', { name: 'queuedMessages.cancel' }).className.split(/\s+/)
-        expect(cancel).toEqual(expect.arrayContaining(['h-7', 'w-7', 'pointer-coarse:h-8', 'pointer-coarse:w-8', 'text-red-500']))
+        expect(cancel).toEqual(expect.arrayContaining(['text-red-500']))
+        expect(geometry(cancel)).toEqual(geometry(screen.getByRole('button', { name: 'queuedMessages.edit' }).className.split(/\s+/)))
     })
 })
 

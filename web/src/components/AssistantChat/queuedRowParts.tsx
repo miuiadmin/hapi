@@ -1,10 +1,24 @@
 /** Parts the queue panel's rows and a waiting bubble share. */
 
 /** 24 px here, a full 32 px where a finger does the tapping; the group widens its gap to match. */
-export const ROW_BUTTON_CLASS = 'flex h-6 w-6 items-center justify-center rounded text-[var(--app-hint)] transition-colors hover:bg-[var(--app-border)] hover:text-[var(--app-fg)] disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:h-8 pointer-coarse:w-8'
+const ROW_BUTTON_BASE = 'flex h-6 w-6 items-center justify-center rounded transition-colors disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:h-8 pointer-coarse:w-8'
+
+export const ROW_BUTTON_CLASS = `${ROW_BUTTON_BASE} text-[var(--app-hint)] hover:bg-[var(--app-border)] hover:text-[var(--app-fg)]`
 export const ROW_BUTTON_GROUP_CLASS = 'flex shrink-0 items-center gap-1 pointer-coarse:gap-1.5'
-/** The cancel button is the one red thing on a row the agent does not have yet: it is what stops the message. */
-export const CANCEL_BUTTON_CLASS = 'flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-red-500/40 text-red-500 transition-colors hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent pointer-coarse:h-8 pointer-coarse:w-8'
+/**
+ * The cancel is the one red control on a row the agent does not have yet. It is the same size and shape as the
+ * others: it is not more important than they are, only more final.
+ */
+export const CANCEL_BUTTON_CLASS = `${ROW_BUTTON_BASE} shrink-0 text-red-500 hover:bg-red-500/10 disabled:hover:bg-transparent`
+
+/**
+ * The same buttons inside a bubble, on its own surface. They stand on a 16 px line and overhang it above and
+ * below, so the hit area is still a full 24 / 32 px without making the line any taller.
+ */
+const BUBBLE_BUTTON_BASE = 'flex h-6 w-6 -my-1 shrink-0 items-center justify-center rounded transition-colors disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:h-8 pointer-coarse:w-8 pointer-coarse:-my-2'
+
+export const BUBBLE_BUTTON_CLASS = `${BUBBLE_BUTTON_BASE} text-[var(--app-chat-user-fg)] opacity-60 hover:opacity-100 hover:bg-[var(--app-chat-user-fg)]/10`
+export const BUBBLE_CANCEL_BUTTON_CLASS = `${BUBBLE_BUTTON_BASE} text-red-500 hover:bg-red-500/10`
 
 export function ClockIcon({ className = 'h-[14px] w-[14px]' }: { className?: string }) {
     return (
