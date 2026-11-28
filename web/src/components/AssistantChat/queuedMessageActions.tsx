@@ -368,6 +368,16 @@ function useQueuedMessageActions(input: {
                     const token = beginQueuedOperation(sessionId)
                     if (!token) return
                     try {
+                        // A retry of this message may be waiting on this device behind another send,
+                        // or be back on the wire. It is stopped first, as Cancel does: left waiting,
+                        // it would go out after the hub's row is gone.
+                        const stopped = inputRef.current.onCancelSending?.(localId) ?? false
+                        if (stopped === 'aborted') {
+                            // It was on the wire. What the hub may still be holding of it is
+                            // settled by useAbortedSendReconciler, which says how it went; nothing
+                            // is handed back here meanwhile.
+                            return
+                        }
                         const result = await requestCancel({ announceCancelled: false })
                         // Only a message the hub confirms cancelled is handed back. One the agent
                         // already took is not, nor one the hub could not cancel: it may still go
@@ -483,11 +493,12 @@ function useQueuedMessageActions(input: {
         }
 
 
-        // A send still on this device carries its files only in the request that is out for it;
-        // handed back to the composer, only its text could follow. So one with attachments is not
-        // offered for editing while it is there: it can be cancelled, and sent again.
-        const cantHandBackAttachments = canStopSend && preview.attachmentNames.length > 0
-        const canEdit = failed ? canDismiss : (canCancel && !fromTask && !cantHandBackAttachments)
+        // A send still on this device carries its files only in the request that is out for it, and
+        // a failed one keeps them only for a retry; handed back to the composer, only its text could
+        // follow. So neither is offered for editing while it carries attachments: the one can be
+        // cancelled and sent again, the other retried with its files.
+        const keepsItsFiles = preview.attachmentNames.length > 0 && (canStopSend || failed)
+        const canEdit = failed ? (canDismiss && !keepsItsFiles) : (canCancel && !fromTask && !keepsItsFiles)
 
 
         // Steer delivers this message into the active Pi turn. Gated

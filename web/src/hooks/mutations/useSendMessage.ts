@@ -19,6 +19,7 @@ import { forgetSend, listSends, markSendFailed, rememberSend } from '@/lib/sendO
 import { rehydrateAttachmentPreviews } from '@/lib/attachmentPreviews'
 import { telemetryClient } from '@/lib/telemetryClient'
 import { noteSendSettled } from '@/chat/turnLatency'
+import { isQueuedOperationPending } from '@/lib/queued-edit-recovery'
 import type { MessageDeliveryMode } from '@hapi/protocol'
 import { getRetryDeliveryMode } from '@/lib/messageDelivery'
 
@@ -256,7 +257,9 @@ function frontIsSettled(front: { sessionId: string; localId: string }): boolean 
     if (row) {
         return row.invokedAt != null || row.status === 'failed'
     }
-    return !isSendAborted(front.sessionId, front.localId)
+    // A row that went without a trace is settled — unless a cancel or an edit of it is still out,
+    // which removes the row before the hub has answered and puts it back if the hub refuses.
+    return !isSendAborted(front.sessionId, front.localId) && !isQueuedOperationPending(front.sessionId)
 }
 
 /** The hub refused the send because the session is no longer live. */
@@ -292,12 +295,13 @@ type SendPipeline = {
     /** Moved whenever the pipeline starts or stops having a send on its hands. */
     version: number
     listeners: Set<() => void>
+    /** How many pages of the session are mounted on it. */
+    mounts: number
     /**
-     * Sends whose text was handed back to the composer on failure, by local id, with what the hub
-     * or the network said of them: if the composer turns out unable to take the text back, the
-     * message is kept as a failed row from here (`keepFailedSend`).
+     * How the page mounted last is told of a send that failed and whose text is handed back to the
+     * composer. The page that sent it may be gone by then, and another one there in its place.
      */
-    handedBack: Map<string, { input: SendMessageInput; reason: string }>
+    reportError: ((info: SendErrorInfo) => void) | null
     /**
      * Retries whose files lost their previews, fetching them back before the send goes out, by
      * local id. Until then the retry has not started: a cancel makes it the failed row it was.
@@ -307,7 +311,14 @@ type SendPipeline = {
 
 const NO_SESSION = ''
 const pipelines = new Map<string, SendPipeline>()
-/** How many handed-back sends are kept in mind, in case the composer cannot take their text back. */
+/**
+ * Sends whose text was handed back to a composer on failure, by local id, with what the hub or the
+ * network said of them: if the composer turns out unable to take the text back, the message is kept
+ * as a failed row from here (`keepFailedSend`). Not any pipeline's: the composer that refuses may
+ * be another page's than the one that sent.
+ */
+const handedBack = new Map<string, { input: SendMessageInput; reason: string }>()
+/** How many are kept in mind, in case the composer cannot take their text back. */
 const HANDED_BACK_KEEP = 8
 
 function pipelineFor(sessionId: string): SendPipeline {
@@ -316,7 +327,7 @@ function pipelineFor(sessionId: string): SendPipeline {
         pipeline = {
             inflight: null, queued: [], front: null, frontCleanup: null,
             posting: new Map(), userAborted: new Set(), starting: new Map(),
-            mutate: null, version: 0, listeners: new Set(), handedBack: new Map(), hydrating: new Map(),
+            mutate: null, version: 0, listeners: new Set(), mounts: 0, reportError: null, hydrating: new Map(),
         }
         pipelines.set(sessionId, pipeline)
     }
@@ -345,6 +356,7 @@ const pipelineIsBusy = (pipeline: SendPipeline): boolean => pipelineActivity(pip
 /** Test seam: no session has a pipeline, as on a fresh page. */
 export function resetSendPipelines(): void {
     pipelines.clear()
+    handedBack.clear()
 }
 
 /** Hands a send to the mutation and marks it as on its way. */
@@ -469,19 +481,33 @@ function recoverSends(pipeline: SendPipeline, sessionId: string): void {
         if (pipeline.posting.has(input.localId) || pipeline.starting.has(input.localId)
             || pipeline.queued.some((queued) => queued.localId === input.localId)) continue
         const row = findMessageByLocalId(sessionId, input.localId)
+        // The window keeps this device's own row across a reload, and brings it back as queued
+        // whatever it was (message-window-store restores a row that was on its way that way), while
+        // the outbox knows whether the send is still on its way or had failed.
+        const ownRow = row !== null && !(row.localId != null && typeof row.id === 'string' && row.id !== row.localId)
         if (send.failed === null) {
-            dispatchSend(pipeline, input)
-        } else if (row && row.status !== 'failed' && row.id !== input.localId) {
-            // The hub had it after all.
+            // It goes out again. What the draft stores had written when it first left the composer is
+            // not this page's to know (the counts started over with the reload), so its success
+            // clears no draft: one stored before the reload is not the message's.
+            dispatchSend(pipeline, { ...input, draftWrites: [{ sessionId: input.sessionId, text: null, attachments: null }] })
+            // Back as what it is, with its cancel, until the hub's echo replaces it.
+            if (ownRow) updateMessageStatus(sessionId, input.localId, 'sending')
+        } else if (row && !ownRow) {
+            // The hub's row: the hub had it after all. A failed mark on it is this device's stale word
+            // — the hub keeps no row it failed — so the row is set right, and is no longer this
+            // device's to carry.
             forgetSend(sessionId, input.localId)
-        } else if (row) {
-            // Still this device's own copy, and not yet saying it failed: the page went away as its
-            // request was cut off, before the row could be told. It is the failed send the outbox
-            // says it is — not, for not being marked, a message the hub took.
-            updateMessageStatus(sessionId, input.localId, 'failed')
-            noteSendFailure(sessionId, input.localId, send.failed)
+            if (row.status === 'failed') {
+                clearSendFailure(sessionId, input.localId)
+                updateMessageStatus(sessionId, input.localId, 'sent')
+            }
         } else {
-            appendOptimisticMessage(sessionId, createOptimisticMessage(input, 'failed'))
+            // Its failed row: brought back, or put back as failed if the window kept it as queued.
+            // (Forgotten as "one the hub had", it would be dropped by the reconciliation that
+            // asks the hub about the page's rows, and the message would be lost.)
+            if (!row) appendOptimisticMessage(sessionId, createOptimisticMessage(input, 'failed'))
+            else updateMessageStatus(sessionId, input.localId, 'failed')
+
             noteSendFailure(sessionId, input.localId, send.failed)
         }
     }
@@ -606,11 +632,24 @@ export function useSendMessage(
     )
     const onTheWire = (activity & ON_THE_WIRE) !== 0
 
+    /**
+     * What to call a message once the hub has it. "Queued" says it waits for a turn that was already
+     * running when its request went out, decided from what was true then: the agent was busy, and the
+     * page has not seen it idle since. Busy at the answer alone proves nothing, since the hub reports a
+     * session as thinking from the moment this very message is queued on it (see `onMutate`).
+     */
+    const acceptedStatus = (context: { agentBusyWhenRequested?: boolean; agentIdleEpoch?: number } | undefined): 'queued' | 'sent' =>
+        context?.agentBusyWhenRequested === true && context.agentIdleEpoch === agentIdleEpochRef.current ? 'queued' : 'sent'
+
     const mutation = useMutation({
         mutationFn: async (input: SendMessageInput) => {
             if (!api) {
                 throw new Error('API unavailable')
             }
+            // The pipeline of the session this send goes to. It is not always this page's: a send that
+            // resumes an inactive session goes to the resumed one, and is recorded where that
+            // session's page looks for it — for what is on the wire, and for what it settles.
+            const pipeline = pipelineFor(input.sessionId)
             const controller = new AbortController()
             pipeline.inflight = { sessionId: input.sessionId, localId: input.localId, controller }
             pipeline.starting.delete(input.localId)
@@ -667,9 +706,9 @@ export function useSendMessage(
         },
         onSuccess: (_, input, context) => {
             clearTimeout(context?.watchdog)
-            const waitsForATurn = context?.agentBusyWhenRequested === true
-                && context.agentIdleEpoch === agentIdleEpochRef.current
-            updateMessageStatus(input.sessionId, input.localId, waitsForATurn ? 'queued' : 'sent')
+            // The send is settled on the pipeline of its session, which may by now be another page's.
+            const pipeline = pipelineFor(input.sessionId)
+            updateMessageStatus(input.sessionId, input.localId, acceptedStatus(context))
             haptic.notification('success')
             if (context?.watchdogFired.current) {
                 try {
@@ -692,10 +731,21 @@ export function useSendMessage(
         },
         onError: (error, input, context) => {
             clearTimeout(context?.watchdog)
+            const pipeline = pipelineFor(input.sessionId)
             if (pipeline.userAborted.delete(input.localId)) {
                 // The user cancelled this send: its row is gone and there is
                 // nothing to restore or to report.
                 settleAfterDrop(pipeline, input)
+                return
+            }
+            // The hub echoed the row, or the agent already took it: the message is the hub's
+            // whatever became of the answer, and it is no failure of the send. (Marked failed, the
+            // row would have said "not sent" and offered a retry while the agent answered.)
+            const row = findMessageByLocalId(input.sessionId, input.localId)
+            if (row && (row.invokedAt != null || (row.localId != null && typeof row.id === 'string' && row.id !== row.localId))) {
+                if (row.invokedAt == null) updateMessageStatus(input.sessionId, input.localId, acceptedStatus(context))
+                forgetSend(input.sessionId, input.localId)
+                settleAfterPost(pipeline, input)
                 return
             }
             if (context?.watchdogFired.current) {
@@ -719,8 +769,11 @@ export function useSendMessage(
             //   a restore would have to drop either that draft or this text.
             //   The one exception is the hub answering `session_inactive`: the
             //   row cannot be retried until the session is reopened, so that
-            //   one goes back to the composer with the reopen affordance.
-            if ((input.attachments && input.attachments.length > 0) || (input.live && !isSessionInactiveError(error))) {
+            //   one goes back to the composer with the reopen affordance —
+            //   when there is a composer. One sent from a page that has since
+            //   been left has none to go back to, and stays as a failed row.
+            if ((input.attachments && input.attachments.length > 0)
+                || (input.live && !(isSessionInactiveError(error) && pipelineFor(input.sessionId).mounts > 0))) {
                 updateMessageStatus(input.sessionId, input.localId, 'failed')
                 // What the hub said, in its own words, without the envelope.
                 const reason = error instanceof Error ? apiErrorMessage(error, error.message).trim() : ''
@@ -747,14 +800,16 @@ export function useSendMessage(
             // the composer cannot take it, when it is kept as a failed row (keepFailedSend).
             forgetSend(input.sessionId, input.localId)
             const reason = error instanceof Error ? apiErrorMessage(error, error.message).trim() : ''
-            pipeline.handedBack.set(input.localId, { input, reason })
-            while (pipeline.handedBack.size > HANDED_BACK_KEEP) {
-                const oldest = pipeline.handedBack.keys().next().value
+            handedBack.set(input.localId, { input, reason })
+            while (handedBack.size > HANDED_BACK_KEEP) {
+                const oldest = handedBack.keys().next().value
                 if (oldest === undefined) break
-                pipeline.handedBack.delete(oldest)
+                handedBack.delete(oldest)
             }
             haptic.notification('error')
-            options?.onError?.({
+            // Told to the page that is there now, not to the one that sent it: that one may have
+            // been left and opened again since, and only its successor can put the text back.
+            pipeline.reportError?.({
                 sessionId: input.sessionId,
                 text: input.text,
                 error,
@@ -774,18 +829,22 @@ export function useSendMessage(
     optionsRef.current = options
     const mutationRef = useRef(mutation)
     mutationRef.current = mutation
-
-    mutationRef.current = mutation
     // Whoever mounts the session's page lends its mutation to the pipeline, and goes on lending it
     // after unmounting: a request's settlement is not tied to the page that started it.
     pipeline.mutate = (input) => mutationRef.current.mutate(input)
+    pipeline.reportError = (info) => optionsRef.current?.onError?.(info)
 
-    // Leaving the page must not strand what was typed behind a slow send: it still goes out. A
-    // message that waits only for the agent to take the one before it goes now; one that waits for
-    // the wire still waits for it, since one request at a time is what keeps two messages from
-    // reaching the agent as one (see SEND_ORDERING_GRACE_MS).
-    useEffect(() => () => {
-        releaseFront(pipeline)
+    useEffect(() => {
+        // A page of the session is mounted: there is a composer to hand a failed send back to.
+        pipeline.mounts += 1
+        return () => {
+            pipeline.mounts -= 1
+            // Leaving the page must not strand what was typed behind a slow send: it still goes out.
+            // A message that waits only for the agent to take the one before it goes now; one that
+            // waits for the wire still waits for it, since one request at a time is what keeps two
+            // messages from reaching the agent as one (see SEND_ORDERING_GRACE_MS).
+            releaseFront(pipeline)
+        }
     }, [pipeline])
 
     // What a page before this one left unsent is not lost with it.
@@ -872,7 +931,14 @@ export function useSendMessage(
                 setIsResolving(false)
             }
         }
-        dispatchSend(pipeline, {
+        // A send belongs to the session it goes to. One that resumes an inactive session under a
+        // new id is ordered with that session's later sends, on the pipeline its page uses, and can
+        // be stopped from there: this page lends its mutation to that pipeline until the other page
+        // is there to lend its own.
+        const target = pipelineFor(targetSessionId)
+        if (target.mutate === null) target.mutate = (next) => mutationRef.current.mutate(next)
+        if (target.reportError === null) target.reportError = (info) => optionsRef.current?.onError?.(info)
+        dispatchSend(target, {
             sessionId: targetSessionId,
             text,
             localId,
@@ -889,10 +955,10 @@ export function useSendMessage(
     const cancelSending = useCallback((localId: string): 'dropped' | 'aborted' | false => stopSend(pipeline, localId), [pipeline])
 
     const keepFailedSend = useCallback((localId: string): boolean => {
-        const handedBack = pipeline.handedBack.get(localId)
-        if (!handedBack) return false
-        pipeline.handedBack.delete(localId)
-        const { input, reason } = handedBack
+        const refused = handedBack.get(localId)
+        if (!refused) return false
+        handedBack.delete(localId)
+        const { input, reason } = refused
         rememberSend(input)
         markSendFailed(input.sessionId, localId, reason)
         noteSendFailure(input.sessionId, localId, reason)
@@ -921,13 +987,7 @@ export function useSendMessage(
         }
 
         const row = findMessageByLocalId(sessionId, localId)
-        if (!row) return false
-        // A row the hub echoed carries what the hub was sent, not what this device typed (the hub
-        // may have translated it): for a failed one, this device's copy of the send is in the outbox.
-        const own = row.originalText
-            ? null
-            : listSends(sessionId).find((send) => send.failed !== null && send.input.localId === localId)?.input ?? null
-        if (!row.originalText && !own) return false
+        if (!row?.originalText) return false
 
         // A new attempt outruns an earlier cancel of this same row.
         pipeline.userAborted.delete(localId)
@@ -935,20 +995,23 @@ export function useSendMessage(
         // The failed row was in the thread; the retry stays there too, even while the agent is
         // working (it then says it is queued) instead of dropping into the queue panel.
         rememberInThread(sessionId, localId)
-        // This device's copy of the send carries its files as they were uploaded. A row the hub echoed
-        // may not: message pages leave large image previews out, and the CLI rebuilds a file from its
-        // preview, so what is missing is fetched back before the retry goes out.
-        const attachments = own?.attachments ?? getMessageAttachments(row)
+        // A row the hub echoed may not carry its files' previews (message pages leave large image
+        // previews out), and the CLI rebuilds a file from its preview: what is missing is fetched
+        // back before the retry goes out.
+        const attachments = getMessageAttachments(row)
         const input: SendMessageInput = {
             sessionId,
-            text: row.originalText ?? own!.text,
+            text: row.originalText,
             localId,
             createdAt: row.createdAt,
             attachments,
-            scheduledAt: row.scheduledAt ?? own?.scheduledAt ?? null,
+            scheduledAt: row.scheduledAt ?? null,
             deliveryMode: getRetryDeliveryMode(getMessageDeliveryMode(row)),
             live,
-            draftWrites: readDraftWrites(sessionId),
+            // A retry's success clears no stored draft. What the draft stores hold when it goes is
+            // not the message, which left the composer long before, but whatever the user is
+            // writing now.
+            draftWrites: [{ sessionId, text: null, attachments: null }],
         }
         if (attachments?.some((attachment) => attachment.hasPreview === true && !attachment.previewUrl)) {
             hydrateRetry(pipeline, api, input, row.id ?? localId)
