@@ -3,7 +3,8 @@ import { act, renderHook } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { TELEMETRY_KINDS } from '@hapi/protocol/telemetry'
-import { useSendMessage } from './useSendMessage'
+import { resetSendPipelines, useSendMessage } from './useSendMessage'
+import { resetSendOutbox } from '@/lib/sendOutbox'
 import type { ApiClient } from '@/api/client'
 import { resetTurnLatencyForTests } from '@/chat/turnLatency'
 
@@ -66,6 +67,9 @@ function expectSchemaValid(data: unknown): void {
 
 beforeEach(() => {
     resetTurnLatencyForTests()
+    // Each session's sends are kept outside the hook (see SendPipeline): a test's unfinished send must not hold the wire for the next one.
+    resetSendPipelines()
+    resetSendOutbox()
     captureMock.mockClear()
     setTriggerMock.mockClear()
 })

@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { ReactNode, TextareaHTMLAttributes } from 'react'
+import type { ComponentProps, ReactNode, TextareaHTMLAttributes } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
@@ -183,6 +183,8 @@ function ComposerHarness(props: {
     initialSchedule?: PendingSchedule | null
     piRunning?: boolean
     abortPending?: boolean
+    /** Props a test needs on the composer that the harness has no knob for. */
+    composerOverrides?: Partial<ComponentProps<typeof HappyComposer>>
     controls: { current: HarnessControls | null }
 }) {
     const [snapshot, setSnapshot] = useState<FakeRuntimeState>(() => ({
@@ -252,6 +254,7 @@ function ComposerHarness(props: {
                 piModels={[{ provider: 'pi', modelId: 'pi-model', name: 'Pi model' }]}
                 onModelChange={(model) => runtime.modelChanges.push(model)}
                 pendingSendIntentRef={pendingSendIntentRef}
+                {...props.composerOverrides}
             />
         </I18nProvider>
     )
@@ -262,12 +265,13 @@ function renderComposer(
     initialSchedule: PendingSchedule | null = { type: 'absolute', ms: 1234 },
     piRunning = false,
     composerEnterBehavior: 'send' | 'newline' = 'send',
+    extra: { composerOverrides?: Partial<ComponentProps<typeof HappyComposer>> } = {},
 ) {
     const controls: { current: HarnessControls | null } = { current: null }
     runtime.sentIntents = []
     runtime.modelChanges = []
     runtime.composerEnterBehavior = composerEnterBehavior
-    render(<ComposerHarness initialText={initialText} initialSchedule={initialSchedule} piRunning={piRunning} controls={controls} />)
+    render(<ComposerHarness initialText={initialText} initialSchedule={initialSchedule} piRunning={piRunning} controls={controls} {...extra} />)
     return controls
 }
 
@@ -477,6 +481,31 @@ describe('HappyComposer send-error atomic restore', () => {
 
         await waitFor(() => expect(input()).toHaveValue('new draft'))
         expect(screen.getByTestId('pending-schedule')).toHaveTextContent('null')
+    })
+
+    it('tells whoever sent it when a new draft keeps the failed text from coming back, so the message is not lost with the error', async () => {
+        const onSendErrorNotRestored = vi.fn()
+        const controls = renderComposer('failed text', { type: 'absolute', ms: 1234 }, false, 'send', { composerOverrides: { onSendErrorNotRestored } })
+        send()
+        acceptAndClearSchedule(controls)
+        fireEvent.change(input(), { target: { value: 'new draft' } })
+        setError(controls, fail(1))
+
+        await waitFor(() => expect(input()).toHaveValue('new draft'))
+        await waitFor(() => expect(onSendErrorNotRestored).toHaveBeenCalledWith(fail(1)))
+        // The error itself is dropped, as before: the draft is what the composer shows.
+        expect(screen.queryByText('failed-1')).toBeNull()
+    })
+
+    it('says nothing of the kind when it takes the text back', async () => {
+        const onSendErrorNotRestored = vi.fn()
+        const controls = renderComposer('failed text', { type: 'absolute', ms: 1234 }, false, 'send', { composerOverrides: { onSendErrorNotRestored } })
+        send()
+        acceptAndClearSchedule(controls)
+        setError(controls, fail(1))
+
+        await waitFor(() => expect(input()).toHaveValue('failed text'))
+        expect(onSendErrorNotRestored).not.toHaveBeenCalled()
     })
 
     it('does not restore after a user types then deletes back to empty', async () => {
