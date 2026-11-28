@@ -109,7 +109,8 @@ describe('useSendMessage send_stall telemetry', () => {
             await request.resolve(undefined)
         })
 
-        expect(onSuccess).toHaveBeenCalledWith('session-A')
+        // Since the port of the upstream review fix, success also carries the draft revision of the send.
+        expect(onSuccess).toHaveBeenCalledWith('session-A', expect.anything())
         const outcomes = stallEvents().map((event) => event.outcome)
         expect(outcomes).toEqual(['timeout-marked', 'late-success'])
         expectSchemaValid(stallEvents()[1])
@@ -147,7 +148,8 @@ describe('useSendMessage send_stall telemetry', () => {
             void result.current.sendMessage('hello')
         })
         await act(async () => { await Promise.resolve() })
-        expect(onSuccess).toHaveBeenCalledWith('session-A')
+        // Since the port of the upstream review fix, success also carries the draft revision of the send.
+        expect(onSuccess).toHaveBeenCalledWith('session-A', expect.anything())
         await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
 
         expect(stallEvents()).toHaveLength(0)
