@@ -3,6 +3,7 @@ import { normalizeDecryptedMessage } from '@/chat/normalize'
 import { reduceChatBlocks } from '@/chat/reducer'
 import type { NormalizedMessage } from '@/chat/types'
 import { aggregateResponseGroups } from '@/lib/assistant-runtime'
+import { relieveStoragePressure } from '@/lib/storagePressure'
 import { buildVisibleChatBlocks } from '@/chat/toolGroups'
 import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage, MessageContextResponse, MessagesResponse } from '@/types/api'
@@ -12,6 +13,9 @@ import {
     MAX_RETAINED_INACTIVE_WINDOWS,
     VISIBLE_WINDOW_SIZE,
     activateMessageWindow,
+    enforcePersistedWindowBudget,
+    resetWindowStorageBookkeepingForTests,
+    setWindowStorageBudgetBytesForTests,
     appendOptimisticMessage,
     clearMessageWindow,
     fetchOlderMessages,
@@ -3858,6 +3862,70 @@ describe('cross-restart window persistence (localStorage)', () => {
         expect(lru).toHaveLength(12)
         expect(localStorage.getItem(`hapi:message-window:v3:${ids[0]}`)).toBeNull()
         expect(localStorage.getItem(`hapi:message-window:v3:${ids[12]}`)).not.toBeNull()
+    })
+
+    // A window as it lies in localStorage, with `characters` of padding: one byte each in ASCII, two in CJK.
+    const storedWindow = (id: string, characters: number, cjk = false) =>
+        JSON.stringify({ messages: [], pad: (cjk ? '中' : 'x').repeat(characters) })
+    const lruKey = 'hapi:message-window:v3:__lru__'
+    const windowKey = (id: string) => `hapi:message-window:v3:${id}`
+
+    describe('the share of localStorage the windows may hold', () => {
+        const first = sessionId('budget-first')
+        const second = sessionId('budget-second')
+        const fresh = sessionId('budget-fresh')
+        beforeEach(() => {
+            resetWindowStorageBookkeepingForTests()
+            setWindowStorageBudgetBytesForTests(2_500)
+            localStorage.setItem(windowKey(first), storedWindow(first, 950))
+            localStorage.setItem(windowKey(second), storedWindow(second, 950))
+            localStorage.setItem(lruKey, JSON.stringify([first, second]))
+        })
+        afterEach(() => setWindowStorageBudgetBytesForTests(null))
+
+        it('as the app starts, drops the oldest windows until what is left fits', () => {
+            setWindowStorageBudgetBytesForTests(1_000)
+            expect(enforcePersistedWindowBudget()).toBe(1)
+            expect(localStorage.getItem(windowKey(first))).toBeNull()
+            expect(localStorage.getItem(windowKey(second))).not.toBeNull()
+            expect(JSON.parse(localStorage.getItem(lruKey) as string)).toEqual([second])
+        })
+
+        it('counts a two-byte character twice, as the engine with the smallest quota does', () => {
+            localStorage.setItem(windowKey(first), storedWindow(first, 950, true))
+            expect(enforcePersistedWindowBudget()).toBe(1)
+            expect(localStorage.getItem(windowKey(first))).toBeNull()
+        })
+
+        it('makes room for a window being written, dropping the oldest that is not held in memory', async () => {
+            setWindowStorageBudgetBytesForTests(1_500)
+            await persistViaTailSync(fresh, 1)
+            await vi.advanceTimersByTimeAsync(200 + 50)
+            expect(localStorage.getItem(windowKey(first))).toBeNull()
+            expect(localStorage.getItem(windowKey(second))).not.toBeNull()
+            expect(localStorage.getItem(windowKey(fresh))).not.toBeNull()
+        })
+
+        it('when the store refuses the write anyway, gives up one window at a time until it fits', async () => {
+            setWindowStorageBudgetBytesForTests(null)
+            const setItem = Storage.prototype.setItem
+            // Full for as long as the oldest window is there: something else, not the windows, has the room.
+            vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+                if (localStorage.getItem(windowKey(first)) !== null && key === windowKey(fresh)) throw new Error('quota')
+                return setItem.call(this, key, value)
+            })
+            await persistViaTailSync(fresh, 1)
+            await vi.advanceTimersByTimeAsync(200 + 50)
+            expect(localStorage.getItem(windowKey(first))).toBeNull()
+            expect(localStorage.getItem(windowKey(second))).not.toBeNull()
+            expect(localStorage.getItem(windowKey(fresh))).not.toBeNull()
+        })
+
+        it('gives a window back to whatever else finds the store full', () => {
+            expect(relieveStoragePressure()).toBe(true)
+            expect(localStorage.getItem(windowKey(first))).toBeNull()
+            expect(localStorage.getItem(windowKey(second))).not.toBeNull()
+        })
     })
 
     it('hydrates a window persisted only in localStorage after a restart', () => {

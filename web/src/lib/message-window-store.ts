@@ -8,6 +8,7 @@ import { buildVisibleChatBlocks, isEligibleForToolGrouping } from '@/chat/toolGr
 import type { NormalizedMessage } from '@/chat/types'
 import type { DecryptedMessage, MessageStatus, MessagesResponse } from '@/types/api'
 import { isQueuedForInvocation, mergeMessages } from '@/lib/messages'
+import { onStoragePressure } from '@/lib/storagePressure'
 import { telemetryClient } from '@/lib/telemetryClient'
 import { RECONCILE_MAX_IDS, RECONCILE_MIN_LABELLED_ROWS, markReconcilePage } from '@/api/reconcilePage'
 import { cancelSessionOpenSettle, noteSessionOpenPage, noteSessionOpenSync } from '@/lib/sessionOpenTrace'
@@ -188,6 +189,15 @@ const LEGACY_STORAGE_KEY_PREFIX = 'hapi:message-window:v2:'
 const WINDOW_STORAGE_LRU_KEY = `${STORAGE_KEY_PREFIX}__lru__`
 const WINDOW_STORAGE_MAX_SESSIONS = 12
 const WINDOW_STORAGE_MAX_BYTES = 1_000_000
+/**
+ * How much of localStorage the persisted windows may hold between them, in UTF-16 bytes (a CJK character
+ * counts two). The least an engine gives an origin is 5 MiB, and the rest has to stay free for everything else
+ * the app keeps there. Read marks above all: they are written through localStorage before they are sent, so in
+ * a full store a conversation could no longer be marked read at all (2026-11-28: a phone whose twelve windows
+ * filled it, and every unread dot stayed).
+ */
+const WINDOW_STORAGE_BUDGET_BYTES = 4 * 1024 * 1024
+let windowStorageBudgetBytes = WINDOW_STORAGE_BUDGET_BYTES
 type WindowStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 const windowStorage: WindowStorage | null = (() => {
     try {
@@ -231,6 +241,7 @@ function touchLru(sessionId: string): void {
     while (ids.length > WINDOW_STORAGE_MAX_SESSIONS) {
         const evicted = ids.shift()
         if (evicted !== undefined && windowStorage) {
+            windowBytes?.set(evicted, 0)
             try {
                 windowStorage.removeItem(`${STORAGE_KEY_PREFIX}${evicted}`)
             } catch {
@@ -323,6 +334,100 @@ function readPersistedRaw(sessionId: string): string | null {
     }
     return null
 }
+/** UTF-16 bytes of each persisted window: read from storage once, then kept as windows are written and dropped. */
+let windowBytes: Map<string, number> | null = null
+
+function utf16Bytes(text: string): number {
+    let bytes = 0
+    for (let i = 0; i < text.length; i += 1) {
+        bytes += text.charCodeAt(i) < 0x100 ? 1 : 2
+    }
+    return bytes
+}
+
+function persistedWindowBytes(sessionId: string): number {
+    if (!windowBytes) windowBytes = new Map()
+    if (!windowBytes.has(sessionId)) {
+        let bytes = 0
+        if (windowStorage) {
+            try {
+                const raw = windowStorage.getItem(getStorageKey(sessionId))
+                if (raw) bytes = utf16Bytes(raw)
+            } catch {
+                // Unreadable: it holds nothing as far as the budget is concerned.
+            }
+        }
+        windowBytes.set(sessionId, bytes)
+    }
+    return windowBytes.get(sessionId) ?? 0
+}
+
+function persistedWindowTotal(exceptSessionId?: string): number {
+    let total = 0
+    for (const id of readLru()) {
+        if (id !== exceptSessionId) total += persistedWindowBytes(id)
+    }
+    return total
+}
+
+/**
+ * The persisted window that was opened longest ago and may be dropped, or null when there is none. Windows of
+ * conversations held in memory are left alone unless told otherwise: dropping one of those only makes the
+ * store write it out again on its next change.
+ */
+function oldestDroppableWindow(exceptSessionId: string | undefined, includeHeld: boolean): string | null {
+    for (const id of readLru()) {
+        if (id === exceptSessionId) continue
+        if (!includeHeld && states.has(id)) continue
+        return id
+    }
+    return null
+}
+
+/** Leaves room for a window of this size under the budget, dropping the oldest windows that may be dropped. */
+function makeRoomFor(sessionId: string, bytes: number): void {
+    let total = persistedWindowTotal(sessionId)
+    while (total + bytes > windowStorageBudgetBytes) {
+        const oldest = oldestDroppableWindow(sessionId, false)
+        if (oldest === null) return
+        total -= persistedWindowBytes(oldest)
+        removePersistedRaw(oldest)
+    }
+}
+
+/**
+ * Drops the oldest persisted windows until they hold no more than the budget, and says how many went. Runs
+ * once as the app starts, for a store filled before there was a budget; never touches a conversation held in
+ * memory.
+ */
+export function enforcePersistedWindowBudget(): number {
+    let dropped = 0
+    while (persistedWindowTotal() > windowStorageBudgetBytes) {
+        const oldest = oldestDroppableWindow(undefined, false)
+        if (oldest === null) break
+        removePersistedRaw(oldest)
+        dropped += 1
+    }
+    return dropped
+}
+
+/** Test seams: a budget small enough to reach in a test, and the bookkeeping as on a fresh start. */
+export function setWindowStorageBudgetBytesForTests(bytes: number | null): void {
+    windowStorageBudgetBytes = bytes ?? WINDOW_STORAGE_BUDGET_BYTES
+}
+export function resetWindowStorageBookkeepingForTests(): void {
+    lruSessionIds = null
+    windowBytes = null
+}
+
+/** One window back, the oldest that is not held in memory, or else the oldest of all. Says whether one went. */
+function giveBackOneWindow(): boolean {
+    const oldest = oldestDroppableWindow(undefined, false) ?? oldestDroppableWindow(undefined, true)
+    if (oldest === null) return false
+    removePersistedRaw(oldest)
+    return true
+}
+
 function writePersistedRaw(sessionId: string, raw: string): boolean {
     if (!windowStorage) {
         if (tabStorage) {
@@ -339,15 +444,29 @@ function writePersistedRaw(sessionId: string, raw: string): boolean {
         // oldest/newest position bookkeeping on re-entry.
         return false
     }
-    try {
-        windowStorage.setItem(getStorageKey(sessionId), raw)
+    const bytes = utf16Bytes(raw)
+    const write = (): boolean => {
+        try {
+            windowStorage.setItem(getStorageKey(sessionId), raw)
+        } catch {
+            return false
+        }
+        if (!windowBytes) windowBytes = new Map()
+        windowBytes.set(sessionId, bytes)
         touchLru(sessionId)
         return true
-    } catch {
-        return false
     }
+    makeRoomFor(sessionId, bytes)
+    if (write()) return true
+    // Still no room: something else fills the store. Give up the oldest windows one at a time, held or not,
+    // until this one fits; a window that is held is simply written out again later.
+    while (giveBackOneWindow()) {
+        if (write()) return true
+    }
+    return false
 }
 function removePersistedRaw(sessionId: string): void {
+    windowBytes?.set(sessionId, 0)
     forgetLru(sessionId)
     for (const storage of [windowStorage, tabStorage]) {
         if (!storage) continue
@@ -3084,4 +3203,14 @@ export function markMessagesConsumed(
             tailRevision: previous.tailRevision + 1
         })
     })
+}
+
+// Conversation caches are what gives room when localStorage is full (see lib/storagePressure): nothing else
+// the app keeps there is worth as much and worth as little.
+onStoragePressure(giveBackOneWindow)
+// A store filled before there was a budget is trimmed as the app starts.
+try {
+    enforcePersistedWindowBudget()
+} catch {
+    // fail-silent
 }

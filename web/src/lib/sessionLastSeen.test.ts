@@ -5,6 +5,7 @@ import {
     markSessionSeen, markSessionUnread, observeSessionReadStates,
 } from './sessionLastSeen'
 import type { SessionReadState, SessionReadStateRequest } from '@hapi/protocol'
+import { onStoragePressure } from '@/lib/storagePressure'
 
 const server = (readRevision = 0, version = 0, manualUnread = false): SessionReadState => ({ readRevision, version, manualUnread })
 const dormant = () => Promise.reject(new Error('offline'))
@@ -125,6 +126,43 @@ describe('durable session read state', () => {
         vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
         markSessionSeen('s', 3)
         expect(getSessionLastSeenAt('s')).toBe(0)
+    })
+
+    it('has room made for it when the store is full, rather than never being sent', async () => {
+        // 2026-11-28: a phone whose conversation caches had filled localStorage. Every "read" stayed in the queue
+        // behind a write that could not be made, and no unread dot ever cleared.
+        observeSessionReadStates([{ id: 's', contentRevision: 3, readState: server() }])
+        const setItem = Storage.prototype.setItem
+        let full = true
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+            if (full) throw new Error('quota')
+            return setItem.call(this, key, value)
+        })
+        const giveRoom = onStoragePressure(() => { full = false; return true })
+        try {
+            const send = vi.fn(async () => ({ readState: server(3, 1) }))
+            cleanup = configureSessionReadState('hub-a:alice', send)
+            markSessionSeen('s', 3)
+            await vi.advanceTimersByTimeAsync(0)
+            expect(send).toHaveBeenCalledExactlyOnceWith('s', { type: 'read', readRevision: 3, expectedVersion: 0 })
+            expect(getSessionLastSeenAt('s')).toBe(3)
+        } finally {
+            giveRoom()
+        }
+    })
+
+    it('is still told to the hub when nothing can give room, without being claimed here', async () => {
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+        const send = vi.fn(async () => ({ readState: server(3, 1) }))
+        cleanup = configureSessionReadState('hub-a:alice', send)
+        markSessionSeen('s', 3)
+        expect(getSessionLastSeenAt('s')).toBe(0)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(send).toHaveBeenCalledExactlyOnceWith('s', { type: 'read', readRevision: 3, expectedVersion: 0 })
+        // Looking at the same conversation asks again at once (it is still not written down); that is not told twice.
+        markSessionSeen('s', 3)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(send).toHaveBeenCalledTimes(1)
     })
 
     it('retries the persisted operation and preserves a newer operation during acknowledgement', async () => {

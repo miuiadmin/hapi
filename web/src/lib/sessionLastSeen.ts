@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { EMPTY_READ_STATE, mergeReadState, type SessionReadState, type SessionReadStateRequest } from '@hapi/protocol'
 import { randomId } from '@/lib/randomId'
+import { relieveStoragePressure } from '@/lib/storagePressure'
 
 type SessionInput = { id: string; contentRevision?: number; readState?: SessionReadState }
 type Pending = { id: string; request: SessionReadStateRequest }
@@ -42,19 +43,32 @@ function readStore(key = scope): Store {
     return cache.store
 }
 function save(store: Store, key = scope): boolean {
-    try {
-        const raw = JSON.stringify(store)
-        localStorage.setItem(PREFIX + key, raw)
+    const raw = JSON.stringify(store)
+    const write = (): boolean => {
+        try {
+            localStorage.setItem(PREFIX + key, raw)
+        } catch {
+            return false
+        }
         cache = { key, raw, store }
         trustUntilNextCheckpoint()
         return true
-    } catch {
-        // Callers mutate the cached store before saving; drop it so the next
-        // read reflects what is actually persisted.
-        cache = null
-        trusted = false
-        return false
     }
+    if (write()) return true
+    // Nothing fitted. What can give room does so (the conversation caches), and it is tried once more: a full
+    // store must not be why a conversation stays unread for good.
+    let gaveRoom = false
+    try {
+        gaveRoom = relieveStoragePressure()
+    } catch {
+        // Nothing gave room.
+    }
+    if (gaveRoom && write()) return true
+    // Callers mutate the cached store before saving; drop it so the next
+    // read reflects what is actually persisted.
+    cache = null
+    trusted = false
+    return false
 }
 function notify(): void {
     changeVersion += 1
@@ -167,7 +181,36 @@ function enqueue(sessionId: string, request: SessionReadStateRequest): void {
     }
     store[sessionId] = { ...entry, pending: { id: randomId(), request } }
     // Persistence failure must not claim a successful local read.
-    if (save(store)) { notify(); void flushSessionReadState() }
+    if (save(store)) {
+        notify()
+        void flushSessionReadState()
+        return
+    }
+    // It could not be written down, so it is not claimed here. The hub can still be told: what it answers is
+    // what every client shows, this one too once the summaries come round. Until 2026-11-28 the request simply
+    // never went out, and with the store full no conversation could be marked read any more.
+    tellWithoutWriting(sessionId, request)
+}
+
+/** Requests told without being written down, by session, with when: the same one is not told twice in a breath
+ *  (looking at a conversation asks more than once), but a later look can ask again. */
+const toldUnwritten = new Map<string, { request: SessionReadStateRequest; at: number }>()
+const TOLD_UNWRITTEN_REPEAT_MS = 5_000
+
+/** Sends one request that could not be written down first. Not kept, and not retried: a send that does not
+ *  get through leaves the conversation unread, and the next look at it asks again. */
+function tellWithoutWriting(sessionId: string, request: SessionReadStateRequest): void {
+    const send = sender
+    if (!send) return
+    const now = Date.now()
+    const told = toldUnwritten.get(sessionId)
+    if (told && now - told.at < TOLD_UNWRITTEN_REPEAT_MS && JSON.stringify(told.request) === JSON.stringify(request)) return
+    toldUnwritten.set(sessionId, { request, at: now })
+    void Promise.resolve()
+        .then(() => send(sessionId, request))
+        .catch(() => {
+            // Not told this time.
+        })
 }
 
 /** A visible chat following its tail acknowledges output as it renders. Until
