@@ -14,7 +14,9 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
 
 A message you send while the agent is mid-turn is **queued**. It is not lost or dropped — it waits in a small bar above the composer and is delivered when the current turn ends.
 
-Each queued row has (a prompt sent by a repeat or queue task is the exception, see [Repeat and queue tasks](#repeat-and-queue-tasks)):
+In the web app a sent message is part of the conversation from the moment it leaves the composer. The message on its way to the agent is the last bubble in the thread. The line under its text says what is happening to it — **Sending…**, or **Queued · waiting for the agent** while the agent is still working — and ends with **Edit** and **Cancel**. A message typed behind it waits in a small bar above the composer and takes the thread's place when the one before it is taken; one message is on its way at a time. The next is posted once the agent has taken the one before it, two seconds at most, so that each message is a turn of its own. If the agent is still busy after that, the message is posted anyway and delivered when the turn ends — where, as before, one turn can take the messages queued for it together.
+
+Each waiting row has (a prompt sent by a repeat or queue task is the exception, see [Repeat and queue tasks](#repeat-and-queue-tasks)):
 
 - **Edit** — cancels the queued message and puts its text (and schedule, if any) back in the composer.
 - **Cancel** — removes it.
