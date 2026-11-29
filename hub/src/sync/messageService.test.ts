@@ -728,6 +728,12 @@ describe('MessageService.cancelQueuedMessage race scenarios', () => {
 
             expect(result.status).toBe('invoked')
             expect(publisher.events.some((event) => event.type === 'message-cancelled')).toBe(false)
+            // Nor is a cancel remembered for it: the message was sent after all. One remembered here would
+            // turn away a later attempt of it as cancelled before its arrival, and the page that sent that
+            // attempt would drop its row.
+            expect(service.wasCancelledBeforeArrival(session.id, 'local-indeterminate-cancel')).toBe(false)
+            const later = await service.sendMessage(session.id, { text: 'hello', localId: 'local-indeterminate-cancel' })
+            expect(later.cancelledBeforeArrival).toBeUndefined()
         })
     })
 
@@ -3158,6 +3164,45 @@ describe('a cancel whose message is still on its way', () => {
             expect(sent.cancelledBeforeArrival).toBeUndefined()
         }
         expect(store.messages.getUninvokedLocalMessages(session.id)).toHaveLength(2)
+        store.close()
+    })
+
+    it('is not remembered, and the message is said taken, when a CLI socket says it removed the item and the agent takes it meanwhile', async () => {
+        // A reconnect overlap: one socket answers that it removed the item, and the consumed report of
+        // another reaches the hub first. The guarded delete leaves the row as taken.
+        const store = makeStore()
+        const session = makeSession(store, 'cancel-removed-but-taken')
+        const message = store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'local-taken')
+        const publisher = makePublisher()
+        const io = makeIo((ack) => {
+            store.messages.markMessagesInvoked(session.id, ['local-taken'], 2_000)
+            ack(null, [{ removed: true }])
+        })
+        const service = new MessageService(store, io, publisher as any)
+        const cancelled = await service.cancelQueuedMessage(session.id, message.id)
+        // Said as what it is — the agent has it — and no cancel is broadcast over it.
+        expect(cancelled.status).toBe('invoked')
+        expect(publisher.events.some((event) => event.type === 'message-cancelled')).toBe(false)
+        expect(service.wasCancelledBeforeArrival(session.id, 'local-taken')).toBe(false)
+        const later = await service.sendMessage(session.id, { text: 'hello', localId: 'local-taken' })
+        expect(later.cancelledBeforeArrival).toBeUndefined()
+        store.close()
+    })
+
+    it('recorded again at the limit, makes room for itself: no other cancel goes for it', async () => {
+        // A row's removal records its cancel, and the caller records it once more; at the limit, that
+        // second one would have made the oldest cancel of the session go.
+        const { store, session, service } = makeHarness()
+        for (let i = 0; i < 200; i++) await service.cancelQueuedMessage(session.id, `local-${String(i).padStart(3, '0')}`)
+        expect(service.wasCancelledBeforeArrival(session.id, 'local-000')).toBe(true)
+        expect(service.wasCancelledBeforeArrival(session.id, 'local-100')).toBe(true)
+        await service.cancelQueuedMessage(session.id, 'local-100')
+        expect(service.wasCancelledBeforeArrival(session.id, 'local-100')).toBe(true)
+        expect(service.wasCancelledBeforeArrival(session.id, 'local-000')).toBe(true)
+        // A new one still makes room, as before.
+        await service.cancelQueuedMessage(session.id, 'local-new')
+        expect(service.wasCancelledBeforeArrival(session.id, 'local-new')).toBe(true)
+        expect(service.wasCancelledBeforeArrival(session.id, 'local-000')).toBe(false)
         store.close()
     })
 
