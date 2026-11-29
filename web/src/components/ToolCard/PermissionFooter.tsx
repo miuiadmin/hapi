@@ -4,7 +4,7 @@ import type { SessionMetadataSummary } from '@/types/api'
 import type { ChatToolCall, ToolPermission } from '@/chat/types'
 import { usePlatform } from '@/hooks/usePlatform'
 import { Spinner } from '@/components/Spinner'
-import { isCodexFamilyFlavor } from '@hapi/protocol'
+import { getPermissionReplyStyle } from '@hapi/protocol'
 import { getInputStringAny } from '@/lib/toolInputUtils'
 import { useTranslation } from '@/lib/use-translation'
 import { isAsyncRequestUserInput } from '@/components/ToolCard/requestUserInput'
@@ -23,20 +23,6 @@ function isToolAllowedForSession(toolName: string, toolInput: unknown, allowedTo
     return false
 }
 
-function isCodexSession(metadata: SessionMetadataSummary | null, toolName: string): boolean {
-    return isCodexFamilyFlavor(metadata?.flavor)
-        || metadata?.flavor === 'cursor'
-        || toolName.startsWith('Codex')
-        || toolName.startsWith('Gemini')
-        || toolName.startsWith('OpenCode')
-        || toolName.startsWith('Copilot')
-        || toolName.startsWith('Cursor')
-}
-
-function isClaudeSession(metadata: SessionMetadataSummary | null): boolean {
-    return metadata?.flavor === 'claude'
-}
-
 /**
  * DSH request_permission carries exactly allow-once/reject-once (one-shot, no
  * durable grants), so the footer must never offer "Allow for session" /
@@ -46,12 +32,13 @@ export function isDshSession(metadata: SessionMetadataSummary | null): boolean {
     return metadata?.flavor === 'dsh'
 }
 
-function formatPermissionSummary(permission: ToolPermission, toolName: string, toolInput: unknown, codex: boolean, t: (key: string) => string): string {
+function formatPermissionSummary(permission: ToolPermission, toolName: string, toolInput: unknown, decision: boolean, t: (key: string) => string): string {
+    if (toolName === 'CursorAskQuestion' && permission.status === 'denied' && permission.reason === 'Skipped') return t('tool.questionSkipped')
     if (permission.status === 'resolved') return t('tool.resolved')
     if (permission.status === 'pending') return t('tool.waitingForApproval')
     if (permission.status === 'canceled') return permission.reason ? `${t('tool.canceled')}: ${permission.reason}` : t('tool.canceled')
 
-    if (codex) {
+    if (decision) {
         if (permission.status === 'approved' && permission.decision === 'approved_for_session') return t('tool.approvedForSession')
         if (permission.status === 'approved') return t('tool.approved')
         if (permission.status === 'denied' && permission.decision === 'abort') return permission.reason ? `${t('tool.aborted')}: ${permission.reason}` : t('tool.aborted')
@@ -139,13 +126,17 @@ export function PermissionFooter(props: {
     const [loadingForSession, setLoadingForSession] = useState(false)
     const [error, setError] = useState<string | null>(null)
 
-    const codex = useMemo(() => isCodexSession(props.metadata, props.tool.name), [props.metadata, props.tool.name])
-    const claude = useMemo(() => isClaudeSession(props.metadata), [props.metadata])
+    const replyStyle = useMemo(
+        () => getPermissionReplyStyle(props.metadata?.flavor, props.tool.name),
+        [props.metadata, props.tool.name]
+    )
+    const decision = replyStyle === 'decision'
+    const allowTools = replyStyle === 'allowTools'
     const dsh = useMemo(() => isDshSession(props.metadata), [props.metadata])
 
     if (!permission) return null
 
-    const summary = formatPermissionSummary(permission, props.tool.name, props.tool.input, codex, t)
+    const summary = formatPermissionSummary(permission, props.tool.name, props.tool.input, decision, t)
     const isPending = permission.status === 'pending'
 
     const run = async (action: () => Promise<void>, hapticType: 'success' | 'error') => {
@@ -175,20 +166,18 @@ export function PermissionFooter(props: {
         || toolName === 'CursorCreatePlan'
 
     // DSH permissions are strictly one-shot (allow-once/reject-once): no
-    // durable "for session"/"all edits" grant exists on its ACP surface. The
-    // all-edits button is already claude-only; the explicit !dsh keeps that
-    // invariant local instead of relying on the claude gate.
+    // durable "for session"/"all edits" grant exists on its ACP surface.
     // Generalized: whenever the pending card's own option list is known, the
     // "Allow for session" button only appears when the agent actually offers
     // an allow_always-kind option — hermes edit-approval and model-confirm
     // cards are allow_once+deny only, so promising a session grant would be
-    // a phantom button. Unknown option lists keep the flavor gates.
+    // a phantom button. Unknown option lists keep the flavor gate.
     const permissionOptions = permission.options
     const offersSessionGrant = permissionOptions && permissionOptions.length > 0
         ? permissionOptions.some((option) => option.kind === 'allow_always')
         : !dsh
-    const canAllowForSession = !codex && isPending && !hideAllowForSession && offersSessionGrant
-    const canAllowAllEdits = claude && !dsh && isPending && isEditTool
+    const canAllowForSession = !decision && isPending && !hideAllowForSession && offersSessionGrant
+    const canAllowAllEdits = allowTools && isPending && isEditTool
 
     const approve = async () => {
         if (!isPending || loading || loadingAllEdits || loadingForSession) return
@@ -207,7 +196,7 @@ export function PermissionFooter(props: {
     const approveForSession = async () => {
         if (!canAllowForSession || loading || loadingAllEdits || loadingForSession) return
         setLoadingForSession(true)
-        if (claude) {
+        if (allowTools) {
             const command = toolName === 'Bash' ? getInputStringAny(props.tool.input, ['command', 'cmd']) : null
             const toolIdentifier = toolName === 'Bash' && command ? `Bash(${command})` : toolName
             await run(() => props.api.approvePermission(props.sessionId, permission.id, { allowTools: [toolIdentifier] }), 'success')
@@ -224,20 +213,20 @@ export function PermissionFooter(props: {
         setLoading(null)
     }
 
-    const codexApprove = async (decision: 'approved' | 'approved_for_session') => {
+    const approveDecision = async (value: 'approved' | 'approved_for_session') => {
         if (!isPending || loading || loadingForSession) return
-        if (decision === 'approved_for_session') {
+        if (value === 'approved_for_session') {
             setLoadingForSession(true)
-            await run(() => props.api.approvePermission(props.sessionId, permission.id, { decision }), 'success')
+            await run(() => props.api.approvePermission(props.sessionId, permission.id, { decision: value }), 'success')
             setLoadingForSession(false)
             return
         }
         setLoading('allow')
-        await run(() => props.api.approvePermission(props.sessionId, permission.id, { decision }), 'success')
+        await run(() => props.api.approvePermission(props.sessionId, permission.id, { decision: value }), 'success')
         setLoading(null)
     }
 
-    const codexAbort = async () => {
+    const abortDecision = async () => {
         if (!isPending || loading || loadingForSession) return
         setLoading('abort')
         await run(() => props.api.denyPermission(props.sessionId, permission.id, { decision: 'abort' }), 'success')
@@ -266,28 +255,28 @@ export function PermissionFooter(props: {
             ) : null}
 
             <div className="mt-3 flex flex-col gap-1.5">
-                {codex ? (
+                {decision ? (
                     <>
                         <PermissionRowButton
                             label={t('tool.yes')}
                             tone="allow"
                             loading={loading === 'allow'}
                             disabled={props.disabled || loading !== null || loadingForSession}
-                            onClick={() => codexApprove('approved')}
+                            onClick={() => approveDecision('approved')}
                         />
                         <PermissionRowButton
                             label={t('tool.yesForSession')}
                             tone="muted"
                             loading={loadingForSession}
                             disabled={props.disabled || loading !== null || loadingForSession}
-                            onClick={() => codexApprove('approved_for_session')}
+                            onClick={() => approveDecision('approved_for_session')}
                         />
                         <PermissionRowButton
                             label={t('tool.abortLabel')}
                             tone="deny"
                             loading={loading === 'abort'}
                             disabled={props.disabled || loading !== null || loadingForSession}
-                            onClick={codexAbort}
+                            onClick={abortDecision}
                         />
                     </>
                 ) : (

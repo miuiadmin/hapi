@@ -1,4 +1,4 @@
-import { supportsEffort } from '@hapi/protocol'
+import { showsDefaultEffortLabel, supportsEffort, usesSessionModelReasoningEffort } from '@hapi/protocol'
 
 /** Labels shared by SessionHeader and composer StatusBar for supported reasoning providers. */
 
@@ -23,7 +23,7 @@ export function getReasoningEffortForFlavor(
     modelReasoningEffort?: string | null,
     effort?: string | null
 ): string | null {
-    if (agentFlavor === 'codex' || agentFlavor === 'opencode' || agentFlavor === 'dsh') {
+    if (usesSessionModelReasoningEffort(agentFlavor)) {
         return modelReasoningEffort?.trim() || null
     }
     if (supportsEffort(agentFlavor)) {
@@ -36,11 +36,9 @@ export function shouldShowReasoningStatusLabel(
     agentFlavor: string | null | undefined,
     reasoningEffort?: string | null
 ): boolean {
-    // Flavors whose models always take an effort show "default" when unset.
-    if (agentFlavor === 'codex' || agentFlavor === 'opencode' || agentFlavor === 'claude' || agentFlavor === 'grok') return true
-    // DSH publishes modelReasoningEffort (see above) but has no Effort
-    // capability: '' (Provider default) stays silent, explicit levels show.
-    if (agentFlavor === 'dsh') return Boolean(reasoningEffort?.trim())
-    // Pi and AGY models may have no effort at all; only show a real level.
+    if (showsDefaultEffortLabel(agentFlavor)) return true
+    // A flavor that shows its reasoning effort in the chat without a default level to name — this
+    // fork's DSH and Hermes — gets the chip for a real level only ('' is "provider default").
+    if (usesSessionModelReasoningEffort(agentFlavor)) return Boolean(reasoningEffort?.trim())
     return supportsEffort(agentFlavor) && Boolean(reasoningEffort?.trim())
 }

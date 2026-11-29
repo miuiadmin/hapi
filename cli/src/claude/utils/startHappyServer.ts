@@ -21,8 +21,9 @@ import {
 } from "@/modules/common/generatedImages";
 import type { InlineMediaSource } from "@/modules/common/inlineMediaSource";
 import { DISPLAY_IMAGE_TOOL_DESCRIPTION, DISPLAY_MEDIA_TOOL_DESCRIPTION, DISPLAY_VIDEO_TOOL_DESCRIPTION } from "@/modules/common/displayToolDescriptions";
+import { buildChangeTitleToolDescription } from "@/modules/common/titleInstruction";
 import { resolveSkill } from "@/modules/common/skills";
-import { isAutoTitlePerTurnEnabled } from "@/modules/common/titleInstruction";
+
 import { SESSION_NAME_MAX_LENGTH, toSessionSummaryMetadata } from '@hapi/protocol'
 
 import { isPeerToolsDisabled } from "@/modules/common/peerTools";
@@ -51,6 +52,13 @@ import {
     sessionJobInputSchema,
     type SessionJobToolArgs,
 } from "@/modules/sessionJob/sessionJobMcp";
+import {
+    SESSION_WAITING_TOOL_DESCRIPTION,
+    SESSION_WAITING_TOOL_NAME,
+    handleSessionWaitingTool,
+    sessionWaitingInputSchema,
+    type SessionWaitingToolArgs,
+} from "@/modules/sessionWaiting/sessionWaitingMcp";
 import { SpawnPeerError, spawnPeer } from "@/modules/spawnPeer/spawnPeer";
 import {
     PEER_REPLY_VIA_PARAM_DESCRIPTION,
@@ -86,6 +94,7 @@ export type HapiMcpToolName =
     | 'inspect_peer'
     | 'spawn_peer'
     | 'session_job'
+    | 'session_waiting'
     | 'skill_lookup'
     | 'ask_user_question'
     | 'bot_item'
@@ -482,9 +491,7 @@ function createHapiMcpServer(
     }
     if (enableChangeTitle) {
         registerTool('change_title', {
-            description: isAutoTitlePerTurnEnabled()
-                ? 'Change the title of the current HAPI chat session. Per-turn mode is enabled: call this at the end of every user turn with a concise task title (eight words or fewer, in the conversation\'s language) reflecting the current focus, rewriting the title even when the focus has shifted only slightly.'
-                : 'Change the title of the current HAPI chat session. Call once when the user\'s primary objective is clear; use a concise task title.',
+            description: buildChangeTitleToolDescription(),
             title: 'Change Chat Title',
             inputSchema: changeTitleInputSchema,
         }, async (args: { title: string }) => {
@@ -735,6 +742,19 @@ function createHapiMcpServer(
             };
         });
     }
+
+    registerTool(SESSION_WAITING_TOOL_NAME, {
+        description: SESSION_WAITING_TOOL_DESCRIPTION,
+        title: 'Session Waiting (External Block)',
+        inputSchema: sessionWaitingInputSchema,
+    }, async (args: SessionWaitingToolArgs) => {
+        logger.debug('[hapiMCP] session_waiting:', args.action, args.reason);
+        const result = await handleSessionWaitingTool(args, client);
+        return {
+            content: [{ type: 'text' as const, text: result.text }],
+            isError: result.isError,
+        };
+    });
 
     if (!peerToolsDisabled) {
         registerTool('ping_peer', {
@@ -1117,6 +1137,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
             if (includeTool(name)) toolNames.push(name);
         }
     }
+    if (includeTool(SESSION_WAITING_TOOL_NAME)) toolNames.push(SESSION_WAITING_TOOL_NAME);
     if (options.skillLookup && includeTool('skill_lookup')) toolNames.push('skill_lookup');
     if (options.askUserTool && includeTool('ask_user_question')) toolNames.push('ask_user_question');
     if (toolNames.length === 0) {

@@ -99,6 +99,8 @@ export const HubSettingsResponseSchema = z.object({
     /** With `disablePeerTools`, still give the peer-session tools to bots' home chats (default off). */
     peerToolsBotsOnly: z.boolean(),
     autoBridgeTransientModelErrors: z.boolean(),
+    /** Translate user prompts to English in sessions without an explicit per-session choice. */
+    translateInputByDefault: z.boolean(),
     /** Developer-mode telemetry level. 0 = off (DEFAULT, opt-in only) — users must explicitly enable sharing. */
     telemetryLevel: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
     /** Where the effective level came from: env pin / settings.json / built-in default. */
@@ -116,6 +118,7 @@ export const UpdateHubSettingsRequestSchema = z
         disablePeerTools: z.boolean().optional(),
         peerToolsBotsOnly: z.boolean().optional(),
         autoBridgeTransientModelErrors: z.boolean().optional(),
+        translateInputByDefault: z.boolean().optional(),
         /** Developer-mode telemetry level (0 off / 1 metadata / 2 detailed / 3 debug, default 0). */
         telemetryLevel: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]).optional(),
         peerSpawnDefaults: PeerSpawnDefaultsSchema.optional()
@@ -128,6 +131,7 @@ export const UpdateHubSettingsRequestSchema = z
             || data.disablePeerTools !== undefined
             || data.peerToolsBotsOnly !== undefined
             || data.autoBridgeTransientModelErrors !== undefined
+            || data.translateInputByDefault !== undefined
             || data.telemetryLevel !== undefined
             || data.peerSpawnDefaults !== undefined,
         { message: 'At least one hub setting field is required' }
@@ -165,7 +169,7 @@ export type AuthResponse = {
     }
 }
 
-export type SessionsResponse = { sessions: SessionSummary[] }
+export type SessionsResponse = { sessions: SessionSummary[]; serverTime?: number }
 export type ScratchlistSessionIdsResponse = { sessionIds: string[] }
 export type SessionContentMatch = {
     messageId: string
@@ -443,6 +447,33 @@ export const ClaudeLocalSessionWithMessagesSchema = ClaudeLocalSessionSummarySch
 export type ClaudeLocalSessionSummary = z.infer<typeof ClaudeLocalSessionSummarySchema>
 export type ClaudeLocalSessionWithMessages = z.infer<typeof ClaudeLocalSessionWithMessagesSchema>
 
+export const PrepareCursorImportRpcRequestSchema = z.object({
+    uuid: z.string().min(1),
+    workspacePath: z.string().nullable().optional()
+})
+
+export const PrepareCursorImportRpcResponseSchema = z.union([
+    z.object({
+        success: z.literal(true),
+        uuid: z.string().min(1),
+        sourceFormat: z.enum(['acp', 'legacy']),
+        workspacePath: z.string().min(1),
+        title: z.string(),
+        hostName: z.string(),
+        durationMs: z.number()
+    }),
+    z.object({
+        success: z.literal(false),
+        uuid: z.string().min(1),
+        reason: z.string().min(1),
+        message: z.string().min(1),
+        durationMs: z.number()
+    })
+])
+
+export type PrepareCursorImportRpcRequest = z.infer<typeof PrepareCursorImportRpcRequestSchema>
+export type PrepareCursorImportRpcResponse = z.infer<typeof PrepareCursorImportRpcResponseSchema>
+
 export const MAX_OPENCODE_SESSION_IMPORTS = 200
 
 export const ListOpencodeSessionsRpcRequestSchema = z.object({
@@ -517,9 +548,10 @@ export const RenameSessionRequestSchema = z.object({
     // string = set a custom name; null = clear the custom name and return the
     // session to its agent-generated title; undefined = leave the name alone.
     name: z.string().min(1).max(SESSION_NAME_MAX_LENGTH).nullable().optional(),
-    titleLocked: z.boolean().optional()
-}).refine(value => value.name !== undefined || value.titleLocked !== undefined, {
-    message: 'name or titleLocked is required'
+    titleLocked: z.boolean().optional(),
+    translateInput: z.boolean().optional()
+}).refine(value => value.name !== undefined || value.titleLocked !== undefined || value.translateInput !== undefined, {
+    message: 'name, titleLocked, or translateInput is required'
 })
 
 export type RenameSessionRequest = z.infer<typeof RenameSessionRequestSchema>

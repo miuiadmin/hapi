@@ -423,12 +423,24 @@ export class Store {
 
     private initSchema(): void {
         const currentVersion = this.getUserVersion()
-        // V1/V2/V3 entries cover legacy DBs that pre-date our migration ladder.
-        // Each step is idempotent (column-existence guards inside) so we can
-        // safely run the full V1→V8 chain in the legacy branch where the DB
-        // shape is unknown.
-        const buildStepMigrations = (legacy: boolean): Record<number, () => void> => ({
-            1: () => this.migrateFromV1ToV2(legacy),
+
+        if (currentVersion === SCHEMA_VERSION) {
+            this.assertRequiredTablesPresent()
+            this.ensureUsageScanParserVersion()
+            return
+        }
+
+        if (currentVersion === 0 && !this.hasAnyUserTables()) {
+            this.createSchema()
+            this.ensureUsageScanParserVersion()
+            this.setUserVersion(SCHEMA_VERSION)
+            return
+        }
+
+        // Run the same migration steps on unversioned databases after
+        // checking for the legacy machine schema.
+        const stepMigrations: Record<number, () => void> = {
+            1: () => this.migrateFromV1ToV2(currentVersion === 0),
             2: () => this.migrateFromV2ToV3(),
             3: () => this.migrateFromV3ToV4(),
             4: () => this.migrateFromV4ToV5(),
@@ -488,70 +500,54 @@ export class Store {
             40: () => this.migrateFromV40ToV41(),
             // bots, their item ledger, and session receipts
             41: () => this.migrateFromV41ToV42(),
-        })
-
-        if (currentVersion === 0) {
-            if (this.hasAnyUserTables()) {
-                this.migrateLegacySchemaIfNeeded()
-                // Run the full step ladder BEFORE createSchema so legacy tables
-                // pick up every later-version column (e.g. invoked_at) via ALTER
-                // TABLE.  Without this, createSchema below would try to build
-                // idx_messages_session_position over a column that does not
-                // exist yet, and CREATE TABLE IF NOT EXISTS would not add the
-                // missing column to the existing table.
-                const legacySteps = buildStepMigrations(true)
-                for (let v = 1; v < SCHEMA_VERSION; v++) {
-                    legacySteps[v]?.()
-                }
-                // Backfill any *missing* tables (sessions, machines, ...) that
-                // a partially-built legacy DB may not have yet.
-                this.createSchema()
-                this.finishSchemaUpgrade()
-                return
-            }
-
-            this.createSchema()
-            this.finishSchemaUpgrade()
-            return
         }
 
-        const stepMigrations = buildStepMigrations(false)
-        // A v26 database predates all three derived-index refinements. Create
-        // the final schema and rebuild once instead of running the v26→v27
-        // rebuild, v30→v31 short-index backfill, and v32→v33 rebuild in turn.
-        // Keep the individual steps below for databases that resume from an
-        // intermediate schema version after an interrupted upgrade.
-        //
-        // The fast path covers steps 26–28 and then joins the same ladder at
-        // 29.  It must run every step up to SCHEMA_VERSION: a hand-written
-        // list here once stopped short, and a database coming from v26 was
-        // stamped with the new version without the tables the last step adds.
-        if (currentVersion === 26) {
-            this.migrateFromV26ToV29()
-            this.runStepMigrations(stepMigrations, 29, 26)
-            return
-        }
-        if (currentVersion < SCHEMA_VERSION && stepMigrations[currentVersion]) {
-            this.runStepMigrations(stepMigrations, currentVersion, currentVersion)
-            return
-        }
-
-        if (currentVersion !== SCHEMA_VERSION) {
+        if (currentVersion !== 0 && (currentVersion > SCHEMA_VERSION || !stepMigrations[currentVersion])) {
             throw this.buildSchemaMismatchError(currentVersion)
         }
 
-        this.assertRequiredTablesPresent()
-        this.ensureUsageScanParserVersion()
+        const versions = `v${currentVersion} to v${SCHEMA_VERSION}`
+        console.log(`[Store] Migrating database schema from ${versions}...`)
+        if (currentVersion === 0) {
+            this.migrateLegacySchemaIfNeeded()
+            // Run the full step ladder BEFORE createSchema so legacy tables
+            // pick up every later-version column (e.g. invoked_at) via ALTER
+            // TABLE.  Without this, createSchema below would try to build
+            // idx_messages_session_position over a column that does not
+            // exist yet, and CREATE TABLE IF NOT EXISTS would not add the
+            // missing column to the existing table.  It also backfills any
+            // *missing* tables (sessions, machines, ...) that a partially-built
+            // legacy DB may not have yet.
+            for (let v = 1; v < SCHEMA_VERSION; v++) {
+                stepMigrations[v]?.()
+            }
+            this.createSchema()
+        } else if (currentVersion === 26) {
+            // A v26 database predates all three derived-index refinements. Create
+            // the final schema and rebuild once instead of running the v26→v27
+            // rebuild, v30→v31 short-index backfill, and v32→v33 rebuild in turn.
+            // Keep the individual steps below for databases that resume from an
+            // intermediate schema version after an interrupted upgrade.
+            //
+            // The fast path covers steps 26–28 and then joins the same ladder at
+            // 29.  It must run every step up to SCHEMA_VERSION: a hand-written
+            // list here once stopped short, and a database coming from v26 was
+            // stamped with the new version without the tables the last step adds.
+            this.migrateFromV26ToV29()
+            this.runStepMigrations(stepMigrations, 29, 26)
+        } else {
+            this.runStepMigrations(stepMigrations, currentVersion, currentVersion)
+        }
+        this.finishSchemaUpgrade(versions)
     }
 
-    /** Runs every step from `from` up to SCHEMA_VERSION, then stamps the version. */
+    /** Runs every step from `from` up to SCHEMA_VERSION. Stamping the version is the caller's: see `finishSchemaUpgrade`. */
     private runStepMigrations(steps: Record<number, () => void>, from: number, found: number): void {
         for (let v = from; v < SCHEMA_VERSION; v++) {
             const step = steps[v]
             if (!step) throw this.buildSchemaMismatchError(found)
             step()
         }
-        this.finishSchemaUpgrade()
     }
 
     /**
@@ -560,10 +556,11 @@ export class Store {
      * (an upgrade that stops short would otherwise start without a table and
      * fail later, at the first query that names it).
      */
-    private finishSchemaUpgrade(): void {
+    private finishSchemaUpgrade(versions: string): void {
         this.assertRequiredTablesPresent()
         this.ensureUsageScanParserVersion()
         this.setUserVersion(SCHEMA_VERSION)
+        console.log(`[Store] Database schema migration complete (${versions}).`)
     }
 
     private createSchema(): void {
@@ -1281,7 +1278,7 @@ export class Store {
         `)
         createMessageContentSearchTable(this.db)
         if (this.getMessageColumnNames().size === 0) return
-        rebuildMessageContentSearch(this.db)
+        this.rebuildMessageContentSearchIndex()
     }
 
     /**
@@ -1458,7 +1455,12 @@ export class Store {
      */
     private migrateFromV32ToV33(): void {
         createMessageContentSearchTable(this.db)
-        if (this.getMessageColumnNames().size > 0) rebuildMessageContentSearch(this.db)
+        if (this.getMessageColumnNames().size > 0) this.rebuildMessageContentSearchIndex()
+    }
+
+    private rebuildMessageContentSearchIndex(): void {
+        console.log('[Store] Rebuilding message search index...')
+        rebuildMessageContentSearch(this.db)
     }
 
     private getSessionColumnNames(): Set<string> {

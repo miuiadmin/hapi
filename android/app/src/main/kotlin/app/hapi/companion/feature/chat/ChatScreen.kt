@@ -415,6 +415,7 @@ internal fun ChatScreen(
                     IconButton(onClick = { configSheetOpen = true }) {
                         Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.chat_open_settings))
                     }
+                    val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
                     SessionOverflowMenu(
                         active = state.header.active,
                         // Web terminalSupport gating: entry needs an active
@@ -439,6 +440,14 @@ internal fun ChatScreen(
                         onReopen = viewModel::reopenSession,
                         reopenDisabledReason = reopenDisabledReason,
                         reopenHint = reopenHint,
+                        // A session-level setting, like Rename. Offered when the hub has a
+                        // provider, or to switch off a session that was left translating.
+                        translateInputEnabled = state.header.translateInput,
+                        onToggleTranslateInput = if (inputTranslationAvailable || state.header.translateInput) {
+                            viewModel::toggleTranslateInput
+                        } else {
+                            null
+                        },
                         onDelete = { deleteDialogOpen = true },
                     )
                 },
@@ -709,11 +718,12 @@ internal fun ChatScreen(
 }
 
 /**
- * Top-bar ⋮ menu — session-scoped actions only: terminal entries (interactive
- * terminal / agent PTY toggle) when the session supports them, Rename always,
- * Reopen only for inactive sessions, Delete last. The navigation/quick actions
- * (Files / Scratchlist / Park) live in the composer action row now, one
- * thumb-reach closer to the draft they act on.
+  * Top-bar ⋮ menu — session-scoped actions only: terminal entries (interactive
+  * terminal / agent PTY toggle) when the session supports them, Rename always,
+  * the input-translation toggle when offered, Export when supported, Reopen only
+  * for inactive sessions, Delete last. The navigation/quick actions
+  * (Files / Scratchlist / Park) live in the composer action row now, one
+  * thumb-reach closer to the draft they act on.
  */
 @Composable
 private fun SessionOverflowMenu(
@@ -733,6 +743,9 @@ private fun SessionOverflowMenu(
     onToggleAgentTerminal: (() -> Unit)? = null,
     /** null ⇒ outline row hidden (tests / previews). */
     onOpenOutline: (() -> Unit)? = null,
+    /** null ⇒ hidden (hub has no translation provider and the session is off). */
+    onToggleTranslateInput: (() -> Unit)? = null,
+    translateInputEnabled: Boolean = false,
 ) {
     var open by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }) {
@@ -774,6 +787,25 @@ private fun SessionOverflowMenu(
                 onRename()
             },
         )
+        if (onToggleTranslateInput != null) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        stringResource(
+                            if (translateInputEnabled) {
+                                R.string.chat_translate_input_off
+                            } else {
+                                R.string.chat_translate_input_on
+                            },
+                        ),
+                    )
+                },
+                onClick = {
+                    open = false
+                    onToggleTranslateInput()
+                },
+            )
+        }
         if (onExport != null) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.sessions_action_export)) },
@@ -1020,4 +1052,5 @@ internal fun chatNoticeText(context: Context, notice: ChatNotice): String = when
     is ChatNotice.ForkFailed -> notice.detail ?: context.getString(R.string.chat_notice_fork_failed)
     is ChatNotice.RewindFailed -> notice.detail ?: context.getString(R.string.chat_notice_rewind_failed)
     ChatNotice.RewindDiverged -> context.getString(R.string.chat_notice_rewind_diverged)
+    is ChatNotice.TranslateInputFailed -> notice.detail ?: context.getString(R.string.chat_notice_config_failed)
 }

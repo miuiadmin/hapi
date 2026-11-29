@@ -5,6 +5,7 @@ import { getConfiguration, type ConfigSource } from '../../configuration'
 import { loadPrChipDisplayProfile } from '../../config/prChipDisplay'
 import { readTelemetryLevelState } from '../../config/telemetryLevel'
 import type { WebAppEnv } from '../middleware/auth'
+import { readTranslationProviderConfig } from '../../sync/inputTranslation'
 
 export type GithubPrAwarenessState = {
     enabled: boolean
@@ -24,6 +25,7 @@ export type FeaturesRouteDeps = {
     getPrChipDisplay: () => PrChipDisplayProfile
     /** Optional so lighter test harnesses can omit it (defaults to L1). */
     getTelemetry?: () => Promise<TelemetryFeatureState>
+    isInputTranslationAvailable?: () => boolean
 }
 
 function defaultDeps(): FeaturesRouteDeps {
@@ -42,7 +44,8 @@ function defaultDeps(): FeaturesRouteDeps {
         getTelemetry: async () => {
             const state = await readTelemetryLevelState(getConfiguration().dataDir)
             return { enabled: true, level: state.level, source: state.source }
-        }
+        },
+        isInputTranslationAvailable: () => readTranslationProviderConfig() !== null
     }
 }
 
@@ -71,7 +74,8 @@ export function createFeaturesRoutes(deps: FeaturesRouteDeps = defaultDeps()): H
             },
             prChipDisplay: deps.getPrChipDisplay(),
             telemetry: telemetry.enabled,
-            telemetryLevel: telemetry.level
+            telemetryLevel: telemetry.level,
+            inputTranslation: { available: deps.isInputTranslationAvailable?.() ?? false }
         })
     })
 
@@ -114,7 +118,8 @@ export function createFeaturesRoutes(deps: FeaturesRouteDeps = defaultDeps()): H
             },
             prChipDisplay: deps.getPrChipDisplay(),
             telemetry: telemetry.enabled,
-            telemetryLevel: telemetry.level
+            telemetryLevel: telemetry.level,
+            inputTranslation: { available: deps.isInputTranslationAvailable?.() ?? false }
         })
     })
 

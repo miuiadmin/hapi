@@ -31,6 +31,7 @@ export type AutoApprovalRuleSet = {
     alwaysToolNameHints?: string[];
     alwaysToolIdHints?: string[];
     writeToolNameHints?: string[];
+    exactToolNames?: readonly string[];
 };
 
 const AUTO_APPROVE_TOOL_NAME_HINTS = [
@@ -159,14 +160,17 @@ export function isUnclassifiablePermissionRequest(request: {
  * must also match as a `__`-delimited SEGMENT of the derived name. Only the
  * exact-name set is segment-matched; substring hint rules stay whole-name.
  */
-function matchesAutoApproveExactName(lowerTool: string): boolean {
-    if (AUTO_APPROVE_EXACT_TOOL_NAMES.has(lowerTool)) {
+function matchesAutoApproveExactName(
+    lowerTool: string,
+    exactToolNames: ReadonlySet<string> = AUTO_APPROVE_EXACT_TOOL_NAMES
+): boolean {
+    if (exactToolNames.has(lowerTool)) {
         return true;
     }
     if (!lowerTool.includes('__')) {
         return false;
     }
-    return lowerTool.split('__').some((segment) => AUTO_APPROVE_EXACT_TOOL_NAMES.has(segment));
+    return lowerTool.split('__').some((segment) => exactToolNames.has(segment));
 }
 
 export function resolveToolAutoApprovalDecision(
@@ -181,6 +185,9 @@ export function resolveToolAutoApprovalDecision(
         alwaysToolIdHints: ruleOverrides?.alwaysToolIdHints ?? AUTO_APPROVE_TOOL_ID_HINTS,
         writeToolNameHints: ruleOverrides?.writeToolNameHints ?? AUTO_APPROVE_WRITE_TOOL_HINTS
     };
+    const exactToolNames = ruleOverrides?.exactToolNames
+        ? new Set(ruleOverrides.exactToolNames.map((name) => name.toLowerCase()))
+        : AUTO_APPROVE_EXACT_TOOL_NAMES;
 
     const lowerTool = toolName.toLowerCase();
     const lowerId = toolCallId.toLowerCase();
@@ -197,7 +204,7 @@ export function resolveToolAutoApprovalDecision(
     }
 
     if (
-        matchesAutoApproveExactName(lowerTool)
+        matchesAutoApproveExactName(lowerTool, exactToolNames)
         || rules.alwaysToolNameHints.some((name) => lowerTool.includes(name))
     ) {
         return decisionForMode;

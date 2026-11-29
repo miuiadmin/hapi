@@ -76,6 +76,13 @@ private class LeanApi : ChatSessionApi {
 
     var resumeResult: ResumeSessionResponse? = null
 
+    override suspend fun getPublicHubSettings(): app.hapi.protocol.wire.HubSettingsResponse =
+        app.hapi.protocol.wire.HubSettingsResponse()
+    override suspend fun getFeatures(): app.hapi.protocol.wire.FeaturesResponse =
+        app.hapi.protocol.wire.FeaturesResponse()
+
+    override suspend fun setSessionTranslateInput(sessionId: String, enabled: Boolean) = Unit
+
     override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse =
         MessagesResponse(
             messages = emptyList(),

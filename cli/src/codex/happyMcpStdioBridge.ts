@@ -18,6 +18,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { z } from 'zod';
 import { PeerDeliveryModeSchema } from '@/modules/pingPeer/deliveryMode';
 import { DISPLAY_IMAGE_TOOL_DESCRIPTION, DISPLAY_MEDIA_TOOL_DESCRIPTION, DISPLAY_VIDEO_TOOL_DESCRIPTION } from '@/modules/common/displayToolDescriptions';
+import { buildChangeTitleToolDescription } from '@/modules/common/titleInstruction';
 import {
   INSPECT_PEER_TOOL_DESCRIPTION,
   LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
@@ -49,6 +50,11 @@ import {
   BOT_TASK_TOOL_NAME,
   botTaskInputSchema,
 } from '@/modules/bot/botTaskMcp';
+import {
+  SESSION_WAITING_TOOL_DESCRIPTION,
+  SESSION_WAITING_TOOL_NAME,
+  sessionWaitingInputSchema,
+} from '@/modules/sessionWaiting/sessionWaitingMcp';
 
 const DEFAULT_TOOL_NAMES = [
   'change_title',
@@ -61,6 +67,7 @@ const DEFAULT_TOOL_NAMES = [
   'inspect_peer',
   'spawn_peer',
   SESSION_JOB_TOOL_NAME,
+  SESSION_WAITING_TOOL_NAME,
 ];
 
 function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string> } {
@@ -135,7 +142,7 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
       server.registerTool<any, any>(
         'change_title',
         {
-          description: 'Change the title of the current chat session',
+          description: buildChangeTitleToolDescription(),
           title: 'Change Chat Title',
           inputSchema: changeTitleInputSchema,
         },
@@ -343,6 +350,33 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
       );
     }
 
+    if (toolNames.has(SESSION_WAITING_TOOL_NAME)) {
+      server.registerTool<any, any>(
+        SESSION_WAITING_TOOL_NAME,
+        {
+          description: SESSION_WAITING_TOOL_DESCRIPTION,
+          title: 'Session Waiting (External Block)',
+          inputSchema: sessionWaitingInputSchema,
+        },
+        async (args: Record<string, unknown>) => {
+          try {
+            const client = await ensureHttpClient();
+            const response = await client.callTool({ name: SESSION_WAITING_TOOL_NAME, arguments: args });
+            return response as any;
+          } catch (error) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `Failed to run session_waiting: ${error instanceof Error ? error.message : String(error)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+        }
+      );
+    }
     // A bot's ledger and schedules reach the HTTP server through this bridge
     // too (DSH / Codex); the server registers them only for a bot home chat.
     for (const botTool of [

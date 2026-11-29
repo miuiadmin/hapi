@@ -347,6 +347,11 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
              * tool-policy.json grants — see mapDecisionToOutcome).
              */
             sessionScopedPermissionGrants?: boolean
+            // Optional per-request auto-approval override evaluated when `requiresUser` is false.
+            resolveAutoApproval?: (
+                request: PermissionRequest,
+                mode: PermissionMode | undefined
+            ) => AutoApprovalDecision | null
         } = {}
     ) {
         super(session)
@@ -377,17 +382,21 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
         // equivalent of the same exemption (e.g. agy questions).
         const clarify = isClarifyPermissionRequest(request)
         const askUser = isAskUserPermissionRequest(request)
+        const mode = this.getPermissionMode()
         const autoDecision = (this.options.requiresUser?.(request)
             || clarify
             || askUser
             || isSensitiveEditPermissionRequest(request, toolName))
             ? null
-            : this.resolveAutoApprovalDecision(
-                this.getPermissionMode(),
-                toolName,
-                request.toolCallId,
-                this.options.autoApprovalRules,
-                { unclassifiable }
+            : (
+                this.options.resolveAutoApproval?.(request, mode)
+                ?? this.resolveAutoApprovalDecision(
+                    mode,
+                    toolName,
+                    request.toolCallId,
+                    this.options.autoApprovalRules,
+                    { unclassifiable }
+                )
             )
         if (autoDecision) {
             const decision = this.options.autoApproveOnce && autoDecision === 'approved_for_session'

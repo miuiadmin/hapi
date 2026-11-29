@@ -10,11 +10,13 @@ import app.hapi.protocol.wire.DeleteUploadResponse
 import app.hapi.protocol.wire.DshModelsResponse
 import app.hapi.protocol.wire.HermesModelsResponse
 import app.hapi.protocol.wire.ZcodeModelsResponse
-import app.hapi.protocol.wire.FileSearchResponse
 import app.hapi.protocol.wire.ForkConversationResponse
 import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
 import app.hapi.protocol.wire.PiModelsResponse
+import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.FileSearchResponse
+import app.hapi.protocol.wire.HubSettingsResponse
 import app.hapi.protocol.wire.ResumeSessionResponse
 import app.hapi.protocol.wire.RewindConversationResponse
 import app.hapi.protocol.wire.SendMessageRequest
@@ -74,6 +76,15 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi {
 
     /** `POST /api/sessions/:id/abort` — active sessions only, confirm-free. */
     suspend fun abortSession(sessionId: String)
+
+    /** `GET /api/features` — hub feature discovery (input translation availability). */
+    suspend fun getFeatures(): FeaturesResponse
+
+    /** `GET /api/hub-settings` — hub-wide settings (input-translation default). */
+    suspend fun getPublicHubSettings(): HubSettingsResponse
+
+    /** `PATCH /api/sessions/:id {translateInput}` — 400 when enabling without a hub provider. */
+    suspend fun setSessionTranslateInput(sessionId: String, enabled: Boolean)
 
     /** `POST /api/sessions/:id/resume` — the returned id may differ (superseding spawn). */
     suspend fun resumeSession(sessionId: String, permissionMode: String? = null): ResumeSessionResponse

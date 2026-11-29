@@ -56,12 +56,19 @@ describe('claude system prompt title steer', () => {
         delete process.env.HAPI_AUTO_TITLE_PER_TURN
     })
 
-    it('keeps the sparing paragraph byte-identical when off', async () => {
+    it('keeps the stock pointer when off; the rule itself lives in the tool description', async () => {
         const { getSystemPrompt } = await import('@/claude/utils/systemPrompt')
+        const stock = await import('./titleInstruction')
         const prompt = getSystemPrompt({})
-        expect(prompt).toContain('Use the title tool sparingly.')
-        expect(prompt).toContain('"mcp__hapi__change_title" once after the user\'s initial request is clear')
+        expect(prompt).toContain(stock.buildTitleInstruction('mcp__hapi__change_title'))
         expect(prompt).not.toContain('Per-turn title updates are enabled')
+        // When to rename is said once, by the tool, not in every agent's prompt.
+        expect(prompt).not.toContain('Use the title tool sparingly.')
+        expect(stock.buildTitleSteer('mcp__hapi__change_title', {})).toBe(stock.buildTitleInstruction('mcp__hapi__change_title'))
+        expect(stock.buildChangeTitleToolDescription({})).toBe(stock.CHANGE_TITLE_TOOL_DESCRIPTION)
+        applyHubAutoTitlePerTurn(true)
+        expect(stock.buildTitleSteer('mcp__hapi__change_title', {})).toBe(buildPerTurnTitleParagraph('mcp__hapi__change_title'))
+        expect(stock.buildChangeTitleToolDescription({})).toBe(stock.CHANGE_TITLE_TOOL_DESCRIPTION_PER_TURN)
     })
 
     it('swaps in the per-turn steer when enabled', async () => {

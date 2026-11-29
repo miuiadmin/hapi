@@ -2,12 +2,13 @@ import chalk from 'chalk'
 import { initializeToken } from '@/ui/tokenInit'
 import { maybeAutoStartServer } from '@/utils/autoStartServer'
 import { authAndSetupMachineIfNeeded } from '@/ui/auth'
-import { ZCODE_PERMISSION_MODES } from '@hapi/protocol/modes'
+import { getPermissionModesForFlavor } from '@hapi/protocol/modes'
+import type { Flavors, PermissionModeOf } from '@hapi/protocol/types'
 import { parseRemoteAgentCommandOptions } from './agentCommandOptions'
 import type { CommandDefinition } from './types'
 
 export function parseZcodeCommandOptions(commandArgs: string[]) {
-    const options = parseRemoteAgentCommandOptions(commandArgs, ZCODE_PERMISSION_MODES, ['remote'])
+    const options = parseRemoteAgentCommandOptions(commandArgs, getPermissionModesForFlavor('zcode') as readonly PermissionModeOf<typeof Flavors.zcode>[], ['remote'])
     if (options.effort || options.modelReasoningEffort) {
         throw new Error('ZCode effort is configured by the ZCode agent')
     }

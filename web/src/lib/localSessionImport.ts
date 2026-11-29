@@ -7,7 +7,7 @@
 
 import type { PermissionMode } from '@/types/api'
 
-export type LocalSessionImportFlavor = 'codex' | 'pi' | 'opencode' | 'claude' | 'dsh'
+export type LocalSessionImportFlavor = 'codex' | 'pi' | 'opencode' | 'claude' | 'dsh' | 'cursor'
 
 export type LocalSessionListItem = {
     id: string

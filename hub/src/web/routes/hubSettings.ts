@@ -29,6 +29,7 @@ async function toHubSettings(settings: Settings, dataDir: string): Promise<HubSe
         disablePeerTools: settings.disablePeerTools === true,
         peerToolsBotsOnly: isPeerToolsBotsOnlySettingEnabled(settings),
         autoBridgeTransientModelErrors: settings.autoBridgeTransientModelErrors === true,
+        translateInputByDefault: settings.translateInputByDefault === true,
         peerSpawnDefaults: mergePeerSpawnDefaults(settings.peerSpawnDefaults),
         telemetryLevel: levelState.level,
         telemetryLevelSource: levelState.source
@@ -70,11 +71,18 @@ export function createHubSettingsRoutes(
             fields.disablePeerTools,
             fields.peerToolsBotsOnly,
             fields.autoBridgeTransientModelErrors,
+            fields.translateInputByDefault,
             fields.telemetryLevel,
             fields.peerSpawnDefaults
         ].filter((value) => value !== undefined).length
         if (providedFieldCount > 1) {
             return c.json({ error: 'Update one hub setting per request' }, 400)
+        }
+        if (fields.translateInputByDefault === true) {
+            const engine = getSyncEngine?.() ?? null
+            if (engine && !engine.isInputTranslationAvailable()) {
+                return c.json({ error: 'Input translation is not configured on this hub' }, 400)
+            }
         }
         // A telemetryLevel write under an env pin must be refused, not silently
         // shadowed — otherwise the operator thinks they changed the level.
@@ -136,6 +144,9 @@ export function createHubSettingsRoutes(
             }
             if (fields.peerToolsBotsOnly !== undefined) {
                 settings.peerToolsBotsOnly = fields.peerToolsBotsOnly
+            }
+            if (fields.translateInputByDefault !== undefined) {
+                settings.translateInputByDefault = fields.translateInputByDefault
             }
             if (fields.peerSpawnDefaults !== undefined) {
                 settings.peerSpawnDefaults = applyPeerSpawnDefaultsPatch(

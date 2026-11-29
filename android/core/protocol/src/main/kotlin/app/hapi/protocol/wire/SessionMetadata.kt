@@ -79,6 +79,11 @@ data class SessionMetadata(
      * unknown); history actions are refused while set.
      */
     val conversationHistoryDiverged: Boolean? = null,
+    /**
+     * Hub-owned "translate my messages to English" toggle; written only via
+     * `PATCH /api/sessions/:id {translateInput}`. Absent ⇒ off.
+     */
+    val translateInput: Boolean? = null,
 )
 
 /** `metadata.piSelectedModel` — `{provider, modelId}` (`MetadataSchema`). */

@@ -29,7 +29,8 @@ if (typeof Element.prototype.scrollTo !== 'function') {
     Element.prototype.scrollTo = function scrollTo() {}
 }
 
-const NOTICE = 'This session is inactive. Send a message to resume.'
+// The test session is an archived one, so its notice is the archived-session copy.
+const NOTICE = 'This session is archived. Send a message to reopen it.'
 
 /** An archived session the hub can resume (its agent thread id is known). */
 function makeSession(active: boolean): Session {

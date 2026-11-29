@@ -84,7 +84,8 @@ const SIMPLE_RESUME_TOKENS = [
     'dshSessionId',
     'hermesSessionId',
     'berrySessionId',
-    'zcodeSessionId'
+    'zcodeSessionId',
+    'agySessionId'
 ] as const
 
 // Hub-owned metadata that must survive sparse CLI metadata replacements.
@@ -95,6 +96,7 @@ const HUB_OWNED_METADATA_FIELDS = [
     'titleSuggestionAutoAttemptedAt',
     'titleSuggestionTurn',
     'promptTitle',
+    'translateInput',
     'forkedFrom',
     'conversationBranch'
 ] as const

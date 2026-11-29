@@ -2,7 +2,8 @@ import chalk from 'chalk'
 import { initializeToken } from '@/ui/tokenInit'
 import { maybeAutoStartServer } from '@/utils/autoStartServer'
 import { authAndSetupMachineIfNeeded } from '@/ui/auth'
-import { DSH_PERMISSION_MODES } from '@hapi/protocol/modes'
+import { getPermissionModesForFlavor } from '@hapi/protocol/modes'
+import type { Flavors, PermissionModeOf } from '@hapi/protocol/types'
 import { parseRemoteAgentCommandOptions } from './agentCommandOptions'
 import type { CommandDefinition } from './types'
 
@@ -11,7 +12,7 @@ export function parseDshCommandOptions(commandArgs: string[]) {
     // (auto-approval decisions), including `--yolo` (which also pins the
     // spawn-time DSH_PERMISSION_MODE sandbox preset).
 
-    const options = parseRemoteAgentCommandOptions(commandArgs, DSH_PERMISSION_MODES, ['remote'])
+    const options = parseRemoteAgentCommandOptions(commandArgs, getPermissionModesForFlavor('dsh') as readonly PermissionModeOf<typeof Flavors.dsh>[], ['remote'])
     if (options.effort) {
         throw new Error('DeepSeek Harness launch-effort is not supported; use --model-reasoning-effort')
     }

@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import { isSessionTaskMessageLocalId } from '@hapi/protocol'
 import { MessagePrimitive, useAuiState, type TextMessagePart } from '@assistant-ui/react'
 import { useHappyChatContext } from '@/components/AssistantChat/context'
@@ -62,6 +62,13 @@ export const HappyUserMessage = memo(function HappyUserMessage() {
         const custom = s.message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
         return custom?.kind === 'system-note'
     })
+    const translatedFrom = useAuiState((s) => (
+        s.message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
+    )?.translatedFrom)
+    const translationFailed = useAuiState((s) => (
+        s.message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
+    )?.translationFailed === true)
+    const [showSentText, setShowSentText] = useState(false)
     const steered = useAuiState(({ message }) => (
         message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
     )?.steered === true)
@@ -163,7 +170,11 @@ export const HappyUserMessage = memo(function HappyUserMessage() {
     const importIndex = ctx.metadata?.conversationBranch && localId?.startsWith('branch-')
         ? text.indexOf(importMarker) : -1
     const importedReference = importIndex >= 0 ? text.slice(0, importIndex) : null
-    const visibleText = importIndex >= 0 ? text.slice(importIndex + importMarker.length) : text
+    const sentText = importIndex >= 0 ? text.slice(importIndex + importMarker.length) : text
+    // Translated prompts show what the user typed by default; the English that
+    // actually reached the agent is one tap away.
+    const isTranslated = typeof translatedFrom === 'string' && importIndex < 0
+    const visibleText = isTranslated && !showSentText ? translatedFrom : sentText
     const hasText = visibleText.length > 0
     const hasAttachments = attachments && attachments.length > 0
     // A prompt a task sent is stored with the task's localId; in the thread it would read as something the user typed.
@@ -192,6 +203,32 @@ export const HappyUserMessage = memo(function HappyUserMessage() {
                 </div>
                 {/* A send that failed says so under the text, with what can be done about it at the end of the line. */}
                 {failedState ? <UserSendLine {...failedState} /> : null}
+                {isTranslated ? (
+                    <button
+                        type="button"
+                        aria-pressed={showSentText}
+                        onClick={() => setShowSentText((value) => !value)}
+                        className="mt-1 inline-flex items-center gap-1 text-[10px] leading-none text-[var(--app-hint)] hover:underline"
+                    >
+                        <span>{t('chat.translated.label')}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{t(showSentText ? 'chat.translated.showOriginal' : 'chat.translated.showSent')}</span>
+                    </button>
+                ) : translationFailed ? (
+                    <span
+                        title={t('chat.translated.failedTitle')}
+                        className="mt-1 inline-flex items-center gap-1 text-[10px] leading-none text-[var(--app-hint)]"
+                    >
+                        {t('chat.translated.failed')}
+                    </span>
+                ) : status === 'sending' && ctx.inputTranslationEnabled && !text.trimStart().startsWith('/') ? (
+                    <span
+                        role="status"
+                        className="mt-1 inline-flex items-center gap-1 text-[10px] leading-none text-[var(--app-hint)]"
+                    >
+                        {t('chat.translated.pending')}
+                    </span>
+                ) : null}
                 {steered ? (
                     <span
                         title={t('queuedMessages.steeredBadgeTitle')}
@@ -203,7 +240,7 @@ export const HappyUserMessage = memo(function HappyUserMessage() {
             </div>
             <MessageActions
                 align="end"
-                copyText={hasText ? text : undefined}
+                copyText={hasText ? (isTranslated ? visibleText : text) : undefined}
                 messageElementId={elementId}
                 onBranch={!historyLocked && ctx.onBranchConversation && !isTranscriptEcho && (localId || sourceMessageId) && invokedAt != null
                     ? () => localId ? ctx.onBranchConversation?.(localId) : ctx.onBranchConversation?.(undefined, sourceMessageId) : undefined}

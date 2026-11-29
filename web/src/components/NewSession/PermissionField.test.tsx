@@ -91,4 +91,24 @@ describe('PermissionField', () => {
         expect(screen.queryByRole('combobox')).toBeNull()
         expect(container.firstChild).not.toBeNull()
     })
+
+    // This fork's flavors.
+    it.each([
+        ['dsh', ['default', 'read-only', 'safe-yolo', 'yolo']],
+        ['hermes', ['default', 'safe-yolo', 'yolo']],
+        ['zcode', ['default', 'read-only', 'safe-yolo', 'yolo']],
+    ] as const)('offers %s its own modes as a native select', (agent, modes) => {
+        renderField({ agent, nativeValue: 'default' })
+        expect(screen.getAllByRole('option').map(option => (option as HTMLOptionElement).value)).toEqual([...modes])
+    })
+
+    it('keeps the YOLO toggle for Berry at creation, as it always has, instead of a mode select', () => {
+        const onToggle = vi.fn()
+        renderField({ agent: 'berry', yoloMode: true, onYoloToggle: onToggle })
+        expect(screen.queryByRole('combobox')).toBeNull()
+        const toggle = screen.getByRole('checkbox') as HTMLInputElement
+        expect(toggle.checked).toBe(true)
+        fireEvent.click(toggle)
+        expect(onToggle).toHaveBeenCalledWith(false)
+    })
 })

@@ -146,6 +146,9 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
     public var piSelectedModel: PiModelReference?
     /// User-message `localId`s with a native fork/rewind point.
     public var conversationHistoryPoints: [String: Bool]?
+    /// Hub-owned toggle: translate the user's prompts to English before
+    /// delivery (`PATCH /api/sessions/:id {translateInput}`). Absent = off.
+    public var translateInput: Bool?
 
     public init(
         path: String,
@@ -179,7 +182,8 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         berrySessionId: String? = nil,
         zcodeSessionId: String? = nil,
         piSelectedModel: PiModelReference? = nil,
-        conversationHistoryPoints: [String: Bool]? = nil
+        conversationHistoryPoints: [String: Bool]? = nil,
+        translateInput: Bool? = nil
     ) {
         self.path = path
         self.host = host
@@ -213,5 +217,6 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         self.zcodeSessionId = zcodeSessionId
         self.piSelectedModel = piSelectedModel
         self.conversationHistoryPoints = conversationHistoryPoints
+        self.translateInput = translateInput
     }
 }

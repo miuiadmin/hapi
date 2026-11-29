@@ -3,7 +3,7 @@ import { PermissionModeSchema } from '@hapi/protocol/schemas'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { RPC_TARGET_MISSING_ERROR_CODE } from '@hapi/protocol/rpcMethods'
-import { PermissionRequestNotFoundError, RpcTargetMissingError, RpcTimeoutError } from '../../sync/rpcGateway'
+import { PermissionRequestNotFoundError, PermissionResponseRejectedError, RpcTargetMissingError, RpcTimeoutError } from '../../sync/rpcGateway'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
@@ -89,6 +89,9 @@ export function createPermissionsRoutes(getSyncEngine: () => SyncEngine | null):
                     code: 'engine_unresponsive'
                 }, 503)
             }
+            if (error instanceof PermissionResponseRejectedError) {
+                return c.json({ error: error.message }, 502)
+            }
             throw error
         }
         return c.json({ ok: true })
@@ -136,6 +139,9 @@ export function createPermissionsRoutes(getSyncEngine: () => SyncEngine | null):
                     error: `Session did not acknowledge the answer within ${Math.round(error.timeoutMs / 1000)}s; it may be unresponsive.`,
                     code: 'engine_unresponsive'
                 }, 503)
+            }
+            if (error instanceof PermissionResponseRejectedError) {
+                return c.json({ error: error.message }, 502)
             }
             throw error
         }

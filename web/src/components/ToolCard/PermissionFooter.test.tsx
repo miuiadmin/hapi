@@ -1,154 +1,170 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { ApiClient } from '@/api/client'
-import type { SessionMetadataSummary } from '@/types/api'
 import type { ChatToolCall } from '@/chat/types'
+import type { SessionMetadataSummary } from '@/types/api'
 
 vi.mock('@/hooks/usePlatform', () => ({
-    usePlatform: () => ({
-        haptic: {
-            notification: vi.fn(),
-            selection: vi.fn()
-        }
-    })
+    usePlatform: () => ({ haptic: { notification: vi.fn(), selection: vi.fn() } })
 }))
-
 vi.mock('@/lib/use-translation', () => ({
     useTranslation: () => ({ t: (key: string) => key })
 }))
 
 import { PermissionFooter } from './PermissionFooter'
 
-function makeMetadata(flavor: string | null): SessionMetadataSummary {
-    return {
-        path: '/tmp/project',
-        host: 'localhost',
-        flavor
-    }
-}
+const DECISION_LABELS = ['tool.yes', 'tool.yesForSession', 'tool.abortLabel']
+const PLAIN_LABELS = ['tool.allow', 'tool.allowForSession', 'tool.deny']
 
-function makeTool(name: string, permissionOverrides: Partial<ChatToolCall['permission']> = {}): ChatToolCall {
+function makeTool(name = 'Bash', input: unknown = { command: 'ls -la' }): ChatToolCall {
     return {
         id: 'tool-1',
         name,
         state: 'pending',
-        input: { command: 'rm -rf /tmp/x' },
+        input,
         createdAt: 1,
         startedAt: null,
         completedAt: null,
         execStartedAt: null,
         execCompletedAt: null,
         description: null,
-        permission: {
-            id: 'permission-1',
-            status: 'pending',
-            ...permissionOverrides
-        }
-    }
+        permission: { id: 'permission-1', status: 'pending' }
+    } as unknown as ChatToolCall
 }
 
-function renderFooter(toolName: string, flavor: string | null, permissionOverrides: Partial<ChatToolCall['permission']> = {}) {
+function renderFooter(options: {
+    flavor?: string | null
+    metadata?: SessionMetadataSummary | null
+    name?: string
+    input?: unknown
+}) {
     const approvePermission = vi.fn().mockResolvedValue(undefined)
     const denyPermission = vi.fn().mockResolvedValue(undefined)
-    render(
+    const metadata = options.metadata === undefined
+        ? ({ path: '/tmp/project', host: 'localhost', flavor: options.flavor } as SessionMetadataSummary)
+        : options.metadata
+    const rendered = render(
         <PermissionFooter
             api={{ approvePermission, denyPermission } as unknown as ApiClient}
             sessionId="session-1"
-            metadata={makeMetadata(flavor)}
-            tool={makeTool(toolName, permissionOverrides)}
+            metadata={metadata}
+            tool={makeTool(options.name, options.input)}
             disabled={false}
             onDone={vi.fn()}
         />
     )
-    return { approvePermission, denyPermission }
+    return { approvePermission, denyPermission, unmount: rendered.unmount }
 }
 
-describe('PermissionFooter dsh one-shot gating', () => {
-    // DSH request_permission offers exactly allow-once/reject-once: no durable
-    // grants exist on its ACP surface, so the footer must never promise them.
-    it.each(['bash', 'edit', 'write', 'apply_patch'])(
-        'shows only one-shot allow/deny for dsh %s cards',
-        (toolName) => {
-            renderFooter(toolName, 'dsh')
-            expect(screen.getByRole('button', { name: 'tool.allow' })).toBeInTheDocument()
-            expect(screen.getByRole('button', { name: 'tool.deny' })).toBeInTheDocument()
-            expect(screen.queryByRole('button', { name: 'tool.allowForSession' })).not.toBeInTheDocument()
-            expect(screen.queryByRole('button', { name: 'tool.allowAll' })).not.toBeInTheDocument()
-        }
-    )
+function buttonLabels(): string[] {
+    return screen.getAllByRole('button').map((button) => button.textContent)
+}
 
-    it('posts a one-shot approve (no durable payload) for dsh', async () => {
-        const { approvePermission } = renderFooter('bash', 'dsh')
-        fireEvent.click(screen.getByRole('button', { name: 'tool.allow' }))
-        await waitFor(() => {
+describe('PermissionFooter', () => {
+    describe('buttons by session flavor', () => {
+        it.each(['codex', 'copilot', 'cursor', 'gemini', 'grok', 'kimi', 'opencode'])(
+            '%s offers yes / yes-for-session / abort',
+            (flavor) => {
+                renderFooter({ flavor })
+                expect(buttonLabels()).toEqual(DECISION_LABELS)
+            }
+        )
+
+        it.each(['claude', 'agy', 'hermes', 'berry', 'zcode', 'pi', 'unknown-flavor'])(
+            '%s offers allow / allow-for-session / deny on a Bash request',
+            (flavor) => {
+                renderFooter({ flavor })
+                expect(buttonLabels()).toEqual(PLAIN_LABELS)
+            }
+        )
+
+        // This fork: DSH request_permission is one-shot (allow-once / reject-once), so a grant "for
+        // the session" is never offered for it — see PermissionFooter.fork.test.tsx.
+        it('dsh offers allow / deny only on a Bash request', () => {
+            renderFooter({ flavor: 'dsh' })
+            expect(buttonLabels()).toEqual(['tool.allow', 'tool.deny'])
+        })
+
+        it('offers allow / allow-for-session / deny when session metadata is missing', () => {
+            renderFooter({ metadata: null })
+            expect(buttonLabels()).toEqual(PLAIN_LABELS)
+        })
+
+        it('offers allow-all-edits to claude on an edit tool, in place of allow-for-session', () => {
+            renderFooter({ flavor: 'claude', name: 'Edit', input: { file_path: 'a.ts' } })
+            expect(buttonLabels()).toEqual(['tool.allow', 'tool.allowAll', 'tool.deny'])
+        })
+
+        it.each(['codex', 'agy', 'pi'])('does not offer allow-all-edits to %s on an edit tool', (flavor) => {
+            renderFooter({ flavor, name: 'Edit', input: { file_path: 'a.ts' } })
+            expect(buttonLabels()).not.toContain('tool.allowAll')
+        })
+    })
+
+    describe('buttons by tool name prefix', () => {
+        const prefixedTools = ['CodexSearch', 'GeminiAsk', 'OpenCodeRead', 'CopilotChat', 'CursorList']
+        const flavors = ['claude', 'agy', 'dsh', 'pi', 'unknown-flavor', null]
+
+        it.each(flavors.flatMap((flavor) => prefixedTools.map((tool) => [flavor, tool] as const)))(
+            'a %s session offers decision buttons for the %s tool',
+            (flavor, tool) => {
+                renderFooter({ metadata: flavor === null ? null : undefined, flavor: flavor ?? undefined, name: tool })
+                expect(buttonLabels()).toEqual(DECISION_LABELS)
+            }
+        )
+
+        it.each([
+            ['tool.yes', 'approve', { decision: 'approved' }],
+            ['tool.yesForSession', 'approve', { decision: 'approved_for_session' }],
+            ['tool.abortLabel', 'deny', { decision: 'abort' }]
+        ] as const)('a claude session answering a prefixed tool with %s sends %j via %s', (label, call, body) => {
+            const { approvePermission, denyPermission } = renderFooter({ flavor: 'claude', name: 'CodexSearch' })
+            fireEvent.click(screen.getByRole('button', { name: label }))
+            const sent = call === 'approve' ? approvePermission : denyPermission
+            const other = call === 'approve' ? denyPermission : approvePermission
+            expect(sent).toHaveBeenCalledWith('session-1', 'permission-1', body)
+            expect(other).not.toHaveBeenCalled()
+        })
+    })
+
+    describe('replies', () => {
+        it.each([
+            ['tool.yes', { decision: 'approved' }],
+            ['tool.yesForSession', { decision: 'approved_for_session' }]
+        ])('a decision-style %s sends %j', (label, body) => {
+            const { approvePermission } = renderFooter({ flavor: 'codex' })
+            fireEvent.click(screen.getByRole('button', { name: label }))
+            expect(approvePermission).toHaveBeenCalledWith('session-1', 'permission-1', body)
+        })
+
+        it('a decision-style abort denies with {decision: abort}', () => {
+            const { denyPermission } = renderFooter({ flavor: 'codex' })
+            fireEvent.click(screen.getByRole('button', { name: 'tool.abortLabel' }))
+            expect(denyPermission).toHaveBeenCalledWith('session-1', 'permission-1', { decision: 'abort' })
+        })
+
+        it('claude allow sends a plain approval', () => {
+            const { approvePermission } = renderFooter({ flavor: 'claude' })
+            fireEvent.click(screen.getByRole('button', { name: 'tool.allow' }))
             expect(approvePermission).toHaveBeenCalledWith('session-1', 'permission-1')
         })
-    })
 
-    it('keeps the for-session grant for claude sessions (regression guard)', () => {
-        renderFooter('Bash', 'claude')
-        expect(screen.getByRole('button', { name: 'tool.allowForSession' })).toBeInTheDocument()
-    })
-
-    it('keeps the codex yes/for-session/abort row for codex sessions (regression guard)', () => {
-        renderFooter('CodexBash', 'codex')
-        expect(screen.getByRole('button', { name: 'tool.yes' })).toBeInTheDocument()
-        expect(screen.getByRole('button', { name: 'tool.yesForSession' })).toBeInTheDocument()
-        expect(screen.queryByRole('button', { name: 'tool.allowForSession' })).not.toBeInTheDocument()
-    })
-
-    it('still offers allow-all-edits for claude edit tools', () => {
-        renderFooter('Edit', 'claude')
-        expect(screen.getByRole('button', { name: 'tool.allowAll' })).toBeInTheDocument()
-    })
-})
-
-describe('PermissionFooter one-shot gating by offered options', () => {
-    // hermes edit-approval and model-confirm cards offer allow_once + deny
-    // only (no allow_always kind): the agent cannot express a durable grant,
-    // so the footer must not promise one. The gate generalizes the dsh
-    // flavor special case to any card whose option list is known.
-    const HERMES_ONE_SHOT_OPTIONS = [
-        { optionId: 'allow_once', name: 'Allow edit', kind: 'allow_once' },
-        { optionId: 'deny', name: 'Deny', kind: 'reject_once' }
-    ]
-
-    it('hides Allow for session on a hermes one-shot card (no allow_always option)', () => {
-        renderFooter('Approve edit: /repo/src/config.ts', 'hermes', { options: HERMES_ONE_SHOT_OPTIONS })
-        expect(screen.getByRole('button', { name: 'tool.allow' })).toBeInTheDocument()
-        expect(screen.getByRole('button', { name: 'tool.deny' })).toBeInTheDocument()
-        expect(screen.queryByRole('button', { name: 'tool.allowForSession' })).not.toBeInTheDocument()
-        expect(screen.queryByRole('button', { name: 'tool.allowAll' })).not.toBeInTheDocument()
-    })
-
-    it('keeps Allow for session when the card offers an allow_always option', () => {
-        renderFooter('Deploy script: ./scripts/release.sh', 'hermes', {
-            options: [
-                { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
-                { optionId: 'allow_session', name: 'Allow for session', kind: 'allow_always' },
-                { optionId: 'deny', name: 'Deny', kind: 'reject_once' }
-            ]
+        it('claude allow-for-session sends the Bash command as an allowTools entry', () => {
+            const { approvePermission } = renderFooter({ flavor: 'claude' })
+            fireEvent.click(screen.getByRole('button', { name: 'tool.allowForSession' }))
+            expect(approvePermission).toHaveBeenCalledWith('session-1', 'permission-1', { allowTools: ['Bash(ls -la)'] })
         })
-        expect(screen.getByRole('button', { name: 'tool.allowForSession' })).toBeInTheDocument()
-    })
 
-    it('keeps the flavor fallback when the option list is unknown', () => {
-        // Legacy/claude cards carry no option list: the pre-existing gates
-        // (hidden for dsh, shown otherwise) still apply.
-        renderFooter('Bash', 'hermes')
-        expect(screen.getByRole('button', { name: 'tool.allowForSession' })).toBeInTheDocument()
-    })
+        it('claude allow-all-edits sends acceptEdits', () => {
+            const { approvePermission } = renderFooter({ flavor: 'claude', name: 'Edit', input: { file_path: 'a.ts' } })
+            fireEvent.click(screen.getByRole('button', { name: 'tool.allowAll' }))
+            expect(approvePermission).toHaveBeenCalledWith('session-1', 'permission-1', 'acceptEdits')
+        })
 
-    it('keeps the dsh flavor fallback for an empty option list', () => {
-        renderFooter('bash', 'dsh', { options: [] })
-        expect(screen.queryByRole('button', { name: 'tool.allowForSession' })).not.toBeInTheDocument()
-    })
-
-    it('posts a plain deny for a one-shot card (mapped to its deny option id bridge-side)', async () => {
-        const { denyPermission } = renderFooter('Approve edit: /repo/.env', 'hermes', { options: HERMES_ONE_SHOT_OPTIONS })
-        fireEvent.click(screen.getByRole('button', { name: 'tool.deny' }))
-        await waitFor(() => {
-            expect(denyPermission).toHaveBeenCalledWith('session-1', 'permission-1')
+        it('a generic-style allow-for-session sends the session decision', () => {
+            const { approvePermission } = renderFooter({ flavor: 'agy' })
+            fireEvent.click(screen.getByRole('button', { name: 'tool.allowForSession' }))
+            expect(approvePermission).toHaveBeenCalledWith('session-1', 'permission-1', { decision: 'approved_for_session' })
         })
     })
 })

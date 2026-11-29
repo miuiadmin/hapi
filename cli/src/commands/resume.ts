@@ -2,32 +2,23 @@ import chalk from 'chalk'
 import { existsSync } from 'node:fs'
 import type { LocalResumeTarget, ResumableSession } from '@hapi/protocol'
 import type {
-    AgyPermissionMode,
-    ClaudePermissionMode,
-    CodexPermissionMode,
-    CursorPermissionMode,
-    DshPermissionMode,
-    GrokPermissionMode,
-    HermesPermissionMode,
-    BerryPermissionMode,
-    ZcodePermissionMode,
-    KimiPermissionMode,
-    CopilotPermissionMode,
-    OpencodePermissionMode
+    PermissionModeOf,
+    Flavors
 } from '@hapi/protocol/types'
 import { ApiClient } from '@/api/api'
 import type { ReasoningEffort } from '@/codex/appServerTypes'
 import { authAndSetupMachineIfNeeded } from '@/ui/auth'
 import { initializeToken } from '@/ui/tokenInit'
 import { maybeAutoStartServer } from '@/utils/autoStartServer'
+import { getResumeSessionName } from '@/ui/ink/resumeSessionPickerState'
 import type { CommandDefinition } from './types'
 
 function formatSessionLine(session: ResumableSession, index: number): string {
-    const name = session.name ?? session.summary ?? session.sessionId
+    const name = getResumeSessionName(session)
     const state = session.active
         ? session.controlledByUser ? 'local' : 'remote'
         : 'inactive'
-    return `${index + 1}. ${session.flavor.padEnd(8)} ${state.padEnd(8)} ${name}  ${session.directory}`
+    return `${index + 1}. ${session.flavor.padEnd(8)} ${state.padEnd(8)} ${name}  ${session.directory}  ${session.sessionId}`
 }
 
 export async function selectResumableSession(sessions: ResumableSession[]): Promise<string> {
@@ -84,7 +75,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as ClaudePermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.claude> | undefined,
             startingMode: 'local',
             model: target.model ?? undefined,
             effort: target.effort ?? undefined
@@ -99,7 +90,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as CodexPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.codex> | undefined,
             model: target.model ?? undefined,
             modelReasoningEffort: (target.modelReasoningEffort ?? undefined) as ReasoningEffort | undefined,
             collaborationMode: target.collaborationMode
@@ -118,7 +109,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as HermesPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.hermes> | undefined,
             startingMode: 'remote'
         })
         return
@@ -131,7 +122,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as BerryPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.berry> | undefined,
             startingMode: 'remote',
             // Mirror the dsh branch: the stored model re-flows as the
             // spawn-time BERRY_AGENT_MODEL lever (berry reads it only at
@@ -156,7 +147,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as ZcodePermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.zcode> | undefined,
             startingMode: 'remote',
             model: target.model ?? undefined
         })
@@ -170,7 +161,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as OpencodePermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.opencode> | undefined,
             startingMode: 'local',
             model: target.model ?? undefined
         })
@@ -184,7 +175,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as GrokPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.grok> | undefined,
             startingMode: 'local',
             model: target.model ?? undefined,
             effort: target.effort ?? undefined
@@ -199,7 +190,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as KimiPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.kimi> | undefined,
             startingMode: 'local',
             model: target.model ?? undefined,
             effort: target.effort ?? undefined
@@ -214,7 +205,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as AgyPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.agy> | undefined,
             startingMode: 'remote',
             model: target.model ?? undefined,
             effort: target.effort ?? undefined,
@@ -229,7 +220,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as CopilotPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.copilot> | undefined,
             startingMode: 'local',
             model: target.model ?? undefined,
             effort: target.effort ?? undefined,
@@ -264,7 +255,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
             workingDirectory: base.workingDirectory,
             resumeSessionId: base.resumeSessionId,
             startedBy: base.startedBy,
-            permissionMode: base.permissionMode as DshPermissionMode | undefined,
+            permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.dsh> | undefined,
             model: target.model ?? undefined,
             // Seed the stored reasoning effort like the web reopen path does
             // (the launcher adopts the agent's live level when none is stored).
@@ -279,7 +270,7 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
         workingDirectory: base.workingDirectory,
         resumeSessionId: base.resumeSessionId,
         startedBy: base.startedBy,
-        permissionMode: base.permissionMode as CursorPermissionMode | undefined,
+        permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.cursor> | undefined,
         model: target.model ?? undefined
     })
 }

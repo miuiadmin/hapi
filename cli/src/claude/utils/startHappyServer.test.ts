@@ -134,6 +134,7 @@ describe('startHappyServer skill_lookup', () => {
             'list_peers',
             'ping_peer',
             'session_job',
+            'session_waiting',
             'spawn_peer',
         ])
     })
@@ -260,8 +261,11 @@ describe('startHappyServer skill_lookup', () => {
             const mcp = await connect(false)
             const tools = await mcp.listTools()
             const tool = tools.tools.find((entry) => entry.name === 'ping_peer')
-            expect(tool?.inputSchema.properties?.deliveryMode).toMatchObject({ enum: ['auto', 'queue', 'steer'] })
-            expect(tool?.description).toContain('auto (default)')
+            expect(tool?.inputSchema.properties?.deliveryMode).toMatchObject({
+                enum: ['auto', 'queue', 'steer'],
+                description: expect.stringContaining('auto (default)')
+            })
+            expect(tool?.description).not.toContain('auto (default)')
             const result = await mcp.callTool({
                 name: 'ping_peer',
                 arguments: { sessionIdPrefix: 'peer-id', message: 'hello', ...(deliveryMode ? { deliveryMode } : {}) }
@@ -490,6 +494,7 @@ describe('startHappyServer skill_lookup', () => {
             'inspect_peer',
             'spawn_peer',
             'session_job',
+            'session_waiting',
         ])
         expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
             'display_image',
@@ -499,6 +504,7 @@ describe('startHappyServer skill_lookup', () => {
             'list_peers',
             'ping_peer',
             'session_job',
+            'session_waiting',
             'spawn_peer',
         ])
     })
@@ -883,12 +889,14 @@ describe('toClaudeAllowedHapiMcpTools', () => {
             'inspect_peer',
             'spawn_peer',
             'session_job',
+            'session_waiting',
             'skill_lookup'
         ])).toEqual([
             'mcp__hapi__change_title',
             'mcp__hapi__display_image',
             'mcp__hapi__list_peers',
             'mcp__hapi__session_job',
+            'mcp__hapi__session_waiting',
             'mcp__hapi__skill_lookup'
         ])
         expect(toClaudeAllowedHapiMcpTools(['display_video'])).not.toContain('mcp__hapi__display_video')
@@ -1003,6 +1011,7 @@ describe('startHappyServer peer tools kill switch', () => {
             'display_video',
             'display_media',
             'session_job',
+            'session_waiting',
         ])
         const tools = await client!.listTools()
         const names = tools.tools.map((tool) => tool.name)
@@ -1015,6 +1024,7 @@ describe('startHappyServer peer tools kill switch', () => {
             'display_video',
             'display_media',
             'session_job',
+            'session_waiting',
         ]))
     })
 
@@ -1022,7 +1032,7 @@ describe('startHappyServer peer tools kill switch', () => {
         delete process.env.HAPI_DISABLE_PEER_TOOLS
         applyHubPeerToolsDisabled(true)
         const { toolNames } = await startServer()
-        expect(toolNames).toEqual(['change_title', 'link_pr', 'display_image', 'display_video', 'display_media', 'session_job'])
+        expect(toolNames).toEqual(['change_title', 'link_pr', 'display_image', 'display_video', 'display_media', 'session_job', 'session_waiting'])
         const tools = await client!.listTools()
         const names = tools.tools.map((tool) => tool.name)
         expect(names).not.toContain('list_peers')

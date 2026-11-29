@@ -51,6 +51,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
@@ -72,6 +73,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
@@ -85,6 +87,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
@@ -108,6 +111,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
@@ -130,6 +134,7 @@ describe('GET/PUT /api/hub-settings', () => {
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
             telemetryLevel: 0,
+            translateInputByDefault: false,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
         })
@@ -143,6 +148,7 @@ describe('GET/PUT /api/hub-settings', () => {
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
             telemetryLevel: 0,
+            translateInputByDefault: false,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
         })
@@ -161,6 +167,7 @@ describe('GET/PUT /api/hub-settings', () => {
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
             telemetryLevel: 0,
+            translateInputByDefault: false,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
         })
@@ -252,6 +259,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: true,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
@@ -279,6 +287,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: {
@@ -325,6 +334,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: {
@@ -403,6 +413,7 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
@@ -435,6 +446,7 @@ describe('GET/PUT /api/hub-settings', () => {
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
             telemetryLevel: 0,
+            translateInputByDefault: false,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
         })
@@ -448,6 +460,7 @@ describe('GET/PUT /api/hub-settings', () => {
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
             telemetryLevel: 0,
+            translateInputByDefault: false,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
         })
@@ -490,10 +503,48 @@ describe('GET/PUT /api/hub-settings', () => {
             disablePeerTools: false,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: true,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: stockPeerSpawnDefaults
         })
+    })
+
+    it('persists the translation default for the owner', async () => {
+        const { app } = await createApp()
+        const put = await app.request('/api/hub-settings', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ translateInputByDefault: true })
+        })
+        expect(put.status).toBe(200)
+        expect(((await put.json()) as { translateInputByDefault: boolean }).translateInputByDefault).toBe(true)
+        const get = await app.request('/api/hub-settings')
+        expect(((await get.json()) as { translateInputByDefault: boolean }).translateInputByDefault).toBe(true)
+    })
+
+    it('refuses to turn the translation default on without a provider', async () => {
+        const dataDir = await mkdtemp(join(tmpdir(), 'hapi-hub-settings-'))
+        directories.push(dataDir)
+        const app = new Hono<WebAppEnv>()
+        app.use('*', async (c, next) => {
+            c.set('namespace', 'default')
+            await next()
+        })
+        const engine = { isInputTranslationAvailable: () => false }
+        app.route('/api', createHubSettingsRoutes(dataDir, () => engine as never))
+        const on = await app.request('/api/hub-settings', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ translateInputByDefault: true })
+        })
+        expect(on.status).toBe(400)
+        const off = await app.request('/api/hub-settings', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ translateInputByDefault: false })
+        })
+        expect(off.status).toBe(200)
     })
 
     it('opts into developer mode via a single-field telemetryLevel patch', async () => {

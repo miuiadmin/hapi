@@ -4,31 +4,21 @@ import { isPeerToolsDisabled } from "@/modules/common/peerTools";
 import { shouldIncludeCoAuthoredBy } from "./claudeSettings";
 import { withSessionJobInstruction } from "@/modules/common/sessionJobInstruction";
 import { withSessionSummaryInstruction } from "@/modules/common/sessionSummaryInstruction";
-import { buildPerTurnTitleParagraph, isAutoTitlePerTurnEnabled } from "@/modules/common/titleInstruction";
+import { buildTitleSteer } from "@/modules/common/titleInstruction";
 
 /**
  * Stock (per-turn mode off) title steer, kept verbatim so off-mode prompts
  * stay byte-identical to the pre-toggle constant.
  */
-const TITLE_SPARING_LINE =
-    'Use the title tool sparingly. For a new chat, call the tool "mcp__hapi__change_title" once after the user\'s initial request is clear, and set a concise task title. Do not rename the chat for routine progress, substeps, implementation details, or a slightly better wording. Rename only when the user\'s primary objective changes substantially and the existing title would be misleading.';
-
 /**
- * Base system prompt shared across all configurations. The peer steer is
- * resolved at call time so the hub toggle applied at session bootstrap
- * (after module import) is honored.
+ * Base system prompt shared across all configurations. The pointer to the title tool and the peer steer are
+ * resolved at call time so the hub toggles applied at session bootstrap (after module import) are honored.
  */
 function buildBaseSystemPrompt(env: NodeJS.ProcessEnv): string {
-    const titleSteer = isAutoTitlePerTurnEnabled(env)
-        ? buildPerTurnTitleParagraph('mcp__hapi__change_title')
-        : TITLE_SPARING_LINE;
     return trimIdent(`
-    ${titleSteer}
+    ${buildTitleSteer('mcp__hapi__change_title', env)}
     ${isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
         inspectTool: 'mcp__hapi__inspect_peer',
-        pingTool: 'mcp__hapi__ping_peer',
-        listPeersTool: 'mcp__hapi__list_peers',
-        spawnTool: 'mcp__hapi__spawn_peer',
     })}
 `);
 }

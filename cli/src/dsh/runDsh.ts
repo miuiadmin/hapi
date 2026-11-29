@@ -8,7 +8,7 @@ import { bootstrapExistingSession, bootstrapSession } from '@/agent/sessionFacto
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
 import type { AgentState, SessionPermissionMode } from '@/api/types'
-import type { DshPermissionMode } from '@hapi/protocol/types'
+import type { Flavors, PermissionModeOf } from '@hapi/protocol/types'
 
 import { DshRemoteLauncher } from './dshRemoteLauncher'
 import { DshSession } from './session'
@@ -34,7 +34,7 @@ export async function runDsh(opts: {
     /** Spawn-time permission mode — pinned into the child env as
      * DSH_PERMISSION_MODE (read-only / danger-full-access); dsh reads it only
      * at spawn and has no runtime mode RPC. */
-    permissionMode?: DshPermissionMode
+    permissionMode?: PermissionModeOf<typeof Flavors.dsh>
     workingDirectory?: string
 } = {}): Promise<void> {
     const workingDirectory = opts.workingDirectory ?? getInvokedCwd()

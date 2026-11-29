@@ -1,5 +1,5 @@
-import { useEffect, useRef, type RefObject } from 'react'
-import { followSessionTail, getSessionManualUnreadAt, markSessionSeen } from '@/lib/sessionLastSeen'
+import { useCallback, useEffect, useRef, type RefObject } from 'react'
+import { followSessionTail, getSessionManualUnreadAt, markRenderedSessionSeen, markSessionSeen, pendingUnreadId } from '@/lib/sessionLastSeen'
 import { useDocumentVisibility } from './useDocumentVisibility'
 
 /** Dwelling on an open session this long counts as having read it even if the
@@ -7,83 +7,104 @@ import { useDocumentVisibility } from './useDocumentVisibility'
  * fractional mobile scroll offsets). Purely a floor for the fast path. */
 const SEEN_DWELL_MS = 1_000
 
+function tailIsVisible(viewport: HTMLElement, messages: HTMLElement): boolean {
+    if (document.visibilityState !== 'visible' || viewport.clientHeight <= 0) return false
+    if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 2) return true
+    // The transcript can be fully visible before the trailing layout padding is.
+    const tail = messages.getBoundingClientRect()
+    const view = viewport.getBoundingClientRect()
+    return tail.height > 0 && tail.bottom > view.top && tail.bottom <= view.bottom
+}
+
 /** Called by the rendered transcript, never by list selection or SSE metadata. */
 export function useSelectedSessionSeen(
     sessionId: string | null,
     renderedRevision: number | undefined,
     stateVersion: number | undefined,
     viewportRef: RefObject<HTMLElement | null>,
-    contentRef: RefObject<HTMLElement | null>
-): void {
+    messagesRef: RefObject<HTMLElement | null>
+): () => void {
     const visible = useDocumentVisibility()
-    const version = useRef(stateVersion)
-    version.current = stateVersion
-    const latestRevision = useRef(renderedRevision)
-    latestRevision.current = renderedRevision
-    const followsTail = visible && renderedRevision !== undefined
-    // Suppress transient unread dots only while the user is actually at the tail.
+    const enabled = visible && renderedRevision !== undefined
+    const latest = useRef({ renderedRevision, stateVersion })
+    const schedule = useRef<() => void>(undefined)
     useEffect(() => {
-        if (!followsTail || !sessionId) return
+        const changed = latest.current.renderedRevision !== renderedRevision
+        latest.current = { renderedRevision, stateVersion }
+        // A read-state SSE update alone is not a new viewing action.
+        if (changed) schedule.current?.()
+    }, [renderedRevision, stateVersion])
+
+    useEffect(() => {
         const viewport = viewportRef.current
-        if (!viewport) return
+        const messages = messagesRef.current
+        if (!enabled || !sessionId || !viewport || !messages) return
         let stopFollowing: (() => void) | undefined
-        const update = () => {
-            const atTail = viewport.clientHeight > 0
-                && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 2
-            if (atTail && !stopFollowing) stopFollowing = followSessionTail(sessionId)
-            else if (!atTail && stopFollowing) { stopFollowing(); stopFollowing = undefined }
+        type Receipt = { revision: number; version: number | undefined; localUnread: string | undefined }
+        let scheduledRevision: number | undefined
+        let ready: Receipt | undefined
+        const frames = new Set<number>()
+        const nextFrame = (callback: () => void) => {
+            const frame = requestAnimationFrame(() => { frames.delete(frame); callback() })
+            frames.add(frame)
         }
+        const update = () => {
+            if (!tailIsVisible(viewport, messages)) {
+                stopFollowing?.()
+                stopFollowing = undefined
+                return
+            }
+            stopFollowing ??= followSessionTail(sessionId)
+            const revision = latest.current.renderedRevision
+            if (revision === undefined) return
+            if (ready) {
+                const receipt = ready
+                ready = undefined
+                markRenderedSessionSeen(sessionId, receipt.revision, receipt.version, receipt.localUnread)
+            }
+            if (scheduledRevision === revision) return
+            scheduledRevision = revision
+            const receipt = { revision, version: latest.current.stateVersion, localUnread: pendingUnreadId(sessionId) }
+            // Each rendered revision matures after its own two frames. Layout
+            // events never restart that wait or serialize successive revisions.
+            nextFrame(() => nextFrame(() => {
+                if (!ready || receipt.revision > ready.revision) ready = receipt
+                update()
+            }))
+        }
+        schedule.current = update
+        const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update)
+        resize?.observe(viewport)
+        resize?.observe(messages)
+        const mutations = new MutationObserver(update)
+        mutations.observe(messages, { subtree: true, childList: true, characterData: true })
         viewport.addEventListener('scroll', update, { passive: true })
         update()
-        return () => { viewport.removeEventListener('scroll', update); stopFollowing?.() }
-    }, [followsTail, sessionId, viewportRef])
-    useEffect(() => {
-        if (!visible || !sessionId || renderedRevision === undefined) return
-        const viewport = viewportRef.current
-        const content = contentRef.current
-        if (!viewport || !content) return
-        let frame = 0
-        let acknowledged = false
-        const check = () => {
-            cancelAnimationFrame(frame)
-            // The chat runtime publishes rows in an effect. Wait for its DOM
-            // and the subsequent layout/scroll correction before acknowledging.
-            frame = requestAnimationFrame(() => {
-                frame = requestAnimationFrame(() => {
-                    if (acknowledged || viewport.clientHeight <= 0) return
-                    if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 2) return
-                    acknowledged = true
-                    markSessionSeen(sessionId, renderedRevision, version.current)
-                })
-            })
-        }
-        const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(check)
-        const mutations = new MutationObserver(check)
-        resize?.observe(content)
-        mutations.observe(content, { subtree: true, childList: true, characterData: true })
-        viewport.addEventListener('scroll', check, { passive: true })
-        check()
         return () => {
-            cancelAnimationFrame(frame)
+            schedule.current = undefined
+            for (const frame of frames) cancelAnimationFrame(frame)
             resize?.disconnect()
             mutations.disconnect()
-            viewport.removeEventListener('scroll', check)
+            viewport.removeEventListener('scroll', update)
+            stopFollowing?.()
         }
-        // A read-state SSE update alone is not a new viewing action.
-    }, [visible, sessionId, renderedRevision, viewportRef, contentRef])
+    }, [enabled, sessionId, viewportRef, messagesRef])
     // Dwell fallback: staying on an open session means the user read it, even
     // when the at-tail acknowledgement never settles (cold history fetch over
     // a slow link, a fractional scroll offset never reaching the 2px epsilon).
     // Reading the latest rendered revision clears the content-unread bolding
     // the list shows; a manual unread mark is a deliberate flag and survives.
     useEffect(() => {
-        if (!visible || !sessionId) return
+        if (!enabled || !sessionId) return
         const timer = window.setTimeout(() => {
-            const revision = latestRevision.current
+            const revision = latest.current.renderedRevision
             if (revision === undefined) return
             if (getSessionManualUnreadAt(sessionId) !== null) return
-            markSessionSeen(sessionId, revision, version.current)
+            markSessionSeen(sessionId, revision, latest.current.stateVersion)
         }, SEEN_DWELL_MS)
         return () => window.clearTimeout(timer)
-    }, [visible, sessionId])
+    }, [enabled, sessionId])
+    // Called immediately after an instant pin, even if the browser coalesces
+    // its scroll event with the next streaming layout change.
+    return useCallback(() => schedule.current?.(), [])
 }

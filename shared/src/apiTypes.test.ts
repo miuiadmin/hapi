@@ -229,6 +229,7 @@ describe('disablePeerTools hub setting wire shapes', () => {
             disablePeerTools: true,
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
+            translateInputByDefault: false,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: { agent: 'cursor', permissionMode: 'default', models: {} }

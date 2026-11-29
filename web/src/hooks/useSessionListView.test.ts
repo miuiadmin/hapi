@@ -1,7 +1,6 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { readSessionListView, updateSessionListView, useSessionListView } from './useSessionListView'
-import { useShowActiveSessionsOnly } from './useShowActiveSessionsOnly'
 
 afterEach(() => {
     localStorage.clear()
@@ -43,14 +42,6 @@ describe('useSessionListView', () => {
         expect(localStorage.length).toBe(0)
     })
 
-    it('keeps the settings switch and the list menu in sync', () => {
-        const list = renderHook(() => useSessionListView())
-        const settings = renderHook(() => useShowActiveSessionsOnly())
-        act(() => settings.result.current.setShowActiveSessionsOnly(true))
-        expect(list.result.current.view.status).toBe('active')
-        act(() => list.result.current.setView({ status: 'archived' }))
-        expect(settings.result.current.showActiveSessionsOnly).toBe(false)
-    })
 
     it('persists compact rows and presence badge, storing defaults as absent keys', () => {
         updateSessionListView({ compactRows: true, showPresenceBadge: false, eagerLoading: false, baselineMode: false })

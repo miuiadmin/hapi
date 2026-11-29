@@ -23,9 +23,6 @@ function buildOpencodeTitleInstruction(env: NodeJS.ProcessEnv): string {
     ${buildHapiMcpBridgePrompt(env)}
     ${isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
         inspectTool: 'hapi_inspect_peer',
-        pingTool: 'hapi_ping_peer',
-        listPeersTool: 'hapi_list_peers',
-        spawnTool: 'hapi_spawn_peer',
     })}
     ${SKILL_LOOKUP_INSTRUCTION}
 `);
@@ -36,17 +33,15 @@ export function getTitleInstruction(env: NodeJS.ProcessEnv = process.env): strin
 }
 
 /**
- * Tool instructions for native ACP sessions. Title updates come from ACP, so
- * advertise only the MCP tools that remain available to the model. The peer
- * steer is resolved at call time (hub toggle / env).
+ * Instruction prepended to native ACP session prompts. change_title rides the
+ * same MCP bridge; manual titles take precedence over native ACP title sync.
+ * The peer steer is resolved at call time (hub toggle / env).
  */
 function buildOpencodeNativeToolInstruction(env: NodeJS.ProcessEnv): string {
     return trimIdent(`
+    ${buildHapiMcpBridgePrompt(env)}
     ${isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
         inspectTool: 'hapi_inspect_peer',
-        pingTool: 'hapi_ping_peer',
-        listPeersTool: 'hapi_list_peers',
-        spawnTool: 'hapi_spawn_peer',
     })}
     ${SKILL_LOOKUP_INSTRUCTION}
 `);

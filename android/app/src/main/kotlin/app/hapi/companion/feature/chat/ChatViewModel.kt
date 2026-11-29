@@ -177,6 +177,8 @@ data class ChatHeaderUi(
      * detail hides the entry (the panel itself re-checks and shows a reason).
      */
     val agentPty: Boolean = false,
+    /** Hub-owned `metadata.translateInput` from the detail (the list summary does not carry it). */
+    val translateInput: Boolean = false,
 )
 
 /**
@@ -411,6 +413,7 @@ sealed interface ChatNotice {
 
     /** Rewind 500 `hydrateFailed` — the session's history diverged; outcome unknown. */
     data object RewindDiverged : ChatNotice
+    data class TranslateInputFailed(val detail: String?) : ChatNotice
 }
 
 /**
@@ -869,6 +872,20 @@ class ChatViewModel(
 
     private val skillFetch = MutableStateFlow<SkillFetch>(SkillFetch.Idle)
     private val sessionOpPending = MutableStateFlow(false)
+    private val translateTogglePending = AtomicBoolean(false)
+    private var featuresRequested = false
+    private val mutableInputTranslationAvailable = MutableStateFlow(false)
+
+    /**
+     * `GET /api/features` `inputTranslation.available` — the hub has a
+     * translation provider. With [ChatHeaderUi.translateInput] it gates the
+     * menu toggle (web: `available || metadata.translateInput === true`, so a
+     * session left on can still be switched off).
+     */
+    val inputTranslationAvailable: StateFlow<Boolean> = mutableInputTranslationAvailable.asStateFlow()
+
+    /** Hub-wide `translateInputByDefault`; sessions without an explicit choice follow it. */
+    private val translateInputByDefault = MutableStateFlow(false)
 
     /**
      * Send-failure reopen card (slice 6d): a send failed because the session
@@ -904,6 +921,7 @@ class ChatViewModel(
         val cursorChatOnDisk: Boolean?,
         val historyActionPending: Boolean,
         val headerMetadata: SessionHeaderMetadata,
+        val translateInputByDefault: Boolean,
     )
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -920,6 +938,7 @@ class ChatViewModel(
                 cursorChatStoreProbe,
                 historyActionPending,
                 headerMetadata,
+                translateInputByDefault,
             ) { values: Array<Any?> -> pipelineInputs(values) }
         }
         // The web samples pipeline runs through React batching; here: emit the
@@ -1218,6 +1237,10 @@ class ChatViewModel(
             launch(workerContext) {
                 restoreDraft()
                 mutableDraftsRestored.value = true
+            }
+            if (!featuresRequested) {
+                featuresRequested = true
+                launch(workerContext) { loadFeatures() }
             }
             withContext(workerContext) { loadDetail() }
             launch(workerContext) { observeAttachmentDrafts() }
@@ -2203,6 +2226,56 @@ class ChatViewModel(
                 throw cancellation
             } catch (error: Exception) {
                 _events.tryEmit(ChatEvent.Notice(ChatNotice.RenameFailed(error.message)))
+            }
+        }
+    }
+
+    /** Explicit hub-owned `metadata.translateInput` wins; absent ⇒ the hub default (web parity). */
+    private fun effectiveTranslateInput(explicit: Boolean?, hubDefault: Boolean): Boolean = explicit ?: hubDefault
+
+    /** Best-effort feature discovery; a failure (or an older hub) leaves the toggle hidden. */
+    private suspend fun loadFeatures() {
+        try {
+            val available = api.getFeatures().inputTranslationAvailable
+            mutableInputTranslationAvailable.value = available
+            // Sessions without an explicit choice follow the hub default.
+            if (available) translateInputByDefault.value = api.getPublicHubSettings().translateInputByDefault
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // Hidden unless the session already has translation on.
+        }
+    }
+
+    /**
+     * Flips hub-owned `metadata.translateInput` (`PATCH /sessions/:id`). On
+     * success the cached detail is updated locally, then refetched (web
+     * invalidates the session query); the session-updated SSE carries the
+     * same truth. Failures (e.g. 400 without a provider) surface as
+     * [ChatNotice.TranslateInputFailed].
+     */
+    fun toggleTranslateInput() {
+        if (!translateTogglePending.compareAndSet(false, true)) return
+        val enabled = !effectiveTranslateInput(currentDetail()?.metadata?.translateInput, translateInputByDefault.value)
+        scope.launch {
+            try {
+                api.setSessionTranslateInput(sessionId, enabled)
+                sessionStore.updateDetailLocal(sessionId) { detail ->
+                    detail.metadata?.let { detail.copy(metadata = it.copy(translateInput = enabled)) } ?: detail
+                }
+                try {
+                    sessionStore.loadSessionDetail(sessionId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // The local update stands until SSE/next load brings server truth.
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.TranslateInputFailed(error.message)))
+            } finally {
+                translateTogglePending.set(false)
             }
         }
     }
@@ -3351,6 +3424,7 @@ class ChatViewModel(
             cursorChatOnDisk = (values[6] as? CursorChatStoreProbe.Loaded)?.onDisk,
             historyActionPending = values[7] as Boolean,
             headerMetadata = values[8] as SessionHeaderMetadata,
+            translateInputByDefault = values[9] as Boolean,
         )
     }
 
@@ -3602,6 +3676,7 @@ class ChatViewModel(
             thinking = detail?.thinking ?: summary?.thinking ?: false,
             terminalSupported = detail?.metadata?.capabilities?.terminal ?: true,
             agentPty = detail?.metadata?.startingMode == "pty",
+            translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),
         )
     }
 

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Database } from 'bun:sqlite'
 import { Hono } from 'hono'
-import { _resetConfigurationForTests, createConfiguration } from '../../configuration'
+import { createConfiguration, resetConfigurationForTests } from '../../configuration'
 import { Store } from '../../store'
 import { RpcRegistry } from '../../socket/rpcRegistry'
 import { SyncEngine } from '../../sync/syncEngine'
@@ -32,28 +32,25 @@ function nullOutActiveAt(store: Store, sessionId: string): void {
     db.prepare('UPDATE sessions SET active_at = NULL WHERE id = ?').run(sessionId)
 }
 
-// Hermetic HAPI_HOME: Configuration.create() mkdir/writes settings.json and
-// the API-token file under HAPI_HOME (default: the operator's real ~/.hapi).
-// Point it at a throwaway dir so the suite never touches real hub state —
-// and never hangs on sandboxed runs where $HOME writes are blocked (the
-// pre-existing 5s beforeAll-hook timeout).
-const originalHapiHome = process.env.HAPI_HOME
-const testHapiHome = mkdtempSync(join(tmpdir(), 'hapi-cli-activeat-test-'))
+let homeDir = ''
+let previousHapiHome: string | undefined
 
 beforeAll(async () => {
-    process.env.HAPI_HOME = testHapiHome
+    previousHapiHome = process.env.HAPI_HOME
+    homeDir = mkdtempSync(join(tmpdir(), 'hapi-cli-active-at-test-'))
+    process.env.HAPI_HOME = homeDir
+    resetConfigurationForTests()
     const config = await createConfiguration()
     config._setCliApiToken('test-token', 'env', false)
 })
 
 afterAll(() => {
-    if (originalHapiHome === undefined) {
-        delete process.env.HAPI_HOME
-    } else {
-        process.env.HAPI_HOME = originalHapiHome
+    if (previousHapiHome === undefined) delete process.env.HAPI_HOME
+    else process.env.HAPI_HOME = previousHapiHome
+    if (homeDir) {
+        resetConfigurationForTests(homeDir)
+        rmSync(homeDir, { recursive: true, force: true })
     }
-    try { rmSync(testHapiHome, { recursive: true, force: true }) } catch {}
-    _resetConfigurationForTests()
 })
 
 describe('CLI GET /sessions/:id with null active_at', () => {

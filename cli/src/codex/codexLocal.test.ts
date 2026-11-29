@@ -190,7 +190,8 @@ describe('codexLocal', () => {
         };
         expect(spawnOptions.env.HAPI_DISABLE_PEER_TOOLS).toBe('0');
         const instructionsArg = spawnOptions.args.find((arg) => arg.startsWith('developer_instructions=')) as string;
-        expect(instructionsArg).toContain('hapi__ping_peer');
+        // The rule for messaging a peer sits in the tool's own description; the steer names the tool that reads one.
+        expect(instructionsArg).toContain('hapi__inspect_peer');
     });
 
     it('keeps a machine-level env override authoritative over the session snapshot (#2056)', async () => {

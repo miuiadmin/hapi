@@ -1,5 +1,6 @@
 import type { TelemetryDeviceKind, TelemetryOriginKind } from '@hapi/protocol/telemetry'
 import { DEVICE_STORAGE_KEY } from './state'
+import { randomId } from '@/lib/randomId'
 
 /**
  * Device identity & classification (design §4.1 TelemetryDevice).
@@ -96,7 +97,7 @@ export function resolveLiveBaseUrl(installedFallback: string): string {
     }
 }
 
-/** localStorage-persisted device id (crypto.randomUUID, generated once). */
+/** localStorage-persisted device id (a random id, generated once). */
 export function getOrCreateDeviceId(): string {
     let stored: string | null = null
     try {
@@ -115,14 +116,9 @@ export function getOrCreateDeviceId(): string {
 }
 
 export function randomTelemetryId(): string {
-    try {
-        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-            return crypto.randomUUID()
-        }
-    } catch {
-        // fall through
-    }
-    return `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    // Through the one place that may touch the browser's random source: it also works where
+    // `randomUUID` is missing (a plain-HTTP origin), which the direct call did not.
+    return randomId()
 }
 
 /** Vite injects __APP_VERSION__ (web/vite.config.ts define); guard for non-Vite contexts. */
