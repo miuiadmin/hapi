@@ -43,10 +43,18 @@ let bound: TelemetryApi | null = null
 // module once it exists. Both the directory (`telemetry/index.ts`) and
 // single-file (`telemetry.ts`) shapes are covered so the facade does not
 // depend on the SDK branch's internal layout.
-const sdkModules = import.meta.glob<{ telemetry?: unknown }>(
-    ['/src/lib/telemetry/index.ts', '/src/lib/telemetry.ts'],
-    { eager: true },
-)
+// Vite replaces that call when it builds. A script that imports this module
+// outside Vite (the fixture generator) has no such function: that is the SDK
+// being absent as far as this facade is concerned, so it is `{}` there too.
+let sdkModules: Record<string, { telemetry?: unknown }> = {}
+try {
+    sdkModules = import.meta.glob<{ telemetry?: unknown }>(
+        ['/src/lib/telemetry/index.ts', '/src/lib/telemetry.ts'],
+        { eager: true },
+    )
+} catch {
+    // Not running under Vite: nothing to resolve from.
+}
 
 function isTelemetryApi(value: unknown): value is TelemetryApi {
     if (!value || typeof value !== 'object') return false
