@@ -37,11 +37,12 @@ export type CliCancelAckResult = 'removed' | 'in-flight' | 'indeterminate' | 'co
 export const CANCEL_PROBE_DEFAULT_MS = 500
 
 /**
- * A device cancels a send while its request is on the wire, and may be gone by the time the request
- * lands here (the page was closed, reloaded, or put behind other apps): the cancel came for a row
- * that did not exist yet. It is remembered for this long, and a message of that local id arriving
- * meanwhile is dropped — it is one the user cancelled. In memory only: it is about requests on the
- * wire, not about history, and it is the same span for which the device remembers the cancel.
+ * A device cancels a send while a request for it is on the wire — the first one (the device may be gone
+ * by the time it lands: the page was closed, reloaded, or put behind other apps), or a second one, a
+ * retry or a replay of a row that was just cancelled here. Either way the request must not bring the
+ * message back: the cancel is remembered for this long, by session and local id, and a message of that
+ * local id arriving meanwhile is not taken in. In memory only: it is about requests on the wire, not
+ * about history, and it is the same span for which the device remembers the cancel.
  */
 export const CANCELLED_BEFORE_ARRIVAL_TTL_MS = 10 * 60_000
 /** How many such cancels are kept in mind per session; the oldest give way. */
@@ -902,6 +903,9 @@ export class MessageService {
             if (recheck.status !== 'absent') {
                 return { status: 'busy', localId }
             }
+// A request for the same message may still be on its way (a retry, or a replay of a send the
+            // hub had): it must not bring back a row that was just cancelled.
+            this.rememberCancelledBeforeArrival(sessionId, localId)
             this.publisher.emit({ type: 'message-cancelled', sessionId, messageId, localId })
             return { status: 'cancelled', localId }
         }
@@ -921,6 +925,9 @@ export class MessageService {
         if (scheduledAt !== null && scheduledAt > now) {
             this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
             this.forgetScheduledMatureNotified([localId])
+// A request for the same message may still be on its way (a retry, or a replay of a send the
+            // hub had): it must not bring back a row that was just cancelled.
+            this.rememberCancelledBeforeArrival(sessionId, localId)
             this.publisher.emit({
                 type: 'message-cancelled',
                 sessionId,
@@ -962,6 +969,9 @@ export class MessageService {
             }
             // Row is gone (absent) — clean cancel, but nobody confirmed the CLI's copy.
             this.forgetScheduledMatureNotified([localId])
+// A request for the same message may still be on its way (a retry, or a replay of a send the
+            // hub had): it must not bring back a row that was just cancelled.
+            this.rememberCancelledBeforeArrival(sessionId, localId)
             this.publisher.emit({
                 type: 'message-cancelled',
                 sessionId,
@@ -1002,6 +1012,9 @@ export class MessageService {
         // Phase 3: CLI confirmed removal.  Now DELETE the DB row and broadcast SSE.
         this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
         this.forgetScheduledMatureNotified([localId])
+// A request for the same message may still be on its way (a retry, or a replay of a send the
+        // hub had): it must not bring back a row that was just cancelled.
+        this.rememberCancelledBeforeArrival(sessionId, localId)
         this.publisher.emit({
             type: 'message-cancelled',
             sessionId,

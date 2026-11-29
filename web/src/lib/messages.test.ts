@@ -28,6 +28,22 @@ describe('mergeMessages', () => {
         expect(merged[0]?.invokedAt).toBe(invokedAt)
     })
 
+    it('keeps the status this device gave a row of the hub\'s when the row is delivered again without one', () => {
+        // The first delivery carried the device's status onto the hub's row (see the test above);
+        // the event stream delivers the same row again (scoped and global subscription, tail fallback).
+        const status = 'failed' as const
+        const { status: _dropped, ...again } = userMessage({ id: 'server-1', localId: 'local-1', status })
+        for (const status of ['failed', 'queued', 'sent'] as const) {
+            const held = userMessage({ id: 'server-1', localId: 'local-1', status })
+            const merged = mergeMessages([held], [again as DecryptedMessage])
+            expect(merged).toHaveLength(1)
+            expect(merged[0]?.status).toBe(status)
+        }
+        // A status the serving does carry is the serving's: a page says of a row what the hub holds.
+        const pageRow = userMessage({ id: 'server-1', localId: 'local-1', status: 'sent' })
+        expect(mergeMessages([userMessage({ id: 'server-1', localId: 'local-1', status: 'failed' })], [pageRow])[0]?.status).toBe('sent')
+    })
+
     it('does not inherit optimistic "queued" onto an already-invoked server echo (steered message)', () => {
         const optimistic = userMessage({ id: 'local-1', localId: 'local-1', invokedAt: null, status: 'queued' })
         const serverInvoked = userMessage({ id: 'server-1', localId: 'local-1', invokedAt: 2_000 })

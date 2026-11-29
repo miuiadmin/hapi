@@ -3115,6 +3115,21 @@ describe('a cancel that arrives before its message does', () => {
         store.close()
     })
 
+    it('counts for a row cancelled here too: a request for the same message still on its way does not bring it back', async () => {
+        const { store, session, publisher, service } = makeHarness()
+        await service.sendMessage(session.id, { text: 'once', localId: 'local-twice' })
+        expect(store.messages.getUninvokedLocalMessages(session.id)).toHaveLength(1)
+        // Cancelled (no CLI is here to ask), and then the request of a retry or a replay lands.
+        const cancelled = await service.cancelQueuedMessage(session.id, 'local-twice')
+        expect(cancelled.status).toBe('cancelled')
+        const again = await service.sendMessage(session.id, { text: 'once', localId: 'local-twice' })
+        expect(again.cancelledBeforeArrival).toBe(true)
+        expect(store.messages.getUninvokedLocalMessages(session.id)).toHaveLength(0)
+        expect(publisher.events.filter(e => e.type === 'message-received')).toHaveLength(1)
+        expect(service.getQueuedState(session.id, ['local-twice']).cancelledBeforeArrivalLocalIds).toEqual(['local-twice'])
+        store.close()
+    })
+
     it('does not outstay its span', async () => {
         const { store, session, service } = makeHarness()
         await service.cancelQueuedMessage(session.id, 'local-on-the-wire')
@@ -3129,15 +3144,5 @@ describe('a cancel that arrives before its message does', () => {
             setSystemTime()
             store.close()
         }
-    })
-
-    it('is not left behind by a cancel that finds its row', async () => {
-        const { store, session, service } = makeHarness()
-        store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'local-here')
-        const cancelled = await service.cancelQueuedMessage(session.id, 'local-here')
-        expect(cancelled.status).toBe('cancelled')
-        expect(service.wasCancelledBeforeArrival(session.id, 'local-here')).toBe(false)
-        expect(service.getQueuedState(session.id, ['local-here']).cancelledBeforeArrivalLocalIds).toBeUndefined()
-        store.close()
     })
 })

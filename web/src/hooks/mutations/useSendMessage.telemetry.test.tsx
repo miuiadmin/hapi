@@ -13,6 +13,7 @@ vi.mock('@/lib/message-window-store', () => ({
     getMessageWindowState: vi.fn(() => ({ messages: [] })),
     updateMessageStatus: vi.fn(),
     removeOptimisticMessage: vi.fn(),
+    subscribeMessageWindow: vi.fn(() => () => {}),
 }))
 
 vi.mock('@/hooks/usePlatform', () => ({

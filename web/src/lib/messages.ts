@@ -125,6 +125,14 @@ export function mergeMessages(existing: DecryptedMessage[], incoming: DecryptedM
             if (existing.steered && !msg.steered) {
                 preserved.steered = true
             }
+            // This device's own word on a row of the hub's — the status it gave at the hub's answer
+            // (queued, sent), or its marking the request failed — stays when the row is served again
+            // without one: the event stream's copy of a row reaches the window more than once here
+            // (the scoped and the global subscription, and the tail fallback), and the second time
+            // round there is no row of this device's left to carry the status from.
+            if (existing.localId && existing.id !== existing.localId && existing.status && msg.status == null) {
+                preserved.status = existing.status
+            }
             if (
                 existing.queueDismissed
                 && msg.invokedAt === null
