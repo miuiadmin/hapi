@@ -37,16 +37,18 @@ export type CliCancelAckResult = 'removed' | 'in-flight' | 'indeterminate' | 'co
 export const CANCEL_PROBE_DEFAULT_MS = 500
 
 /**
- * A device cancels a send while a request for it is on the wire — the first one (the device may be gone
- * by the time it lands: the page was closed, reloaded, or put behind other apps), or a second one, a
- * retry or a replay of a row that was just cancelled here. Either way the request must not bring the
- * message back: the cancel is remembered for this long, by session and local id, and a message of that
- * local id arriving meanwhile is not taken in. In memory only: it is about requests on the wire, not
- * about history, and it is the same span for which the device remembers the cancel.
+ * A device cancels a send while a request of it is on the wire, and may be gone by the time that
+ * request lands here (the page was closed, reloaded, or put behind other apps): the cancel came
+ * for a row that did not exist yet — or for one that a later attempt of the message will follow
+ * once it is gone. The cancel is remembered for this long, and a message of that local id arriving
+ * meanwhile is not taken in: it is one the user cancelled. In memory only: it is about requests on
+ * the wire, not about history, and it is the same span for which the device remembers the cancel.
  */
 export const CANCELLED_BEFORE_ARRIVAL_TTL_MS = 10 * 60_000
 /** How many such cancels are kept in mind per session; the oldest give way. */
 const CANCELLED_BEFORE_ARRIVAL_KEEP = 200
+/** How often expired ones are swept out of every session, so that sessions which cancel no more let go of them. */
+const CANCELLED_BEFORE_ARRIVAL_SWEEP_MS = CANCELLED_BEFORE_ARRIVAL_TTL_MS / 10
 
 // Search jumps only need a compact render window around the hit. Keeping this
 // bounded to 41 rows avoids transferring large historical attachments and
@@ -285,8 +287,10 @@ export class MessageService {
     private static readonly FORCED_RETRY_ACK_TIMEOUT_MS = 5000
     /** In-flight deliver-now promises, keyed by (session:localId); a racing cancel awaits them. */
     private readonly inFlightDeliverNow = new Map<string, Promise<unknown>>()
-    /** By session, the local ids cancelled before their message arrived, with when each stops counting. */
+    /** By session, the local ids whose cancel is remembered, with when each stops counting. */
     private readonly cancelledBeforeArrival = new Map<string, Map<string, number>>()
+    /** When expired ones were last swept out of every session. */
+    private cancelledBeforeArrivalSweptAt = 0
 
     constructor(
         private readonly store: Store,
@@ -315,8 +319,15 @@ export class MessageService {
             : { status: 'cancelled', localId }
     }
 
-    /** A cancel came for a row that is not here (yet): it counts for the message if its request arrives. */
+    /**
+     * A cancel stood for a message of this local id. It is remembered, so that a request of that
+     * local id still on its way is not taken in when it lands: the one cancelled on the wire, whose
+     * row did not exist yet, or a later attempt of the message, sent before the cancel.
+     */
     private rememberCancelledBeforeArrival(sessionId: string, localId: string): void {
+        // Not for a prompt the hub sends in its own name (a peer ping, a job's wake): one of those
+        // is sent again under the same id until the agent takes it, and no device cancels it in flight.
+        if (localId.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX) || localId.startsWith(JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX)) return
         let cancels = this.cancelledBeforeArrival.get(sessionId)
         if (!cancels) {
             cancels = new Map()
@@ -332,8 +343,20 @@ export class MessageService {
             cancels.delete(oldest)
         }
         cancels.set(localId, now + CANCELLED_BEFORE_ARRIVAL_TTL_MS)
+        // A session that cancels no more would keep its expired ones until the hub restarted: now and
+        // then they are swept out of every session, and the maps left empty go with them.
+        if (now - this.cancelledBeforeArrivalSweptAt >= CANCELLED_BEFORE_ARRIVAL_SWEEP_MS) {
+            this.cancelledBeforeArrivalSweptAt = now
+            for (const [id, records] of this.cancelledBeforeArrival) {
+                for (const [recorded, until] of records) {
+                    if (until <= now) records.delete(recorded)
+                }
+                if (records.size === 0) this.cancelledBeforeArrival.delete(id)
+            }
+        }
     }
 
+    /** Whether a message with this local id had a cancel that stood shortly before it arrived here. Reads only. */
     /** Whether a message with this local id was cancelled shortly before it arrived here. Reads only. */
     wasCancelledBeforeArrival(sessionId: string, localId: string): boolean {
         const cancels = this.cancelledBeforeArrival.get(sessionId)
@@ -420,7 +443,7 @@ export class MessageService {
     getQueuedState(sessionId: string, localIds: string[]): QueuedStateResponse {
         const states = this.store.messages.getLocalMessageStates(sessionId, localIds)
         const dispatchingLocalIds = states.filter(state => state.invokedAt === null && state.deliveryState === 'dispatching').map(state => state.localId)
-        // Of those asked about, the ones cancelled here before they arrived and that have no row.
+        // Of those asked about, the ones whose cancel is remembered here and that have no row.
         const cancelledBeforeArrivalLocalIds = localIds.filter((localId) =>
             !states.some((state) => state.localId === localId) && this.wasCancelledBeforeArrival(sessionId, localId))
         return {
@@ -777,9 +800,17 @@ export class MessageService {
         messageId: string,
         options: CancelQueuedMessageOptions = {}
     ): Promise<CancelQueuedMessageResult> {
-        const coordinationLookup = this.store.messages.lookupQueuedMessage(sessionId, messageId)
-        const coordinationLocalId = 'localId' in coordinationLookup ? (coordinationLookup.localId ?? null) : null
-        const coordinationCancellable = ['queued', 'dispatching', 'indeterminate'].includes(coordinationLookup.status)
+        // Looked up before anything is awaited, so that a cancel for a row that is not here is
+        // remembered in the same step in which the row is found missing: a request of that message
+        // may be landing right behind it.
+        const lookup = this.store.messages.lookupQueuedMessage(sessionId, messageId)
+        if (lookup.status === 'absent') {
+            this.rememberCancelledBeforeArrival(sessionId, messageId)
+            return { status: 'cancelled', localId: null }
+        }
+        const coordinationLocalId = 'localId' in lookup ? (lookup.localId ?? null) : null
+        const coordinationCancellable = ['queued', 'dispatching', 'indeterminate'].includes(lookup.status)
+        let result: CancelQueuedMessageResult
         if (coordinationLocalId && coordinationCancellable) {
             const key = `${sessionId}:${coordinationLocalId}`
             const inFlight = this.inFlightDeliverNow.get(key)
@@ -799,12 +830,19 @@ export class MessageService {
             }
             this.activeCancels.add(key)
             try {
-                return await this.cancelQueuedMessageInner(sessionId, messageId, options)
+                result = await this.cancelQueuedMessageInner(sessionId, messageId, options)
             } finally {
                 this.activeCancels.delete(key)
             }
+        } else {
+            result = await this.cancelQueuedMessageInner(sessionId, messageId, options)
         }
-        return this.cancelQueuedMessageInner(sessionId, messageId, options)
+        // A cancel that stood counts for the message, whatever became of its row: a request of the
+        // same local id that is still on its way is not taken in when it lands. That is the request
+        // cancelled on the wire, whose row did not exist yet — and a later attempt of the message,
+        // such as a retry sent before the cancel, which would otherwise be stored as a new row.
+        if (result.status === 'cancelled') this.rememberCancelledBeforeArrival(sessionId, result.localId ?? messageId)
+        return result
     }
 
     private async cancelQueuedMessageInner(
@@ -818,9 +856,9 @@ export class MessageService {
         const lookup = this.store.messages.lookupQueuedMessage(sessionId, messageId)
 
         if (lookup.status === 'absent') {
-            // Row not found: already cancelled, the wrong id — or a message whose request has not
-            // arrived yet (a device cancels a send on the wire, and may be gone when it lands). The
-            // last case is what the cancel is remembered for: that message is dropped when it comes.
+            // Row not found — already cancelled or wrong id. (A message whose request has not
+            // arrived yet is remembered by the caller, before anything is awaited, and is not taken
+            // in when its request comes; remembered here too, for a row gone in the meantime.)
             this.rememberCancelledBeforeArrival(sessionId, messageId)
             return { status: 'cancelled', localId: null }
         }
@@ -835,6 +873,13 @@ export class MessageService {
         // Phase 2: row is still queued. Ask the CLI whether it already shifted the item
         // (race window between collectBatch() shift and messages-consumed ack).
         const { localId, resolvedId, scheduledAt } = lookup
+        // The row goes, and its cancel is remembered in the same step: between the two nothing may
+        // run. A later request of this message can be landing right behind the cancel, and must
+        // find the record, not a row gone.
+        const removeRow = () => {
+            this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+            if (localId) this.rememberCancelledBeforeArrival(sessionId, localId)
+        }
         const shared = (this.store.sessions.getSession(sessionId)?.metadata as Metadata | null)?.capabilities?.concurrentClients === true
         const connected = (this.io.of('/cli').adapter.rooms.get(`session:${sessionId}`)?.size ?? 0) > 0
         if (shared && localId && !connected && (scheduledAt === null || scheduledAt <= Date.now())) {
@@ -851,7 +896,7 @@ export class MessageService {
 
         if (!localId) {
             // No localId — row exists but has no cancel path; treat as cancelled.
-            this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+            removeRow()
             this.publisher.emit({ type: 'message-cancelled', sessionId, messageId })
             return { status: 'cancelled', localId: null }
         }
@@ -893,7 +938,7 @@ export class MessageService {
                 || (shared && ackResult !== 'removed')) {
                 return { status: 'busy', localId }
             }
-            this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+            removeRow()
             const recheck = this.store.messages.lookupQueuedMessage(sessionId, resolvedId)
             if (recheck.status === 'invoked') {
                 // The steer won the race while the cancel ACK was in flight;
@@ -903,9 +948,6 @@ export class MessageService {
             if (recheck.status !== 'absent') {
                 return { status: 'busy', localId }
             }
-// A request for the same message may still be on its way (a retry, or a replay of a send the
-            // hub had): it must not bring back a row that was just cancelled.
-            this.rememberCancelledBeforeArrival(sessionId, localId)
             this.publisher.emit({ type: 'message-cancelled', sessionId, messageId, localId })
             return { status: 'cancelled', localId }
         }
@@ -923,11 +965,8 @@ export class MessageService {
         // markInvoked between the lookup and the delete.
         const now = Date.now()
         if (scheduledAt !== null && scheduledAt > now) {
-            this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+            removeRow()
             this.forgetScheduledMatureNotified([localId])
-// A request for the same message may still be on its way (a retry, or a replay of a send the
-            // hub had): it must not bring back a row that was just cancelled.
-            this.rememberCancelledBeforeArrival(sessionId, localId)
             this.publisher.emit({
                 type: 'message-cancelled',
                 sessionId,
@@ -952,7 +991,7 @@ export class MessageService {
         const roomName = `session:${sessionId}`
         const cliCount = this.io.of('/cli').adapter.rooms.get(roomName)?.size ?? 0
         if (cliCount === 0) {
-            this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+            removeRow()
             // Re-check: if CLI joined and invoked the message between our cliCount read
             // and the DELETE, the delete was a no-op and the row now has invoked_at set.
             const recheck = this.store.messages.lookupQueuedMessage(sessionId, resolvedId)
@@ -969,9 +1008,6 @@ export class MessageService {
             }
             // Row is gone (absent) — clean cancel, but nobody confirmed the CLI's copy.
             this.forgetScheduledMatureNotified([localId])
-// A request for the same message may still be on its way (a retry, or a replay of a send the
-            // hub had): it must not bring back a row that was just cancelled.
-            this.rememberCancelledBeforeArrival(sessionId, localId)
             this.publisher.emit({
                 type: 'message-cancelled',
                 sessionId,
@@ -1010,11 +1046,8 @@ export class MessageService {
         }
 
         // Phase 3: CLI confirmed removal.  Now DELETE the DB row and broadcast SSE.
-        this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+        removeRow()
         this.forgetScheduledMatureNotified([localId])
-// A request for the same message may still be on its way (a retry, or a replay of a send the
-        // hub had): it must not bring back a row that was just cancelled.
-        this.rememberCancelledBeforeArrival(sessionId, localId)
         this.publisher.emit({
             type: 'message-cancelled',
             sessionId,

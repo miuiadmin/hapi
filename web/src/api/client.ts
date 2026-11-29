@@ -111,6 +111,7 @@ import type {
     PiModelsResponse,
     ClaudeModelsResponse,
     QueuedStateResponse,
+    SendMessageResponse,
     ReopenSessionResponse,
     SqliteStorageUsageResponse,
     HubSettingsResponse,
@@ -1138,8 +1139,8 @@ export class ApiClient {
         scheduledAt?: number | null,
         deliveryMode?: MessageDeliveryMode,
         options?: { signal?: AbortSignal },
-    ): Promise<void> {
-        await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    ): Promise<SendMessageResponse | void> {
+        const answer = await this.request<SendMessageResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
             method: 'POST',
             // Aborting the fetch stops the wait on this device only: the hub may still be
             // holding the request. What happens next is useSendMessage's to settle.
@@ -1152,6 +1153,8 @@ export class ApiClient {
                 deliveryMode: deliveryMode ?? undefined,
             })
         })
+        // What says whether the message was taken in. A hub that says it in another way took it in.
+        return answer && typeof answer === 'object' ? answer : undefined
     }
 
     async getQueuedState(sessionId: string, localIds: string[]): Promise<QueuedStateResponse> {

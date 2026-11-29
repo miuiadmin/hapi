@@ -36,8 +36,9 @@ function SessionReconciler(props: { api: ApiClient | null; sessionId: string; ti
  * So, at the moment of leaving, the hub is told of every send still unsettled, one request each,
  * which outlives the page (keepalive): a row of that local id, if the hub holds one, is dropped
  * where it stands. The answer is for nobody — nothing is waited on here and nothing is settled:
- * the ledger keeps its entries, and the next opening settles them as ever, with their notices. A
- * request the hub has not made a row of yet is not reached by this; that too is the next opening's.
+ * the ledger keeps its entries, and the next opening settles them as ever, with their notices.
+ * A request the hub has not made a row of yet is reached as well: the hub remembers a cancel that
+ * comes before its message, and does not take that message in when the request lands.
  */
 function useLastWord(api: ApiClient | null): void {
     useEffect(() => {

@@ -20,7 +20,8 @@ In the web app, a message sent while the agent is free is part of the conversati
 Each waiting row has (a prompt sent by a repeat or queue task is the exception, see [Repeat and queue tasks](#repeat-and-queue-tasks)):
 
 - **Edit** — cancels the queued message and puts its text (and schedule, if any) back in the composer.
-- **Cancel** — removes it.
+- **Cancel** — removes it. A message whose request is still on its way is stopped on the device, and is not taken in
+  if that request reaches the hub afterwards. The cancel stands even if the page is closed meanwhile.
 - **Steer** — shown only when the agent supports it (see below).
 
 Sending in the web app always queues. To push a queued message into the running turn, press its **Steer** button.

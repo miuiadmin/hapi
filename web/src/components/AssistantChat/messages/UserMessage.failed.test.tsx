@@ -6,7 +6,7 @@ import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import { I18nProvider } from '@/lib/i18n-context'
 import { appendOptimisticMessage, clearMessageWindow, getMessageWindowState } from '@/lib/message-window-store'
-import { isSendAborted, resetAbortedSends } from '@/lib/abortedSends'
+import { isSendAborted, markSendAborted, resetAbortedSends } from '@/lib/abortedSends'
 import { noteSendFailure, resetSendFailures } from '@/lib/sendFailures'
 import { QueuedMessageActionsProvider } from '@/components/AssistantChat/queuedMessageActions'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
@@ -69,7 +69,7 @@ function failedRow(overrides: Partial<DecryptedMessage> = {}): DecryptedMessage 
         ...overrides,
     } as DecryptedMessage
 }
-function mount(extra: { onCancelSending?: (localId: string) => 'dropped' | 'aborted' | 'aborted-again' | false; pendingSchedule?: PendingSchedule | null } = {}) {
+function mount(extra: { onCancelSending?: (localId: string) => 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false; pendingSchedule?: PendingSchedule | null } = {}) {
     return render(
         <QueryClientProvider client={new QueryClient({ defaultOptions: { mutations: { retry: false } } })}>
             <I18nProvider>
@@ -134,11 +134,12 @@ describe('a send that failed, in the thread', () => {
         expect(screen.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
     })
 
-    it('drops it on request without asking a hub that never had it, but remembers it should a late echo show up', () => {
+    it('drops it on request, telling the hub at once though it never echoed it, and remembering it should a late echo show up', () => {
         mount()
         fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.dismissFailed' }))
         expect(getMessageWindowState(sid).messages.some((message) => message.localId === localId)).toBe(false)
-        expect(mocks.cancelMessage).not.toHaveBeenCalled()
+        // The request may have failed on the way and be about to land: the hub hears of the cancel now.
+        expect(mocks.cancelMessage).toHaveBeenCalledWith(sid, localId)
         // The request may have failed after the hub committed it after all.
         expect(isSendAborted(sid, localId)).toBe(true)
     })
@@ -194,6 +195,20 @@ describe('a send that failed, in the thread', () => {
             expect(onCancelSending).toHaveBeenCalledWith(localId)
             await waitFor(() => expect(mocks.cancelMessage).toHaveBeenCalledWith(sid, 'server-failed'))
             await waitFor(() => expect(mocks.composerSetText).toHaveBeenCalledWith('did not get through'))
+        })
+
+        it('and settles the cancel remembered for such a retry once the hub has answered for the row', async () => {
+            // The request it repeats may have reached the hub, so the stop remembers the cancel. The retry itself
+            // never left this device: the hub's word for the row is the end of the message.
+            const onCancelSending = vi.fn((): 'dropped-again' => {
+                markSendAborted(sid, localId)
+                return 'dropped-again'
+            })
+            mount({ onCancelSending })
+            fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.edit' }))
+            await waitFor(() => expect(mocks.composerSetText).toHaveBeenCalledWith('did not get through'))
+            expect(mocks.cancelMessage).toHaveBeenCalledWith(sid, 'server-failed')
+            await waitFor(() => expect(isSendAborted(sid, localId)).toBe(false))
         })
 
         it('leaves the hub to the reconciler when a retry of it is back on the wire, and hands nothing back', async () => {

@@ -39,7 +39,8 @@ function mount(sessionId: string | null = sid, probeDelayMs = 20, probeAgainMs: 
         wrapper: ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
     })
 }
-const rowInWindow = () => getMessageWindowState(sid).messages.find((message) => message.localId === localId) ?? null
+const rowInWindow = () => rowInWindowOf(sid)
+const rowInWindowOf = (sessionId: string) => getMessageWindowState(sessionId).messages.find((message) => message.localId === localId) ?? null
 /** Lets the promises already started (a mutation, a probe) run to where they wait on nothing. */
 async function settle(): Promise<void> {
     for (let i = 0; i < 20; i++) {
@@ -192,7 +193,9 @@ describe('useAbortedSendReconciler', () => {
             mount(s)
             await waitFor(() => expect(told()).toEqual(['queuedMessages.cancelPending', 'queuedMessages.cancelTooLate']))
             expect(listAbortedSends(s)).toEqual([])
-            expect(mocks.cancelMessage).not.toHaveBeenCalled()
+            // Told again of the cancel at the first question, since the hub had neither a row nor a cancel of it.
+            expect(mocks.cancelMessage).toHaveBeenCalledTimes(1)
+            expect(mocks.cancelMessage).toHaveBeenCalledWith(s, localId)
         } finally {
             clearMessageWindow(s)
         }
@@ -283,7 +286,33 @@ describe('useAbortedSendReconciler', () => {
         // The first notice was the hub's first word, not its last: the message went out after all.
         await waitFor(() => expect(told()).toEqual(['queuedMessages.cancelPending', 'queuedMessages.cancelTooLate']))
         expect(listAbortedSends(s)).toEqual([])
-        expect(mocks.cancelMessage).not.toHaveBeenCalled()
+        // Told again of the cancel at each question the hub had nothing: by local id, and by nothing else.
+        expect(mocks.cancelMessage.mock.calls.length).toBeGreaterThan(0)
+        expect(mocks.cancelMessage.mock.calls.every(([session, id]) => session === s && id === localId)).toBe(true)
+    })
+
+    it('tells the hub again of a send it has neither a row nor a cancel of, until it says it remembers', async () => {
+        // The cancel the page sent first did not reach the hub. Asked, the hub has nothing of the message and
+        // no cancel of it either: it is told again at once, so that the message is not taken in should its
+        // request land before the next question.
+        const s = 'probe-10'
+        mocks.getQueuedState
+            .mockResolvedValueOnce(noSuchMessage)
+            .mockResolvedValueOnce(noSuchMessage)
+            .mockResolvedValue({ ...noSuchMessage, cancelledBeforeArrivalLocalIds: [localId] })
+        mocks.cancelMessage.mockRejectedValueOnce(new Error('offline'))
+        cancelledInFlight(s)
+        mount(s, 20, [40])
+        await waitFor(() => expect(mocks.getQueuedState).toHaveBeenCalledTimes(1))
+        await waitFor(() => expect(mocks.cancelMessage).toHaveBeenCalledTimes(1))
+        expect(mocks.cancelMessage).toHaveBeenLastCalledWith(s, localId)
+        expect(listAbortedSends(s)).toHaveLength(1)
+        // That one was not answered: the next question tells the hub again.
+        await waitFor(() => expect(mocks.cancelMessage).toHaveBeenCalledTimes(2))
+        // And once the hub says it remembers the cancel, it is settled and the hub is left alone.
+        await waitFor(() => expect(told()).toEqual(['queuedMessages.cancelPending', 'queuedMessages.cancelled']))
+        expect(listAbortedSends(s)).toEqual([])
+        expect(mocks.cancelMessage).toHaveBeenCalledTimes(2)
     })
 
     it('waits while the window only holds the device’s own copy', async () => {
@@ -293,6 +322,46 @@ describe('useAbortedSendReconciler', () => {
         await settle()
         expect(mocks.cancelMessage).not.toHaveBeenCalled()
         expect(isSendAborted(sid, localId)).toBe(true)
+    })
+
+    it('when the hub says it remembers the cancel, takes the device’s own copy of the row away with the entry', async () => {
+        // The page was reloaded within a breath of the cancel: the window it comes back with was stored just
+        // before, and still holds the device's own copy. The hub has no row, so no cancel of a row would carry
+        // it away, and it would wait there for an agent that is never given it.
+        const s = 'own-copy'
+        try {
+            mocks.getQueuedState.mockResolvedValue({ ...noSuchMessage, cancelledBeforeArrivalLocalIds: [localId] })
+            markSendAborted(s, localId)
+            ingestIncomingMessages(s, [hubRow({ id: localId })])
+            mount(s, 20, [40])
+            await waitFor(() => expect(told()).toEqual(['queuedMessages.cancelled']))
+            expect(listAbortedSends(s)).toEqual([])
+            await waitFor(() => expect(getMessageWindowState(s).messages.some((message) => message.localId === localId)).toBe(false))
+        } finally {
+            clearMessageWindow(s)
+        }
+    })
+
+    it('and a row of the hub’s that is still in the window when that word comes', async () => {
+        // The hub's word is that the message will not be had: no row of it is one the agent is waiting for.
+        const s = 'hub-copy'
+        try {
+            let answer!: (value: unknown) => void
+            mocks.getQueuedState.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+            markSendAborted(s, localId)
+            mount(s, 20, [40])
+            await waitFor(() => expect(mocks.getQueuedState).toHaveBeenCalled())
+            // The row turns up, and the hub's answer comes, before the window tells its readers.
+            await act(async () => {
+                ingestIncomingMessages(s, [hubRow()])
+                answer({ ...noSuchMessage, cancelledBeforeArrivalLocalIds: [localId] })
+            })
+            await waitFor(() => expect(rowInWindowOf(s)).toBeNull())
+            expect(told()).toEqual(['queuedMessages.cancelled'])
+            expect(listAbortedSends(s)).toEqual([])
+        } finally {
+            clearMessageWindow(s)
+        }
     })
 
     it('shows the row again, with its cancel, and says the hub could not be reached', async () => {

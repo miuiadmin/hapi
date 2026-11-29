@@ -94,7 +94,7 @@ function useQueuedMessageActions(input: {
     canSteer?: boolean
     deliveryActive?: boolean
     sharedNative?: boolean
-    onCancelSending?: (localId: string) => 'dropped' | 'aborted' | 'aborted-again' | false
+    onCancelSending?: (localId: string) => 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false
 }): QueuedMessageActions {
     const { api, sessionId } = input
     const assistantApi = useAui()
@@ -271,6 +271,22 @@ function useQueuedMessageActions(input: {
             throw error
         })
 
+        /**
+         * Tells the hub at once of a send stopped on the wire whose row it has not echoed, by local id, and
+         * does not wait for the answer. A row the hub holds is dropped where it stands, and a hub that
+         * remembers the cancel does not take the message in if its request lands later — which it can do
+         * within moments. Left to the reconciler's first question, the request could be stored first, and
+         * taken by a free agent before anything asked. Whether the hub heard is the reconciler's to settle,
+         * as ever: the ledger keeps the cancel.
+         */
+        const tellTheHubOf = (stopped: string) => {
+            const hub = inputRef.current.api
+            if (!hub) return
+            void hub.cancelMessage(sessionId, stopped).catch(() => {
+                // Not answered: the reconciler asks about it.
+            })
+        }
+
         // Before the hub echoes the row a DELETE would find nothing while the POST could
         // still land, so the only way to stop it is on this device.
         const canStopSend = sending && !hasServerEcho && !operationPending && Boolean(inputRef.current.onCancelSending)
@@ -282,10 +298,12 @@ function useQueuedMessageActions(input: {
             // was confirmed.
             const stopped = inputRef.current.onCancelSending?.(localId) ?? false
             if (!hasServerEcho) {
-                // The hub has not echoed a row yet, so there is nothing to ask it for.
-                if (stopped === 'aborted' || stopped === 'aborted-again') {
-                    // It was on the wire, so the hub may still be holding the request;
+                // The hub has not echoed a row yet, so there is no row of it to cancel here.
+                if (stopped === 'aborted' || stopped === 'aborted-again' || stopped === 'dropped-again') {
+                    // It was on the wire, or it repeats a request that may be on it, so the hub may
+                    // still be holding that request, or about to: it is told at once, and
                     // useAbortedSendReconciler settles it and says how it went.
+                    tellTheHubOf(localId)
                     return
                 }
                 if (stopped === 'dropped') {
@@ -300,9 +318,10 @@ function useQueuedMessageActions(input: {
             run(() => requestCancel({ announceCancelled: true }).then(() => {
                 // The request was stopped here though the hub already had the row: the hub has
                 // now answered for it, and there is nothing left for the reconciler to ask — unless
-                // it was a request sent again, which may still land now that the row is gone. That
-                // one is the reconciler's to settle.
-                if (stopped === 'aborted') forgetSendAborted(sessionId, localId)
+                // it was a request sent again and on the wire, which may still land now that the
+                // row is gone. That one is the reconciler's to settle. One sent again and still
+                // waiting here posted nothing: the row was the earlier request's, and it is gone.
+                if (stopped === 'aborted' || stopped === 'dropped-again') forgetSendAborted(sessionId, localId)
             }, () => {
                 // Not answered: the reconciler keeps asking, since the send is still in its ledger.
             }))
@@ -318,7 +337,11 @@ function useQueuedMessageActions(input: {
             // A failed row is the user's only copy of its message, and is brought back by a reload
             // for as long as it is in the outbox (lib/sendOutbox): dropped here, it is out of it.
             forgetSend(sessionId, localId)
-            if (!hasServerEcho) markSendAborted(sessionId, localId)
+            if (!hasServerEcho) {
+                markSendAborted(sessionId, localId)
+                // The request may have failed after all on the way, and be about to land: the hub is told at once.
+                tellTheHubOf(localId)
+            }
         }
         const dismiss = () => {
             if (!canDismiss) return
@@ -353,11 +376,14 @@ function useQueuedMessageActions(input: {
                     }
                     return
                 }
-                if (inputRef.current.onCancelSending?.(localId)) {
-                    // The POST is still on the wire: it is stopped here, then the text is handed back.
-                    // There is nothing on the hub to cancel first, and the abort remembers the send
-                    // should the hub still insert it. (If the request had just settled, the abort says
-                    // so and the way down below asks the hub instead.)
+                const stoppedHere = inputRef.current.onCancelSending?.(localId) ?? false
+                if (stoppedHere) {
+                    // The send is stopped here, then the text is handed back. A request that was on the
+                    // wire is told of at once: a hub that remembers the cancel does not take it in
+                    // should it land, so the text handed back can be sent again as the edited message
+                    // without the first going out beside it. (If the request had just settled, the abort
+                    // says so and the way down below asks the hub instead.)
+                    if (stoppedHere !== 'dropped') tellTheHubOf(localId)
                     if (editText) assistantApi.composer().setText(editText)
                     inputRef.current.onEdit?.({ text: editText, pendingSchedule: computeEditPendingSchedule(msg.scheduledAt, Date.now()) })
                     return
@@ -390,6 +416,10 @@ function useQueuedMessageActions(input: {
                             return
                         }
                         const result = await requestCancel({ announceCancelled: false })
+                        // A retry that was only waiting here never left this device. With the hub's
+                        // word for the row, nothing of the message is left anywhere: its remembered
+                        // cancel is settled. Without an answer it stays, and the reconciler asks on.
+                        if (stopped === 'dropped-again') forgetSendAborted(sessionId, localId)
                         // Only a message the hub confirms cancelled is handed back. One the agent
                         // already took is not, nor one the hub could not cancel: it may still go
                         // out, and the text in the composer would send it twice.
@@ -434,10 +464,12 @@ function useQueuedMessageActions(input: {
                 // first, as Cancel does — left waiting, it would go out once the hub's row is gone, and
                 // send the original again beside the text handed back here. A request back on the wire is
                 // stopped too: its abort is remembered until the hub has answered for the row — unless it
-                // was a request sent again, which may still land after that and is the reconciler's to settle.
+                // was a request sent again and on the wire, which may still land after that and is the
+                // reconciler's to settle. One sent again and still only waiting here posted nothing: for it,
+                // as for a request stopped on the wire, the hub's answer for the row is the end of it.
                 const stopped = inputRef.current.onCancelSending?.(localId) ?? false
                 const result = await requestCancel({ announceCancelled: false }).then((answered) => {
-                    if (stopped === 'aborted') forgetSendAborted(sessionId, localId)
+                    if (stopped === 'aborted' || stopped === 'dropped-again') forgetSendAborted(sessionId, localId)
                     return answered
                 })
                 // Race guard: if the agent already consumed this message, skip prefill
@@ -606,7 +638,7 @@ export function QueuedMessageActionsProvider(props: {
     canSteer?: boolean
     deliveryActive?: boolean
     sharedNative?: boolean
-    onCancelSending?: (localId: string) => 'dropped' | 'aborted' | 'aborted-again' | false
+    onCancelSending?: (localId: string) => 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false
 }) {
     const { children, ...input } = props
     const actions = useQueuedMessageActions(input)

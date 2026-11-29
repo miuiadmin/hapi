@@ -1185,7 +1185,7 @@ describe('a live session', () => {
         await act(async () => { posts[0]!.resolve() })
         expect(posts).toHaveLength(1)
 
-        let stopped: 'dropped' | 'aborted' | 'aborted-again' | false = false
+        let stopped: 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false = false
         act(() => { stopped = result.current.cancelSending('local-b') })
         expect(stopped).toBe('dropped')
         act(() => { takenByAgent('local-a') })
@@ -1432,7 +1432,7 @@ describe('a live session', () => {
             expect(sendMessage).toHaveBeenCalledTimes(1)
             expect(result.current.isSending).toBe(true)
             // Cancelled from there: the first request is the pipeline's to stop, and the request itself is aborted.
-            let stopped: 'dropped' | 'aborted' | 'aborted-again' | false = false
+            let stopped: 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false = false
             act(() => { stopped = result.current.cancelSending('local-a') })
             expect(stopped).toBe('aborted')
             expect(posts[0]!.signal.aborted).toBe(true)
@@ -1838,7 +1838,7 @@ describe('a live session', () => {
         it('a message the earlier page left waiting can be stopped from the page opened since', async () => {
             const { posts, api, sendMessage } = await leaveWithTwoOut()
             const second = reopen(api)
-            let stopped: 'dropped' | 'aborted' | 'aborted-again' | false = false
+            let stopped: 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false = false
             act(() => { stopped = second.result.current.cancelSending('local-b') })
             expect(stopped).toBe('dropped')
             await act(async () => { posts[0]!.resolve() })
@@ -1885,7 +1885,7 @@ describe('a live session', () => {
         )
         await act(async () => { await result.current.sendMessage('never mind') })
 
-        let stopped: 'dropped' | 'aborted' | 'aborted-again' | false = false
+        let stopped: 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false = false
         act(() => { stopped = result.current.cancelSending('local-a') })
         expect(stopped).toBe('aborted')
         const { removeOptimisticMessage, updateMessageStatus } = await import('@/lib/message-window-store')
@@ -1899,6 +1899,35 @@ describe('a live session', () => {
         expect(result.current.isSending).toBe(false)
     })
 
+    it('drops the row when the hub answers that it took nothing in: the message had been cancelled before its request arrived', async () => {
+        type Answer = { ok: boolean; cancelledBeforeArrival?: true }
+        const sendMessage = vi.fn(async (_sessionId: string, _text: string, _localId: string): Promise<Answer> => ({ ok: true, cancelledBeforeArrival: true }))
+        const api = { sendMessage } as unknown as ApiClient
+        const onSuccess = vi.fn()
+        const { makeClientSideId } = await import('@/lib/messages')
+        vi.mocked(makeClientSideId).mockReset().mockReturnValueOnce('local-a').mockReturnValueOnce('local-b')
+        const { result } = renderHook(
+            () => useSendMessage(api, 'session-A', { isActive: true, onSuccess }),
+            { wrapper: createWrapper() },
+        )
+        await act(async () => { await result.current.sendMessage('sent again, and cancelled before') })
+
+        // The row goes as it does for a cancel, and nothing is left to carry or to retry.
+        const { removeOptimisticMessage, updateMessageStatus } = await import('@/lib/message-window-store')
+        expect(removeOptimisticMessage).toHaveBeenCalledWith('session-A', 'local-a')
+        expect(updateMessageStatus).not.toHaveBeenCalledWith('session-A', 'local-a', expect.anything())
+        expect(onSuccess).not.toHaveBeenCalled()
+        const { listSends } = await import('@/lib/sendOutbox')
+        expect(listSends('session-A')).toEqual([])
+        expect(result.current.isSending).toBe(false)
+
+        // The wire is free: the next message goes out.
+        sendMessage.mockResolvedValueOnce({ ok: true })
+        await act(async () => { await result.current.sendMessage('this one is taken in') })
+        expect(sendMessage).toHaveBeenCalledTimes(2)
+        expect(sendMessage.mock.calls[1][2]).toBe('local-b')
+    })
+
     it('stopped in the ticks before its request starts, the request never leaves', async () => {
         const { posts, api } = holdingApi()
         const { makeClientSideId } = await import('@/lib/messages')
@@ -1909,7 +1938,7 @@ describe('a live session', () => {
         )
         // No act between the two: the send was handed over and its cancel comes before anything else ran.
         await result.current.sendMessage('changed my mind')
-        let stopped: 'dropped' | 'aborted' | 'aborted-again' | false = false
+        let stopped: 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false = false
         stopped = result.current.cancelSending('local-a')
         expect(stopped).toBe('aborted')
 
@@ -1926,7 +1955,7 @@ describe('a live session', () => {
         const { removeOptimisticMessage } = await import('@/lib/message-window-store')
         expect(sendMessage).toHaveBeenCalledTimes(1)
 
-        let stopped: 'dropped' | 'aborted' | 'aborted-again' | false = false
+        let stopped: 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false = false
         act(() => { stopped = result.current.cancelSending('local-b') })
         expect(stopped).toBe('dropped')
         expect(removeOptimisticMessage).toHaveBeenCalledWith('session-A', 'local-b')
@@ -1943,7 +1972,7 @@ describe('a live session', () => {
         vi.mocked(makeClientSideId).mockReset().mockReturnValueOnce('local-a')
         const first = renderHook(() => useSendMessage(api, 'session-A', { isActive: true }), { wrapper: createWrapper() })
         await act(async () => { await first.result.current.sendMessage('try me') })
-        let stopped: 'dropped' | 'aborted' | 'aborted-again' | false = false
+        let stopped: 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false = false
         act(() => { stopped = first.result.current.cancelSending('local-a') })
         expect(stopped).toBe('aborted')
         await act(async () => { posts[0]!.reject(new DOMException('The operation was aborted.', 'AbortError')) })
