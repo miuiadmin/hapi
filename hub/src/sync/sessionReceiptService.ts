@@ -84,7 +84,8 @@ export type SessionReceiptDeps = {
     getSession: (sessionId: string) => ReceiptSessionView | null
     /** Resume the session if it is not active; false when that could not be done now. */
     wake: (sessionId: string) => Promise<boolean>
-    sendMessage: (sessionId: string, payload: { text: string; localId: string }) => Promise<void>
+    /** What the hub answers is not looked at here. */
+    sendMessage: (sessionId: string, payload: { text: string; localId: string }) => Promise<unknown>
     /** The parent asked not to be started by receipts for now (a paused bot). */
     isHeld?: (parentSessionId: string) => boolean
     now?: () => number

@@ -49,7 +49,8 @@ export type SessionTaskRunnerDeps = {
     getSession: (sessionId: string) => WakeableSession | null
     /** Resume the session if it is not active; the result says whether it is running now, and if not, why. */
     wake: (sessionId: string) => Promise<SessionWakeResult>
-    sendMessage: (sessionId: string, payload: { text: string; localId: string }) => Promise<void>
+    /** What the hub answers is not looked at here. */
+    sendMessage: (sessionId: string, payload: { text: string; localId: string }) => Promise<unknown>
     /**
      * Remove a prompt the runner inserted but the task no longer counts (it
      * was deleted or paused while the insert was under way). The task says
