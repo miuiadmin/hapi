@@ -188,6 +188,12 @@ export function useAbortedSendReconciler(
                     forgetSendAborted(sessionId, localId)
                     continue
                 }
+                // Cancelled on the hub before it arrived: it will not be had, even if its request lands later.
+                if ((state.cancelledBeforeArrivalLocalIds ?? []).includes(localId)) {
+                    say('queuedMessages.cancelled', localId)
+                    forgetSendAborted(sessionId, localId)
+                    continue
+                }
                 const waiting = state.queuedLocalIds.includes(localId)
                     || (state.indeterminateLocalIds ?? []).includes(localId)
                 if (!waiting) {
