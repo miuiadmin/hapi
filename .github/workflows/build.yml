@@ -28,16 +28,22 @@
 #  - hapi-web-*.apk — the android-web/ WebView shell (fork-only, never PR'd
 #    upstream); its job builds web/dist itself for the bundled static layer.
 #
-# versionCode is the Unix epoch second of the build (date +%s): strictly
-# monotonic and Int32-safe past 2038. Previously yyyymmddNN
-# (date*100 + run_number%100), which regresses whenever run_number crosses a
-# 100 boundary inside one UTC day (seen 2026-11-10: 2026111098 → 2026111000,
-# Android then rejects the "downgrade"); no code parses the old format.
-# and across same-day reruns (run_attempt is 1 on every fresh run, so two tagged
-# builds on one UTC day collided — v18/v19 both got 2026102401). run_number is
-# repo-monotonic; %100 wraps only beyond 100 runs/day.
-# and same-day re-runs, and stays within the Android Int32 limit. versionName
-# tracks the CLI/hub release train from cli/package.json.
+# versionCode. Both jobs pass `-PhapiVersionCode` = the Unix epoch second of the
+# build (date +%s): strictly monotonic and Int32-safe past 2038. Before
+# 2026-11-10 it was yyyymmddNN (date*100 + run_number%100), which regressed
+# whenever run_number crossed a 100 boundary inside one UTC day (seen
+# 2026-11-10: 2026111098 → 2026111000, Android then rejects the "downgrade")
+# and collided on same-day tagged builds (run_attempt is 1 on every fresh run:
+# v18/v19 both got 2026102401). No code parses the old format.
+# The WebView shell's build reads that property. The NATIVE app's build does
+# not: since upstream's 5f151648 it uses the number of commits reachable from
+# the built commit and falls back to 1 without a history, so the android job
+# checks out the whole history and fails if the APK still says 1. It did not
+# do that from v29.5x to v29.86: the clone was one commit deep and every
+# native APK carried versionCode 1 (equal codes still install over each other;
+# nothing stopped a downgrade).
+# Asset names carry the epoch second in any case — it only has to be unique
+# per build. versionName tracks the CLI/hub release train from cli/package.json.
 name: build
 
 on:
@@ -131,6 +137,10 @@ jobs:
       HAPI_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.HAPI_UPLOAD_KEYSTORE_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The app's build derives versionCode from the commit count
+          # (android/app/build.gradle.kts); a one-commit clone makes it 1.
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -175,6 +185,15 @@ jobs:
           test -n "$apksigner"
           "$apksigner" verify --print-certs "$apk" | tee certs.txt
           grep -q 'CN=hapi upload' certs.txt || { echo '::error::APK not signed with the fork upload key'; exit 1; }
+      - name: Verify the APK's version code is not the no-history fallback
+        run: |
+          set -euo pipefail
+          apk="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f)"
+          aapt2="$(find "$ANDROID_HOME/build-tools -name aapt2 -type f | sort -V | tail -1)"
+          test -n "$aapt2"
+          got="$("$aapt2" dump badging "$apk" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")"
+          echo "versionCode in the APK: $got; commits reachable from HEAD: $(git -C .. rev-list --count HEAD)"
+          [ "${got:-0}" -gt 1 ] || { echo "::error::APK versionCode is '$got': the build fell back to 1 (it needs the whole history — fetch-depth: 0)"; exit 1; }
       - name: stage APK
         run: |
           set -e
@@ -196,9 +215,11 @@ jobs:
 
   # WebView shell APK (android-web/, fork-only long line — never PR'd upstream).
   # Mirrors the `android` job: same keystore secrets (constant signing
-  # identity), same versionName/versionCode source and formula, same
-  # latest/pinned naming scheme — but produces the hapi-web-*.apk alongside
-  # the native client. Needs web/dist for the bundled static layer, which the
+  # identity), same latest/pinned naming scheme — but produces the
+  # hapi-web-*.apk alongside the native client. Its versionCode is the epoch
+  # second passed as `-PhapiVersionCode`, which this app's build reads (the
+  # native app's derives its own — see the note at the top). Needs web/dist for
+  # the bundled static layer, which the
   # binaries job does not build, so it is built here the same way webapp.yml
   # does it.
   android-web:
