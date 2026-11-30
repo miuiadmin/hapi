@@ -52,8 +52,7 @@ import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePic
 import { resolvePendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
 import { HappyThread } from '@/components/AssistantChat/HappyThread'
 import { QueuedMessageActionsProvider } from '@/components/AssistantChat/queuedMessageActions'
-import { QueuedMessagesBar } from '@/components/AssistantChat/QueuedMessagesBar'
-import { SessionTasksBar } from '@/components/AssistantChat/SessionTasksBar'
+import { PendingPanelHost } from '@/components/AssistantChat/PendingPanel'
 import { AsyncQuestionsPanel } from '@/components/AssistantChat/AsyncQuestionsPanel'
 import { isAsyncRequestUserInput } from '@/components/ToolCard/requestUserInput'
 import { getPendingRequestNavigationTarget } from '@/lib/pendingRequests'
@@ -891,6 +890,9 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         attachments: [],
     })
     const [outlineOpen, setOutlineOpen] = useState(props.initialOutlineOpen ?? false)
+    // The pending panel (scheduled sends and tasks) is open. It opens over the same place as the
+    // outline, so the two are never open at once.
+    const [pendingOpen, setPendingOpen] = useState(false)
     const [terminalVisible, setTerminalVisible] = useState(false)
     // The ledger is only offered on a bot's home chat: the bot whose
     // `homeChatSessionId` is this session. One list query, shared with the sidebar.
@@ -2286,7 +2288,13 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
     }, [closeFilesPanel, filesPanelOpen, navigate, props.session.id])
 
     const handleToggleOutline = useCallback(() => {
+        setPendingOpen(false)
         setOutlineOpen((open) => !open)
+    }, [])
+
+    const handlePendingOpenChange = useCallback((open: boolean) => {
+        if (open) setOutlineOpen(false)
+        setPendingOpen(open)
     }, [])
 
     const handleViewTerminal = useCallback(() => {
@@ -2558,7 +2566,7 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
 
             <AssistantRuntimeProvider runtime={runtime}>
             {/* What can still be done with a message the agent does not have yet, shared by the
-                thread's waiting bubbles and the list of scheduled sends. It reads the composer,
+                thread's waiting bubbles and the pending panel's scheduled rows. It reads the composer,
                 so it sits inside the runtime. */}
             <QueuedMessageActionsProvider
                 api={props.api}
@@ -2568,6 +2576,8 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                 onEdit={({ pendingSchedule: restored }) => {
                     // Restore the schedule so the clock button re-activates
                     updatePendingSchedule(restored)
+                    // The text is in the composer now: the user is done with the panel for the moment.
+                    setPendingOpen(false)
                 }}
                 deliveryActive={props.session.active && props.session.thinking}
                 canSteer={props.session.active && props.session.thinking
@@ -2639,6 +2649,8 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                 <AbortRestoreConsumer messages={normalizedMessages} onAbortRestore={props.onAbortRestore ?? (() => {})} />
                 <DragDropZone disabled={(!props.session.active && !inactiveCanResume) || props.isSending || pendingSchedule != null || isScratchlistParking}>
                     <div className="relative flex min-h-0 flex-1 flex-col">
+                      {/* The pending panel opens over the terminal and the thread alike, and stops at the composer. */}
+                      <div className="relative flex min-h-0 flex-1 flex-col">
                         {canViewAgentTerminal && terminalMounted && (
                             // SessionChatInner is keyed by session.id, so switching sessions remounts this subtree.
                             <Suspense fallback={null}>
@@ -2735,8 +2747,16 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                             : props.onSearchTargetDismissed}
                     />
                     </div>
+                        <PendingPanelHost
+                            api={props.api}
+                            sessionId={props.session.id}
+                            open={pendingOpen}
+                            onOpenChange={handlePendingOpenChange}
+                        />
+                      </div>
 
-                    <div className={outlineOpen ? 'max-sm:hidden' : undefined}>
+                    {/* A panel open over the conversation takes the composer's place on a phone. */}
+                    <div className={outlineOpen || pendingOpen ? 'max-sm:hidden' : undefined}>
                         {codexCollaborationModeSupported && codexModelsState.error ? (
                             <div className="px-3 pb-2">
                                 <div className="mx-auto w-full max-w-content rounded-md bg-[var(--app-subtle-bg)] p-3 text-sm text-red-600">
@@ -2789,18 +2809,6 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                                     disabled={props.isSending || isScratchlistParking}
                                 />
                             ) : null}
-                            <SessionTasksBar api={props.api} sessionId={props.session.id} />
-                            <QueuedMessagesBar
-                                sessionId={props.session.id}
-                                api={props.api}
-                                pendingSchedule={pendingSchedule}
-                                pendingScheduleRevision={pendingScheduleRevision}
-                                onEdit={({ pendingSchedule: restored }) => {
-                                    // Restore the schedule so the clock button re-activates
-                                    updatePendingSchedule(restored)
-                                }}
-                                onCancelSending={props.onCancelSending}
-                            />
                         </div>
 
                         <GoalModeBanner banner={goalModeBanner.banner} onDismiss={goalModeBanner.dismiss} />

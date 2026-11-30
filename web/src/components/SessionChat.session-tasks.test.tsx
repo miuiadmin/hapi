@@ -1,16 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ApiError } from '@/api/client'
 import type { ApiClient } from '@/api/client'
 import { SessionChat } from './SessionChat'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ToastProvider } from '@/lib/toast-context'
+import { clearMessageWindow, ingestIncomingMessages } from '@/lib/message-window-store'
 import type { DecryptedMessage, Session } from '@/types/api'
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
     ...(await importOriginal<Record<string, unknown>>()),
     useNavigate: () => async () => {}
+}))
+// The terminal itself needs a PTY; here only where it is drawn matters.
+vi.mock('@/components/AgentTerminal/AgentTerminalView', () => ({
+    AgentTerminalView: (props: { visible: boolean; className?: string }) => (
+        <div data-testid="agent-terminal" data-visible={String(props.visible)} className={props.className} />
+    )
 }))
 
 class ResizeObserverStub {
@@ -25,13 +32,16 @@ if (typeof Element.prototype.scrollTo !== 'function') {
     Element.prototype.scrollTo = function scrollTo() {}
 }
 
-function makeSession(permissionMode: Session['permissionMode'] = 'default'): Session {
+function makeSession(
+    permissionMode: Session['permissionMode'] = 'default',
+    metadata: Record<string, unknown> = {}
+): Session {
     return {
         id: 'ses-1',
         active: true,
         thinking: false,
         activeTurnStartedAt: null,
-        metadata: { flavor: 'claude', path: '/repo', host: 'machine' },
+        metadata: { flavor: 'claude', path: '/repo', host: 'machine', permissionMode, ...metadata },
         permissionMode
     } as unknown as Session
 }
@@ -41,7 +51,23 @@ const rows: DecryptedMessage[] = [
         content: { role: 'user', content: { type: 'text', text: 'first question' } } }
 ]
 
-function shell(api: Record<string, unknown>, permissionMode: Session['permissionMode'] = 'default') {
+/** A message scheduled for an hour ahead: not sent yet, so it waits in the pending panel. */
+function scheduledRow(): DecryptedMessage {
+    return { id: 'u2', seq: 2, localId: 'u2-local', createdAt: 2_000, invokedAt: null, scheduledAt: Date.now() + 60 * 60_000, status: 'queued',
+        content: { role: 'user', content: { type: 'text', text: 'the report' } } } as DecryptedMessage
+}
+
+const repeatTask = {
+    id: 'task-1', sessionId: 'ses-1', kind: 'repeat', state: 'active', items: [{ text: 'check progress' }],
+    intervalMs: 10 * 60_000, maxRuns: null, runCount: 0, totalRuns: null, nextRunAt: Date.now() + 10 * 60_000, pending: false,
+    startAt: 1, lastRunAt: null, lastError: null, createdAt: 1, updatedAt: 1
+}
+
+function shell(
+    api: Record<string, unknown>,
+    permissionMode: Session['permissionMode'] = 'default',
+    metadata: Record<string, unknown> = {}
+) {
     api.fetchTranscriptionProviders = vi.fn(async () => [])
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     return (
@@ -50,7 +76,7 @@ function shell(api: Record<string, unknown>, permissionMode: Session['permission
                 <ToastProvider>
                     <SessionChat
                         api={api as unknown as ApiClient}
-                        session={makeSession(permissionMode)}
+                        session={makeSession(permissionMode, metadata)}
                         messages={rows}
                         messagesWarning={null}
                         hasMoreMessages={false}
@@ -81,6 +107,77 @@ describe('session tasks in the chat', () => {
     afterEach(() => {
         cleanup()
         vi.restoreAllMocks()
+        clearMessageWindow('ses-1')
+    })
+
+    it('keeps the conversation whole: what waits ahead is behind a tab on its right edge, not above the composer', async () => {
+        const api = { listSessionTasks: vi.fn(async () => ({ tasks: [repeatTask] })) }
+        ingestIncomingMessages('ses-1', [scheduledRow()])
+        render(shell(api))
+        // One scheduled send and one task, the task first to go out.
+        const tab = await screen.findByRole('button', { name: /^Pending: 2, next in 10m/ })
+        expect(tab.className.split(/\s+/)).toEqual(expect.arrayContaining(['absolute', 'right-0', 'top-1/2']))
+        // Nothing of it takes room from the conversation.
+        expect(screen.queryByText('Tasks')).toBeNull()
+        expect(document.querySelector('[data-task-id]')).toBeNull()
+        expect(document.querySelector('[data-testid="pending-panel-row"]')).toBeNull()
+        expect(screen.queryByRole('dialog', { name: 'Pending' })).toBeNull()
+
+        fireEvent.click(tab)
+        const panel = await screen.findByRole('dialog', { name: 'Pending' })
+        expect(within(panel).getByText('the report')).toBeTruthy()
+        expect(within(panel).getByText('check progress')).toBeTruthy()
+        // A panel open over the conversation takes the composer's place on a phone, as the outline does.
+        const composerBlock = () => screen.getByTestId('composer-shell').parentElement!
+        expect(composerBlock().className).toContain('max-sm:hidden')
+
+        fireEvent.keyDown(panel, { key: 'Escape' })
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Pending' })).toBeNull())
+        expect(composerBlock().className).not.toContain('max-sm:hidden')
+        expect(screen.getByRole('button', { name: /^Pending: 2/ })).toBeTruthy()
+    })
+
+    it('keeps the tab when the terminal replaces the thread, and opens the panel over it', async () => {
+        const api = { listSessionTasks: vi.fn(async () => ({ tasks: [] })) }
+        ingestIncomingMessages('ses-1', [scheduledRow()])
+        render(shell(api, 'default', { startingMode: 'pty' }))
+        const tab = await screen.findByRole('button', { name: /^Pending: 1/ })
+        expect(screen.queryByTestId('agent-terminal')).toBeNull()
+
+        // The header's terminal switch swaps the thread for the terminal, in place (the composer's own button
+        // opens the terminal page instead).
+        const headerToggles = screen.getAllByRole('button', { name: 'Terminal' }).filter((button) => !button.closest('[data-testid="composer-shell"]'))
+        expect(headerToggles).toHaveLength(1)
+        fireEvent.click(headerToggles[0]!)
+        await screen.findByTestId('agent-terminal')
+        expect(screen.getByTestId('agent-terminal')).toHaveAttribute('data-visible', 'true')
+        // The thread made way.
+        const viewport = document.querySelector('[data-hapi-thread-viewport]')!
+        expect(viewport).toBeTruthy()
+        expect(viewport.closest('.hidden')).not.toBeNull()
+        // The tab was not hidden with it: it is drawn beside the terminal, as beside the thread.
+        const tabStill = screen.getByTestId('pending-panel-tab')
+        expect(tabStill.closest('.hidden')).toBeNull()
+        expect(tabStill).toBe(tab)
+        fireEvent.click(tabStill)
+        expect(await screen.findByRole('dialog', { name: 'Pending' })).toBeTruthy()
+    })
+
+    it('closes the panel when a scheduled message is taken back to the composer, though a task is still in it', async () => {
+        const api = {
+            listSessionTasks: vi.fn(async () => ({ tasks: [repeatTask] })),
+            cancelMessage: vi.fn(async () => ({ status: 'cancelled', localId: 'u2-local' })),
+        }
+        ingestIncomingMessages('ses-1', [scheduledRow()])
+        render(shell(api))
+        fireEvent.click(await screen.findByRole('button', { name: /^Pending: 2/ }))
+        const panel = await screen.findByRole('dialog', { name: 'Pending' })
+        fireEvent.click(within(panel).getByRole('button', { name: 'Edit message' }))
+        await waitFor(() => expect(api.cancelMessage).toHaveBeenCalledWith('ses-1', 'u2'))
+        // The text is in the composer now: the user is done with the panel, which closes on its own.
+        // The task it still holds stays behind the tab.
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Pending' })).toBeNull())
+        expect(screen.getByRole('button', { name: /^Pending: 1/ })).toBeTruthy()
     })
 
     it('offers Repeat and Queue in the clock panel on a hub with the task routes', async () => {

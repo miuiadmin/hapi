@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HUB_HOLD_GRACE_MS } from '@/components/AssistantChat/messages/UserSendState'
 import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
@@ -49,6 +50,8 @@ const api = { cancelMessage: mocks.cancelMessage } as unknown as ApiClient
 
 type Options = {
     agentBusy?: boolean
+    /** When the turn the agent is on began, if one is. */
+    turnStartedAt?: number | null
     pendingSchedule?: PendingSchedule | null
     onCancelSending?: (localId: string) => 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false
     onEdit?: (params: { text: string; pendingSchedule: PendingSchedule | null }) => void
@@ -62,7 +65,7 @@ function mount(options: Options = {}) {
                 {/* The rows sit in the thread's own list, after the thread's messages. */}
                 <div className="happy-thread-messages flex flex-col gap-3">
                     <div data-hapi-message-role="assistant">the answer so far</div>
-                    <PendingUserMessages sessionId={sid} agentBusy={next.agentBusy ?? false} />
+                    <PendingUserMessages sessionId={sid} agentBusy={next.agentBusy ?? false} turnStartedAt={next.turnStartedAt ?? null} />
                 </div>
             </QueuedMessageActionsProvider>
         </QueryClientProvider>
@@ -126,7 +129,8 @@ describe('PendingUserMessages', () => {
     })
 
     it('says it is sending until the agent takes it: the agent being busy alone does not make it queued', () => {
-        ingestIncomingMessages(sid, [serverRow()])
+        // Just sent, and already the hub's: the session looks busy because of it.
+        ingestIncomingMessages(sid, [{ ...serverRow(), createdAt: Date.now() }])
         const view = mount()
         expect(statusOf('take this')).toHaveAttribute('data-phase', 'sending')
         expect(statusOf('take this')).toHaveTextContent('queuedMessages.sending')
@@ -139,7 +143,7 @@ describe('PendingUserMessages', () => {
     })
 
     it('says it is queued only for a message the hub took while the agent was already working', () => {
-        ingestIncomingMessages(sid, [serverRow()])
+        ingestIncomingMessages(sid, [{ ...serverRow(), createdAt: Date.now() }])
         const view = mount({ agentBusy: true })
         // Still on its way to the hub, with the agent already working: on its way all the same.
         expect(statusOf('take this')).toHaveAttribute('data-phase', 'sending')
@@ -332,6 +336,81 @@ describe('PendingUserMessages', () => {
         act(() => { markSendAborted(sid, 'local-none'); forgetSendAborted(sid, 'local-none') })
         expect(textsOf()).toEqual([expect.stringContaining('typed later'), expect.stringContaining('sent earlier, retried')])
         expect(statusOf('sent earlier, retried')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+    })
+
+    it('a message the hub took during a turn waits for that turn — read from the turn itself when the row carries no mark of it', () => {
+        // The conversation is loaded after a reload. The hub's row has no "queued" of the page's own (the
+        // hub stores none), and the agent is on a turn that began at 1,000, before the hub took the message.
+        const takenAt = Date.now() - 2_000
+        ingestIncomingMessages(sid, [hubRow('sent during the turn', 'local-a', 3, { createdAt: takenAt })])
+        const view = mount({ agentBusy: true, turnStartedAt: takenAt - 1_000 })
+        expect(waitingRows()[0]).toHaveAttribute('data-hapi-send-phase', 'waiting')
+        expect(statusOf('sent during the turn')).toHaveTextContent('queuedMessages.waiting')
+        // A turn that began with the message itself is not one it waits for: the session only looks busy because of it.
+        view.show({ agentBusy: true, turnStartedAt: takenAt })
+        expect(statusOf('sent during the turn')).toHaveTextContent('queuedMessages.sending')
+        view.show({ agentBusy: true, turnStartedAt: null })
+        expect(statusOf('sent during the turn')).toHaveTextContent('queuedMessages.sending')
+        // The agent free: on its way.
+        view.show({ agentBusy: false, turnStartedAt: takenAt - 1_000 })
+        expect(statusOf('sent during the turn')).toHaveTextContent('queuedMessages.sending')
+    })
+
+    it('a message the hub has held a while, with the agent still working, waits — and is read again when its time is up', () => {
+        vi.useFakeTimers()
+        try {
+            const takenAt = Date.now() - 4_000
+            ingestIncomingMessages(sid, [hubRow('held by the hub', 'local-a', 3, { createdAt: takenAt })])
+            mount({ agentBusy: true })
+            // Held for four seconds: given to be still on its way.
+            expect(statusOf('held by the hub')).toHaveTextContent('queuedMessages.sending')
+            // Held for longer than it is given to be: on its way no longer. The agent is working, and the hub has
+            // not handed it over.
+            act(() => { vi.advanceTimersByTime(HUB_HOLD_GRACE_MS - 4_000 + 100) })
+            expect(statusOf('held by the hub')).toHaveTextContent('queuedMessages.waiting')
+            expect(waitingRows()[0]).toHaveAttribute('data-hapi-send-phase', 'waiting')
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('a message the hub has held for longer than that already, as one loaded with the conversation, waits at once', () => {
+        ingestIncomingMessages(sid, [hubRow('loaded with the conversation', 'local-a', 3, { createdAt: Date.now() - 60_000 })])
+        mount({ agentBusy: true })
+        expect(statusOf('loaded with the conversation')).toHaveTextContent('queuedMessages.waiting')
+    })
+
+    it('a retried message keeps the word the page gives it: it is on its way again, whatever the times of its first send', () => {
+        ingestIncomingMessages(sid, [hubRow('failed the first time', 'local-a', 3, { createdAt: Date.now() - 60_000, status: 'failed' })])
+        const view = mount({ agentBusy: true })
+        // A failed message is not waiting: the thread draws it itself, as a failed bubble.
+        expect(waitingRows()).toHaveLength(0)
+        // What retryMessage does to the row: it waits again, with the page's word on it.
+        act(() => { updateMessageStatus(sid, 'local-a', 'sending') })
+        view.show({ agentBusy: true })
+        expect(statusOf('failed the first time')).toHaveAttribute('data-phase', 'sending')
+        expect(statusOf('failed the first time')).toHaveTextContent('queuedMessages.sending')
+    })
+
+    it('keeps saying a message waits when the window is read again and its row loses the mark the page gave it', () => {
+        ingestIncomingMessages(sid, [hubRow('waits', 'local-a', 3, { createdAt: 5_000 })])
+        const view = mount({ agentBusy: true })
+        updateMessageStatus(sid, 'local-a', 'queued')
+        view.show({ agentBusy: true })
+        expect(statusOf('waits')).toHaveTextContent('queuedMessages.waiting')
+        // The window is read again from the hub, as it is after a reconnect: the hub's copy of this row
+        // carries no status of the page's own.
+        act(() => { clearMessageWindow(sid); ingestIncomingMessages(sid, [hubRow('waits', 'local-a', 3, { createdAt: 5_000 })]) })
+        view.show({ agentBusy: true, turnStartedAt: 1_000 })
+        expect(getMessageWindowState(sid).messages.find((message) => message.localId === 'local-a')?.status).toBeUndefined()
+        expect(statusOf('waits')).toHaveTextContent('queuedMessages.waiting')
+    })
+
+    it('a message still on its way to the hub is sending, whatever turn is on', () => {
+        mount({ agentBusy: true, turnStartedAt: 1_000 })
+        act(() => { appendOptimisticMessage(sid, typed('local-new', 'typed during the turn', 9_000)) })
+        expect(statusOf('typed during the turn')).toHaveAttribute('data-phase', 'sending')
+        expect(statusOf('typed during the turn')).toHaveTextContent('queuedMessages.sending')
     })
 
     it('keeps what is still unsettled about a delivery ahead of the place in line', () => {

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isSessionTaskMessageLocalId } from '@hapi/protocol'
 import type { AttachmentMetadata, DecryptedMessage } from '@/types/api'
 import type { QueuedRowActions } from '@/components/AssistantChat/queuedMessageActions'
@@ -9,7 +9,7 @@ import { useTranslation } from '@/lib/use-translation'
 import { useOptionalQueuedMessageActions } from '@/components/AssistantChat/queuedMessageActions'
 import { FromTaskChip, getUserBubbleClassName, UserBubbleContent } from '@/components/AssistantChat/messages/user-bubble'
 import { MessageAttachments } from '@/components/AssistantChat/messages/MessageAttachments'
-import { getUserSendPhase, UserSendLine } from '@/components/AssistantChat/messages/UserSendState'
+import { getUserSendPhase, HUB_HOLD_GRACE_MS, UserSendLine } from '@/components/AssistantChat/messages/UserSendState'
 
 /** What a row offers outside a session (a test that renders it on its own): its state, and nothing to click. */
 const NO_ACTIONS: QueuedRowActions = {
@@ -38,6 +38,37 @@ const NO_ACTIONS: QueuedRowActions = {
 /** Every message the user sends passes through this list; this only keeps the remembered ones from growing for ever. */
 const DRAWN_KEEP = 32
 
+/** Whether this row says it is sending only because the hub has not held it for long yet (see `getUserSendPhase`). */
+function isInHoldGrace(row: DecryptedMessage, turnStartedAt: number | null): boolean {
+    // A row without a word of the page's own and with a sequence number is the hub's; of those, one that is
+    // sending is so only for as long as the hub has held it.
+    return row.status == null && row.seq != null && getUserSendPhase(row, true, 1, turnStartedAt) === 'sending'
+}
+
+/**
+ * Reads the rows again when the first of those has been held as long as it is given to be on its
+ * way: from then on it waits, and says so.
+ */
+function useHoldGraceExpiry(rows: readonly DecryptedMessage[], agentBusy: boolean, turnStartedAt: number | null): void {
+    const [, setTick] = useState(0)
+    const expiry = useMemo(() => {
+        let first: number | null = null
+        if (agentBusy) {
+            for (const row of rows) {
+                if (!isInHoldGrace(row, turnStartedAt)) continue
+                const at = (row.createdAt ?? 0) + HUB_HOLD_GRACE_MS
+                if (first === null || at < first) first = at
+            }
+        }
+        return first
+    }, [rows, agentBusy, turnStartedAt])
+    useEffect(() => {
+        if (expiry === null) return
+        const timer = window.setTimeout(() => setTick((tick) => tick + 1), Math.max(0, expiry - Date.now()) + 16)
+        return () => window.clearTimeout(timer)
+    }, [expiry])
+}
+
 /** The last `keep` of them, in the order they came. */
 function keepLast(keys: Set<string>, keep: number): Set<string> {
     for (const key of keys) {
@@ -54,6 +85,8 @@ function PendingUserMessage(props: {
     sessionId: string
     agentBusy: boolean
     arrived: boolean
+    /** When the turn the agent is on began, if one is: a message the hub took after that waits for it. */
+    turnStartedAt: number | null
     actions: QueuedRowActions
     /** Set once the row is in the list: the thread follows its tail and plays the row's arrival. */
     onShown: (row: HTMLDivElement) => void
@@ -66,7 +99,9 @@ function PendingUserMessage(props: {
     const { t } = useTranslation()
     const { text, attachments } = readUserContent(row)
     const fromTask = isSessionTaskMessageLocalId(row.localId)
-    const sendState = { sessionId: props.sessionId, row, actions, agentBusy: props.agentBusy, position: props.position }
+    const sendState = {
+        sessionId: props.sessionId, row, actions, agentBusy: props.agentBusy, position: props.position, turnStartedAt: props.turnStartedAt,
+    }
     // Whether the message arrived, decided once, as this row was first drawn: the thread animates it
     // through this attribute (see HappyThread), which stays for as long as the row does.
     const [arrived] = useState(() => props.arrived)
@@ -77,7 +112,7 @@ function PendingUserMessage(props: {
             data-hapi-message-role="user"
             data-hapi-pending-row="true"
             data-hapi-local-send={arrived ? 'true' : undefined}
-            data-hapi-send-phase={getUserSendPhase(row, props.agentBusy, props.position)}
+            data-hapi-send-phase={getUserSendPhase(row, props.agentBusy, props.position, props.turnStartedAt)}
         >
             <div className={getUserBubbleClassName(row.status)}>
                 {fromTask ? (
@@ -129,10 +164,13 @@ function readUserContent(row: DecryptedMessage): { text: string; attachments: At
 export function PendingUserMessages(props: {
     sessionId: string
     agentBusy: boolean
+    /** When the turn the agent is on began, if one is (the session's `activeTurnStartedAt`). */
+    turnStartedAt?: number | null
     /** A waiting row was just drawn in the thread. */
     onRowShown?: (row: HTMLElement) => void
 }) {
     const waiting = useWaitingMessages(props.sessionId)
+    useHoldGraceExpiry(waiting, props.agentBusy, props.turnStartedAt ?? null)
     // Read here, in the component that also reads the rows, so a change to either re-reads both:
     // a row acted on and its actions must never be a render apart.
     const queuedActions = useOptionalQueuedMessageActions()
@@ -159,6 +197,7 @@ export function PendingUserMessages(props: {
                         sessionId={props.sessionId}
                         agentBusy={props.agentBusy}
                         arrived={drawn.committed && !drawn.keys.has(key)}
+                        turnStartedAt={props.turnStartedAt ?? null}
                         actions={queuedActions?.row(row) ?? NO_ACTIONS}
                         onShown={props.onRowShown ?? noop}
                     />

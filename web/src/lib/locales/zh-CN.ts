@@ -1190,6 +1190,13 @@ export default {
   'queuedMessages.edit': '编辑这条消息',
   'queuedMessages.cancelTooLate': '代理已经接手这条消息，没能取消。',
   'queuedMessages.editDraftKept': '输入框里还有没发的内容，这条消息留在原处。',
+  'pendingPanel.title': '待处理',
+  'pendingPanel.close': '收起待处理面板',
+  'pendingPanel.tabLabel': '待处理：{count} 项',
+  'pendingPanel.tabLabelNext': '待处理：{count} 项，下一个 {when}',
+  'pendingPanel.next': '下一个 {when}',
+  'pendingPanel.scheduled': '定时发送',
+  'pendingPanel.attention': '有任务需要你看一下',
 
   // Fork / rewind preview, fed by the hub fork-preview endpoint
   'forkPreview.title': '从这里开始一个新会话',

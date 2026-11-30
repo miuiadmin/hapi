@@ -1192,6 +1192,13 @@ export default {
   'queuedMessages.edit': 'Edit message',
   'queuedMessages.cancelTooLate': 'The agent had already taken this message, so it could not be cancelled.',
   'queuedMessages.editDraftKept': 'The composer holds a draft, so this message was left in place.',
+  'pendingPanel.title': 'Pending',
+  'pendingPanel.close': 'Close the pending panel',
+  'pendingPanel.tabLabel': 'Pending: {count}',
+  'pendingPanel.tabLabelNext': 'Pending: {count}, next {when}',
+  'pendingPanel.next': 'Next {when}',
+  'pendingPanel.scheduled': 'Scheduled sends',
+  'pendingPanel.attention': 'A task needs a look',
 
   // Fork / rewind preview, fed by the hub fork-preview endpoint
   'forkPreview.title': 'Start a new session from here',

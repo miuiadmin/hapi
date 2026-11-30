@@ -300,4 +300,35 @@ describe('waiting messages copy', () => {
             expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
         }
     })
+
+    it('names the pending panel and its tab in every locale, not the English copy', () => {
+        const keys = Object.keys(english).filter((key) => key.startsWith('pendingPanel.'))
+        expect(keys.length).toBeGreaterThanOrEqual(7)
+        for (const key of keys) {
+            for (const [locale, dict] of dictionaries) {
+                expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+            }
+        }
+        // The tab says how many things wait there, and when the next one goes out.
+        for (const [locale, dict] of [...dictionaries, ['en', english]] as Array<[string, Record<string, string>]>) {
+            expect(translate(dict)('pendingPanel.tabLabel', { count: 3 }), locale).toMatch(/3/)
+            const next = translate(dict)('pendingPanel.tabLabelNext', { count: 3, when: 'X' })
+            expect(next, locale).toMatch(/3/)
+            expect(next, locale).toContain('X')
+            expect(translate(dict)('pendingPanel.next', { when: 'X' }), locale).toContain('X')
+        }
+    })
+
+    it('has a translation for every pendingPanel.* key the source asks for (a missing one shows as the key itself)', () => {
+        const used = new Set<string>()
+        for (const file of sourceFiles(SRC)) {
+            const text = readFileSync(file, 'utf8')
+            for (const match of text.matchAll(/\bt\(\s*'(pendingPanel\.[A-Za-z0-9_.]*)'/g)) {
+                used.add(match[1])
+            }
+        }
+        expect(used.size).toBeGreaterThanOrEqual(7)
+        expect([...used].filter((key) => !(key in english)), 'keys used in source but missing from en').toEqual([])
+    })
 })

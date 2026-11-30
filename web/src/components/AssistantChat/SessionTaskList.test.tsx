@@ -6,7 +6,8 @@ import type { ApiClient } from '@/api/client'
 import { ApiError } from '@/api/client'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ToastProvider, useToast } from '@/lib/toast-context'
-import { SessionTasksBar } from './SessionTasksBar'
+import { useSessionTasks } from '@/hooks/queries/useSessionTasks'
+import { SessionTaskList } from './SessionTaskList'
 
 const MINUTE = 60_000
 
@@ -87,7 +88,7 @@ function fakeHub(options: HubOptions = {}) {
                 : entry)
             return { task: current.find((entry) => entry.id === taskId) ?? task() }
         }),
-        // The bar has no history any more; a call here would be the clock panel's job done in the wrong place.
+        // The list has no history any more; a call here would be the clock panel's job done in the wrong place.
         listSessionTaskRuns: vi.fn(async () => ({ runs: [] })),
     }
     return {
@@ -120,13 +121,29 @@ function ToastMessages() {
     return <div data-testid="toasts">{toasts.map((toast) => <span key={toast.id}>{toast.title}</span>)}</div>
 }
 
+/** The list as the pending panel draws it: the panel reads the list itself and hands it on. */
+function List({ api, headingId = 'tasks' }: { api: ApiClient; headingId?: string }) {
+    const { tasks, error, unsupported, refetch } = useSessionTasks(api, 'session-1')
+    return (
+        <SessionTaskList
+            api={api}
+            sessionId="session-1"
+            headingId={headingId}
+            tasks={tasks}
+            error={error}
+            unsupported={unsupported}
+            refetch={refetch}
+        />
+    )
+}
+
 function mount(hub: Hub, withToasts = false) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-    const bar = <SessionTasksBar api={hub.api as unknown as ApiClient} sessionId="session-1" />
+    const list = <List api={hub.api as unknown as ApiClient} />
     render(
         <QueryClientProvider client={queryClient}>
             <I18nProvider>
-                {withToasts ? <ToastProvider><ToastMessages />{bar}</ToastProvider> : bar}
+                {withToasts ? <ToastProvider><ToastMessages />{list}</ToastProvider> : list}
             </I18nProvider>
         </QueryClientProvider>
     )
@@ -137,7 +154,7 @@ function setup(options: HubOptions = {}, withToasts = true) {
     return mount(fakeHub(options), withToasts)
 }
 
-/** Waits for the first list call to settle; the bar shows nothing before that. */
+/** Waits for the first list call to settle; the list shows nothing before that. */
 async function settleList(api: Hub['api']) {
     await waitFor(() => expect(api.listSessionTasks).toHaveBeenCalled())
     await act(async () => { await Promise.resolve() })
@@ -149,7 +166,7 @@ async function refetchTasks(queryClient: QueryClient) {
     })
 }
 
-describe('SessionTasksBar', () => {
+describe('SessionTaskList', () => {
     it('renders nothing while the session has no tasks, once the list has loaded', async () => {
         const { api, listCalls } = setup()
         await settleList(api)
@@ -186,7 +203,7 @@ describe('SessionTasksBar', () => {
         expect(screen.queryByRole('button', { name: 'History' })).toBeNull()
         expect(api.listSessionTaskRuns).not.toHaveBeenCalled()
 
-        // Nor once a task came and went again: the last row takes the whole bar with it.
+        // Nor once a task came and went again: the last row takes the whole list with it.
         cleanup()
         const withTask = setup({ tasks: [task()] })
         await screen.findByRole('listitem')
@@ -234,7 +251,7 @@ describe('SessionTasksBar', () => {
         expect(rows[1].textContent).toContain('b')
         expect(rows[1].textContent).toContain('Paused')
         expect(list).toBeTruthy()
-        // The rules the bar follows, in short.
+        // The rules the list follows, in short.
         expect(screen.getByText('If the agent is still busy when a run is due, that run is skipped.')).toBeTruthy()
         expect(screen.getByText('If the session is not running, the hub resumes it first.')).toBeTruthy()
     })
@@ -472,7 +489,7 @@ describe('SessionTasksBar', () => {
         await waitFor(() => expect(api.updateSessionTask).toHaveBeenCalledWith('session-1', 'task-1', { paused: true }))
         await waitFor(() => expect(screen.getAllByRole('listitem')).toHaveLength(1))
         expect(screen.getAllByRole('listitem')[0].getAttribute('data-task-id')).toBe('task-2')
-        // The failed refetch is visible, with a way to retry, instead of a silent empty bar.
+        // The failed refetch is visible, with a way to retry, instead of a silent empty list.
         await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Tasks could not be loaded.'), { timeout: 6000 })
         expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
         // A task that is gone was not "refused": no note claims the pause failed.
@@ -570,9 +587,9 @@ describe('SessionTasksBar', () => {
         await waitFor(() => expect(screen.getByTestId('toasts').textContent).toBe('Task deleted. The agent had already taken its prompt and will run it.'))
     })
 
-    it('shows a failed load with a retry instead of a silent empty bar', async () => {
+    it('shows a failed load with a retry instead of a silent empty list', async () => {
         const { api } = setup({ tasks: [task()], listError: new ApiError('HTTP 502 Bad Gateway', 502) })
-        // The query's own policy retries a 5xx twice before the bar gives up.
+        // The query's own policy retries a 5xx twice before the list gives up.
         const alert = await screen.findByRole('alert', {}, { timeout: 6000 })
         expect(alert.textContent).toContain('Tasks could not be loaded.')
         expect(within(alert).getByRole('button', { name: 'Retry' })).toBeTruthy()
@@ -583,6 +600,19 @@ describe('SessionTasksBar', () => {
         const row = await screen.findByRole('listitem')
         expect(row.textContent).toContain('check progress')
         expect(screen.queryByRole('alert')).toBeNull()
+    })
+
+    it('keeps saying the list could not be read while it is asked again, until the answer comes', async () => {
+        // The query's own policy retries a 5xx twice before the list gives up.
+        setup({ listError: new ApiError('HTTP 502 Bad Gateway', 502) })
+        const alert = await screen.findByRole('alert', {}, { timeout: 6000 })
+        // Asked again: the query is pending, and its error is gone for as long as the request is out. The
+        // failure stays said — with the tab of the pending panel, which would else close over this button.
+        fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+        for (const _ of [0, 1, 2]) {
+            await act(async () => { await Promise.resolve() })
+            expect(screen.getByRole('alert').textContent).toContain('Tasks could not be loaded.')
+        }
     })
 
     it('runs a task now, showing it due at once and clearing its error', async () => {
@@ -658,36 +688,31 @@ describe('SessionTasksBar', () => {
         expect(screen.getByRole('listitem').querySelector('span.line-clamp-2')?.textContent).toBe('check progress\nand the build')
     })
 
-    it('lets the open editor take the height it needs instead of scrolling inside the capped task list', async () => {
+    it('opens the editor inside the list, under its row, in a list that is never capped', async () => {
         setup({ tasks: [task()] })
         await screen.findByRole('listitem')
         const list = screen.getByRole('list', { name: 'Tasks' })
-        // Many tasks scroll inside the bar. The editor opens inside the list, under its row: capped, its own
-        // fields would scroll in a small inner box with Save below the fold (jsdom lays nothing out, so the
-        // classes are what is checked).
-        expect(list.className.split(/\s+/)).toEqual(expect.arrayContaining(['max-h-48', 'overflow-y-auto']))
+        // The panel's own body scrolls. A capped list would scroll the editor's fields in a small inner box,
+        // with Save below its fold (jsdom lays nothing out, so the classes are what is checked).
+        expect(list.className.split(/\s+/)).not.toContain('max-h-48')
+        expect(list.className.split(/\s+/)).not.toContain('overflow-y-auto')
 
         fireEvent.click(screen.getByRole('button', { name: 'Edit task' }))
         const editor = await screen.findByRole('group', { name: 'Edit task' })
         expect(editor.closest('ul')).toBe(list)
-        expect(list.className.split(/\s+/)).not.toContain('max-h-48')
-        expect(list.className.split(/\s+/)).not.toContain('overflow-y-auto')
 
-        // Closed, the list is capped again.
         fireEvent.click(within(editor).getByRole('button', { name: 'Cancel' }))
         await waitFor(() => expect(screen.queryByRole('group', { name: 'Edit task' })).toBeNull())
-        expect(list.className.split(/\s+/)).toEqual(expect.arrayContaining(['max-h-48', 'overflow-y-auto']))
+        expect(screen.getAllByText('If the session is not running, the hub resumes it first.')).toHaveLength(1)
     })
 
-    it('closes the editor when the task being edited leaves the list, so the list is capped and its hints are back', async () => {
+    it('closes the editor when the task being edited leaves the list, so its hints are back', async () => {
         const view = setup({ tasks: [task(), task({ id: 'task-2', kind: 'queue', items: [{ text: 'a' }, { text: 'b' }], totalRuns: 2, createdAt: 2 })] })
         const rows = await screen.findAllByRole('listitem')
-        const list = screen.getByRole('list', { name: 'Tasks' })
         const wake = 'If the session is not running, the hub resumes it first.'
         fireEvent.click(within(rows[0]).getByRole('button', { name: 'Edit task' }))
         const editor = await screen.findByRole('group', { name: 'Edit task' })
-        expect(list.className.split(/\s+/)).not.toContain('max-h-48')
-        // The bar's own line stepped aside for the editor's copy of the rule.
+        // The list's own line stepped aside for the editor's copy of the rule.
         expect(within(editor).getByText(wake)).toBeTruthy()
         expect(screen.getAllByText(wake)).toHaveLength(1)
 
@@ -697,8 +722,7 @@ describe('SessionTasksBar', () => {
         await refetchTasks(view.queryClient)
         await waitFor(() => expect(screen.queryByRole('group', { name: 'Edit task' })).toBeNull())
         expect(screen.getAllByRole('listitem')).toHaveLength(1)
-        expect(list.className.split(/\s+/)).toEqual(expect.arrayContaining(['max-h-48', 'overflow-y-auto']))
-        // No editor is left, so the one line there is the bar's own again.
+        // No editor is left, so the one line there is the list's own again.
         expect(screen.getAllByText(wake)).toHaveLength(1)
     })
 
@@ -710,7 +734,7 @@ describe('SessionTasksBar', () => {
         expect(screen.getAllByText(skip)).toHaveLength(1)
         expect(screen.getAllByText(wake)).toHaveLength(1)
 
-        // A repeat task: its editor repeats both rules, so the bar's own lines step aside.
+        // A repeat task: its editor repeats both rules, so the list's own lines step aside.
         fireEvent.click(within(rows[0]).getByRole('button', { name: 'Edit task' }))
         const editor = await screen.findByRole('group', { name: 'Edit task' })
         expect(within(editor).getAllByText(skip)).toHaveLength(1)
@@ -864,7 +888,7 @@ describe('SessionTasksBar', () => {
     })
 
     it('offers Run now and Edit without asking the history route, and never asks for it', async () => {
-        // The runs are the clock panel's; the bar no longer learns anything from the history route, so a hub
+        // The runs are the clock panel's; the list no longer learns anything from the history route, so a hub
         // that answers it with 404 changes nothing here, and no request is spent on a session's open.
         const hub = fakeHub({ tasks: [task()] })
         hub.api.listSessionTaskRuns.mockRejectedValue(new ApiError('HTTP 404 Not Found: {"error":"Not Found"}', 404))

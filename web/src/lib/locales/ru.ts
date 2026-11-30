@@ -1040,6 +1040,13 @@ export default {
   'queuedMessages.edit': 'Изменить сообщение',
   'queuedMessages.cancelTooLate': 'Агент уже принял это сообщение — отменить не удалось.',
   'queuedMessages.editDraftKept': 'В поле ввода есть черновик, поэтому сообщение оставлено на месте.',
+  'pendingPanel.title': 'Отложено',
+  'pendingPanel.close': 'Закрыть панель отложенного',
+  'pendingPanel.tabLabel': 'Отложено: {count}',
+  'pendingPanel.tabLabelNext': 'Отложено: {count}, следующее {when}',
+  'pendingPanel.next': 'Следующее {when}',
+  'pendingPanel.scheduled': 'Запланированные отправки',
+  'pendingPanel.attention': 'Задача требует внимания',
 
   // Блокнот (рабочее пространство сессии)
   'scratchlist.title': 'Блокнот',

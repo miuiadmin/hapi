@@ -37,6 +37,19 @@ function useUnsupportedOnceSeen(error: unknown, pending: boolean): boolean {
     return unsupported || (seen.current && pending)
 }
 
+/**
+ * The same for a list that could not be read: its failure stays while a request is out after it.
+ * Without this it blinked out on every refetch, and with it the mark the pending panel gives a
+ * failed list — which closed the panel the user had just opened onto its Retry button.
+ */
+function useFailedWhileAsking(error: unknown, pending: boolean): string | null {
+    const seen = useRef<string | null>(null)
+    const message = error instanceof Error && !isSessionTasksUnsupported(error) ? error.message : null
+    if (message !== null) seen.current = message
+    else if (!pending) seen.current = null
+    return message ?? (pending ? seen.current : null)
+}
+
 /** The hub refused a change to one task because it no longer exists (finished, or deleted elsewhere). */
 export function isSessionTaskGone(error: unknown): boolean {
     return isSessionTasksUnsupported(error)
@@ -85,7 +98,7 @@ type TasksCache = { tasks: SessionTask[] }
 
 export function useSessionTasks(api: ApiClient | null, sessionId: string): {
     tasks: SessionTask[]
-    /** Set when the list could not be loaded on a hub that has the routes. */
+    /** Set when the list could not be loaded on a hub that has the routes; it stays set while the list is asked again. */
     error: string | null
     /** The hub predates session tasks, so the task UI stays hidden. */
     unsupported: boolean
@@ -107,11 +120,10 @@ export function useSessionTasks(api: ApiClient | null, sessionId: string): {
     })
 
     const unsupported = useUnsupportedOnceSeen(query.error, query.isPending)
+    const error = useFailedWhileAsking(query.error, query.isPending)
     return {
         tasks: query.data?.tasks ?? [],
-        error: query.error instanceof Error && !isSessionTasksUnsupported(query.error)
-            ? query.error.message
-            : null,
+        error,
         unsupported,
         refetch: () => query.refetch()
     }

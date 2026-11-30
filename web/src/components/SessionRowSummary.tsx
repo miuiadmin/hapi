@@ -26,7 +26,7 @@ import {
 } from '@/lib/attachedJob'
 import { hasUrgentModelError } from '@/components/ModelErrorBanner'
 
-/** A repeat task: the same mark the Tasks bar uses, so the row and the bar read as one thing. */
+/** A repeat task: the same mark the pending panel's task list uses, so the row and the list read as one thing. */
 function TaskRepeatIcon({ className }: { className?: string }) {
     return (
         <svg className={className} viewBox="0 0 16 16" fill="none" aria-hidden="true">

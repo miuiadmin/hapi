@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import type { SessionTask, UpdateSessionTaskRequest } from '@hapi/protocol'
 import type { ApiClient } from '@/api/client'
-import { isSessionTaskGone, useSessionTaskMutations, useSessionTasks } from '@/hooks/queries/useSessionTasks'
+import { isSessionTaskGone, useSessionTaskMutations } from '@/hooks/queries/useSessionTasks'
 import { formatTaskInterval, formatTaskIntervalCount, taskStatus } from '@/lib/sessionTasks'
 import { useOptionalAddToast } from '@/lib/toast-context'
 import { useTranslation } from '@/lib/use-translation'
 import { SessionTaskInlineEditor } from './SessionTaskInlineEditor'
 import { taskRequestErrorMessage, TEXT_BUTTON_CLASS } from './SessionTaskFields'
+import { PendingSection } from './PendingSection'
 
 /** The "next run" line counts down; re-render often enough for it to stay honest. */
 const COUNTDOWN_TICK_MS = 30_000
@@ -309,21 +310,35 @@ function SessionTaskRow({ task, mutations, editing, onEditChange }: {
 }
 
 /**
- * The session's repeat and queue tasks, above the queued-message bar: what
- * runs next, pause / resume, run now, edit and delete per task. Renders
- * nothing on a hub without task routes, while the list is loading, and once
- * the session has no task: the runs of finished or deleted tasks are the
- * clock panel's History, so nothing of the tasks stays here. A failed load
- * says so and offers a retry.
+ * The session's repeat and queue tasks: the task part of the pending panel, with what runs next,
+ * pause / resume, run now, edit and delete per task. Renders nothing on a hub without task routes,
+ * while the list is loading, and once the session has no task: the runs of finished or deleted
+ * tasks are the clock panel's History, so nothing of the tasks stays here. A failed load says so
+ * and offers a retry.
+ *
+ * The list itself is read by the panel, which shows how many tasks there are on its tab while
+ * this is not even drawn: one reading for the two (useSessionTasks).
+ *
+ * The list is not capped: the panel's own body scrolls, and the inline editor opens inside the
+ * list, under its row, with all the height it needs.
  */
-export function SessionTasksBar({ api, sessionId }: { api: ApiClient | null; sessionId: string }) {
+export function SessionTaskList(props: {
+    api: ApiClient | null
+    sessionId: string
+    headingId: string
+    tasks: SessionTask[]
+    /** The list could not be loaded on a hub that has the routes. */
+    error: string | null
+    /** The hub predates session tasks. */
+    unsupported: boolean
+    refetch: () => unknown
+}) {
+    const { api, sessionId, headingId, tasks, error, unsupported, refetch } = props
     const { t } = useTranslation()
-    const { tasks, error, unsupported, refetch } = useSessionTasks(api, sessionId)
     const mutations = useSessionTaskMutations(api, sessionId)
     const [editingTaskId, setEditingTaskId] = useState<string | null>(null)
     // The "next run" line counts down; re-render often enough for it to stay honest.
     const [, setTick] = useState(0)
-    const headingId = `tasks-heading-${sessionId}`
     const countsDown = tasks.some((task) => task.state === 'active' && task.lastError === null && !task.pending && task.nextRunAt !== null)
 
     useEffect(() => {
@@ -334,8 +349,8 @@ export function SessionTasksBar({ api, sessionId }: { api: ApiClient | null; ses
 
     // The task being edited can leave the list without its row's buttons: an edit that ends it (its run
     // limit brought down to what already ran), a delete on another device, a finish. The editor goes
-    // with its row, so the editing state goes too, as on Cancel; kept, it left the list uncapped and
-    // without its hint lines, with no editor left to close.
+    // with its row, so the editing state goes too, as on Cancel; kept, it left the list without its
+    // hint lines, with no editor left to close.
     const editingGone = editingTaskId !== null && !tasks.some((task) => task.id === editingTaskId)
     useEffect(() => {
         if (editingGone) setEditingTaskId(null)
@@ -348,44 +363,35 @@ export function SessionTasksBar({ api, sessionId }: { api: ApiClient | null; ses
     const hasRepeat = tasks.some((task) => task.kind === 'repeat')
 
     return (
-        <div className="mx-auto w-full max-w-content">
-            <div className="px-3 pb-0 pt-2 text-sm text-[var(--app-fg-muted)]">
-                <div className="flex items-center gap-1.5 mb-1.5 text-xs font-medium text-[var(--app-hint)]">
-                    <RepeatIcon />
-                    <span id={headingId}>{t('tasks.title')}</span>
-                </div>
-                {error ? (
-                    <p role="alert" className="mb-1.5 flex items-center gap-2 text-xs text-[var(--app-warning-text)]">
-                        <span>{t('tasks.loadFailed')}</span>
-                        <button
-                            type="button"
-                            onClick={() => { void refetch() }}
-                            className={`${TEXT_BUTTON_CLASS} text-[var(--app-link)] hover:bg-[var(--app-secondary-bg)]`}
-                        >
-                            {t('tasks.retry')}
-                        </button>
-                    </p>
-                ) : null}
-                {tasks.length > 0 ? (
-                    // The inline editor opens inside the list, under its row: a capped list would scroll the
-                    // editor's own fields in a small inner box, with Save below its fold. While one is open
-                    // the list takes the height it needs and the page scrolls instead.
-                    <ul className={`flex flex-col gap-1.5 ${editingTaskId === null ? 'max-h-48 overflow-y-auto' : ''}`} aria-labelledby={headingId}>
-                        {tasks.map((task) => (
-                            <SessionTaskRow
-                                key={task.id}
-                                task={task}
-                                mutations={mutations}
-                                editing={editingTaskId === task.id}
-                                onEditChange={setEditingTaskId}
-                            />
-                        ))}
-                    </ul>
-                ) : null}
-                {/* The open editor carries these rules for the task being edited; the bar's own lines would say them twice. */}
-                {editingTaskId === null && hasRepeat ? <p className="mt-1 text-xs text-[var(--app-hint)]">{t('composer.taskHintSkip')}</p> : null}
-                {editingTaskId === null && tasks.length > 0 ? <p className="mt-0.5 text-xs text-[var(--app-hint)]">{t('composer.taskHintWake')}</p> : null}
-            </div>
-        </div>
+        <PendingSection id={headingId} icon={<RepeatIcon />} title={t('tasks.title')} count={tasks.length}>
+            {error ? (
+                <p role="alert" className="mb-1.5 flex items-center gap-2 text-xs text-[var(--app-warning-text)]">
+                    <span>{t('tasks.loadFailed')}</span>
+                    <button
+                        type="button"
+                        onClick={() => { void refetch() }}
+                        className={`${TEXT_BUTTON_CLASS} text-[var(--app-link)] hover:bg-[var(--app-secondary-bg)]`}
+                    >
+                        {t('tasks.retry')}
+                    </button>
+                </p>
+            ) : null}
+            {tasks.length > 0 ? (
+                <ul className="flex flex-col gap-1.5" aria-labelledby={headingId}>
+                    {tasks.map((task) => (
+                        <SessionTaskRow
+                            key={task.id}
+                            task={task}
+                            mutations={mutations}
+                            editing={editingTaskId === task.id}
+                            onEditChange={setEditingTaskId}
+                        />
+                    ))}
+                </ul>
+            ) : null}
+            {/* The open editor carries these rules for the task being edited; the list's own lines would say them twice. */}
+            {editingTaskId === null && hasRepeat ? <p className="mt-1 text-xs text-[var(--app-hint)]">{t('composer.taskHintSkip')}</p> : null}
+            {editingTaskId === null && tasks.length > 0 ? <p className="mt-0.5 text-xs text-[var(--app-hint)]">{t('composer.taskHintWake')}</p> : null}
+        </PendingSection>
     )
 }

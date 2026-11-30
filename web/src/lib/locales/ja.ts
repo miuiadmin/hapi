@@ -1123,6 +1123,13 @@ export default {
   'queuedMessages.edit': 'このメッセージを編集',
   'queuedMessages.cancelTooLate': 'エージェントがすでにこのメッセージを取り込んだため、キャンセルできませんでした。',
   'queuedMessages.editDraftKept': '入力欄に下書きがあるため、このメッセージは元のまま残しました。',
+  'pendingPanel.title': '未処理',
+  'pendingPanel.close': '未処理のパネルを閉じる',
+  'pendingPanel.tabLabel': '未処理：{count} 件',
+  'pendingPanel.tabLabelNext': '未処理：{count} 件、次は {when}',
+  'pendingPanel.next': '次は {when}',
+  'pendingPanel.scheduled': '予約送信',
+  'pendingPanel.attention': '確認が必要なタスクがあります',
 
   // スクラッチリスト（セッションごとのワークベンチ、issue #11）
   'scratchlist.title': 'スクラッチリスト',

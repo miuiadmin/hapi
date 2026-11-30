@@ -12,7 +12,7 @@ export function TaskRunTime({ at }: { at: number }) {
 /**
  * The newest runs of the session's tasks: every prompt a task sent, every slot
  * it skipped and every run that could not go out, with the reason. Finished
- * tasks are gone from the list in the bar, but their runs stay readable here.
+ * tasks are gone from the list in the pending panel, but their runs stay readable here.
  * A run whose cancel the hub could not confirm yet says so, and only such a run.
  */
 export function SessionTaskHistory({ runs, isLoading, error, onRetry }: {
