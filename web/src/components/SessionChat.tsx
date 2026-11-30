@@ -930,6 +930,7 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         if (!props.initialOutlineOpen) {
             return
         }
+        setPendingOpen(false)
         setOutlineOpen(true)
         props.onInitialOutlineConsumed?.()
     }, [props.initialOutlineOpen, props.onInitialOutlineConsumed])

@@ -58,6 +58,15 @@ function scheduledRow(): DecryptedMessage {
         content: { role: 'user', content: { type: 'text', text: 'the report' } } } as DecryptedMessage
 }
 
+/** The same conversation with an answer under a heading: enough for the conversation outline to have something to list. */
+const answered: DecryptedMessage[] = [
+    ...rows,
+    {
+        id: 'a1', seq: 2, createdAt: 2000, role: 'assistant',
+        content: { role: 'assistant', content: { type: 'text', text: '## What was found\n\nthe answer' } },
+    } as unknown as DecryptedMessage,
+]
+
 /** A message sent while the agent was working: it waits in the pending panel until the agent is free. */
 function waitingRow(localId: string, text: string, seq: number): DecryptedMessage {
     return { id: `server-${localId}`, localId, seq, createdAt: 1_000 + seq, invokedAt: null, scheduledAt: null, status: 'queued',
@@ -85,7 +94,7 @@ function shell(
                     <SessionChat
                         api={api as unknown as ApiClient}
                         session={makeSession(permissionMode, metadata)}
-                        messages={rows}
+                        messages={(extra.messages as DecryptedMessage[] | undefined) ?? rows}
                         messagesWarning={null}
                         hasMoreMessages={false}
                         isSyncingTail={false}
@@ -175,6 +184,36 @@ describe('session tasks in the chat', () => {
         await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Pending' })).toBeNull())
         expect(composerBlock().className).not.toContain('max-sm:hidden')
         expect(screen.getByRole('button', { name: /^Pending: 2/ })).toBeTruthy()
+    })
+
+    it('is never open at the same time as the outline, by its switch or by a link', async () => {
+        const api = { listSessionTasks: vi.fn(async () => ({ tasks: [] })) }
+        ingestIncomingMessages('ses-1', [scheduledRow()])
+        const view = render(shell(api, 'default', {}, { messages: answered }))
+        const tab = await screen.findByRole('button', { name: /^Pending: 1/ })
+        /** The header's outline switch, named for what a press does. (The scrim over the thread, which closes the
+         *  outline too, goes by the same name while it is open; the switch is the one that says whether it is open.) */
+        const outlineToggle = () => screen.getAllByRole('button', { name: /^(Conversation outline|Close outline)$/ })
+            .find((button) => button.hasAttribute('aria-pressed'))!
+
+        // The outline is open; opening the panel closes it.
+        fireEvent.click(outlineToggle())
+        expect(outlineToggle()).toHaveAccessibleName('Close outline')
+        fireEvent.click(tab)
+        await screen.findByRole('dialog', { name: 'Pending' })
+        expect(outlineToggle()).toHaveAccessibleName('Conversation outline')
+
+        // And the other way round.
+        fireEvent.click(outlineToggle())
+        expect(outlineToggle()).toHaveAccessibleName('Close outline')
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Pending' })).toBeNull())
+
+        // Or by a link that opens the outline: the session list's, for the session that is already open.
+        fireEvent.click(screen.getByTestId('pending-panel-tab'))
+        await screen.findByRole('dialog', { name: 'Pending' })
+        view.rerender(shell(api, 'default', {}, { messages: answered, initialOutlineOpen: true, onInitialOutlineConsumed: () => {} }))
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Pending' })).toBeNull())
+        expect(outlineToggle()).toHaveAccessibleName('Close outline')
     })
 
     it('keeps the tab when the terminal replaces the thread, and opens the panel over it', async () => {
