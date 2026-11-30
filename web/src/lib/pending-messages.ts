@@ -1,7 +1,7 @@
 import type { DecryptedMessage } from '@/types/api'
 import { isQueuedForInvocation } from '@/lib/messages'
 import { isSendAborted } from '@/lib/abortedSends'
-import { sendOrderRank } from '@/lib/sendOutbox'
+import { failedSends, sendOrderRank, type SendLine } from '@/lib/sendOutbox'
 
 /**
  * Orders queued messages so the list reads top-down as a single timeline:
@@ -16,7 +16,7 @@ import { sendOrderRank } from '@/lib/sendOutbox'
  * will post them (see `compareTurnOrder`).
  */
 export function sortQueuedMessages(msgs: DecryptedMessage[], sessionId?: string): DecryptedMessage[] {
-    const line = sessionId === undefined ? undefined : sendOrderRank(sessionId)
+    const line = sessionId === undefined ? undefined : { rank: sendOrderRank(sessionId), failed: failedSends(sessionId) }
     return [...msgs].sort((a, b) => {
         const aSched = a.scheduledAt != null
         const bSched = b.scheduledAt != null
@@ -27,34 +27,49 @@ export function sortQueuedMessages(msgs: DecryptedMessage[], sessionId?: string)
     })
 }
 
+/** A message the hub has answered but not yet echoed: ahead of every send of this device still on its way, whenever it was typed. */
+const ANSWERED = -1
+/** A send that failed and has not been said again since: behind everything, which is where it will be posted from. */
+const NOT_ON_ITS_WAY = Number.MAX_SAFE_INTEGER
+
+/** Where a message still without a sequence number stands in the line this device posts from; smaller is earlier. */
+function placeInLine(localId: string | null | undefined, line: SendLine | undefined): number {
+    // Asked without the session, nothing knows of the line: one place for all, and creation time decides.
+    if (!line) return 0
+    if (!localId || line.failed.has(localId)) return NOT_ON_ITS_WAY
+    return line.rank.get(localId) ?? ANSWERED
+}
+
 /**
  * The order the agent takes waiting messages in: the order they reached the hub.
  *
  * A row the hub has carries the sequence number it was given there. One still on this device has
- * none: it was typed behind the others, so it comes after them whatever the clocks say. By
- * creation time alone it would jump the queue: the first message's request can still be on its
+ * none, and comes after them whatever the clocks say: it was typed behind the others. By creation
+ * time alone a later one would jump the queue: the first message's request can still be on its
  * way when the second is typed, and the hub stamps the first with the later time.
  *
- * Among the ones still here the order is the line this device posts them in, which is where each
- * sits in its outbox. Their creation time would not do: a failed message retried goes out again
- * behind what was typed since, and keeps the time it was first sent at. A row the outbox does not
- * hold has not started on its way (a retry whose files are still being fetched back), so it comes
- * after the ones that did; rows of neither kind, as in a test, fall back to creation time.
+ * Among the ones still here the order is the line this device posts them in, read from the outbox
+ * (`sendOrderRank`, `failedSends`), not creation time:
+ *
+ *  - answered by the hub, echo not yet landed (no entry): first, by creation time among themselves.
+ *    The hub took them before anything still waiting here, and their sequence numbers are a moment away.
+ *  - on their way, queued on this device or in flight (an entry): by their place in the outbox.
+ *  - failed and not said again since (a retry about to be dispatched): last. A failed message retried
+ *    goes out again behind what was typed since, and keeps the time it was first sent at.
+ *
+ * Rows of none of these kinds, as in a test, fall back to creation time.
  */
 function compareTurnOrder(
     a: DecryptedMessage,
     b: DecryptedMessage,
-    line?: ReadonlyMap<string, number>,
+    line?: SendLine,
 ): number {
     const aSeq = a.seq ?? null
     const bSeq = b.seq ?? null
     if (aSeq !== null && bSeq !== null) return aSeq !== bSeq ? aSeq - bSeq : (a.createdAt ?? 0) - (b.createdAt ?? 0)
     if (aSeq !== bSeq) return aSeq === null ? 1 : -1
-    const aPlace = line && a.localId ? line.get(a.localId) : undefined
-    const bPlace = line && b.localId ? line.get(b.localId) : undefined
-    if (aPlace !== undefined && bPlace !== undefined) return aPlace - bPlace
-    if (aPlace !== undefined) return -1
-    if (bPlace !== undefined) return 1
+    const place = placeInLine(a.localId, line) - placeInLine(b.localId, line)
+    if (place !== 0) return place
     return (a.createdAt ?? 0) - (b.createdAt ?? 0)
 }
 

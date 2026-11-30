@@ -155,21 +155,29 @@ describe('sortQueuedMessages', () => {
         expect(sortQueuedMessages([retry, echoed], sessionId).map((m) => m.id)).toEqual(['current', 'retry'])
     })
 
-    it('puts a row that is not on its way behind the ones that are', () => {
-        // Sent first, then failed: its entry stays, and says so.
+    it('keeps a message the hub has answered but not yet echoed ahead of the one typed behind it', () => {
+        // The first request is answered the moment it reaches the hub (its entry in the outbox goes); the
+        // hub's echo, with the sequence number, lands a moment later. Until then the row is this device's
+        // own still — and first in line all the same, since the hub took it first.
+        rememberSend(outboxInput('local-second', 2_000))
+        const first = row('first', { localId: 'local-first', seq: null, createdAt: 1_000, status: 'queued' })
+        const second = row('second', { localId: 'local-second', seq: null, createdAt: 2_000, status: 'sending' })
+        expect(sortQueuedMessages([second, first], sessionId).map((m) => m.id)).toEqual(['first', 'second'])
+    })
+
+    it('puts a failed send that has not been said again behind everything, where it will be posted from', () => {
+        // Retried, its row waits again; its entry says failed until the retry is dispatched — a retry whose
+        // files are fetched back first is a moment longer. It goes out last: there it belongs.
         rememberSend(outboxInput('local-failed', 500))
         markSendFailed('session-1', 'local-failed', 'HTTP 502 Bad Gateway')
         rememberSend(outboxInput('local-a', 2_000))
         rememberSend(outboxInput('local-c', 3_000))
-        const queued = [row('a', { localId: 'local-a', seq: null, status: 'sending' }), row('c', { localId: 'local-c', seq: null, status: 'sending' })]
-        // Not in the outbox though older: a retry whose files are still being fetched back.
-        const notStarted = row('b', { localId: 'local-b', seq: null, createdAt: 1_000, status: 'sending' })
-        expect(sortQueuedMessages([notStarted, queued[1], queued[0]], sessionId).map((m) => m.id)).toEqual(['a', 'c', 'b'])
-        // A failed send is not on its way either. Retried, its row waits again a moment before the retry is
-        // dispatched: then it has no place yet, and goes after the ones that have, which is where it is
-        // posted from — not first, as its old entry and its old time would both have it.
-        const retried = row('failed', { localId: 'local-failed', seq: null, createdAt: 500, status: 'sending' })
-        expect(sortQueuedMessages([queued[1], retried, queued[0]], sessionId).map((m) => m.id)).toEqual(['a', 'c', 'failed'])
+        const failed = row('failed', { localId: 'local-failed', seq: null, createdAt: 500, status: 'sending' })
+        const queued = [row('c', { localId: 'local-c', seq: null, status: 'sending' }), row('a', { localId: 'local-a', seq: null, status: 'sending' })]
+        expect(sortQueuedMessages([failed, queued[0], queued[1]], sessionId).map((m) => m.id)).toEqual(['a', 'c', 'failed'])
+        // Said again as it leaves: in the line, at the end.
+        rememberSend(outboxInput('local-failed', 500))
+        expect(sortQueuedMessages([failed, queued[0], queued[1]], sessionId).map((m) => m.id)).toEqual(['a', 'c', 'failed'])
     })
 
     it('combined: immediate first, then scheduled in fire-time order', () => {

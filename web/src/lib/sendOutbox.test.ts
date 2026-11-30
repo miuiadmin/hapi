@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { SendMessageInput } from '@/hooks/mutations/useSendMessage'
 import {
+    failedSends,
     forgetSend,
     listSends,
     markSendFailed,
@@ -73,6 +74,19 @@ describe('send outbox', () => {
         expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0], ['local-a', 1]])
         forgetSend('session-1', 'local-b')
         expect([...sendOrderRank('session-1')]).toEqual([['local-a', 0]])
+    })
+
+    it('names the sends that failed and have not been said again since', () => {
+        rememberSend(input('local-a'))
+        rememberSend(input('local-b'))
+        expect([...failedSends('session-1')]).toEqual([])
+        markSendFailed('session-1', 'local-a', 'HTTP 502 Bad Gateway')
+        expect([...failedSends('session-1')]).toEqual(['local-a'])
+        // Said again, as a retry is: on its way once more.
+        rememberSend(input('local-a'))
+        expect([...failedSends('session-1')]).toEqual([])
+        forgetSend('session-1', 'local-b')
+        expect([...failedSends('session-1')]).toEqual([])
     })
 
     it('is per session, and follows the outbox through a reload and a reset', () => {

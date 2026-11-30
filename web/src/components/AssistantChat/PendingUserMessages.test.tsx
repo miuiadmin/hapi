@@ -413,6 +413,22 @@ describe('PendingUserMessages', () => {
         expect(statusOf('typed during the turn')).toHaveTextContent('queuedMessages.sending')
     })
 
+    it('keeps a message the hub has answered but not yet echoed ahead of the one typed behind it', () => {
+        // Both sent while the agent works. The first request is answered — its entry in the outbox goes —
+        // and the hub's echo lands a moment later; meanwhile the row is still this device's own. The second
+        // is on its way. For that moment the first must not drop behind the second and come back.
+        const view = mount({ agentBusy: true })
+        act(() => { rememberSend({ sessionId: sid, text: 'second', localId: 'local-second', createdAt: 2_000, attachments: [], scheduledAt: null, deliveryMode: 'queue', live: true, draftWrites: [] }) })
+        act(() => { appendOptimisticMessage(sid, typed('local-first', 'first, answered', 1_000)) })
+        act(() => { appendOptimisticMessage(sid, typed('local-second', 'second, on its way', 2_000)) })
+        // What the hub's answer makes of the first row, before the echo.
+        act(() => { updateMessageStatus(sid, 'local-first', 'queued') })
+        view.show({ agentBusy: true })
+        expect(textsOf()).toEqual([expect.stringContaining('first, answered'), expect.stringContaining('second, on its way')])
+        expect(statusOf('first, answered')).toHaveTextContent('queuedMessages.waiting')
+        expect(statusOf('second, on its way')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+    })
+
     it('keeps what is still unsettled about a delivery ahead of the place in line', () => {
         // The second row's steer was asked for and its outcome is not known: that comes first.
         ingestIncomingMessages(sid, [hubRow('first', 'local-a', 3), hubRow('second', 'local-b', 4, { deliveryState: 'indeterminate' })])

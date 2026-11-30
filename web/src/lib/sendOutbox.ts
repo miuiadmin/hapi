@@ -105,7 +105,30 @@ export function listSends(sessionId: string): OutboxedSend[] {
     return load().filter((entry) => entry.input.sessionId === sessionId).map((entry) => ({ ...entry, input: { ...entry.input } }))
 }
 
-let orderCache: { version: number; sessionId: string; rank: ReadonlyMap<string, number> } | null = null
+/** What became of the sends of one session, as the outbox holds them: on their way (and where in the line), or failed. */
+export type SendLine = {
+    /** Each send on its way, by local id, and its place in the line to go out: the order they were posted in. */
+    rank: ReadonlyMap<string, number>
+    /** Each send whose request failed and that has not been said again since. */
+    failed: ReadonlySet<string>
+}
+
+let lineCache: { version: number; sessionId: string; line: SendLine } | null = null
+
+function sendLine(sessionId: string): SendLine {
+    const entries = load()
+    if (lineCache?.version === version && lineCache.sessionId === sessionId) return lineCache.line
+    const rank = new Map<string, number>()
+    const failed = new Set<string>()
+    for (const entry of entries) {
+        if (entry.input.sessionId !== sessionId) continue
+        if (entry.failed !== null) failed.add(entry.input.localId)
+        else rank.set(entry.input.localId, rank.size)
+    }
+    const line = { rank, failed }
+    lineCache = { version, sessionId, line }
+    return line
+}
 
 /**
  * Where each send this session still has on its way sits in the line to go out: the order they were
@@ -113,22 +136,20 @@ let orderCache: { version: number; sessionId: string; rank: ReadonlyMap<string, 
  * remembered at the end, so that is where it is: it goes out behind what was typed since, whatever
  * time it was first sent at. The thread orders this device's waiting messages by it.
  *
- * A send that failed is not in the line. Its row may be waiting again already — retried — while
- * its entry still says it failed, until the retry is dispatched a moment later; such a row has no
- * place yet, and so comes after the ones that have, which is where it will be posted from.
+ * An entry leaves the outbox when the hub answers its request, a moment before the hub's echo of
+ * the row reaches the page with its sequence number; and it stays, saying it failed, when the
+ * request failed (see `failedSends`). So a row still without a sequence number is in one of three
+ * states as far as the outbox knows: answered and not echoed yet (no entry), on its way (an entry,
+ * and a place here), or failed and not said again since (`failedSends`). The thread puts them in
+ * that order.
  */
 export function sendOrderRank(sessionId: string): ReadonlyMap<string, number> {
-    const entries = load()
-    if (orderCache?.version === version && orderCache.sessionId === sessionId) return orderCache.rank
-    const rank = new Map<string, number>()
-    let place = 0
-    for (const entry of entries) {
-        if (entry.input.sessionId !== sessionId || entry.failed !== null) continue
-        rank.set(entry.input.localId, place)
-        place += 1
-    }
-    orderCache = { version, sessionId, rank }
-    return rank
+    return sendLine(sessionId).rank
+}
+
+/** The sends of this session whose request failed and that have not been said again since: not on their way. */
+export function failedSends(sessionId: string): ReadonlySet<string> {
+    return sendLine(sessionId).failed
 }
 
 /** Test seam: the page is reloaded, so the next read comes back from storage. */
