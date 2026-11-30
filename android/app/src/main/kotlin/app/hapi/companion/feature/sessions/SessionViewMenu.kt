@@ -1,0 +1,243 @@
+package app.hapi.companion.feature.sessions
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.round
+import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiDateRangePickerPopup
+import app.hapi.companion.ui.components.HapiMenuDateRow
+import app.hapi.companion.ui.components.LocalPopupWindowOffset
+import app.hapi.companion.ui.components.HapiMenuDetailItem
+import app.hapi.companion.ui.components.HapiMenuHeading
+import app.hapi.companion.ui.components.HapiMenuItem
+import app.hapi.companion.ui.components.HapiMenuSeparator
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.protocol.wire.SessionListSort
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale as JavaLocale
+
+@Composable
+internal fun machineFilterLabel(filter: MachineFilterUi): String = when {
+    filter.id == UNKNOWN_MACHINE_ID -> stringResource(R.string.sessions_filter_unknown_machine)
+    filter.unnamed -> stringResource(R.string.sessions_machine_fallback, filter.label)
+    else -> filter.label
+}
+
+/**
+ * The session list's sort and filter menu — the web's `SessionListViewMenu`,
+ * which is a menu on a phone, not a sheet: a section "Sort by", a section
+ * "Show", then the machines when there are several, every row with a check
+ * mark when it is the choice. A choice applies at once and the menu stays
+ * open, so several can be combined; "Reset to default" is offered while
+ * anything differs from the default and puts everything back, the order too.
+ *
+ * The rows are the ones the list has: the web's "Active now", "Working only"
+ * and drafts rows are not features of this client.
+ *
+ * The date row opens the web's date range picker, which floats over this
+ * menu from the row and leaves the menu under it; picking is reported through
+ * [onDateRangeChange] (both days picked) and [onClearDates] (the picking
+ * started over, or "Clear" in the picker: there is no range until the second
+ * day is picked, as on web). A touch outside the menu or the picker is
+ * [onDismissRequest], and so does back: the picker takes no focus, and the
+ * menu's own back closes both. (The web's Escape closes the picker alone.)
+ */
+@Composable
+internal fun SessionViewMenu(
+    state: SessionListUiState,
+    onSelectSort: (SessionListSort) -> Unit,
+    onSetActiveFirst: (Boolean) -> Unit,
+    onSelectStatus: (SessionListStatus) -> Unit,
+    onSetUnreadOnly: (Boolean) -> Unit,
+    onSelectMachine: (String?) -> Unit,
+    onDateRangeChange: (startEpochDay: Long, endEpochDay: Long) -> Unit,
+    onClearDates: () -> Unit,
+    onDismissRequest: () -> Unit,
+    onReset: () -> Unit,
+    todayEpochDay: Long = LocalDate.now(java.time.ZoneId.systemDefault()).toEpochDay(),
+) {
+    val order = state.order
+    HapiMenuHeading(stringResource(R.string.sessions_view_sort))
+    HapiMenuItem(
+        text = { Text(stringResource(R.string.sessions_view_sort_last_message)) },
+        checked = order.sort == SessionListSort.LastMessage,
+        onClick = { onSelectSort(SessionListSort.LastMessage) },
+        modifier = Modifier.testTag("session-sort-last-message"),
+    )
+    HapiMenuItem(
+        text = { Text(stringResource(R.string.sessions_view_sort_created)) },
+        checked = order.sort == SessionListSort.Created,
+        onClick = { onSelectSort(SessionListSort.Created) },
+        modifier = Modifier.testTag("session-sort-created"),
+    )
+    HapiMenuItem(
+        text = { Text(stringResource(R.string.sessions_view_active_first)) },
+        checked = order.activeFirst,
+        onClick = { onSetActiveFirst(!order.activeFirst) },
+        modifier = Modifier.testTag("session-active-first"),
+    )
+    HapiMenuSeparator()
+    HapiMenuHeading(stringResource(R.string.sessions_view_status))
+    SessionListStatus.entries.forEach { status ->
+        HapiMenuItem(
+            text = { Text(statusLabel(status)) },
+            checked = status == state.statusFilter,
+            onClick = { onSelectStatus(status) },
+            modifier = Modifier.testTag("session-status-${status.name.lowercase()}"),
+        )
+    }
+    HapiMenuItem(
+        text = { Text(stringResource(R.string.sessions_view_unread_only)) },
+        checked = state.unreadOnly,
+        onClick = { onSetUnreadOnly(!state.unreadOnly) },
+        modifier = Modifier.testTag("session-unread-only"),
+    )
+    DateRow(state, onDateRangeChange, onClearDates, onDismissRequest, todayEpochDay)
+    if (state.hasMachineFilters) {
+        HapiMenuSeparator()
+        HapiMenuHeading(stringResource(R.string.sessions_machine_filter_label))
+        // "All" counts every session of the hub, like the web's.
+        MachineRow(
+            label = stringResource(R.string.sessions_filter_all),
+            count = state.machineFilters.sumOf { it.sessionCount },
+            health = null,
+            checked = state.activeMachineFilter == null,
+            onClick = { onSelectMachine(null) },
+            tag = "session-machine-all",
+        )
+        state.machineFilters.forEach { filter ->
+            MachineRow(
+                label = machineFilterLabel(filter),
+                count = filter.sessionCount,
+                health = filter.health,
+                checked = filter.id == state.activeMachineFilter,
+                onClick = { onSelectMachine(filter.id) },
+                tag = "session-machine-${filter.id}",
+            )
+        }
+    }
+    if (state.isCustomized) {
+        HapiMenuSeparator()
+        // A plain `menuitem`: it keeps the check slot, empty, so its label lines up.
+        HapiMenuItem(
+            text = { Text(stringResource(R.string.sessions_view_reset)) },
+            onClick = onReset,
+            leadingIcon = {},
+            modifier = Modifier.testTag("session-view-reset"),
+        )
+    }
+}
+
+/**
+ * "Updated date", checked while a range is set; the range itself is picked
+ * in the picker that opens from the row.
+ */
+@Composable
+private fun DateRow(
+    state: SessionListUiState,
+    onDateRangeChange: (startEpochDay: Long, endEpochDay: Long) -> Unit,
+    onClearDates: () -> Unit,
+    onDismissRequest: () -> Unit,
+    todayEpochDay: Long,
+) {
+    var pickerOpen by remember { mutableStateOf(false) }
+    // The row's box in the menu's window, for placing the picker; the menu's window is a popup, itself placed.
+    var rowBounds by remember { mutableStateOf<IntRect?>(null) }
+    val menuWindowOffset = LocalPopupWindowOffset.current ?: IntOffset.Zero
+    Box {
+        HapiMenuDateRow(
+            label = stringResource(R.string.sessions_view_date),
+            checked = state.dateRange != null,
+            onClick = { pickerOpen = true },
+            modifier = Modifier
+                .testTag("session-date-filter")
+                .onGloballyPositioned { rowBounds = IntRect(it.positionInWindow().round(), it.size) },
+        )
+        if (pickerOpen) {
+            HapiDateRangePickerPopup(
+                windowOffset = { menuWindowOffset },
+                anchor = { rowBounds },
+                currentStart = state.dateRange?.startEpochDay,
+                currentEnd = state.dateRange?.endEpochDay,
+                activityEpochDays = state.dateActivityEpochDays,
+                // Only a whole range filters; a start on its own means the old range is gone. The second
+                // day is the end, and the picker closes on it (the web's `onClose`).
+                onRangeChanged = { start, end ->
+                    if (start == null || end == null) {
+                        onClearDates()
+                    } else {
+                        onDateRangeChange(start, end)
+                        pickerOpen = false
+                    }
+                },
+                onDismissRequest = onDismissRequest,
+                today = todayEpochDay,
+            )
+        }
+    }
+}
+
+/** Locale-aware day label for the list's date chip (the machine `YYYY-MM-DD` stays in [SessionDateRangeFilter]). */
+internal fun formatEpochDayLocalized(epochDay: Long): String =
+    LocalDate.ofEpochDay(epochDay)
+        .format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(JavaLocale.getDefault()))
+
+/** One machine of the section: its name, then "(n)" in the hint color; the runner's load under it when it reports one. */
+@Composable
+private fun MachineRow(label: String, count: Int, health: MachineHealthUi.Presentation?, checked: Boolean, onClick: () -> Unit, tag: String) {
+    HapiMenuDetailItem(
+        label = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.alignByBaseline())
+                Text(
+                    text = "($count)",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.hapi.hint,
+                    maxLines = 1,
+                    modifier = Modifier.alignByBaseline(),
+                )
+            }
+        },
+        detail = health?.let { presentation ->
+            {
+                Text(
+                    text = presentation.label,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        onClick = onClick,
+        modifier = Modifier.testTag(tag),
+        checked = checked,
+    )
+}
+
+@Composable
+private fun statusLabel(status: SessionListStatus): String = stringResource(
+    when (status) {
+        SessionListStatus.All -> R.string.sessions_view_status_all
+        SessionListStatus.Active -> R.string.sessions_view_status_active
+        SessionListStatus.Archived -> R.string.sessions_view_status_archived
+    },
+)

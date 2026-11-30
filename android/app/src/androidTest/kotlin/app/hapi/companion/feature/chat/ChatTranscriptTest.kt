@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.Modifier
@@ -31,6 +32,7 @@ import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.companion.ui.markdown.MarkdownRenderCache
 import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
 import app.hapi.protocol.chat.VisibleChatBlock
+import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.ToolGroupingOptions
 import app.hapi.protocol.chat.buildVisibleChatBlocks
@@ -41,7 +43,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
+import kotlin.math.abs
 import org.junit.Test
 
 class ChatTranscriptTest {
@@ -86,6 +90,34 @@ class ChatTranscriptTest {
         }
     }
 
+    /**
+     * The web's thread box is `p-3` (12px) and every message root is `px-1`
+     * except the user's own bubble: reading text starts 16px in from the
+     * screen's edge, the bubble ends 12px from it.
+     */
+    @Test fun rowsSitAtTheWebMargins() {
+        val prompt = UserTextBlock(
+            id = "user-1", localId = null, createdAt = 1, invokedAt = 1,
+            text = "A short prompt", attachments = null, status = null, originalText = null, meta = null,
+        )
+        mount(rows(0..2) + prompt)
+        val root = compose.onRoot().fetchSemanticsNode().boundsInRoot
+        val transcript = compose.onNodeWithTag("chat-transcript").fetchSemanticsNode().boundsInRoot
+        // Past the reading column's cap the column centers instead; not a phone.
+        assumeTrue("needs a phone-width screen", with(compose.density) { transcript.width.toDp() } < 776.dp)
+        val bubble = compose.onNodeWithTag("chat-user-bubble").fetchSemanticsNode().boundsInRoot
+        val text = compose.onNodeWithText("Message 0", substring = true, useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot
+        with(compose.density) {
+            // Edges land on whole pixels; a 2.625x screen rounds 12dp to 12.19.
+            val tolerance = 1.dp.toPx() / 2
+            val margin = root.right - bubble.right
+            val inset = text.left - root.left
+            assertTrue("bubble ends $margin px from the edge", abs(margin - 12.dp.toPx()) <= tolerance)
+            assertTrue("reading text starts $inset px in", abs(inset - 16.dp.toPx()) <= tolerance)
+        }
+    }
+
     private fun rows(range: IntRange): List<VisibleChatBlock> = range.map {
         AgentTextBlock(
             id = "message-$it", localId = null, createdAt = it.toLong(), invokedAt = it.toLong(),
@@ -95,7 +127,7 @@ class ChatTranscriptTest {
 
     private fun makeState(blocks: List<VisibleChatBlock>) = ChatUiState(
         sessionId = "layout-test",
-        header = ChatHeaderUi("Layout test", active = false, thinking = false, subtitle = null),
+        header = ChatHeaderUi("Layout test", active = false, thinking = false),
         flavor = null, basePath = null, blocks = blocks, permissionOverrides = emptyMap(),
         hasMore = true, isLoadingOlder = false, isSyncingTail = false, isInitialLoading = false,
         loadFailed = false, warning = null, tailRevision = 0,
@@ -197,7 +229,8 @@ class ChatTranscriptTest {
         // Keep the preceding row outside the content-padding/spacing band.
         // Exercise a partially visible summary, not an item-boundary ambiguity.
         browse(26, 20)
-        compose.onNodeWithText("12 tools").performClick()
+        // (The card is titled by what its tools did now; its header is found by its tag.)
+        compose.onNodeWithTag("tool-group-header-${group.id}").performClick()
         compose.waitForIdle()
         // Tapping a summary cannot change transcript membership or height.
         assertEquals(group.id, anchor().first)
@@ -353,7 +386,7 @@ class ChatTranscriptTest {
         )
         mount(blocks)
         browse(26, 0)
-        compose.onNodeWithText("Reasoning…").performClick()
+        compose.onNodeWithText("Reasoning").performClick()
         compose.onNodeWithText("Retained reasoning content").assertIsDisplayed()
         browse(55, 0)
         browse(26, 0)

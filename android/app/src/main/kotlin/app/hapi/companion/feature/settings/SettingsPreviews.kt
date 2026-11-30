@@ -130,10 +130,7 @@ private fun UsageBarListPreview() {
 private fun UsageSummaryContentPreview() {
     HapiTheme(darkTheme = false, dynamicColor = false) {
         Surface {
-            UsageSummaryContent(
-                summary = SAMPLE_USAGE_SUMMARY,
-                dailyBars = SAMPLE_DAILY_BARS,
-            )
+            UsageSummaryContent(summary = SAMPLE_USAGE_SUMMARY)
         }
     }
 }

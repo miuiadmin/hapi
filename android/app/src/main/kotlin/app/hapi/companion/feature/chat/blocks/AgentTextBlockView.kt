@@ -1,26 +1,16 @@
 package app.hapi.companion.feature.chat.blocks
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -32,11 +22,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -44,14 +32,18 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.ui.markdown.Markdown
 import app.hapi.companion.ui.theme.HapiTheme
-import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AgentTextBlock
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.runtime.CompositionLocalProvider
 
 /** Assistant prose: full-width markdown (the shared M2d1 renderer). */
 @Composable
@@ -62,12 +54,13 @@ fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
 }
 
 /**
- * Extended thinking (iOS `AgentReasoningBlockView`), stack-noted: the
- * initial fold follows the Chat settings `reasoningCollapsed` preference.
- * A quiet chevron + label
- * that expands in place to the full reasoning Markdown. The body stays
- * subdued (75% opacity behind a hairline rule) because it is meta-content,
- * not the answer.
+ * Extended thinking, drawn as the web's `ReasoningGroup` (`reasoning.tsx`):
+ * a rounded card on the reasoning background whose one line — a 12px chevron,
+ * then "Reasoning" at 12px medium in the hint color, 14px in from the sides
+ * and 10px from the top and bottom — opens the reasoning under a hairline.
+ * The initial fold follows the Chat settings `reasoningCollapsed` preference.
+ * (The web adds a pulsing dot there while the part streams; Android's block
+ * does not know yet whether it is streaming.)
  */
 @Composable
 fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Modifier) {
@@ -76,57 +69,60 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
     // (stack Chat settings `reasoningCollapsed`; Android ships collapsed).
     val chatSettings = LocalChatSettings.current
     var expanded by rememberSaveable(block.id) { mutableStateOf(chatSettings.reasoningCollapsed.not()) }
-    val secondary = MaterialTheme.hapi.textSecondary
+    val hint = MaterialTheme.hapi.hint
     val chevronRotation by animateFloatAsState(if (expanded) 90f else 0f, label = "reasoning-chevron")
+    val divider = MaterialTheme.hapi.divider
     val stateLabel = stringResource(if (expanded) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed)
 
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.hapi.reasoningBackground,
-        modifier = modifier.fillMaxWidth(),
+    // web: `aui-reasoning-group rounded-2xl bg-[var(--app-reasoning-bg)]`.
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.hapi.reasoningBackground),
     ) {
+        // web: `flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium text-[var(--app-hint)]`.
         Row(
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
+                .fillMaxWidth()
                 .clickable(role = Role.Button) { expanded = !expanded }
                 .semantics { stateDescription = stateLabel }
-                .heightIn(min = 32.dp)
-                .padding(end = 8.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
                 .testTag("reasoning-toggle"),
         ) {
+            // web: a 12px chevron that turns a quarter once the block is open.
             Icon(
-                painter = painterResource(R.drawable.ic_sym_chevron_right),
+                imageVector = HapiIcons.ReasoningChevron,
                 contentDescription = null,
-                tint = secondary,
-                modifier = Modifier.size(16.dp).rotate(chevronRotation),
+                tint = hint,
+                modifier = Modifier.size(12.dp).rotate(chevronRotation),
             )
             Text(
-                text = stringResource(if (expanded) R.string.chat_reasoning_expanded else R.string.chat_reasoning_collapsed),
-                style = HapiTypography.rowSubtitle.copy(fontWeight = FontWeight.Medium),
-                color = secondary,
-                modifier = Modifier.padding(start = 4.dp),
+                text = stringResource(R.string.chat_reasoning),
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = hint,
             )
         }
         if (expanded) {
-            Row(
+            // web `aui-reasoning-scroll`: `border-t px-3.5 py-3`, the text in the hint color.
+            Column(
                 modifier = Modifier
-                    .padding(start = 7.dp, top = 4.dp, bottom = 4.dp)
-                    .height(IntrinsicSize.Min),
+                    .fillMaxWidth()
+                    .drawBehind {
+                        drawLine(
+                            color = divider,
+                            start = Offset(0f, 0f),
+                            end = Offset(size.width, 0f),
+                            strokeWidth = 1.dp.toPx(),
+                        )
+                    }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
-                Box(
-                    Modifier
-                        .width(2.dp)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(1.dp))
-                        .background(MaterialTheme.hapi.divider),
-                )
-                Markdown(
-                    text = block.text,
-                    modifier = Modifier
-                        .padding(start = 12.dp)
-                        .alpha(0.75f),
-                )
+                CompositionLocalProvider(LocalContentColor provides hint) {
+                    Markdown(text = block.text, modifier = Modifier.fillMaxWidth())
+                }
             }
         }
     }

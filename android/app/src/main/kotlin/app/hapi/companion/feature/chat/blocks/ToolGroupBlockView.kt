@@ -1,110 +1,337 @@
 package app.hapi.companion.feature.chat.blocks
 
 import android.content.res.Resources
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
-import app.hapi.companion.feature.chat.LocalChatSurfaceColors
+import app.hapi.companion.feature.chat.LocalChatInspection
+import app.hapi.companion.feature.chat.ToolCardPresentation
+import app.hapi.companion.feature.chat.toolCardPresentation
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.HapiTypography
-import app.hapi.protocol.chat.ToolGroupActionKind
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.protocol.chat.CodexCommandAction
+import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupBlock
-import app.hapi.protocol.chat.ToolGroupSummary
+import app.hapi.protocol.chat.ToolState
+import app.hapi.protocol.chat.getCodexCommandActions
+import kotlinx.coroutines.delay
 
 /**
- * A group always occupies one transcript row; browsing belongs to the
- * inspector. Title leads with the activity and total calls; the subtitle
- * counts calls by kind ("3 reads · 1 command", iOS `categorySummary`).
+ * Several tools in one card (web `ToolGroupCard`): a header that says what the
+ * tools did — "Inspect package.json" — with how long the group took and a
+ * badge for how many actions there were, and, once opened, one bordered row
+ * per tool (the Codex exploration group lists what was read, listed and
+ * searched instead). A row opens the tool's inspector.
  */
 @Composable
 fun ToolGroupBlockView(block: ToolGroupBlock, basePath: String?, modifier: Modifier = Modifier) {
-    val inspection = app.hapi.companion.feature.chat.LocalChatInspection.current
+    val inspection = LocalChatInspection.current
     val resources = LocalContext.current.resources
-    val total = if (block.summary.totalTools == 1) stringResource(R.string.chat_group_tools_one)
-        else stringResource(R.string.chat_group_tools_many, block.summary.totalTools)
-    val title = block.activityTitle?.let { "$it · $total" } ?: total
-    val categories = remember(block.summary.countsByKind, resources) { groupCategorySummary(block.summary, resources) }
-    val failedLabel = pluralStringResource(R.plurals.chat_group_failed, block.summary.errorCount, block.summary.errorCount)
+    val exploration = block.presentationMode == "codex-exploration"
+    // The header only folds or unfolds the rows; the initial state is the
+    // block's own (`defaultOpen`).
+    var open by rememberSaveable(block.id) { mutableStateOf(block.defaultOpen) }
+    val title = remember(block, resources) { groupHeaderTitle(block, resources) }
+    // On a phone the detail line is a badge with the count of actions; it is
+    // only there when the group has a detail line to summarise.
+    val badge = remember(block, resources, exploration) {
+        if (exploration) null else groupHeaderSubtitle(block, resources)?.let { block.tools.size }
+    }
+    val summary = block.summary
+
     ToolCardSurface(modifier) {
-        ToolSummaryLayout(
-            icon = R.drawable.ic_sym_build,
-            title = title,
-            subtitle = categories.takeIf { it.isNotEmpty() },
-            onClick = { inspection?.openGroup(block.id) },
-        ) {
-            if (block.summary.runningCount > 0) ToolStatusIndicator(app.hapi.protocol.chat.ToolState.RUNNING)
-            if (block.summary.errorCount > 0) {
+        Column {
+            // web: `CardHeader px-3 pt-2`, 8px below it with a badge, 12 without.
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { open = !open }
+                    .testTag("tool-group-header-${block.id}")
+                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = if (badge == null) 12.dp else 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Row(
+                    Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = failedLabel },
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    // web `DetailsIcon`: the tool-card accent colour; it has
+                    // turned a quarter turn once the card is open.
                     Icon(
-                        painterResource(R.drawable.ic_sym_error), contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(15.dp),
+                        imageVector = if (open) HapiIcons.ChevronDown else HapiIcons.ToolDetails,
+                        contentDescription = null,
+                        tint = MaterialTheme.hapiTokens.toolCardAccent,
+                        modifier = Modifier.size(14.dp).testTag("tool-group-chevron"),
                     )
                     Text(
-                        block.summary.errorCount.toString(),
-                        style = HapiTypography.rowSubtitle.copy(fontWeight = FontWeight.Medium),
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(start = 2.dp),
+                        text = title,
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 17.5.sp, fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                }
+                Row(
+                    Modifier.padding(start = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ToolGroupTiming(block.tools)
+                    if (summary.runningCount > 0) ToolStatusIndicator(ToolState.RUNNING)
+                    badge?.let {
+                        Pill(stringResource(R.string.chat_group_mobile_tool_count, it), Modifier.testTag("tool-group-count-badge"))
+                    }
+                    if (summary.runningCount > 0) {
+                        Pill(stringResource(R.string.chat_group_badge_running, summary.runningCount), content = HapiPalette.sky600, container = HapiPalette.sky500.copy(alpha = 0.1f))
+                    }
+                    if (summary.pendingCount > 0) {
+                        Pill(stringResource(R.string.chat_group_badge_pending, summary.pendingCount), content = HapiPalette.amber700, container = HapiPalette.amber500.copy(alpha = 0.1f))
+                    }
+                    if (summary.errorCount > 0) {
+                        Pill(stringResource(R.string.chat_group_badge_error, summary.errorCount), content = HapiPalette.red600, container = HapiPalette.red500.copy(alpha = 0.1f))
+                    }
+                    if (summary.fileTargets.isNotEmpty()) {
+                        Pill(stringResource(R.string.chat_group_badge_files, summary.fileTargets.size))
+                    }
+                }
+            }
+            if (open) {
+                // web: `CardContent px-3 pb-3 pt-1`.
+                Column(
+                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (exploration) {
+                        block.tools.forEach { tool ->
+                            codexActionLabels(tool, resources).forEach { (name, detail) ->
+                                ExplorationRow(name, detail, Modifier.testTag("tool-group-row-${tool.id}")) { inspection?.openTool(tool.id) }
+                            }
+                        }
+                    } else {
+                        block.tools.forEach { tool ->
+                            GroupToolRow(tool, basePath, Modifier.testTag("tool-group-row-${tool.id}")) { inspection?.openTool(tool.id) }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-private val CATEGORY_PLURALS = listOf(
-    ToolGroupActionKind.READ to R.plurals.chat_group_reads,
-    ToolGroupActionKind.SEARCH to R.plurals.chat_group_searches,
-    ToolGroupActionKind.COMMAND to R.plurals.chat_group_commands,
-    ToolGroupActionKind.MUTATION to R.plurals.chat_group_edits,
-    ToolGroupActionKind.WEB to R.plurals.chat_group_web_requests,
-    ToolGroupActionKind.OTHER to R.plurals.chat_group_other_tools,
-)
+/** Web `SummaryBadge`: `inline-flex items-center rounded-full px-2 py-0.5 text-xs font-normal`, on the subtle background unless told otherwise. */
+@Composable
+private fun Pill(text: String, modifier: Modifier = Modifier, content: Color = MaterialTheme.hapi.hint, container: Color = MaterialTheme.hapiTokens.subtleBg) {
+    Text(
+        text = text,
+        // (A whole 16px line, as the web's badge is 20px with its 2px of padding.)
+        style = HapiTypography.wholeLines(HapiTypography.caption),
+        color = content,
+        maxLines = 1,
+        modifier = modifier
+            .background(container, CircleShape)
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .testTag("tool-group-badge"),
+    )
+}
 
-internal fun groupCategorySummary(summary: ToolGroupSummary, resources: Resources): String =
-    CATEGORY_PLURALS.mapNotNull { (kind, plural) ->
-        val count = summary.countsByKind[kind] ?: 0
-        if (count > 0) resources.getQuantityString(plural, count, count) else null
-    }.joinToString(" · ")
+/**
+ * One tool of the group once it is open (web `ToolGroupCard`'s row):
+ * `rounded-[16px] border bg-[app-bg] px-3 py-2` — the status icon, the tool's
+ * own glyph, title and detail line, how long it took and a badge for a tool
+ * that is not done.
+ */
+@Composable
+private fun GroupToolRow(tool: ToolCallBlock, basePath: String?, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val resources = LocalContext.current.resources
+    val tokens = MaterialTheme.hapiTokens
+    val presentation: ToolCardPresentation = remember(tool, basePath, resources) {
+        toolCardPresentation(tool.tool.copy(result = null), basePath, resources)
+    }
+    // How long the tool took, counted while it runs (web `getToolTimingDetails` over a ticking `now`).
+    val live = tool.tool.state == ToolState.RUNNING
+    var now by remember(tool.id, live) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(tool.id, live) {
+        while (live) {
+            delay(1_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val durationMs = toolDurationMs(tool.tool, now)
+    // (The border takes a pixel of the box, as a CSS border does; and the
+    // row is only as tall as its content — a Material clickable surface would
+    // make it 48px for the finger.)
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = tokens.bg,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, tokens.border, RoundedCornerShape(16.dp))
+            .padding(1.dp)
+            .clickable(role = Role.Button, onClick = onClick),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ToolStatusIndicator(tool.tool.state)
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(
+                    imageVector = presentation.icon,
+                    contentDescription = null,
+                    tint = tokens.toolCardAccent,
+                    modifier = Modifier.size(14.dp),
+                )
+                // (What the caller passes marks the title and its detail line.)
+                Column(modifier) {
+                    Text(
+                        text = presentation.title,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    presentation.subtitle?.let {
+                        Text(
+                            text = it,
+                            style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                            color = tokens.toolCardSubtitle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                durationMs?.let {
+                    Text(
+                        formatToolDuration(it),
+                        style = HapiTypography.wholeLines(HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp)),
+                        color = MaterialTheme.hapi.hint,
+                    )
+                }
+                when (tool.tool.state) {
+                    ToolState.ERROR -> Pill(stringResource(R.string.chat_group_status_error), content = HapiPalette.red600, container = HapiPalette.red500.copy(alpha = 0.1f))
+                    ToolState.RUNNING -> Pill(stringResource(R.string.chat_group_status_running), content = HapiPalette.sky600, container = HapiPalette.sky500.copy(alpha = 0.1f))
+                    ToolState.PENDING -> Pill(stringResource(R.string.chat_group_status_pending), content = HapiPalette.amber700, container = HapiPalette.amber500.copy(alpha = 0.1f))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The Codex exploration group's lines (web `codexActionLabel`): what each
+ * command did — read, list, search — and to what.
+ */
+private fun codexActionLabels(tool: ToolCallBlock, resources: Resources): List<Pair<String, String?>> =
+    getCodexCommandActions(tool).map { action ->
+        when (action) {
+            is CodexCommandAction.Read -> {
+                val detail = safeGroupedLabelValue(action.name) ?: safeGroupedLabelValue(action.path)
+                resources.getString(R.string.chat_group_codex_read) to detail?.let(::basename)
+            }
+            is CodexCommandAction.ListFiles ->
+                resources.getString(R.string.chat_group_codex_list) to safeGroupedLabelValue(action.path)
+            is CodexCommandAction.Search -> {
+                val query = safeGroupedLabelValue(action.query)
+                val path = safeGroupedLabelValue(action.path)
+                resources.getString(R.string.chat_group_codex_search) to when {
+                    query != null && path != null -> resources.getString(R.string.chat_group_codex_search_in, query, path)
+                    else -> query ?: path
+                }
+            }
+            is CodexCommandAction.Unknown -> resources.getString(R.string.chat_group_generic_command) to null
+        }
+    }
+
+private fun basename(value: String): String =
+    value.replace('\\', '/').split('/').filter { it.isNotEmpty() }.lastOrNull() ?: value
+
+/** `flex items-start gap-2 rounded-lg px-2 py-1`: "└", the action, its target. */
+@Composable
+private fun ExplorationRow(name: String, detail: String?, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("└", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint, modifier = Modifier.padding(top = 4.dp))
+        Text(
+            text = name,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.hapiTokens.toolCardAccent,
+        )
+        detail?.let {
+            Text(
+                text = it,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
 
 @Preview(showBackground = true)
 @Composable
 private fun ToolGroupBlockPreview() {
     HapiTheme {
         Surface {
-            val tools = listOf(
-                previewToolCall("g1", "Read", input = mapOf("file_path" to "web/src/chat/reducer.ts")),
-                previewToolCall("g2", "Grep", input = mapOf("pattern" to "tailRevision")),
-                previewToolCall("g3", "Bash", input = mapOf("command" to "bun test")),
-            )
-            ToolGroupBlockView(
-                app.hapi.protocol.chat.buildVisibleChatBlocks(
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val tools = listOf(
+                    previewToolCall("g1", "Read", input = mapOf("file_path" to "web/src/chat/reducer.ts")),
+                    previewToolCall("g2", "Grep", input = mapOf("pattern" to "tailRevision")),
+                    previewToolCall("g3", "Bash", input = mapOf("command" to "bun test")),
+                )
+                val group = app.hapi.protocol.chat.buildVisibleChatBlocks(
                     tools,
                     app.hapi.protocol.chat.ToolGroupingOptions(hasMoreMessages = false),
-                ).filterIsInstance<ToolGroupBlock>().first(),
-                basePath = null,
-                modifier = Modifier.padding(12.dp),
-            )
+                ).filterIsInstance<ToolGroupBlock>().first()
+                ToolGroupBlockView(group, basePath = null)
+            }
         }
     }
 }

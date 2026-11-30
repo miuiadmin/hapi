@@ -24,16 +24,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -70,6 +66,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiActionMenu
+import app.hapi.companion.ui.components.HapiActionMenuGap
+import app.hapi.companion.ui.components.HapiActionMenuHeading
+import app.hapi.companion.ui.components.HapiActionMenuItem
+import app.hapi.companion.ui.components.HapiActionMenuRow
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiMenuHeading
+import app.hapi.companion.ui.components.HapiMenuSeparator
 import app.hapi.companion.ui.components.DownloadGlyph
 import app.hapi.companion.ui.components.FolderGlyph
 import app.hapi.companion.ui.components.GitBranchGlyph
@@ -79,6 +83,10 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.git.GitFileStatus
 import app.hapi.protocol.wire.FileSearchItem
 import kotlinx.coroutines.launch
+import app.hapi.companion.ui.components.HapiMenuItem
+
+import app.hapi.companion.ui.components.HapiDropdownMenu
+
 
 /**
  * Session files browser (`chat/{sessionId}/files`), the Android take on web
@@ -254,31 +262,30 @@ private fun FileActionsMenu(actions: FileMenuActions, path: String) {
         actions.onDismissMenu()
     }
 
-    DropdownMenu(
+    // The web's `FileActionMenu`: an action menu.
+    HapiActionMenu(
         expanded = actions.menuPath == path,
         onDismissRequest = actions.onDismissMenu,
     ) {
-        Text(
-            text = stringResource(R.string.files_menu_title),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.8.sp,
-            color = MaterialTheme.hapi.hint,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-        )
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.files_menu_copy_path)) },
+        HapiActionMenuHeading(text = stringResource(R.string.files_menu_title))
+        HapiActionMenuItem(
+            text = stringResource(R.string.files_menu_copy_path),
+            icon = HapiIcons.Copy,
             onClick = { copy(path) },
         )
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.files_menu_copy_absolute_path)) },
+        HapiActionMenuGap()
+        HapiActionMenuItem(
+            text = stringResource(R.string.files_menu_copy_absolute_path),
+            icon = HapiIcons.Copy,
             onClick = {
                 copy(FilePaths.resolveAbsoluteFilePath(actions.workspacePath, path))
             },
         )
         actions.onAddToComposer?.let { addToComposer ->
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.files_menu_add_to_composer)) },
+            HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(R.string.files_menu_add_to_composer),
+                icon = HapiIcons.Paperclip,
                 onClick = {
                     actions.onDismissMenu()
                     addToComposer(path)
@@ -522,37 +529,27 @@ private fun DirectorySortMenuButton(sort: DirectorySort, onChange: (DirectorySor
         IconButton(onClick = { expanded = true }) {
             Icon(SortGlyph, contentDescription = stringResource(R.string.files_sort))
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            Text(
-                text = stringResource(R.string.files_sort_by),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.8.sp,
-                color = MaterialTheme.hapi.hint,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            )
+        // The web's sort menu is a view menu: sections named by a heading, rows that choose with a check mark.
+        HapiDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            HapiMenuHeading(stringResource(R.string.files_sort_by))
             for (field in DirectorySortField.entries) {
-                DropdownMenuItem(
+                HapiMenuItem(
                     text = { Text(stringResource(sortFieldLabelRes(field))) },
+                    checked = sort.field == field,
                     onClick = {
                         onChange(sort.copy(field = field))
                         expanded = false
                     },
-                    trailingIcon = {
-                        if (sort.field == field) Icon(Icons.Default.Check, contentDescription = null)
-                    },
                 )
             }
-            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            HapiMenuSeparator()
             for (direction in DirectorySortDirection.entries) {
-                DropdownMenuItem(
+                HapiMenuItem(
                     text = { Text(stringResource(sortDirectionLabelRes(sort.field, direction))) },
+                    checked = sort.direction == direction,
                     onClick = {
                         onChange(sort.copy(direction = direction))
                         expanded = false
-                    },
-                    trailingIcon = {
-                        if (sort.direction == direction) Icon(Icons.Default.Check, contentDescription = null)
                     },
                 )
             }

@@ -5,6 +5,10 @@ import app.hapi.companion.feature.chat.blocks.isPlanProposalTool
 import app.hapi.protocol.chat.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 internal data class Inspected<T>(val value: T, val stale: Boolean)
 
@@ -97,24 +101,62 @@ internal val LocalChatInspection = staticCompositionLocalOf<ChatInspectionAction
 /** Protocol grouping remains authoritative. Only the conversation presentation omits payloads. */
 internal class TranscriptProjection {
     private data class Entry(val key: Any, val block: VisibleChatBlock)
-    private data class GroupKey(val summary: ToolGroupSummary, val activity: String?, val history: String)
+    private data class GroupKey(val summary: ToolGroupSummary, val activity: String?, val history: String, val members: List<List<Any?>>)
     private var previous = emptyMap<String, Entry>()
 
     // Inline plan bodies need live diagnostics and the complete raw result.
     private fun toolForTranscript(tool: ChatToolCall): ChatToolCall =
         if (isPlanProposalTool(tool.name)) tool else tool.copy(result = null)
 
+    // A group card is worded from its tools (web `formatGroupedHeaderTitle`)
+    // and counts its time from them (web `getToolGroupTiming`), so a group
+    // keeps a trace of each member: its state, its times, its description and
+    // those input fields a title is made of, each cut short — never a result.
+    private val headerInputKeys = setOf(
+        "file_path", "path", "file", "filePath", "notebook_path", "pattern", "query", "command", "cmd",
+        "command_actions", "commandActions",
+    )
+    private val headerInputLimit = 240
+
+    private fun headerInput(input: JsonElement?): JsonElement? {
+        val obj = input as? JsonObject ?: return null
+        val kept = JsonObject(obj.filterKeys { it in headerInputKeys }.mapNotNull { (key, value) ->
+            val short = when {
+                value is JsonPrimitive && value.isString -> JsonPrimitive(value.content.take(headerInputLimit))
+                value is JsonArray -> JsonArray(value.map { if (it is JsonPrimitive && it.isString) JsonPrimitive(it.content.take(headerInputLimit)) else it })
+                value is JsonPrimitive -> value
+                else -> null // a nested object is no part of a title
+            } ?: return@mapNotNull null
+            key to short
+        }.toMap())
+        return kept.takeIf { it.isNotEmpty() }
+    }
+
+    private fun memberForTranscript(member: ToolCallBlock): ToolCallBlock = ToolCallBlock(
+        member.id, member.localId, member.createdAt, member.invokedAt,
+        tool = member.tool.copy(input = headerInput(member.tool.input), result = null, permission = null),
+        children = emptyList(), meta = null,
+    )
+
+    private fun groupMembers(block: ToolGroupBlock): List<List<Any?>> = block.tools.map { member ->
+        val tool = member.tool
+        listOf(
+            tool.state, tool.description, tool.nativeTitle, headerInput(tool.input), tool.createdAt,
+            tool.startedAt, tool.completedAt, tool.execStartedAt, tool.execCompletedAt,
+        )
+    }
+
     fun project(blocks: List<VisibleChatBlock>): List<VisibleChatBlock> {
         val next = mutableMapOf<String, Entry>()
         val result = blocks.map { block ->
             val key = when (block) {
-                is ToolGroupBlock -> GroupKey(block.summary, block.activityTitle, block.historyState)
+                is ToolGroupBlock -> GroupKey(block.summary, block.activityTitle, block.historyState, groupMembers(block))
                 is ToolCallBlock -> toolForTranscript(block.tool)
                 else -> block
             }
             val retained = previous[block.stableId]?.takeIf { it.key == key }
             val entry = retained ?: Entry(key, when (block) {
-                is ToolGroupBlock -> block.withTools(emptyList())
+                is ToolGroupBlock -> block.withTools(block.tools.map(::memberForTranscript))
                 is ToolCallBlock -> ToolCallBlock(block.id, block.localId, block.createdAt, block.invokedAt,
                     durationMs = block.durationMs, usage = block.usage, model = block.model,
                     roundSummary = block.roundSummary,

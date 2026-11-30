@@ -4,6 +4,8 @@ import app.hapi.companion.feature.chat.blocks.previewToolCall
 import app.hapi.protocol.chat.*
 import kotlin.test.*
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class ChatInspectionStateTest {
     private fun tool(id: String, output: String = "first", state: String = "running") =
@@ -71,10 +73,21 @@ class ChatInspectionStateTest {
         assertNotSame(firstProjection, projection.project(listOf(completed)).single())
         val grouped = group((1..12).map { tool("group-$it") })
         val summary = projection.project(listOf(grouped)).single() as ToolGroupBlock
-        assertTrue(summary.tools.isEmpty())
+        // The card's header is worded from the members, so each member keeps its
+        // state, its times, its description and the input fields a title is made
+        // of — never its result, nor its children.
+        assertEquals(12, summary.tools.size)
+        assertEquals("/repo/group-1.kt", (summary.tools.first().tool.input as JsonObject).getValue("file_path").jsonPrimitive.content)
+        assertTrue(summary.tools.all { it.tool.result == null && it.children.isEmpty() })
+        assertEquals("first", (grouped.tools.first().tool.result as JsonPrimitive).content)
         assertEquals(12, grouped.tools.size)
         val outputUpdate = group(grouped.tools.map { tool(it.id, "changed") })
         assertSame(summary, projection.project(listOf(outputUpdate)).single())
+        // A member that changes what the header would say is a new projection.
+        val moved = group(grouped.tools.mapIndexed { index, member ->
+            tool(member.id).also { it.tool = it.tool.copy(input = JsonObject(mapOf("file_path" to JsonPrimitive("/elsewhere-$index.kt")))) }
+        })
+        assertNotSame(summary, projection.project(listOf(moved)).single())
     }
 
     @Test fun `inline plan proposals retain results and refresh diagnostics during output updates`() {

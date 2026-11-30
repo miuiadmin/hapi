@@ -1,63 +1,53 @@
 package app.hapi.companion.feature.sessions
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.widget.Toast
 import android.text.format.DateUtils
+import android.widget.Toast
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -68,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -77,74 +68,123 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.mapSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.AgentFlavorIcon
-import app.hapi.companion.ui.components.FolderGlyph
+import app.hapi.companion.ui.components.HapiActionMenuAt
+import app.hapi.companion.ui.components.HapiActionMenuGap
+import app.hapi.companion.ui.components.HapiActionMenuHeading
+import app.hapi.companion.ui.components.HapiActionMenuItem
+import app.hapi.companion.ui.components.HapiBottomSheet
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiMenuAnchor
+import app.hapi.companion.ui.components.lineBox
+import app.hapi.companion.feature.settings.DisplaySettings
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.PendingRequest
-import app.hapi.protocol.wire.formatCompactElapsed
-import app.hapi.protocol.wire.formatJobQuantity
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
 import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.TodoProgress
-import kotlinx.coroutines.launch
+import app.hapi.protocol.wire.formatCompactElapsed
+import app.hapi.protocol.wire.formatJobQuantity
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+
 
 /**
  * The session list (B-M2b) — standalone screen: navigation and app graph stay
  * outside; taps surface through [onOpenSession].
  *
- * Inventory (mirrors the web sidebar semantics):
+ * Inventory (the web's `SessionList.tsx` and `SessionRowSummary.tsx`):
  * - offline banner over snapshot data, amber "Offline · updated …" notice
  *   with Retry (only a failed refresh; transient SSE states surface as a
  *   quiet top-bar subtitle after 2s), search box (relevance-ranked, port of
- *   the web sidebar search), lens chips — unread-only, active-only, and the
- *   pin-in-progress sections toggle — plus mark-all-read (hub-wide count,
- *   confirm dialog), machine filter chips (≥ 2 machines), activity
- *   date-range summary row + clear, pull-to-refresh, empty state +
- *   no-search-results + no-unread + no-active states;
+ *   the web sidebar search), pull-to-refresh, empty state + no-search-results
+ *   + no-unread + no-active states. The filters live in the header's
+ *   sort-and-filter menu ([SessionViewMenu]) and "mark all as read" in the
+ *   header: between the toolbar and the rows there is nothing, as on web;
  * - duplicate agent-session views are collapsed and fresh "new session"
  *   stubs hidden (ViewModel pipeline, web sidebar parity);
- * - sections: pinned first; with pin-in-progress on, connected unpinned rows
- *   float into Running (thinking/background tasks, pulsing) / Pending
- *   (pulsing) / Active / Idle-keepalive buckets above the plain Sessions
- *   body; grouped mode renders directory groups with collapse toggles
- *   (stack feature); rows follow the persisted order (Active first and the
- *   sort key within the pin tiers), except while searching;
- * - per row: a two-line-tall flavor icon whose presence badge gives every
- *   state its own mark (working / background / waiting / stopped), title
- *   with a right-aligned relative `updatedAt` (unread: semibold title +
- *   accent time, no dot), summary line, `project · worktree · machine` meta
- *   line (machine only when it disambiguates) with todo chip and pending
- *   badge trailing, and a running attached job's progress line;
+ * - sections, as the web lays them out (`pl-1.5 pr-2 pb-2 gap-1`): sessions
+ *   pinned everywhere under a header of their own; with "pin in progress"
+ *   on, an "In progress" section — jobs, working, pending — over the
+ *   directories; then the directory groups, each a sticky header and its
+ *   rows 16px in, 2px apart, folded past the preview limit behind an
+ *   "Expand n" button. Ungrouped (Android's flat list; the web has none) the
+ *   plain body keeps its old look. Rows follow the persisted order (Active
+ *   first and the sort key within the pin tiers), except while searching;
+ * - per row, 40px tall: a 24px flavor icon whose presence mark gives every
+ *   state its own look (working: solid and breathing / waiting: a ring /
+ *   stopped: a power mark), then the title — half strength when the session
+ *   is not connected, semibold when unread and at rest — with a model error,
+ *   a request, a scheduled message and a task as marks after it, and the
+ *   time ("10分钟前", `2026/11/16` past a week) at the end beside todos, a
+ *   pending count, and a spinner while work runs or else an 8px unread dot;
+ *   under it a running attached job's line (what is left or the percent, the
+ *   elapsed time, amber and "stale" after 15 minutes without a heartbeat, a
+ *   64×4 bar) and the line that names the project and the machine — or, in
+ *   a directory, the worktree;
  * - swipe: start→end pin/unpin (project), end→start archive (live) or
  *   delete with confirmation (inactive); the row snaps back;
- * - long-press → actions sheet: mark read (unread rows), mark unread
+ * - long-press → the web's action menu, at the finger: mark read (unread rows), mark unread
  *   (watermark parked behind the activity), pin (none/project/global),
  *   rename (dialog), export (stack feature),
  *   reopen (inactive rows; navigates into the possibly-superseding id),
@@ -162,8 +202,6 @@ fun SessionListScreen(
     viewModel: SessionListViewModel,
     onOpenSession: (sessionId: String) -> Unit,
     modifier: Modifier = Modifier,
-    /** Shows the "+" FAB (new-session form, B-M3d) when non-null. */
-    onNewSession: (() -> Unit)? = null,
     /** null ⇒ no export entry in the actions sheet (tests / previews). */
     sessionExport: SessionExportSupport? = null,
 ) {
@@ -171,10 +209,11 @@ fun SessionListScreen(
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    /** The row whose action menu is open, and the point it was long-pressed at (window pixels). */
     var sheetRow by remember { mutableStateOf<SessionRowUi?>(null) }
+    var menuAt by remember { mutableStateOf<Offset?>(null) }
     var renameRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var deleteRow by remember { mutableStateOf<SessionRowUi?>(null) }
-    var markAllReadOpen by remember { mutableStateOf(false) }
     var exportRow by remember { mutableStateOf<SessionRowUi?>(null) }
 
     val context = LocalContext.current
@@ -238,40 +277,9 @@ fun SessionListScreen(
             if (state.isOffline) {
                 OfflineNotice(lastRefreshedAt = state.lastRefreshedAt, onRetry = viewModel::refresh)
             }
-            SessionLensRow(
-                showUnreadOnly = state.showUnreadOnly,
-                showActiveOnly = state.showActiveOnly,
-                pinInProgress = state.pinInProgress,
-                grouped = state.grouped,
-                unreadCount = state.unreadCount,
-                onToggleUnread = { viewModel.setShowUnreadLens(!state.showUnreadOnly) },
-                onToggleActive = { viewModel.setActiveOnly(!state.showActiveOnly) },
-                onTogglePinInProgress = { viewModel.setPinInProgress(!state.pinInProgress) },
-                onToggleGrouped = { viewModel.setGrouped(!state.grouped) },
-                onMarkAllRead = { markAllReadOpen = true },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            )
-            state.machineFilters.find { it.id == state.activeMachineFilter }?.let { filter ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.sessions_filter_summary, machineFilterLabel(filter)),
-                        style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { viewModel.setMachineFilter(null) }) { Text(stringResource(R.string.sessions_clear_filter)) }
-                }
-            }
-            state.dateRange?.let { range ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        stringResource(
-                            R.string.sessions_time_filter_summary,
-                            formatEpochDayLocalized(range.startEpochDay),
-                            formatEpochDayLocalized(range.endEpochDay),
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = viewModel::clearDateRange) { Text(stringResource(R.string.sessions_clear_filter)) }
-                }
-            }
+            // The web's list has nothing between its header and its rows: the
+            // filters live in the header's menu, and it marks the button while
+            // any differs from its default.
             PullToRefreshBox(
                 isRefreshing = state.isRefreshing,
                 onRefresh = viewModel::refresh,
@@ -294,15 +302,21 @@ fun SessionListScreen(
                 } else {
                     SessionRows(
                         sections = state.sections,
+                        previewLimit = state.sessionPreviewLimit,
+                        selectedSessionId = state.selectedSessionId,
+                        detailedStatus = state.detailedStatus,
+                        searching = state.isSearching,
+                        activeFirst = state.order.activeFirst,
                         onOpen = { sessionId ->
                             viewModel.onSessionOpened(sessionId)
                             onOpenSession(sessionId)
                         },
-                        onLongPress = {
-                            // Seed the Cursor reopen gate before the sheet
+                        onLongPress = { row, at ->
+                            // Seed the Cursor reopen gate before the menu
                             // opens (web probes on menu open).
-                            viewModel.beginCursorReopenProbe(it.summary)
-                            sheetRow = it
+                            viewModel.beginCursorReopenProbe(row.summary)
+                            menuAt = at.takeIf { it != Offset.Unspecified }
+                            sheetRow = row
                         },
                         onToggleGroup = viewModel::toggleDirectoryGroup,
                         onSwipePin = { row ->
@@ -314,19 +328,6 @@ fun SessionListScreen(
                         },
                     )
                 }
-            }
-        }
-        onNewSession?.let { openNewSession ->
-            FloatingActionButton(
-                onClick = openNewSession,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(16.dp),
-            ) {
-                Icon(
-                    Icons.Default.Add,
-                    contentDescription = stringResource(R.string.new_session_fab),
-                )
             }
         }
         SnackbarHost(
@@ -346,52 +347,126 @@ fun SessionListScreen(
         }
         val reopenHint =
             if (gateUi?.probeUnverified == true) stringResource(R.string.sessions_reopen_cursor_unverified) else null
-        SessionActionsSheet(
-            row = row,
-            onDismiss = { sheetRow = null },
-            onSetPinMode = { mode ->
-                viewModel.setPinMode(row.id, mode)
-                sheetRow = null
-            },
-            onCopyReference = {
-                // Web's Copy-reference: hub-path prose + steer suffix, never a share link.
-                val text = SessionReference.buildSessionReferenceText(row.title, row.id)
-                context.getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText("HAPI", text))
-                Toast.makeText(context, R.string.sessions_reference_copied, Toast.LENGTH_SHORT).show()
-                sheetRow = null
-            },
-            onArchive = {
-                viewModel.archiveSession(row.id)
-                sheetRow = null
-            },
-            onRename = {
-                renameRow = row
-                sheetRow = null
-            },
-            onMarkUnread = {
-                viewModel.markSessionUnread(row.id)
-                sheetRow = null
-            },
-            onExport = {
-                exportRow = row
-                sheetRow = null
-            },
-            onReopen = {
-                viewModel.reopenSession(row.id)
-                sheetRow = null
-            },
-            reopenDisabledReason = reopenDisabledReason,
-            reopenHint = reopenHint,
-            onDelete = {
-                deleteRow = row
-                sheetRow = null
-            },
-            onMarkRead = {
-                viewModel.markRead(row.id)
-                sheetRow = null
-            },
-        )
+        // The web's row menu: centered on the point that was long-pressed.
+        HapiActionMenuAt(
+            expanded = true,
+            onDismissRequest = { sheetRow = null },
+            anchor = menuAt?.let { HapiMenuAnchor.Point(it.x.roundToInt(), it.y.roundToInt()) } ?: HapiMenuAnchor.Point(206, 300),
+        ) {
+            HapiActionMenuHeading()
+            val close = { sheetRow = null }
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_rename),
+                icon = HapiIcons.Edit,
+                onClick = {
+                    renameRow = row
+                    close()
+                },
+            )
+            HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_copy_reference),
+                icon = HapiIcons.Copy,
+                onClick = {
+                    // Web's Copy-reference: hub-path prose + steer suffix, never a share link.
+                    val text = SessionReference.buildSessionReferenceText(row.title, row.id)
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("HAPI", text))
+                    Toast.makeText(context, R.string.sessions_reference_copied, Toast.LENGTH_SHORT).show()
+                    close()
+                },
+            )
+            HapiActionMenuGap()
+            val summary = row.summary
+            // Web's `ReadAction`: what the row is not, is what it offers.
+            if (row.unread) {
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_action_mark_read),
+                    icon = HapiIcons.Check,
+                    onClick = {
+                        viewModel.markRead(row.id)
+                        close()
+                    },
+                )
+                HapiActionMenuGap()
+            } else {
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_action_mark_unread),
+                    icon = HapiIcons.Unread,
+                    onClick = {
+                        viewModel.markSessionUnread(row.id)
+                        close()
+                    },
+                )
+                HapiActionMenuGap()
+            }
+            // Web's pin rows: one for the project, one for everywhere; each turns into its own "unpin".
+            HapiActionMenuItem(
+                text = stringResource(if (summary.pinned == true) R.string.sessions_action_unpin else R.string.sessions_action_pin_project),
+                icon = if (summary.pinned == true) HapiIcons.PinFilled else HapiIcons.Pin,
+                onClick = {
+                    viewModel.setPinMode(row.id, if (summary.pinned == true) PinMode.None else PinMode.Project)
+                    close()
+                },
+            )
+            HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(if (summary.globalPinned == true) R.string.sessions_action_unpin else R.string.sessions_action_pin_global),
+                icon = if (summary.globalPinned == true) HapiIcons.PinFilled else HapiIcons.Pin,
+                onClick = {
+                    viewModel.setPinMode(row.id, if (summary.globalPinned == true) PinMode.None else PinMode.Global)
+                    close()
+                },
+            )
+            HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_export),
+                icon = HapiIcons.Download,
+                onClick = {
+                    exportRow = row
+                    close()
+                },
+            )
+            HapiActionMenuGap()
+            // Web's SessionActionMenu gating: a connected session offers Archive;
+            // a disconnected one offers Reopen + Delete (delete is 409 while active).
+            if (summary.active) {
+                // The web's Archive row is red in the list's menu.
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_action_archive),
+                    icon = HapiIcons.Archive,
+                    destructive = true,
+                    onClick = {
+                        viewModel.archiveSession(row.id)
+                        close()
+                    },
+                )
+            } else {
+                // Cursor rows: the chat-store gate may disable Reopen with a
+                // reason (store missing / still probing) or soften it with an
+                // unverified hint (probe failed → soft-allow, #1084).
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_action_reopen),
+                    icon = HapiIcons.Reopen,
+                    enabled = reopenDisabledReason == null,
+                    hint = reopenDisabledReason ?: reopenHint,
+                    onClick = {
+                        viewModel.reopenSession(row.id)
+                        close()
+                    },
+                )
+                HapiActionMenuGap()
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_action_delete),
+                    icon = HapiIcons.Trash,
+                    destructive = true,
+                    onClick = {
+                        deleteRow = row
+                        close()
+                    },
+                )
+            }
+        }
     }
     renameRow?.let { row ->
         RenameSessionDialog(
@@ -422,16 +497,6 @@ fun SessionListScreen(
             onDismiss = { deleteRow = null },
         )
     }
-    if (markAllReadOpen) {
-        MarkAllReadDialog(
-            count = state.unreadCount,
-            onConfirm = {
-                viewModel.markAllSessionsRead()
-                markAllReadOpen = false
-            },
-            onDismiss = { markAllReadOpen = false },
-        )
-    }
     if (exportRow != null && sessionExport != null) {
         SessionExportDialog(
             sessionId = exportRow?.id.orEmpty(),
@@ -450,75 +515,237 @@ fun SessionListScreen(
 
 // ------------------------------------------------------------------ list --
 
+/** The list's clock, ticked once a minute: every row's time and job line read it (web `useMinuteTick`). */
+@Composable
+private fun rememberMinuteNow(): State<Long> = produceState(System.currentTimeMillis()) {
+    while (true) {
+        delay(60_000)
+        value = System.currentTimeMillis()
+    }
+}
+
+/** How far each directory is unfolded, by group key: absent = the preview limit. */
+private val UnfoldedSaver = mapSaver(
+    save = { unfolded -> unfolded.mapValues { (_, count) -> count.toString() } },
+    restore = { saved -> saved.mapValues { (_, count) -> count.toString().toIntOrNull() ?: 0 } },
+)
+
+private const val ROW = "session-row"
+private const val HEADER = "section-header"
+private const val SPACER = "spacer"
+private const val DIVIDER = "divider"
+private const val FOLD = "fold"
+
+/**
+ * The list, as the web's `SessionList.tsx` lays it out (`pl-1.5 pr-2 pb-2
+ * gap-1`): 6px in on the left, 8 on the right and under the last group, 4
+ * between two sections. A directory is its header, 4px, its rows 2px apart,
+ * 2px — or, past the preview limit, the first rows and an "Expand n"
+ * button. Sessions pinned everywhere and, when the preference is on, work
+ * in progress sit above the directories, each under a header of its own.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionRows(
+internal fun SessionRows(
     sections: List<SessionSectionUi>,
     onOpen: (String) -> Unit,
-    onLongPress: (SessionRowUi) -> Unit,
+    onLongPress: (SessionRowUi, Offset) -> Unit,
     onToggleGroup: (String) -> Unit,
     onSwipePin: (SessionRowUi) -> Unit = {},
     onSwipeEnd: (SessionRowUi) -> Unit = {},
+    /** Rows a directory shows before it folds (web `sessionPreviewLimit`). */
+    previewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
+    /** The open session; no fold hides it. */
+    selectedSessionId: String? = null,
+    /** "Status: detailed": marks without the "pending" word, plus the schedule and task marks. */
+    detailedStatus: Boolean = false,
+    /** A search under way: nothing stays folded or collapsed under it (web `isFiltering`). */
+    searching: Boolean = false,
+    /** "Active first": a stopped session shows when it stopped. */
+    activeFirst: Boolean = true,
+    /** A fixed clock, for specimens; null = the list's own, ticked once a minute. */
+    nowMs: Long? = null,
 ) {
-    LazyColumn(modifier = Modifier.fillMaxSize()) {
-        sections.forEachIndexed { index, section ->
+    val tick = if (nowMs == null) rememberMinuteNow() else null
+    val now = nowMs ?: tick?.value ?: 0L
+    val showStoppedTime = activeFirst && !searching
+    var pinnedCollapsed by rememberSaveable { mutableStateOf(false) }
+    var inProgressCollapsed by rememberSaveable { mutableStateOf(false) }
+    var unfolded by rememberSaveable(stateSaver = UnfoldedSaver) { mutableStateOf<Map<String, Int>>(emptyMap()) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 6.dp, end = 8.dp, bottom = 8.dp),
+    ) {
+        var sectionsSoFar = 0
+        // `gap-1`: 4px before every section but the first.
+        fun gap(key: String) {
+            if (sectionsSoFar++ > 0) item(key = "gap-$key", contentType = { SPACER }) { Spacer(Modifier.height(4.dp)) }
+        }
+        sections.forEach { section ->
             when (section.kind) {
-                SessionSectionKind.PINNED -> item(key = "header-pinned") {
-                    SectionHeader(stringResource(R.string.sessions_section_pinned))
-                }
-                SessionSectionKind.RUNNING -> item(key = "header-running") {
-                    BucketSectionHeader(R.string.sessions_section_running, color = RunningGreen, pulse = true)
-                }
-                SessionSectionKind.PENDING -> item(key = "header-pending") {
-                    BucketSectionHeader(R.string.sessions_section_pending, color = PendingAmber, pulse = true)
-                }
-                SessionSectionKind.ACTIVE -> item(key = "header-active") {
-                    BucketSectionHeader(R.string.sessions_section_active, color = null, pulse = false)
-                }
-                SessionSectionKind.IDLE -> item(key = "header-idle") {
-                    BucketSectionHeader(R.string.sessions_section_idle, color = null, pulse = false)
-                }
-                // The plain body keeps the old look: unlabeled when it is the
-                // only section, divider + header once something sits above it.
-                SessionSectionKind.RECENT -> if (index > 0) item(key = "divider-recent") {
-                    Column {
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                        SectionHeader(stringResource(R.string.sessions_section_sessions))
-                    }
-                }
-                // Directory group (grouped layout): collapsible header keyed
-                // by the GROUP key, not the title — two machines sharing a
-                // directory name would collide on a title-derived key. The
-                // Surface stops scrolled content from showing through the
-                // sticky header.
-                SessionSectionKind.DIRECTORY -> stickyHeader(key = "header-dir-${section.key}") {
-                    Surface(color = MaterialTheme.colorScheme.background) {
-                        DirectoryGroupHeader(
-                            title = section.title.orEmpty(),
+                SessionSectionKind.PINNED -> {
+                    gap("pinned")
+                    item(key = "header-pinned", contentType = { HEADER }) {
+                        SectionHeader(
+                            title = stringResource(R.string.sessions_section_pinned),
                             count = section.rows.size,
-                            collapsed = section.collapsed,
-                            onToggle = { section.key?.let(onToggleGroup) },
+                            collapsed = pinnedCollapsed,
+                            forcedOpen = searching,
+                            pinned = true,
+                            onToggle = { pinnedCollapsed = !pinnedCollapsed },
                         )
                     }
+                    // `ml-3 pl-1 py-1 gap-0.5`: the rows 2px apart, 4px above the first and under the last.
+                    if (!pinnedCollapsed || searching) {
+                        item(key = "rows-pinned", contentType = { ROW }) {
+                            SessionRowsBlock(
+                                rows = section.rows,
+                                detailedStatus = detailedStatus,
+                                now = now,
+                                showStoppedTime = showStoppedTime,
+                                onOpen = onOpen,
+                                onLongPress = onLongPress,
+                                onSwipePin = onSwipePin,
+                                onSwipeEnd = onSwipeEnd,
+                            )
+                        }
+                    }
                 }
-            }
-            // Collapsed groups keep their rows in the section (counts and
-            // tests see the full group); only rendering skips them.
-            if (section.kind != SessionSectionKind.DIRECTORY || !section.collapsed) {
-                val inDirectoryGroup = section.kind == SessionSectionKind.DIRECTORY
-                items(section.rows, key = { it.id }) { row ->
-                    if (inDirectoryGroup) {
-                        // Directory rows keep the indented, meta-less look;
-                        // swipe actions live on the top-level rows only.
-                        SessionRow(
+
+                SessionSectionKind.IN_PROGRESS -> {
+                    gap("in-progress")
+                    item(key = "header-in-progress", contentType = { HEADER }) {
+                        SectionHeader(
+                            title = stringResource(R.string.sessions_section_in_progress),
+                            count = section.rows.size,
+                            collapsed = inProgressCollapsed,
+                            forcedOpen = searching,
+                            pulsingDot = true,
+                            onToggle = { inProgressCollapsed = !inProgressCollapsed },
+                        )
+                    }
+                    if (!inProgressCollapsed || searching) {
+                        // `ml-3 pl-1 py-1 gap-0.5`: the buckets 2px apart, 4px above the first and under the last.
+                        section.buckets.forEachIndexed { index, bucket ->
+                            item(key = "bucket-${bucket.kind}", contentType = { ROW }) {
+                                Column(Modifier.padding(start = 16.dp, top = if (index == 0) 4.dp else 2.dp)) {
+                                    BucketLabel(bucket.kind, bucket.rows.size)
+                                    // The rows of one bucket touch: no gap between them on the web.
+                                    bucket.rows.forEach { row ->
+                                        SwipeableSessionRow(
+                                            row = row,
+                                            onOpen = onOpen,
+                                            onLongPress = onLongPress,
+                                            onSwipePin = onSwipePin,
+                                            onSwipeEnd = onSwipeEnd,
+                                            inRunningSection = true,
+                                            detailedStatus = detailedStatus,
+                                            now = now,
+                                            showStoppedTime = showStoppedTime,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        item(key = "in-progress-tail", contentType = { SPACER }) { Spacer(Modifier.height(4.dp)) }
+                    }
+                }
+
+                // The plain body of the ungrouped list keeps the old look:
+                // unlabeled when it is the only section, divider + header once
+                // something sits above it. (The web has no ungrouped list.)
+                SessionSectionKind.RECENT -> {
+                    gap("recent")
+                    if (sectionsSoFar > 1) {
+                        item(key = "divider-recent", contentType = { DIVIDER }) {
+                            Column {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                SectionHeader(stringResource(R.string.sessions_section_sessions))
+                            }
+                        }
+                    }
+                    items(section.rows, key = { it.id }, contentType = { ROW }) { row ->
+                        SwipeableSessionRow(
                             row = row,
                             onOpen = onOpen,
                             onLongPress = onLongPress,
-                            indentStart = 16.dp,
-                            showMeta = false,
+                            onSwipePin = onSwipePin,
+                            onSwipeEnd = onSwipeEnd,
+                            detailedStatus = detailedStatus,
+                            now = now,
+                            showStoppedTime = showStoppedTime,
                         )
-                    } else {
-                        SwipeableSessionRow(row, onOpen, onLongPress, onSwipePin, onSwipeEnd)
+                    }
+                }
+
+                SessionSectionKind.DIRECTORY -> {
+                    val key = section.key.orEmpty()
+                    val rows = section.rows
+                    gap(key)
+                    // Sticky over the rows that scroll under it (web `sticky
+                    // top-0 z-10 bg-[bg]`). Keyed by the GROUP key, not the
+                    // title — two machines sharing a directory name would
+                    // collide on a title-derived key.
+                    stickyHeader(key = "header-dir-$key", contentType = { HEADER }) {
+                        Surface(color = MaterialTheme.hapiTokens.bg) {
+                            DirectoryGroupHeader(
+                                title = section.title.orEmpty(),
+                                count = rows.size,
+                                collapsed = section.collapsed,
+                                onToggle = { section.key?.let(onToggleGroup) },
+                                tag = "directory-header-$key",
+                            )
+                        }
+                    }
+                    // Collapsed groups keep their rows in the section (counts and
+                    // tests see the full group); only rendering skips them.
+                    if (!section.collapsed) {
+                        val limit = unfolded[key] ?: previewLimit
+                        val visible = SessionPreviewFold.visible(rows, limit, selectedSessionId)
+                        val hidden = rows.size - visible.size
+                        val currentLimit = minOf(limit, rows.size)
+                        val previousLimit = SessionPreviewFold.previous(currentLimit, previewLimit)
+                        val collapseCount = visible.size - SessionPreviewFold.visible(rows, previousLimit, selectedSessionId).size
+                        val canShowFewer = previousLimit < currentLimit && collapseCount > 0
+                        val expandCount = minOf(previewLimit, hidden)
+                        val showFold = rows.size > previewLimit && (hidden > 0 || canShowFewer)
+
+                        item(key = "lead-$key", contentType = { SPACER }) { Spacer(Modifier.height(4.dp)) }
+                        visible.forEachIndexed { index, row ->
+                            // A line between the sessions pinned in this directory and the rest.
+                            if (index > 0 && visible[index - 1].summary.pinned == true && row.summary.pinned != true) {
+                                item(key = "pin-divider-$key-$index", contentType = { DIVIDER }) { PinDivider() }
+                            }
+                            items(listOf(row), key = { it.id }, contentType = { ROW }) {
+                                // Directory rows carry no project (their header
+                                // names it); swipe actions live on the rows
+                                // above the directories only.
+                                // `ml-3 pl-1 pb-0.5`: 16px in from the list's edge, 2px under.
+                                Box(Modifier.padding(start = 16.dp, bottom = 2.dp)) {
+                                    SessionRow(
+                                        row = row,
+                                        onOpen = onOpen,
+                                        onLongPress = onLongPress,
+                                        inDirectory = true,
+                                        detailedStatus = detailedStatus,
+                                        now = now,
+                                        showStoppedTime = showStoppedTime,
+                                    )
+                                }
+                            }
+                        }
+                        if (showFold) {
+                            item(key = "fold-$key", contentType = { FOLD }) {
+                                FoldButtons(
+                                    collapseCount = if (canShowFewer) collapseCount else 0,
+                                    expandCount = if (hidden > 0) expandCount else 0,
+                                    onMore = { unfolded = unfolded + (key to SessionPreviewFold.next(limit, previewLimit, rows.size)) },
+                                    onFewer = { unfolded = unfolded + (key to SessionPreviewFold.previous(limit, previewLimit)) },
+                                )
+                            }
+                        }
+                        item(key = "tail-$key", contentType = { SPACER }) { Spacer(Modifier.height(2.dp)) }
                     }
                 }
             }
@@ -527,9 +754,166 @@ private fun SessionRows(
 }
 
 /**
- * Collapsible directory-group header (web `renderDirectoryGroup` header):
- * chevron + folder glyph + display name + `($count)` — the literal `(n)`
- * matches web and is locale-independent.
+ * The rows of the pinned section: `ml-3 pl-1 py-1 gap-0.5` — 16 in from the
+ * list's edge, 4 above the first and under the last, 2 between two.
+ */
+@Composable
+private fun SessionRowsBlock(
+    rows: List<SessionRowUi>,
+    detailedStatus: Boolean,
+    now: Long,
+    showStoppedTime: Boolean,
+    onOpen: (String) -> Unit,
+    onLongPress: (SessionRowUi, Offset) -> Unit,
+    onSwipePin: (SessionRowUi) -> Unit,
+    onSwipeEnd: (SessionRowUi) -> Unit,
+) {
+    Column(
+        modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        rows.forEach { row ->
+            SwipeableSessionRow(
+                row = row,
+                onOpen = onOpen,
+                onLongPress = onLongPress,
+                onSwipePin = onSwipePin,
+                onSwipeEnd = onSwipeEnd,
+                inRunningSection = true,
+                detailedStatus = detailedStatus,
+                now = now,
+                showStoppedTime = showStoppedTime,
+            )
+        }
+    }
+}
+
+/**
+ * The header of the pinned and of the in-progress section (web
+ * `renderPinnedSection`): a 32px row — 6 above and below a 20px line — of
+ * the chevron, the title at 14px medium, and the count in 11px. The
+ * in-progress one has a green dot that breathes before its title; the pinned
+ * one, the web's pin mark after it. Both fold and unfold on a tap.
+ */
+@Composable
+private fun SectionHeader(
+    title: String,
+    count: Int,
+    collapsed: Boolean,
+    forcedOpen: Boolean,
+    onToggle: () -> Unit,
+    pinned: Boolean = false,
+    pulsingDot: Boolean = false,
+) {
+    // The header's state, said for assistive technology (Compose has no "expanded" property).
+    val state = stringResource(
+        if (collapsed && !forcedOpen) R.string.sessions_group_expand else R.string.sessions_group_collapse,
+    )
+    val hint = MaterialTheme.hapi.hint
+    val shut = collapsed && !forcedOpen
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onToggle)
+            .semantics {
+                role = Role.Button
+                stateDescription = state
+            }
+            .testTag(if (pinned) "section-header-pinned" else "section-header-in-progress")
+            .heightIn(min = 32.dp)
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Chevron(shut)
+        if (pulsingDot) {
+            // A 14px box holds the 6px dot, as the web's does: the dot rides the line's middle.
+            Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+                PulseDot(MaterialTheme.hapiTokens.badgeSuccessText, Modifier.size(6.dp))
+            }
+        }
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.hapiTokens.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.lineBox(20.sp),
+            )
+            if (pinned) {
+                // web `PinnedSectionIcon`: 14px in the hint color, a pixel up.
+                Icon(HapiIcons.PinnedSection, contentDescription = null, tint = hint, modifier = Modifier.size(14.dp).offset(y = (-1).dp))
+            }
+        }
+        CountLabel(count)
+    }
+}
+
+/** `({count})`: 11px in the hint color, its digits in step. */
+@Composable
+private fun CountLabel(count: Int) {
+    Text(
+        text = "($count)",
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontSize = 11.sp,
+            lineHeight = 16.5.sp,
+            letterSpacing = 0.sp,
+            fontWeight = FontWeight.Normal,
+            fontFeatureSettings = "tnum",
+        ),
+        color = MaterialTheme.hapi.hint,
+        maxLines = 1,
+        modifier = Modifier.lineBox(16.5.sp),
+    )
+}
+
+/** The web's 14px chevron: pointing down, or a quarter turn back to the right when collapsed. */
+@Composable
+private fun Chevron(collapsed: Boolean) {
+    Icon(
+        imageVector = HapiIcons.ChevronDown,
+        contentDescription = stringResource(if (collapsed) R.string.sessions_group_expand else R.string.sessions_group_collapse),
+        tint = MaterialTheme.hapi.hint,
+        modifier = Modifier.size(14.dp).rotate(if (collapsed) -90f else 0f),
+    )
+}
+
+/**
+ * Opacity 1 to 0.5 and back, two seconds the cycle: how the web's indicators
+ * breathe (`writePulse`). Only called by what breathes — a list of stopped
+ * rows runs no animation at all.
+ */
+@Composable
+private fun breathingAlpha(): Float {
+    val alpha by rememberInfiniteTransition(label = "pulse").animateFloat(
+        initialValue = 1f,
+        targetValue = 0.5f,
+        animationSpec = infiniteRepeatable(tween(1_000), RepeatMode.Reverse),
+        label = "pulse-alpha",
+    )
+    return alpha
+}
+
+/** A dot that breathes: the in-progress section's, and its buckets'. */
+@Composable
+private fun PulseDot(color: Color, modifier: Modifier = Modifier) {
+    val alpha = breathingAlpha()
+    Box(modifier.graphicsLayer { this.alpha = alpha }.background(color, CircleShape))
+}
+
+/**
+ * Collapsible directory-group header (web `renderDirectoryGroup` header): a
+ * 36px row — `py-1.5` over the 24px line the web keeps for buttons — of the
+ * chevron, the display name at 14px medium, and the count in 11px. The web
+ * header also carries its row menu and new-session buttons, 8px apart
+ * before the count; those are not features here.
  */
 @Composable
 private fun DirectoryGroupHeader(
@@ -537,44 +921,35 @@ private fun DirectoryGroupHeader(
     count: Int,
     collapsed: Boolean,
     onToggle: () -> Unit,
+    tag: String,
 ) {
+    val directoryState = stringResource(if (collapsed) R.string.sessions_group_expand else R.string.sessions_group_collapse)
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onToggle)
-            .heightIn(min = 48.dp)
-            .padding(start = 8.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+            .semantics {
+                role = Role.Button
+                stateDescription = directoryState
+            }
+            .testTag(tag)
+            .heightIn(min = 36.dp)
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(
-            imageVector = if (collapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Filled.KeyboardArrowDown,
-            contentDescription = stringResource(
-                if (collapsed) R.string.sessions_group_expand else R.string.sessions_group_collapse,
-            ),
-            tint = MaterialTheme.hapi.hint,
-            modifier = Modifier.size(20.dp),
-        )
-        Icon(
-            imageVector = FolderGlyph,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(18.dp),
-        )
-        Spacer(modifier = Modifier.width(6.dp))
+        Chevron(collapsed)
         Text(
             text = title,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium,
+            color = MaterialTheme.hapiTokens.fg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).lineBox(20.sp),
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = "($count)",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.hapi.hint,
-        )
+        CountLabel(count)
     }
 }
 
@@ -584,9 +959,46 @@ private fun SectionHeader(text: String) {
         text = text,
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+        color = MaterialTheme.hapi.hint,
+        modifier = Modifier.padding(start = 10.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
     )
+}
+
+/**
+ * The label over one bucket of the in-progress section (web `RUNNING_BUCKETS`):
+ * `px-1 pt-1 pb-0.5`, a 6px dot that breathes, 4px, and "Running (2)" at
+ * 11px medium — green for jobs and working, the warning color for pending.
+ */
+@Composable
+private fun BucketLabel(kind: RunningBucket, count: Int) {
+    val tokens = MaterialTheme.hapiTokens
+    val color = if (kind == RunningBucket.PENDING) tokens.badgeWarningText else tokens.badgeSuccessText
+    val label = stringResource(
+        when (kind) {
+            RunningBucket.JOBS -> R.string.sessions_bucket_jobs
+            RunningBucket.WORKING -> R.string.sessions_presence_running
+            RunningBucket.PENDING -> R.string.sessions_badge_pending
+        },
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        PulseDot(color, Modifier.size(6.dp))
+        Text(
+            text = "$label ($count)",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.sp,
+                lineHeight = 16.5.sp,
+                letterSpacing = 0.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = color,
+            maxLines = 1,
+            modifier = Modifier.lineBox(16.5.sp),
+        )
+    }
 }
 
 /**
@@ -599,9 +1011,13 @@ private fun SectionHeader(text: String) {
 private fun SwipeableSessionRow(
     row: SessionRowUi,
     onOpen: (String) -> Unit,
-    onLongPress: (SessionRowUi) -> Unit,
+    onLongPress: (SessionRowUi, Offset) -> Unit,
     onSwipePin: (SessionRowUi) -> Unit,
     onSwipeEnd: (SessionRowUi) -> Unit,
+    inRunningSection: Boolean = false,
+    detailedStatus: Boolean = false,
+    now: Long,
+    showStoppedTime: Boolean = true,
 ) {
     val currentRow by rememberUpdatedState(row)
     val state = rememberSwipeToDismissBoxState(
@@ -618,8 +1034,16 @@ private fun SwipeableSessionRow(
         state = state,
         backgroundContent = { SwipeBackground(row, state.dismissDirection) },
     ) {
-        Surface(color = MaterialTheme.colorScheme.surface) {
-            SessionRow(row, onOpen = onOpen, onLongPress = onLongPress)
+        Surface(color = MaterialTheme.hapiTokens.bg) {
+            SessionRow(
+                row = row,
+                onOpen = onOpen,
+                onLongPress = onLongPress,
+                inRunningSection = inRunningSection,
+                detailedStatus = detailedStatus,
+                now = now,
+                showStoppedTime = showStoppedTime,
+            )
         }
     }
 }
@@ -632,12 +1056,12 @@ private fun SwipeBackground(row: SessionRowUi, direction: SwipeToDismissBoxValue
         SwipeToDismissBoxValue.StartToEnd -> Triple(
             Color(0xFFFF9500),
             stringResource(if (pinned) R.string.sessions_action_unpin else R.string.sessions_action_pin_project),
-            painterResource(R.drawable.ic_push_pin),
+            rememberVectorPainter(HapiIcons.PinFilled),
         )
         SwipeToDismissBoxValue.EndToStart -> if (summary.active) {
-            Triple(Color(0xFF5856D6), stringResource(R.string.sessions_action_archive), painterResource(R.drawable.ic_archive))
+            Triple(Color(0xFF5856D6), stringResource(R.string.sessions_action_archive), rememberVectorPainter(HapiIcons.Archive))
         } else {
-            Triple(MaterialTheme.colorScheme.error, stringResource(R.string.sessions_action_delete), rememberVectorPainter(Icons.Default.Delete))
+            Triple(MaterialTheme.colorScheme.error, stringResource(R.string.sessions_action_delete), rememberVectorPainter(HapiIcons.Trash))
         }
         SwipeToDismissBoxValue.Settled -> return
     }
@@ -655,116 +1079,149 @@ private fun SwipeBackground(row: SessionRowUi, direction: SwipeToDismissBoxValue
     }
 }
 
-private val ICON_SIZE = 30.dp
-private val ICON_SPACING = 12.dp
-private val PRESENCE_GREEN = Color(0xFF34C759)
-
-/** Bucket accent colors — the row spinner's green, an amber for pending (web: success/warning badges). */
-private val RunningGreen = Color(0xFF34C759)
-private val PendingAmber = Color(0xFFFF9F0A)
+/** What asks for the operator, as the web's `requestKind` names it: a permission, or an answer. */
+internal enum class RequestKind { Permission, Input }
 
 /**
- * Running-bucket header: a status dot — pulsing for live states (working /
- * pending), steady for quiet ones (active / idle) — plus the label in the
- * bucket's accent color (web: `RUNNING_BUCKETS` pulse/colorClass).
+ * What a row shows besides its title and time. The web's `SessionRowSummary`
+ * decides it from the session, the status mode and the section; it is
+ * decided here, without Compose, so tests pin every case.
+ *
+ * @property running work the agent is doing: the presence mark is solid and
+ * a spinner stands where the unread dot would.
+ * @property emphasizeUnread unread and at rest: a semibold title and a time
+ * in the link color, each, with the dot.
+ * @property modelError a model error not recovered from: the amber mark.
+ * @property requestKind a permission or an answer the row waits for: its mark after the title.
+ * @property pendingWord the word "pending" after that mark — only in the
+ * standard status mode, and not inside the in-progress section.
+ * @property pendingCount "pending n" at the end of the line — the standard
+ * mode's count, when something is pending.
+ * @property todos todos still to do, "2/5" by a bulb; all done shows nothing.
+ * @property scheduledCount messages waiting to be sent at their hour: the
+ * clock mark, in the detailed status mode only.
+ * @property tasks repeat or queued tasks the hub runs: the repeat mark, in
+ * the detailed status mode only.
  */
-@Composable
-private fun BucketSectionHeader(labelRes: Int, color: Color?, pulse: Boolean) {
-    val dotColor = color ?: MaterialTheme.colorScheme.onSurfaceVariant
-    val alpha = if (pulse) {
-        val transition = rememberInfiniteTransition(label = "bucket-pulse")
-        transition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(600), RepeatMode.Reverse),
-            label = "bucket-pulse-alpha",
-        ).value
-    } else {
-        1f
-    }
-    Row(
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .graphicsLayer { this.alpha = alpha }
-                .background(dotColor, CircleShape),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = stringResource(labelRes),
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = if (color != null) dotColor else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+internal data class SessionRowMarks(
+    val running: Boolean,
+    val emphasizeUnread: Boolean,
+    val modelError: Boolean,
+    val requestKind: RequestKind?,
+    val pendingWord: Boolean,
+    val pendingCount: Int,
+    val todos: TodoProgress?,
+    val scheduledCount: Int,
+    val tasks: Int,
+) {
+    /** At rest, unread is a dot in the foreground color — unless a request mark stands in its place. */
+    val unreadDot: Boolean get() = !running && emphasizeUnread && requestKind == null
 }
 
-/** Tailwind blue-400, web's background-work colour in both themes. */
-private val PRESENCE_BLUE = Color(0xFF60A5FA)
+internal fun sessionRowMarks(row: SessionRowUi, detailedStatus: Boolean, inRunningSection: Boolean): SessionRowMarks {
+    val summary = row.summary
+    val running = row.presence.pulses
+    // Requests left on an unconnected session can no longer be answered (web `classifySessionAttention`).
+    val kinds = if (summary.active) summary.pendingRequestKinds else emptyList()
+    val asksPermission = "permission" in kinds
+    val asksInput = "input" in kinds
+    // The detailed status mode explains every mark (web `attention`); the standard mode names none.
+    val urgent = detailedStatus && (asksPermission || asksInput)
+    val explained = detailedStatus && (asksPermission || asksInput || row.unread || (summary.active && summary.backgroundTaskCount > 0))
+    val pendingSomething = summary.active && summary.pendingRequestsCount > 0
+    val requestKind = when {
+        urgent -> if (asksPermission) RequestKind.Permission else RequestKind.Input
+        pendingSomething -> if (kinds.isNotEmpty() && !asksPermission) RequestKind.Input else RequestKind.Permission
+        else -> null
+    }
+    return SessionRowMarks(
+        running = running,
+        // While any work runs, the spinner's color carries unread; the bold
+        // title and accented time are the at-rest look.
+        emphasizeUnread = row.unread && !running,
+        modelError = summary.metadata?.lastModelError?.isUrgent == true,
+        requestKind = requestKind,
+        pendingWord = requestKind != null && !urgent && !inRunningSection,
+        pendingCount = if (!explained && pendingSomething) summary.pendingRequestsCount else 0,
+        todos = summary.todoProgress?.takeIf { it.completed != it.total },
+        scheduledCount = if (detailedStatus) summary.futureScheduledMessageCount else 0,
+        tasks = if (detailedStatus) summary.activeTaskCount else 0,
+    )
+}
 
+/**
+ * One session of the list — the web's row (`SessionRowSummary` in a
+ * `py-2 pl-2.5 pr-2` button): a 24px agent glyph with its presence mark on
+ * the corner, 10px, then a column of lines 2px apart. The first line is
+ * always there ([SessionRowHeaderLine]); under it come a running job's line
+ * and the line that names the project — or, inside a directory, the
+ * worktree's name when there is one. A one-line row is 40px tall: 8 above
+ * and below a 24px line.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SessionRow(
     row: SessionRowUi,
     onOpen: (String) -> Unit,
-    onLongPress: (SessionRowUi) -> Unit,
-    indentStart: Dp = 0.dp,
-    showMeta: Boolean = true,
+    onLongPress: (SessionRowUi, Offset) -> Unit,
+    inRunningSection: Boolean = false,
+    /** Inside a directory group: the header names the project, so the row shows a worktree's name at most. */
+    inDirectory: Boolean = false,
+    detailedStatus: Boolean = false,
+    now: Long,
+    showStoppedTime: Boolean = true,
 ) {
     val summary = row.summary
-    val unreadLabel = stringResource(R.string.sessions_unread)
+    val newActivity = stringResource(R.string.sessions_item_new_activity)
+    // Where the finger went down on the row, in the window's coordinates: the menu opens there, as the web's does.
+    var pressedAt by remember { mutableStateOf(Offset.Unspecified) }
+    var position by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    // `projectLabel · machineLabel` names a row above the directories; one in a directory, its worktree.
+    val meta = if (inDirectory) {
+        row.worktreeLabel
+    } else {
+        listOfNotNull(row.projectLabel ?: "Other", row.machine?.let { machineFilterLabel(it) }).joinToString(" · ")
+    }
     Row(
         modifier = Modifier
+            .testTag("session-row-${row.id}")
             .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .onGloballyPositioned { position = it }
+            .pointerInput(row.id) {
+                awaitEachGesture { awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial).let { pressedAt = it.position } }
+            }
             .combinedClickable(
                 onClick = { onOpen(row.id) },
-                onLongClick = { onLongPress(row) },
+                onLongClick = {
+                    val pressed = pressedAt
+                    val at = if (position != null && pressed != Offset.Unspecified) position?.localToWindow(pressed) else null
+                    onLongPress(row, at ?: Offset.Unspecified)
+                },
             )
-            .semantics(mergeDescendants = true) { if (row.unread) stateDescription = unreadLabel }
-            .padding(start = 16.dp + indentStart),
+            // web: for assistive technology, the row says it has new activity (`sr-only`).
+            .semantics(mergeDescendants = true) { if (row.unread) stateDescription = newActivity }
+            .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // The agent owns a two-line-tall leading column; its presence badge
-        // carries the session state instead of dimming disconnected rows.
         AgentIconWithPresence(row)
-        Spacer(modifier = Modifier.width(ICON_SPACING))
-        // The divider starts under the text column, as in Mail/Messages.
-        Column(modifier = Modifier.weight(1f)) {
-            Column(modifier = Modifier.padding(end = 16.dp, top = 10.dp, bottom = 10.dp)) {
-                TitleLine(row)
-                // Summary directly under the title (its prose continuation);
-                // the `project · machine` meta closes the row as a footer.
-                row.subtitle?.let { subtitle ->
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (showMeta) {
-                    MetaLine(row)
-                }
-                row.runningJob?.let { AttachedJobLine(it) }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime)
+            row.runningJob?.let { AttachedJobLine(it, now) }
+            if (!meta.isNullOrEmpty()) MetaLine(meta)
         }
     }
 }
 
+/** The agent's glyph in a 24px box (web `h-6 w-6`), in the foreground color, its presence mark on the corner. */
 @Composable
 private fun AgentIconWithPresence(row: SessionRowUi) {
-    Box(modifier = Modifier.size(ICON_SIZE)) {
-        AgentFlavorIcon(
-            row.flavor,
-            modifier = Modifier
-                .size(ICON_SIZE * 0.8f)
-                .align(Alignment.Center),
-        )
+    Box(modifier = Modifier.size(24.dp)) {
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.hapiTokens.fg) {
+            AgentFlavorIcon(row.flavor, modifier = Modifier.size(24.dp))
+        }
+        // `-bottom-0.5 -right-0.5`: 2px past the glyph's bottom-right corner.
         PresenceBadge(
             row.presence,
             Modifier
@@ -775,24 +1232,16 @@ private fun AgentIconWithPresence(row: SessionRowUi) {
 }
 
 /**
- * Web presence badge (#2296): shape carries the state, colour keeps its old
- * meaning. Solid green = working, solid blue = background tasks only (both
- * pulse), green ring = connected and waiting, power mark = stopped or
- * archived. The surface-coloured halo separates it from the agent icon.
+ * The presence mark, as the web's (`PRESENCE_BADGE_CLASS`): a 10px mark in
+ * a 2px ring of the canvas. Solid in the success color — breathing — while
+ * work runs; a 2px ring of that color when connected and waiting; the canvas
+ * with a power mark in the hint color when stopped or archived.
  */
 @Composable
 internal fun PresenceBadge(presence: SessionPresence, modifier: Modifier = Modifier) {
-    val alpha = if (presence.pulses) {
-        val transition = rememberInfiniteTransition(label = "presence")
-        transition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.35f,
-            animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
-            label = "presence-pulse",
-        ).value
-    } else {
-        1f
-    }
+    val tokens = MaterialTheme.hapiTokens
+    val working = presence.pulses
+    val alpha = if (working) breathingAlpha() else 1f
     val description = stringResource(
         when (presence) {
             SessionPresence.Working -> R.string.sessions_presence_running
@@ -802,239 +1251,510 @@ internal fun PresenceBadge(presence: SessionPresence, modifier: Modifier = Modif
         },
     )
     Box(
+        // The mark breathes whole, ring included: the web fades the element.
         modifier = modifier
-            .size(12.dp)
-            .background(MaterialTheme.colorScheme.surface, CircleShape)
-            .padding(2.dp)
-            .semantics { contentDescription = description }
-            .testTag("session-presence-${presence.name.lowercase()}"),
+            .size(10.dp)
+            .graphicsLayer { if (working) this.alpha = alpha }
+            // `ring-2 ring-[bg]`: a 2px halo of the canvas, outside the mark.
+            .drawBehind { drawCircle(tokens.bg, radius = size.minDimension / 2 + 2.dp.toPx()) }
+            .then(
+                if (presence == SessionPresence.Waiting) {
+                    Modifier.border(2.dp, tokens.badgeSuccessText, CircleShape)
+                } else {
+                    Modifier
+                },
+            )
+            .background(if (working) tokens.badgeSuccessText else tokens.bg, CircleShape)
+            .testTag("session-presence-${presence.name.lowercase()}")
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
     ) {
-        val mark = Modifier.fillMaxSize()
-        when (presence) {
-            SessionPresence.Working, SessionPresence.Background -> Box(
-                mark
-                    .graphicsLayer { this.alpha = alpha }
-                    .background(if (presence == SessionPresence.Working) PRESENCE_GREEN else PRESENCE_BLUE, CircleShape),
-            )
-            SessionPresence.Waiting -> Box(mark.border(1.8.dp, PRESENCE_GREEN, CircleShape))
-            SessionPresence.Stopped -> Icon(
-                painterResource(R.drawable.ic_presence_stopped),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = mark,
-            )
+        if (presence == SessionPresence.Stopped) {
+            Icon(imageVector = HapiIcons.StoppedBadge, contentDescription = null, tint = tokens.hint, modifier = Modifier.fillMaxSize())
         }
     }
 }
 
 /**
- * A running attached job (web `SessionRowSummary` job line): label, then
- * remaining or percent, then elapsed wall time — never an ETA — with a thin
- * bar (determinate when the hub sends an honest fraction). After 15 minutes
- * without a heartbeat it turns amber and says so instead of passing frozen
- * progress off as live.
+ * The first line of a row (web `session-row-header`): the title, then 8px
+ * on its right the marks — a model error, a request, a scheduled message, a
+ * task — then 8px on the cluster at the end: todos, a pending count, the
+ * spinner while work runs or else the unread dot, and the time.
+ *
+ * A session that is not connected shows its title at half strength.
  */
 @Composable
-private fun AttachedJobLine(job: AttachedJob) {
-    // Minute ticks: elapsed and stale age are minute-granular.
-    val now by produceState(System.currentTimeMillis(), job) {
-        while (true) {
-            value = System.currentTimeMillis()
-            delay(60_000)
-        }
-    }
-    val context = LocalContext.current
-    val dark = isSystemInDarkTheme()
-    val color = when {
-        job.isStale(now) -> if (dark) Color(0xFFE3B341) else Color(0xFF9A6700)
-        dark -> PRESENCE_GREEN
-        // Darker success green for text on a light surface.
-        else -> Color(0xFF16A34A)
-    }
-    val text = attachedJobText(
-        job,
-        now,
-        left = { context.getString(R.string.sessions_job_left, it) },
-        noHeartbeat = { context.getString(R.string.sessions_job_no_heartbeat, it) },
-    )
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.padding(top = 2.dp).testTag("session-attached-job"),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        val fraction = job.fraction
-        val barModifier = Modifier.width(56.dp).height(3.dp)
-        if (fraction != null) {
-            LinearProgressIndicator(
-                progress = { fraction },
-                modifier = barModifier,
-                color = color,
-                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                drawStopIndicator = {},
-            )
-        } else {
-            LinearProgressIndicator(
-                modifier = barModifier,
-                color = color,
-                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-            )
-        }
-    }
-}
-
-/** `label · remaining or percent · elapsed` (web `formatAttachedJobProgress`, compact). */
-internal fun attachedJobText(
-    job: AttachedJob,
-    nowMs: Long,
-    left: (String) -> String,
-    noHeartbeat: (String) -> String,
-): String {
-    val unit = job.unit?.let { " $it" } ?: ""
-    val parts = mutableListOf(job.label)
-    val remaining = job.remaining
-    val percent = job.percent
-    if (remaining != null) {
-        parts += left(formatJobQuantity(remaining) + unit)
-    } else if (percent != null) {
-        parts += "$percent%"
-        parts += "${formatJobQuantity(job.done ?: 0.0)}/${formatJobQuantity(job.total ?: 0.0)}$unit"
-    }
-    parts += if (job.isStale(nowMs)) {
-        noHeartbeat(formatCompactElapsed(maxOf(0, nowMs - job.heartbeatAt)))
-    } else {
-        formatCompactElapsed(maxOf(0, nowMs - job.startedAt))
-    }
-    return parts.joinToString(" · ")
-}
-
-/**
- * Title + right-aligned relative age. Unread is a semibold title plus an
- * accent timestamp — no dot, so the presence badge stays the row's only dot
- * and every timestamp shares one column.
- */
-@Composable
-private fun TitleLine(row: SessionRowUi) {
+private fun SessionRowHeaderLine(
+    row: SessionRowUi,
+    inRunningSection: Boolean,
+    detailedStatus: Boolean,
+    now: Long,
+    showStoppedTime: Boolean,
+) {
+    val summary = row.summary
+    val tokens = MaterialTheme.hapiTokens
+    val hint = MaterialTheme.hapi.hint
+    val marks = sessionRowMarks(row, detailedStatus, inRunningSection)
     Row(verticalAlignment = Alignment.CenterVertically) {
-        // One weighted element only: the title takes ALL leftover width
-        // (start-aligned, ellipsis on true overflow). Splitting the slack
-        // with a weighted trailing spacer truncated even short names at
-        // ~half the row (device-observed).
         Text(
             text = row.title,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = if (row.unread) FontWeight.SemiBold else FontWeight.Normal,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (marks.emphasizeUnread) FontWeight.SemiBold else FontWeight.Normal,
+            color = tokens.fg.copy(alpha = if (summary.active) 1f else 0.5f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).lineBox(20.sp).testTag("session-title"),
         )
+        // A model error outranks the other marks (web): it gets a dot of its own.
+        if (marks.modelError) {
+            Spacer(modifier = Modifier.width(8.dp))
+            ModelErrorDot()
+        }
+        // 14px in the warning color: what asks for the operator.
+        marks.requestKind?.let { kind ->
+            Spacer(modifier = Modifier.width(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val label = stringResource(
+                    if (kind == RequestKind.Permission) R.string.sessions_item_permission else R.string.sessions_item_needs_input,
+                )
+                Icon(
+                    imageVector = if (kind == RequestKind.Permission) HapiIcons.Hand else HapiIcons.Message,
+                    contentDescription = if (marks.pendingWord) null else label,
+                    tint = tokens.badgeWarningText,
+                    modifier = Modifier.size(14.dp).testTag("session-request-${kind.name.lowercase()}"),
+                )
+                // `text-[11px] font-medium leading-none`, when the mark has no tooltip to name it.
+                if (marks.pendingWord) {
+                    Text(
+                        text = stringResource(R.string.sessions_badge_pending),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            lineHeight = 11.sp,
+                            letterSpacing = 0.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = tokens.badgeWarningText,
+                        maxLines = 1,
+                        modifier = Modifier.lineBox(11.sp).testTag("session-pending-word"),
+                    )
+                }
+            }
+        }
+        // Both in the hint color, 14px, and only in the detailed status mode.
+        if (marks.scheduledCount > 0) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Icon(
+                imageVector = HapiIcons.Schedule,
+                // One, or a count (web `session.item.scheduledMessage` / `scheduledMessages`).
+                contentDescription = stringResource(
+                    if (marks.scheduledCount > 1) R.string.sessions_item_scheduled_many else R.string.sessions_item_scheduled_one,
+                    if (marks.scheduledCount > 1) marks.scheduledCount else 0,
+                ),
+                tint = hint,
+                modifier = Modifier.size(14.dp).testTag("session-scheduled"),
+            )
+        }
+        if (marks.tasks > 0) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Icon(
+                imageVector = HapiIcons.TaskRepeat,
+                contentDescription = stringResource(
+                    if (marks.tasks == 1) R.string.sessions_item_tasks_one else R.string.sessions_item_tasks_many,
+                    if (marks.tasks == 1) 0 else marks.tasks,
+                ),
+                tint = hint,
+                modifier = Modifier.size(14.dp).testTag("session-tasks"),
+            )
+        }
+        // What trails: `text-xs`, 8px apart, at the end of the line.
         Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = localizedRelativeAge(row.summary.updatedAt),
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = if (row.unread) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (row.unread) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.testTag("session-row-trailing"),
+        ) {
+            // Todos still to do: a 12px bulb and "2/5" in the hint color.
+            marks.todos?.let { todo ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(HapiIcons.Bulb, contentDescription = null, tint = hint, modifier = Modifier.size(12.dp))
+                    Text(
+                        text = "${todo.completed}/${todo.total}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = hint,
+                        maxLines = 1,
+                        modifier = Modifier.lineBox(16.sp).testTag("session-todo"),
+                    )
+                }
+            }
+            if (marks.pendingCount > 0) {
+                Text(
+                    text = "${stringResource(R.string.sessions_badge_pending)} ${marks.pendingCount}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.badgeWarningText,
+                    maxLines = 1,
+                    modifier = Modifier.lineBox(16.sp).testTag("session-pending-count"),
+                )
+            }
+            if (marks.running) {
+                // One turn per two seconds, like the web's spinner: blue for
+                // a row that is unread, the hint color otherwise.
+                val activity = stringResource(
+                    if (row.presence == SessionPresence.Working) R.string.sessions_presence_running else R.string.sessions_presence_background,
+                )
+                val angle by rememberInfiniteTransition(label = "session-activity").animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(tween(2_000), RepeatMode.Restart),
+                    label = "session-activity-spin",
+                )
+                Icon(
+                    imageVector = HapiIcons.Loader,
+                    contentDescription = activity,
+                    tint = if (row.unread) HapiPalette.blue500 else hint,
+                    modifier = Modifier.size(14.dp).rotate(angle).testTag("session-activity"),
+                )
+            } else if (marks.unreadDot) {
+                // At rest, unread is an 8px dot in the foreground color.
+                Box(Modifier.size(8.dp).background(tokens.fg, CircleShape).testTag("session-unread"))
+            }
+            // Half a pixel lower than the icons it sits between
+            // (`translate-y-[0.5px]`), its digits in step.
+            Text(
+                text = sessionTimeLabel(sessionListTime(summary, now, showStoppedTime)),
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = if (marks.emphasizeUnread) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (marks.emphasizeUnread) tokens.link else hint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .offset { IntOffset(0, with(density) { 0.5.dp.roundToPx() }) }
+                    .lineBox(16.sp)
+                    .testTag("session-time"),
+            )
+        }
     }
 }
 
-// `project · worktree · machine`, composed in the ViewModel (machine only
-// when it disambiguates). Attention (pending requests) and todo progress sit
-// trailing on this last line; routine activity lives on the icon badge.
+/**
+ * The model-error mark (web `session-model-error-halo`): an 8px amber dot,
+ * with a halo of the same color that grows to twice its size and fades,
+ * once a second.
+ */
 @Composable
-private fun MetaLine(row: SessionRowUi) {
-    val summary = row.summary
-    val meta = listOfNotNull(row.meta, row.machine?.let { machineFilterLabel(it) }).joinToString(" · ")
-    val hasPending = summary.pendingRequestsCount > 0
-    val todoProgress = summary.todoProgress
-    if (meta.isEmpty() && !hasPending && todoProgress == null) return
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = meta,
-            // bodySmall, not labelSmall: the meta carries the project scan
-            // key — label tracking (0.5sp at 11sp) reads stringy on
-            // path-like text (web parity: title 14 / meta 12).
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+private fun ModelErrorDot() {
+    val amber = HapiPalette.amber500
+    val progress by rememberInfiniteTransition(label = "model-error").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1_000), RepeatMode.Restart),
+        label = "model-error-ping",
+    )
+    val label = stringResource(R.string.sessions_item_model_error)
+    Box(
+        Modifier
+            .size(8.dp)
+            .testTag("session-model-error")
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = 1f + progress
+                    scaleY = 1f + progress
+                    alpha = 1f - progress
+                }
+                .background(amber, CircleShape),
         )
-        if (hasPending || todoProgress != null) {
-            Spacer(modifier = Modifier.width(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                todoProgress?.let { TodoChip(it) }
-                if (hasPending) {
-                    PendingBadge(
-                        count = summary.pendingRequestsCount,
-                        kinds = summary.pendingRequestKinds,
-                        requests = summary.pendingRequests,
-                    )
+        Box(Modifier.fillMaxSize().background(amber, CircleShape))
+    }
+}
+
+/** One more line of a row (`text-xs text-[hint]`, 12/16): what names where the session is. */
+@Composable
+private fun MetaLine(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.hapi.hint,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.lineBox(16.sp).testTag("session-meta"),
+    )
+}
+
+/**
+ * A running attached job (web `SessionRowSummary` job line): a 6px dot, the
+ * job's label, then its progress — what is left, or the percent and the
+ * counts, and the elapsed wall time, never an ETA — in 11px, green; after
+ * 15 minutes without a heartbeat it turns amber and says so instead of
+ * passing frozen progress off as live. A 64×4 bar at the end shows an
+ * honest fraction, or moves when there is none.
+ */
+@Composable
+private fun AttachedJobLine(job: AttachedJob, now: Long) {
+    val context = LocalContext.current
+    val tokens = MaterialTheme.hapiTokens
+    val (mark, rest) = attachedJobStatus(
+        job,
+        now,
+        left = { context.getString(R.string.sessions_job_left) },
+        running = { context.getString(R.string.sessions_job_running) },
+        noHeartbeat = { context.getString(R.string.sessions_job_no_heartbeat) },
+        stale = { context.getString(R.string.sessions_job_stale) },
+    )
+    val stale = mark.isNotEmpty()
+    val color = if (stale) tokens.badgeWarningText else tokens.badgeSuccessText
+    // `text-[11px] leading-none`.
+    val line = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, lineHeight = 11.sp, letterSpacing = 0.sp)
+    // The web's two spans: `· stale` in semibold (a stale job only), then the rest.
+    val status = buildAnnotatedString {
+        if (stale) {
+            pushStyle(SpanStyle(fontWeight = FontWeight.SemiBold))
+            append(mark)
+            pop()
+        }
+        append(rest)
+    }
+    // The dot breathes while the job is live; a stale one is still.
+    val dotAlpha = if (!stale) breathingAlpha() else 1f
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.testTag("session-attached-job"),
+    ) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .graphicsLayer { if (!stale) alpha = dotAlpha }
+                .background(color, CircleShape),
+        )
+        // The label gives way first (web): it starts at 32px and grows into
+        // what the status leaves free; the status is cut only then.
+        JobWords(
+            label = {
+                Text(
+                    text = job.label,
+                    style = line.copy(fontWeight = FontWeight.Medium),
+                    color = color,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.lineBox(11.sp),
+                )
+            },
+            status = {
+                Text(
+                    text = status,
+                    style = line,
+                    color = color.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.lineBox(11.sp).testTag("session-attached-job-status"),
+                )
+            },
+        )
+        Spacer(Modifier.weight(1f))
+        JobBar(fraction = job.fraction, color = color, modifier = Modifier.width(64.dp).height(4.dp))
+    }
+}
+
+/** The label and the status of a job line, 4px apart, cut as the web cuts them. */
+@Composable
+private fun JobWords(label: @Composable () -> Unit, status: @Composable () -> Unit) {
+    Layout(content = { label(); status() }) { (labelMeasurable, statusMeasurable), constraints ->
+        val gap = 4.dp.roundToPx()
+        val minLabel = 32.dp.roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val statusPlaceable = statusMeasurable.measure(loose.copy(maxWidth = maxOf(0, constraints.maxWidth - gap - minLabel)))
+        val labelPlaceable = labelMeasurable.measure(loose.copy(maxWidth = maxOf(0, constraints.maxWidth - gap - statusPlaceable.width)))
+        val width = labelPlaceable.width + gap + statusPlaceable.width
+        val height = maxOf(labelPlaceable.height, statusPlaceable.height)
+        layout(width, height) {
+            labelPlaceable.placeRelative(0, (height - labelPlaceable.height) / 2)
+            statusPlaceable.placeRelative(labelPlaceable.width + gap, (height - statusPlaceable.height) / 2)
+        }
+    }
+}
+
+/**
+ * What the job line says after its label, as the web's two spans say it
+ * (`SessionRowSummary`, over `formatAttachedJobProgress`): first the mark it
+ * draws semibold — "· stale", and only for a job no one has heard from for
+ * 15 minutes — then the rest: `· ` and what is left, or the percent with the
+ * counts, and the elapsed wall time — never an ETA — with, for a stale job,
+ * ` · ` in front of it and the missing heartbeat with its age behind.
+ */
+internal fun attachedJobStatus(
+    job: AttachedJob,
+    nowMs: Long,
+    left: () -> String,
+    running: () -> String,
+    noHeartbeat: () -> String,
+    stale: () -> String,
+): Pair<String, String> {
+    val unit = job.unit?.let { " $it" } ?: ""
+    val remaining = job.remaining
+    val done = job.done
+    val total = job.total
+    val isStale = job.isStale(nowMs)
+    val elapsed = formatCompactElapsed(maxOf(0, nowMs - job.startedAt))
+    val progress = when {
+        remaining != null -> "${formatJobQuantity(remaining)}$unit ${left()} · $elapsed"
+        done != null && total != null && total > 0 ->
+            "${minOf(100, Math.round(done / total * 100))}% · ${formatJobQuantity(done)}/${formatJobQuantity(total)}$unit · $elapsed"
+        // Nothing to count: a stale job shows how long it has been running only.
+        isStale -> elapsed
+        else -> "${running()} · $elapsed"
+    }
+    return if (isStale) {
+        "· ${stale()}" to " · $progress · ${noHeartbeat()} · ${formatCompactElapsed(maxOf(0, nowMs - job.heartbeatAt))}"
+    } else {
+        "" to "· $progress"
+    }
+}
+
+/** `h-1 w-16 rounded-full bg-[border]`: filled in the line's color to the fraction there is; moving when there is none. */
+@Composable
+private fun JobBar(fraction: Float?, color: Color, modifier: Modifier = Modifier) {
+    val track = MaterialTheme.hapiTokens.border
+    if (fraction != null) {
+        // `Math.round(fraction * 100)%` of the bar, as the web sizes it.
+        val fill = Math.round(fraction.coerceIn(0f, 1f) * 100) / 100f
+        Box(modifier.background(track, CircleShape)) {
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(fill)
+                    .background(color, CircleShape)
+                    .testTag("session-attached-job-fill"),
+            )
+        }
+    } else {
+        // The web's stripes: the color at 38%, cut by faint diagonal bands of
+        // the canvas — an 8px tile whose middle third is a band, at −45° —
+        // drifting its own width every five seconds.
+        val offset by rememberInfiniteTransition(label = "job-stripes").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(5_000), RepeatMode.Restart),
+            label = "job-stripes-offset",
+        )
+        val canvas = MaterialTheme.hapiTokens.bg
+        modifier.drawWithCache {
+            val bar = Path().apply { addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(size.height / 2))) }
+            onDrawBehind {
+                val tile = 8.dp.toPx()
+                val shift = offset * tile
+                clipPath(bar) {
+                    drawRect(color.copy(alpha = 0.38f))
+                    // A band between the lines x + y = c and x + y = c + a third of the tile.
+                    var c = shift - tile
+                    val band = tile / 3f
+                    val path = Path()
+                    while (c < size.width + size.height + tile) {
+                        path.reset()
+                        path.moveTo(c, 0f)
+                        path.lineTo(c + band, 0f)
+                        path.lineTo(c + band - size.height, size.height)
+                        path.lineTo(c - size.height, size.height)
+                        path.close()
+                        drawPath(path, canvas.copy(alpha = 0.45f))
+                        c += tile
+                    }
                 }
             }
         }
     }
 }
 
+/** `ml-2.5 mr-2 mb-1.5 mt-1 border-t border-[border]`: the line between a directory's pinned sessions and the rest. */
+@Composable
+private fun PinDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(start = 26.dp, end = 8.dp, top = 4.dp, bottom = 6.dp),
+        color = MaterialTheme.hapiTokens.border,
+    )
+}
+
 /**
- * Pending badge: authoritative `pendingRequestsCount` + kind wording; the
- * capped `pendingRequests` slice names the first tool.
+ * A directory's "Expand n" / "Collapse n" (web `sessions.group.expand` /
+ * `collapse`): dashed buttons side by side, 6px apart — 26px tall, a 12px
+ * arrow and 12px text in the hint color, together in the button's middle —
+ * 10 in from the rows' left edge and 8 from their right, 4 above and 6 below.
  */
 @Composable
-private fun PendingBadge(count: Int, kinds: List<String>, requests: List<PendingRequest>) {
-    val needsInput = kinds.contains("input") && !kinds.contains("permission")
-    val label = when {
-        needsInput -> stringResource(R.string.sessions_badge_needs_input)
-        requests.isNotEmpty() -> stringResource(R.string.sessions_badge_approve, requests.first().tool)
-        else -> stringResource(R.string.sessions_badge_pending)
-    }
-    val text = if (count > 1) "$count · $label" else label
-    Surface(
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-        shape = RoundedCornerShape(6.dp),
+private fun FoldButtons(collapseCount: Int, expandCount: Int, onMore: () -> Unit, onFewer: () -> Unit) {
+    // 10px in from the rows' edge, which is itself 16 in: `ml-2.5 mr-2 mt-1 mb-1.5`.
+    Row(
+        modifier = Modifier.padding(start = 26.dp, end = 8.dp, top = 4.dp, bottom = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        )
+        if (collapseCount > 0) {
+            FoldButton(
+                onClick = onFewer,
+                icon = HapiIcons.PreviewArrowUp,
+                text = stringResource(R.string.sessions_group_show_fewer, collapseCount),
+                tag = "session-fold-fewer",
+            )
+        }
+        if (expandCount > 0) {
+            FoldButton(
+                onClick = onMore,
+                icon = HapiIcons.PreviewArrowDown,
+                text = stringResource(R.string.sessions_group_show_more, expandCount),
+                tag = "session-fold-more",
+            )
+        }
     }
 }
 
 @Composable
-private fun TodoChip(progress: TodoProgress) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        shape = RoundedCornerShape(6.dp),
+private fun RowScope.FoldButton(onClick: () -> Unit, icon: ImageVector, text: String, tag: String) {
+    val hint = MaterialTheme.hapi.hint
+    // `rounded-md border border-dashed px-2 py-1 text-xs`: the border takes
+    // a pixel of the box on the web, so 24px of content make a 26px button.
+    Row(
+        modifier = Modifier
+            .weight(1f)
+            .height(26.dp)
+            .dashedOutline(MaterialTheme.hapiTokens.border, cornerRadius = 6.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .testTag(tag)
+            .padding(horizontal = 9.dp),
+        // `items-center justify-center gap-1`: the arrow and the words together, in the middle.
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
-        // No literal "☑" glyph (emoji-font fallback renders it as a colored
-        // emoji on many devices); the material Check icon is the stable twin.
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.Check,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(14.dp),
-            )
-            Text(
-                text = " ${progress.completed}/${progress.total}",
-                style = MaterialTheme.typography.labelSmall,
-            )
-        }
+        Icon(icon, contentDescription = null, tint = hint, modifier = Modifier.size(12.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = hint,
+            maxLines = 1,
+            modifier = Modifier.lineBox(16.sp).testTag("$tag-text"),
+        )
+    }
+}
+
+/**
+ * A 1px dashed outline on a box's edge, as CSS `border: 1px dashed` draws
+ * it (a pixel of the box, unlike Compose's `border()`): dashes and gaps
+ * three times the stroke.
+ */
+private fun Modifier.dashedOutline(color: Color, cornerRadius: Dp, strokeWidth: Dp = 1.dp): Modifier = drawWithCache {
+    val width = strokeWidth.toPx()
+    val outline = RoundedCornerShape(cornerRadius - strokeWidth / 2).createOutline(
+        Size(size.width - width, size.height - width),
+        layoutDirection,
+        this,
+    )
+    val stroke = Stroke(width, pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f * width, 3f * width)))
+    onDrawWithContent {
+        drawContent()
+        translate(width / 2, width / 2) { drawOutline(outline, color = color, style = stroke) }
     }
 }
 
@@ -1102,71 +1822,6 @@ private fun SearchEmptyState(query: String) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    }
-}
-
-/**
- * Lens chips + mark-all-read (web toolbar parity): the directory-grouping
- * layout toggle (Android-native; the web sidebar is always grouped), the
- * transient unread-only and active-only lenses, the pin-in-progress sections
- * toggle, and — only while something is unread — the mark-all-read button
- * with the hub-wide count. Horizontally scrollable: four chips + button
- * overflows narrow screens.
- */
-@Composable
-private fun SessionLensRow(
-    showUnreadOnly: Boolean,
-    showActiveOnly: Boolean,
-    pinInProgress: Boolean,
-    grouped: Boolean,
-    unreadCount: Int,
-    onToggleUnread: () -> Unit,
-    onToggleActive: () -> Unit,
-    onTogglePinInProgress: () -> Unit,
-    onToggleGrouped: () -> Unit,
-    onMarkAllRead: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    LazyRow(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        item {
-            FilterChip(
-                selected = grouped,
-                onClick = onToggleGrouped,
-                label = { Text(stringResource(R.string.sessions_grouped_layout)) },
-            )
-        }
-        item {
-            FilterChip(
-                selected = showUnreadOnly,
-                onClick = onToggleUnread,
-                label = { Text(stringResource(R.string.sessions_unread_filter)) },
-            )
-        }
-        item {
-            FilterChip(
-                selected = showActiveOnly,
-                onClick = onToggleActive,
-                label = { Text(stringResource(R.string.sessions_active_filter)) },
-            )
-        }
-        item {
-            FilterChip(
-                selected = pinInProgress,
-                onClick = onTogglePinInProgress,
-                label = { Text(stringResource(R.string.sessions_pin_in_progress)) },
-            )
-        }
-        if (unreadCount > 0) {
-            item {
-                TextButton(onClick = onMarkAllRead) {
-                    Text(stringResource(R.string.sessions_mark_all_read, unreadCount))
-                }
-            }
-        }
     }
 }
 
@@ -1259,110 +1914,14 @@ private fun EmptyState(hasLoaded: Boolean, isOffline: Boolean, hasDateFilter: Bo
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SessionActionsSheet(
-    row: SessionRowUi,
-    onDismiss: () -> Unit,
-    onSetPinMode: (PinMode) -> Unit,
-    onCopyReference: () -> Unit,
-    onArchive: () -> Unit,
-    onRename: () -> Unit,
-    onMarkUnread: () -> Unit,
-    onReopen: () -> Unit,
-    onDelete: () -> Unit,
-    onExport: () -> Unit = {},
-    /** Cursor reopen gate reason (missing/checking) — disables the entry. */
-    reopenDisabledReason: String? = null,
-    /** Cursor probe-unverified hint — entry stays enabled with a caveat. */
-    reopenHint: String? = null,
-    onMarkRead: () -> Unit = {},
-) {
-    val summary = row.summary
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Text(
-            text = row.title,
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-        HorizontalDivider()
-        if (row.unread) {
-            SheetAction(stringResource(R.string.sessions_action_mark_read), onClick = onMarkRead)
-        }
-        if (summary.pinned == true || summary.globalPinned == true) {
-            SheetAction(stringResource(R.string.sessions_action_unpin)) { onSetPinMode(PinMode.None) }
-        }
-        if (summary.pinned != true) {
-            SheetAction(stringResource(R.string.sessions_action_pin_project)) { onSetPinMode(PinMode.Project) }
-        }
-        if (summary.globalPinned != true) {
-            SheetAction(stringResource(R.string.sessions_action_pin_global)) { onSetPinMode(PinMode.Global) }
-        }
-        SheetAction(stringResource(R.string.sessions_action_rename), onClick = onRename)
-        SheetAction(stringResource(R.string.sessions_action_copy_reference), onClick = onCopyReference)
-        SheetAction(stringResource(R.string.sessions_action_mark_unread), onClick = onMarkUnread)
-        SheetAction(stringResource(R.string.sessions_action_export), onClick = onExport)
-        // Web's SessionActionMenu gating: a connected session offers Archive;
-        // a disconnected one offers Reopen + Delete (delete is 409 while active).
-        if (summary.active) {
-            SheetAction(stringResource(R.string.sessions_action_archive), destructive = true, onClick = onArchive)
-        } else {
-            // Cursor rows: the chat-store gate may disable Reopen with a
-            // reason (store missing / still probing) or soften it with an
-            // unverified hint (probe failed → soft-allow, #1084).
-            SheetAction(
-                text = stringResource(R.string.sessions_action_reopen),
-                enabled = reopenDisabledReason == null,
-                supportingText = reopenDisabledReason ?: reopenHint,
-                onClick = onReopen,
-            )
-            SheetAction(stringResource(R.string.sessions_action_delete), destructive = true, onClick = onDelete)
-        }
-        Spacer(modifier = Modifier.size(16.dp))
-    }
-}
-
-@Composable
-private fun SheetAction(
-    text: String,
-    destructive: Boolean = false,
-    enabled: Boolean = true,
-    supportingText: String? = null,
-    onClick: () -> Unit,
-) {
-    ListItem(
-        headlineContent = {
-            Text(
-                text = text,
-                color = if (destructive) MaterialTheme.colorScheme.error else Color.Unspecified,
-            )
-        },
-        supportingContent = supportingText?.let { hint ->
-            {
-                Text(
-                    text = hint,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        },
-        colors = if (enabled) {
-            ListItemDefaults.colors()
-        } else {
-            ListItemDefaults.colors(
-                headlineColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                supportingColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        },
-        modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
-    )
-}
-
 // -------------------------------------------------------------- preview --
 
-private fun previewRow(
+/**
+ * A row for previews and specimens: the session's state given plainly —
+ * connected, thinking, unread, pinned, waiting on `pending` permissions,
+ * with todos — updated [updatedAt] (five minutes ago by default).
+ */
+internal fun previewRow(
     id: String,
     title: String,
     active: Boolean = false,
@@ -1371,13 +1930,14 @@ private fun previewRow(
     pinned: Boolean = false,
     pending: Int = 0,
     todo: TodoProgress? = null,
+    updatedAt: Long = System.currentTimeMillis() - 300_000,
 ): SessionRowUi = SessionRowUi(
     summary = SessionSummary(
         id = id,
         active = active,
         thinking = thinking,
         activeAt = 0,
-        updatedAt = System.currentTimeMillis() - 300_000,
+        updatedAt = updatedAt,
         pinned = pinned,
         metadata = SessionSummaryMetadata(
             path = "/data/github/hapi",
@@ -1394,8 +1954,8 @@ private fun previewRow(
         },
     ),
     title = title,
-    subtitle = "Porting the session list to Compose",
-    meta = "github/hapi · devbox",
+    projectLabel = "github/hapi",
+    worktreeLabel = null,
     flavor = "claude",
     unread = unread,
 )
@@ -1403,43 +1963,32 @@ private fun previewRow(
 @Preview(showBackground = true)
 @Composable
 private fun SessionRowsPreview() {
+    val now = System.currentTimeMillis()
+    val working = previewRow("s2", "Session list UI", active = true, thinking = true, unread = true, todo = TodoProgress(3, 5), updatedAt = now - 180_000)
+    val waiting = previewRow("s3", "Fixture sweep", active = true, pending = 2, updatedAt = now - 60_000)
     HapiTheme {
-        Surface {
+        Surface(color = MaterialTheme.hapiTokens.bg) {
             SessionRows(
                 sections = listOf(
+                    SessionSectionUi(SessionSectionKind.PINNED, listOf(previewRow("s1", "Pinned build fix", pinned = true, unread = true, updatedAt = now - 60_000))),
                     SessionSectionUi(
-                        SessionSectionKind.PINNED,
-                        listOf(previewRow("s1", "Pinned build fix", pinned = true)),
+                        kind = SessionSectionKind.IN_PROGRESS,
+                        rows = listOf(working, waiting),
+                        buckets = listOf(
+                            SessionBucketUi(RunningBucket.WORKING, listOf(working)),
+                            SessionBucketUi(RunningBucket.PENDING, listOf(waiting)),
+                        ),
                     ),
                     SessionSectionUi(
-                        SessionSectionKind.RUNNING,
-                        listOf(previewRow("s2", "Session list UI", active = true, thinking = true, unread = true, todo = TodoProgress(3, 5))),
-                    ),
-                    SessionSectionUi(
-                        SessionSectionKind.PENDING,
-                        listOf(previewRow("s3", "Fixture sweep", active = true, pending = 2)),
-                    ),
-                    SessionSectionUi(
-                        SessionSectionKind.RECENT,
-                        listOf(previewRow("s4", "Old research")),
-                    ),
-                    SessionSectionUi(
-                        SessionSectionKind.DIRECTORY,
-                        listOf(previewRow("s5", "Grouped open row"), previewRow("s6", "Another grouped row")),
+                        kind = SessionSectionKind.DIRECTORY,
+                        rows = listOf(previewRow("s5", "Grouped open row"), previewRow("s6", "Another grouped row")),
                         title = "github/hapi",
                         key = "m1::/data/github/hapi",
-                        collapsed = false,
-                    ),
-                    SessionSectionUi(
-                        SessionSectionKind.DIRECTORY,
-                        listOf(previewRow("s7", "Hidden by collapse")),
-                        title = "repo/lib",
-                        key = "m1::/repo/lib",
-                        collapsed = true,
                     ),
                 ),
+                nowMs = now,
                 onOpen = {},
-                onLongPress = {},
+                onLongPress = { _, _ -> },
                 onToggleGroup = {},
             )
         }

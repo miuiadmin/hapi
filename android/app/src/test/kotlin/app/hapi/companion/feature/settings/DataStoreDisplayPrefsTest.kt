@@ -56,6 +56,7 @@ class DataStoreDisplayPrefsTest {
             headerMetadata = SessionHeaderMetadata(
                 showLabels = false,
                 agent = false,
+                project = false,
                 machine = false,
                 lastActive = false,
                 model = false,

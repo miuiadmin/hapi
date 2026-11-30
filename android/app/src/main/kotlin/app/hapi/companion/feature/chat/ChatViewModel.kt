@@ -100,6 +100,7 @@ import app.hapi.protocol.wire.SkillSummary
 import app.hapi.protocol.wire.SlashCommand
 import app.hapi.protocol.wire.ScratchlistAttachment
 import app.hapi.protocol.wire.ScratchlistEntry
+import app.hapi.protocol.wire.SummaryPatching
 import app.hapi.protocol.wire.arrayOrNull
 import app.hapi.protocol.wire.decodeTeamState
 import app.hapi.protocol.wire.objOrNull
@@ -155,14 +156,33 @@ import kotlinx.serialization.json.put
 /** Chat top-bar model: title cascade + status + meta line. */
 data class ChatHeaderUi(
     val title: String,
-    /** "Flavor · machine · worktree/path" meta line; segments hide per the Display metadata switches; null when nothing known. */
-    val subtitle: String?,
+    /**
+     * The agent under the title: its flavor as the hub spells it (`claude`),
+     * as the web's phone header shows it; null when there is none or the
+     * Display switch for it is off.
+     */
+    val agentLabel: String? = null,
+    /**
+     * The one item after the agent (web `mobileSecondary`): the first of the
+     * web's phone order that is switched on and known; null when there is none.
+     */
+    val secondary: HeaderSecondary? = null,
+    /** The Display switch "Show field labels": whether [secondary] carries its "Project: "-style label. */
+    val showLabels: Boolean = true,
     /** Raw `metadata.flavor` — drives the brand icon next to the meta line. */
     val flavor: String? = null,
     /** Raw custom `metadata.name` (rename-dialog prefill; the title cascade may show more). */
     val name: String? = null,
     val active: Boolean,
     val thinking: Boolean,
+    /**
+     * Permission / input requests waiting on the user (web `agentState.requests`),
+     * with their kinds (`permission`, `input`) — for the line above the composer.
+     */
+    val pendingRequestsCount: Int = 0,
+    val pendingRequestKinds: List<String> = emptyList(),
+    /** Background tasks still running between turns (web `backgroundTaskCount`). */
+    val backgroundTaskCount: Int = 0,
     /**
      * `detail.metadata.capabilities.terminal ?? true` — gates the overflow-menu
      * terminal entry. Detail-only: the list summary metadata carries no
@@ -180,25 +200,6 @@ data class ChatHeaderUi(
     /** Hub-owned `metadata.translateInput` from the detail (the list summary does not carry it). */
     val translateInput: Boolean = false,
 )
-
-/**
- * Chat-header subtitle (`flavor · machine · worktree`) gated by the P2
- * Display "session metadata" switches — the web `SessionHeader` renders its
- * `agent`, `machine`, and `worktree` items behind the same preferences
- * (`SessionHeader.tsx`): a hidden segment drops out and the rest reflow,
- * and nothing left means no subtitle at all. Web's session-list rows never
- * consume these switches, so neither does the Android list.
- */
-internal fun gatedHeaderSubtitle(
-    flavorLabel: String?,
-    machineLabel: String?,
-    worktreeLabel: String?,
-    metadata: SessionHeaderMetadata,
-): String? = listOfNotNull(
-    flavorLabel?.takeIf { metadata.agent },
-    machineLabel?.takeIf { metadata.machine },
-    worktreeLabel?.takeIf { metadata.worktree },
-).takeIf { it.isNotEmpty() }?.joinToString(" · ")
 
 /** Optimistic-permission UI state layered over the reduced blocks (M3b). */
 enum class PermissionRowOverride {
@@ -240,6 +241,12 @@ data class ChatUiState(
      * forces false; probe unknown soft-allows (#1084).
      */
     val inactiveCanResume: Boolean = true,
+    /**
+     * The stopped session is archived (web `metadata.lifecycleState ===
+     * 'archived'`): its notice then speaks of the archive, not of a lost
+     * connection.
+     */
+    val inactiveArchived: Boolean = false,
     /**
      * Conversation-history action availability shared by every message row
      * (fork current / fork at message / rewind). Default = off — inspection
@@ -896,6 +903,9 @@ class ChatViewModel(
      */
     private val sendReopenFailure = MutableStateFlow(false)
     private val reopenPendingState = MutableStateFlow(false)
+
+    /** A reopen is in flight — the line above the composer says "restoring" (web `resuming`). */
+    val reopenPending: StateFlow<Boolean> = reopenPendingState.asStateFlow()
 
     private val _events = MutableSharedFlow<ChatEvent>(extraBufferCapacity = 16)
 
@@ -3432,7 +3442,7 @@ class ChatViewModel(
 
     private fun initialState() = ChatUiState(
         sessionId = sessionId,
-        header = ChatHeaderUi(title = sessionId.take(8), subtitle = null, active = false, thinking = false),
+        header = ChatHeaderUi(title = sessionId.take(8), active = false, thinking = false),
         flavor = null,
         basePath = null,
         blocks = emptyList(),
@@ -3501,9 +3511,11 @@ class ChatViewModel(
         // renders; user blocks survive projection untouched, so every
         // entry's target block keeps its row and position in the list.
         val outlineItems = buildConversationOutline(reduced.blocks)
+        // `grouped` is the web's default tool-card display: every tool that
+        // may be grouped is, Codex's exploration commands included.
         val visibleBlocks = buildVisibleChatBlocks(
             filterEmptyReasoning(reduced.blocks),
-            ToolGroupingOptions(hasMoreMessages = window.hasMore, previousGroups = previousGroups),
+            ToolGroupingOptions(hasMoreMessages = window.hasMore, previousGroups = previousGroups, groupingMode = "grouped"),
         )
         previousGroups = visibleBlocks.filterIsInstance<ToolGroupBlock>()
         inspection.update(visibleBlocks, window.epoch)
@@ -3556,6 +3568,7 @@ class ChatViewModel(
             messagesVersion = window.messagesVersion,
             requiresLatestReset = window.requiresLatestReset,
             inactiveCanResume = buildInactiveCanResume(inputs, visibleMessages.size),
+            inactiveArchived = inputs.detail?.metadata?.lifecycleState == "archived",
             historyGate = buildHistoryGate(inputs, visibleBlocks),
             sessionStatus = sessionStatus,
             teamRoster = teamRoster,
@@ -3657,23 +3670,69 @@ class ChatViewModel(
             ?: sessionId.take(8)
 
         val flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor
-        val machineLabel = machineDisplayName(inputs)
-        val worktree = (detail?.metadata?.worktree ?: summary?.metadata?.worktree)
-            ?.let { it.name.ifBlank { it.branch } }
-        val subtitle = gatedHeaderSubtitle(
-            flavorLabel = flavor?.let(Flavors::label),
-            machineLabel = machineLabel,
-            worktreeLabel = worktree,
-            metadata = inputs.headerMetadata,
+        // The second line is the web's phone header (`SessionHeader.tsx`): the
+        // agent, then the one item that comes first in its order among those
+        // switched on and known (`selectMobileSessionHeaderSecondary`).
+        val prefs = inputs.headerMetadata
+        val worktree = detail?.metadata?.worktree ?: summary?.metadata?.worktree
+        val secondary = selectHeaderSecondary(
+            listOfNotNull(
+                HeaderSecondary(
+                    HeaderSecondary.Kind.PROJECT,
+                    value = SessionListViewModel.projectLabel(
+                        detail?.metadata?.worktree?.basePath ?: detail?.metadata?.path
+                            ?: summary?.metadata?.worktree?.basePath ?: summary?.metadata?.path,
+                    ),
+                )
+                    .takeIf { prefs.project },
+                HeaderSecondary(HeaderSecondary.Kind.MACHINE, value = machineDisplayName(inputs)).takeIf { prefs.machine },
+                HeaderSecondary(
+                    HeaderSecondary.Kind.LAST_ACTIVE,
+                    at = positiveTimestamp(detail?.activeAt ?: detail?.updatedAt ?: detail?.createdAt)
+                        ?: positiveTimestamp(summary?.activeAt ?: summary?.updatedAt),
+                ).takeIf { prefs.lastActive },
+                HeaderSecondary(HeaderSecondary.Kind.MODEL, value = sessionModelLabel(detail?.model ?: summary?.model))
+                    .takeIf { prefs.model },
+                HeaderSecondary(
+                    HeaderSecondary.Kind.REASONING,
+                    value = headerReasoningEffort(
+                        flavor,
+                        detail?.modelReasoningEffort ?: summary?.modelReasoningEffort,
+                        detail?.effort ?: summary?.effort,
+                    ),
+                ).takeIf { prefs.reasoning },
+                HeaderSecondary(HeaderSecondary.Kind.FAST_MODE, value = "fast").takeIf {
+                    prefs.fastMode && flavor == "codex" &&
+                        SessionConfigSections.isFastServiceTier(detail?.serviceTier)
+                },
+                HeaderSecondary(
+                    HeaderSecondary.Kind.CREATED_AT,
+                    at = positiveTimestamp(detail?.createdAt ?: summary?.createdAt),
+                ).takeIf { prefs.createdAt },
+                HeaderSecondary(
+                    HeaderSecondary.Kind.UPDATED_AT,
+                    at = positiveTimestamp(detail?.updatedAt ?: summary?.updatedAt),
+                ).takeIf { prefs.updatedAt },
+                HeaderSecondary(HeaderSecondary.Kind.WORKTREE, value = worktree?.branch?.trim()?.takeIf { it.isNotEmpty() })
+                    .takeIf { prefs.worktree },
+            ),
         )
-
+        // The line above the composer reads the live agent state; the list
+        // summary's projection stands in until the detail carries one.
+        val agentState = detail?.agentState
         return ChatHeaderUi(
             title = title,
-            subtitle = subtitle,
+            agentLabel = flavor?.trim()?.takeIf { it.isNotEmpty() && prefs.agent },
+            secondary = secondary,
+            showLabels = prefs.showLabels,
             flavor = flavor,
             name = detail?.metadata?.name ?: summary?.metadata?.name,
             active = detail?.active ?: summary?.active ?: false,
             thinking = detail?.thinking ?: summary?.thinking ?: false,
+            pendingRequestsCount = agentState?.requests?.size ?: summary?.pendingRequestsCount ?: 0,
+            pendingRequestKinds = agentState?.let(SummaryPatching::computePendingRequestKinds)
+                ?: summary?.pendingRequestKinds ?: emptyList(),
+            backgroundTaskCount = detail?.backgroundTaskCount ?: summary?.backgroundTaskCount ?: 0,
             terminalSupported = detail?.metadata?.capabilities?.terminal ?: true,
             agentPty = detail?.metadata?.startingMode == "pty",
             translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),

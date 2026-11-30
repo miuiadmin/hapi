@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.chat.share
 
 import app.hapi.companion.feature.chat.stableId
+import app.hapi.protocol.chat.AgentEventBlock
 import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.CliOutputBlock
 import app.hapi.protocol.chat.CodexReview
@@ -42,15 +43,15 @@ data class ShareTurnSegment(
 object ShareTurnSelection {
 
     /**
-     * Blocks whose row may anchor a share action: the content block types
-     * that can appear in a card. Thinking, tool and event rows cannot.
+     * Blocks whose row may anchor a share action. The web puts its share
+     * button on every message (`MessageActions`: `messageElementId ?
+     * shareButton : null`), a thinking block or a lone tool card included;
+     * only a system event's line has none.
      */
     fun canAnchorShareTurn(block: VisibleChatBlock): Boolean = when (block) {
-        is UserTextBlock, is CliOutputBlock, is AgentTextBlock,
-        is GeneratedImageBlock, is CodexReviewBlock,
-        -> true
+        is AgentEventBlock -> false
 
-        else -> false
+        else -> true
     }
 
     /**

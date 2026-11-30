@@ -1,14 +1,6 @@
 package app.hapi.companion.feature.settings
 
 import androidx.annotation.StringRes
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.DateRange
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.ui.graphics.vector.ImageVector
 import app.hapi.companion.R
 import app.hapi.companion.Routes
 
@@ -22,8 +14,8 @@ data class SettingsHubState(val isOwner: Boolean)
 
 /**
  * One settings-hub row: a category destination. Rows render in list order as
- * icon + title + summary cards; `route` is a navigation route handled by the
- * hub screen's `onOpenCategory`.
+ * a title and a one-line summary (the web's `SettingsNav`; no icons);
+ * `route` is a navigation route handled by the hub screen's `onOpenCategory`.
  *
  * Adding a category (Display, Chat, Voice, Machines, a fork-only feature …)
  * is a single list element in [SettingsHubCatalog.entries] — no hub layout
@@ -35,7 +27,6 @@ class SettingsHubEntry(
     val route: String,
     @StringRes val titleRes: Int,
     @StringRes val descriptionRes: Int? = null,
-    val icon: ImageVector,
     val isVisible: (SettingsHubState) -> Boolean = { true },
 )
 
@@ -53,7 +44,6 @@ object SettingsHubCatalog {
             route = Routes.SETTINGS_GENERAL,
             titleRes = R.string.settings_category_general,
             descriptionRes = R.string.settings_category_general_summary,
-            icon = Icons.Default.Settings,
         ),
         // Namespace-scoped, not owner-only: every signed-in namespace manages
         // its own passkeys (web twin: Settings → Passkeys).
@@ -61,32 +51,27 @@ object SettingsHubCatalog {
             route = Routes.SETTINGS_PASSKEYS,
             titleRes = R.string.settings_passkeys,
             descriptionRes = R.string.settings_passkeys_summary,
-            icon = Icons.Default.Lock,
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_DISPLAY,
             titleRes = R.string.settings_category_display,
             descriptionRes = R.string.settings_category_display_summary,
-            icon = Icons.Default.Edit,
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_CHAT,
             titleRes = R.string.settings_category_chat,
             descriptionRes = R.string.settings_category_chat_summary,
-            icon = Icons.AutoMirrored.Filled.Send,
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_USAGE,
             titleRes = R.string.settings_usage,
             descriptionRes = R.string.settings_usage_summary,
-            icon = Icons.Default.DateRange,
             isVisible = { state -> state.isOwner },
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_STORAGE,
             titleRes = R.string.settings_storage,
             descriptionRes = R.string.settings_storage_summary,
-            icon = Icons.AutoMirrored.Filled.List,
             isVisible = { state -> state.isOwner },
         ),
     )

@@ -442,21 +442,17 @@ class SessionListViewModelTest {
 
         // Title cascade: name → summary text → path tail.
         assertEquals("Named session", byId.getValue("s1").title)
-        assertEquals("working on it", byId.getValue("s1").subtitle)
         assertEquals("summary title", byId.getValue("s2").title)
-        // Summary text already used as the title → no subtitle (the path no
-        // longer backfills it; the meta line carries the project instead).
-        assertNull(byId.getValue("s2").subtitle)
         assertEquals("tail-name", byId.getValue("s3").title)
 
-        // Meta = `project · machine`: last two path segments, then the
-        // machine label (displayName wins; unlisted machines shorten the id;
-        // shown because several machines are known and no filter is active).
-        assertEquals("repo/app", byId.getValue("s1").meta)
+        // The project is the last two path segments; the machine is named
+        // (displayName wins; unlisted machines shorten the id) because several
+        // machines are known and no filter is active.
+        assertEquals("repo/app", byId.getValue("s1").projectLabel)
         assertEquals("Devbox", byId.getValue("s1").machine?.label)
-        assertEquals("repo/app", byId.getValue("s2").meta)
+        assertEquals("repo/app", byId.getValue("s2").projectLabel)
         assertTrue(byId.getValue("s2").machine!!.unnamed)
-        assertEquals("repo/tail-name", byId.getValue("s3").meta)
+        assertEquals("repo/tail-name", byId.getValue("s3").projectLabel)
 
         // No baseline seeded (no successful refresh yet) → activity is unread.
         assertTrue(byId.getValue("s1").unread)
@@ -483,7 +479,7 @@ class SessionListViewModelTest {
         state = viewModel.uiState.first { it.activeMachineFilter == "m1" }
         assertEquals(listOf("s1", "s3"), state.rows.map { it.id })
         // …and an active filter drops it: every visible row shares the machine.
-        assertEquals(listOf("repo/app", "repo/app"), state.rows.map { it.meta })
+        assertEquals(listOf("repo/app", "repo/app"), state.rows.map { it.projectLabel })
 
         // A filter whose machine lost its sessions falls back to All.
         sessions.set(summary("s2", updatedAt = 800, machineId = "m2"))
@@ -501,11 +497,11 @@ class SessionListViewModelTest {
         assertFalse(state.hasMachineFilters)
         assertNull(state.activeMachineFilter)
         // A single machine is not worth naming on every row.
-        assertEquals(listOf("repo/app", "repo/app"), state.rows.map { it.meta })
+        assertEquals(listOf("repo/app", "repo/app"), state.rows.map { it.projectLabel })
     }
 
     @Test
-    fun `meta line derives the project from the worktree base path`() = runTest {
+    fun `the project comes from the worktree base path and the worktree keeps its own name`() = runTest {
         val (viewModel, sessions, _) = buildViewModel()
         sessions.set(
             summary(
@@ -526,16 +522,16 @@ class SessionListViewModelTest {
         val state = viewModel.uiState.first { it.rows.size == 3 }
         val byId = state.rows.associateBy { it.id }
 
-        // Worktree rows: project from the base path, then the worktree name
-        // (branch when the name is blank). One machine → no machine suffix.
-        assertEquals("github/hapi · 231", byId.getValue("s1").meta)
-        assertEquals("github/hapi · main", byId.getValue("s2").meta)
-        // Single-segment paths render as-is.
-        assertEquals("srv", byId.getValue("s3").meta)
-
-        // Subtitle is the summary only — never the path.
-        assertNull(byId.getValue("s1").subtitle)
-        assertEquals("Ship it", byId.getValue("s3").subtitle)
+        // Worktree rows: the project from the base path; the worktree its own
+        // name, or the tail of its path when the name is blank (web
+        // `getWorktreeSessionLabel`). One machine → no machine suffix.
+        assertEquals("github/hapi", byId.getValue("s1").projectLabel)
+        assertEquals("231", byId.getValue("s1").worktreeLabel)
+        assertEquals("github/hapi", byId.getValue("s2").projectLabel)
+        assertEquals("nameless", byId.getValue("s2").worktreeLabel)
+        // Single-segment paths render as-is; outside a worktree there is none to name.
+        assertEquals("srv", byId.getValue("s3").projectLabel)
+        assertNull(byId.getValue("s3").worktreeLabel)
     }
 
     @Test
@@ -888,7 +884,7 @@ class SessionListViewModelTest {
     }
 
     @Test
-    fun `pin in progress regroups connected rows into running bucket sections`() = runTest {
+    fun `pin in progress floats work into one in-progress section`() = runTest {
         val sessions = FakeSessionStore().apply {
             set(
                 summary("gone", updatedAt = 900),
@@ -896,40 +892,78 @@ class SessionListViewModelTest {
                 summary("pin", updatedAt = 800, active = true, pinned = true),
                 summary("think", updatedAt = 700, active = true, thinking = true),
                 summary("wait", updatedAt = 600, active = true, pending = 2),
-                summary("zombie", updatedAt = 500, active = true, lifecycleState = SESSION_LIFECYCLE_IDLE),
+                summary("zombie", updatedAt = 500, active = true, lifecycleState = "idle"),
             )
         }
         val (viewModel) = buildViewModel(sessions)
 
         // Grouped is the default layout; this test pins the flat contract.
         viewModel.setGrouped(false)
-        // Default off: pinned prefix + one plain body section (old layout).
+        // Off by default: the pinned prefix and one plain body section.
         val plain = viewModel.uiState.first { !it.grouped && it.rows.size == 6 }
         assertFalse(plain.pinInProgress)
         assertEquals(listOf(SessionSectionKind.PINNED, SessionSectionKind.RECENT), plain.sections.map { it.kind })
         assertEquals(listOf("pin"), plain.sections.first().rows.map { it.id })
+        // The body is the list itself, in its order.
+        assertEquals(listOf("quiet", "think", "wait", "zombie", "gone"), plain.sections[1].rows.map { it.id })
 
         viewModel.setPinInProgress(true)
-        val grouped = viewModel.uiState.first { it.pinInProgress }
+        val floated = viewModel.uiState.first { it.pinInProgress }
         assertEquals(
-            listOf(
-                SessionSectionKind.PINNED,
-                SessionSectionKind.RUNNING,
-                SessionSectionKind.PENDING,
-                SessionSectionKind.ACTIVE,
-                SessionSectionKind.IDLE,
-                SessionSectionKind.RECENT,
-            ),
-            grouped.sections.map { it.kind },
+            listOf(SessionSectionKind.PINNED, SessionSectionKind.IN_PROGRESS, SessionSectionKind.RECENT),
+            floated.sections.map { it.kind },
         )
-        assertEquals(listOf("pin"), grouped.sections[0].rows.map { it.id })
-        assertEquals(listOf("think"), grouped.sections[1].rows.map { it.id })
-        assertEquals(listOf("wait"), grouped.sections[2].rows.map { it.id })
-        assertEquals(listOf("quiet"), grouped.sections[3].rows.map { it.id })
-        assertEquals(listOf("zombie"), grouped.sections[4].rows.map { it.id })
-        assertEquals(listOf("gone"), grouped.sections[5].rows.map { it.id })
+        assertEquals(listOf("pin"), floated.sections[0].rows.map { it.id })
+        val inProgress = floated.sections[1]
+        // Working, then pending — each bucket only when it has rows. A session
+        // that is merely connected is not in progress: it stays in the body.
+        assertEquals(listOf(RunningBucket.WORKING, RunningBucket.PENDING), inProgress.buckets.map { it.kind })
+        assertEquals(listOf("think"), inProgress.buckets[0].rows.map { it.id })
+        assertEquals(listOf("wait"), inProgress.buckets[1].rows.map { it.id })
+        assertEquals(listOf("think", "wait"), inProgress.rows.map { it.id })
+        assertEquals(listOf("quiet", "zombie", "gone"), floated.sections[2].rows.map { it.id }, "What does not float keeps its order")
         // Same rows, regrouped — sections are a view over `rows`.
-        assertEquals(grouped.rows.size, grouped.sections.sumOf { it.rows.size })
+        assertEquals(floated.rows.size, floated.sections.sumOf { it.rows.size })
+    }
+
+    @Test
+    fun `a running job floats into the jobs bucket while its heartbeat is live`() = runTest {
+        val minute = 60_000L
+        var now = 100 * minute
+        val sessions = FakeSessionStore().apply {
+            set(
+                summary("importing", updatedAt = 900, active = true).copy(
+                    attachedJob = AttachedJob(
+                        key = "import", label = "Import", status = "running", done = 12.0, total = 30.0,
+                        heartbeatAt = now - minute, startedAt = now - 30 * minute, updatedAt = now,
+                    ),
+                ),
+                summary("frozen", updatedAt = 800, active = true).copy(
+                    attachedJob = AttachedJob(
+                        key = "export", label = "Export", status = "running", done = 1.0, total = 9.0,
+                        heartbeatAt = now - 40 * minute, startedAt = now - 60 * minute, updatedAt = now,
+                    ),
+                ),
+            )
+        }
+        val (viewModel) = buildViewModel(sessions, nowMs = { now })
+        viewModel.setPinInProgress(true)
+
+        val state = viewModel.uiState.first { it.pinInProgress && it.rows.size == 2 }
+        val inProgress = state.sections.single { it.kind == SessionSectionKind.IN_PROGRESS }
+        assertEquals(listOf(RunningBucket.JOBS), inProgress.buckets.map { it.kind })
+        assertEquals(listOf("importing"), inProgress.buckets.single().rows.map { it.id })
+        // The job nobody has heard from for 40 minutes stays in its directory.
+        assertEquals(listOf("frozen"), state.sections.single { it.kind == SessionSectionKind.DIRECTORY }.rows.map { it.id })
+
+        // Three quarters of an hour later the live one is stale too: on the next evaluation nothing floats.
+        now = 160 * minute
+        viewModel.setPinInProgress(false)
+        viewModel.setPinInProgress(true)
+        val quiet = viewModel.uiState.first {
+            it.pinInProgress && it.sections.none { section -> section.kind == SessionSectionKind.IN_PROGRESS }
+        }
+        assertEquals(listOf(SessionSectionKind.DIRECTORY), quiet.sections.map { it.kind })
     }
 
     // ------------------------------------------------- directory grouping --
@@ -974,7 +1008,7 @@ class SessionListViewModelTest {
     }
 
     @Test
-    fun `pin in progress floats connected rows out of directory groups in grouped mode`() = runTest {
+    fun `pin in progress floats working rows out of directory groups in grouped mode`() = runTest {
         val sessions = FakeSessionStore().apply {
             set(
                 summary("think", updatedAt = 700, active = true, thinking = true, path = "/repo/app"),
@@ -987,14 +1021,14 @@ class SessionListViewModelTest {
         viewModel.setPinInProgress(true)
         val state = viewModel.uiState.first { it.pinInProgress && it.rows.size == 3 }
         assertEquals(
-            listOf(SessionSectionKind.RUNNING, SessionSectionKind.ACTIVE, SessionSectionKind.DIRECTORY),
+            listOf(SessionSectionKind.IN_PROGRESS, SessionSectionKind.DIRECTORY),
             state.sections.map { it.kind },
         )
         assertEquals(listOf("think"), state.sections[0].rows.map { it.id })
-        assertEquals(listOf("quiet"), state.sections[1].rows.map { it.id })
-        // Floated rows leave their groups; lib keeps only its disconnected row.
-        assertEquals(listOf("gone"), state.sections[2].rows.map { it.id })
-        assertEquals("repo/lib", state.sections[2].title)
+        // The floated row leaves its group (which had nothing else); lib keeps
+        // both its rows — the connected, quiet one is not in progress.
+        assertEquals(listOf("quiet", "gone"), state.sections[1].rows.map { it.id })
+        assertEquals("repo/lib", state.sections[1].title)
         assertEquals(state.rows.size, state.sections.sumOf { it.rows.size })
     }
 

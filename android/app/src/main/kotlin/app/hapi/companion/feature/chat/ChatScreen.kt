@@ -1,6 +1,8 @@
 package app.hapi.companion.feature.chat
 
 import android.Manifest
+
+import android.text.format.DateFormat
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -18,20 +21,17 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -49,6 +49,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -58,10 +60,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -76,10 +80,16 @@ import app.hapi.companion.feature.chat.attachments.ClipboardAttachments
 import app.hapi.companion.feature.chat.attachments.ClipboardClipItem
 import app.hapi.companion.feature.chat.attachments.PrepareResult
 import app.hapi.companion.feature.chat.composer.ChatComposer
+
+import app.hapi.companion.feature.sessions.relativeTimeLabel
+import app.hapi.companion.feature.chat.composer.StatusColors
+import app.hapi.companion.feature.chat.composer.ComposerStatus
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
 import app.hapi.companion.feature.chat.composer.QueuedMessagesBar
+import app.hapi.companion.feature.chat.composer.displayedPermissionMode
+import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
@@ -92,12 +102,37 @@ import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.components.HapiIcons
+
+import app.hapi.companion.ui.components.AgentFlavorIcon
 import app.hapi.protocol.chat.ConversationOutlineItem
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.buildMessageMetadataLabels
 import app.hapi.protocol.chat.messageMetadataForBlock
 import java.io.File
+
+import java.util.Locale
+import java.util.Date
+import java.text.SimpleDateFormat
 import kotlinx.coroutines.launch
+
+import kotlinx.coroutines.delay
+import app.hapi.companion.ui.components.HapiActionMenu
+import app.hapi.companion.ui.components.HapiActionMenuGap
+import app.hapi.companion.ui.components.HapiActionMenuHeading
+import app.hapi.companion.ui.components.HapiActionMenuItem
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.draw.clip
+
 
 /** Pending camera capture across rotation/process death: uri + scratch path. */
 private val CameraCaptureSaver = listSaver<CameraCapture?, String>(
@@ -153,6 +188,7 @@ internal fun ChatScreen(
     val codexPlanActions by viewModel.codexPlanActions.collectAsState()
     val queuedRows by viewModel.queuedRows.collectAsState()
     val reopenCard by viewModel.reopenCard.collectAsState()
+    val reopenPending by viewModel.reopenPending.collectAsState()
     val configState by viewModel.config.collectAsState()
     // Feeds the delete dialog's scratchlist count hint (web
     // `useScratchlistCount`, shared by the same store state).
@@ -169,7 +205,6 @@ internal fun ChatScreen(
     }
     val reopenHint =
         if (cursorReopenGate.probeUnverified) stringResource(R.string.sessions_reopen_cursor_unverified) else null
-    val toolbarHeight = maxOf(64.dp, with(LocalDensity.current) { 24.sp.toDp() + 16.sp.toDp() } + 16.dp)
     var configSheetOpen by remember { mutableStateOf(false) }
     var renameDialogOpen by remember { mutableStateOf(false) }
     var deleteDialogOpen by remember { mutableStateOf(false) }
@@ -398,23 +433,24 @@ internal fun ChatScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
-            TopAppBar(
-                expandedHeight = toolbarHeight,
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.chat_back))
-                    }
-                },
-                title = { ChatTitle(state.header, reconnecting, viewModel::retry) },
-                actions = {
-                    // Two icons max (device feedback: four icons squeezed the
-                    // title out) — gear for the frequent config switches,
-                    // destructive/session-scoped actions in the overflow menu.
-                    // Files/Scratchlist/Park moved to the composer action row
-                    // (they are draft-level, not session-level, actions).
-                    IconButton(onClick = { configSheetOpen = true }) {
-                        Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.chat_open_settings))
-                    }
+            ChatHeader(
+                header = state.header,
+                reconnecting = reconnecting,
+                onBack = onBack,
+                onRetry = viewModel::retry,
+                modifier = Modifier.padding(end = HeaderActionsEnd),
+            ) {
+                // Two icons max (device feedback: four icons squeezed the
+                // title out). The web's own first header button: the session's
+                // files. Its gear lives in the composer's toolbar (as on the
+                // web); destructive/session-scoped actions are in the overflow
+                // menu below.
+                HeaderAction(
+                    icon = HapiIcons.Files,
+                    contentDescription = stringResource(R.string.chat_open_files),
+                    onClick = onOpenFiles,
+                )
+                run {
                     val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
                     SessionOverflowMenu(
                         active = state.header.active,
@@ -450,12 +486,13 @@ internal fun ChatScreen(
                         },
                         onDelete = { deleteDialogOpen = true },
                     )
-                },
-            )
+                }
+            }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            app.hapi.companion.ui.theme.ReadingColumn {
+            // web: the composer strip is `px-3`.
+            app.hapi.companion.ui.theme.ReadingColumn(horizontal = 12.dp) {
                 // Edge-to-edge (enforced by targetSdk 35+): the bar owns its own
                 // system insets — nav-bar padding when the keyboard is closed,
                 // IME padding when open (inset consumption prevents doubling).
@@ -465,21 +502,11 @@ internal fun ChatScreen(
                         .navigationBarsPadding()
                         .imePadding(),
                 ) {
-                    if (!state.header.active && !state.isInitialLoading && !state.loadFailed) {
-                        // Mutually exclusive: the send-failure card replaces the
-                        // plain inactive bar (both offer Reopen — never both).
-                        // The card path is gated in the ViewModel
-                        // (resumeAndRetry refuses a blocked resume), so only
-                        // the bar needs the cursor-gate presentation.
-                        if (reopenCard.visible) {
-                            SendFailureReopenCard(card = reopenCard, onReopen = viewModel::reopenSession)
-                        } else {
-                            InactiveSessionBar(
-                                canResume = state.inactiveCanResume,
-                                reopenDisabledReason = reopenDisabledReason,
-                                onReopen = viewModel::reopenSession,
-                            )
-                        }
+                    // A send that failed because the session was stopped and
+                    // would not resume (the notice for a stopped session
+                    // itself sits under the header, as on the web).
+                    if (!state.header.active && !state.isInitialLoading && !state.loadFailed && reopenCard.visible) {
+                        SendFailureReopenCard(card = reopenCard, onReopen = viewModel::reopenSession)
                     }
                     QueuedMessagesBar(
                         rows = queuedRows,
@@ -488,19 +515,30 @@ internal fun ChatScreen(
                         onEdit = viewModel::editQueuedMessage,
                         onCancel = viewModel::cancelQueuedMessage,
                     )
-                    // Context-remaining readout; rides the same strip as the
-                    // mode chip and hides until the thread reports usage.
-                    ContextUsageChip(indicator = state.contextUsage)
-                    // Web StatusBar parity: the current permission mode rides
-                    // directly above the composer; tapping opens the config
-                    // sheet that hosts the switcher (the web span itself is
-                    // not clickable).
-                    PermissionModeChip(
-                        config = configState,
-                        onClick = { configSheetOpen = true },
-                    )
+                    // The line above the composer carries the context meter,
+                    // the effort and the permission mode (web `StatusBar`); the
+                    // first and the last open the config sheet, which hosts
+                    // the context readout and the mode switcher.
+                    val permissionMode = displayedPermissionMode(configState.permissionMode, configState.flavor)
                     ChatComposer(
                         state = composerState,
+                        connected = !reconnecting,
+                        status = ComposerStatus(
+                            thinking = state.header.thinking,
+                            pendingRequests = state.header.pendingRequestsCount,
+                            pendingRequestKinds = state.header.pendingRequestKinds,
+                            backgroundTasks = state.header.backgroundTaskCount,
+                            restoring = reopenPending,
+                            contextUsage = state.contextUsage,
+                            effortLabel = effortStatusLabel(configState.flavor, configState.effort),
+                            fastMode = configState.flavor == "codex" &&
+                                SessionConfigSections.isFastServiceTier(configState.serviceTier),
+                            permissionMode = permissionMode,
+                        ),
+                        onContextClick = { configSheetOpen = true },
+                        onPermissionClick = { configSheetOpen = true },
+                        // The toolbar's gear opens the same sheet (web `composer.settings`).
+                        onOpenSettings = { configSheetOpen = true },
                         onTextChange = viewModel::onComposerChange,
                         onSend = { viewModel.sendMessage() },
                         onSendSteer = { viewModel.sendMessage(steer = true) },
@@ -567,6 +605,16 @@ internal fun ChatScreen(
                 // session carries no team state.
                 state.teamRoster?.let { roster ->
                     TeamRosterPanel(roster = roster)
+                }
+                // The stopped session's notice (web `inactiveBanner`), last of
+                // the header's notices. It goes while a reopen is in flight:
+                // the status line above the composer says "restoring" instead.
+                if (!state.header.active && !reopenPending && !state.isInitialLoading && !state.loadFailed) {
+                    inactiveSessionBanner(
+                        active = false,
+                        archived = state.inactiveArchived,
+                        canResume = state.inactiveCanResume,
+                    )?.let { InactiveSessionBanner(it) }
                 }
                 Box(modifier = Modifier.weight(1f)) {
                     when {
@@ -718,12 +766,14 @@ internal fun ChatScreen(
 }
 
 /**
-  * Top-bar ⋮ menu — session-scoped actions only: terminal entries (interactive
-  * terminal / agent PTY toggle) when the session supports them, Rename always,
-  * the input-translation toggle when offered, Export when supported, Reopen only
-  * for inactive sessions, Delete last. The navigation/quick actions
-  * (Files / Scratchlist / Park) live in the composer action row now, one
-  * thumb-reach closer to the draft they act on.
+ * Top-bar ⋮ menu — the web's action menu (`SessionActionMenu`): "More actions"
+ * over 40px rows with 18px glyphs, Rename first and Delete last and red.
+ * Session-scoped actions only: the terminal entries (interactive terminal /
+ * agent PTY toggle) and the outline when the session offers them — the web
+ * has these as header buttons — the input-translation toggle when offered,
+ * Export when supported, Reopen only for inactive sessions (kept usable, with
+ * the probe's caveat under it, or disabled with the reason). The navigation
+ * quick actions (Files / Scratchlist / Park) live in the composer action row.
  */
 @Composable
 private fun SessionOverflowMenu(
@@ -748,96 +798,101 @@ private fun SessionOverflowMenu(
     translateInputEnabled: Boolean = false,
 ) {
     var open by remember { mutableStateOf(false) }
-    IconButton(onClick = { open = true }) {
-        Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.chat_session_actions))
-    }
-    DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-        if (onOpenTerminal != null) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.chat_open_terminal)) },
-                onClick = {
-                    open = false
-                    onOpenTerminal()
-                },
-            )
-        }
-        if (onToggleAgentTerminal != null) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.agent_terminal_menu)) },
-                onClick = {
-                    open = false
-                    onToggleAgentTerminal()
-                },
-            )
-        }
-        if (onOpenOutline != null) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.outline_open)) },
-                onClick = {
-                    open = false
-                    onOpenOutline()
-                },
-            )
-        }
-        HorizontalDivider()
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.sessions_action_rename)) },
+    HeaderAction(
+        icon = HapiIcons.MoreVertical,
+        contentDescription = stringResource(R.string.chat_session_actions),
+        onClick = { open = true },
+    )
+    HapiActionMenu(expanded = open, onDismissRequest = { open = false }) {
+        HapiActionMenuHeading()
+        HapiActionMenuItem(
+            text = stringResource(R.string.sessions_action_rename),
+            icon = HapiIcons.Edit,
             onClick = {
                 open = false
                 onRename()
             },
         )
-        if (onToggleTranslateInput != null) {
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        stringResource(
-                            if (translateInputEnabled) {
-                                R.string.chat_translate_input_off
-                            } else {
-                                R.string.chat_translate_input_on
-                            },
-                        ),
-                    )
+        HapiActionMenuGap()
+        if (onOpenTerminal != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_open_terminal),
+                icon = HapiIcons.Terminal,
+                onClick = {
+                    open = false
+                    onOpenTerminal()
                 },
+            )
+            HapiActionMenuGap()
+        }
+        if (onToggleAgentTerminal != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.agent_terminal_menu),
+                icon = HapiIcons.ToolTerminal,
+                onClick = {
+                    open = false
+                    onToggleAgentTerminal()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onOpenOutline != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.outline_open),
+                icon = HapiIcons.Outline,
+                onClick = {
+                    open = false
+                    onOpenOutline()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onToggleTranslateInput != null) {
+            // The web's `menuitemcheckbox`: the glyph takes the link color while the translation is on.
+            HapiActionMenuItem(
+                text = stringResource(
+                    if (translateInputEnabled) {
+                        R.string.chat_translate_input_off
+                    } else {
+                        R.string.chat_translate_input_on
+                    },
+                ),
+                icon = HapiIcons.Translate,
                 onClick = {
                     open = false
                     onToggleTranslateInput()
                 },
             )
+            HapiActionMenuGap()
         }
         if (onExport != null) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.sessions_action_export)) },
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_export),
+                icon = HapiIcons.Download,
                 onClick = {
                     open = false
                     onExport()
                 },
             )
+            HapiActionMenuGap()
         }
         if (!active) {
-            DropdownMenuItem(
-                text = {
-                    Column {
-                        Text(stringResource(R.string.sessions_action_reopen))
-                        (reopenDisabledReason ?: reopenHint)?.let { hint ->
-                            Text(
-                                text = hint,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                },
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_reopen),
+                icon = HapiIcons.Reopen,
                 enabled = reopenDisabledReason == null,
+                hint = reopenDisabledReason ?: reopenHint,
                 onClick = {
                     open = false
                     onReopen()
                 },
             )
+            HapiActionMenuGap()
         }
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.sessions_action_delete), color = MaterialTheme.colorScheme.error) },
+        HapiActionMenuItem(
+            text = stringResource(R.string.sessions_action_delete),
+            icon = HapiIcons.Trash,
+            destructive = true,
             onClick = {
                 open = false
                 onDelete()
@@ -847,51 +902,11 @@ private fun SessionOverflowMenu(
 }
 
 /**
- * Inactive-session affordance above the composer: sending auto-resumes
- * (B-M3ab), Reopen is the explicit restart without a message. The web swaps
- * the bar copy on `!inactiveCanResume` (cannotResume) and keeps the reopen
- * row disabled while the Cursor gate is checking; the same two inputs drive
- * this bar (#1084).
- */
-@Composable
-private fun InactiveSessionBar(
-    canResume: Boolean,
-    onReopen: () -> Unit,
-    reopenDisabledReason: String? = null,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = when {
-                    !canResume -> stringResource(R.string.chat_inactive_cannot_resume)
-                    reopenDisabledReason != null -> reopenDisabledReason
-                    else -> stringResource(R.string.chat_inactive_bar)
-                },
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
-            )
-            if (canResume) {
-                TextButton(enabled = reopenDisabledReason == null, onClick = onReopen) {
-                    Text(stringResource(R.string.sessions_action_reopen))
-                }
-            }
-        }
-    }
-}
-
-/**
  * Send-failure error card (slice 6d): a send failed because the session was
  * inactive and the auto-resume failed — error-styled like the web's inline
  * `chat.sendError.sessionInactive` card, offering Reopen (disabled + spinner
- * while a reopen is in flight). Replaces [InactiveSessionBar] while visible.
+ * while a reopen is in flight). It rides above the composer only while that
+ * failure stands; the stopped session's own notice is [InactiveSessionBanner].
  */
 @Composable
 private fun SendFailureReopenCard(card: SendFailureReopenCard, onReopen: () -> Unit) {
@@ -924,18 +939,183 @@ private fun SendFailureReopenCard(card: SendFailureReopenCard, onReopen: () -> U
     }
 }
 
+/**
+ * The conversation's header (web `SessionHeader` on a phone): 64 tall, a 20px
+ * back glyph in a 32px button, the title block, then the action buttons.
+ * On its own so a specimen can draw the page — header, notices, thread — the
+ * way the screen does.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ChatHeader(
+    header: ChatHeaderUi,
+    reconnecting: Boolean,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    val toolbarHeight = maxOf(64.dp, with(LocalDensity.current) { 24.sp.toDp() + 16.sp.toDp() } + 16.dp)
+    TopAppBar(
+        modifier = modifier,
+        expandedHeight = toolbarHeight,
+        navigationIcon = {
+            // web header: 32px buttons, a 20px back glyph in the hint color.
+            IconButton(onClick = onBack) {
+                // web `SessionHeader`: a 20px chevron, stroked at 2, in the hint color.
+                Icon(
+                    HapiIcons.SessionBack,
+                    contentDescription = stringResource(R.string.chat_back),
+                    modifier = Modifier.size(20.dp),
+                    tint = MaterialTheme.hapi.hint,
+                )
+            }
+        },
+        // The bar insets its title 16px past the back button; the web's title
+        // block follows it at 8 (`gap-2`): 52 from the edge, where it measures.
+        title = { Box(Modifier.offset(x = (-4).dp)) { ChatTitle(header, reconnecting, onRetry) } },
+        // web: the buttons are 8px apart; this row adds the rest of the 12px
+        // the bar already pads by 4 (`p-3`).
+        actions = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = actions,
+            )
+        },
+    )
+}
+
+/** What the header pads its actions by on top of the bar's own 4dp: the web's `p-3` is 12. */
+private val HeaderActionsEnd = 8.dp
+
+/**
+ * A header button (web: `h-8 w-8 rounded-full text-[var(--app-hint)]`): an
+ * 18px glyph in a hint-colored 32px circle, centred in a target as tall as the
+ * header so the finger has room without the glyphs moving.
+ */
+@Composable
+internal fun HeaderAction(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .width(32.dp)
+            .fillMaxHeight(),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onClick)
+                .semantics(mergeDescendants = true) {
+                    this.contentDescription = contentDescription
+                    role = Role.Button
+                },
+        ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.hapi.hint, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
 @Composable
 private fun ChatTitle(header: ChatHeaderUi, reconnecting: Boolean, retry: () -> Unit) {
     Column(Modifier.heightIn(min = 48.dp).then(if (reconnecting) Modifier.clickable(onClick = retry) else Modifier),
         verticalArrangement = Arrangement.Center) {
-        Text(header.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        // Always reserve the subtitle slot; reconnect phases never resize the transcript.
+        // web header title: text-base font-semibold (16/24, weight 600).
         Text(
-            if (reconnecting) stringResource(R.string.chat_reconnecting_retry) else header.subtitle.orEmpty(),
-            style = LocalHapiTypeStyles.current.caption,
-            color = if (reconnecting) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            header.title,
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
+        // web (phone): one metadata line under the title —
+        // `flex-nowrap items-center gap-2 text-xs text-[var(--app-hint)]` — the
+        // agent's glyph and name, then the one further item the web picks.
+        // Always reserved: reconnect phases never resize the transcript.
+        val secondary = header.secondary
+        val now by produceState(System.currentTimeMillis(), secondary?.takeIf { it.kind == HeaderSecondary.Kind.LAST_ACTIVE }?.at) {
+            if (secondary?.kind == HeaderSecondary.Kind.LAST_ACTIVE) {
+                while (true) {
+                    delay(60_000)
+                    value = System.currentTimeMillis()
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().height(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val hint = MaterialTheme.hapi.hint
+            header.agentLabel?.let { agent ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    // web: `AgentFlavorIcon` at 14px, a pixel up (`-translate-y-px`).
+                    Box(Modifier.offset(y = (-1).dp)) {
+                        CompositionLocalProvider(LocalContentColor provides hint) {
+                            AgentFlavorIcon(header.flavor, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                    Text(agent, style = LocalHapiTypeStyles.current.caption, color = hint, maxLines = 1, softWrap = false)
+                }
+            }
+            val text = when {
+                reconnecting -> stringResource(R.string.chat_reconnecting_retry)
+                secondary != null -> headerSecondaryText(secondary, header.showLabels, now)
+                else -> ""
+            }
+            Text(
+                text,
+                style = LocalHapiTypeStyles.current.caption,
+                // web: Fast mode's one item is the success green.
+                color = when {
+                    reconnecting -> MaterialTheme.colorScheme.error
+                    secondary?.kind == HeaderSecondary.Kind.FAST_MODE -> StatusColors.Green
+                    else -> hint
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .testTag("chat-header-secondary"),
+            )
+        }
+    }
+}
+
+/** Web `formatSessionHeaderTimestamp`: the year, a short month, the day and the time, in the app's locale. */
+internal fun formatHeaderTimestamp(at: Long, locale: Locale): String {
+    val pattern = DateFormat.getBestDateTimePattern(locale, "yMMMdjjmm")
+    return SimpleDateFormat(pattern, locale).format(Date(at))
+}
+
+/** The header's one item as text: its field label in front where the web puts one and they are shown. */
+@Composable
+internal fun headerSecondaryText(item: HeaderSecondary, showLabels: Boolean, nowMs: Long): String {
+    // The web prints a field label in front ("Project: ") while they are shown.
+    val project = if (showLabels) stringResource(R.string.chat_header_item_project) else ""
+    val machine = if (showLabels) stringResource(R.string.chat_header_item_machine) else ""
+    val model = if (showLabels) stringResource(R.string.chat_header_item_model) else ""
+    val worktree = if (showLabels) stringResource(R.string.chat_header_item_worktree) else ""
+    val created = if (showLabels) stringResource(R.string.chat_header_item_created_at) else ""
+    val updated = if (showLabels) stringResource(R.string.chat_header_item_updated_at) else ""
+    val locale = LocalConfiguration.current.locales[0]
+    return when (item.kind) {
+        HeaderSecondary.Kind.PROJECT -> project + item.value.orEmpty()
+        HeaderSecondary.Kind.MACHINE -> machine + item.value.orEmpty()
+        HeaderSecondary.Kind.LAST_ACTIVE -> item.at?.let { relativeTimeLabel(nowMs, it) }.orEmpty()
+        HeaderSecondary.Kind.MODEL -> model + item.value.orEmpty()
+        HeaderSecondary.Kind.REASONING -> reasoningLabel(item.value, showLabels)
+        HeaderSecondary.Kind.FAST_MODE -> item.value.orEmpty()
+        HeaderSecondary.Kind.CREATED_AT -> item.at?.let { created + formatHeaderTimestamp(it, locale) }.orEmpty()
+        HeaderSecondary.Kind.UPDATED_AT -> item.at?.let { updated + formatHeaderTimestamp(it, locale) }.orEmpty()
+        HeaderSecondary.Kind.WORKTREE -> worktree + item.value.orEmpty()
     }
 }
 

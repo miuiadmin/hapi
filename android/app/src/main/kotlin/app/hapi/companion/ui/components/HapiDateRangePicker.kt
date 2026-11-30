@@ -1,0 +1,454 @@
+package app.hapi.companion.ui.components
+
+import android.icu.text.DateFormat
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import app.hapi.companion.R
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * The web client's date range picker (`SessionDateRangePicker`): a calendar
+ * 288px wide and 12px-cornered, one month at a time, in which a range is
+ * picked with two taps — the first chooses its start and takes the place of
+ * whatever range was there, the second its end and closes the picker; the
+ * footer says which of the two is being picked, with a "Clear" once there is
+ * a start. Days that carry session activity are in the foreground color, the
+ * others in the hint color; today has the subtle background; the range's days
+ * are in the link color on a 15% tint of it, its two ends on the button color.
+ *
+ * [HapiDateRangePickerPanel] is the calendar on its own; the web floats it
+ * next to what opened it, which is [HapiDateRangePickerPopup].
+ */
+object HapiDatePickerDefaults {
+    /** `w-72`, less on a screen narrower than that and the margins. */
+    val Width: Dp = 288.dp
+    val Shape = RoundedCornerShape(12.dp)
+    val DayShape = RoundedCornerShape(8.dp)
+    val ArrowShape = RoundedCornerShape(8.dp)
+    /** `mb-2` under the month's name, `mb-1` under the weekdays, `mt-2` over the footer. */
+    val Gaps: Dp = 8.dp
+    val WeekdayStyle: TextStyle = TextStyle(fontSize = 10.sp, lineHeight = 15.sp, letterSpacing = 0.sp)
+}
+
+/**
+ * The range as it is being picked: [start] once the first day is picked,
+ * [end] once the second is — and null again when the picking starts over.
+ * `selectDate` in the web's picker.
+ */
+internal class DateRangeSelection(initialStart: Long?, initialEnd: Long?) {
+    var start by mutableStateOf(initialStart)
+    var end by mutableStateOf(initialEnd)
+
+    /**
+     * Picks [epochDay]; true once the range is complete — the caller then
+     * tells the list and closes the picker. A day before the start becomes
+     * the start, the old start the end.
+     */
+    fun pick(epochDay: Long): Boolean {
+        val current = start
+        return if (current == null || end != null) {
+            start = epochDay
+            end = null
+            false
+        } else {
+            start = min(current, epochDay)
+            end = max(current, epochDay)
+            true
+        }
+    }
+
+    fun clear() {
+        start = null
+        end = null
+    }
+}
+
+/**
+ * The calendar. [start] and [end] are the range as picked so far (epoch
+ * days; [end] null while only the start is); [activityEpochDays] the days to
+ * paint as having session activity. It is [width] wide; taller than
+ * [maxHeight], what is inside its padding scrolls (`overflow-y-auto`).
+ */
+@Composable
+fun HapiDateRangePickerPanel(
+    start: Long?,
+    end: Long?,
+    activityEpochDays: Set<Long>,
+    today: Long,
+    onPick: (epochDay: Long) -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+    width: Dp = HapiDatePickerDefaults.Width,
+    maxHeight: Dp = Dp.Unspecified,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val hint = MaterialTheme.hapi.hint
+    // It opens on the start's month, else the current one.
+    var month by remember { mutableStateOf(YearMonth.from(LocalDate.ofEpochDay(start ?: today))) }
+    val locale = Locale.getDefault()
+    val monthTitle = remember(month, locale) { monthTitleOf(month, locale) }
+    // Sunday first, whatever the locale: the web's calendar starts on `getDay()`'s zero.
+    val weekdays = remember(locale) {
+        listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY)
+            .map { it.getDisplayName(java.time.format.TextStyle.NARROW, locale) }
+    }
+    val firstWeekday = month.atDay(1).dayOfWeek.value % 7 // Sunday first, as `getDay()`
+    // The web's picker is a dialog with this name.
+    val label = stringResource(R.string.sessions_time_filter_label)
+    Column(
+        // The tag comes first, so that the node it names is the whole box, its hairline included.
+        modifier
+            .testTag("hapi-date-picker")
+            .semantics { paneTitle = label }
+            .width(width)
+            // `rounded-xl border bg p-3 shadow-xl`: the hairline is part of the box, then the 12px of padding.
+            .shadow(16.dp, HapiDatePickerDefaults.Shape, clip = false)
+            .clip(HapiDatePickerDefaults.Shape)
+            .background(tokens.bg, HapiDatePickerDefaults.Shape)
+            .border(1.dp, tokens.border, HapiDatePickerDefaults.Shape)
+            .padding(1.dp)
+            .padding(12.dp),
+    ) {
+        Column(Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState(0))) {
+        Box(Modifier.fillMaxWidth().height(36.dp)) {
+            // The glyphs are text, 6px wide in an 18px box 6px in from the edges, as the web's are.
+            MonthArrow(stringResource(R.string.sessions_time_filter_previous_month), "‹", Modifier.align(Alignment.CenterStart).testTag("date-picker-previous")) {
+                month = month.minusMonths(1)
+            }
+            Box(Modifier.align(Alignment.Center).lineBox(20.sp)) {
+                Text(
+                    text = monthTitle,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = tokens.fg,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("date-picker-month"),
+                )
+            }
+            MonthArrow(stringResource(R.string.sessions_time_filter_next_month), "›", Modifier.align(Alignment.CenterEnd).testTag("date-picker-next")) {
+                month = month.plusMonths(1)
+            }
+        }
+        Spacer(Modifier.height(HapiDatePickerDefaults.Gaps))
+        Row(Modifier.fillMaxWidth()) {
+            weekdays.forEach { weekday ->
+                Box(Modifier.weight(1f).padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                    Text(text = weekday, style = HapiDatePickerDefaults.WeekdayStyle, color = hint, maxLines = 1, modifier = Modifier.lineBox(15.sp))
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        val days = month.lengthOfMonth()
+        val weeks = ((firstWeekday + days) + 6) / 7
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            repeat(weeks) { week ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    repeat(7) { column ->
+                        val dayOfMonth = week * 7 + column - firstWeekday + 1
+                        if (dayOfMonth in 1..days) {
+                            val epochDay = month.atDay(dayOfMonth).toEpochDay()
+                            val isEndpoint = epochDay == start || (end != null && epochDay == end)
+                            val isInRange = start != null && end != null && epochDay > start && epochDay < end
+                            val isToday = epochDay == today
+                            val hasActivity = epochDay in activityEpochDays
+                            val activityLabel = if (hasActivity) stringResource(R.string.sessions_time_filter_day_with_activity, epochDay.toString()) else null
+                            // What a day says to accessibility, then the click: a semantics modifier after
+                            // `clickable` becomes a node of its own inside the button, and that node cannot be clicked.
+                            val daySemantics = Modifier.semantics { if (activityLabel != null) contentDescription = activityLabel }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(32.dp)
+                                    .clip(HapiDatePickerDefaults.DayShape)
+                                    .background(
+                                        when {
+                                            isEndpoint -> tokens.button
+                                            isInRange -> tokens.link.copy(alpha = 0.15f)
+                                            isToday -> tokens.subtleBg
+                                            else -> Color.Transparent
+                                        },
+                                    )
+                                    .testTag("date-picker-day-$epochDay")
+                                    .then(daySemantics)
+                                    .clickable { onPick(epochDay) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = dayOfMonth.toString(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when {
+                                        isEndpoint -> tokens.buttonText
+                                        isInRange -> tokens.link
+                                        hasActivity -> tokens.fg
+                                        else -> hint
+                                    },
+                                    maxLines = 1,
+                                    modifier = Modifier.lineBox(16.sp),
+                                )
+                            }
+                        } else {
+                            // The blank before the first day and after the last.
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(HapiDatePickerDefaults.Gaps))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(tokens.divider))
+        Spacer(Modifier.height(HapiDatePickerDefaults.Gaps))
+        val footerHint = when {
+            start == null -> stringResource(R.string.sessions_time_filter_pick_start)
+            end == null -> stringResource(R.string.sessions_time_filter_pick_end)
+            // The web's footer: the two days as `YYYY-MM-DD`.
+            else -> "${LocalDate.ofEpochDay(start)} – ${LocalDate.ofEpochDay(end)}"
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                text = footerHint,
+                style = MaterialTheme.typography.bodySmall,
+                color = hint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                // One line of 12/16: the line's box is 16px whatever the script's font (CJK at 12px is taller).
+                modifier = Modifier.testTag("date-picker-hint").lineBox(16.sp),
+            )
+            if (start != null) {
+                Text(
+                    text = stringResource(R.string.sessions_time_filter_clear),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.link,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(HapiDatePickerDefaults.DayShape)
+                        .clickable(onClick = onClear)
+                        .testTag("date-picker-clear")
+                        .lineBox(16.sp),
+                )
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun MonthArrow(label: String, glyph: String, modifier: Modifier, onClick: () -> Unit) {
+    Box(
+        // The label before the click, so that the button itself is what accessibility sees.
+        modifier = modifier
+            .size(18.dp, 36.dp)
+            .clip(HapiDatePickerDefaults.ArrowShape)
+            .semantics { contentDescription = label }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.lineBox(24.sp)) {
+            Text(text = glyph, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.hapi.hint, maxLines = 1)
+        }
+    }
+}
+
+/** `toLocaleDateString(undefined, { year: 'numeric', month: 'long' })`: "November 2026", "2026年11月", "ноябрь 2026 г.". */
+private fun monthTitleOf(month: YearMonth, locale: Locale): String {
+    val date = Date(month.atDay(15).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli())
+    return runCatching { DateFormat.getInstanceForSkeleton("yMMMM", locale).format(date) }
+        .getOrElse { "${month.year}-${month.monthValue}" }
+}
+
+// ------------------------------------------------------------- where it floats --
+
+/** Where the web's picker goes, in pixels of the screen: [left] of a box [width] wide, [top] under an anchor [maxHeight] tall at most. */
+internal data class DatePickerPosition(val left: Int, val top: Int, val width: Int, val maxHeight: Int)
+
+/**
+ * `getSessionDatePickerPosition`: under the anchor — [anchorBottom] + 8 —
+ * when the picker fits there, else above it, else as high as the margin
+ * allows; centered on [anchorCenter] (the list the anchor is in), or with its
+ * right edge by the anchor's when there is none; never closer than [margin]
+ * to an edge, never wider than the screen less twice that.
+ */
+internal fun datePickerPosition(
+    anchorTop: Int,
+    anchorBottom: Int,
+    anchorRight: Int,
+    anchorCenter: Int?,
+    pickerWidth: Int,
+    pickerHeight: Int,
+    viewportWidth: Int,
+    viewportHeight: Int,
+    margin: Int = 8,
+    gap: Int = 8,
+): DatePickerPosition {
+    val width = min(pickerWidth, max(0, viewportWidth - margin * 2))
+    val maxLeft = max(margin, viewportWidth - margin - width)
+    val desiredLeft = if (anchorCenter == null) anchorRight - width else anchorCenter - width / 2
+    val left = min(maxLeft, max(margin, desiredLeft))
+    val maxHeight = min(pickerHeight, max(0, viewportHeight - margin * 2))
+    var top = anchorBottom + gap
+    if (top + maxHeight > viewportHeight - margin) {
+        val above = anchorTop - maxHeight - gap
+        top = if (above >= margin) above else max(margin, viewportHeight - margin - maxHeight)
+    }
+    return DatePickerPosition(left, top, width, maxHeight)
+}
+
+/**
+ * Places the picker as the web does for an anchor that lives in a popup —
+ * [windowOffset] is where that popup was placed from the top-left of the
+ * screen's window, in pixels ([LocalPopupWindowOffset]). [anchor] is read
+ * when the picker is placed: the anchor's bounds in that popup, or null
+ * before it is laid out.
+ *
+ * What it returns is from the top-left of the screen's window, not of the
+ * popup: a popup opened from inside a popup is attached to the application's
+ * window (its token is the view's application window token), and is placed
+ * like its parent was.
+ */
+internal class DatePickerPositionProvider(
+    private val windowOffset: () -> IntOffset,
+    private val anchor: () -> IntRect?,
+    private val density: Density,
+) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val row = anchor() ?: return IntOffset.Zero
+        val offset = windowOffset()
+        val margin = with(density) { 8.dp.roundToPx() }
+        val position = datePickerPosition(
+            anchorTop = row.top + offset.y,
+            anchorBottom = row.bottom + offset.y,
+            anchorRight = row.right + offset.x,
+            anchorCenter = windowSize.width / 2,
+            pickerWidth = popupContentSize.width,
+            pickerHeight = popupContentSize.height,
+            viewportWidth = windowSize.width,
+            viewportHeight = windowSize.height,
+            margin = margin,
+            gap = margin,
+        )
+        return IntOffset(position.left, position.top)
+    }
+}
+
+/**
+ * The panel in a popup of its own, over the popup it is composed in, which
+ * was placed at [windowOffset]: 8px under the anchor [anchor] (see
+ * [DatePickerPositionProvider]), in front of what is under it and leaving it
+ * there.
+ *
+ * The range is picked inside: the first day is the start and the list is
+ * told that whatever range it had is gone ([onRangeChanged] with a null
+ * end), the second is the end and the list is told ([onRangeChanged] with
+ * both) — that is when the caller closes the picker; "Clear" empties it
+ * ([onRangeChanged] with no start) and the picker stays. [today] is today's
+ * epoch day: it is marked, and the month opened on when there is no start.
+ *
+ * A touch outside closes everything that is open ([onDismissRequest]): the
+ * popup takes touches from the whole screen, as the web's does. It takes no
+ * focus of its own, so the popup under it keeps it and back reaches that one
+ * — which closes the picker with it. (The web's Escape would close the
+ * picker alone; on Android a back that now closes one layer and now two
+ * would be the worse half of that.)
+ */
+@Composable
+fun HapiDateRangePickerPopup(
+    windowOffset: () -> IntOffset,
+    anchor: () -> IntRect?,
+    currentStart: Long?,
+    currentEnd: Long?,
+    activityEpochDays: Set<Long>,
+    onRangeChanged: (startEpochDay: Long?, endEpochDay: Long?) -> Unit,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    today: Long = LocalDate.now(ZoneId.systemDefault()).toEpochDay(),
+) {
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val screenWidth = with(density) { view.resources.displayMetrics.widthPixels }
+    val screenHeight = with(density) { view.resources.displayMetrics.heightPixels }
+    val margin = with(density) { 8.dp.roundToPx() }
+    val selection = remember { DateRangeSelection(currentStart, currentEnd) }
+    Popup(
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(focusable = false),
+        popupPositionProvider = remember(windowOffset, anchor, density) { DatePickerPositionProvider(windowOffset, anchor, density) },
+    ) {
+        HapiDateRangePickerPanel(
+            start = selection.start,
+            end = selection.end,
+            activityEpochDays = activityEpochDays,
+            today = today,
+            onPick = { day ->
+                if (selection.pick(day)) onRangeChanged(selection.start, selection.end) else onRangeChanged(selection.start, null)
+            },
+            onClear = {
+                selection.clear()
+                onRangeChanged(null, null)
+            },
+            modifier = modifier.widthIn(max = with(density) { (screenWidth - margin * 2).toDp() }),
+            // `max-h-[calc(100dvh-1rem)]`: what is left of the screen inside the margins.
+            maxHeight = with(density) { (screenHeight - margin * 2).toDp() },
+        )
+    }
+}

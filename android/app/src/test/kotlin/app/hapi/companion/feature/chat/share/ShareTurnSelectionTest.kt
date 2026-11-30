@@ -142,14 +142,15 @@ class ShareTurnSelectionTest {
 
     // -------------------------------------------------------- anchoring --
 
-    @Test fun onlyContentBlocksCanAnchorAShare() {
+    @Test fun everyRowButAnEventCanAnchorAShare() {
         assertTrue(ShareTurnSelection.canAnchorShareTurn(user("u1")))
         assertTrue(ShareTurnSelection.canAnchorShareTurn(agent("a1")))
         assertTrue(ShareTurnSelection.canAnchorShareTurn(cliOutput("c1", "x", "user")))
         assertTrue(ShareTurnSelection.canAnchorShareTurn(generatedImage("g1")))
         assertTrue(ShareTurnSelection.canAnchorShareTurn(review("rv1")))
-        assertFalse(ShareTurnSelection.canAnchorShareTurn(reasoning("r1")))
-        assertFalse(ShareTurnSelection.canAnchorShareTurn(toolCall("t1")))
+        // As on the web: every message's row, a thinking block and a lone tool card too.
+        assertTrue(ShareTurnSelection.canAnchorShareTurn(reasoning("r1")))
+        assertTrue(ShareTurnSelection.canAnchorShareTurn(toolCall("t1")))
         assertFalse(ShareTurnSelection.canAnchorShareTurn(event("e1")))
     }
 }

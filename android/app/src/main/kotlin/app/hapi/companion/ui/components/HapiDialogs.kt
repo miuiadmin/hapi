@@ -1,0 +1,191 @@
+package app.hapi.companion.ui.components
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.Alignment
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetState
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import app.hapi.companion.R
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
+
+/**
+ * The web client's dialogs and sheets, for the code that still draws with
+ * Material's.
+ *
+ * A web dialog (`components/ui/dialog.tsx`) is the dialog surface
+ * (`--app-dialog-bg`) as wide as the screen less 14px at either side (384px
+ * on a 412px phone; 512px at most), with 12px corners and a deep shadow, 16px of padding inside; a
+ * round 32px close button with a 16px cross in its top right corner, 12px
+ * in; its title at 16/24 semibold centered on a phone (40px kept free at
+ * either side under the close button); its description at 14/20 in the hint
+ * color; and its buttons at the end of a row 16px below the rest, 8px apart.
+ * It is its own dialog rather than Material's because Material's padding
+ * (24px) cannot be changed.
+ */
+@Composable
+fun HapiAlertDialog(
+    onDismissRequest: () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    dismissButton: (@Composable () -> Unit)? = null,
+    icon: (@Composable () -> Unit)? = null,
+    title: (@Composable () -> Unit)? = null,
+    text: (@Composable () -> Unit)? = null,
+    showCloseButton: Boolean = true,
+    /** The whole last row, for a dialog whose buttons are not simply at its end (the rename dialog's). */
+    footer: (@Composable RowScope.() -> Unit)? = null,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val hint = MaterialTheme.hapi.hint
+    // `text-base font-semibold leading-none tracking-tight`, centered.
+    val titleStyle = MaterialTheme.typography.bodyLarge.copy(
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.4).sp,
+        textAlign = TextAlign.Center,
+    )
+    val bodyStyle = MaterialTheme.typography.bodyMedium
+    Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            modifier = modifier.fillMaxWidth().padding(horizontal = 14.dp).widthIn(max = 512.dp).testTag("hapi-dialog"),
+            shape = RoundedCornerShape(12.dp),
+            color = tokens.dialogBg,
+            contentColor = tokens.fg,
+            shadowElevation = 24.dp,
+        ) {
+            Box {
+                Column(Modifier.padding(16.dp)) {
+                    if (icon != null) {
+                        Box(Modifier.align(Alignment.CenterHorizontally).padding(bottom = 16.dp), contentAlignment = Alignment.Center) {
+                            CompositionLocalProvider(LocalContentColor provides tokens.fg) { icon() }
+                        }
+                    }
+                    if (title != null) {
+                        // `min-h-6 px-10 text-center`: the title keeps clear of the close button.
+                        Box(Modifier.fillMaxWidth().heightIn(min = 24.dp).padding(horizontal = 40.dp), contentAlignment = Alignment.TopCenter) {
+                            CompositionLocalProvider(LocalTextStyle provides titleStyle, LocalContentColor provides tokens.fg) { title() }
+                        }
+                    }
+                    // `space-y-1.5` between a header's title and its description.
+                    if (text != null) {
+                        Box(Modifier.padding(top = if (title != null) 6.dp else 0.dp)) {
+                            CompositionLocalProvider(LocalTextStyle provides bodyStyle, LocalContentColor provides hint) { text() }
+                        }
+                    }
+                    // The footer: `mt-4 flex gap-2 justify-end`.
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (footer != null) footer() else {
+                            dismissButton?.invoke()
+                            confirmButton()
+                        }
+                    }
+                }
+                if (showCloseButton) {
+                    val closeLabel = stringResource(R.string.dialog_close)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(12.dp)
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button, onClick = onDismissRequest)
+                            .semantics(mergeDescendants = true) { contentDescription = closeLabel }
+                            .testTag("hapi-dialog-close"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(imageVector = HapiIcons.X, contentDescription = null, tint = hint, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** A dialog's way out — the web's secondary button: "Cancel", "Close". */
+@Composable
+fun HapiDialogDismissButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+    HapiButton(label = label, onClick = onClick, modifier = modifier, enabled = enabled, variant = HapiButtonVariant.Secondary)
+}
+
+/**
+ * A dialog's main action: filled ("Save", "Create"), red when it destroys
+ * ("Delete", "Remove") — or the secondary look, which the web's plain confirm
+ * dialogs give it.
+ */
+@Composable
+fun HapiDialogConfirmButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    variant: HapiButtonVariant = HapiButtonVariant.Filled,
+    leading: (@Composable () -> Unit)? = null,
+) {
+    HapiButton(label = label, onClick = onClick, modifier = modifier, enabled = enabled, variant = variant, leading = leading)
+}
+
+/**
+ * [ModalBottomSheet] on the dialog surface. The web's sheets were not
+ * measured yet; the surface is the dialog token and the top radius an
+ * estimate.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HapiBottomSheet(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    sheetState: SheetState = rememberModalBottomSheetState(),
+    tonalElevation: Dp = 0.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        containerColor = tokens.dialogBg,
+        contentColor = tokens.fg,
+        tonalElevation = tonalElevation,
+        content = content,
+    )
+}

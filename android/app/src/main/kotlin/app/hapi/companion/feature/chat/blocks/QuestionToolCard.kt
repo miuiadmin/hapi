@@ -19,14 +19,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -54,7 +46,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -65,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInspection
 import app.hapi.companion.feature.chat.LocalChatInteractions
@@ -75,6 +67,7 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolPermission
+import app.hapi.protocol.chat.isRequestUserInputToolName
 import app.hapi.protocol.wire.HapiJson
 
 /**
@@ -92,8 +85,9 @@ internal fun QuestionToolCard(block: ToolCallBlock, modifier: Modifier = Modifie
     val override = permission?.let { interactions?.permissionOverrides?.get(it.id) }
     val state = QuestionCardState.of(tool, details, override)
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(20.dp),
+        // The tool card's own surface (web `--app-tool-card-bg`, `rounded-[20px]`).
+        color = MaterialTheme.hapi.cardSurface,
         modifier = modifier.fillMaxWidth(),
     ) {
         if ((state == QuestionCardState.Answering || state == QuestionCardState.Submitting) && permission != null) {
@@ -106,71 +100,82 @@ internal fun QuestionToolCard(block: ToolCallBlock, modifier: Modifier = Modifie
                 onSubmit = { action -> interactions?.resolvePermission?.invoke(permission.id, action) },
             )
         } else {
-            QuestionSummary(details, state, onClick = { inspection?.openTool(block.id) })
+            QuestionSummary(tool, details, state, onClick = { inspection?.openTool(block.id) })
         }
     }
 }
 
+/**
+ * A settled question (and one being answered on another screen): the web's
+ * tool card header — the question's own header for a title (`questionToolPresentation`),
+ * the question itself under it once the card is closed — over the answers.
+ */
 @Composable
-private fun QuestionSummary(details: QuestionToolDetails, state: QuestionCardState, onClick: () -> Unit) {
+private fun QuestionSummary(tool: ChatToolCall, details: QuestionToolDetails, state: QuestionCardState, onClick: () -> Unit) {
     val otherLabel = stringResource(R.string.chat_perm_none_of_the_above)
     val emptyLabel = stringResource(R.string.chat_empty_snippet)
-    Column(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 48.dp).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            val (icon, tint) = when (state) {
-                QuestionCardState.Answered -> Icons.Filled.CheckCircle to MaterialTheme.colorScheme.primary
-                QuestionCardState.Handled -> Icons.Filled.CheckCircle to MaterialTheme.hapi.hint
-                QuestionCardState.Skipped, QuestionCardState.Canceled -> Icons.Filled.Close to MaterialTheme.hapi.hint
-                QuestionCardState.Failed -> Icons.Filled.Warning to MaterialTheme.colorScheme.error
-                else -> null to MaterialTheme.hapi.hint
-            }
-            if (icon != null) {
-                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-            } else {
-                Icon(painterResource(R.drawable.ic_help_outline), contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-            }
-            Text(
-                text = stringResource(state.titleRes()),
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.padding(start = 8.dp).weight(1f),
-            )
-            Icon(
-                Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
-                tint = MaterialTheme.hapi.hint, modifier = Modifier.size(18.dp),
-            )
+    // While the answer form is open the card body shows the question text, so
+    // the header does not repeat it (web `questionToolPresentation`, whose
+    // "pending" is a permission awaiting a decision). A question whose turn is
+    // still pending with no form to fill in reads its text under the header.
+    val awaiting = state == QuestionCardState.Answering || state == QuestionCardState.Submitting
+    val first = details.questions.firstOrNull()
+    val count = details.questions.size
+    val question = first?.question?.trim().orEmpty()
+    val header = first?.header?.trim().orEmpty()
+    // Codex's `request_user_input` names a settled card by its question when
+    // the request carries no header (web: "otherwise always read 'Question'
+    // and hide the question text").
+    val requestInput = isRequestUserInputToolName(toolPresentationName(tool.name))
+    val title = when {
+        count > 1 -> stringResource(R.string.tool_questions, count)
+        awaiting && requestInput -> stringResource(R.string.tool_question)
+        header.isNotEmpty() -> header
+        requestInput && question.isNotEmpty() -> question.take(120)
+        else -> stringResource(R.string.tool_question)
+    }
+    // web `ToolCard.tsx`: `presentation.subtitle ?? tool.description`.
+    val subtitle = when {
+        awaiting -> null
+        count > 1 && question.isNotEmpty() -> stringResource(R.string.tool_questions_more, question.take(100), count - 1)
+        question.isNotEmpty() -> question.take(120)
+        else -> null
+    } ?: tool.description?.trim()?.takeIf { it.isNotEmpty() }
+
+    Column(Modifier.fillMaxWidth()) {
+        ToolSummaryLayout(
+            icon = HapiIcons.ToolQuestion,
+            title = title,
+            subtitle = subtitle,
+            onClick = onClick,
+        ) {
+            ToolTiming(tool)
+            ToolStatusIndicator(tool.state)
         }
-        details.questions.forEach { question ->
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                val title = question.header ?: question.question
-                if (title.isNotEmpty()) {
-                    Text(
-                        title, style = HapiTypography.caption, color = MaterialTheme.hapi.hint,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                questionAnswerSummary(question, otherLabel, emptyLabel)?.let { answer ->
-                    Text(
-                        answer, style = MaterialTheme.typography.bodyMedium,
-                        maxLines = if (details.questions.size == 1) 2 else 1, overflow = TextOverflow.Ellipsis,
-                    )
+        // The answers; a question's own line only when there are several.
+        Column(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            details.questions.forEach { q ->
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (count > 1) {
+                        (q.header ?: q.question).takeIf { it.isNotEmpty() }?.let {
+                            Text(it, style = HapiTypography.caption, color = MaterialTheme.hapi.hint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    questionAnswerSummary(q, otherLabel, emptyLabel)?.let { answer ->
+                        Text(
+                            answer, style = MaterialTheme.typography.bodyMedium,
+                            maxLines = if (count == 1) 2 else 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-private fun QuestionCardState.titleRes(): Int = when (this) {
-    QuestionCardState.Answered -> R.string.chat_question_answered
-    QuestionCardState.Handled -> R.string.chat_question_handled
-    QuestionCardState.Skipped -> R.string.chat_question_skipped
-    QuestionCardState.Canceled -> R.string.chat_question_canceled
-    QuestionCardState.Failed -> R.string.chat_question_failed
-    QuestionCardState.Submitting -> R.string.chat_question_submitting
-    QuestionCardState.Waiting, QuestionCardState.Answering -> R.string.chat_question_awaiting
-}
 
 /**
  * One question per page: options as selectable rows, an optional collapsed
@@ -281,7 +286,8 @@ internal fun QuestionAnswerFormView(
                     modifier = Modifier.testTag("question-previous"),
                 ) {
                     Icon(
-                        Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        imageVector = HapiIcons.ArrowLeft,
+                        modifier = Modifier.size(18.dp),
                         contentDescription = stringResource(R.string.chat_question_previous),
                         tint = MaterialTheme.colorScheme.primary,
                     )
@@ -303,7 +309,7 @@ internal fun QuestionAnswerFormView(
                     modifier = Modifier.testTag("question-$index-expand-text"),
                 ) {
                     Icon(
-                        if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.Add,
+                        imageVector = if (expanded) HapiIcons.Minus else HapiIcons.Plus,
                         contentDescription = null, modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(4.dp))
@@ -358,7 +364,7 @@ internal fun QuestionAnswerFormView(
 private fun FormHeader(header: String?, index: Int, count: Int, openDetails: (() -> Unit)?, requestId: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(
-            painterResource(R.drawable.ic_help_outline), contentDescription = null,
+            imageVector = HapiIcons.ToolQuestion, contentDescription = null,
             tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp),
         )
         Text(

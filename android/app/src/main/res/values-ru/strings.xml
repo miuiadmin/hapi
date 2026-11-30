@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">HAPI</string>
 
     <!-- Markdown / code / diff rendering (B-M2d1) -->
@@ -123,6 +123,8 @@
 
     <!-- Settings scaffold (B-M4e) -->
     <string name="settings_title">Настройки</string>
+    <!-- The web's `settings.hub.description`: the line a phone's settings index opens with. -->
+    <string name="settings_hub_description">Выберите категорию, чтобы настроить HAPI под свой рабочий процесс.</string>
     <string name="settings_category_general">Основные</string>
     <string name="settings_category_general_summary">Внешний вид, язык и о приложении</string>
     <string name="settings_category_display">Отображение</string>
@@ -139,17 +141,19 @@
     <string name="settings_display_status_mode">Режим статуса</string>
     <string name="settings_display_status_standard">Стандартный</string>
     <string name="settings_display_status_detailed">Подробный</string>
-    <string name="settings_section_header_metadata">Метаданные сессии</string>
-    <string name="settings_display_meta_show_labels">Подписи метаданных</string>
+    <string name="settings_section_header_metadata">Шапка сессии</string>
+    <string name="settings_section_header_metadata_description">Выберите, какие детали показывать под названием сессии. На мобильных показывается агент плюс самая приоритетная доступная деталь.</string>
+    <string name="settings_display_meta_show_labels">Показывать подписи полей</string>
     <string name="settings_display_meta_agent">Агент</string>
+    <string name="settings_display_meta_project">Проект</string>
     <string name="settings_display_meta_machine">Машина</string>
-    <string name="settings_display_meta_last_active">Последняя активность</string>
+    <string name="settings_display_meta_last_active">Время активности</string>
     <string name="settings_display_meta_model">Модель</string>
-    <string name="settings_display_meta_reasoning">Рассуждения</string>
+    <string name="settings_display_meta_reasoning">Уровень рассуждений</string>
     <string name="settings_display_meta_fast_mode">Быстрый режим</string>
-    <string name="settings_display_meta_created_at">Создано</string>
-    <string name="settings_display_meta_updated_at">Обновлено</string>
-    <string name="settings_display_meta_worktree">Worktree</string>
+    <string name="settings_display_meta_created_at">Время создания</string>
+    <string name="settings_display_meta_updated_at">Время обновления</string>
+    <string name="settings_display_meta_worktree">Ветка рабочего дерева</string>
     <string name="settings_section_display_typography">Типографика</string>
     <string name="settings_display_font_scale">Масштаб шрифта</string>
     <string name="settings_category_chat">Чат</string>
@@ -250,6 +254,13 @@
     <string name="quota_error">Квота недоступна</string>
     <string name="quota_older_hub">Обновите хаб, чтобы увидеть квоты аккаунтов CLI.</string>
     <string name="quota_stale">Не удалось обновить квоты. Показаны ранее полученные данные.</string>
+    <!-- The web's `settings.usage.*` / `settings.usage.quotas.*`: the lines its usage page shows. -->
+    <string name="settings_usage_range_label">Период</string>
+    <string name="settings_usage_loading">Загрузка расхода токенов…</string>
+    <string name="settings_usage_error">Не удалось загрузить расход токенов</string>
+    <string name="quota_refresh">Обновить квоты</string>
+    <string name="quota_refreshing">Обновление…</string>
+    <string name="quota_loading">Загрузка квот аккаунтов CLI…</string>
     <string name="settings_usage_range_7d">7 дней</string>
     <string name="settings_usage_range_30d">30 дней</string>
     <string name="settings_usage_range_all">За всё время</string>
@@ -266,7 +277,7 @@
     <string name="settings_usage_tooltip_empty">0 токенов</string>
     <string name="settings_usage_by_agent">По агентам</string>
     <string name="settings_usage_by_model">По моделям</string>
-    <string name="settings_usage_bucket_details">Запросы: %1$d · вход %2$s · выход %3$s</string>
+    <string name="settings_usage_bucket_details">Запросы: %1$s · вход %2$s · выход %3$s</string>
     <string name="settings_usage_sessions">Сессий с использованием: %1$d</string>
     <string name="settings_usage_empty">За этот период использование не зафиксировано.</string>
 
@@ -282,6 +293,8 @@
     <string name="settings_storage_path">Путь</string>
     <string name="settings_storage_refresh">Обновить</string>
     <string name="settings_storage_refreshing">Обновление…</string>
+    <string name="settings_storage_loading">Загрузка использования хранилища…</string>
+    <string name="settings_storage_error">Не удалось загрузить использование хранилища</string>
 
     <!-- Push notifications (B-M4a) -->
     <string name="channel_permission_requests">Запросы разрешений</string>
@@ -317,14 +330,12 @@
     <string name="sessions_filter_all">Все</string>
     <string name="sessions_filter_unknown_machine">Неизвестная машина</string>
     <string name="sessions_offline_banner">Офлайн — показаны кешированные сессии</string>
-    <string name="sessions_section_recent">Недавние</string>
     <string name="sessions_status_connecting">Подключение…</string>
     <string name="sessions_status_reconnecting">Переподключение…</string>
     <string name="sessions_status_paused">Приостановлено</string>
     <string name="sessions_offline_updated">Офлайн · обновлено %1$s</string>
     <string name="sessions_offline_retry">Повторить</string>
     <string name="sessions_action_mark_read">Отметить как прочитанное</string>
-    <string name="sessions_unread">Не прочитано</string>
     <string name="sessions_presence_connected">Подключено</string>
     <string name="sessions_presence_running">Выполняется</string>
     <string name="sessions_presence_background">Выполняются фоновые задачи</string>
@@ -338,33 +349,51 @@
     <string name="sessions_view_status_active">Только активные</string>
     <string name="sessions_view_status_archived">Только архивные</string>
     <string name="sessions_view_unread_only">Только непрочитанные</string>
+    <string name="sessions_view_date">Дата обновления</string>
+    <string name="sessions_machine_filter_label">Фильтр сессий по машине</string>
+    <string name="sessions_view_reset">Сбросить</string>
     <string name="sessions_filter_empty_title">Нет подходящих сессий</string>
     <string name="sessions_filter_empty_hint">Измените или сбросьте фильтры, чтобы увидеть больше сессий.</string>
-    <string name="sessions_job_left">осталось %1$s</string>
-    <string name="sessions_job_no_heartbeat">нет heartbeat %1$s</string>
+    <string name="sessions_job_left">осталось</string>
+    <string name="sessions_job_no_heartbeat">нет heartbeat</string>
+    <!-- The web list's row, fold and in-progress section (`SessionRowSummary`, `SessionList.tsx`). -->
+    <string name="sessions_section_in_progress">В работе</string>
+    <string name="sessions_bucket_jobs">Задачи</string>
+    <string name="sessions_group_show_more">Развернуть %1$d</string>
+    <string name="sessions_group_show_fewer">Свернуть %1$d</string>
+    <string name="sessions_time_just_now">только что</string>
+    <string name="sessions_time_minutes_ago">%1$d мин назад</string>
+    <string name="sessions_time_hours_ago">%1$d ч назад</string>
+    <string name="sessions_time_days_ago">%1$d дн назад</string>
+    <string name="sessions_time_imported_just_now">только что импортировано из Codex</string>
+    <string name="sessions_time_imported_minutes_ago">импортировано из Codex %1$d мин назад</string>
+    <string name="sessions_time_imported_hours_ago">импортировано из Codex %1$d ч назад</string>
+    <string name="sessions_time_imported_days_ago">импортировано из Codex %1$d дн назад</string>
+    <string name="sessions_item_new_activity">Новая активность</string>
+    <string name="sessions_item_permission">Требуется подтверждение</string>
+    <string name="sessions_item_needs_input">Ожидает ответа</string>
+    <string name="sessions_item_model_error">Model error — click to view</string>
+    <string name="sessions_job_stale">устарела</string>
+    <string name="sessions_job_running">выполняется</string>
+    <string name="sessions_item_scheduled_one">Ожидает отложенное сообщение</string>
+    <string name="sessions_item_scheduled_many">Ожидает отложенных сообщений: %1$d</string>
+    <string name="sessions_item_tasks_one">1 задача</string>
+    <string name="sessions_item_tasks_many">Задач: %1$d</string>
     <string name="sessions_error_mark_read">Не удалось отметить как прочитанное</string>
     <string name="sessions_search_hint">Поиск сессий</string>
     <string name="sessions_search_open">Поиск сессий</string>
     <string name="sessions_search_close">Закрыть поиск</string>
     <string name="sessions_search_no_results">Нет сессий, подходящих под запрос «%1$s»</string>
     <string name="sessions_search_no_results_hint">Попробуйте другой запрос или очистите поиск.</string>
-    <string name="sessions_grouped_layout">Группировать по каталогам</string>
     <string name="sessions_group_expand">Развернуть группу</string>
     <string name="sessions_group_collapse">Свернуть группу</string>
-    <string name="sessions_unread_filter">Только непрочитанные</string>
     <string name="sessions_unread_empty_title">Непрочитанных сессий нет</string>
     <string name="sessions_unread_empty_hint">Вы всё прочитали. Сессии появляются здесь, когда приходит новая активность.</string>
-    <string name="sessions_active_filter">Только активные</string>
-    <string name="sessions_pin_in_progress">В работе</string>
     <string name="sessions_active_empty_title">Активных сессий нет</string>
     <string name="sessions_active_empty_hint">Здесь появляются сессии, подключённые к раннеру.</string>
-    <string name="sessions_section_running">Выполняется</string>
-    <string name="sessions_section_pending">Ожидает</string>
-    <string name="sessions_section_active">Активна</string>
-    <string name="sessions_section_idle">Простаивает (только keepalive)</string>
-    <string name="sessions_mark_all_read">Отметить все прочитанными (%1$d)</string>
+    <string name="sessions_mark_all_read">Отметить все как прочитанные (%1$d)</string>
     <string name="sessions_mark_all_read_title">Отметить все как прочитанные?</string>
-    <string name="sessions_mark_all_read_description">Это отметит %1$d непрочитанных сессий как прочитанные на этом устройстве.</string>
+    <string name="sessions_mark_all_read_description">Будут отмечены как прочитанные %1$d непрочитанных сессий на всех ваших устройствах.</string>
     <string name="sessions_mark_all_read_confirm">Подтвердить</string>
     <string name="sessions_empty_loading_title">Загрузка сессий…</string>
     <string name="sessions_empty_offline_title">Хаб недоступен</string>
@@ -372,13 +401,13 @@
     <string name="sessions_empty_loading_hint">Получение списка сессий с хаба.</string>
     <string name="sessions_empty_offline_hint">Потяните, чтобы повторить, когда вернётесь онлайн.</string>
     <string name="sessions_empty_hint">Запустите агента через CLI hapi, и он появится здесь.</string>
-    <string name="sessions_badge_needs_input">нужен ввод</string>
-    <string name="sessions_badge_approve">одобрить %1$s</string>
     <string name="sessions_badge_pending">ожидает</string>
     <string name="sessions_action_unpin">Открепить</string>
     <string name="sessions_action_pin_project">Закрепить за проектом</string>
     <string name="sessions_action_pin_global">Закрепить глобально</string>
     <string name="sessions_action_rename">Переименовать</string>
+    <string name="session_more_actions">Дополнительные действия</string>
+    <string name="dialog_close">Закрыть</string>
     <string name="sessions_action_mark_unread">Отметить непрочитанной</string>
     <string name="sessions_action_reopen">Открыть заново</string>
     <string name="sessions_action_archive">Архивировать</string>
@@ -409,13 +438,18 @@
         <item quantity="other">Будут также удалены %1$d заметки.</item>
     </plurals>
     <string name="sessions_cancel">Отмена</string>
-    <string name="sessions_age_now">сейчас</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
     <string name="chat_back">Назад</string>
     <string name="chat_open_files">Файлы сессии</string>
     <string name="chat_open_scratchlist">Заметки</string>
-    <string name="chat_open_settings">Настройки сессии</string>
+    <string name="chat_open_settings">Настройки</string>
+    <string name="chat_header_item_project">"проект: "</string>
+    <string name="chat_header_item_machine">"машина: "</string>
+    <string name="chat_header_item_model">"модель: "</string>
+    <string name="chat_header_item_worktree">"рабочее дерево: "</string>
+    <string name="chat_header_item_created_at">"Создана: "</string>
+    <string name="chat_header_item_updated_at">"Обновлена: "</string>
     <string name="chat_session_actions">Действия с сессией</string>
     <string name="chat_scratchlist_badge">Заметки</string>
     <string name="chat_retry">Повторить</string>
@@ -517,15 +551,15 @@
     <string name="chat_recording">Запись… %1$s</string>
     <string name="chat_cancel">Отмена</string>
     <string name="chat_park_draft">Отложить черновик в заметки</string>
-    <string name="chat_composer_add_attachment">Добавить вложение</string>
+    <string name="chat_composer_add_attachment">Прикрепить файл</string>
     <string name="chat_composer_mic">Начать диктовку</string>
     <string name="chat_composer_stop_recording">Остановить запись</string>
     <string name="chat_composer_send">Отправить</string>
     <string name="chat_composer_send_to_scratchlist">Отправить в заметки</string>
-    <string name="chat_composer_scratchlist_toggle">Заметки — откладывать записи и черновики</string>
+    <string name="chat_composer_scratchlist_toggle">Панель блокнота</string>
     <string name="chat_scratchlist_held_label">отложено — не отправлено</string>
     <string name="chat_scratchlist_mode_hint">Отправка добавит текст в заметки, а не в чат. Нажмите значок заметки ещё раз, чтобы выйти.</string>
-    <string name="chat_composer_abort">Остановить текущий ход</string>
+    <string name="chat_composer_abort">Прервать</string>
     <string name="chat_mention_suggestions">Предложения упоминаний</string>
     <string name="chat_send_steer">Отправить и вклиниться в текущий ход</string>
     <string name="chat_schedule_send">Отложенная отправка</string>
@@ -587,51 +621,70 @@
     <string name="chat_tool_status_done">Готово</string>
     <string name="chat_tool_status_running">Выполняется</string>
     <plurals name="chat_group_reads">
-        <item quantity="one">%1$d чтение</item>
-        <item quantity="few">%1$d чтения</item>
-        <item quantity="many">%1$d чтений</item>
-        <item quantity="other">%1$d чтения</item>
+        <item quantity="one">Чтение %1$d</item>
+        <item quantity="few">Чтение %1$d</item>
+        <item quantity="many">Чтение %1$d</item>
+        <item quantity="other">Чтение %1$d</item>
     </plurals>
     <plurals name="chat_group_searches">
-        <item quantity="one">%1$d поиск</item>
-        <item quantity="few">%1$d поиска</item>
-        <item quantity="many">%1$d поисков</item>
-        <item quantity="other">%1$d поиска</item>
+        <item quantity="one">Поиск %1$d</item>
+        <item quantity="few">Поиск %1$d</item>
+        <item quantity="many">Поиск %1$d</item>
+        <item quantity="other">Поиск %1$d</item>
     </plurals>
     <plurals name="chat_group_commands">
-        <item quantity="one">%1$d команда</item>
-        <item quantity="few">%1$d команды</item>
-        <item quantity="many">%1$d команд</item>
-        <item quantity="other">%1$d команды</item>
+        <item quantity="one">Выполнение %1$d</item>
+        <item quantity="few">Выполнение %1$d</item>
+        <item quantity="many">Выполнение %1$d</item>
+        <item quantity="other">Выполнение %1$d</item>
     </plurals>
     <plurals name="chat_group_edits">
-        <item quantity="one">Правки: %1$d</item>
-        <item quantity="few">Правки: %1$d</item>
-        <item quantity="many">Правки: %1$d</item>
-        <item quantity="other">Правки: %1$d</item>
+        <item quantity="one">Правка %1$d</item>
+        <item quantity="few">Правка %1$d</item>
+        <item quantity="many">Правка %1$d</item>
+        <item quantity="other">Правка %1$d</item>
     </plurals>
     <plurals name="chat_group_web_requests">
-        <item quantity="one">Веб-запросы: %1$d</item>
-        <item quantity="few">Веб-запросы: %1$d</item>
-        <item quantity="many">Веб-запросы: %1$d</item>
-        <item quantity="other">Веб-запросы: %1$d</item>
+        <item quantity="one">Веб %1$d</item>
+        <item quantity="few">Веб %1$d</item>
+        <item quantity="many">Веб %1$d</item>
+        <item quantity="other">Веб %1$d</item>
     </plurals>
     <plurals name="chat_group_other_tools">
-        <item quantity="one">Другие инструменты: %1$d</item>
-        <item quantity="few">Другие инструменты: %1$d</item>
-        <item quantity="many">Другие инструменты: %1$d</item>
-        <item quantity="other">Другие инструменты: %1$d</item>
-    </plurals>
-    <plurals name="chat_group_failed">
-        <item quantity="one">Сбойные инструменты: %1$d</item>
-        <item quantity="few">Сбойные инструменты: %1$d</item>
-        <item quantity="many">Сбойные инструменты: %1$d</item>
-        <item quantity="other">Сбойные инструменты: %1$d</item>
+        <item quantity="one">Инструмент %1$d</item>
+        <item quantity="few">Инструмент %1$d</item>
+        <item quantity="many">Инструмент %1$d</item>
+        <item quantity="other">Инструмент %1$d</item>
     </plurals>
     <string name="chat_agent_steps_one">1 шаг агента</string>
     <string name="chat_agent_steps_many">Шаги агента: %1$d</string>
-    <string name="chat_group_tools_one">1 инструмент</string>
     <string name="chat_group_tools_many">Инструменты: %1$d</string>
+    <string name="chat_group_title">Активность инструментов</string>
+    <string name="chat_group_inspect_files">Проверить файлы проекта</string>
+    <string name="chat_group_search_content">Найти в содержимом проекта</string>
+    <string name="chat_group_run_commands">Выполнить команды проекта</string>
+    <string name="chat_group_edit_files">Изменить файлы проекта</string>
+    <string name="chat_group_open_web">Просмотреть веб-содержимое</string>
+    <string name="chat_group_generic_command">Выполнить команду</string>
+    <string name="chat_group_generic_tool">Использовать инструмент</string>
+    <string name="chat_group_inspect_target">Проверить %1$s</string>
+    <string name="chat_group_edit_target">Изменить %1$s</string>
+    <string name="chat_group_search_target">Найти «%1$s»</string>
+    <string name="chat_group_run_target">Выполнить %1$s</string>
+    <string name="chat_group_exploring">Изучение</string>
+    <string name="chat_group_explored">Изучено</string>
+    <string name="chat_group_codex_read">Чтение</string>
+    <string name="chat_group_codex_list">Список</string>
+    <string name="chat_group_codex_search">Поиск</string>
+    <string name="chat_group_codex_search_in">%1$s в %2$s</string>
+    <string name="chat_group_mobile_tool_count">Actions %1$d</string>
+    <string name="chat_group_badge_running" tools:ignore="PluralsCandidate">%1$d выполняется</string>
+    <string name="chat_group_badge_pending" tools:ignore="PluralsCandidate">%1$d в ожидании</string>
+    <string name="chat_group_badge_error" tools:ignore="PluralsCandidate">%1$d ошибка</string>
+    <string name="chat_group_badge_files" tools:ignore="PluralsCandidate">%1$d файлов</string>
+    <string name="chat_group_status_running">Выполняется</string>
+    <string name="chat_group_status_pending">Ожидание</string>
+    <string name="chat_group_status_error">Ошибка</string>
     <string name="chat_before">До</string>
     <string name="chat_after">После</string>
     <string name="chat_edit_n_of_m">Правка %1$d/%2$d</string>
@@ -640,8 +693,6 @@
     <string name="chat_result_waiting">Ожидание вывода…</string>
     <string name="chat_result_none">Нет вывода</string>
     <string name="chat_result_error">Результат · ошибка</string>
-    <string name="chat_reasoning_expanded">Рассуждения</string>
-    <string name="chat_reasoning_collapsed">Рассуждения…</string>
     <string name="chat_reasoning_state_expanded">Развёрнуто</string>
     <string name="chat_reasoning_state_collapsed">Свёрнуто</string>
     <string name="chat_not_delivered_retry">Не доставлено — нажмите, чтобы повторить</string>
@@ -649,9 +700,11 @@
     <string name="chat_steered_badge">Направлено</string>
     <string name="chat_steered_badge_hint">Направлено в активный ход</string>
     <string name="chat_send_error_session_inactive">Эта сессия заархивирована. Откройте её заново, чтобы отправить сообщение.</string>
-    <string name="chat_review_title">Ревью кода</string>
-    <string name="chat_review_findings_one">1 замечание</string>
-    <string name="chat_review_findings_many">Замечания: %1$d</string>
+    <string name="chat_review_title">Обзор Codex</string>
+    <string name="chat_review_findings_one">Находок: 1</string>
+    <string name="chat_review_findings_many">Находок: %1$d</string>
+    <string name="chat_review_confidence">Уверенность %1$s</string>
+    <string name="chat_review_location_missing">Нет местоположения</string>
 
     <!-- Permission footers (B-M3b) -->
     <string name="chat_perm_allow">Разрешить</string>
@@ -666,12 +719,6 @@
     <string name="chat_perm_none_of_the_above">Ничего из перечисленного</string>
     <string name="chat_perm_other_note_optional">При желании добавьте подробности в примечании.</string>
     <string name="chat_perm_open_signin_failed">Не удалось открыть страницу входа. Убедитесь, что браузер установлен, и попробуйте ещё раз.</string>
-    <string name="chat_question_awaiting">Ожидание ответа</string>
-    <string name="chat_question_answered">Отвечено</string>
-    <string name="chat_question_handled">Вопрос обработан</string>
-    <string name="chat_question_skipped">Вопрос пропущен</string>
-    <string name="chat_question_canceled">Вопрос отменён</string>
-    <string name="chat_question_failed">Вопрос не выполнен</string>
     <string name="chat_question_submitting">Отправка ответа…</string>
     <string name="chat_question_your_answer">Ваш ответ</string>
     <string name="chat_question_progress_a11y">Вопрос %1$d из %2$d</string>
@@ -693,62 +740,62 @@
     <string name="chat_link_no_app">Нет приложения, способного открыть эту ссылку</string>
 
     <!-- Tool card titles (ToolCardPresentation; web knownTools registry) -->
-    <string name="tool_terminal">Терминал</string>
+    <string name="tool_terminal">Terminal</string>
     <string name="tool_read_file">Чтение файла</string>
-    <string name="tool_read_notebook">Чтение блокнота</string>
-    <string name="tool_edit_file">Правка файла</string>
-    <string name="tool_edit_notebook">Правка блокнота</string>
-    <string name="tool_write_file">Запись файла</string>
-    <string name="tool_search_files">Поиск файлов</string>
-    <string name="tool_search_content">Поиск по содержимому</string>
-    <string name="tool_list_files">Список файлов</string>
-    <string name="tool_web_fetch">Веб-запрос</string>
-    <string name="tool_web_search">Веб-поиск</string>
-    <string name="tool_task">Задача</string>
-    <string name="tool_launch_agent">Запуск агента</string>
-    <string name="tool_agent_named">Агент: %1$s</string>
-    <string name="tool_agent">Агент</string>
+    <string name="tool_read_notebook">Read notebook</string>
+    <string name="tool_edit_file">Edit file</string>
+    <string name="tool_edit_notebook">Edit notebook</string>
+    <string name="tool_write_file">Write file</string>
+    <string name="tool_search_files">Search files</string>
+    <string name="tool_search_content">Search content</string>
+    <string name="tool_list_files">List files</string>
+    <string name="tool_web_fetch">Web fetch</string>
+    <string name="tool_web_search">Web search</string>
+    <string name="tool_task">Task</string>
+    <string name="tool_launch_agent">Launch Agent</string>
+    <string name="tool_agent_named">Agent: %1$s</string>
+    <string name="tool_agent">Agent</string>
     <string name="tool_spawn_agent">Запустить агента</string>
-    <string name="tool_resume_agent">Возобновить агента</string>
-    <string name="tool_wait_agent">Ждать агента</string>
-    <string name="tool_close_agent">Закрыть агента</string>
-    <string name="tool_interrupt_agent">Прервать агента</string>
-    <string name="tool_broadcast">Широковещание</string>
+    <string name="tool_resume_agent">Resume agent</string>
+    <string name="tool_wait_agent">Wait for agent</string>
+    <string name="tool_close_agent">Close agent</string>
+    <string name="tool_interrupt_agent">Interrupt agent</string>
+    <string name="tool_broadcast">Broadcast</string>
     <string name="tool_shutdown">Завершение: %1$s</string>
-    <string name="tool_shutdown_fallback_recipient">агент</string>
-    <string name="tool_shutdown_response">Ответ на завершение</string>
-    <string name="tool_message_named">Сообщение: %1$s</string>
-    <string name="tool_message_agent">Сообщение агенту</string>
-    <string name="tool_list_agents">Список агентов</string>
-    <string name="tool_team_named">Команда: %1$s</string>
-    <string name="tool_create_team">Создать команду</string>
-    <string name="tool_delete_team">Удалить команду</string>
+    <string name="tool_shutdown_fallback_recipient">agent</string>
+    <string name="tool_shutdown_response">Shutdown Response</string>
+    <string name="tool_message_named">Message: %1$s</string>
+    <string name="tool_message_agent">Send Message</string>
+    <string name="tool_list_agents">List agents</string>
+    <string name="tool_team_named">Team: %1$s</string>
+    <string name="tool_create_team">Create Team</string>
+    <string name="tool_delete_team">Delete Team</string>
     <string name="tool_todo_list">Список задач</string>
-    <string name="tool_plan">План</string>
-    <string name="tool_plan_proposal">Предложение плана</string>
+    <string name="tool_plan">Plan</string>
+    <string name="tool_plan_proposal">Plan proposal</string>
     <string name="chat_plan_implement">Реализовать план</string>
     <string name="chat_plan_continue">Продолжить планирование</string>
     <string name="tool_skill">Навык</string>
-    <string name="tool_skill_named">Навык: %1$s</string>
-    <string name="tool_reasoning">Рассуждения</string>
-    <string name="tool_permission_request">Запрос разрешения</string>
-    <string name="tool_permission_named">Разрешение: %1$s</string>
-    <string name="tool_apply_changes">Применить изменения</string>
-    <string name="tool_diff">Диф</string>
-    <string name="tool_task_log">Журнал %1$s</string>
-    <string name="tool_inspecting_task_log">Просмотр журнала задачи</string>
-    <string name="tool_background_task">Фоновая задача</string>
-    <string name="tool_error">Ошибка</string>
+    <string name="tool_skill_named">Skill: %1$s</string>
+    <string name="tool_reasoning">Reasoning</string>
+    <string name="tool_permission_request">Permission request</string>
+    <string name="tool_permission_named">Permission: %1$s</string>
+    <string name="tool_apply_changes">Apply changes</string>
+    <string name="tool_diff">Diff</string>
+    <string name="tool_task_log">%1$s log</string>
+    <string name="tool_inspecting_task_log">Inspecting task log</string>
+    <string name="tool_background_task">Background task</string>
+    <string name="tool_error">Error</string>
     <string name="tool_run_shell">Запуск оболочки</string>
     <string name="tool_search">Поиск</string>
     <string name="tool_open_url">Открыть URL</string>
     <string name="tool_query">Запрос</string>
-    <string name="tool_question">Вопрос</string>
-    <string name="tool_questions">Вопросы: %1$d</string>
-    <string name="tool_questions_more">%1$s (+ещё %2$d)</string>
-    <string name="tool_write_lines">Строки: %1$d</string>
-    <string name="tool_write_chars">Символы: %1$d</string>
-    <string name="tool_edits_count">%1$s (правки: %2$d)</string>
+    <string name="tool_question">Question</string>
+    <string name="tool_questions">%1$d Questions</string>
+    <string name="tool_questions_more">%1$s (+%2$d more)</string>
+    <string name="tool_write_lines">%1$d lines</string>
+    <string name="tool_write_chars">%1$d chars</string>
+    <string name="tool_edits_count">%1$s (%2$d edits)</string>
 
     <!-- Files browser + viewer (B-M4c) -->
     <string name="files_back">Назад</string>
@@ -905,6 +952,20 @@
     <string name="chat_context_usage">ctx %1$s · осталось %2$d%%</string>
     <string name="chat_context_usage_no_window">ctx %1$s</string>
     <string name="chat_context_details">Сведения о контексте</string>
+    <string name="chat_status_online">онлайн</string>
+    <string name="chat_status_offline">офлайн</string>
+    <string name="chat_status_restoring">восстановление</string>
+    <string name="chat_status_approval_required">Требуется подтверждение</string>
+    <string name="chat_status_awaiting_answer">Ожидает ответа</string>
+    <string name="chat_status_pending_requests">Ожидают обработки: %1$d</string>
+    <plurals name="chat_status_background_tasks">
+        <item quantity="one">Выполняется %1$d фоновая задача</item>
+        <item quantity="few">Выполняется %1$d фоновые задачи</item>
+        <item quantity="many">Выполняется %1$d фоновых задач</item>
+        <item quantity="other">Выполняется %1$d фоновых задач</item>
+    </plurals>
+    <string name="chat_status_context_usage">ctx %1$s / %2$s</string>
+    <string name="chat_config_permission_mode_label">%1$s: %2$s</string>
     <string name="chat_message_details">Сведения о сообщении</string>
     <string name="chat_message_details_close">Закрыть</string>
     <string name="chat_share_turn">Поделиться этим диалогом как изображением</string>
@@ -954,9 +1015,9 @@
     <string name="media_displayed_file">Показан файл</string>
     <string name="media_displayed_header">%1$s: %2$s</string>
     <string name="media_displayed_unavailable">%1$s недоступно. %2$s</string>
-    <string name="media_load_video">Загрузить видео</string>
-    <string name="media_load_audio">Загрузить аудио</string>
-    <string name="media_prepare_download">Подготовить загрузку</string>
+    <string name="media_load_video">Load video</string>
+    <string name="media_load_audio">Load audio</string>
+    <string name="media_prepare_download">Prepare download</string>
     <string name="media_load_failed">Не удалось загрузить медиафайл</string>
     <string name="media_playback_failed">Ошибка воспроизведения</string>
     <string name="media_open">Открыть</string>
@@ -968,21 +1029,15 @@
     <string name="chat_reconnecting_retry">Переподключение… Нажмите, чтобы повторить</string>
     <string name="sessions_filters">Сортировка и фильтр</string>
     <string name="sessions_filters_active">Фильтры применены</string>
-    <string name="sessions_filters_reset">Сбросить</string>
-    <string name="sessions_filter_section">Фильтр</string>
-    <string name="sessions_sort_section">Сортировка</string>
-    <string name="sessions_filters_done">Готово</string>
-    <string name="sessions_filter_machines">Машины</string>
-    <string name="sessions_filter_dates">Даты активности</string>
-    <string name="sessions_filter_any_date">Любая дата</string>
-    <string name="sessions_filter_clear_dates">Сбросить фильтр по дате</string>
     <string name="sessions_machine_fallback">Машина · %1$s</string>
-    <string name="sessions_time_filter_apply">Применить</string>
     <string name="sessions_time_filter_clear">Очистить</string>
-    <string name="sessions_time_filter_summary">%1$s – %2$s</string>
+    <string name="sessions_time_filter_pick_start">Выбрать дату начала</string>
+    <string name="sessions_time_filter_pick_end">Выбрать дату окончания</string>
+    <string name="sessions_time_filter_previous_month">Предыдущий месяц</string>
+    <string name="sessions_time_filter_next_month">Следующий месяц</string>
+    <string name="sessions_time_filter_day_with_activity">%1$s, есть активность сессии</string>
     <string name="sessions_time_filter_empty_title">В этом диапазоне дат нет сессий</string>
     <string name="sessions_time_filter_empty_hint">Измените или сбросьте фильтр по дате, чтобы увидеть больше сессий.</string>
-    <string name="sessions_time_filter_recent_activity">Недавняя активность</string>
     <string name="sessions_action_export">Экспорт диалога</string>
     <string name="session_export_title">Экспорт диалога</string>
     <string name="session_export_description">Выберите формат, затем экспортируйте весь видимый диалог и записи блокнота.</string>
@@ -1011,10 +1066,7 @@
     <string name="machines_empty">Нет машин онлайн.</string>
     <string name="machines_rename">Переименовать %1$s</string>
     <string name="machines_name_hint">Использовать имя хоста</string>
-    <string name="machines_save">Сохранить</string>
     <string name="machines_rename_error">Не удалось переименовать эту машину.</string>
-    <string name="machines_status_online">Онлайн</string>
-    <string name="machines_status_offline">Офлайн</string>
 
     <!-- Dictation settings (provider + language override) -->
     <string name="settings_section_dictation">Диктовка</string>
@@ -1025,7 +1077,10 @@
     <string name="sessions_reopen_cursor_missing">Данные чата Cursor больше недоступны на записанной машине.</string>
     <string name="sessions_reopen_cursor_checking">Проверка доступности данных чата Cursor на записанной машине.</string>
     <string name="sessions_reopen_cursor_unverified">Не удалось проверить данные чата Cursor (раннер может быть устаревшим). Повторное открытие всё ещё доступно — обновите CLI на той машине, если оно не сработает.</string>
-    <string name="chat_inactive_cannot_resume">Эта сессия неактивна и не может быть возобновлена.</string>
+    <string name="chat_inactive_disconnected_resume">Агент не подключён. При отправке сообщения будет выполнена попытка переподключения.</string>
+    <string name="chat_inactive_disconnected">Агент не подключён.</string>
+    <string name="chat_inactive_auto_resume">Сессия в архиве. Отправьте сообщение, чтобы открыть её снова.</string>
+    <string name="chat_inactive_cannot_resume">Сессия в архиве и не может быть возобновлена.</string>
     <string name="chat_cursor_migration_title">Обновление сессии Cursor</string>
     <string name="chat_cursor_migration_body">Переключение этого устаревшего чата на более безопасный протокол ACP. Для сессий с длинной историей это занимает 15–20 секунд; ваш диалог возобновится автоматически, а любой черновой текст сохранится.</string>
     <string name="chat_cursor_migration_ambiguous_title">Обновление сессии Cursor требует проверки вручную</string>
@@ -1216,18 +1271,15 @@
     <!-- restored fork strings lost in the upstream merge (round-3 CI fix) -->
     <string name="channel_task_notifications">Уведомления о задачах</string>
     <string name="channel_task_notifications_desc">Задача выполнена или завершилась с ошибкой, а также другие обновления</string>
-    <string name="chat_inactive_bar">Сессия неактивна — отправьте сообщение, чтобы возобновить, или</string>
     <string name="chat_perm_answer_all">Сначала ответьте на все вопросы</string>
     <string name="chat_perm_answer_required">Сначала ответьте на все обязательные вопросы</string>
     <string name="chat_perm_optional_format">%1$s (необязательно)</string>
     <string name="chat_perm_other">Другое…</string>
     <string name="chat_perm_submit">Отправить</string>
     <string name="chat_perm_type_answer_first">Сначала введите ответ</string>
-    <string name="chat_reasoning">Рассуждения</string>
-    <string name="sessions_clear_filter">Сбросить фильтр</string>
-    <string name="sessions_filter_summary">Фильтр: %1$s</string>
+    <string name="chat_reasoning">Reasoning</string>
     <string name="sessions_search_clear">Очистить поиск</string>
-    <string name="sessions_time_filter_label">Фильтр сессий по последней активности</string>
+    <string name="sessions_time_filter_label">Фильтр сессий по дате обновления</string>
     <!-- Passkeys: sign-in errors + Settings → Passkeys -->
     <string name="passkey_error_no_credential">На этом устройстве нет ключа доступа HAPI.</string>
     <string name="passkey_error_unavailable">Ключи доступа недоступны на этом устройстве. Убедитесь, что настроен менеджер паролей, например Google Password Manager.</string>
@@ -1243,14 +1295,14 @@
     <string name="settings_passkeys_summary">Вход в этот хаб без токена доступа</string>
     <string name="settings_passkeys_description">Ключи доступа позволяют приложению входить в этот хаб без токена доступа. Они привязаны к текущему токену доступа хаба: после его смены ключи становятся неактивными.</string>
     <string name="settings_passkeys_add">Добавить ключ доступа</string>
+    <string name="settings_passkeys_remove">Удалить</string>
+    <string name="settings_passkeys_created">Добавлен %1$s</string>
+    <string name="settings_passkeys_last_used">использован %1$s</string>
+    <string name="settings_passkeys_revoked">Неактивен: токен доступа был заменён после добавления ключа.</string>
     <string name="settings_passkeys_add_message">Назовите ключ, чтобы потом его узнать.</string>
     <string name="settings_passkeys_name_label">Название</string>
     <string name="settings_passkeys_add_confirm">Продолжить</string>
-    <string name="settings_passkeys_empty">Ключей доступа пока нет.</string>
-    <string name="settings_passkeys_dates">Создан %1$s · Использован %2$s</string>
-    <string name="settings_passkeys_dates_unused">Создан %1$s · Не использовался</string>
-    <string name="settings_passkeys_tag_inactive">Неактивен</string>
-    <string name="settings_passkeys_unnamed">Ключ без названия</string>
+    <string name="settings_passkeys_unnamed">Ключ доступа</string>
     <string name="settings_passkeys_delete_title">Удалить ключ доступа</string>
     <string name="settings_passkeys_delete_message">Удалить «%1$s»? Всем, кто вошёл с ним, придётся войти снова. Ключ может остаться в менеджере паролей — удалите его там отдельно.</string>
     <string name="settings_passkeys_delete_confirm">Удалить</string>

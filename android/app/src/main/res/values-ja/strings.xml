@@ -6,7 +6,7 @@
   エージェント. Product and technical terms (HAPI, Claude, Codex, git, MCP, CLI)
   stay untranslated. Japanese has no plural forms, so plurals only use "other".
 -->
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">HAPI</string>
 
     <!-- Markdown / code / diff rendering (B-M2d1) -->
@@ -116,6 +116,8 @@
 
     <!-- Settings scaffold (B-M4e) -->
     <string name="settings_title">設定</string>
+    <!-- The web's `settings.hub.description`: the line a phone's settings index opens with. -->
+    <string name="settings_hub_description">カテゴリを選んで、HAPI をワークフローに合わせて調整します。</string>
     <string name="settings_category_general">一般</string>
     <string name="settings_category_general_summary">外観、言語、アプリ情報</string>
     <string name="settings_back">戻る</string>
@@ -126,6 +128,19 @@
     <string name="settings_owner_only">このダッシュボードは Hub のオーナー（default namespace）のみ利用できます。</string>
 
     <string name="settings_section_appearance">外観</string>
+    <string name="settings_section_header_metadata">セッションヘッダー</string>
+    <string name="settings_section_header_metadata_description">セッションタイトルの下に表示する詳細を選択します。モバイルでは、エージェントと、利用可能な最も優先度の高い詳細を表示します。</string>
+    <string name="settings_display_meta_show_labels">フィールドのラベルを表示</string>
+    <string name="settings_display_meta_agent">Agent</string>
+    <string name="settings_display_meta_project">プロジェクト</string>
+    <string name="settings_display_meta_machine">マシン</string>
+    <string name="settings_display_meta_last_active">アクティブ時刻</string>
+    <string name="settings_display_meta_model">モデル</string>
+    <string name="settings_display_meta_reasoning">推論強度</string>
+    <string name="settings_display_meta_fast_mode">高速モード</string>
+    <string name="settings_display_meta_created_at">作成時刻</string>
+    <string name="settings_display_meta_updated_at">更新時刻</string>
+    <string name="settings_display_meta_worktree">Worktree ブランチ</string>
     <string name="settings_theme">テーマ</string>
     <string name="settings_theme_system">システムに合わせる</string>
     <string name="settings_theme_light">ライト</string>
@@ -182,6 +197,13 @@
     <string name="quota_error">クォータを取得できません</string>
     <string name="quota_older_hub">CLI アカウントのクォータを表示するには、ハブを更新してください。</string>
     <string name="quota_stale">更新できませんでした。前回のクォータを表示しています。</string>
+    <!-- The web's `settings.usage.*` / `settings.usage.quotas.*`: the lines its usage page shows. -->
+    <string name="settings_usage_range_label">使用量の期間</string>
+    <string name="settings_usage_loading">トークン使用量を読み込み中…</string>
+    <string name="settings_usage_error">トークン使用量を読み込めません</string>
+    <string name="quota_refresh">クォータを更新</string>
+    <string name="quota_refreshing">更新中…</string>
+    <string name="quota_loading">CLI アカウントのクォータを読み込み中…</string>
     <string name="settings_usage_range_7d">7 日間</string>
     <string name="settings_usage_range_30d">30 日間</string>
     <string name="settings_usage_range_all">全期間</string>
@@ -198,7 +220,7 @@
     <string name="settings_usage_tooltip_empty">0 トークン</string>
     <string name="settings_usage_by_agent">エージェント別</string>
     <string name="settings_usage_by_model">モデル別</string>
-    <string name="settings_usage_bucket_details">%1$d 件のリクエスト · 入力 %2$s · 出力 %3$s</string>
+    <string name="settings_usage_bucket_details">%1$s 件のリクエスト · 入力 %2$s · 出力 %3$s</string>
     <string name="settings_usage_sessions">使用量のあるセッション: %1$d</string>
     <string name="settings_usage_empty">この期間の使用量の記録はありません。</string>
 
@@ -214,6 +236,8 @@
     <string name="settings_storage_path">パス</string>
     <string name="settings_storage_refresh">更新</string>
     <string name="settings_storage_refreshing">更新中…</string>
+    <string name="settings_storage_loading">ストレージ使用量を読み込み中…</string>
+    <string name="settings_storage_error">ストレージ使用量を読み込めません</string>
 
     <!-- Push notifications (B-M4a) -->
     <string name="channel_permission_requests">権限リクエスト</string>
@@ -249,20 +273,18 @@
     <string name="sessions_filter_all">すべて</string>
     <string name="sessions_filter_unknown_machine">不明なマシン</string>
     <string name="sessions_offline_banner">オフライン — キャッシュされたセッションを表示中</string>
-    <string name="sessions_section_recent">最近</string>
     <string name="sessions_status_connecting">接続中…</string>
     <string name="sessions_status_reconnecting">再接続中…</string>
     <string name="sessions_status_paused">一時停止中</string>
     <string name="sessions_offline_updated">オフライン · %1$s に更新</string>
     <string name="sessions_offline_retry">再試行</string>
     <string name="sessions_action_mark_read">既読にする</string>
-    <string name="sessions_unread">未読</string>
     <string name="sessions_presence_connected">接続中</string>
     <string name="sessions_presence_running">実行中</string>
     <string name="sessions_presence_background">バックグラウンドタスク実行中</string>
     <string name="sessions_presence_stopped">停止中</string>
     <string name="sessions_view_sort">並べ替え</string>
-    <string name="sessions_view_sort_last_message">最後のメッセージ</string>
+    <string name="sessions_view_sort_last_message">最終メッセージ</string>
     <string name="sessions_view_sort_created">作成日</string>
     <string name="sessions_view_active_first">アクティブを先頭に</string>
     <string name="sessions_view_status">表示</string>
@@ -270,10 +292,40 @@
     <string name="sessions_view_status_active">アクティブのみ</string>
     <string name="sessions_view_status_archived">アーカイブ済みのみ</string>
     <string name="sessions_view_unread_only">未読のみ</string>
+    <string name="sessions_view_date">更新日</string>
+    <string name="sessions_machine_filter_label">マシンでセッションを絞り込む</string>
+    <string name="sessions_view_reset">デフォルトに戻す</string>
     <string name="sessions_filter_empty_title">一致するセッションがありません</string>
     <string name="sessions_filter_empty_hint">フィルターを変更またはリセットすると、より多くのセッションが表示されます。</string>
-    <string name="sessions_job_left">残り %1$s</string>
-    <string name="sessions_job_no_heartbeat">ハートビートなし %1$s</string>
+    <string name="sessions_job_left">残り</string>
+    <string name="sessions_job_no_heartbeat">ハートビートなし</string>
+    <!-- The web list's row, fold and in-progress section (`SessionRowSummary`, `SessionList.tsx`). -->
+    <string name="sessions_section_in_progress">進行中</string>
+    <string name="sessions_bucket_jobs">ジョブ</string>
+    <string name="sessions_group_show_more">%1$d 件を展開</string>
+    <string name="sessions_group_show_fewer">%1$d 件を折りたたむ</string>
+    <string name="sessions_time_just_now">たった今</string>
+    <string name="sessions_time_minutes_ago">%1$d分前</string>
+    <string name="sessions_time_hours_ago">%1$d時間前</string>
+    <string name="sessions_time_days_ago">%1$d日前</string>
+    <string name="sessions_time_imported_just_now">たった今 Codex からインポート</string>
+    <string name="sessions_time_imported_minutes_ago">%1$d分前に Codex からインポート</string>
+    <string name="sessions_time_imported_hours_ago">%1$d時間前に Codex からインポート</string>
+    <string name="sessions_time_imported_days_ago">%1$d日前に Codex からインポート</string>
+    <string name="sessions_item_new_activity">新しいアクティビティ</string>
+    <string name="sessions_item_permission">承認が必要です</string>
+    <string name="sessions_item_needs_input">回答待ち</string>
+    <string name="sessions_item_model_error">モデルエラー — クリックして表示</string>
+    <string name="sessions_job_stale">停滞</string>
+    <string name="sessions_job_running">実行中</string>
+    <string name="sessions_mark_all_read_confirm">確認</string>
+    <string name="sessions_mark_all_read_description">未読の %1$d 件のセッションを、すべてのデバイスで既読にします。</string>
+    <string name="sessions_mark_all_read_title">すべて既読にしますか？</string>
+    <string name="sessions_mark_all_read">すべて既読にする（%1$d）</string>
+    <string name="sessions_item_scheduled_one">予約メッセージあり</string>
+    <string name="sessions_item_scheduled_many">予約メッセージ %1$d 件あり</string>
+    <string name="sessions_item_tasks_one">タスク 1 件</string>
+    <string name="sessions_item_tasks_many">タスク %1$d 件</string>
     <string name="sessions_error_mark_read">既読にできませんでした</string>
     <string name="sessions_search_hint">セッションを検索</string>
     <string name="sessions_search_open">セッションを検索</string>
@@ -286,13 +338,13 @@
     <string name="sessions_empty_loading_hint">Hub からセッション一覧を取得しています。</string>
     <string name="sessions_empty_offline_hint">オンラインに戻ったら、引っ張って再試行してください。</string>
     <string name="sessions_empty_hint">hapi CLI でエージェントを起動すると、ここに表示されます。</string>
-    <string name="sessions_badge_needs_input">入力待ち</string>
-    <string name="sessions_badge_approve">承認 %1$s</string>
     <string name="sessions_badge_pending">保留中</string>
     <string name="sessions_action_unpin">ピン留めを解除</string>
     <string name="sessions_action_pin_project">プロジェクトにピン留め</string>
     <string name="sessions_action_pin_global">全体にピン留め</string>
     <string name="sessions_action_rename">名前を変更</string>
+    <string name="session_more_actions">その他の操作</string>
+    <string name="dialog_close">閉じる</string>
     <string name="sessions_action_reopen">再開</string>
     <string name="sessions_action_archive">アーカイブ</string>
     <string name="sessions_action_delete">削除</string>
@@ -309,13 +361,22 @@
     <string name="sessions_delete_title">セッションを削除しますか？</string>
     <string name="sessions_delete_message">「%1$s」とそのメッセージ履歴は Hub から完全に削除されます。アクティブなセッションは先にアーカイブする必要があります。</string>
     <string name="sessions_cancel">キャンセル</string>
-    <string name="sessions_age_now">たった今</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
     <string name="chat_back">戻る</string>
     <string name="chat_open_files">セッションのファイル</string>
     <string name="chat_open_scratchlist">スクラッチリスト</string>
-    <string name="chat_open_settings">セッション設定</string>
+    <string name="chat_open_settings">設定</string>
+    <string name="chat_header_item_project">"プロジェクト: "</string>
+    <string name="chat_header_item_machine">"マシン: "</string>
+    <string name="chat_header_item_model">"モデル: "</string>
+    <string name="chat_header_item_worktree">"worktree: "</string>
+    <string name="chat_header_item_created_at">"作成: "</string>
+    <string name="chat_header_item_updated_at">"更新: "</string>
+    <string name="chat_inactive_disconnected_resume">エージェントは未接続です。メッセージを送ると再接続を試みます。</string>
+    <string name="chat_inactive_disconnected">エージェントは未接続です。</string>
+    <string name="chat_inactive_auto_resume">このセッションはアーカイブされています。メッセージを送ると再開できます。</string>
+    <string name="chat_inactive_cannot_resume">このセッションはアーカイブされており、再開できません。</string>
     <string name="chat_session_actions">セッション操作</string>
     <string name="chat_scratchlist_badge">スクラッチリスト</string>
     <string name="chat_retry">再試行</string>
@@ -358,11 +419,12 @@
     <string name="chat_recording">● 録音中…  %1$s</string>
     <string name="chat_cancel">キャンセル</string>
     <string name="chat_park_draft">下書きをスクラッチリストに退避</string>
-    <string name="chat_composer_add_attachment">添付ファイルを追加</string>
+    <string name="chat_composer_add_attachment">ファイルを添付</string>
     <string name="chat_composer_mic">音声入力を開始</string>
     <string name="chat_composer_stop_recording">録音を停止</string>
     <string name="chat_composer_send">送信</string>
-    <string name="chat_composer_abort">現在のターンを停止</string>
+    <string name="chat_composer_scratchlist_toggle">スクラッチリストドロワー</string>
+    <string name="chat_composer_abort">中止</string>
     <string name="chat_mention_suggestions">メンション候補</string>
     <string name="chat_send_steer">現在のターンに割り込んで送信</string>
     <string name="chat_schedule_send">送信を予約</string>
@@ -417,30 +479,52 @@
     <string name="chat_tool_status_done">完了</string>
     <string name="chat_tool_status_running">実行中</string>
     <plurals name="chat_group_reads">
-        <item quantity="other">読み取り %1$d 件</item>
+        <item quantity="other">読み取り %1$d</item>
     </plurals>
     <plurals name="chat_group_searches">
-        <item quantity="other">検索 %1$d 件</item>
+        <item quantity="other">検索 %1$d</item>
     </plurals>
     <plurals name="chat_group_commands">
-        <item quantity="other">コマンド %1$d 件</item>
+        <item quantity="other">実行 %1$d</item>
     </plurals>
     <plurals name="chat_group_edits">
-        <item quantity="other">編集 %1$d 件</item>
+        <item quantity="other">編集 %1$d</item>
     </plurals>
     <plurals name="chat_group_web_requests">
-        <item quantity="other">Web リクエスト %1$d 件</item>
+        <item quantity="other">Web %1$d</item>
     </plurals>
     <plurals name="chat_group_other_tools">
-        <item quantity="other">その他のツール %1$d 件</item>
-    </plurals>
-    <plurals name="chat_group_failed">
-        <item quantity="other">失敗したツール %1$d 件</item>
+        <item quantity="other">ツール %1$d</item>
     </plurals>
     <string name="chat_agent_steps_one">エージェントのステップ 1 件</string>
     <string name="chat_agent_steps_many">エージェントのステップ %1$d 件</string>
-    <string name="chat_group_tools_one">ツール 1 件</string>
     <string name="chat_group_tools_many">ツール %1$d 件</string>
+    <string name="chat_group_title">ツールのアクティビティ</string>
+    <string name="chat_group_inspect_files">プロジェクトのファイルを確認</string>
+    <string name="chat_group_search_content">プロジェクトの内容を検索</string>
+    <string name="chat_group_run_commands">プロジェクトのコマンドを実行</string>
+    <string name="chat_group_edit_files">プロジェクトのファイルを編集</string>
+    <string name="chat_group_open_web">Web コンテンツを閲覧</string>
+    <string name="chat_group_generic_command">コマンドを実行</string>
+    <string name="chat_group_generic_tool">ツールを使用</string>
+    <string name="chat_group_inspect_target">%1$s を確認</string>
+    <string name="chat_group_edit_target">%1$s を編集</string>
+    <string name="chat_group_search_target">「%1$s」を検索</string>
+    <string name="chat_group_run_target">%1$s を実行</string>
+    <string name="chat_group_exploring">探索中</string>
+    <string name="chat_group_explored">探索済み</string>
+    <string name="chat_group_codex_read">読み取り</string>
+    <string name="chat_group_codex_list">一覧</string>
+    <string name="chat_group_codex_search">検索</string>
+    <string name="chat_group_codex_search_in">%2$s 内の %1$s</string>
+    <string name="chat_group_mobile_tool_count">操作 %1$d</string>
+    <string name="chat_group_badge_running" tools:ignore="PluralsCandidate">%1$d 件実行中</string>
+    <string name="chat_group_badge_pending" tools:ignore="PluralsCandidate">%1$d 件保留中</string>
+    <string name="chat_group_badge_error" tools:ignore="PluralsCandidate">%1$d 件エラー</string>
+    <string name="chat_group_badge_files" tools:ignore="PluralsCandidate">%1$d 件のファイル</string>
+    <string name="chat_group_status_running">実行中</string>
+    <string name="chat_group_status_pending">保留中</string>
+    <string name="chat_group_status_error">エラー</string>
     <string name="chat_before">変更前</string>
     <string name="chat_after">変更後</string>
     <string name="chat_edit_n_of_m">編集 %1$d/%2$d</string>
@@ -449,15 +533,16 @@
     <string name="chat_result_waiting">出力を待機中…</string>
     <string name="chat_result_none">出力なし</string>
     <string name="chat_result_error">結果 · エラー</string>
-    <string name="chat_reasoning_expanded">推論</string>
-    <string name="chat_reasoning_collapsed">推論…</string>
+    <string name="chat_reasoning">Reasoning</string>
     <string name="chat_reasoning_state_expanded">展開済み</string>
     <string name="chat_reasoning_state_collapsed">折りたたみ済み</string>
     <string name="chat_not_delivered_retry">未配信 — タップして再試行</string>
     <string name="chat_not_delivered">未配信</string>
-    <string name="chat_review_title">コードレビュー</string>
-    <string name="chat_review_findings_one">指摘 1 件</string>
-    <string name="chat_review_findings_many">指摘 %1$d 件</string>
+    <string name="chat_review_title">Codex レビュー</string>
+    <string name="chat_review_findings_one">1 件の指摘</string>
+    <string name="chat_review_findings_many">%1$d 件の指摘</string>
+    <string name="chat_review_confidence">信頼度 %1$s</string>
+    <string name="chat_review_location_missing">場所なし</string>
 
     <!-- Permission footers (B-M3b) -->
     <string name="chat_perm_allow">許可</string>
@@ -472,12 +557,6 @@
     <string name="chat_perm_none_of_the_above">いずれにも該当しない</string>
     <string name="chat_perm_other_note_optional">必要に応じて、メモに詳細を追加してください。</string>
     <string name="chat_perm_open_signin_failed">サインインページを開けませんでした。ブラウザがインストールされていることを確認して、もう一度お試しください。</string>
-    <string name="chat_question_awaiting">回答待ち</string>
-    <string name="chat_question_answered">回答済み</string>
-    <string name="chat_question_handled">質問は対応済みです</string>
-    <string name="chat_question_skipped">質問をスキップしました</string>
-    <string name="chat_question_canceled">質問はキャンセルされました</string>
-    <string name="chat_question_failed">質問に失敗しました</string>
     <string name="chat_question_submitting">回答を送信中…</string>
     <string name="chat_question_your_answer">あなたの回答</string>
     <string name="chat_question_progress_a11y">質問 %1$d / %2$d</string>
@@ -499,62 +578,62 @@
     <string name="chat_link_no_app">このリンクを開けるアプリがありません</string>
 
     <!-- Tool card titles (ToolCardPresentation; web knownTools registry) -->
-    <string name="tool_terminal">ターミナル</string>
+    <string name="tool_terminal">Terminal</string>
     <string name="tool_read_file">ファイルを読み取り</string>
-    <string name="tool_read_notebook">ノートブックを読み取り</string>
-    <string name="tool_edit_file">ファイルを編集</string>
-    <string name="tool_edit_notebook">ノートブックを編集</string>
-    <string name="tool_write_file">ファイルを書き込み</string>
-    <string name="tool_search_files">ファイルを検索</string>
-    <string name="tool_search_content">内容を検索</string>
-    <string name="tool_list_files">ファイル一覧</string>
-    <string name="tool_web_fetch">Web 取得</string>
-    <string name="tool_web_search">Web 検索</string>
-    <string name="tool_task">タスク</string>
-    <string name="tool_launch_agent">エージェントを起動</string>
-    <string name="tool_agent_named">エージェント: %1$s</string>
-    <string name="tool_agent">エージェント</string>
+    <string name="tool_read_notebook">Read notebook</string>
+    <string name="tool_edit_file">Edit file</string>
+    <string name="tool_edit_notebook">Edit notebook</string>
+    <string name="tool_write_file">Write file</string>
+    <string name="tool_search_files">Search files</string>
+    <string name="tool_search_content">Search content</string>
+    <string name="tool_list_files">List files</string>
+    <string name="tool_web_fetch">Web fetch</string>
+    <string name="tool_web_search">Web search</string>
+    <string name="tool_task">Task</string>
+    <string name="tool_launch_agent">Launch Agent</string>
+    <string name="tool_agent_named">Agent: %1$s</string>
+    <string name="tool_agent">Agent</string>
     <string name="tool_spawn_agent">エージェントを生成</string>
-    <string name="tool_resume_agent">エージェントを再開</string>
-    <string name="tool_wait_agent">エージェントを待機</string>
-    <string name="tool_close_agent">エージェントを終了</string>
-    <string name="tool_interrupt_agent">エージェントを中断</string>
-    <string name="tool_broadcast">ブロードキャスト</string>
+    <string name="tool_resume_agent">Resume agent</string>
+    <string name="tool_wait_agent">Wait for agent</string>
+    <string name="tool_close_agent">Close agent</string>
+    <string name="tool_interrupt_agent">Interrupt agent</string>
+    <string name="tool_broadcast">Broadcast</string>
     <string name="tool_shutdown">シャットダウン: %1$s</string>
-    <string name="tool_shutdown_fallback_recipient">エージェント</string>
-    <string name="tool_shutdown_response">シャットダウン応答</string>
-    <string name="tool_message_named">メッセージ: %1$s</string>
-    <string name="tool_message_agent">エージェントにメッセージ</string>
-    <string name="tool_list_agents">エージェント一覧</string>
-    <string name="tool_team_named">チーム: %1$s</string>
-    <string name="tool_create_team">チームを作成</string>
-    <string name="tool_delete_team">チームを削除</string>
+    <string name="tool_shutdown_fallback_recipient">agent</string>
+    <string name="tool_shutdown_response">Shutdown Response</string>
+    <string name="tool_message_named">Message: %1$s</string>
+    <string name="tool_message_agent">Send Message</string>
+    <string name="tool_list_agents">List agents</string>
+    <string name="tool_team_named">Team: %1$s</string>
+    <string name="tool_create_team">Create Team</string>
+    <string name="tool_delete_team">Delete Team</string>
     <string name="tool_todo_list">ToDo リスト</string>
-    <string name="tool_plan">プラン</string>
-    <string name="tool_plan_proposal">プランの提案</string>
+    <string name="tool_plan">Plan</string>
+    <string name="tool_plan_proposal">Plan proposal</string>
     <string name="chat_plan_implement">プランを実装</string>
     <string name="chat_plan_continue">プランニングを続ける</string>
     <string name="tool_skill">スキル</string>
-    <string name="tool_skill_named">スキル: %1$s</string>
-    <string name="tool_reasoning">推論</string>
-    <string name="tool_permission_request">権限リクエスト</string>
-    <string name="tool_permission_named">権限: %1$s</string>
-    <string name="tool_apply_changes">変更を適用</string>
-    <string name="tool_diff">差分</string>
-    <string name="tool_task_log">%1$s のログ</string>
-    <string name="tool_inspecting_task_log">タスクログを確認中</string>
-    <string name="tool_background_task">バックグラウンドタスク</string>
-    <string name="tool_error">エラー</string>
+    <string name="tool_skill_named">Skill: %1$s</string>
+    <string name="tool_reasoning">Reasoning</string>
+    <string name="tool_permission_request">Permission request</string>
+    <string name="tool_permission_named">Permission: %1$s</string>
+    <string name="tool_apply_changes">Apply changes</string>
+    <string name="tool_diff">Diff</string>
+    <string name="tool_task_log">%1$s log</string>
+    <string name="tool_inspecting_task_log">Inspecting task log</string>
+    <string name="tool_background_task">Background task</string>
+    <string name="tool_error">Error</string>
     <string name="tool_run_shell">シェルを実行</string>
     <string name="tool_search">検索</string>
     <string name="tool_open_url">URL を開く</string>
     <string name="tool_query">クエリ</string>
-    <string name="tool_question">質問</string>
-    <string name="tool_questions">質問 %1$d 件</string>
-    <string name="tool_questions_more">%1$s（ほか %2$d 件）</string>
-    <string name="tool_write_lines">%1$d 行</string>
-    <string name="tool_write_chars">%1$d 文字</string>
-    <string name="tool_edits_count">%1$s（編集 %2$d 件）</string>
+    <string name="tool_question">Question</string>
+    <string name="tool_questions">%1$d Questions</string>
+    <string name="tool_questions_more">%1$s (+%2$d more)</string>
+    <string name="tool_write_lines">%1$d lines</string>
+    <string name="tool_write_chars">%1$d chars</string>
+    <string name="tool_edits_count">%1$s (%2$d edits)</string>
 
     <!-- Files browser + viewer (B-M4c) -->
     <string name="files_back">戻る</string>
@@ -679,6 +758,17 @@
     <string name="chat_context_usage">ctx %1$s · 残り %2$d%%</string>
     <string name="chat_context_usage_no_window">ctx %1$s</string>
     <string name="chat_context_details">コンテキストの詳細</string>
+    <string name="chat_status_online">オンライン</string>
+    <string name="chat_status_offline">オフライン</string>
+    <string name="chat_status_restoring">復元中</string>
+    <string name="chat_status_approval_required">承認が必要です</string>
+    <string name="chat_status_awaiting_answer">回答待ち</string>
+    <string name="chat_status_pending_requests">保留中のリクエスト %1$d 件</string>
+    <plurals name="chat_status_background_tasks">
+        <item quantity="other">%1$d 件のバックグラウンドタスクを実行中</item>
+    </plurals>
+    <string name="chat_status_context_usage">ctx %1$s / %2$s</string>
+    <string name="chat_config_permission_mode_label">%1$s：%2$s</string>
     <string name="chat_message_details">メッセージの詳細</string>
     <string name="chat_message_details_close">閉じる</string>
     <string name="chat_copy_full_content">全文をコピー</string>
@@ -716,11 +806,11 @@
     <string name="media_displayed_video">表示された動画</string>
     <string name="media_displayed_audio">表示された音声</string>
     <string name="media_displayed_file">表示されたファイル</string>
-    <string name="media_displayed_header">%1$s: %2$s</string>
-    <string name="media_displayed_unavailable">%1$s を利用できません。%2$s</string>
-    <string name="media_load_video">動画を読み込む</string>
-    <string name="media_load_audio">音声を読み込む</string>
-    <string name="media_prepare_download">ダウンロードを準備</string>
+    <string name="media_displayed_header">%1$s：%2$s</string>
+    <string name="media_displayed_unavailable">%1$sを利用できません。%2$s</string>
+    <string name="media_load_video">Load video</string>
+    <string name="media_load_audio">Load audio</string>
+    <string name="media_prepare_download">Prepare download</string>
     <string name="media_load_failed">インラインメディアの読み込みに失敗しました</string>
     <string name="media_playback_failed">再生に失敗しました</string>
     <string name="media_open">開く</string>
@@ -732,21 +822,16 @@
     <string name="chat_reconnecting_retry">再接続中… タップして再試行</string>
     <string name="sessions_filters">並べ替えとフィルター</string>
     <string name="sessions_filters_active">フィルター適用中</string>
-    <string name="sessions_filters_reset">リセット</string>
-    <string name="sessions_filter_section">フィルター</string>
-    <string name="sessions_sort_section">並べ替え</string>
-    <string name="sessions_filters_done">完了</string>
-    <string name="sessions_filter_machines">マシン</string>
-    <string name="sessions_filter_dates">アクティビティの日付</string>
-    <string name="sessions_filter_any_date">すべての日付</string>
-    <string name="sessions_filter_clear_dates">日付フィルターを解除</string>
     <string name="sessions_machine_fallback">マシン · %1$s</string>
-    <string name="sessions_time_filter_apply">適用</string>
     <string name="sessions_time_filter_clear">クリア</string>
-    <string name="sessions_time_filter_summary">%1$s – %2$s</string>
+    <string name="sessions_time_filter_pick_start">開始日を選択</string>
+    <string name="sessions_time_filter_pick_end">終了日を選択</string>
+    <string name="sessions_time_filter_previous_month">前の月</string>
+    <string name="sessions_time_filter_next_month">次の月</string>
+    <string name="sessions_time_filter_day_with_activity">%1$s、セッションの活動あり</string>
+    <string name="sessions_time_filter_label">更新日でセッションを絞り込む</string>
     <string name="sessions_time_filter_empty_title">この期間のセッションはありません</string>
     <string name="sessions_time_filter_empty_hint">日付フィルターを調整または解除すると、より多くのセッションが表示されます。</string>
-    <string name="sessions_time_filter_recent_activity">最近のアクティビティ</string>
     <string name="privacy_policy">プライバシーポリシー</string>
     <string name="privacy_open_failed">このリンクを開けるアプリがありません。</string>
     <!-- Incoming Android shares. -->
@@ -815,14 +900,14 @@
     <string name="settings_passkeys_summary">アクセストークンなしでこの Hub にサインイン</string>
     <string name="settings_passkeys_description">パスキーを使うと、このアプリはアクセストークンなしでこの Hub にサインインできます。パスキーは Hub の現在のアクセストークンに紐づいており、トークンを更新すると無効になります。</string>
     <string name="settings_passkeys_add">パスキーを追加</string>
+    <string name="settings_passkeys_remove">削除</string>
+    <string name="settings_passkeys_created">%1$s に追加</string>
+    <string name="settings_passkeys_last_used">最終使用 %1$s</string>
+    <string name="settings_passkeys_revoked">無効：このパスキーの追加後にアクセストークンがローテーションされました。</string>
     <string name="settings_passkeys_add_message">後で見分けられるように、このパスキーに名前を付けてください。</string>
     <string name="settings_passkeys_name_label">名前</string>
     <string name="settings_passkeys_add_confirm">続行</string>
-    <string name="settings_passkeys_empty">パスキーはまだありません。</string>
-    <string name="settings_passkeys_dates">作成日 %1$s · 最終使用 %2$s</string>
-    <string name="settings_passkeys_dates_unused">作成日 %1$s · 未使用</string>
-    <string name="settings_passkeys_tag_inactive">無効</string>
-    <string name="settings_passkeys_unnamed">名前のないパスキー</string>
+    <string name="settings_passkeys_unnamed">パスキー</string>
     <string name="settings_passkeys_delete_title">パスキーを削除</string>
     <string name="settings_passkeys_delete_message">「%1$s」を削除しますか？このパスキーでサインインしている場合は、もう一度サインインが必要になります。パスワードマネージャーには残っている場合があるため、そちらでも別途削除してください。</string>
     <string name="settings_passkeys_delete_confirm">削除</string>

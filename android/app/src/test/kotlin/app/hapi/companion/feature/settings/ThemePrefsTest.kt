@@ -37,7 +37,9 @@ class ThemePrefsTest {
         val firstScope = newScope()
         try {
             val prefs = ThemePrefs(PreferenceDataStoreFactory.create(scope = firstScope) { file })
-            assertEquals(ThemeSettings(ThemeMode.SYSTEM, dynamicColor = true), prefs.settings.first())
+            // A fresh install paints the web client's theme; Material You is opt-in.
+            assertEquals(ThemeSettings(ThemeMode.SYSTEM), prefs.settings.first())
+            assertEquals(false, prefs.settings.first().dynamicColor)
 
             prefs.setMode(ThemeMode.OLED)
             prefs.setDynamicColor(false)

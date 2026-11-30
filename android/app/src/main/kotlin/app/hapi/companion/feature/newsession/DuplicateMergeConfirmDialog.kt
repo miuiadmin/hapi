@@ -2,16 +2,18 @@ package app.hapi.companion.feature.newsession
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import app.hapi.companion.R
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+
 
 /**
  * Duplicate-merge confirmation — the Android twin of web
@@ -30,7 +32,7 @@ fun DuplicateMergeConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.codex_sync_duplicates_confirm_title)) },
         text = {
@@ -47,20 +49,18 @@ fun DuplicateMergeConfirmDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm, enabled = !isPending) {
-                Text(
-                    if (isPending) {
-                        stringResource(R.string.codex_sync_duplicates_confirm_confirming)
-                    } else {
-                        stringResource(R.string.codex_sync_duplicates_confirm_confirm)
-                    },
-                )
-            }
+            HapiDialogConfirmButton(
+                if (isPending) {
+                    stringResource(R.string.codex_sync_duplicates_confirm_confirming)
+                } else {
+                    stringResource(R.string.codex_sync_duplicates_confirm_confirm)
+                },
+                onClick = onConfirm,
+                enabled = !isPending,
+            )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !isPending) {
-                Text(stringResource(R.string.codex_sync_cancel))
-            }
+            HapiDialogDismissButton(stringResource(R.string.codex_sync_cancel), onClick = onDismiss, enabled = !isPending)
         },
     )
 }

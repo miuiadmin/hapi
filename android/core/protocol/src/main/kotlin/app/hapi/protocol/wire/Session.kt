@@ -48,6 +48,8 @@ data class Session(
     val thinkingAt: Long,
     val activeTurnStartedAt: Long? = null,
     val backgroundTaskCount: Int? = null,
+    /** Transient, hub-derived "open tool work in the tail"; never persisted. */
+    val derivedToolWork: Boolean? = null,
     val todos: List<TodoItem>? = null,
     val teamState: JsonElement? = null,
     val todosUpdatedAt: Long? = null,

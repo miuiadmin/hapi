@@ -1,22 +1,32 @@
 package app.hapi.companion.feature.sessions
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiButton
+import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.ui.components.HapiTextField
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -68,77 +78,79 @@ fun RenameSessionDialog(
         onDismiss()
     }
 
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sessions_rename_title)) },
         text = {
-            Column {
-                OutlinedTextField(
+            // The web's form is `mt-4`: 16px under the title (10px more than the slot's 6).
+            Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // The web's form field: 16px of text in a 46px box, a ring in the button color while it has the focus.
+                HapiTextField(
                     value = name,
                     onValueChange = {
                         name = it.take(255)
                         generatedDraft = false
                         suggestFailed = false
                     },
-                    singleLine = true,
                     enabled = !generating,
-                    placeholder = { Text(stringResource(R.string.sessions_rename_placeholder)) },
-                    isError = suggestFailed,
-                    supportingText = if (suggestFailed) {
-                        { Text(stringResource(R.string.sessions_rename_suggest_error)) }
-                    } else {
-                        null
+                    placeholder = stringResource(R.string.sessions_rename_placeholder),
+                    label = stringResource(R.string.sessions_rename_title),
+                    tag = "rename-session-field",
+                    onDone = { submit() },
+                    onEscape = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLength = 255,
+                    autoFocus = true,
+                )
+                if (suggestFailed) {
+                    Text(
+                        text = stringResource(R.string.sessions_rename_suggest_error),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HapiPalette.red500,
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        // The web's footer: Cancel at the start of the row; Suggest (outlined) and Save at its end.
+        footer = {
+            // The start of the row: the button takes what its label needs, inside the free space.
+            Box(Modifier.weight(1f)) {
+                HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss, enabled = !generating)
+            }
+            if (onSuggestTitle != null) {
+                HapiButton(
+                    label = stringResource(if (generating) R.string.sessions_rename_suggesting else R.string.sessions_rename_suggest),
+                    onClick = {
+                        scope.launch {
+                            generating = true
+                            suggestFailed = false
+                            try {
+                                val suggested = onSuggestTitle().trim()
+                                if (suggested.isEmpty()) {
+                                    suggestFailed = true
+                                } else {
+                                    name = suggested.take(255)
+                                    generatedDraft = true
+                                }
+                            } catch (cancellation: CancellationException) {
+                                throw cancellation
+                            } catch (failure: Exception) {
+                                suggestFailed = true
+                            } finally {
+                                generating = false
+                            }
+                        }
                     },
+                    enabled = !generating,
+                    variant = HapiButtonVariant.Outline,
                 )
             }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = name.isNotBlank() && !generating,
+            HapiDialogConfirmButton(
+                stringResource(if (generating) R.string.sessions_rename_suggesting else R.string.sessions_action_rename_save),
                 onClick = { submit() },
-            ) { Text(stringResource(R.string.sessions_action_rename_save)) }
-        },
-        dismissButton = {
-            Row {
-                if (onSuggestTitle != null) {
-                    TextButton(
-                        enabled = !generating,
-                        onClick = {
-                            scope.launch {
-                                generating = true
-                                suggestFailed = false
-                                try {
-                                    val suggested = onSuggestTitle().trim()
-                                    if (suggested.isEmpty()) {
-                                        suggestFailed = true
-                                    } else {
-                                        name = suggested.take(255)
-                                        generatedDraft = true
-                                    }
-                                } catch (cancellation: CancellationException) {
-                                    throw cancellation
-                                } catch (failure: Exception) {
-                                    suggestFailed = true
-                                } finally {
-                                    generating = false
-                                }
-                            }
-                        },
-                    ) {
-                        Text(
-                            if (generating) {
-                                stringResource(R.string.sessions_rename_suggesting)
-                            } else {
-                                stringResource(R.string.sessions_rename_suggest)
-                            }
-                        )
-                    }
-                }
-                TextButton(
-                    enabled = !generating,
-                    onClick = onDismiss,
-                ) { Text(stringResource(R.string.sessions_cancel)) }
-            }
+                enabled = name.isNotBlank() && !generating,
+            )
         },
     )
 }
@@ -160,33 +172,32 @@ fun DeleteSessionDialog(
     onDismiss: () -> Unit,
     scratchlistCount: Int = 0,
 ) {
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sessions_delete_title)) },
         text = {
             val base = stringResource(R.string.sessions_delete_message, sessionTitle)
-            Text(
-                if (scratchlistCount > 0) {
-                    "$base " + pluralStringResource(
-                        R.plurals.sessions_delete_scratchlist_entries,
-                        scratchlistCount,
-                        scratchlistCount,
-                    )
-                } else {
-                    base
-                },
-            )
-        },
-        confirmButton = {
-            TextButton(onClick = onConfirm) {
+            // The web's description sits 8px under the title and reads from the left.
+            Box(Modifier.padding(top = 8.dp)) {
                 Text(
-                    stringResource(R.string.sessions_action_delete),
-                    color = MaterialTheme.colorScheme.error,
+                    text = if (scratchlistCount > 0) {
+                        "$base " + pluralStringResource(
+                            R.plurals.sessions_delete_scratchlist_entries,
+                            scratchlistCount,
+                            scratchlistCount,
+                        )
+                    } else {
+                        base
+                    },
+                    style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start),
                 )
             }
         },
+        confirmButton = {
+            HapiDialogConfirmButton(stringResource(R.string.sessions_action_delete), onClick = onConfirm, variant = HapiButtonVariant.Destructive)
+        },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.sessions_cancel)) }
+            HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss)
         },
     )
 }
@@ -202,19 +213,18 @@ fun MarkAllReadDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sessions_mark_all_read_title)) },
         text = {
             Text(stringResource(R.string.sessions_mark_all_read_description, count))
         },
+        // The web's plain confirm dialog: both buttons secondary.
         confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text(stringResource(R.string.sessions_mark_all_read_confirm))
-            }
+            HapiDialogConfirmButton(stringResource(R.string.sessions_mark_all_read_confirm), onClick = onConfirm, variant = HapiButtonVariant.Secondary)
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.sessions_cancel)) }
+            HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss)
         },
     )
 }

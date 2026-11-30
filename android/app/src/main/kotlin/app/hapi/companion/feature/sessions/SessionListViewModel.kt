@@ -6,6 +6,7 @@ import app.hapi.data.store.LastSeenState
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
+import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.CursorChatStoreStatus
 import app.hapi.protocol.wire.Machine
@@ -16,6 +17,7 @@ import app.hapi.protocol.wire.sortSessionSummaries
 import java.time.ZoneId
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -40,25 +42,37 @@ import kotlinx.coroutines.launch
 /** Sessions whose metadata carries no machine id group under this filter id. */
 const val UNKNOWN_MACHINE_ID: String = "__unknown__"
 
-/** One rendered list row: the summary plus everything derived for display. */
+/**
+ * One rendered list row: the summary plus everything derived for display
+ * (the web's `SessionRowSummary`). The row draws the summary's own state —
+ * unread, work, requests, todos, jobs — straight off [summary].
+ */
 data class SessionRowUi(
     val summary: SessionSummary,
     /** `getSessionTitle` port: name → summary text → path tail → id prefix. */
     val title: String,
-    /** Secondary line: summary text, only when it is not already the title. */
-    val subtitle: String?,
     /**
-     * Single meta line, `project · worktree · machine`: project is the last
-     * two segments of the worktree base path (session path fallback, the web
-     * sidebar's group-name rule); the machine label is disambiguation only —
-     * present only when several machines are known and no machine filter is
-     * active. Full paths never render in the list (title tooltip territory
-     * on web; here the session detail owns them).
+     * `getSessionProjectLabel(getSessionProjectPath(metadata))`: the last two
+     * segments of the repository path — the worktree's base path, else the
+     * session path. It is the line under the title of a row outside a
+     * directory group (web `projectLabel`); a row inside a group carries no
+     * project, its header already names it. Null names "Other", as on web.
      */
-    val meta: String?,
+    val projectLabel: String?,
+    /**
+     * `getWorktreeSessionLabel`: the worktree's name, else the last segment
+     * of its path. The one line a directory-grouped row can have under its
+     * title; null outside a worktree.
+     */
+    val worktreeLabel: String?,
     /** Raw flavor id (`claude`, `codex`, …); resolve labels via the catalog. */
     val flavor: String?,
     val unread: Boolean,
+    /**
+     * The machine's filter label — present only when several machines are
+     * known and no machine filter is active, when naming it disambiguates
+     * (web `machineLabel`).
+     */
     val machine: MachineFilterUi? = null,
 ) {
     val id: String get() = summary.id
@@ -73,11 +87,12 @@ val SessionSummary.runningAttachedJob: AttachedJob?
     get() = attachedJob?.takeIf { it.isRunning }
 
 /**
- * The agent icon's presence badge (web `SessionRowSummary`, #2296). Every
- * state has its own mark, so none is shown by the absence of one: solid and
- * pulsing while working (blue when only background tasks run), a ring when
- * connected and waiting, a power mark when stopped or archived. A running
- * attached job counts as working even when the agent is idle or gone.
+ * The agent icon's presence badge (web `SessionRowSummary`): work running —
+ * a turn, background tasks, a tool call the hub sees in the tail — is a
+ * solid mark; connected and waiting is a ring; stopped or archived, a power
+ * mark. A running attached job is not presence: it has its own line.
+ * [Background] only tells the spinner's name apart ("background tasks
+ * running"); it wears the working mark.
  */
 enum class SessionPresence {
     Working,
@@ -88,12 +103,15 @@ enum class SessionPresence {
     val pulses: Boolean get() = this == Working || this == Background
 
     companion object {
-        /** Same precedence as web: background-only before an attached job. */
-        fun of(summary: SessionSummary): SessionPresence = when {
-            summary.active && !summary.thinking && summary.backgroundTaskCount > 0 -> Background
-            (summary.active && summary.thinking) || summary.runningAttachedJob != null -> Working
-            summary.active -> Waiting
-            else -> Stopped
+        /** Web `presence`: `hasForegroundWork`, else background-only, else connected, else stopped. */
+        fun of(summary: SessionSummary): SessionPresence {
+            val foreground = summary.active && (summary.thinking || summary.derivedToolWork == true)
+            return when {
+                foreground -> Working
+                summary.active && summary.backgroundTaskCount > 0 -> Background
+                summary.active -> Waiting
+                else -> Stopped
+            }
         }
     }
 }
@@ -128,11 +146,19 @@ data class MachineFilterUi(
     val health: MachineHealthUi.Presentation? = null,
 )
 
-/** One rendered list section — pinned first, running buckets when the pin-in-progress view is on, rest last. */
-enum class SessionSectionKind { PINNED, RUNNING, PENDING, ACTIVE, IDLE, RECENT, DIRECTORY }
+/**
+ * One rendered list section, in the web's order: sessions pinned everywhere,
+ * the "in progress" section when the pin-in-progress view is on, then the
+ * directory groups (or, ungrouped, the plain body).
+ */
+enum class SessionSectionKind { PINNED, IN_PROGRESS, RECENT, DIRECTORY }
+
+/** One bucket of the in-progress section: its rows, in list order. */
+data class SessionBucketUi(val kind: RunningBucket, val rows: List<SessionRowUi>)
 
 data class SessionSectionUi(
     val kind: SessionSectionKind,
+    /** The section's rows, in the order it draws them. */
     val rows: List<SessionRowUi>,
     /** [SessionSectionKind.DIRECTORY] header — the group display name. */
     val title: String? = null,
@@ -140,6 +166,8 @@ data class SessionSectionUi(
     val key: String? = null,
     /** [SessionSectionKind.DIRECTORY] collapse state (web `isGroupCollapsed`). */
     val collapsed: Boolean = false,
+    /** [SessionSectionKind.IN_PROGRESS]: its buckets — jobs, working, pending — each only when it has rows. */
+    val buckets: List<SessionBucketUi> = emptyList(),
 )
 
 data class SessionListUiState(
@@ -161,7 +189,7 @@ data class SessionListUiState(
     val showUnreadOnly: Boolean = false,
     /** Transient active-only lens (web: persisted display pref; P2 wires persistence). */
     val showActiveOnly: Boolean = false,
-    /** Transient pin-in-progress sections toggle (web: persisted display pref, default off). */
+    /** "Pin in-progress sessions" (Display settings; off by default): the In-progress section floats work above the groups. */
     val pinInProgress: Boolean = false,
     /** Directory-grouped layout (web is always grouped; Android keeps flat as the toggle-off state). */
     val grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
@@ -180,6 +208,12 @@ data class SessionListUiState(
      * the uncustomized order so the toolbar dot never flashes before prefs load.
      */
     val order: SessionListOrder = SessionListOrder.Default,
+    /** Rows a directory shows before it folds, and the step it unfolds by ("Sessions Before Folding"). */
+    val sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
+    /** "Status: detailed" (web `sessionListStatusMode`): marks without the "pending" word, plus the schedule and task marks. */
+    val detailedStatus: Boolean = false,
+    /** The session the operator has open; no fold hides its row. */
+    val selectedSessionId: String? = null,
     /**
      * Local epoch-days that carry any session activity — the picker's
      * activity hint, derived before any list filtering (web
@@ -222,6 +256,8 @@ private data class LensesSnapshot(
     val pinInProgress: Boolean = false,
     val grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
     val titleSuggestionAvailable: Boolean = false,
+    val sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
+    val detailedStatus: Boolean = false,
 )
 
 /** Quiet, transient connection states (the failed-refresh offline notice is [SessionListUiState.isOffline]). */
@@ -279,6 +315,12 @@ class SessionListViewModel(
      * display prefs).
      */
     private val showActiveSessionsOnly: Flow<Boolean> = flowOf(false),
+    /** "Pin in-progress sessions" of Display settings (web `pinInProgressSessions`, mode "all"). */
+    private val pinInProgressSessions: Flow<Boolean> = flowOf(false),
+    /** "Sessions Before Folding" of Display settings (web `sessionPreviewLimit`). */
+    private val sessionPreviewLimit: Flow<Int> = flowOf(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT),
+    /** "Status: detailed" of Display settings (web `sessionListStatusMode === 'detailed'`). */
+    private val detailedStatus: Flow<Boolean> = flowOf(false),
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
@@ -289,6 +331,11 @@ class SessionListViewModel(
     private val showActiveOnly = MutableStateFlow(false)
     private val pinInProgress = MutableStateFlow(false)
     private val grouped = MutableStateFlow(SessionDisplayPrefs.DEFAULT_GROUPED)
+    private val previewLimit = MutableStateFlow(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT)
+    private val detailed = MutableStateFlow(false)
+
+    /** Counts the minutes while any job runs: a job turns stale with no event to tell, so what floats is worked out again on each tick. */
+    private val clockTick = MutableStateFlow(0L)
     private val collapseOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val isRefreshing = MutableStateFlow(false)
     private val isOffline = MutableStateFlow(false)
@@ -419,6 +466,33 @@ class SessionListViewModel(
         displayPrefs?.let { prefs ->
             scope.launch { prefs.grouped.collect { grouped.value = it } }
         }
+        // Display settings drive the list's three list preferences; tests and
+        // previews construct without them and keep the defaults.
+        // Undispatched, so that a first value is there before anything else
+        // sets these (a test's `setPinInProgress`, say) — a later value still wins.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { pinInProgressSessions.distinctUntilChanged().collect { pinInProgress.value = it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { sessionPreviewLimit.distinctUntilChanged().collect { previewLimit.value = it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { detailedStatus.distinctUntilChanged().collect { detailed.value = it } }
+        // Only while a running job is on the list (web `listClockTick`): then a job goes stale — or its heartbeat comes back — between events.
+        scope.launch {
+            var ticker: Job? = null
+            sessionStore.sessions
+                .map { sessions -> sessions.any { it.runningAttachedJob != null } }
+                .distinctUntilChanged()
+                .collect { hasJobs ->
+                    if (hasJobs && ticker == null) {
+                        ticker = scope.launch {
+                            while (true) {
+                                delay(60_000)
+                                clockTick.value = clockTick.value + 1
+                            }
+                        }
+                    } else if (!hasJobs) {
+                        ticker?.cancel()
+                        ticker = null
+                    }
+                }
+        }
         // Persisted collapse overrides drive the directory-group headers;
         // local writes echo through the DataStore flow with the same value.
         groupCollapsePrefs?.let { prefs ->
@@ -492,7 +566,9 @@ class SessionListViewModel(
         combine(showUnreadOnly, showActiveOnly, pinInProgress, grouped, _titleSuggestionAvailable) {
                 unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion ->
                 LensesSnapshot(unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion)
-        },
+        }.combine(combine(previewLimit, detailed) { limit, isDetailed -> limit to isDetailed }) { lenses, (limit, isDetailed) ->
+            lenses.copy(sessionPreviewLimit = limit, detailedStatus = isDetailed)
+        }.combine(clockTick) { lenses, _ -> lenses },
         orderStore.order,
     ) { (sessions, machines, lastSeen), selection, chrome, lenses, order ->
         buildUiState(
@@ -516,7 +592,13 @@ class SessionListViewModel(
             statusFilter = selection.statusFilter,
             unreadOnly = selection.unreadOnly,
             order = order,
-        ).copy(lastRefreshedAt = chrome.lastRefreshedAt, connectionStatus = chrome.connectionStatus)
+            sessionPreviewLimit = lenses.sessionPreviewLimit,
+            detailedStatus = lenses.detailedStatus,
+        ).copy(
+            lastRefreshedAt = chrome.lastRefreshedAt,
+            connectionStatus = chrome.connectionStatus,
+            selectedSessionId = selection.selectedSessionId,
+        )
     }.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
@@ -613,7 +695,10 @@ class SessionListViewModel(
         showActiveOnly.value = enabled
     }
 
-    /** Pin-in-progress sections toggle (`pinInProgressSessions`); transient until P2 persists it. */
+    /**
+     * Pin-in-progress toggle for this list. In the app Display settings drive
+     * it (their flow overwrites this); tests set it directly.
+     */
     fun setPinInProgress(enabled: Boolean) {
         pinInProgress.value = enabled
     }
@@ -714,12 +799,24 @@ class SessionListViewModel(
         scope.launch { orderStore.setActiveFirst(enabled) }
     }
 
-    /** Reset the consolidated sheet's conditions without changing the search or the order. */
+    /** Reset the list's filter conditions without changing the search or the order. */
     fun clearFilters() {
         machineFilter.value = null
         dateRange.value = null
         statusFilter.value = SessionListStatus.All
         unreadOnly.value = false
+    }
+
+    /**
+     * The sort and filter menu's "Reset to default" (web `onReset`): every
+     * choice back to its default — the filters, then the order, which persists.
+     */
+    fun resetView() {
+        clearFilters()
+        scope.launch {
+            orderStore.setSort(SessionListOrder.Default.sort)
+            orderStore.setActiveFirst(SessionListOrder.Default.activeFirst)
+        }
     }
 
     /** Keep the selected row visible under list filters; reading is acknowledged by the transcript. */
@@ -876,6 +973,8 @@ class SessionListViewModel(
         statusFilter: SessionListStatus = SessionListStatus.All,
         unreadOnly: Boolean = false,
         order: SessionListOrder = SessionListOrder.Base,
+        sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
+        detailedStatus: Boolean = false,
     ): SessionListUiState {
         val names = machines.mapNotNull { machine ->
             val metadata = machine.metadata ?: return@mapNotNull null
@@ -1010,16 +1109,11 @@ class SessionListViewModel(
         val machineLabels = if (showMachine) filters.associate { it.id to it.label } else emptyMap()
 
         val rows = lensed.map { summary ->
-            val title = sessionTitle(summary)
-            val summaryText = summary.metadata?.summary?.text?.takeIf { it.isNotBlank() }
             SessionRowUi(
                 summary = summary,
-                title = title,
-                subtitle = summaryText?.takeIf { it != title },
-                meta = buildList {
-                    projectLabel(summary)?.let(::add)
-                    summary.metadata?.worktree?.let { add(it.name.ifBlank { it.branch }) }
-                }.takeIf { it.isNotEmpty() }?.joinToString(" · "),
+                title = sessionTitle(summary),
+                projectLabel = projectLabel(summary),
+                worktreeLabel = worktreeLabel(summary),
                 flavor = summary.metadata?.flavor,
                 unread = LastSeenStore.isUnread(summary, lastSeen),
                 machine = if (showMachine) filters.find { it.id == (summary.metadata?.machineId ?: UNKNOWN_MACHINE_ID) } else null,
@@ -1036,6 +1130,8 @@ class SessionListViewModel(
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
                 machineLabels = machineLabels,
+                order = order,
+                nowMs = nowMs,
             ),
             machineFilters = filters,
             activeMachineFilter = activeFilter,
@@ -1058,25 +1154,23 @@ class SessionListViewModel(
     }
 
     /**
-     * Group the rendered rows into screen sections. Flat mode (grouped off):
-     * the plain pinned prefix + rest (the sort contract puts pins on top);
-     * pin-in-progress floats connected unpinned rows into running buckets.
-     *
-     * Grouped mode mirrors the web sidebar exactly: a global-pinned section
-     * on top (local pins stay inside their directory group, sorted first),
-     * running buckets when pin-in-progress is on, then directory groups —
-     * pinned-group → active-group → latest-updated, or search-relevance
-     * (first-encounter) order while searching — each carrying its collapse
-     * state and machine-disambiguated title.
+     * Group the rendered rows into screen sections. Ungrouped (Android's flat
+     * list; the web always groups): the pinned section, the in-progress
+     * section when the preference is on, then the plain body. Grouped — the
+     * web's list: a pinned section, the in-progress section, then directory
+     * groups, in pinned-group → active-group → latest-updated order, or
+     * search-relevance (first-encounter) order while searching.
      */
     private fun buildSessionSections(
         rows: List<SessionRowUi>,
         pinInProgress: Boolean,
         grouped: Boolean,
         isSearching: Boolean,
-        selectedSessionId: String? = null,
+        selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean> = emptyMap(),
         machineLabels: Map<String, String> = emptyMap(),
+        order: SessionListOrder = SessionListOrder.Default,
+        nowMs: () -> Long,
     ): List<SessionSectionUi> {
         if (grouped) {
             return buildGroupedSections(
@@ -1086,68 +1180,72 @@ class SessionListViewModel(
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
                 machineLabels = machineLabels,
+                order = order,
+                nowMs = nowMs,
             )
         }
-        if (!pinInProgress) {
-            val pinnedCount = rows.takeWhile {
-                it.summary.globalPinned == true || it.summary.pinned == true
-            }.size
-            return buildList {
-                if (pinnedCount > 0) add(SessionSectionUi(SessionSectionKind.PINNED, rows.take(pinnedCount)))
-                add(SessionSectionUi(SessionSectionKind.RECENT, rows.drop(pinnedCount)))
-            }
-        }
-        val buckets = SessionBuckets.bucketSessionRows(rows)
+        val buckets = SessionBuckets.bucketSessionRows(rows, nowMs)
+        val body = rows.drop(buckets.pinned.size)
         return buildList {
             if (buckets.pinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, buckets.pinned))
-            if (buckets.working.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RUNNING, buckets.working))
-            if (buckets.pending.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PENDING, buckets.pending))
-            if (buckets.active.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.ACTIVE, buckets.active))
-            if (buckets.idle.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.IDLE, buckets.idle))
-            if (buckets.rest.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RECENT, buckets.rest))
+            if (pinInProgress) {
+                inProgressSection(buckets)?.let { add(it) }
+                if (buckets.rest.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RECENT, buckets.rest))
+            } else if (body.isNotEmpty()) {
+                // Off, nothing floats and the body is the list itself, in its order.
+                add(SessionSectionUi(SessionSectionKind.RECENT, body))
+            }
         }
     }
 
+    /** The In-progress section over [buckets]: jobs, then working, then pending — null when nothing floats. */
+    private fun inProgressSection(buckets: SessionBucketsUi): SessionSectionUi? {
+        val parts = listOf(
+            SessionBucketUi(RunningBucket.JOBS, buckets.jobs),
+            SessionBucketUi(RunningBucket.WORKING, buckets.working),
+            SessionBucketUi(RunningBucket.PENDING, buckets.pending),
+        ).filter { it.rows.isNotEmpty() }
+        if (parts.isEmpty()) return null
+        return SessionSectionUi(
+            kind = SessionSectionKind.IN_PROGRESS,
+            rows = parts.flatMap { it.rows },
+            buckets = parts,
+        )
+    }
+
     /**
-     * Web-sidebar layout: global-pinned rows first (local pins stay in their
-     * directory group), then the running buckets when pin-in-progress floats
-     * connected rows, then the directory groups over everything left.
+     * Web-list layout: global-pinned rows first (project pins stay in their
+     * directory group, sorted first), then the in-progress section when the
+     * preference floats work there, then the directory groups over everything
+     * left.
      */
     private fun buildGroupedSections(
         rows: List<SessionRowUi>,
         pinInProgress: Boolean,
         isSearching: Boolean,
-        selectedSessionId: String? = null,
-        collapseOverrides: Map<String, Boolean> = emptyMap(),
-        machineLabels: Map<String, String> = emptyMap(),
+        selectedSessionId: String?,
+        collapseOverrides: Map<String, Boolean>,
+        machineLabels: Map<String, String>,
+        order: SessionListOrder,
+        nowMs: () -> Long,
     ): List<SessionSectionUi> {
         val globalPinned = rows.filter { it.summary.globalPinned == true }
-        val floated = if (pinInProgress) {
-            val buckets = SessionBuckets.bucketSessionRows(rows - globalPinned.toSet())
-            buckets
-        } else {
-            null
-        }
-        val floatedRows = floated?.let { buckets ->
-            buckets.working + buckets.pending + buckets.active + buckets.idle
-        }.orEmpty()
-        val remaining = rows - globalPinned.toSet() - floatedRows.toSet()
+        val buckets = if (pinInProgress) SessionBuckets.bucketSessionRows(rows - globalPinned.toSet(), nowMs) else null
+        val floated = buckets?.let { listOf(it.jobs, it.working, it.pending) }?.flatten().orEmpty()
+        val remaining = rows - globalPinned.toSet() - floated.toSet()
 
         val groups = if (isSearching) {
             // Rows carry relevance order; groups keep first-encounter order.
             SessionDirectoryGroups.groupRowsInEncounterOrder(remaining)
         } else {
-            SessionDirectoryGroups.groupRows(remaining)
+            // Search keeps its own contract: relevance first, then the stable
+            // last-message order for ties, whatever the list view says.
+            SessionDirectoryGroups.groupRows(remaining, if (isSearching) SessionListOrder.Base else order)
         }
 
         return buildList {
             if (globalPinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, globalPinned))
-            if (floated != null) {
-                if (floated.working.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RUNNING, floated.working))
-                if (floated.pending.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PENDING, floated.pending))
-                if (floated.active.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.ACTIVE, floated.active))
-                if (floated.idle.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.IDLE, floated.idle))
-            }
+            buckets?.let { inProgressSection(it)?.let { add(it) } }
             groups.forEach { group ->
                 // Multi-machine unfiltered view: disambiguate same-named
                 // directories across machines by suffixing the machine label
@@ -1262,12 +1360,14 @@ class SessionListViewModel(
         }
 
         /**
-         * Project identity for the meta line: last two segments of the
-         * worktree base path, session path fallback — mirrors the web
-         * sidebar's `getGroupDisplayName` rule (`SessionList.tsx`).
+         * Project identity: last two segments of the worktree base path,
+         * session path fallback — `getSessionProjectLabel(getSessionProjectPath(…))`,
+         * which the web's directory headers and rows share.
          */
-        fun projectLabel(summary: SessionSummary): String? {
-            val path = summary.metadata?.worktree?.basePath ?: summary.metadata?.path
+        fun projectLabel(summary: SessionSummary): String? = projectLabel(summary.metadata?.worktree?.basePath ?: summary.metadata?.path)
+
+        /** The same for a project path taken from wherever it is known (a session's detail, its summary). */
+        fun projectLabel(path: String?): String? {
             if (path.isNullOrEmpty()) return null
             val parts = path.split('/', '\\').filter { it.isNotEmpty() }
             return when {
@@ -1275,6 +1375,17 @@ class SessionListViewModel(
                 parts.size == 1 -> parts[0]
                 else -> "${parts[parts.size - 2]}/${parts[parts.size - 1]}"
             }
+        }
+
+        /**
+         * `getWorktreeSessionLabel`: the worktree's name, else the last
+         * segment of the worktree's path (the session's as fallback).
+         */
+        fun worktreeLabel(summary: SessionSummary): String? {
+            val worktree = summary.metadata?.worktree ?: return null
+            worktree.name.trim().takeIf { it.isNotEmpty() }?.let { return it }
+            val path = (worktree.worktreePath ?: summary.metadata?.path ?: "").trimEnd('/', '\\')
+            return path.split('/', '\\').filter { it.isNotEmpty() }.lastOrNull()
         }
     }
 }

@@ -22,6 +22,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
 import app.hapi.companion.feature.chat.blocks.ToolCallBlockView
 import app.hapi.companion.feature.chat.blocks.previewToolCall
+import app.hapi.companion.feature.settings.ChatSettings
 import app.hapi.companion.feature.chat.composer.ChatComposer
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.chat.ToolCallBlock
@@ -44,17 +45,24 @@ class CodexPlanActionsTest {
         val continued = mutableListOf<String>()
         compose.setContent {
             HapiTheme {
-                CompositionLocalProvider(LocalChatInteractions provides ChatInteractions(
-                    flavor = "codex", permissionOverrides = emptyMap(),
-                    resolvePermission = { _, _ -> error("Plan is not a permission") }, retryFailedMessage = {},
-                    codexPlanActions = state.value,
-                    implementCodexPlan = { implemented += it; state.value = state.value.copy(pendingPlanId = it) },
-                    continueCodexPlan = { continued += it },
-                )) {
+                // (Tapping a plan's header opens its details, as on the web; under the
+                // Chat setting that starts plans folded — Android's own — the header
+                // folds the card instead, which is what this test is about.)
+                CompositionLocalProvider(
+                    LocalChatSettings provides ChatSettings(toolCardsCollapsed = true),
+                    LocalChatInteractions provides ChatInteractions(
+                        flavor = "codex", permissionOverrides = emptyMap(),
+                        resolvePermission = { _, _ -> error("Plan is not a permission") }, retryFailedMessage = {},
+                        codexPlanActions = state.value,
+                        implementCodexPlan = { implemented += it; state.value = state.value.copy(pendingPlanId = it) },
+                        continueCodexPlan = { continued += it },
+                    ),
+                ) {
                     Column(Modifier.verticalScroll(rememberScrollState())) { ToolCallBlockView(proposal(), null) }
                 }
             }
         }
+        compose.onNodeWithText("Plan proposal").performClick()
         compose.onNodeWithText("Plan document").assertIsDisplayed()
         compose.onNodeWithText("Awaiting approval").assertDoesNotExist()
         compose.onNodeWithTag("plan-implement-proposal").performScrollTo().assertIsEnabled()

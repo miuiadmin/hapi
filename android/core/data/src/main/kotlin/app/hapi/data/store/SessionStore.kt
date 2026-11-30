@@ -495,6 +495,9 @@ class SessionStore(
                 lastUserMessageAt = session.lastUserMessageAt?.let { maxOf(existing?.lastUserMessageAt ?: 0, it) } ?: existing?.lastUserMessageAt,
                 futureScheduledMessageCount = existing?.futureScheduledMessageCount ?: 0,
                 nextScheduledAt = existing?.nextScheduledAt,
+                // Nor the hub's task counts; the list refetch brings them.
+                activeTaskCount = existing?.activeTaskCount ?: 0,
+                nextTaskRunAt = existing?.nextTaskRunAt,
                 attachedJob = existing?.attachedJob,
                 attachedJobUpdatedAt = existing?.attachedJobUpdatedAt ?: 0,
             )

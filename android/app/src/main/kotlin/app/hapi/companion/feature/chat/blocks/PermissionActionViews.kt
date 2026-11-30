@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -24,10 +22,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.PermissionAction
 import app.hapi.companion.feature.chat.PermissionRowOverride
@@ -38,6 +36,11 @@ import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.catalog.Flavors
+
+import app.hapi.companion.ui.components.HapiActionMenu
+import app.hapi.companion.ui.components.HapiActionMenuGap
+import app.hapi.companion.ui.components.HapiActionMenuRow
+
 
 /**
  * Pending-permission footers (B-M3b): the approval buttons for ordinary tool
@@ -180,23 +183,24 @@ private fun PermissionActionsRow(
             Box {
                 IconButton(onClick = { overflowOpen = true }, enabled = !resolving) {
                     Icon(
-                        painterResource(R.drawable.ic_sym_more_horiz),
+                        imageVector = HapiIcons.MoreHorizontal,
                         contentDescription = stringResource(R.string.chat_perm_more_options),
                         tint = MaterialTheme.hapi.textSecondary,
                     )
                 }
-                DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
+                HapiActionMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
                     if (options.canAllowForSession) {
-                        DropdownMenuItem(
+                        HapiActionMenuRow(
                             text = { Text(stringResource(R.string.chat_perm_allow_for_session)) },
                             onClick = {
                                 overflowOpen = false
                                 onAction(requestId, PermissionAction.AllowForSession)
                             },
                         )
+                        HapiActionMenuGap()
                     }
                     if (options.canAllowAllEdits) {
-                        DropdownMenuItem(
+                        HapiActionMenuRow(
                             text = { Text(stringResource(R.string.chat_perm_allow_all_edits)) },
                             onClick = {
                                 overflowOpen = false

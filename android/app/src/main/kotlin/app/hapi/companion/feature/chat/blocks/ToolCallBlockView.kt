@@ -1,7 +1,5 @@
 package app.hapi.companion.feature.chat.blocks
 
-import androidx.annotation.DrawableRes
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,14 +8,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -32,7 +32,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -43,16 +44,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.PermissionRowOverride
 import app.hapi.companion.feature.chat.permissions.PermissionVerdictLabel
 import app.hapi.companion.feature.chat.permissions.PermissionVerdicts
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolPermission
@@ -102,21 +107,38 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
 
     ToolCardSurface(modifier) {
         Column {
+            // A plan's body is inline, as on the web, whose card keeps the
+            // details chevron: tapping the header opens the tool's details
+            // (the web: a dialog with the proposal, its input and result).
+            // The chevron only turns into a fold mark, and the tap into a
+            // fold, when the Chat settings ask for plan cards to start folded
+            // (Android's own setting).
             ToolSummaryRow(
-                presentation, tool.state, expanded = expanded.takeIf { planProposal },
+                presentation, tool.state, expanded = expanded.takeIf { planProposal && chatSettings.toolCardsCollapsed },
+                tool = tool,
                 // The approval section owns the pending state; a "pending"
                 // chip beside "Awaiting approval" would repeat it (iOS showsStatus).
                 showStatus = pendingApproval == null,
                 onClick = {
-                    if (planProposal) expanded = !expanded else inspection?.openTool(block.id)
+                    if (planProposal && chatSettings.toolCardsCollapsed) expanded = !expanded else inspection?.openTool(block.id)
                 },
             )
 
-            if (planProposal && expanded) {
+            // A to-do or plan tool that has a checklist shows it in the card,
+            // as on the web (`TodoWriteView`, `UpdatePlanView`).
+            val checklist = isChecklistTool(tool.name) && hasChecklist(tool.input)
+            if ((planProposal && expanded) || checklist) {
+                // web: a `px-3 pb-3 pt-1` box around the body, 4px further
+                // down (`mt-1`) under a detail line.
                 ToolCallBody(
                     tool = tool,
                     basePath = basePath,
-                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    modifier = Modifier.padding(
+                        start = 12.dp, end = 12.dp, bottom = 12.dp,
+                        top = if (presentation.subtitle == null) 4.dp else 8.dp,
+                    ),
+                    showSourceToggle = false,
+                    checklistOnly = checklist,
                 )
             }
 
@@ -149,11 +171,11 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
     }
 }
 
-/** Neutral rounded card shared by tool, group and approval rows (iOS `theme.surface`). */
+/** Neutral rounded card shared by tool, group and approval rows: the web's `--app-tool-card-bg` at `rounded-[20px]`. */
 @Composable
 internal fun ToolCardSurface(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.hapi.cardSurface,
         modifier = modifier.fillMaxWidth(),
         content = content,
@@ -161,7 +183,7 @@ internal fun ToolCardSurface(modifier: Modifier = Modifier, content: @Composable
 }
 
 /**
- * Pending approval: a quiet status line (hourglass + caption, with the
+ * Pending approval: a quiet status line (lock + caption, with the
  * full-input link on the same line) above the shared action buttons. While
  * submitting, a spinner takes the status icon's slot.
  */
@@ -181,9 +203,10 @@ private fun ApprovalSection(resolving: Boolean, onViewInput: () -> Unit, actions
                         color = MaterialTheme.hapi.textSecondary,
                     )
                 } else {
+                    // web: what waits on the operator is a lock, amber.
                     Icon(
-                        painterResource(R.drawable.ic_sym_hourglass_empty), contentDescription = null,
-                        tint = MaterialTheme.hapi.warning, modifier = Modifier.size(16.dp),
+                        HapiIcons.ToolStatusPending, contentDescription = null,
+                        tint = HapiPalette.amber600, modifier = Modifier.size(16.dp),
                     )
                 }
             }
@@ -220,18 +243,19 @@ private fun ToolCardLink(text: String, onClick: () -> Unit) {
             text, style = HapiTypography.rowSubtitle, color = MaterialTheme.hapi.textSecondary,
             modifier = Modifier.weight(1f),
         )
+        // web `DetailsIcon`: a 16px chevron.
         Icon(
-            painterResource(R.drawable.ic_sym_chevron_right), contentDescription = null,
-            tint = MaterialTheme.hapi.textSecondary, modifier = Modifier.size(18.dp),
+            HapiIcons.ToolDetails, contentDescription = null,
+            tint = MaterialTheme.hapi.textSecondary, modifier = Modifier.size(16.dp),
         )
     }
 }
 
 /**
- * One tool summary: monochrome symbol, 15sp medium title (middle-truncated so
- * file names and command tails survive), one-line secondary subtitle, quiet
- * trailing status + chevron. Success shows nothing; running and errors stay
- * visible. At large font scales the status moves under the text.
+ * One tool summary: the web tool card's header — the tool's glyph, a 14/17.5
+ * medium title that wraps as any text does, a monospace detail line under it
+ * (where there is one), the elapsed time, the status ring and the chevron.
+ * At large font scales the trailing icons move under the text.
  */
 @Composable
 internal fun ToolSummaryRow(
@@ -239,6 +263,8 @@ internal fun ToolSummaryRow(
     state: String,
     expanded: Boolean? = null,
     showStatus: Boolean = true,
+    /** The call whose timing closes the title line; null leaves it out. */
+    tool: ChatToolCall? = null,
     onClick: () -> Unit,
 ) {
     ToolSummaryLayout(
@@ -248,13 +274,15 @@ internal fun ToolSummaryRow(
         expanded = expanded,
         onClick = onClick,
     ) {
-        if (showStatus && state != ToolState.COMPLETED) ToolStatusIndicator(state)
+        // The web lists a finished tool with its duration and a green check.
+        tool?.let { ToolTiming(it) }
+        if (showStatus) ToolStatusIndicator(state)
     }
 }
 
 @Composable
 internal fun ToolSummaryLayout(
-    @DrawableRes icon: Int,
+    icon: ImageVector,
     title: String,
     subtitle: String?,
     expanded: Boolean? = null,
@@ -262,95 +290,109 @@ internal fun ToolSummaryLayout(
     status: @Composable () -> Unit,
 ) {
     val stacked = LocalDensity.current.fontScale >= 1.5f
-    val secondary = MaterialTheme.hapi.textSecondary
+    val tokens = MaterialTheme.hapiTokens
+    val hint = MaterialTheme.hapi.hint
+    // The web tool card header (`CardHeader p-3`, `pb-2` under a detail line):
+    // 12px of padding — 8px below when there is a detail line — a 14px glyph
+    // 8px before a 14/17.5 medium title (`break-words`: it wraps), the detail
+    // line 4px under it in monospace at 12/16 (`font-mono text-xs
+    // text-[tool-card-subtitle] break-all`), and the trailing icons centred
+    // on the whole column, 2px up when there is a detail line.
     Column(
         Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
-            .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+            .heightIn(min = 38.dp)
+            .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = if (subtitle == null) 12.dp else 8.dp),
         verticalArrangement = Arrangement.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.Top) {
-                // Centered on the 20sp title line.
+                // The web's glyph for the tool, 14px, stroked at 1.8.
                 Icon(
-                    painterResource(icon), contentDescription = null, tint = secondary,
-                    modifier = Modifier.padding(top = 2.dp, end = 10.dp).size(16.dp),
+                    imageVector = icon, contentDescription = null, tint = tokens.toolCardAccent,
+                    modifier = Modifier.padding(top = 1.75.dp, end = 8.dp).size(14.dp),
                 )
-                Column {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        title, style = HapiTypography.rowTitle, color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = if (stacked) 2 else 1,
-                        overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis,
+                        title,
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 17.5.sp, fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = if (stacked) 2 else Int.MAX_VALUE,
+                        overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
                     )
                     subtitle?.let {
                         Text(
-                            it, style = HapiTypography.rowSubtitle, color = secondary,
-                            maxLines = if (stacked) 2 else 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 2.dp),
+                            it,
+                            style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                            color = tokens.toolCardSubtitle,
+                            maxLines = if (stacked) 2 else Int.MAX_VALUE,
+                            overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
                         )
                     }
                 }
             }
-            if (!stacked) SummaryTrailing(expanded, status)
+            if (!stacked) SummaryTrailing(expanded, status, if (subtitle == null) Modifier else Modifier.offset(y = -2.dp))
         }
-        if (stacked) Row(Modifier.padding(start = 26.dp, top = 6.dp)) { SummaryTrailing(expanded, status) }
+        if (stacked) Row(Modifier.padding(start = 22.dp, top = 6.dp)) { SummaryTrailing(expanded, status) }
     }
 }
 
 @Composable
-private fun SummaryTrailing(expanded: Boolean?, status: @Composable () -> Unit) {
+private fun SummaryTrailing(expanded: Boolean?, status: @Composable () -> Unit, modifier: Modifier = Modifier) {
     Row(
-        Modifier.padding(start = 8.dp),
+        modifier.padding(start = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         status()
+        // web `DetailsIcon`; an expanded card (Android's inline body) points down.
         Icon(
-            painterResource(if (expanded == true) R.drawable.ic_sym_expand_more else R.drawable.ic_sym_chevron_right),
+            imageVector = if (expanded == true) HapiIcons.ChevronDown else HapiIcons.ToolDetails,
             contentDescription = null,
-            tint = MaterialTheme.hapi.textSecondary,
-            modifier = Modifier.size(18.dp),
-        )
-    }
-}
-
-/** Running: neutral spinner. Error: red symbol + label. Pending: quiet chip. Success: a check (inspector only). */
-@Composable
-internal fun ToolStatusIndicator(state: String) {
-    when (state) {
-        ToolState.RUNNING -> CircularProgressIndicator(
-            modifier = Modifier.size(14.dp),
-            strokeWidth = 1.5.dp,
-            color = MaterialTheme.hapi.textSecondary,
-        )
-        ToolState.PENDING -> StatusChip(
-            text = stringResource(R.string.chat_tool_status_pending),
-            tint = MaterialTheme.hapi.textSecondary,
-        )
-        ToolState.ERROR -> StatusChip(
-            text = stringResource(R.string.chat_tool_status_error),
-            tint = MaterialTheme.colorScheme.error,
-            icon = R.drawable.ic_sym_error,
-        )
-        else -> Icon(
-            painterResource(R.drawable.ic_sym_check),
-            contentDescription = stringResource(R.string.chat_tool_status_done),
-            tint = MaterialTheme.hapi.textSecondary,
+            tint = MaterialTheme.hapi.hint,
             modifier = Modifier.size(16.dp),
         )
     }
 }
 
+/**
+ * The web's `ToolStatusIcon`: a 12px glyph and no label — a ring that turns
+ * while the tool runs, an amber lock while it waits on the operator, a red
+ * crossed circle when it failed, a green circled check when it is done.
+ */
 @Composable
-private fun StatusChip(text: String, tint: Color, @DrawableRes icon: Int? = null) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(tint.copy(alpha = 0.12f))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-    ) {
-        icon?.let { Icon(painterResource(it), contentDescription = null, tint = tint, modifier = Modifier.padding(end = 3.dp).size(12.dp)) }
-        Text(text = text, style = HapiTypography.caption.copy(fontWeight = FontWeight.Medium), color = tint)
+internal fun ToolStatusIndicator(state: String) {
+    // Tailwind's `animate-spin`: one turn a second, in a straight line.
+    val turn by rememberInfiniteTransition(label = "tool-running").animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
+        label = "tool-running-turn",
+    )
+    when (state) {
+        ToolState.RUNNING -> Icon(
+            imageVector = HapiIcons.ToolStatusRunning,
+            contentDescription = stringResource(R.string.chat_tool_status_running),
+            tint = MaterialTheme.hapi.hint,
+            modifier = Modifier.size(12.dp).rotate(turn),
+        )
+        ToolState.PENDING -> Icon(
+            imageVector = HapiIcons.ToolStatusPending,
+            contentDescription = stringResource(R.string.chat_tool_status_pending),
+            tint = HapiPalette.amber600,
+            modifier = Modifier.size(12.dp),
+        )
+        ToolState.ERROR -> Icon(
+            imageVector = HapiIcons.ToolStatusError,
+            contentDescription = stringResource(R.string.chat_tool_status_error),
+            tint = HapiPalette.red600,
+            modifier = Modifier.size(12.dp),
+        )
+        else -> Icon(
+            imageVector = HapiIcons.ToolStatusDone,
+            contentDescription = stringResource(R.string.chat_tool_status_done),
+            tint = HapiPalette.emerald600,
+            modifier = Modifier.size(12.dp),
+        )
     }
 }
 
@@ -367,8 +409,8 @@ private fun PermissionStateRow(permission: ToolPermission, tool: ChatToolCall, f
     if (permission.status == "pending") {
         PermissionLine(
             text = stringResource(R.string.chat_tool_awaiting_approval_badge),
-            icon = R.drawable.ic_sym_hourglass_empty,
-            tint = MaterialTheme.hapi.warning,
+            icon = HapiIcons.ToolStatusPending,
+            tint = HapiPalette.amber600,
         )
         return
     }
@@ -379,11 +421,11 @@ private fun PermissionStateRow(permission: ToolPermission, tool: ChatToolCall, f
     PermissionLine(
         text = permissionVerdictLabel(verdict.label) + (verdict.reason?.let { " · $it" } ?: ""),
         icon = when (verdict.label) {
-            PermissionVerdictLabel.DENIED, PermissionVerdictLabel.ABORTED -> R.drawable.ic_sym_cancel
-            PermissionVerdictLabel.CANCELED -> R.drawable.ic_sym_close
-            PermissionVerdictLabel.WAITING_FOR_APPROVAL -> R.drawable.ic_sym_hourglass_empty
+            PermissionVerdictLabel.DENIED, PermissionVerdictLabel.ABORTED -> HapiIcons.ToolStatusError
+            PermissionVerdictLabel.CANCELED -> HapiIcons.Close
+            PermissionVerdictLabel.WAITING_FOR_APPROVAL -> HapiIcons.ToolStatusPending
             PermissionVerdictLabel.RESOLVED -> null
-            else -> R.drawable.ic_sym_check_circle
+            else -> HapiIcons.ToolStatusDone
         },
         tint = if (negative) MaterialTheme.colorScheme.error else MaterialTheme.hapi.textSecondary,
     )
@@ -403,12 +445,12 @@ private fun permissionVerdictLabel(label: PermissionVerdictLabel): String = when
 }
 
 @Composable
-private fun PermissionLine(text: String, @DrawableRes icon: Int?, tint: Color) {
+private fun PermissionLine(text: String, icon: ImageVector?, tint: Color) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
     ) {
-        icon?.let { Icon(painterResource(it), contentDescription = null, tint = tint, modifier = Modifier.padding(end = 6.dp).size(14.dp)) }
+        icon?.let { Icon(imageVector = it, contentDescription = null, tint = tint, modifier = Modifier.padding(end = 6.dp).size(14.dp)) }
         Text(text = text, style = HapiTypography.caption, color = tint)
     }
 }
@@ -474,3 +516,4 @@ private fun ToolCallBlockPreview() {
         }
     }
 }
+

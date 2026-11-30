@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.ui.text.style.TextDecoration
+import app.hapi.companion.ui.theme.HapiPalette
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -20,10 +23,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.displayPath
 import app.hapi.companion.feature.chat.terminalCommand
@@ -67,12 +70,27 @@ import kotlinx.serialization.json.JsonPrimitive
  * - anything else → pretty-printed JSON input, then the generic result.
  */
 @Composable
-internal fun ToolCallBody(tool: ChatToolCall, basePath: String?, modifier: Modifier = Modifier) {
+internal fun ToolCallBody(
+    tool: ChatToolCall,
+    basePath: String?,
+    modifier: Modifier = Modifier,
+    /** The "source" toggle under the content (the inspector's); off in a card's inline body, as on the web. */
+    showSourceToggle: Boolean = true,
+    /**
+     * A to-do or plan tool's card body is its checklist and nothing else
+     * (web `TodoWriteView`, `UpdatePlanView`); the inspector shows the
+     * input and the result too.
+     */
+    checklistOnly: Boolean = false,
+) {
     val questionTool = isQuestionDetailsTool(tool.name)
     val plan = planProposalMarkdown(tool)
     val answers = if (questionTool) tool.permission?.answers else null
+    val checklist = if (checklistOnly) checklistItems(tool.input) else null
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (questionTool) {
+        if (checklist != null) {
+            ChecklistList(checklist)
+        } else if (questionTool) {
             QuestionToolBody(tool)
         } else if (plan != null) {
             // Plans are reading documents, never paged/truncated tool source.
@@ -84,15 +102,15 @@ internal fun ToolCallBody(tool: ChatToolCall, basePath: String?, modifier: Modif
             ToolResultSection(tool)
         }
         var sourceExpanded by rememberSaveable(tool.id) { mutableStateOf(false) }
-        if (tool.input != null || tool.result != null || answers != null) {
+        if (showSourceToggle && (tool.input != null || tool.result != null || answers != null)) {
             TextButton(
                 onClick = { sourceExpanded = !sourceExpanded },
                 contentPadding = PaddingValues(start = 0.dp, end = 12.dp),
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.hapi.textSecondary),
             ) {
                 Icon(
-                    painterResource(if (sourceExpanded) R.drawable.ic_sym_expand_more else R.drawable.ic_sym_chevron_right),
-                    contentDescription = null, modifier = Modifier.size(18.dp),
+                    imageVector = if (sourceExpanded) HapiIcons.ChevronDown else HapiIcons.ToolDetails,
+                    contentDescription = null, modifier = Modifier.size(16.dp),
                 )
                 Text(stringResource(R.string.files_viewer_source), style = HapiTypography.rowSubtitle, modifier = Modifier.padding(start = 4.dp))
             }
@@ -226,30 +244,7 @@ private fun ToolInputSection(tool: ChatToolCall, basePath: String?) {
         // `todo_write` (DSH) arrives through the toolPresentationName alias.
         name == "TodoWrite" || name == "update_plan" -> {
             val items = checklistItems(input)
-            if (items.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    items.forEach { item ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = when (item.state) {
-                                    ChecklistState.DONE -> HapiSquareCheckGlyph
-                                    ChecklistState.IN_PROGRESS -> HapiCircleDotGlyph
-                                    ChecklistState.PENDING -> HapiSquareGlyph
-                                },
-                                contentDescription = null,
-                                modifier = Modifier.padding(end = 6.dp).size(14.dp),
-                                tint = MaterialTheme.hapi.hint,
-                            )
-                            Text(
-                                text = item.text,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                }
-            } else {
-                GenericJsonInput(input)
-            }
+            if (items.isNotEmpty()) ChecklistList(items) else GenericJsonInput(input)
         }
 
         name == "request_user_input_async" -> {
@@ -438,14 +433,58 @@ internal fun languageForPath(path: String?): String? {
 
 private fun JsonPrimitive.contentOrNullIfNotString(): String? = if (isString) content else null
 
+/**
+ * The checklist a to-do or plan tool carries, as the web's `ChecklistList`
+ * draws it: one 14/20 line per item, 4px apart — "☑ what is done" in green
+ * with a strike through it, "◉ what is in progress" in the link colour,
+ * "☐ what is left" in the hint colour. (The web sets those characters; here
+ * they are shapes of the same width in the line's box.)
+ */
+@Composable
+internal fun ChecklistList(items: List<ChecklistItem>, modifier: Modifier = Modifier) {
+    val link = MaterialTheme.hapi.link
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        items.forEach { item ->
+            val tone = when (item.state) {
+                ChecklistState.DONE -> HapiPalette.emerald600
+                ChecklistState.IN_PROGRESS -> link
+                ChecklistState.PENDING -> MaterialTheme.hapi.hint
+            }
+            val style = MaterialTheme.typography.bodyMedium.copy(
+                color = tone,
+                textDecoration = if (item.state == ChecklistState.DONE) TextDecoration.LineThrough else null,
+            )
+            // web: the character, a space, the text — an em box and 4px.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = when (item.state) {
+                        ChecklistState.DONE -> HapiSquareCheckGlyph
+                        ChecklistState.IN_PROGRESS -> HapiCircleDotGlyph
+                        ChecklistState.PENDING -> HapiSquareGlyph
+                    },
+                    contentDescription = null,
+                    modifier = Modifier.padding(end = 5.dp).size(13.dp),
+                    tint = tone,
+                )
+                Text(text = item.text.ifBlank { "(empty)" }, style = style)
+            }
+        }
+    }
+}
+
 /** Checklist row state + text for TodoWrite `todos` / update_plan `plan` / todo_write (DSH) `todos` items. */
-private data class ChecklistItem(val state: ChecklistState, val text: String)
+internal data class ChecklistItem(val state: ChecklistState, val text: String)
 
-private enum class ChecklistState { DONE, IN_PROGRESS, PENDING }
+internal enum class ChecklistState { DONE, IN_PROGRESS, PENDING }
 
-private fun checklistItems(input: JsonElement?): List<ChecklistItem> {
-    val obj = input as? JsonObject ?: return emptyList()
-    val array = (obj["todos"] as? JsonArray) ?: (obj["plan"] as? JsonArray) ?: return emptyList()
+/** Web `parseChecklistEntries`: an item is an object with its text (`content` or `step`); "completed" and "in_progress" are the only states it knows. */
+internal fun checklistItems(input: JsonElement?): List<ChecklistItem> {
+    return checklistItems(input, "todos") ?: checklistItems(input, "plan").orEmpty()
+}
+
+private fun checklistItems(input: JsonElement?, key: String): List<ChecklistItem>? {
+    val obj = input as? JsonObject ?: return null
+    val array = obj[key] as? JsonArray ?: return null
     return array.mapNotNull { entry ->
         val item = entry as? JsonObject ?: return@mapNotNull null
         val content = (item["content"] as? JsonPrimitive)?.contentOrNullIfNotString()
@@ -453,7 +492,7 @@ private fun checklistItems(input: JsonElement?): List<ChecklistItem> {
             ?: return@mapNotNull null
         val status = (item["status"] as? JsonPrimitive)?.contentOrNullIfNotString()
         val state = when (status) {
-            "completed", "complete", "done" -> ChecklistState.DONE
+            "completed" -> ChecklistState.DONE
             "in_progress" -> ChecklistState.IN_PROGRESS
             else -> ChecklistState.PENDING
         }

@@ -1,6 +1,7 @@
 package app.hapi.companion.ui.markdown
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,9 +14,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -26,12 +28,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.Placeable
@@ -52,6 +59,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -60,6 +68,7 @@ import app.hapi.companion.feature.chat.LocalChatMedia
 import app.hapi.companion.ui.components.HapiSquareCheckGlyph
 import app.hapi.companion.ui.components.HapiSquareGlyph
 import app.hapi.companion.ui.theme.HapiExtendedColors
+import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.markdown.HrefDecision
 import app.hapi.protocol.markdown.HrefPolicy
@@ -94,6 +103,18 @@ import org.commonmark.node.SoftLineBreak
 import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.Text as MdText
 import org.commonmark.node.ThematicBreak
+import androidx.compose.runtime.key
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.TextUnit
 
 // ── Link handling ────────────────────────────────────────────────────────────
 
@@ -155,10 +176,15 @@ fun Markdown(text: String, modifier: Modifier = Modifier) {
         }
         cache.cached(text) ?: prepared
     }
-    val baseStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 24.sp)
+    // The reading style is the theme's body token (the web's chat text,
+    // 15/28), scaled by the display setting like every other reading surface.
+    val baseStyle = LocalHapiTypeStyles.current.body
     CompositionLocalProvider(LocalTextStyle provides baseStyle) {
-        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (parsed != null) MarkdownBlockChildren(parsed.document, parsed)
+        // The web drops a last paragraph's bottom margin (`last:mb-0`), not a
+        // list's, a quote's or a table's: what remains is room under the text.
+        val trailing = parsed?.document?.lastChild?.let { blockMargins(it, last = true).bottom } ?: 0.dp
+        Column(modifier = modifier.padding(bottom = trailing)) {
+            if (parsed != null) MarkdownBlockChildren(parsed.document, parsed, inListItem = false)
             else Text(text)
         }
     }
@@ -201,17 +227,66 @@ internal fun prepareDocument(text: String): ParsedMarkdown {
 
 // ── Block rendering ──────────────────────────────────────────────────────────
 
+/**
+ * The blocks of [parent], as far apart as the web's margins leave them
+ * (`markdown-text.tsx`): each block's own margins, the larger of two
+ * neighbours' touching margins, none above the first. A list item's own text
+ * is bare markup there, so a paragraph that is an item's only block has no
+ * margins of its own.
+ */
 @Composable
-private fun MarkdownBlockChildren(parent: Node, parsed: ParsedMarkdown) {
-    var child = parent.firstChild
-    while (child != null) {
-        MarkdownBlock(child, parsed)
-        child = child.next
+private fun MarkdownBlockChildren(parent: Node, parsed: ParsedMarkdown, inListItem: Boolean) {
+    // "Loose" items — more than one paragraph — wrap each in a `<p>` on the web too.
+    val looseItem = inListItem && parent.children().count { it is Paragraph } > 1
+    val children = parent.children().toList()
+    children.forEachIndexed { index, node ->
+        val first = index == 0
+        val last = index == children.lastIndex
+        val own = blockMargins(node, looseItem, first, last)
+        val gap = if (first) {
+            own.top
+        } else {
+            val above = children[index - 1]
+            val below = blockMargins(above, looseItem, first = false, last = false).bottom
+            // `.aui-md :where(p + ul, p + ol, p + blockquote, p + .aui-md-table-wrapper)`.
+            if (!inListItem && above is Paragraph &&
+                (node is BulletList || node is OrderedList || node is BlockQuote || node is TableBlock)
+            ) {
+                13.6.dp
+            } else {
+                maxOf(below, own.top)
+            }
+        }
+        key(node) {
+            Box(Modifier.padding(top = gap)) { MarkdownBlock(node, parsed, inListItem) }
+        }
     }
 }
 
+private fun Node.children(): Sequence<Node> = generateSequence(firstChild) { it.next }
+
+/** A block's CSS margins on the web, top and bottom. */
+private class BlockMargins(val top: Dp, val bottom: Dp)
+
+/** `my-2.5`, `mt-4`, `my-3`… of the web's markdown elements; the first and last children lose the paragraph's. */
+private fun blockMargins(node: Node, inLooseItem: Boolean = false, first: Boolean = false, last: Boolean = false): BlockMargins = when (node) {
+    // A tight item's text is not wrapped in a `<p>` there, so it has no margins.
+    is Paragraph -> if (!inLooseItem && node.parent is ListItem) {
+        BlockMargins(0.dp, 0.dp)
+    } else {
+        BlockMargins(if (first) 0.dp else 10.dp, if (last) 0.dp else 10.dp)
+    }
+    is Heading -> BlockMargins(if (first) 0.dp else when (node.level) { 1, 2 -> 16.dp; 3, 4 -> 12.dp; else -> 10.dp }, 0.dp)
+    is BulletList, is OrderedList -> BlockMargins(10.dp, 10.dp)
+    is BlockQuote, is TableBlock -> BlockMargins(12.dp, 12.dp)
+    is ThematicBreak -> BlockMargins(16.dp, 16.dp)
+    is MathBlockNode -> BlockMargins(14.4.dp, 14.4.dp)
+    // Code blocks and raw HTML have no margins of their own (`aui-md-pre-wrapper`).
+    else -> BlockMargins(0.dp, 0.dp)
+}
+
 @Composable
-private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown) {
+private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolean) {
     when (node) {
         is Paragraph -> MarkdownInlineText(node)
         is Heading -> MarkdownInlineText(node, style = headingStyle(node.level))
@@ -235,21 +310,30 @@ private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown) {
         is ThematicBreak -> HorizontalDivider(color = MaterialTheme.hapi.divider)
         is HtmlBlock -> HtmlBlockFallback(node.literal.orEmpty())
         is MathBlockNode -> KaTeXMathBlock(latex = node.latex)
-        else -> if (node.firstChild != null) MarkdownBlockChildren(node, parsed)
+        else -> if (node.firstChild != null) MarkdownBlockChildren(node, parsed, inListItem)
     }
 }
 
 @Composable
 private fun headingStyle(level: Int): TextStyle {
-    // Chat headings are compact (web: 1.05rem..0.88rem semibold).
+    // Web: h1 `text-[1.05rem]`, h2 `text-base` (which brings its own 24px line),
+    // h3 0.95rem, h4 0.92rem, h5 0.9rem, h6 0.88rem — all semibold on the body's
+    // 28px line otherwise, h1 and h2 tracked -0.01em.
     val base = LocalTextStyle.current
-    val size = when (level) {
-        1 -> 18.sp
-        2 -> 17.sp
-        3 -> 16.sp
-        else -> 15.sp
-    }
-    return base.copy(fontSize = size, lineHeight = size * 1.4, fontWeight = FontWeight.SemiBold)
+    val rem = 16.sp
+    return base.copy(
+        fontSize = when (level) {
+            1 -> rem * 1.05f
+            2 -> rem
+            3 -> rem * 0.95f
+            4 -> rem * 0.92f
+            5 -> rem * 0.9f
+            else -> rem * 0.88f
+        },
+        lineHeight = if (level == 2) rem * 1.5f else base.lineHeight,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = if (level <= 2) (-0.01).em else base.letterSpacing,
+    )
 }
 
 @Composable
@@ -258,7 +342,8 @@ private fun MarkdownBlockQuote(node: BlockQuote, parsed: ParsedMarkdown) {
     Row(
         modifier = Modifier
             .height(IntrinsicSize.Min)
-            .clip(RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
+            // web: `rounded-r-2xl` behind a 3px bar, `px-4 py-3`; `my-3` is the caller's.
+            .clip(RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp))
             .background(colors.blockquoteBackground),
     ) {
         Box(
@@ -268,11 +353,8 @@ private fun MarkdownBlockQuote(node: BlockQuote, parsed: ParsedMarkdown) {
                 .background(colors.blockquoteBar),
         )
         CompositionLocalProvider(LocalContentColor provides colors.blockquoteForeground) {
-            Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MarkdownBlockChildren(node, parsed)
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                MarkdownBlockChildren(node, parsed, inListItem = false)
             }
         }
     }
@@ -280,7 +362,8 @@ private fun MarkdownBlockQuote(node: BlockQuote, parsed: ParsedMarkdown) {
 
 @Composable
 private fun MarkdownList(list: Node, ordered: Boolean, parsed: ParsedMarkdown) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    // web: `[&>li]:mt-1.5` — 6px between two items, none above the first.
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         var index = (list as? OrderedList)?.markerStartNumber ?: 1
         var item = list.firstChild
         while (item != null) {
@@ -289,7 +372,7 @@ private fun MarkdownList(list: Node, ordered: Boolean, parsed: ParsedMarkdown) {
                 val marker = when {
                     task != null -> null // task rows draw a glyph marker instead
                     ordered -> "$index."
-                    else -> "•" // bullet
+                    else -> null // bullet rows draw a disc
                 }
                 MarkdownListItem(item, marker, parsed, task = task)
                 index += 1
@@ -302,6 +385,9 @@ private fun MarkdownList(list: Node, ordered: Boolean, parsed: ParsedMarkdown) {
 @Composable
 private fun MarkdownListItem(item: ListItem, marker: String?, parsed: ParsedMarkdown, task: Boolean? = null) {
     Row {
+        // web: `pl-6` puts the text 24px in; the outside marker (hint
+        // colored) ends 12px short of it. Both kinds of marker keep the
+        // text on that line, measured on the web's reference page.
         if (task != null) {
             // OEM emoji fonts colorize U+2610/U+2611, so task checkboxes draw
             // as stroke glyphs instead of text markers.
@@ -309,26 +395,80 @@ private fun MarkdownListItem(item: ListItem, marker: String?, parsed: ParsedMark
                 imageVector = if (task) HapiSquareCheckGlyph else HapiSquareGlyph,
                 contentDescription = null,
                 modifier = Modifier
-                    .widthIn(min = 22.dp)
-                    .padding(end = 4.dp)
+                    .width(ListIndent)
+                    .padding(end = 6.dp)
                     .size(14.dp),
                 tint = MaterialTheme.hapi.hint,
             )
+        } else if (marker != null) {
+            // A wide marker ("10.") grows leftward, as an outside one does,
+            // instead of wrapping inside the slot.
+            Box(Modifier.width(ListIndent)) {
+                Text(
+                    text = marker,
+                    style = LocalTextStyle.current,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .wrapContentWidth(unbounded = true, align = Alignment.Start)
+                        .padding(end = NumberGap),
+                )
+            }
         } else {
+            // web `list-disc`: a disc a third of an em across, its center a
+            // third of an em above the baseline. Drawn on an invisible glyph
+            // of the text's own style: the device font's bullet is smaller,
+            // and this way the disc follows whatever baseline the text gets.
+            val hint = MaterialTheme.hapi.hint
+            val style = LocalTextStyle.current
+            var line by remember(style) { mutableStateOf<DiscLine?>(null) }
             Text(
-                text = marker.orEmpty(),
-                style = LocalTextStyle.current,
-                color = MaterialTheme.hapi.hint,
+                text = "0",
+                style = style,
+                color = Color.Transparent,
+                maxLines = 1,
+                softWrap = false,
+                onTextLayout = { result ->
+                    line = DiscLine(
+                        baseline = result.firstBaseline,
+                        em = with(result.layoutInput.density) { if (style.fontSize.isSp) style.fontSize.toPx() else 15f },
+                    )
+                },
                 modifier = Modifier
-                    .widthIn(min = 22.dp)
-                    .padding(end = 4.dp),
+                    .width(ListIndent)
+                    .drawBehind {
+                        val (baseline, em) = line ?: return@drawBehind
+                        drawCircle(
+                            color = hint,
+                            radius = em * 0.165f,
+                            center = Offset(MarkerGap.toPx() - DiscEmRadius * em, baseline - DiscEmLift * em),
+                        )
+                    },
             )
         }
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            MarkdownBlockChildren(item, parsed)
+        Column {
+            MarkdownBlockChildren(item, parsed, inListItem = true)
         }
     }
 }
+
+/** Web `pl-6` on `ul` / `ol`: where a list item's text starts, at every level. */
+private val ListIndent = 24.dp
+
+/** Web: a bullet's right edge sits this far from the item's text. */
+private val MarkerGap = 12.dp
+
+/** Web: a number's right edge sits this far from the item's text (measured: "1." ends at 35, the text starts at 40). */
+private val NumberGap = 5.dp
+
+/** The first line of an invisible text, as laid out: where its baseline is, in px, and its em. */
+private data class DiscLine(val baseline: Float, val em: Float)
+
+/** Web `list-disc`, measured on the 15px face: a 5px disc… */
+private const val DiscEmRadius = 0.165f
+
+/** …whose center is 4.9px above the baseline. */
+private const val DiscEmLift = 0.327f
 
 @Composable
 private fun HtmlBlockFallback(literal: String) {
@@ -354,13 +494,19 @@ private fun MarkdownTable(table: TableBlock) {
     if (rows.isEmpty()) return
     val columnCount = rows.maxOf { it.cells.size }
 
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.tableBackground)
-            .horizontalScroll(rememberScrollState()),
-    ) {
-        TableGrid(rows, columnCount, colors)
+    // web: `my-3 rounded-xl bg-[var(--app-md-table-bg)]`, filling the message width.
+    // The container's width is read outside the scroller, whose constraints are unbounded.
+    // `my-3` is the caller's (the margins around blocks).
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val fillWidth = maxWidth
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.tableBackground)
+                .horizontalScroll(rememberScrollState()),
+        ) {
+            TableGrid(rows, columnCount, colors, fillWidth = fillWidth)
+        }
     }
 }
 
@@ -393,8 +539,9 @@ private fun collectTableRows(table: TableBlock): List<TableRowModel> {
  * the cells, placed behind them. The whole grid lives in a horizontal scroller.
  */
 @Composable
-private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiExtendedColors) {
-    val cellStyle = LocalTextStyle.current.copy(fontSize = 16.sp, lineHeight = 24.sp)
+private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiExtendedColors, fillWidth: Dp) {
+    // web cells: `px-3 py-2 text-sm` (the header row semibold).
+    val cellStyle = LocalTextStyle.current.copy(fontSize = 14.sp, lineHeight = 20.sp)
     Layout(
         content = {
             rows.forEachIndexed { r, row ->
@@ -408,7 +555,7 @@ private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiE
                     Box(
                         modifier = Modifier
                             .layoutId("cell:$r:$c")
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         contentAlignment = when (alignment) {
                             TableCell.Alignment.CENTER -> Alignment.TopCenter
                             TableCell.Alignment.RIGHT -> Alignment.TopEnd
@@ -449,7 +596,15 @@ private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiE
                 columnWidths[c] = maxOf(columnWidths[c], minOf(intrinsic, cellCap))
             }
         }
-        val tableWidth = columnWidths.sum()
+        var tableWidth = columnWidths.sum()
+        // A table narrower than its container stretches to fill it, as a web
+        // table does: every column keeps its share of the width.
+        val fillWidthPx = fillWidth.roundToPx()
+        if (tableWidth in 1 until fillWidthPx) {
+            val scale = fillWidthPx.toFloat() / tableWidth
+            for (c in 0 until columnCount) columnWidths[c] = (columnWidths[c] * scale).toInt()
+            tableWidth = fillWidthPx
+        }
 
         val placeables = Array(rows.size) { arrayOfNulls<Placeable>(columnCount) }
         val rowHeights = IntArray(rows.size)
@@ -485,6 +640,12 @@ private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiE
 
 // ── Inline rendering ─────────────────────────────────────────────────────────
 
+/**
+ * A paragraph, heading or cell as one text. Code runs carry the web's box
+ * (`.aui-md-code`): 0.38em of padding on either side of the text — two
+ * placeholders wide exactly that — and, once the lines are laid out, a
+ * rounded fill drawn behind the run, per line.
+ */
 @Composable
 private fun MarkdownInlineText(
     parent: Node,
@@ -495,23 +656,105 @@ private fun MarkdownInlineText(
     val colors = MaterialTheme.hapi
     val media = LocalChatMedia.current
     val resolvedStyle = if (textAlign != null) style.copy(textAlign = textAlign) else style
-    val (annotated, images) = remember(parent, colors, handler, media) {
-        val ctx = InlineContext(colors, handler, media)
-        buildAnnotatedString { appendInlineChildren(parent, ctx, insideLink = false) } to ctx.images.toList()
+    val (annotated, ctx) = remember(parent, colors, handler, media) {
+        val context = InlineContext(colors, handler, media)
+        buildAnnotatedString { appendInlineChildren(parent, context, insideLink = false) } to context
     }
-    if (images.isEmpty()) {
-        Text(text = annotated, style = resolvedStyle)
+    val density = LocalDensity.current
+    val fontSize = resolvedStyle.fontSize
+    val codePads = remember(ctx, fontSize, density) { codePadContent(ctx, fontSize, density) }
+    var codeBoxes by remember(annotated) { mutableStateOf(emptyList<CodeBox>()) }
+    val boxes = codeBoxes
+    val emPx = with(density) { if (fontSize.isSp) fontSize.toPx() else 15.dp.toPx() }
+    val drawCodeBoxes = Modifier.drawBehind {
+        boxes.forEach { box ->
+            drawRoundRect(
+                color = colors.inlineCodeBackground,
+                topLeft = Offset(box.left, box.top),
+                size = Size(box.width, box.height),
+                cornerRadius = CornerRadius(CodeRadius.toPx()),
+            )
+        }
+    }
+    val laidOut: (TextLayoutResult) -> Unit = { result ->
+        codeBoxes = ctx.codeRuns.flatMap { run -> codeBoxes(result, run, emPx) }
+    }
+    if (ctx.images.isEmpty()) {
+        Text(
+            text = annotated,
+            style = resolvedStyle,
+            inlineContent = codePads,
+            onTextLayout = laidOut,
+            modifier = drawCodeBoxes,
+        )
         return
     }
     // Inline image placeholders adapt to the measured column width (web
     // `max-w-full`); the subcompose only exists for image-bearing spans.
     BoxWithConstraints {
-        val density = LocalDensity.current
-        val inlineContent = remember(images, maxWidth, density, media) {
-            markdownImageInlineContent(images, maxWidth, density, media)
+        val imageContent = remember(ctx.images, maxWidth, density, media) {
+            markdownImageInlineContent(ctx.images, maxWidth, density, media)
         }
-        Text(text = annotated, style = resolvedStyle, inlineContent = inlineContent)
+        Text(
+            text = annotated,
+            style = resolvedStyle,
+            inlineContent = codePads + imageContent,
+            onTextLayout = laidOut,
+            modifier = drawCodeBoxes,
+        )
     }
+}
+
+/** Web `px-[0.38em]` around a code run's text: a placeholder of that width on either side. */
+private fun codePadContent(ctx: InlineContext, fontSize: TextUnit, density: Density): Map<String, InlineTextContent> {
+    if (ctx.codeRuns.isEmpty()) return emptyMap()
+    val width = with(density) { (if (fontSize.isSp) fontSize.toPx() else 15.dp.toPx()) * CODE_PAD_EM }.let { px ->
+        with(density) { px.toSp() }
+    }
+    // Nothing to compose inside it: the placeholder is only the room the padding takes.
+    val pad = InlineTextContent(
+        Placeholder(width = width, height = 0.sp, placeholderVerticalAlign = PlaceholderVerticalAlign.TextTop),
+    ) { }
+    return mapOf(CODE_PAD_ID to pad)
+}
+
+/** A code run's box on one line of text, in the text's own coordinates. */
+private data class CodeBox(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+}
+
+/** Measured on the web at the 15px chat size: the box runs 14.8px above its line's baseline and 5.9px under it. */
+private const val CODE_BOX_ABOVE = 0.987f
+private const val CODE_BOX_BELOW = 0.393f
+
+/** `px-[0.38em]`. */
+private const val CODE_PAD_EM = 0.38f
+
+/** `rounded-md`. */
+private val CodeRadius = 6.dp
+
+private const val CODE_PAD_ID = "hapi-md-code-pad"
+private const val CODE_PAD_TEXT = "\uFFFC"
+
+private fun codeBoxes(result: TextLayoutResult, run: IntRange, emPx: Float): List<CodeBox> {
+    val first = result.getLineForOffset(run.first)
+    val last = result.getLineForOffset(maxOf(run.last - 1, run.first))
+    return (first..last).map { line ->
+        val baseline = result.getLineBaseline(line)
+        val left = if (line == first) result.getBoundingBox(run.first).left else result.getLineLeft(line)
+        val right = if (line == last) result.getBoundingBox(run.last - 1).right else result.getLineRight(line)
+        CodeBox(left, baseline - emPx * CODE_BOX_ABOVE, right, baseline + emPx * CODE_BOX_BELOW)
+    }
+}
+
+/** The web's code box: the run between its two pads, recorded to be drawn once laid out. */
+private fun AnnotatedString.Builder.appendCodeRun(ctx: InlineContext, content: AnnotatedString.Builder.() -> Unit) {
+    val start = length
+    appendInlineContent(CODE_PAD_ID, CODE_PAD_TEXT)
+    content()
+    appendInlineContent(CODE_PAD_ID, CODE_PAD_TEXT)
+    ctx.codeRuns += start until length
 }
 
 private class InlineContext(
@@ -535,12 +778,16 @@ private class InlineContext(
             textDecoration = TextDecoration.Underline,
         ),
     )
+    // Web `.aui-md-code`: monospace at 0.88em in the code foreground; its
+    // background is the box drawn around the run ([appendCodeRun]).
     val codeSpanStyle = SpanStyle(
         fontFamily = FontFamily.Monospace,
-        fontSize = 0.9375.em,
-        background = colors.inlineCodeBackground,
+        fontSize = 0.88.em,
         color = colors.inlineCodeForeground,
     )
+
+    /** The runs drawn as code boxes: [start, end) in the built string, their two pads included. */
+    val codeRuns = mutableListOf<IntRange>()
 }
 
 private fun AnnotatedString.Builder.appendInlineChildren(
@@ -593,7 +840,7 @@ private fun AnnotatedString.Builder.appendInlineNode(node: Node, ctx: InlineCont
  * out of their paragraph.
  */
 private fun AnnotatedString.Builder.appendMathLiteral(latex: String, ctx: InlineContext) {
-    withStyle(ctx.codeSpanStyle) { append(latex) }
+    appendCodeRun(ctx) { withStyle(ctx.codeSpanStyle) { append(latex) } }
 }
 
 /**
@@ -643,12 +890,15 @@ private fun AnnotatedString.Builder.appendFilePathLink(
     monospace: Boolean,
 ) {
     val listener = LinkInteractionListener { ctx.handler.onFilePath(path, line) }
-    withLink(LinkAnnotation.Clickable("hapi-file:$path", ctx.linkStyles, listener)) {
-        if (monospace) {
-            withStyle(ctx.codeSpanStyle.copy(color = ctx.colors.link)) { append(display) }
-        } else {
-            append(display)
+    if (monospace) {
+        // A path in backticks keeps the web's code box around the linked text.
+        appendCodeRun(ctx) {
+            withLink(LinkAnnotation.Clickable("hapi-file:$path", ctx.linkStyles, listener)) {
+                withStyle(ctx.codeSpanStyle.copy(color = ctx.colors.link)) { append(display) }
+            }
         }
+    } else {
+        withLink(LinkAnnotation.Clickable("hapi-file:$path", ctx.linkStyles, listener)) { append(display) }
     }
 }
 
@@ -666,7 +916,7 @@ private fun AnnotatedString.Builder.appendInlineCode(literal: String, ctx: Inlin
     if (whole != null) {
         appendFilePathLink(whole.display, whole.path, whole.line, ctx, monospace = true)
     } else {
-        withStyle(ctx.codeSpanStyle) { append(literal) }
+        appendCodeRun(ctx) { withStyle(ctx.codeSpanStyle) { append(literal) } }
     }
 }
 

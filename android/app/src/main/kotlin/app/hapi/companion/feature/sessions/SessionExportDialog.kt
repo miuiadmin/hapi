@@ -18,12 +18,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -48,6 +46,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.ui.components.HapiButton
+
 
 /**
  * Export dialog — the Android twin of `SessionExportDialog.tsx`, with the
@@ -165,7 +169,7 @@ fun SessionExportDialog(
         }
     }
 
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.session_export_title)) },
         text = {
@@ -230,41 +234,35 @@ fun SessionExportDialog(
                 }
             }
         },
+        // The web's footer: Cancel (secondary), then Save (filled); sharing to another app is the app's own, outlined.
         confirmButton = {
-            TextButton(
-                enabled = !exporting && !ready,
+            HapiDialogConfirmButton(
+                stringResource(
+                    when {
+                        exporting -> R.string.session_export_progress
+                        warned -> R.string.session_export_save_anyway
+                        else -> R.string.session_export_save
+                    },
+                ),
                 onClick = { controller.requestExport(SessionExportOutlet.SAVE) },
-            ) {
-                Text(
-                    stringResource(
-                        when {
-                            exporting -> R.string.session_export_progress
-                            warned -> R.string.session_export_save_anyway
-                            else -> R.string.session_export_save
-                        },
-                    ),
-                )
-            }
+                enabled = !exporting && !ready,
+            )
         },
         dismissButton = {
-            Row {
-                TextButton(
-                    enabled = !exporting && !ready,
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss)
+                HapiButton(
+                    label = stringResource(
+                        if (warned) {
+                            R.string.session_export_share_anyway
+                        } else {
+                            R.string.session_export_share
+                        },
+                    ),
                     onClick = { controller.requestExport(SessionExportOutlet.SHARE) },
-                ) {
-                    Text(
-                        stringResource(
-                            if (warned) {
-                                R.string.session_export_share_anyway
-                            } else {
-                                R.string.session_export_share
-                            },
-                        ),
-                    )
-                }
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.sessions_cancel))
-                }
+                    enabled = !exporting && !ready,
+                    variant = HapiButtonVariant.Outline,
+                )
             }
         },
     )

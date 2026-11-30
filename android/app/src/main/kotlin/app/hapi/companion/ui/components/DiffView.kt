@@ -28,7 +28,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -38,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.ui.markdown.CodeWrapState
 import app.hapi.companion.ui.markdown.LocalCodeWrap
@@ -232,9 +232,10 @@ private fun DiffHeader(file: DiffFile, colors: HapiExtendedColors, codeWrap: Cod
             onClick = { codeWrap.onToggle(!codeWrap.wrap) },
             modifier = Modifier.size(48.dp),
         ) {
+            // web `WrapIcon`, 18px.
             Icon(
-                painterResource(R.drawable.ic_wrap_text),
-                stringResource(if (codeWrap.wrap) R.string.code_wrap_disable else R.string.code_wrap_enable),
+                imageVector = HapiIcons.Wrap,
+                contentDescription = stringResource(if (codeWrap.wrap) R.string.code_wrap_disable else R.string.code_wrap_enable),
                 Modifier.size(18.dp),
                 // Active state reads as on-surface; idle matches the label.
                 tint = if (codeWrap.wrap) MaterialTheme.colorScheme.onSurface else colors.codeHeaderForeground,

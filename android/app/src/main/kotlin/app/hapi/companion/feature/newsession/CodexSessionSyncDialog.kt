@@ -14,15 +14,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,6 +39,12 @@ import app.hapi.companion.R
 import app.hapi.protocol.wire.CodexLocalSessionSummary
 import java.text.DateFormat
 import java.util.Date
+import app.hapi.companion.ui.components.HapiMenuItem
+
+import app.hapi.companion.ui.components.HapiDropdownMenu
+import app.hapi.companion.ui.components.HapiBottomSheet
+
+
 
 /**
  * Codex session-import sheet (slices A+B) — Android presentation of the web
@@ -75,7 +78,7 @@ fun CodexSessionSyncDialog(
     // here it is plain composable state reset naturally on recomposition.
     var archiveMenuSessionId by remember { mutableStateOf<String?>(null) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    HapiBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -287,7 +290,7 @@ private fun WorkdirFilterDropdown(
             expanded = expanded && enabled,
             onDismissRequest = { expanded = false },
         ) {
-            DropdownMenuItem(
+            HapiMenuItem(
                 text = { Text(allLabel) },
                 onClick = {
                     expanded = false
@@ -295,7 +298,7 @@ private fun WorkdirFilterDropdown(
                 },
             )
             options.forEach { option ->
-                DropdownMenuItem(
+                HapiMenuItem(
                     text = { Text(option, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     onClick = {
                         expanded = false
@@ -394,15 +397,15 @@ private fun CodexSessionRow(
         // Archive menu (web L419-436): two items — Archive runs the parent
         // action (the controller owns the API + row removal + error banner),
         // Cancel just closes the menu.
-        DropdownMenu(
+        HapiDropdownMenu(
             expanded = archiveMenuOpen,
             onDismissRequest = onCloseArchiveMenu,
         ) {
-            DropdownMenuItem(
+            HapiMenuItem(
                 text = { Text(stringResource(R.string.codex_sync_archive_action)) },
                 onClick = onArchive,
             )
-            DropdownMenuItem(
+            HapiMenuItem(
                 text = { Text(stringResource(R.string.codex_sync_cancel)) },
                 onClick = onCloseArchiveMenu,
             )

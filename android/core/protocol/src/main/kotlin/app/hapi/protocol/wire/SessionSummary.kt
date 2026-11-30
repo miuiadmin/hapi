@@ -33,9 +33,19 @@ data class SessionSummary(
     /** Capped (≤ 5), oldest-first slice for per-row hover copy. */
     val pendingRequests: List<PendingRequest> = emptyList(),
     val backgroundTaskCount: Int = 0,
+    /**
+     * Hub-derived: a tool call in the transcript tail started and never
+     * settled — the agent is demonstrably working though `thinking` is false
+     * and no background task is declared. Absent on older hubs.
+     */
+    val derivedToolWork: Boolean? = null,
     val futureScheduledMessageCount: Int = 0,
     /** Epoch ms of the soonest uninvoked future scheduled message, or null. */
     val nextScheduledAt: Long? = null,
+    /** Repeat / queue tasks the hub runs for this session on its own (`activeTaskCount`). */
+    val activeTaskCount: Int = 0,
+    /** Epoch ms of the earliest next run among those tasks, or null. */
+    val nextTaskRunAt: Long? = null,
     /** Primary session-attached job (tiann/hapi#1404), or null. */
     val attachedJob: AttachedJob? = null,
     /** Watermark for versioned `attachedJob` patches; absent (older hub) gates as 0. */
@@ -60,7 +70,46 @@ data class SessionSummaryMetadata(
     val agentSessionId: String? = null,
     val lifecycleState: String? = null,
     val hapiMcpUrl: String? = null,
+    /** Hub-owned: when a Codex session was imported; the list row's time reads from it. */
+    val codexImportedAt: Long? = null,
+    /** The last model error the agent hit — the list row's amber mark. Gone once acknowledged. */
+    val lastModelError: LastModelError? = null,
 )
+
+/**
+ * `MetadataSchema.lastModelError` as the list row reads it (the prompt-sized
+ * `lastUserMessage` is left out of the summary). Every field has a default so
+ * that a change to the hub's shape can never fail the whole list's decode.
+ */
+@Serializable
+data class LastModelError(
+    val eventId: String = "",
+    val kind: String = "",
+    val transient: Boolean = false,
+    val rawSnippet: String = "",
+    val atTs: Long = 0,
+    val priorAssistantClaimsDone: Boolean = false,
+    val bridgedForEventId: String? = null,
+    val retriedAndFailed: Boolean? = null,
+    val supersededByUserTurn: Boolean? = null,
+    val bridgeable: Boolean? = null,
+    val acknowledgedAt: Long? = null,
+    val notifiedAt: Long? = null,
+) {
+    /** `getModelErrorUiState` (`web/src/components/ModelErrorBanner.tsx`): null once acknowledged. */
+    val uiState: State?
+        get() = when {
+            acknowledgedAt != null -> null
+            retriedAndFailed == true -> State.BRIDGE_FAILED
+            bridgedForEventId != null && bridgedForEventId == eventId -> State.RECOVERED
+            else -> State.UNRECOVERED
+        }
+
+    /** `hasUrgentModelError` — the amber pulse of the list row: unrecovered, or a bridge that failed. Not recovered. */
+    val isUrgent: Boolean get() = uiState == State.UNRECOVERED || uiState == State.BRIDGE_FAILED
+
+    enum class State { UNRECOVERED, RECOVERED, BRIDGE_FAILED }
+}
 
 @Serializable
 data class SummaryText(

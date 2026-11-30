@@ -9,14 +9,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -27,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -43,21 +43,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
-import app.hapi.companion.feature.chat.share.ShareTurnEntry
 import app.hapi.companion.feature.chat.share.ShareTurnSelection
 import app.hapi.data.store.ChatHistoryPagingState
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.protocol.chat.CliOutputBlock
+import app.hapi.protocol.chat.GeneratedImageBlock
+import app.hapi.protocol.chat.ToolCallBlock
+import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.buildMessageMetadataLabels
 import app.hapi.protocol.chat.messageMetadataForBlock
 import app.hapi.protocol.chat.threadKey
 import app.hapi.protocol.chat.visibleBlockRole
-import app.hapi.protocol.chat.ToolCallBlock
-import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.wire.SessionReadState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
@@ -94,12 +95,15 @@ internal fun ChatTranscript(
     val stateKeys = remember(state.sessionId) { mutableSetOf<String>() }
     val rows = remember(state.blocks) { state.blocks.map(::TranscriptItem) }
     val heights = remember(state.sessionId) { mutableMapOf<String, Int>() }
+    // The history row's own height, as last laid out (the 1px anchor while it draws nothing).
+    var historyHeight by remember(state.sessionId) { mutableIntStateOf(0) }
     val responseFooters = remember(state.blocks, messageAggregates) {
         buildResponseFooters(state.blocks, messageAggregates)
     }
+    // Where the web's messages start and end among the rows (see [messageLayout]).
+    val messages = remember(rows) { messageLayout(rows.map { it.block }) }
     val density = LocalDensity.current
     val estimatedHeight = with(density) { 100.dp.roundToPx() }
-    val headerHeight = with(density) { 44.dp.roundToPx() }
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     // Restore intent with LazyListState, otherwise the first tail effect
     // overwrites a saved history position on navigation/activity recreation.
@@ -139,7 +143,7 @@ internal fun ChatTranscript(
             var distance = listState.firstVisibleItemScrollOffset
             for (index in 0 until listState.firstVisibleItemIndex) {
                 // Measured row heights include their role-based top gap.
-                distance += if (index == 0) headerHeight
+                distance += if (index == 0) historyHeight
                     else heights[current.getOrNull(index - 1)?.id] ?: estimatedHeight
                 if (distance > height) break
             }
@@ -273,20 +277,53 @@ internal fun ChatTranscript(
                     renderedMessagesVersion = messagesVersion
                 }
             },
-            contentPadding = PaddingValues(vertical = 10.dp),
-            verticalArrangement = Arrangement.Bottom,
+            // web: the thread's content box is `p-3`, and its messages sit
+            // 12px apart (`happy-thread-messages gap-3`), the first right under
+            // the padding.
+            contentPadding = PaddingValues(vertical = 12.dp),
+            // web: the thread is a column from the top — a short conversation
+            // starts under the padding, it does not sink to the composer.
+            verticalArrangement = Arrangement.Top,
         ) {
+            // The row stays first (the list's indices count on it); it draws
+            // only while there is something to ask for or to report. With the
+            // whole conversation in hand it is nothing, as on the web, which
+            // loads older messages as the reader reaches the top.
             item(key = HISTORY_KEY, contentType = HISTORY_KEY) {
-                HistoryControl(paging.phase, state.hasMore, state.isSyncingTail, onRetryHistory)
+                // Loading, retrying, failed and paused all mean there is more to load.
+                val showsControl = state.hasMore
+                // The row is the thread's 1px anchor even when it draws nothing (web `h-px w-full`).
+                Box(
+                    Modifier
+                        .heightIn(min = 1.dp)
+                        .onSizeChanged { historyHeight = it.height },
+                ) {
+                    if (showsControl) {
+                        HistoryControl(paging.phase, state.hasMore, state.isSyncingTail, onRetryHistory)
+                    }
+                }
             }
             itemsIndexed(rows, key = { _, row -> row.id }, contentType = { _, row -> row.block.contentKind }) { index, row ->
                 rowState.SaveableStateProvider(row.id) {
-                    val gap = transcriptRowGap(row.block, rows.getOrNull(index - 1)?.block)
+                    // The web stacks the parts of one message with nothing between
+                    // them — a tool part brings its own 4px (`py-1`) — and puts
+                    // 12px between messages (`happy-thread-messages gap-3`). A
+                    // message of nothing but tool parts is padded 4px at either
+                    // end as a whole; any other has no vertical padding.
+                    val starts = messages.starts[index]
+                    val toolOnly = messages.toolOnly[index]
+                    // (The first message follows the thread's own 12px of padding.)
+                    val rootPad = if (toolOnly) 4.dp else 0.dp
+                    val gap = if (index == 0) rootPad else if (starts) 12.dp + rootPad else 0.dp
                     val rowModifier = Modifier
                         .onSizeChanged { heights[row.id] = it.height }
-                        .padding(top = gap)
+                        .padding(
+                            top = gap,
+                            bottom = if (messages.ends[index] && toolOnly) 4.dp else 0.dp,
+                        )
                         .testTag("chat-row-" + row.id)
-                    app.hapi.companion.ui.theme.ReadingColumn(modifier = rowModifier) {
+                    // web: the thread's content box is `p-3` (12px at either side).
+                    app.hapi.companion.ui.theme.ReadingColumn(modifier = rowModifier, horizontal = 12.dp) {
                         // History actions ride under EVERY top-level row, not
                         // just text blocks: the latest completed boundary can
                         // head an assistant run with a tool group, reasoning,
@@ -295,39 +332,71 @@ internal fun ChatTranscript(
                         // of block kind). Sidechain children (ChatHost) never
                         // pass through here.
                         val historyRole = visibleBlockRole(row.block)
+                        // web: an assistant message's root is inset 4px
+                        // (`px-1`) unless it is nothing but tool parts
+                        // (`py-1` then); the user's own bubble runs out to the
+                        // 12px margin; a system event's line is centred anyway.
+                        val inset = Modifier.padding(horizontal = 4.dp)
+                        val insetRoot = historyRole == "assistant" && !toolOnly
                         Column(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (insetRoot) inset else Modifier),
                             horizontalAlignment =
                                 if (historyRole == "user") Alignment.End else Alignment.Start,
                         ) {
-                            ChatBlockCard(block = row.block, basePath = state.basePath, processSteps = state.processSteps[row.id])
-                            // One copy / details / time row closes each agent
-                            // response, under its last block (web card join).
-                            responseFooters[row.id]?.let { footer ->
-                                ResponseActions(footer, onShowDetails = onShowMessageInfo)
+                            ChatBlockCard(
+                                block = row.block,
+                                basePath = state.basePath,
+                                // A tool part's own padding (`py-1`).
+                                modifier = if (row.block.isToolPart()) Modifier.padding(vertical = 4.dp) else Modifier,
+                                processSteps = state.processSteps[row.id],
+                            )
+                            // One row under the message (web `MessageActions`):
+                            // copy, the history actions, share-a-turn, details
+                            // and the time — a user message's in reverse.
+                            // Only user-role rows consume the local id
+                            // (fork-at-message / rewind native points);
+                            // assistant gating keys off the block key alone.
+                            val localId = when (val block = row.block) {
+                                is UserTextBlock -> block.localId
+                                is CliOutputBlock -> block.localId
+                                else -> null
                             }
+                            val blockKey = row.block.threadKey
+                            val historyGate = LocalChatInteractions.current?.historyGate
+                            val hasHistory = historyGate != null &&
+                                !messageHistoryActions(historyRole, localId, blockKey, historyGate).isEmpty
+                            val footer = responseFooters[row.id]
                             // Stack share-turn: an anchored turn can be shared
                             // as an image from its closing row.
                             val shareable = remember(row.block) {
                                 ShareTurnSelection.canAnchorShareTurn(row.block)
                             }
-                            if (shareable) {
-                                ShareTurnEntry(onClick = { onShareTurn(row.block) })
+                            val userText = when (val block = row.block) {
+                                is UserTextBlock -> block.text
+                                is CliOutputBlock -> block.text.takeIf { block.source == "user" }
+                                else -> null
                             }
-                            // Only user-role rows consume the local id
-                            // (fork-at-message / rewind native points);
-                            // assistant gating keys off the block key alone.
-                            HistoryActionsRow(
-                                role = historyRole,
-                                localId = when (val block = row.block) {
-                                    is UserTextBlock -> block.localId
-                                    is CliOutputBlock -> block.localId
-                                    else -> null
-                                },
-                                blockKey = row.block.threadKey,
-                                modifier =
-                                    if (historyRole == "user") Modifier.padding(end = 4.dp) else Modifier,
-                            )
+                            val isUserRow = historyRole == "user"
+                            // web `MessageTimestamp`: the message's own time, for a user message too.
+                            val userTime = (row.block as? UserTextBlock)?.let { it.invokedAt ?: it.createdAt }
+                                ?.takeIf { isUserRow }
+                            // The web draws one action row per assistant message, under its
+                            // last part ([buildResponseFooters]); a text part that is followed
+                            // by a tool or more text in the same run gets none, share button
+                            // included. A user message always has its own.
+                            val showsRow = if (isUserRow) (shareable || hasHistory || userText != null || userTime != null) else (footer != null)
+                            if (showsRow) {
+                                MessageActionsRow(
+                                    alignEnd = isUserRow,
+                                    copyText = footer?.copyText ?: userText,
+                                    history = { HistoryActionsRow(role = historyRole, localId = localId, blockKey = blockKey) },
+                                    share = if (shareable) ({ onShareTurn(row.block) }) else null,
+                                    info = footer?.detailsBlock?.let { details -> { onShowMessageInfo(details) } },
+                                    timestamp = (footer?.timestamp ?: userTime)?.let { rememberMessageTimestamp(it) },
+                                )
+                            }
                         }
                     }
                 }
@@ -346,7 +415,7 @@ internal fun ChatTranscript(
                     if (jumpingLatest) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                     Text(stringResource(R.string.chat_back_to_latest))
                     Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
+                        imageVector = HapiIcons.ChevronDown,
                         contentDescription = null,
                         modifier = Modifier.size(14.dp),
                     )
@@ -410,27 +479,41 @@ private fun HistoryControl(
     }
 }
 
-/** Presentation-only rhythm (iOS `TranscriptRowRole`); independent of grouping and IDs. */
-internal enum class TranscriptRowRole { User, Tool, Content }
 
-internal val VisibleChatBlock.rowRole: TranscriptRowRole
-    get() = when (this) {
-        is UserTextBlock -> TranscriptRowRole.User
-        is ToolCallBlock, is ToolGroupBlock -> TranscriptRowRole.Tool
-        else -> TranscriptRowRole.Content
-    }
+/** A part the web pads 4px above and below (`py-1` in `ToolMessage.tsx`). */
+internal fun VisibleChatBlock.isToolPart(): Boolean =
+    this is ToolCallBlock || this is ToolGroupBlock || this is GeneratedImageBlock
+
+/** For each row of the thread: where the web's messages start and end (see [messageLayout]). */
+internal class MessageLayout(
+    val starts: BooleanArray,
+    val ends: BooleanArray,
+    val toolOnly: BooleanArray,
+)
 
 /**
- * Gap above a transcript row: tight between consecutive tools or user
- * prompts, generous around a user turn, 12dp otherwise (and after history).
+ * How the web's thread divides into messages (`HappyThread` → one root per
+ * runtime message; the runtime joins consecutive blocks of the same role):
+ * a message is a run of consecutive blocks under one role — the user's, the
+ * assistant's, or a system event's — and it is tool-only when it is the
+ * assistant's and every part of it is a tool part (`toolOnly` in
+ * `AssistantMessage.tsx`, which then pads the root `py-1` instead of `px-1`).
  */
-internal fun transcriptRowGap(block: VisibleChatBlock, previous: VisibleChatBlock?): Dp {
-    val role = block.rowRole
-    val before = previous?.rowRole ?: return 12.dp
-    return when {
-        role == TranscriptRowRole.User -> if (before == TranscriptRowRole.User) 8.dp else 24.dp
-        before == TranscriptRowRole.User -> 16.dp
-        role == TranscriptRowRole.Tool && before == TranscriptRowRole.Tool -> 8.dp
-        else -> 12.dp
+internal fun messageLayout(blocks: List<VisibleChatBlock>): MessageLayout {
+    val n = blocks.size
+    val starts = BooleanArray(n)
+    val ends = BooleanArray(n)
+    val toolOnly = BooleanArray(n)
+    var from = 0
+    while (from < n) {
+        val role = visibleBlockRole(blocks[from])
+        var to = from
+        while (to + 1 < n && visibleBlockRole(blocks[to + 1]) == role) to++
+        val only = role == "assistant" && (from..to).all { blocks[it].isToolPart() }
+        starts[from] = true
+        ends[to] = true
+        toolOnly.fill(only, from, to + 1)
+        from = to + 1
     }
+    return MessageLayout(starts, ends, toolOnly)
 }

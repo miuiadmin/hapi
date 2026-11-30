@@ -82,7 +82,9 @@ class AttachedJobTest {
         assertFalse(job.isStale(AttachedJob.STALE_AFTER_MS))
         assertTrue(job.isStale(AttachedJob.STALE_AFTER_MS + 1))
 
-        assertEquals("<1m", formatCompactElapsed(59_999))
+        // The web's own: seconds under a minute, not a floor of one minute.
+        assertEquals("0s", formatCompactElapsed(0))
+        assertEquals("59s", formatCompactElapsed(59_999))
         assertEquals("5m", formatCompactElapsed(5 * 60_000L))
         assertEquals("3h 5m", formatCompactElapsed(3 * 3_600_000L + 5 * 60_000L))
         assertEquals("2h", formatCompactElapsed(2 * 3_600_000L))

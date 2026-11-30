@@ -33,9 +33,9 @@ class ScaledTypographyTest {
 
     @Test
     fun `stock tiers are the documented sizes`() {
-        // Pins the base the factors multiply: 16/24 body, 14/20 code, 12/16 caption.
-        assertSp(16f, HapiTypography.body.fontSize, "body size")
-        assertSp(24f, HapiTypography.body.lineHeight, "body leading")
+        // Pins the base the factors multiply: 15/28 body (the web's chat text), 14/20 code, 12/16 caption.
+        assertSp(15f, HapiTypography.body.fontSize, "body size")
+        assertSp(28f, HapiTypography.body.lineHeight, "body leading")
         assertSp(14f, HapiTypography.code.fontSize, "code size")
         assertSp(20f, HapiTypography.code.lineHeight, "code leading")
         assertSp(12f, HapiTypography.caption.fontSize, "caption size")
@@ -45,8 +45,8 @@ class ScaledTypographyTest {
     @Test
     fun `factor 1_3 scales every tier size and line height`() {
         val styles = HapiTypeScale.stylesFor(1.3f)
-        assertSp(20.8f, styles.body.fontSize, "body size at 130%")
-        assertSp(31.2f, styles.body.lineHeight, "body leading at 130%")
+        assertSp(19.5f, styles.body.fontSize, "body size at 130%")
+        assertSp(36.4f, styles.body.lineHeight, "body leading at 130%")
         assertSp(18.2f, styles.code.fontSize, "code size at 130%")
         assertSp(26.0f, styles.code.lineHeight, "code leading at 130%")
         assertSp(15.6f, styles.caption.fontSize, "caption size at 130%")
@@ -56,8 +56,8 @@ class ScaledTypographyTest {
     @Test
     fun `factor 0_8 downscales without collapsing the ratios`() {
         val styles = HapiTypeScale.stylesFor(0.8f)
-        assertSp(12.8f, styles.body.fontSize, "body size at 80%")
-        assertSp(19.2f, styles.body.lineHeight, "body leading at 80%")
+        assertSp(12.0f, styles.body.fontSize, "body size at 80%")
+        assertSp(22.4f, styles.body.lineHeight, "body leading at 80%")
         assertSp(11.2f, styles.code.fontSize, "code size at 80%")
         assertSp(16.0f, styles.code.lineHeight, "code leading at 80%")
     }
@@ -86,7 +86,7 @@ class ScaledTypographyTest {
         val factors = listOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f)
         factors.forEach { factor ->
             val styles = HapiTypeScale.stylesFor(factor)
-            assertSp(16f * factor, styles.body.fontSize, "body size at $factor")
+            assertSp(15f * factor, styles.body.fontSize, "body size at $factor")
             assertSp(14f * factor, styles.code.fontSize, "code size at $factor")
             assertSp(12f * factor, styles.caption.fontSize, "caption size at $factor")
         }

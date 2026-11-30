@@ -14,12 +14,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,6 +43,15 @@ import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.ui.components.AgentFlavorIcon
+import app.hapi.companion.ui.components.HapiMenuItem
+
+import app.hapi.companion.ui.components.HapiDropdownMenu
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+
+
 
 /** A destination picker; list management actions deliberately stay on Home. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -84,11 +89,11 @@ fun ShareScreen(
                             Text(Uri.parse(hubUrl).authority ?: hubUrl, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.widthIn(max = 160.dp))
                         }
-                        DropdownMenu(expanded = hubMenu, onDismissRequest = { hubMenu = false }) {
+                        HapiDropdownMenu(expanded = hubMenu, onDismissRequest = { hubMenu = false }) {
                             pairedHubs.forEach { hub ->
-                                DropdownMenuItem(
+                                HapiMenuItem(
                                     text = { Text(Uri.parse(hub).authority ?: hub) },
-                                    trailingIcon = { if (hub == hubUrl) Icon(Icons.Default.Check, null) },
+                                    checked = hub == hubUrl,
                                     onClick = { hubMenu = false; onSwitchHub(hub) },
                                 )
                             }
@@ -157,7 +162,7 @@ fun ShareScreen(
                 ListItem(
                     headlineContent = { Text(row.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Column {
-                        listOfNotNull(row.meta, row.machine?.label).joinToString(" · ").takeIf { it.isNotBlank() }?.let {
+                        listOfNotNull(row.projectLabel, row.machine?.label).joinToString(" · ").takeIf { it.isNotBlank() }?.let {
                             Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                         if (!row.summary.active) Text(stringResource(R.string.share_restore_label))
@@ -170,14 +175,15 @@ fun ShareScreen(
         }
     }
     selection.confirmSessionId?.let { sessionId ->
-        AlertDialog(
+        HapiAlertDialog(
             onDismissRequest = target::dismissConfirmation,
             title = { Text(stringResource(R.string.share_restore_title)) },
             text = { Text(stringResource(R.string.share_restore_message)) },
-            confirmButton = { TextButton(onClick = { target.select(sessionId, confirmReopen = true) }) {
-                Text(stringResource(R.string.share_restore_confirm))
-            } },
-            dismissButton = { TextButton(onClick = target::dismissConfirmation) { Text(stringResource(R.string.share_cancel)) } },
+            // A plain confirm on the web: both buttons secondary.
+            confirmButton = {
+                HapiDialogConfirmButton(stringResource(R.string.share_restore_confirm), onClick = { target.select(sessionId, confirmReopen = true) }, variant = HapiButtonVariant.Secondary)
+            },
+            dismissButton = { HapiDialogDismissButton(stringResource(R.string.share_cancel), onClick = target::dismissConfirmation) },
         )
     }
 }

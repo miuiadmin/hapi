@@ -12,7 +12,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -32,6 +31,8 @@ import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModeTone
 import app.hapi.protocol.catalog.PermissionModes
+import app.hapi.companion.ui.components.HapiBottomSheet
+
 
 /**
  * Session config sheet (B-M3b + slice C): permission mode / model / effort /
@@ -56,7 +57,7 @@ fun SessionConfigSheet(
     // its own catalogs ([ChatViewModel.loadModelOptions] dedupes per flavor).
     LaunchedEffect(config.flavor) { onLoadModelOptions() }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    HapiBottomSheet(onDismissRequest = onDismiss) {
         SessionConfigSheetContent(
             config = config,
             contextUsage = contextUsage,

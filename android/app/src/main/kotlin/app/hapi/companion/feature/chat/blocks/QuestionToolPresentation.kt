@@ -114,7 +114,7 @@ private fun requestQuestionDetails(
         }
     }
     QuestionDetail(
-        header = null, question = question.question, multiple = question.multiple,
+        header = question.header, question = question.question, multiple = question.multiple,
         options = options.mapIndexed { index, option ->
             QuestionOptionDetail(option.label, option.description, option.label in selected, question.isOtherOption(index))
         },

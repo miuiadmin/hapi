@@ -1,6 +1,9 @@
 package app.hapi.companion.feature.sessions
 
+import app.hapi.protocol.wire.SessionListOrder
+import app.hapi.protocol.wire.SessionListSort
 import app.hapi.protocol.wire.SessionSummary
+import app.hapi.protocol.wire.sessionSortKey
 
 /**
  * Directory grouping for the session list (web `groupSessionsByDirectory`,
@@ -49,19 +52,25 @@ object SessionDirectoryGroups {
     }
 
     /**
-     * Group rows by directory in the web's display order: groups holding a
-     * pinned session first, then groups with an active session, then latest
-     * `updatedAt` descending. In-group rows sort pinned first, then active
-     * (pending-requests ahead of plain active), then recency — matching the
-     * web comparator exactly.
+     * Group rows by directory in the web's display order
+     * (`groupSessionsByDirectory`, `sortPinnedGroupsFirst`): groups holding a
+     * pinned session first, then — with "Active first" on — groups with a
+     * connected session, then the latest sort key descending. In a group:
+     * its pinned session first, archived ones last, then the list's own order
+     * (`createSessionComparator`) — connected before stopped, and with
+     * "Active first" on, the one stopped most recently first.
+     *
+     * [order] is the list's sort key + Active first. (A session that carries
+     * no creation time on the wire has no sort key; it is placed by its last
+     * update instead, so that nothing collapses onto one place.)
      */
-    fun groupRows(rows: List<SessionRowUi>): List<GroupUi> {
+    fun groupRows(rows: List<SessionRowUi>, order: SessionListOrder = SessionListOrder.Default): List<GroupUi> {
         // stdlib groupBy preserves encounter order; sorting happens below.
         val grouped = rows.groupBy { keyOf(it.summary) }
         return grouped.values
-            .map { rowsInGroup -> rowsInGroup.sortedWith(inGroupComparator()) }
+            .map { rowsInGroup -> rowsInGroup.sortedWith(inGroupComparator(order)) }
             .map { sorted -> GroupUi(keyOf(sorted.first().summary), titleOf(sorted), sorted) }
-            .sortedWith(groupComparator())
+            .sortedWith(groupComparator(order))
     }
 
     /**
@@ -76,23 +85,56 @@ object SessionDirectoryGroups {
     private fun titleOf(rowsInGroup: List<SessionRowUi>): String =
         pathDisplayName(directoryOf(rowsInGroup.first().summary))
 
-    /** Web in-group sort: pinned → active-with-pendingRequests → active → recency. */
-    private fun inGroupComparator(): Comparator<SessionRowUi> =
-        compareBy<SessionRowUi>(
-            { it.summary.pinned != true },
-            { activityRank(it.summary) },
-        ).thenByDescending { it.summary.updatedAt }
+    /** `SESSION_LIFECYCLE_ARCHIVED` (`shared/src/sessionLifecycle.ts`). */
+    private const val LIFECYCLE_ARCHIVED: String = "archived"
 
-    /** Web group sort: has-pinned → has-active → latest updatedAt desc. */
-    private fun groupComparator(): Comparator<GroupUi> =
+    /** `STOPPED_AT_BUCKET_MS`: stopped sessions are ranked by the minute they stopped. */
+    private const val STOPPED_AT_MINUTE_MS: Long = 60_000L
+
+    /** Web in-group sort: pinned → not archived → the list's comparator. */
+    private fun inGroupComparator(order: SessionListOrder): Comparator<SessionRowUi> =
+        compareBy<SessionRowUi> { it.summary.pinned != true }
+            .thenBy { it.summary.metadata?.lifecycleState == LIFECYCLE_ARCHIVED }
+            .then(listComparator(order))
+
+    /**
+     * `createSessionComparator`, minus its pins (ranked above): with "Active
+     * first", connected before stopped and — among the stopped — the one
+     * that stopped most recently first; then the sort key, the creation time,
+     * the id.
+     */
+    private fun listComparator(order: SessionListOrder): Comparator<SessionRowUi> = Comparator { a, b ->
+        val x = a.summary
+        val y = b.summary
+        if (order.activeFirst) {
+            if (x.active != y.active) return@Comparator if (x.active) -1 else 1
+            if (!x.active) {
+                // Stopping is not a user message: the sort key alone would leave it mid-block.
+                val stopped = stoppedMinute(y).compareTo(stoppedMinute(x))
+                if (stopped != 0) return@Comparator stopped
+            }
+        }
+        val byKey = orderKey(y, order.sort).compareTo(orderKey(x, order.sort))
+        if (byKey != 0) return@Comparator byKey
+        val byCreated = (y.createdAt ?: 0L).compareTo(x.createdAt ?: 0L)
+        if (byCreated != 0) return@Comparator byCreated
+        x.id.compareTo(y.id)
+    }
+
+    /** When the session stopped: its last time connected or its last update after that, whichever is later (web `getStoppedSessionTime`). */
+    private fun stoppedMinute(summary: SessionSummary): Long =
+        maxOf(summary.activeAt, summary.updatedAt) / STOPPED_AT_MINUTE_MS
+
+    /** `getSessionSortKey` (`lastUserMessageAt`, else `createdAt`); with neither on the wire, the last update. */
+    private fun orderKey(summary: SessionSummary, sort: SessionListSort): Long {
+        val key = sessionSortKey(summary, sort)
+        return if (key != 0L) key else summary.updatedAt
+    }
+
+    /** Web group sort: has-pinned → (Active first:) has-connected → latest sort key desc. */
+    private fun groupComparator(order: SessionListOrder): Comparator<GroupUi> =
         compareBy<GroupUi>(
             { group -> group.rows.none { it.summary.pinned == true } },
-            { group -> group.rows.none { it.summary.active } },
-        ).thenByDescending { group -> group.rows.maxOf { it.summary.updatedAt } }
-
-    private fun activityRank(summary: SessionSummary): Int = when {
-        summary.active && summary.pendingRequestsCount > 0 -> 0
-        summary.active -> 1
-        else -> 2
-    }
+            { group -> order.activeFirst && group.rows.none { it.summary.active } },
+        ).thenByDescending { group -> group.rows.maxOf { orderKey(it.summary, order.sort) } }
 }

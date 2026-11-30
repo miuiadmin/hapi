@@ -29,7 +29,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -38,7 +37,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -74,7 +72,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import app.hapi.companion.R
-import app.hapi.companion.feature.sessions.localizedRelativeAge
+import app.hapi.companion.feature.sessions.relativeTimeLabel
 import app.hapi.companion.ui.components.HapiNoteGlyph
 import app.hapi.companion.ui.components.HapiPaperclipGlyph
 import app.hapi.companion.ui.components.ZoomableImage
@@ -89,6 +87,13 @@ import app.hapi.protocol.wire.ScratchlistEntry
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+
+import app.hapi.companion.ui.components.HapiBottomSheet
+
 
 /**
  * Hub-scoped media plumbing for scratchlist attachments: the authed Coil
@@ -277,24 +282,22 @@ fun ScratchlistScreen(
     }
 
     confirmDeleteEntryId?.let { entryId ->
-        AlertDialog(
+        HapiAlertDialog(
             onDismissRequest = { confirmDeleteEntryId = null },
             title = { Text(stringResource(R.string.scratchlist_delete)) },
             text = { Text(stringResource(R.string.scratchlist_confirm_delete)) },
             confirmButton = {
-                TextButton(
+                HapiDialogConfirmButton(
+                    stringResource(R.string.scratchlist_delete),
                     onClick = {
                         confirmDeleteEntryId = null
                         viewModel.deleteEntry(entryId)
                     },
-                ) {
-                    Text(stringResource(R.string.scratchlist_delete), color = MaterialTheme.colorScheme.error)
-                }
+                    variant = HapiButtonVariant.Destructive,
+                )
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteEntryId = null }) {
-                    Text(stringResource(R.string.scratchlist_cancel))
-                }
+                HapiDialogDismissButton(stringResource(R.string.scratchlist_cancel), onClick = { confirmDeleteEntryId = null })
             },
         )
     }
@@ -390,7 +393,7 @@ private fun ScratchlistEntryCard(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = localizedRelativeAge(entry.updatedAt),
+                    text = relativeTimeLabel(System.currentTimeMillis(), entry.updatedAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.hapi.hint,
                 )
@@ -554,7 +557,7 @@ private fun ScratchlistEditorSheet(
         ActivityResultContracts.OpenDocument(),
     ) { uri -> uri?.let(onAddAttachment) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    HapiBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.padding(horizontal = 16.dp)) {
             Text(
                 text = stringResource(

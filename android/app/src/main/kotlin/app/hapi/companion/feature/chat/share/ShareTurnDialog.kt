@@ -8,21 +8,17 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,7 +28,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -41,6 +36,13 @@ import app.hapi.protocol.chat.VisibleChatBlock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import app.hapi.companion.feature.chat.MessageActionButton
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.theme.hapi
+
 
 /**
  * Compact share affordance shown under message cards that can anchor a
@@ -51,18 +53,13 @@ internal fun ShareTurnEntry(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    TextButton(
-        onClick = onClick,
-        modifier = modifier
-            .height(28.dp)
-            .testTag("chat-share-turn"),
-        contentPadding = PaddingValues(horizontal = 8.dp),
-    ) {
+    MessageActionButton(onClick = onClick, tag = "chat-share-turn", description = stringResource(R.string.chat_share_turn), modifier = modifier) {
+        // web `ShareIcon` of ShareTurnButton, 14px.
         Icon(
-            Icons.Filled.Share,
-            contentDescription = stringResource(R.string.chat_share_turn),
-            modifier = Modifier.height(14.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            HapiIcons.ShareTurn,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = MaterialTheme.hapi.hint,
         )
     }
 }
@@ -155,7 +152,7 @@ internal fun ShareTurnDialog(
         }
     }
 
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.chat_share_turn)) },
         text = {
@@ -199,7 +196,11 @@ internal fun ShareTurnDialog(
             }
         },
         confirmButton = {
-            TextButton(
+            HapiDialogConfirmButton(
+                stringResource(
+                    if (preparing) R.string.chat_share_turn_preparing
+                    else R.string.chat_share_turn_share,
+                ),
                 onClick = {
                     val card = prepared
                     when {
@@ -209,19 +210,10 @@ internal fun ShareTurnDialog(
                     }
                 },
                 enabled = segments.isNotEmpty() && !preparing,
-            ) {
-                Text(
-                    stringResource(
-                        if (preparing) R.string.chat_share_turn_preparing
-                        else R.string.chat_share_turn_share,
-                    ),
-                )
-            }
+            )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.chat_message_details_close))
-            }
+            HapiDialogDismissButton(stringResource(R.string.chat_message_details_close), onClick = onDismiss)
         },
     )
 }

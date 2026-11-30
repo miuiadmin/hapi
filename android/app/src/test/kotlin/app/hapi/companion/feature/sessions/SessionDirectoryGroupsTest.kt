@@ -1,5 +1,7 @@
 package app.hapi.companion.feature.sessions
 
+import app.hapi.protocol.wire.SessionListOrder
+import app.hapi.protocol.wire.SessionListSort
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
 import app.hapi.protocol.wire.WorktreeMetadata
@@ -45,7 +47,7 @@ class SessionDirectoryGroupsTest {
     )
 
     private fun row(summary: SessionSummary): SessionRowUi =
-        SessionRowUi(summary = summary, title = summary.id, subtitle = null, meta = null, flavor = null, unread = false)
+        SessionRowUi(summary = summary, title = summary.id, projectLabel = null, worktreeLabel = null, flavor = null, unread = false)
 
     // ----------------------------------------------------------- directory --
 
@@ -79,6 +81,8 @@ class SessionDirectoryGroupsTest {
         assertEquals("repo/app", SessionDirectoryGroups.pathDisplayName("/repo//app"))
     }
 
+    private fun archivedMetadata() = SessionSummaryMetadata(path = "/repo/app", machineId = "m1", lifecycleState = "archived")
+
     // ---------------------------------------------------------- group order --
 
     @Test
@@ -100,7 +104,7 @@ class SessionDirectoryGroupsTest {
     }
 
     @Test
-    fun `in-group rows sort pinned then pending-active then active then recency`() {
+    fun `in-group rows sort pinned then connected by recency then the rest`() {
         val rows = listOf(
             row(summary("plain-new", updatedAt = 900)),
             row(summary("plain-old", updatedAt = 100)),
@@ -110,7 +114,50 @@ class SessionDirectoryGroupsTest {
         )
         val groups = SessionDirectoryGroups.groupRows(rows)
         assertEquals(1, groups.size)
-        assertEquals(listOf("pinned", "blocked", "active", "plain-new", "plain-old"), groups[0].rows.map { it.id })
+        // A pending request does not lift a row on the web: connected rows by recency, then the rest.
+        assertEquals(listOf("pinned", "active", "blocked", "plain-new", "plain-old"), groups[0].rows.map { it.id })
+    }
+
+    @Test
+    fun `with Active first off a group keeps the sort key and sinks only its archived rows`() {
+        val rows = listOf(
+            row(summary("stopped", updatedAt = 300)),
+            row(summary("live", updatedAt = 100, active = true)),
+            row(summary("done", updatedAt = 900, active = false).copy(metadata = archivedMetadata())),
+            row(summary("archived-pin", updatedAt = 50, pinned = true).copy(metadata = archivedMetadata())),
+        )
+        val groups = SessionDirectoryGroups.groupRows(rows, SessionListOrder(SessionListSort.Created, activeFirst = false))
+        // Pinned outranks archived; archived goes last whatever its time; the rest by their sort key.
+        assertEquals(listOf("archived-pin", "stopped", "live", "done"), groups[0].rows.map { it.id })
+    }
+
+    @Test
+    fun `stopped sessions go by when they stopped and rows by the user's last message`() {
+        val minute = 60_000L
+        val rows = listOf(
+            // Stopped at minute 10, but touched at 500: "when it stopped" is whichever is later.
+            row(summary("touched-after", updatedAt = 500 * minute, active = false).copy(activeAt = 10 * minute)),
+            row(summary("stopped-late", updatedAt = 400 * minute, active = false).copy(activeAt = 400 * minute)),
+            row(summary("stopped-early", updatedAt = 390 * minute, active = false).copy(activeAt = 20 * minute)),
+        )
+        val groups = SessionDirectoryGroups.groupRows(rows)
+        assertEquals(listOf("touched-after", "stopped-late", "stopped-early"), groups[0].rows.map { it.id })
+    }
+
+    @Test
+    fun `groups order by the user's last message once the sessions carry one`() {
+        fun keyed(id: String, path: String, lastUserMessageAt: Long, updatedAt: Long) =
+            row(summary(id, updatedAt = updatedAt, path = path).copy(lastUserMessageAt = lastUserMessageAt))
+        val rows = listOf(
+            // Touched last, but the user's last prompt there is older.
+            keyed("a", "/repo/a", lastUserMessageAt = 100, updatedAt = 900),
+            keyed("b", "/repo/b", lastUserMessageAt = 800, updatedAt = 500),
+        )
+        val groups = SessionDirectoryGroups.groupRows(rows)
+        assertEquals(listOf("repo/b", "repo/a"), groups.map { it.title })
+        // In a group too: by the user's last prompt, not by the last touch.
+        val three = SessionDirectoryGroups.groupRows(rows + keyed("c", "/repo/a", lastUserMessageAt = 300, updatedAt = 950))
+        assertEquals(listOf("c", "a"), three[1].rows.map { it.id })
     }
 
     @Test

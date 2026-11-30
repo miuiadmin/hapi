@@ -57,6 +57,8 @@ data class SessionPatch(
     val collaborationMode: String? = null,
     val copilotAgentMode: String? = null,
     val backgroundTaskCount: Int? = null,
+    /** Hub-derived "open tool work in the tail" (see `SessionSummary.derivedToolWork`). */
+    val derivedToolWork: Boolean? = null,
     /** Bare refetch trigger for `GET /sessions/:id/scratchlist`; carries no data. */
     val scratchlistUpdatedAt: Long? = null,
     /**
@@ -75,7 +77,7 @@ object SessionPatches {
         "metadata", "agentState", "todos", "teamState",
         "model", "modelReasoningEffort", "effort", "serviceTier",
         "permissionMode", "collaborationMode", "copilotAgentMode",
-        "backgroundTaskCount", "scratchlistUpdatedAt", "attachedJob",
+        "backgroundTaskCount", "derivedToolWork", "scratchlistUpdatedAt", "attachedJob",
         // Web-only status-panel list; accepted so the patch is not refetched.
         "backgroundTasks",
     )
@@ -148,6 +150,7 @@ object SessionPatches {
                     if (mode == "fleet") "interactive" else mode
                 },
                 backgroundTaskCount = obj["backgroundTaskCount"]?.let { it.intOrNull ?: return null },
+                derivedToolWork = obj["derivedToolWork"]?.let { it.boolOrNull ?: return null },
                 scratchlistUpdatedAt = obj["scratchlistUpdatedAt"]?.let { it.longOrNull ?: return null },
                 attachedJob = obj["attachedJob"]?.let { wrapper ->
                     versioned(wrapper) { value ->

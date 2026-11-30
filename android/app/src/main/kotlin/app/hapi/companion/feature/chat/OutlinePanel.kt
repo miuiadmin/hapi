@@ -22,7 +22,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,6 +43,8 @@ import app.hapi.companion.feature.sessions.SessionListSearch
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.chat.ConversationOutlineItem
 import app.hapi.protocol.chat.formatOutlineTimestamp
+import app.hapi.companion.ui.components.HapiBottomSheet
+
 
 /**
  * Entries whose label matches [query] (trimmed first). An empty or blank
@@ -85,7 +86,7 @@ internal fun OutlinePanel(
     val nowMs = remember { System.currentTimeMillis() }
     val maxListHeight = LocalConfiguration.current.screenHeightDp.dp * 0.6f
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    HapiBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

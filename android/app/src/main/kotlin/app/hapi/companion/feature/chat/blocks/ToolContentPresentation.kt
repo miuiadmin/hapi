@@ -51,6 +51,12 @@ private fun JsonElement?.textValue(): String? = (this as? JsonPrimitive)?.takeIf
 
 internal fun isPlanProposalTool(name: String): Boolean = name == "ExitPlanMode" || name == "exit_plan_mode"
 
+/** A to-do or plan tool: its checklist (when it has one) is drawn in the card itself, as on the web (`TodoWriteView`, `UpdatePlanView`). */
+internal fun isChecklistTool(name: String): Boolean = name == "TodoWrite" || name == "update_plan"
+
+/** Whether a to-do or plan tool carries items to draw. */
+internal fun hasChecklist(input: JsonElement?): Boolean = checklistItems(input).isNotEmpty()
+
 /** A proposal is input.plan Markdown, not update_plan's checklist or a result. */
 internal fun planProposalMarkdown(tool: ChatToolCall): String? =
     if (isPlanProposalTool(tool.name)) (tool.input as? JsonObject)?.get("plan").textValue()?.takeIf { it.isNotBlank() }

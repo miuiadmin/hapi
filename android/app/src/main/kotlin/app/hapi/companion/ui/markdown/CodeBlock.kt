@@ -11,6 +11,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.remember
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.theme.hapiTokens
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -24,7 +30,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -97,17 +102,24 @@ fun CodeBlock(code: String, language: String?, modifier: Modifier = Modifier) {
             .clip(RoundedCornerShape(12.dp))
             .background(colors.codeBackground),
     ) {
+        // web: the bar above the code carries an 11px uppercase mono label
+        // (`tracking-[0.08em]`) and 22px round buttons with 14px glyphs.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.codeHeaderBackground)
+                .heightIn(min = 40.dp)
                 .padding(start = 12.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = (language ?: stringResource(R.string.code_plain_fallback)).lowercase(),
-                style = HapiTypography.caption.copy(fontFamily = HapiTypography.monoFamily),
-                color = colors.textSecondary,
+                text = (language ?: stringResource(R.string.code_plain_fallback)).lowercase().uppercase(),
+                style = HapiTypography.code.copy(
+                    fontSize = 11.sp,
+                    lineHeight = 28.sp,
+                    letterSpacing = 0.88.sp,
+                ),
+                color = colors.codeHeaderForeground,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 // Fill the remainder so short labels cannot pull the action
@@ -116,12 +128,13 @@ fun CodeBlock(code: String, language: String?, modifier: Modifier = Modifier) {
             )
             IconButton(
                 onClick = { codeWrap.onToggle(!codeWrap.wrap) },
-                modifier = Modifier.size(48.dp),
+                modifier = Modifier.size(36.dp),
             ) {
+                // web `WrapIcon`, 14px.
                 Icon(
-                    painterResource(R.drawable.ic_wrap_text),
-                    stringResource(if (codeWrap.wrap) R.string.code_wrap_disable else R.string.code_wrap_enable),
-                    Modifier.size(18.dp),
+                    imageVector = HapiIcons.Wrap,
+                    contentDescription = stringResource(if (codeWrap.wrap) R.string.code_wrap_disable else R.string.code_wrap_enable),
+                    Modifier.size(14.dp),
                     // Active state reads as on-surface; idle matches the label.
                     tint = if (codeWrap.wrap) MaterialTheme.colorScheme.onSurface else colors.codeHeaderForeground,
                 )
@@ -138,7 +151,8 @@ fun CodeBlock(code: String, language: String?, modifier: Modifier = Modifier) {
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
                     softWrap = true,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    // web: `pl-4 pr-4 pt-3 pb-3`.
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
             }
         } else {
@@ -147,12 +161,28 @@ fun CodeBlock(code: String, language: String?, modifier: Modifier = Modifier) {
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
         ) {
-            Text(
-                text = highlighted,
-                style = HapiTypography.code,
-                softWrap = false,
-                modifier = Modifier.padding(12.dp),
-            )
+            // web: a gutter of line numbers on the header's fill (`px-3`, the
+            // hint color at 70%), then the code at `pl-4 pr-4 pt-3 pb-3`.
+            Row {
+                val lines = remember(code) { countLines(code) }
+                Text(
+                    text = (1..lines).joinToString("\n"),
+                    style = HapiTypography.code,
+                    color = MaterialTheme.hapiTokens.hint.copy(alpha = 0.70f),
+                    textAlign = TextAlign.End,
+                    softWrap = false,
+                    modifier = Modifier
+                        .widthIn(min = 49.dp)
+                        .background(colors.codeHeaderBackground)
+                        .padding(top = 12.dp, bottom = 12.dp, start = 8.dp, end = 12.dp),
+                )
+                Text(
+                    text = highlighted,
+                    style = HapiTypography.code,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            }
         }
         }
     }

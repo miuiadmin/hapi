@@ -4,9 +4,7 @@ import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -44,9 +42,11 @@ import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.HapiDictationApi
 import app.hapi.companion.feature.settings.DictationSettingsViewModel
+import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.ChatSettingsViewModel
 import app.hapi.companion.feature.settings.MachinesScreen
 import app.hapi.companion.feature.settings.DisplayViewModel
+import app.hapi.companion.feature.settings.SessionListStatusMode
 import app.hapi.companion.feature.settings.SettingsDisplayScreen
 import app.hapi.companion.feature.settings.RenameMachineGateway
 import app.hapi.companion.feature.settings.MachinesViewModel
@@ -102,6 +102,8 @@ import app.hapi.protocol.wire.PasskeySummary
 import app.hapi.protocol.wire.SessionListOrder
 import kotlinx.serialization.json.JsonObject
 import java.util.Base64
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -109,6 +111,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.cancellation.CancellationException
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+
 
 object Routes {
     const val HOME = "home"
@@ -304,31 +310,35 @@ fun HapiNavigation() {
     }
 
     if (shareIntakeFailed) {
-        AlertDialog(
+        HapiAlertDialog(
             onDismissRequest = { graph.shareIntakeFailed.value = false },
             title = { Text(stringResource(R.string.share_error_title)) },
             text = { Text(stringResource(R.string.share_receive_failed)) },
-            confirmButton = { TextButton(onClick = { graph.shareIntakeFailed.value = false }) {
-                Text(stringResource(R.string.share_ok))
-            } },
+            confirmButton = {
+                HapiDialogConfirmButton(stringResource(R.string.share_ok), onClick = { graph.shareIntakeFailed.value = false })
+            },
         )
     } else if (shares.size > 1) {
-        AlertDialog(
+        HapiAlertDialog(
             onDismissRequest = { navigationScope.launch { graph.runShareAction {
                 shares.firstOrNull()?.let { graph.shareInbox.keepOnly(it.id) }
             } } },
             title = { Text(stringResource(R.string.share_replace_title)) },
             text = { Text(stringResource(R.string.share_replace_message)) },
-            confirmButton = { TextButton(onClick = {
-                navigationScope.launch { graph.runShareAction {
-                    shares.lastOrNull()?.let { graph.shareInbox.keepOnly(it.id) }
-                } }
-            }) { Text(stringResource(R.string.share_replace_current)) } },
-            dismissButton = { TextButton(onClick = {
-                navigationScope.launch { graph.runShareAction {
-                    shares.firstOrNull()?.let { graph.shareInbox.keepOnly(it.id) }
-                } }
-            }) { Text(stringResource(R.string.share_keep_current)) } },
+            confirmButton = {
+                HapiDialogConfirmButton(stringResource(R.string.share_replace_current), onClick = {
+                    navigationScope.launch { graph.runShareAction {
+                        shares.lastOrNull()?.let { graph.shareInbox.keepOnly(it.id) }
+                    } }
+                })
+            },
+            dismissButton = {
+                HapiDialogDismissButton(stringResource(R.string.share_keep_current), onClick = {
+                    navigationScope.launch { graph.runShareAction {
+                        shares.firstOrNull()?.let { graph.shareInbox.keepOnly(it.id) }
+                    } }
+                })
+            },
         )
     }
 
@@ -372,7 +382,7 @@ fun HapiNavigation() {
                 factory = viewModelFactory { SessionListViewModelHolder() },
             )
             HomeScreen(
-                viewModel = holder.forHub(hubGraph, graph.sessionListOrderPrefs),
+                viewModel = holder.forHub(hubGraph, graph.sessionListOrderPrefs, graph.displayPrefs),
                 activeHubUrl = activeHubUrl,
                 pairedHubs = registryState.hubs,
                 onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
@@ -908,7 +918,7 @@ private class SessionListViewModelHolder : ViewModel() {
     private var scope: CoroutineScope? = null
     private var model: SessionListViewModel? = null
 
-    fun forHub(hubGraph: HubGraph, orderStore: SessionListOrderStore): SessionListViewModel {
+    fun forHub(hubGraph: HubGraph, orderStore: SessionListOrderStore, displayPrefs: DisplayPrefs): SessionListViewModel {
         model?.takeIf { graph === hubGraph }?.let { return it }
         model?.stop()
         scope?.cancel()
@@ -923,6 +933,14 @@ private class SessionListViewModelHolder : ViewModel() {
             hubKey = hubGraph.hubUrl,
             connectionState = hubGraph.sseEngine.connectionState(SseSubscriptionKey.Global),
             orderStore = orderStore,
+            // The Display settings' list preferences, as the web reads them
+            // (`pinInProgressSessions` in its "working & pending" mode,
+            // `sessionPreviewLimit`, and `sessionListStatusMode`).
+            pinInProgressSessions = displayPrefs.settings.map { it.pinInProgressSessions }.distinctUntilChanged(),
+            sessionPreviewLimit = displayPrefs.settings.map { it.sessionPreviewLimit }.distinctUntilChanged(),
+            detailedStatus = displayPrefs.settings
+                .map { it.sessionListStatusMode == SessionListStatusMode.DETAILED }
+                .distinctUntilChanged(),
         ).also { model = it }
     }
 

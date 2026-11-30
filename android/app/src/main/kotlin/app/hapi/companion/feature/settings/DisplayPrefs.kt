@@ -74,16 +74,17 @@ object SessionPreviewLimit {
 
 /**
  * Per-field visibility for session metadata (web `hapi-session-header-metadata`
- * JSON blob: ten booleans, defaults below). Web gates its chat-header items
- * with these (the session-list rows consume nothing); on Android they gate
- * the chat header's subtitle segments — agent flavor label ← `agent`,
- * machine ← `machine`, worktree ← `worktree`. The remaining fields persist
- * here (web consumes them in header segments Android's origin/main header
- * does not render) and gain gates as their Android surfaces land.
+ * JSON blob: eleven booleans, defaults below). Web gates the items of its
+ * chat header with these, and so does Android: the header's second line is
+ * the agent (← `agent`) and the one further item that comes first in the
+ * web's phone order and is switched on (`ChatViewModel.buildHeader`); the
+ * web's session-list rows consume nothing, and neither do Android's.
  */
 data class SessionHeaderMetadata(
     val showLabels: Boolean = true,
     val agent: Boolean = true,
+    /** The project (repository path) under the title (web `project`); on a phone the first choice after the agent. */
+    val project: Boolean = true,
     val machine: Boolean = true,
     val lastActive: Boolean = true,
     val model: Boolean = true,
@@ -171,6 +172,7 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         headerMetadata = SessionHeaderMetadata(
             showLabels = prefs[HEADER_SHOW_LABELS_KEY] ?: true,
             agent = prefs[HEADER_AGENT_KEY] ?: true,
+            project = prefs[HEADER_PROJECT_KEY] ?: true,
             machine = prefs[HEADER_MACHINE_KEY] ?: true,
             lastActive = prefs[HEADER_LAST_ACTIVE_KEY] ?: true,
             model = prefs[HEADER_MODEL_KEY] ?: true,
@@ -190,6 +192,7 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         prefs[STATUS_MODE_KEY] = next.sessionListStatusMode.storageKey
         prefs[HEADER_SHOW_LABELS_KEY] = next.headerMetadata.showLabels
         prefs[HEADER_AGENT_KEY] = next.headerMetadata.agent
+        prefs[HEADER_PROJECT_KEY] = next.headerMetadata.project
         prefs[HEADER_MACHINE_KEY] = next.headerMetadata.machine
         prefs[HEADER_LAST_ACTIVE_KEY] = next.headerMetadata.lastActive
         prefs[HEADER_MODEL_KEY] = next.headerMetadata.model
@@ -209,6 +212,7 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         val FONT_SCALE_KEY: Preferences.Key<Float> = floatPreferencesKey("font_scale")
         val HEADER_SHOW_LABELS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_show_labels")
         val HEADER_AGENT_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_agent")
+        val HEADER_PROJECT_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_project")
         val HEADER_MACHINE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_machine")
         val HEADER_LAST_ACTIVE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_last_active")
         val HEADER_MODEL_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_model")

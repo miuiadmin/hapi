@@ -1,31 +1,32 @@
 package app.hapi.companion.feature.chat.blocks
 
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.ChatHistoryGate
+import app.hapi.companion.feature.chat.MessageActionButton
 import app.hapi.companion.feature.chat.HistoryActionKind
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.messageHistoryActions
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.theme.hapi
 
 /**
- * The fork / rewind action row under a message bubble — the Android analogue
- * of the web `MessageActions` history cluster. Renders nothing unless the
- * session's [ChatHistoryGate] offers an action for this row (gating mirrors
- * `UserMessage.tsx` / `AssistantMessage.tsx` via [messageHistoryActions];
- * the whole cluster hides while locked, matching web `actionsLocked`).
- *
- * Buttons stay compact (`labelMedium`, tight padding) so the row reads as
- * message chrome, not a toolbar.
+ * The fork / rewind buttons in the row under a message — the Android analogue
+ * of the web `MessageActions` history cluster, drawn the way the web draws it
+ * (the rewind, then the fork; 14px glyphs in 20px buttons). Renders nothing
+ * unless the session's [ChatHistoryGate] offers an action for this row
+ * (gating mirrors `UserMessage.tsx` / `AssistantMessage.tsx` via
+ * [messageHistoryActions]).
  */
 @Composable
 fun HistoryActionsRow(
@@ -43,37 +44,38 @@ fun HistoryActionsRow(
         gate = interactions.historyGate,
     )
     if (actions.isEmpty) return
-    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
-        val fork = actions.fork
-        if (fork != null) {
-            TextButton(
+    val hint = MaterialTheme.hapi.hint
+    val forkLabel = stringResource(R.string.chat_history_fork)
+    val rewindLabel = stringResource(R.string.chat_history_rewind)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier.testTag("chat-history-actions"),
+    ) {
+        if (actions.rewind) {
+            MessageActionButton(
+                onClick = { localId?.let { interactions.requestRewind(it) } },
+                tag = "chat-history-rewind",
+                description = rewindLabel,
+            ) {
+                // web `RewindIcon`, 14px.
+                Icon(HapiIcons.Rewind, contentDescription = null, tint = hint, modifier = Modifier.size(14.dp))
+            }
+        }
+        actions.fork?.let { fork ->
+            MessageActionButton(
                 onClick = {
                     when (fork) {
                         HistoryActionKind.ForkCurrent -> interactions.requestForkCurrent()
                         // historical fork: hasNativePoint guarantees localId
-                        HistoryActionKind.ForkAtMessage ->
-                            localId?.let { interactions.requestForkAtMessage(it) }
+                        HistoryActionKind.ForkAtMessage -> localId?.let { interactions.requestForkAtMessage(it) }
                     }
                 },
-                contentPadding = PaddingValues(horizontal = 8.dp),
-                modifier = Modifier.heightIn(min = 30.dp),
+                tag = "chat-history-fork",
+                description = forkLabel,
             ) {
-                Text(
-                    text = stringResource(R.string.chat_history_fork),
-                    style = MaterialTheme.typography.labelMedium,
-                )
-            }
-        }
-        if (actions.rewind) {
-            TextButton(
-                onClick = { localId?.let { interactions.requestRewind(it) } },
-                contentPadding = PaddingValues(horizontal = 8.dp),
-                modifier = Modifier.heightIn(min = 30.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.chat_history_rewind),
-                    style = MaterialTheme.typography.labelMedium,
-                )
+                // web `ForkIcon`, 14px.
+                Icon(HapiIcons.Fork, contentDescription = null, tint = hint, modifier = Modifier.size(14.dp))
             }
         }
     }

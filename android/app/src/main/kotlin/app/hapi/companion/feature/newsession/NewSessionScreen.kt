@@ -19,7 +19,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
@@ -57,6 +56,8 @@ import app.hapi.companion.R
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserSheet
 import app.hapi.companion.ui.components.AgentFlavorIcon
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.components.HapiMenuItem
+
 
 /**
  * NEW SESSION (B-M3d): machine → directory → agent/options → spawn. State
@@ -444,7 +445,7 @@ private fun DirectorySection(
                 Column {
                     state.suggestions.forEachIndexed { index, suggestion ->
                         if (index > 0) HorizontalDivider()
-                        DropdownMenuItem(
+                        HapiMenuItem(
                             text = {
                                 Text(
                                     text = suggestion,
@@ -939,7 +940,7 @@ private fun OptionDropdown(
                 onDismissRequest = { expanded = false },
             ) {
                 options.forEach { option ->
-                    DropdownMenuItem(
+                    HapiMenuItem(
                         text = { Text(option.label) },
                         onClick = {
                             expanded = false

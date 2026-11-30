@@ -25,13 +25,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavType
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.feature.chat.blocks.*
@@ -361,7 +361,7 @@ private fun ToolReader(
                                 shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.hapi.divider),
                             ) {
-                                Icon(painterResource(R.drawable.ic_sym_description), contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(HapiIcons.File, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Text(stringResource(R.string.chat_view_current_file), modifier = Modifier.padding(start = 6.dp))
                             }
                         }
@@ -393,7 +393,7 @@ private fun ToolInspectorHeader(presentation: ToolCardPresentation, rawName: Str
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.Top) {
             Icon(
-                painterResource(presentation.icon), contentDescription = null, tint = secondary,
+                imageVector = presentation.icon, contentDescription = null, tint = secondary,
                 modifier = Modifier.padding(top = 3.dp, end = 10.dp).size(20.dp),
             )
             Column(Modifier.weight(1f)) {

@@ -328,7 +328,15 @@ live in resources; both files carry the **same key set** (lint
    工作树 worktree, 草稿夹 scratchlist, 语音输入 dictation, 用量 usage,
    智能体/代理 agent). Technical identifiers (model ids, flavor names like
    Claude/Codex, permission-mode catalog labels, CLI flags) stay
-   untranslated, matching the web's choices.
+   untranslated, matching the web's choices. The same goes for what the web
+   client spells out in English whatever the language — the tool-card titles
+   (`tool_todo_list`, `tool_plan`, `tool_plan_proposal`, `tool_question`,
+   `tool_message_agent`: *Todo list*, *Plan*, *Plan proposal*, *Question*,
+   *Send Message*), the tool group's badges, the checklist's "3 items" — so
+   those keys hold the web's own words in all four `strings.xml` files (the
+   web translates the review card's title into Japanese, and so does
+   `values-ja`). Before translating one, look at the web's source: a card
+   that says something else is not "the same style".
 3. Reference it: composables via `stringResource(R.string...)`. ViewModels
    stay string-free — transient notices are **semantic sealed types**
    (`ChatNotice`, `ScratchlistNotice`, `PairingError`, `DictationErrorKind`)
@@ -364,19 +372,40 @@ does not translate them either, and terminology parity with the web wins.
 
 ## Tool previews
 
-Ordinary chat tools stay compact summaries. Tap a tool or tool group to open a native
+Ordinary chat tools stay compact summaries. Tap a tool to open a native
 Navigation Compose page; Back returns one level, Close returns to the chat.
 Groups start at their latest tool, retain their position when returning from
 details, and never follow streaming updates automatically. The **Latest tool**
-toolbar action scrolls explicitly. Agent processes have their own page with
+toolbar action scrolls explicitly.
+
+In the conversation a group is the web's `ToolGroupCard`
+(`blocks/ToolGroupBlockView.kt`). Its header says what the tools did — the
+title is chosen as the web's `groupedPresentation.ts` chooses it
+(`blocks/ToolGroupPresentation.kt`): a tool's own description, else *Inspect
+package.json* / *Search "tailRevision"* / *Run bun test* from what the tools
+were, else what the category does (*Search project content*), and never
+anything that looks like a secret — with how long the group took, a badge for
+how many actions there are, and badges for the ones running, waiting, failed
+or touching files. Tapping the header unfolds the group in place: one bordered
+row per tool, and a row opens that tool's inspector. Which calls group is the
+web's default (`groupingMode = "grouped"` from the app): every eligible tool
+joins an ordinary group, Codex's exploration commands included; `"classified"`
+keeps those apart and `"legacy"` — the protocol module's default, for other
+callers — is the older scheme. Agent processes have their own page with
 lazy child rows. Approvals remain in the conversation or a live process page;
 ordinary tool detail pages are read-only.
 
 Plan proposals (`ExitPlanMode` / `exit_plan_mode`) start fully expanded in the
 conversation, rendering the complete `input.plan` Markdown before approval
-controls. Tapping the header folds the card. Plan documents are prewarmed in the
-chat Markdown cache and do not use the ordinary tool-output paging budget; raw
-input/result remains under Source.
+controls. Tapping the header opens the proposal's details, as the web's card
+does (its source and any errors are there); with Chat → **Collapse tool cards
+by default** on, the header folds and unfolds the card instead. Plan documents
+are prewarmed in the chat Markdown cache and do not use the ordinary
+tool-output paging budget; raw input/result remains under Source in the
+details. A plan that is a checklist (`update_plan`, and TodoWrite's list) is
+drawn in the card itself — 14/20 lines 4dp apart, done ones green and struck
+through, the current one in the link color — under a count line (*3 steps*,
+*3 items*).
 Shared Codex proposals also show **Implement plan** and **Continue planning**
 when the active session's `agentState.codexPlanProposalId` matches the tool-call
 id. Implementation uses the dedicated plan endpoint, not permission approval;
@@ -428,25 +457,211 @@ content, or a failed clipboard operation, offers UTF-8 file export through
 FileProvider and Android's sharesheet; Binder receives a URI, not the text.
 Exports older than 24 hours are cleaned on the next export.
 
-Reading metrics match iOS `HapiTypography` (`ui/theme/HapiTypography.kt`):
-body/composer/user text 16sp/24sp with zero tracking, strict CJK line breaking
-and leading trimmed above the first and below the last line; code/diff/terminal
-14sp/20sp in bundled JetBrains Mono NL (SIL OFL, no ligatures); inline code 14sp
-on a glyph-hugging chip; captions 12sp/16sp; headings 24/20/18/17sp semibold.
-Markdown blocks are 12dp apart, 24dp before a heading and 8dp after one; list
-items 8dp. Transcript rows use iOS `TranscriptRowRole` gaps (8dp between tools
-or between user prompts, 24dp before and 16dp after a user turn, otherwise
-12dp). Content and composer share a centered 720dp reading column with 16dp
-minimum side margins. Bubble widths use actual container constraints,
-including split-screen; Android font scaling remains enabled.
+Reading metrics are the web client's (`ui/theme/HapiTypography.kt`):
+body/composer/user text 15sp/28sp (`--app-chat-font-size` / `--app-chat-line-height`)
+with zero tracking, strict CJK line breaking and line boxes kept whole as a
+browser keeps them for a `line-height` (the first line keeps the half-leading
+above it and the last the half-leading below: two lines are exactly 56dp);
+code/diff/terminal 14sp/20sp in bundled JetBrains Mono NL (SIL OFL, no
+ligatures); inline code monospace at 0.88em in a rounded box of its own
+(6dp corners, 0.38em of padding on either side, 14.8px above its line's
+baseline and 5.9px below — measured on the web); captions 12sp/16sp; markdown
+headings 16.8/16/15.2/14.7/14.4/14.1sp semibold as the web's
+`markdown-text.tsx`, the second on a 24sp line and the rest on the body's 28sp.
+`HapiTypography.wholeLines(style)` gives any style such whole line boxes.
+**Known gap:** a line with a glyph Roboto lacks in it — measured with Chinese
+characters and `→` — is taller on Android than the line-height it is given.
+The platform's text engine sizes a line by the tallest font any of its runs
+uses, and the fallback fonts have more leading than Roboto: 12/16 comes out
+18, 14/17.5 comes out 21, 10/10 comes out 15, and `includeFontPadding`,
+`LineHeightStyle.Mode.Fixed` and `BasicText` change none of it. A browser
+keeps the line box of the first font and lets the glyph overflow it. Styles
+with room to spare (15/28, 14/24, 16/24) are not affected; the tight ones are
+not pinned to the web's height yet.
+Markdown blocks sit as the web's margins leave them (`Markdown.kt`, the larger
+of two neighbours' margins wins): paragraphs 10dp apart, 16dp above an h1/h2
+and 12dp above an h3/h4, lists 10dp, quotes and tables 12dp, a rule 16dp, list
+items 6dp; a number ends 5dp short of its text, a disc 12dp. The thread is
+divided as the web's `HappyThread` divides it (`messageLayout` in
+`ChatTranscript.kt`): the web joins consecutive blocks of one role into a
+single message, so the parts of one message touch — a tool part brings 4dp
+above and below itself — and only messages are 12dp apart (the web's
+`happy-thread-messages gap-3`). An assistant message made of nothing but tool
+parts has 4dp above and below it as a whole and no side inset; every other
+message has no vertical padding. A 1dp empty row keeps the thread's top
+anchor. The thread's own padding is 12dp above the first and below the last;
+a short conversation starts at the top. A stopped session shows the web's notice under the header
+(`InactiveSessionBanner.kt`): a full-width strip of the subtle background with
+12dp around one centered 14/20 line and no button — Reopen is a row of the
+header's menu. Content and composer share a centered reading column (`ReadingColumn`,
+752dp at most) whose margins are the web's: the composer strip is `px-3`
+(12dp), and the thread's `p-3` box adds 4dp inside every row of an assistant
+message that is not made of tool parts alone (the web's `px-1`), so reading
+text sits 16dp in while the user's bubble, tool-only messages and the composer
+run out to 12dp. Bubble widths use actual container constraints, including
+split-screen; Android font scaling remains enabled.
 
-Chat surfaces stay neutral gray: the static schemes carry hue-free surface
-ladders, and `NeutralChatSurfaces` reapplies them over Material You so the
-wallpaper only tints accents inside a conversation (presets and OLED pass
-through). Transcript icons are Material Symbols Rounded vector drawables
-(`res/drawable/ic_sym_*`, Apache-2.0), never emoji or text glyphs. Inline
+The line above the composer is the web's `StatusBar`
+(`feature/chat/composer/ComposerStatusBar.kt`): an 8px dot and a word on the
+left — green *online*, gray *offline*, blue and pulsing while the session
+thinks or runs background tasks, amber when a request waits, green *restoring*
+while a reopen is in flight — then the context meter (40×4) with `ctx 73k /
+190k` at 10/16, amber from 70% used and red from 90%; the reasoning effort,
+`fast`, a mode and the permission mode on the right, all at 12/16. Everything
+hangs from one text baseline, with the connection 1px lower, as measured on the
+web. Tapping the meter or the permission mode opens the config sheet.
+
+The composer's toolbar is the web's row: 32dp round buttons 4dp apart, the
+first 8dp in from the card's edge and hung from the row's top — attach, the
+session's settings, the scratchlist-mode switch (amber while on, a count on its
+corner), schedule (blue once a time is picked), abort (always there, at half
+opacity while nothing runs) — and, at the row's end, dictation with the web's
+waveform glyph.
+
+The conversation header (`ChatHeader` in `ChatScreen.kt`) is the web's phone
+header: a 20dp back chevron in a 32dp button, the title block 52dp in with one
+metadata line — the agent's 14dp glyph and name, then the one item that comes
+first in the web's order among those switched on in Display → Session header
+(project, machine, active time, model, effort, fast, created, updated,
+worktree; `ChatHeaderMetadata.kt`) — and 32dp buttons 8dp apart ending 12dp
+from the edge: the session's files and ⋮. The session's settings gear is in the
+composer's toolbar, where the web keeps it.
+
+The row under a message (`MessageActionsRow`) is the web's `MessageActions`:
+20dp tall, 4dp between its items, each a 20dp button with 4dp corners and a
+14dp glyph in the hint color. An agent response's row is copy, the history
+actions (rewind, fork), share-a-turn, details and the time, drawn once under
+the response's last part; a user message's is the same read right to left.
+Every message's row carries the share button, a thinking block's and a lone
+tool card's too; a system event's line has none. A tool card's title line ends
+with how long the tool took (`blocks/ToolTiming.kt`: `18.4s`, moving once a
+second while the tool runs or a question waits). The thinking block is the
+web's `ReasoningGroup` card and a system event its `SystemStatusLine`: the
+event's emoji (⚠️, ⏳, 📦 — 11sp in a 15dp box, since the emoji font draws
+larger than the web's at one size), its text and its time, centered at 12/16
+and 80% opacity. The three sit in a `FlexRow` (`ui/components/FlexRow.kt`),
+which measures a row as CSS flex does — every item starts at its max-content
+width, the shrinkable ones give way in proportion down to their longest word,
+the rest keep theirs, and the whole is centered — so a long status wraps its
+own text instead of squeezing the time into a column.
+
+The conversation's other cards are the web's too, measured on its screenshots
+(`ChatCardsSpecimenTest` pins the numbers). A tool card has 20dp corners, a
+title that wraps (`break-words`), a detail line in monospace 12/16 (`font-mono
+text-xs`) with 8dp under it when there is one and 12dp when there is not, and
+its trailing group 2dp higher while the detail line is there. A compaction is
+the web's `CompactSummaryCard` (`blocks/AgentEventBlockView.kt`): at most 92%
+of the width and centered, 8dp corners on the subtle background with a border,
+a header of 📦, *Context compacted*, "· 145,000 → ~12,000 tokens (estimated
+after)", the time and a chevron. The header alone is the button that unfolds
+the summary (Markdown, 384dp at most, scrollable); a compaction with token
+counts but no summary has neither chevron nor button, and one with neither is
+an ordinary status line. A Codex `/review` is the web's `CodexReviewCard`
+(`blocks/CodexReviewBlockView.kt`): a bordered card 8dp in from either side
+whose header carries the verdict and the confidence as bordered badges, then
+the explanation, "N findings" and every finding as a white card — priority
+badge, title, body, location in monospace — all shown, nothing starts folded.
+Generated images, videos and files sit in the web's `GeneratedImageCard`
+(92% wide, the tool-card fill and a border). A prompt that opens with `/goal
+…` or `$name` shows each directive as the web's `DirectiveChip` — a round
+blue chip with a sparkle and the command's name — on the line of the text, or
+above it once the text wraps (`extractLeadingDirectives`,
+`blocks/UserTextBlockView.kt`); a lone `/compact` is the whole bubble.
+
+Icons the web client has are drawn in its own outlines:
+`ui/components/HapiIcons.kt` is generated from the web's SVGs by
+`bun run gen:icons` (repo root; the list is `ICONS` in
+`web/scripts/icons/generate.ts` — an entry's `until` names the last commit
+that still had a source file the web has since removed, the queue bar's, which
+the generator reads from git) and holds each as a spec and an
+`ImageVector` built by `WebIcon.kt` — a 24-unit box, stroked or filled the
+way the SVG is, colored by the `Icon` that draws it. `HapiIconsParityTest`
+checks every spec against `shared/icons/hapi-icons.json`. It is what the
+transcript draws with — tool cards (the web's glyph per kind of tool, and its
+`ToolStatusIcon`: a ring that turns while a tool runs, an amber lock while it
+waits on the operator, a red crossed circle when it failed, a green circled
+check when it is done), question cards, the row under a message — and the
+home and session headers, the session list and its sort-and-filter menu, the
+queue bar and the composer. The screens not yet aligned with the web (files,
+the scratchlist, share) still use Material Symbols Rounded vector drawables
+(`res/drawable/ic_sym_*`, Apache-2.0) and the hand-written glyphs of
+`HapiGlyphs.kt`; never emoji or text glyphs. A tool card's glyph is
+`ToolCardPresentation.icon`, chosen in `ToolCardPresentation.kt` the way the
+web's `knownTools.tsx` chooses it. Inline
 actions (approvals, plan actions) share `ChatActionButton`: 48dp minimum,
 10dp corners, one filled primary per row.
+
+The settings pages are the web's (`feature/settings/SettingsKit.kt`, from
+`routes/settings/layout.tsx`, `SettingsNav.tsx` and
+`SettingsPrimitives.tsx`): every page is the same header — 56dp with a 32dp
+round back button, a 20px chevron in the hint color and the title at 18/28
+semibold, over a hairline — above a column 12dp in on the left, 10dp on the
+right and 16dp above and below, 20dp between its blocks. A block is a 16/24
+semibold title over a card (12dp corners, a hairline border, a soft shadow,
+rows divided by hairlines). A row is at least 48dp with 12dp of padding, its
+label at 14/20 medium and its note at 12/16.5 in the hint color. A one-of-N
+choice is a grid (`SettingsChoiceGroup`: two columns by default, 38dp cells
+with 8dp gaps and a hairline, the chosen one in the link color over the subtle
+background), not a dialog — the display mode, the color theme (with the
+web's 28px light/dark swatch), the language, the Enter key, the font sizes
+(six narrow columns) and the conversation colors (a 12px dot). The index of a
+phone opens with one line and lists the categories without icons
+(`SettingsIndexRow`). Build a page with `SettingsPage`, `SettingsSection`,
+`SettingsRow` / `SettingsSwitchRow` / `SettingsLinkRow`,
+`SettingsChoiceGroup` and `SettingsStepper`; `SettingsSpecimenTest` records
+the pages at the web's viewport and asserts these measurements.
+
+The kit also holds the web's own small parts for what a page puts inside its
+cards: `SettingsButton` (the web's `Button`: 6dp corners, filled or
+outlined, 36dp or 32dp), `SettingsTextField` (its text input: a 30dp box
+whose hairline takes the link color while focused), `SettingsMeter` (a share
+bar), `SettingsSmallButton` / `SettingsFilledButton` (the usage and storage
+pages' buttons) and `SettingsEmptyRow`. The content of the token usage,
+storage, machines and passkeys pages is the web's too (`usage.tsx`,
+`StorageUsagePie`, `machines.tsx`, `PasskeySettings`), shot against the web
+client with the same data by `UsageSpecimenTest`, `StorageSpecimenTest`,
+`MachinesSpecimenTest` and `PasskeysSpecimenTest`. A hairline in the web is
+part of its box — the first row of a card starts a pixel inside it — so the
+kit lays borders out rather than only drawing them.
+
+### Theme
+
+The built-in light, dark and OLED themes are the web client's.
+`ui/theme/HapiTokens.kt` is generated from `web/src/index.css` by
+`bun run gen:tokens` (repo root) and holds the stylesheet's `--app-*` colors
+as a `HapiTokenSet`; read the current theme's in a composable through
+`MaterialTheme.hapiTokens`. Property names follow the custom properties
+(`--app-chat-user-bg` is `chatUserBg`), so a web component's class names
+translate directly. Where a web component names a token, use that token
+rather than a Material role.
+
+`HapiTokenSet.toColorScheme()` maps the tokens onto the Material roles — the
+accent is `primary`, `--app-hint` is `onSurfaceVariant`, the container ladder
+walks the card fill and its hover tone — so Material components paint from
+the web's colors as well. `toExtendedColors()` produces `HapiExtendedColors`
+(`MaterialTheme.hapi`). Error roles keep Material's defaults.
+
+The color themes (`ThemePresets.kt`) layer over the built-in theme through
+`HapiTokenSet.withPreset`, property for property as the web's
+`applyColorTheme()`. Material You is opt-in (Settings → Material You
+colors); under it `NeutralChatSurfaces` keeps a conversation's surfaces on a
+fixed gray ladder, so the wallpaper only tints accents.
+
+None of these colors is copied by hand. `shared/tokens/hapi-tokens.json` is
+generated together with `HapiTokens.kt`, `bun run gen:tokens --check` fails
+on drift, the web suite `src/hooks/designTokens.test.ts` compares both files
+with a fresh generation, and `HapiTokensParityTest` checks every color the
+app resolves — each built-in theme, every color theme, the picker's swatches
+— against that JSON.
+
+Where the web names a Tailwind color by utility rather than by a theme token
+(`text-amber-500`, `bg-red-500`), the app uses `HapiPalette`
+(`HapiPalette.amber500`). Those entries — each with the place the web uses
+it — are `PALETTE_ENTRIES` in the generator; their values are read from the
+Tailwind the web package installs and converted to sRGB the way Chrome
+paints them, which `designTokens.test.ts` pins to values read back from
+Chrome. Do not write such a color by hand: Tailwind 4's palette is not the
+one most references show (`red-500` is `#FB2C36`).
 
 ### Visual specimens
 
@@ -466,6 +681,21 @@ metadata this Kotlin 2.1 build cannot read.
 
 ## Connection status and home filters
 
+The web client's menus and dialogs live in `ui/components/HapiMenus.kt`,
+`HapiDialogs.kt`, `HapiButtons.kt` and `HapiTextField.kt`. A menu is one of the
+web's two kinds — an **action menu** (8dp corners, a "More actions" heading,
+40dp rows with an 18dp glyph: a session's long-press, a group's ⋮, the
+session header's ⋮, files) or a **view menu** (12dp corners, 36dp rows with a
+16dp check slot: sort & filter, machines) — opened under what it belongs to
+by `HapiDropdownMenu` / `HapiActionMenu` / `HapiActionMenuAt`, as wide as its
+widest row and never wider than the screen less 16dp; a chosen row is in the
+link color, a destructive one red. A dialog is the web's
+`components/ui/dialog.tsx`: the screen's width less 24dp, a centered title, a
+round close button, and buttons at the end of a row (`HapiButton`: filled,
+secondary, outline, destructive). `PopupSpecimenTest`, `HapiMenuPositionTest`,
+`SessionViewMenuSpecimenTest`, `HapiDatePickerTest` and
+`HapiDateRangePickerSpecimenTest` measure them against the web's screenshots.
+
 The chat subtitle reserves its height. **Reconnecting · Tap to retry** appears
 after four continuous foreground seconds of outage; retry/backoff transitions
 do not restart that grace period. Transport state is separate from message
@@ -473,36 +703,86 @@ events. Default-network/interface/route changes wake reconnect immediately,
 preserving replay cursors; background retries defer until foreground. A local
 hub route does not need Android's internet-validation capability.
 
-Home centers the Sessions title between a **Hubs and settings** icon and a
-**Sort & filter** icon, keeping the new-session FAB. The hub menu is the only entry
-for switching/adding hubs, app settings and sign-out; the active hub is checked.
-The icon carries a dot for any applied filter or a non-default order and opens
-one compact Material 3 sheet that mirrors the web sort and filter menu without
-scrolling: under **Filter**, single "label · value" rows for **Machines** (two or
-more machines; a menu with per-machine session counts), **Activity dates**
-(opens the range picker) and **Show** all / active only / archived only, plus an
-**Unread only** switch; under **Sort**, **Sort by** last message (default) or
-date created and an **Active first** switch (on by default: connected sessions
-lead the pinned and recent sections, below manual pins), both persisted
-app-wide in `hapi_prefs`. **Reset** and **Done** sit in the sheet header. Status and unread
-filters keep the open session listed; search ranks by relevance with the base
+The home header is the web's layout: a row of glyph buttons (search, **Sort &
+filter**, new session, the hub/overflow menu, and **Mark all as read (n)** —
+only while something is unread, confirmed in the web's dialog) over a line
+naming the machine and counting its sessions. New sessions start from the
+header's `+`; there is no floating button and no page title. The hub menu is the only entry for
+switching/adding hubs, app settings and sign-out; the active hub is checked.
+While any choice differs from its default (a filter, or an order other than
+last message with active first) the sort-and-filter glyph takes the link color
+and carries a small dot of it, as the web's does. It opens the web's view menu
+(`SessionViewMenu`) under the button: **Sort by** last message (default) or
+date created and **Active first** (on by default: connected sessions lead the
+pinned and recent sections, below manual pins), both persisted app-wide in
+`hapi_prefs`; **Show** all / active only / archived only, **Unread only**, and
+**Updated date** (checked while a range is set); and, with two or more
+machines, the machines with per-machine session counts. A choice applies at
+once and the menu stays open for the next; **Reset to default** is offered
+only while something differs and puts the filters and the order back.
+**Updated date** opens the web's date range picker (`HapiDateRangePicker` in
+`ui/components/`): a 288dp calendar floating 8dp under that row, centered on
+the screen, with the menu still under it. Two taps pick a range and close it
+(the first is the start and filters nothing yet, as on web; the range applies
+when the end is picked), its arrows move a month at a time, and its **Clear**
+empties the range and keeps the picker open. A touch outside — or back, which
+reaches the menu because the picker takes no focus of its own — closes the
+menu with the picker; the web's Escape would close the picker alone. Status
+and unread filters keep the open session listed; search ranks by relevance with the base
 order as tie-break, as on web. Machine choices come from all sessions, including historical
 machines; names/IDs determine ordering, never counts. Duplicate names include
-IDs; unnamed and unknown machines are labeled. **Reset** clears the filters (not
-the order); filters are transient per home/hub and cleared when no longer valid.
-The share picker reuses the list model with the base order.
+IDs; unnamed and unknown machines are labeled. Filters are transient per
+home/hub and cleared when no longer valid. The share picker reuses the list
+model with the base order.
 
-Each row's agent icon carries the web presence badge (one mark per state):
-solid green pulsing while working, solid blue pulsing when only background
-tasks run, a green ring when connected and waiting, and a power mark when
-stopped or archived. A running [attached job](../docs/guide/session-jobs.md)
-counts as working even when the agent is idle or disconnected, keeps the session
-under **Active only**, and adds a line under the meta line:
-`label · remaining or percent · elapsed` with a thin bar (determinate only for
-an honest fraction), amber with `no heartbeat` after 15 minutes. Job patches are
-versioned like web's: a lagged heartbeat cannot resurrect a cleared job.
-The home holder follows the active connection instance, releasing the previous
-store and filter even when switching back to a previously used hub URL.
+Under the header there is nothing but the list, as on web (the lens chips
+row Android used to have is gone: unread and active are choices of the menu
+above, pin-in-progress a Display setting). The list is the web's layout
+(`SessionRows`): sessions pinned everywhere under a header of their own; with
+**Pin in-progress sessions** on in Display settings, an **In progress** section
+over the directories in three buckets — jobs (a running attached job with a
+live heartbeat), working (a turn, background tasks) and pending (waiting on
+the operator); a session that is merely connected does not float; then the
+directory groups, each a sticky header (chevron, name, machine when there are
+several, count) and its rows 16dp in and 2dp apart, with a hairline between the
+sessions pinned in that project and the rest. A directory longer than
+**Sessions before folding** (Display settings, 8 by default) shows that many
+rows and a dashed **Expand n** button; unread rows, ones waiting on the
+operator and the open session are never folded. Inside a directory: its pinned
+sessions first, archived ones last, then the list's order (with Active first
+on: connected before stopped, the lately stopped first) by the sort key; a
+pending request lifts nothing. Rows outside a directory show `project ·
+machine` under the title, rows inside one the worktree's name when there is
+one.
+
+Each row is 40dp tall: the agent icon (24dp) carries the web's presence mark
+(one per state) — a solid green, breathing, while work runs (a turn, background
+tasks, or tool work the hub sees in the transcript tail), a green ring when
+connected and waiting, a power mark when stopped or archived — then the title
+(14/20; semibold when unread and at rest, half strength when the session is not
+connected), the marks after it (an amber, pinging dot for a model error not
+recovered from; the hand or speech-bubble icon for a permission or an answer
+the row waits for, with the word "pending" in the standard **Status mode**;
+in the detailed mode the marks alone, plus a clock for scheduled messages and
+a repeat sign for tasks the hub runs), and what trails: todos as
+`bulb 2/5` (nothing once all are done), `pending n` (standard mode), a spinner
+while work runs (blue when the row is unread, the hint color otherwise) or else
+an 8dp dot when unread, and the time in the web's words — `just now`, `6m ago`,
+`1d ago`, and the date `2026/11/16` past a week; unread at rest makes it
+semibold in the link color. With Active first on and no search, a stopped
+session shows when it stopped. A running [attached job](../docs/guide/session-jobs.md)
+has a line of its own under the title in the web's two spans: `· 40% · 12/30
+files · 3h 9m` (or `18 files left`), and, once no heartbeat has come for 15
+minutes, a semibold `· stale` in amber before it and ` · no heartbeat · 20m`
+after; a 64×4 bar at the end shows the honest fraction (stripes when there is
+none). The label gives way first, the status only when the label is down to
+32dp. A job keeps the session under **Active only** but moves no presence mark
+and — stale — floats no more. Job patches are versioned like web's: a lagged
+heartbeat cannot resurrect a cleared job; while a job runs the list re-evaluates
+what floats once a minute. `SessionRowsSpecimenTest` measures the rows against
+the web's shots, `SessionRowTest`, `SessionBucketsTest`,
+`SessionDirectoryGroupsTest`, `SessionPreviewFoldTest` and `SessionListTimeTest`
+pin the rules.
 
 Pairing and Settings both link to the [privacy policy](https://hapi.run/docs/privacy).
 These controls and notices ship in English, Simplified Chinese, Russian and Japanese.

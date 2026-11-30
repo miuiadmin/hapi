@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">HAPI</string>
 
     <!-- Markdown / code / diff rendering (B-M2d1) -->
@@ -123,6 +123,8 @@
 
     <!-- Settings scaffold (B-M4e) -->
     <string name="settings_title">Settings</string>
+    <!-- The web's `settings.hub.description`: the line a phone's settings index opens with. -->
+    <string name="settings_hub_description">Choose a category to adjust HAPI to your workflow.</string>
     <string name="settings_category_general">General</string>
     <string name="settings_category_general_summary">Appearance, language, and about</string>
     <string name="settings_category_display">Display</string>
@@ -139,17 +141,19 @@
     <string name="settings_display_status_mode">Status mode</string>
     <string name="settings_display_status_standard">Standard</string>
     <string name="settings_display_status_detailed">Detailed</string>
-    <string name="settings_section_header_metadata">Session metadata</string>
-    <string name="settings_display_meta_show_labels">Metadata labels</string>
+    <string name="settings_section_header_metadata">Session header</string>
+    <string name="settings_section_header_metadata_description">Choose which details appear below the session title. Mobile shows the agent plus the highest-priority available detail.</string>
+    <string name="settings_display_meta_show_labels">Show field labels</string>
     <string name="settings_display_meta_agent">Agent</string>
+    <string name="settings_display_meta_project">Project</string>
     <string name="settings_display_meta_machine">Machine</string>
-    <string name="settings_display_meta_last_active">Last active</string>
+    <string name="settings_display_meta_last_active">Active time</string>
     <string name="settings_display_meta_model">Model</string>
-    <string name="settings_display_meta_reasoning">Reasoning</string>
+    <string name="settings_display_meta_reasoning">Effort</string>
     <string name="settings_display_meta_fast_mode">Fast mode</string>
-    <string name="settings_display_meta_created_at">Created</string>
-    <string name="settings_display_meta_updated_at">Updated</string>
-    <string name="settings_display_meta_worktree">Worktree</string>
+    <string name="settings_display_meta_created_at">Created time</string>
+    <string name="settings_display_meta_updated_at">Updated time</string>
+    <string name="settings_display_meta_worktree">Worktree branch</string>
     <string name="settings_section_display_typography">Typography</string>
     <string name="settings_display_font_scale">Font scale</string>
     <string name="settings_category_chat">Chat</string>
@@ -249,6 +253,13 @@
     <string name="quota_error">Quota unavailable</string>
     <string name="quota_older_hub">Update the hub to view CLI account quotas.</string>
     <string name="quota_stale">Refresh failed. Showing previously loaded quotas.</string>
+    <!-- The web's `settings.usage.*` / `settings.usage.quotas.*`: the lines its usage page shows. -->
+    <string name="settings_usage_range_label">Usage range</string>
+    <string name="settings_usage_loading">Loading token usage…</string>
+    <string name="settings_usage_error">Unable to load token usage</string>
+    <string name="quota_refresh">Refresh quotas</string>
+    <string name="quota_refreshing">Refreshing…</string>
+    <string name="quota_loading">Loading CLI account quotas…</string>
     <string name="settings_usage_range_7d">7 days</string>
     <string name="settings_usage_range_30d">30 days</string>
     <string name="settings_usage_range_all">All time</string>
@@ -265,7 +276,7 @@
     <string name="settings_usage_tooltip_empty">0 tokens</string>
     <string name="settings_usage_by_agent">By agent</string>
     <string name="settings_usage_by_model">By model</string>
-    <string name="settings_usage_bucket_details">%1$d requests · in %2$s · out %3$s</string>
+    <string name="settings_usage_bucket_details">%1$s requests · in %2$s · out %3$s</string>
     <string name="settings_usage_sessions">Sessions with usage: %1$d</string>
     <string name="settings_usage_empty">No usage recorded in this period.</string>
 
@@ -281,6 +292,8 @@
     <string name="settings_storage_path">Path</string>
     <string name="settings_storage_refresh">Refresh</string>
     <string name="settings_storage_refreshing">Refreshing…</string>
+    <string name="settings_storage_loading">Loading storage usage…</string>
+    <string name="settings_storage_error">Unable to load storage usage</string>
 
     <!-- Push notifications (B-M4a) -->
     <string name="channel_permission_requests">Permission requests</string>
@@ -316,14 +329,12 @@
     <string name="sessions_filter_all">All</string>
     <string name="sessions_filter_unknown_machine">Unknown machine</string>
     <string name="sessions_offline_banner">Offline — showing cached sessions</string>
-    <string name="sessions_section_recent">Recent</string>
     <string name="sessions_status_connecting">Connecting…</string>
     <string name="sessions_status_reconnecting">Reconnecting…</string>
     <string name="sessions_status_paused">Paused</string>
     <string name="sessions_offline_updated">Offline · updated %1$s</string>
     <string name="sessions_offline_retry">Retry</string>
     <string name="sessions_action_mark_read">Mark as read</string>
-    <string name="sessions_unread">Unread</string>
     <string name="sessions_presence_connected">Connected</string>
     <string name="sessions_presence_running">Running</string>
     <string name="sessions_presence_background">Background tasks running</string>
@@ -337,33 +348,51 @@
     <string name="sessions_view_status_active">Active only</string>
     <string name="sessions_view_status_archived">Archived only</string>
     <string name="sessions_view_unread_only">Unread only</string>
+    <string name="sessions_view_date">Updated date</string>
+    <string name="sessions_machine_filter_label">Filter sessions by machine</string>
+    <string name="sessions_view_reset">Reset to default</string>
     <string name="sessions_filter_empty_title">No matching sessions</string>
     <string name="sessions_filter_empty_hint">Change or reset the filters to see more sessions.</string>
-    <string name="sessions_job_left">%1$s left</string>
-    <string name="sessions_job_no_heartbeat">no heartbeat %1$s</string>
+    <string name="sessions_job_left">left</string>
+    <string name="sessions_job_no_heartbeat">no heartbeat</string>
+    <!-- The web list's row, fold and in-progress section (`SessionRowSummary`, `SessionList.tsx`). -->
+    <string name="sessions_section_in_progress">In progress</string>
+    <string name="sessions_bucket_jobs">Jobs</string>
+    <string name="sessions_group_show_more">Expand %1$d</string>
+    <string name="sessions_group_show_fewer">Collapse %1$d</string>
+    <string name="sessions_time_just_now">just now</string>
+    <string name="sessions_time_minutes_ago">%1$dm ago</string>
+    <string name="sessions_time_hours_ago">%1$dh ago</string>
+    <string name="sessions_time_days_ago">%1$dd ago</string>
+    <string name="sessions_time_imported_just_now">just imported from Codex</string>
+    <string name="sessions_time_imported_minutes_ago">imported from Codex %1$dm ago</string>
+    <string name="sessions_time_imported_hours_ago">imported from Codex %1$dh ago</string>
+    <string name="sessions_time_imported_days_ago">imported from Codex %1$dd ago</string>
+    <string name="sessions_item_new_activity">New activity</string>
+    <string name="sessions_item_permission">Approval required</string>
+    <string name="sessions_item_needs_input">Awaiting your answer</string>
+    <string name="sessions_item_model_error">Model error — click to view</string>
+    <string name="sessions_job_stale">stale</string>
+    <string name="sessions_job_running">running</string>
+    <string name="sessions_item_scheduled_one">Scheduled message pending</string>
+    <string name="sessions_item_scheduled_many">%1$d scheduled messages pending</string>
+    <string name="sessions_item_tasks_one">1 task</string>
+    <string name="sessions_item_tasks_many">%1$d tasks</string>
     <string name="sessions_error_mark_read">Couldn’t mark as read</string>
     <string name="sessions_search_hint">Search sessions</string>
     <string name="sessions_search_open">Search sessions</string>
     <string name="sessions_search_close">Close search</string>
     <string name="sessions_search_no_results">No sessions matching “%1$s”</string>
     <string name="sessions_search_no_results_hint">Try another term, or clear the search.</string>
-    <string name="sessions_grouped_layout">Group by directory</string>
     <string name="sessions_group_expand">Expand group</string>
     <string name="sessions_group_collapse">Collapse group</string>
-    <string name="sessions_unread_filter">Unread only</string>
     <string name="sessions_unread_empty_title">No unread sessions</string>
     <string name="sessions_unread_empty_hint">You\'re all caught up. Sessions light up here when new activity arrives.</string>
-    <string name="sessions_active_filter">Active only</string>
-    <string name="sessions_pin_in_progress">In progress</string>
     <string name="sessions_active_empty_title">No active sessions</string>
     <string name="sessions_active_empty_hint">Sessions connected to a runner appear here.</string>
-    <string name="sessions_section_running">Running</string>
-    <string name="sessions_section_pending">Pending</string>
-    <string name="sessions_section_active">Active</string>
-    <string name="sessions_section_idle">Idle (keepalive only)</string>
     <string name="sessions_mark_all_read">Mark all as read (%1$d)</string>
     <string name="sessions_mark_all_read_title">Mark all as read?</string>
-    <string name="sessions_mark_all_read_description">This will mark %1$d unread sessions as read on this device.</string>
+    <string name="sessions_mark_all_read_description">This will mark %1$d unread sessions as read across your devices.</string>
     <string name="sessions_mark_all_read_confirm">Confirm</string>
     <string name="sessions_empty_loading_title">Loading sessions…</string>
     <string name="sessions_empty_offline_title">Hub unreachable</string>
@@ -371,13 +400,13 @@
     <string name="sessions_empty_loading_hint">Fetching the session list from the hub.</string>
     <string name="sessions_empty_offline_hint">Pull to retry once you are back online.</string>
     <string name="sessions_empty_hint">Start an agent with the hapi CLI and it will appear here.</string>
-    <string name="sessions_badge_needs_input">needs input</string>
-    <string name="sessions_badge_approve">approve %1$s</string>
     <string name="sessions_badge_pending">pending</string>
     <string name="sessions_action_unpin">Unpin</string>
     <string name="sessions_action_pin_project">Pin to project</string>
     <string name="sessions_action_pin_global">Pin globally</string>
     <string name="sessions_action_rename">Rename</string>
+    <string name="session_more_actions">More actions</string>
+    <string name="dialog_close">Close</string>
     <string name="sessions_action_mark_unread">Mark unread</string>
     <string name="sessions_action_reopen">Reopen</string>
     <string name="sessions_action_archive">Archive</string>
@@ -406,13 +435,18 @@
         <item quantity="other">This will also delete %1$d scratchlist entries.</item>
     </plurals>
     <string name="sessions_cancel">Cancel</string>
-    <string name="sessions_age_now">now</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
     <string name="chat_back">Back</string>
     <string name="chat_open_files">Session files</string>
     <string name="chat_open_scratchlist">Scratchlist</string>
-    <string name="chat_open_settings">Session settings</string>
+    <string name="chat_open_settings">Settings</string>
+    <string name="chat_header_item_project">"project: "</string>
+    <string name="chat_header_item_machine">"machine: "</string>
+    <string name="chat_header_item_model">"model: "</string>
+    <string name="chat_header_item_worktree">"worktree: "</string>
+    <string name="chat_header_item_created_at">"Created: "</string>
+    <string name="chat_header_item_updated_at">"Updated: "</string>
     <string name="chat_session_actions">Session actions</string>
     <string name="chat_scratchlist_badge">Scratchlist</string>
     <string name="chat_retry">Retry</string>
@@ -514,15 +548,15 @@
     <string name="chat_recording">Recording… %1$s</string>
     <string name="chat_cancel">Cancel</string>
     <string name="chat_park_draft">Park draft to scratchlist</string>
-    <string name="chat_composer_add_attachment">Add attachment</string>
+    <string name="chat_composer_add_attachment">Attach file</string>
     <string name="chat_composer_mic">Start dictation</string>
     <string name="chat_composer_stop_recording">Stop recording</string>
     <string name="chat_composer_send">Send</string>
     <string name="chat_composer_send_to_scratchlist">Send to scratchlist</string>
-    <string name="chat_composer_scratchlist_toggle">Scratchlist — park notes &amp; drafts</string>
+    <string name="chat_composer_scratchlist_toggle">Scratchlist drawer</string>
     <string name="chat_scratchlist_held_label">held — not sent</string>
     <string name="chat_scratchlist_mode_hint">Send adds to the scratchlist instead of the chat. Tap the note icon again to leave.</string>
-    <string name="chat_composer_abort">Stop the current turn</string>
+    <string name="chat_composer_abort">Abort</string>
     <string name="chat_mention_suggestions">Mention suggestions</string>
     <string name="chat_send_steer">Send &amp; steer into current turn</string>
     <string name="chat_schedule_send">Schedule send</string>
@@ -584,37 +618,58 @@
     <string name="chat_tool_status_done">Done</string>
     <string name="chat_tool_status_running">Running</string>
     <plurals name="chat_group_reads">
-        <item quantity="one">%1$d read</item>
-        <item quantity="other">%1$d reads</item>
+        <item quantity="one">Read %1$d</item>
+        <item quantity="other">Read %1$d</item>
     </plurals>
     <plurals name="chat_group_searches">
-        <item quantity="one">%1$d search</item>
-        <item quantity="other">%1$d searches</item>
+        <item quantity="one">Search %1$d</item>
+        <item quantity="other">Search %1$d</item>
     </plurals>
     <plurals name="chat_group_commands">
-        <item quantity="one">%1$d command</item>
-        <item quantity="other">%1$d commands</item>
+        <item quantity="one">Run %1$d</item>
+        <item quantity="other">Run %1$d</item>
     </plurals>
     <plurals name="chat_group_edits">
-        <item quantity="one">%1$d edit</item>
-        <item quantity="other">%1$d edits</item>
+        <item quantity="one">Edit %1$d</item>
+        <item quantity="other">Edit %1$d</item>
     </plurals>
     <plurals name="chat_group_web_requests">
-        <item quantity="one">%1$d web request</item>
-        <item quantity="other">%1$d web requests</item>
+        <item quantity="one">Web %1$d</item>
+        <item quantity="other">Web %1$d</item>
     </plurals>
     <plurals name="chat_group_other_tools">
-        <item quantity="one">%1$d other tool</item>
-        <item quantity="other">%1$d other tools</item>
-    </plurals>
-    <plurals name="chat_group_failed">
-        <item quantity="one">%1$d failed tool</item>
-        <item quantity="other">%1$d failed tools</item>
+        <item quantity="one">Tool %1$d</item>
+        <item quantity="other">Tool %1$d</item>
     </plurals>
     <string name="chat_agent_steps_one">1 agent step</string>
     <string name="chat_agent_steps_many">%1$d agent steps</string>
-    <string name="chat_group_tools_one">1 tool</string>
     <string name="chat_group_tools_many">%1$d tools</string>
+    <string name="chat_group_title">Tool activity</string>
+    <string name="chat_group_inspect_files">Inspect project files</string>
+    <string name="chat_group_search_content">Search project content</string>
+    <string name="chat_group_run_commands">Run project commands</string>
+    <string name="chat_group_edit_files">Edit project files</string>
+    <string name="chat_group_open_web">Browse web content</string>
+    <string name="chat_group_generic_command">Run command</string>
+    <string name="chat_group_generic_tool">Use tool</string>
+    <string name="chat_group_inspect_target">Inspect %1$s</string>
+    <string name="chat_group_edit_target">Edit %1$s</string>
+    <string name="chat_group_search_target">Search “%1$s”</string>
+    <string name="chat_group_run_target">Run %1$s</string>
+    <string name="chat_group_exploring">Exploring</string>
+    <string name="chat_group_explored">Explored</string>
+    <string name="chat_group_codex_read">Read</string>
+    <string name="chat_group_codex_list">List</string>
+    <string name="chat_group_codex_search">Search</string>
+    <string name="chat_group_codex_search_in">%1$s in %2$s</string>
+    <string name="chat_group_mobile_tool_count">Actions %1$d</string>
+    <string name="chat_group_badge_running" tools:ignore="PluralsCandidate">%1$d running</string>
+    <string name="chat_group_badge_pending" tools:ignore="PluralsCandidate">%1$d pending</string>
+    <string name="chat_group_badge_error" tools:ignore="PluralsCandidate">%1$d error</string>
+    <string name="chat_group_badge_files" tools:ignore="PluralsCandidate">%1$d files</string>
+    <string name="chat_group_status_running">Running</string>
+    <string name="chat_group_status_pending">Pending</string>
+    <string name="chat_group_status_error">Error</string>
     <string name="chat_before">Before</string>
     <string name="chat_after">After</string>
     <string name="chat_edit_n_of_m">Edit %1$d/%2$d</string>
@@ -623,8 +678,6 @@
     <string name="chat_result_waiting">Waiting for output…</string>
     <string name="chat_result_none">No output</string>
     <string name="chat_result_error">Result · error</string>
-    <string name="chat_reasoning_expanded">Reasoning</string>
-    <string name="chat_reasoning_collapsed">Reasoning…</string>
     <string name="chat_reasoning_state_expanded">Expanded</string>
     <string name="chat_reasoning_state_collapsed">Collapsed</string>
     <string name="chat_not_delivered_retry">Not delivered — tap to retry</string>
@@ -632,9 +685,11 @@
     <string name="chat_steered_badge">Steered</string>
     <string name="chat_steered_badge_hint">Steered into the active turn</string>
     <string name="chat_send_error_session_inactive">This session is archived. Reopen it to send your message.</string>
-    <string name="chat_review_title">Code review</string>
+    <string name="chat_review_title">Codex review</string>
     <string name="chat_review_findings_one">1 finding</string>
     <string name="chat_review_findings_many">%1$d findings</string>
+    <string name="chat_review_confidence">Confidence %1$s</string>
+    <string name="chat_review_location_missing">No location</string>
 
     <!-- Permission footers (B-M3b) -->
     <string name="chat_perm_allow">Allow</string>
@@ -649,12 +704,6 @@
     <string name="chat_perm_none_of_the_above">None of the above</string>
     <string name="chat_perm_other_note_optional">Optionally, add details in notes.</string>
     <string name="chat_perm_open_signin_failed">Could not open the sign-in page. Check that a browser is installed and try again.</string>
-    <string name="chat_question_awaiting">Awaiting response</string>
-    <string name="chat_question_answered">Answered</string>
-    <string name="chat_question_handled">Question handled</string>
-    <string name="chat_question_skipped">Question skipped</string>
-    <string name="chat_question_canceled">Question canceled</string>
-    <string name="chat_question_failed">Question failed</string>
     <string name="chat_question_submitting">Submitting answer…</string>
     <string name="chat_question_your_answer">Your answer</string>
     <string name="chat_question_progress_a11y">Question %1$d of %2$d</string>
@@ -701,7 +750,7 @@
     <string name="tool_shutdown_fallback_recipient">agent</string>
     <string name="tool_shutdown_response">Shutdown Response</string>
     <string name="tool_message_named">Message: %1$s</string>
-    <string name="tool_message_agent">Message agent</string>
+    <string name="tool_message_agent">Send Message</string>
     <string name="tool_list_agents">List agents</string>
     <string name="tool_team_named">Team: %1$s</string>
     <string name="tool_create_team">Create Team</string>
@@ -888,6 +937,19 @@
     <string name="chat_context_usage">ctx %1$s · %2$d%% left</string>
     <string name="chat_context_usage_no_window">ctx %1$s</string>
     <string name="chat_context_details">Context details</string>
+    <!-- The line above the composer (the web's StatusBar): the connection, then the context meter, then the session's settings. -->
+    <string name="chat_status_online">online</string>
+    <string name="chat_status_offline">offline</string>
+    <string name="chat_status_restoring">restoring</string>
+    <string name="chat_status_approval_required">Approval required</string>
+    <string name="chat_status_awaiting_answer">Awaiting your answer</string>
+    <string name="chat_status_pending_requests">%1$d pending requests</string>
+    <plurals name="chat_status_background_tasks">
+        <item quantity="one">%1$d background task running</item>
+        <item quantity="other">%1$d background tasks running</item>
+    </plurals>
+    <string name="chat_status_context_usage">ctx %1$s / %2$s</string>
+    <string name="chat_config_permission_mode_label">%1$s: %2$s</string>
     <string name="chat_message_details">Message details</string>
     <string name="chat_message_details_close">Close</string>
     <string name="chat_share_turn">Share turn as image</string>
@@ -951,21 +1013,15 @@
     <string name="chat_reconnecting_retry">Reconnecting… Tap to retry</string>
     <string name="sessions_filters">Sort &amp; filter</string>
     <string name="sessions_filters_active">Filters applied</string>
-    <string name="sessions_filters_reset">Reset</string>
-    <string name="sessions_filter_section">Filter</string>
-    <string name="sessions_sort_section">Sort</string>
-    <string name="sessions_filters_done">Done</string>
-    <string name="sessions_filter_machines">Machines</string>
-    <string name="sessions_filter_dates">Activity dates</string>
-    <string name="sessions_filter_any_date">Any date</string>
-    <string name="sessions_filter_clear_dates">Clear date filter</string>
     <string name="sessions_machine_fallback">Machine · %1$s</string>
-    <string name="sessions_time_filter_apply">Apply</string>
     <string name="sessions_time_filter_clear">Clear</string>
-    <string name="sessions_time_filter_summary">%1$s – %2$s</string>
+    <string name="sessions_time_filter_pick_start">Select start date</string>
+    <string name="sessions_time_filter_pick_end">Select end date</string>
+    <string name="sessions_time_filter_previous_month">Previous month</string>
+    <string name="sessions_time_filter_next_month">Next month</string>
+    <string name="sessions_time_filter_day_with_activity">%1$s, has session activity</string>
     <string name="sessions_time_filter_empty_title">No sessions in this date range</string>
     <string name="sessions_time_filter_empty_hint">Adjust or clear the date filter to see more sessions.</string>
-    <string name="sessions_time_filter_recent_activity">Recent activity</string>
     <string name="sessions_action_export">Export conversation</string>
     <string name="session_export_title">Export conversation</string>
     <string name="session_export_description">Choose a format, then export the full visible conversation and scratchlist notes.</string>
@@ -994,10 +1050,7 @@
     <string name="machines_empty">No machines online.</string>
     <string name="machines_rename">Rename %1$s</string>
     <string name="machines_name_hint">Use hostname</string>
-    <string name="machines_save">Save</string>
     <string name="machines_rename_error">Could not rename this machine.</string>
-    <string name="machines_status_online">Online</string>
-    <string name="machines_status_offline">Offline</string>
 
     <!-- Dictation settings (provider + language override) -->
     <string name="settings_section_dictation">Dictation</string>
@@ -1008,7 +1061,10 @@
     <string name="sessions_reopen_cursor_missing">Cursor chat data is no longer available on the recorded machine.</string>
     <string name="sessions_reopen_cursor_checking">Checking whether Cursor chat data is still available on the recorded machine.</string>
     <string name="sessions_reopen_cursor_unverified">Could not verify Cursor chat data (runner may be outdated). Reopen is still available — upgrade the CLI on that machine if reopen fails.</string>
-    <string name="chat_inactive_cannot_resume">This session is inactive and cannot be resumed.</string>
+    <string name="chat_inactive_disconnected_resume">The agent is not connected. Sending a message will attempt to reconnect it.</string>
+    <string name="chat_inactive_disconnected">The agent is not connected.</string>
+    <string name="chat_inactive_auto_resume">This session is archived. Send a message to reopen it.</string>
+    <string name="chat_inactive_cannot_resume">This session is archived and cannot be resumed.</string>
     <string name="chat_cursor_migration_title">Upgrading Cursor session</string>
     <string name="chat_cursor_migration_body">Switching this legacy chat to the safer ACP protocol. This takes 15-20 seconds for sessions with long history; your conversation will resume automatically and any draft text will survive.</string>
     <string name="chat_cursor_migration_ambiguous_title">Cursor session upgrade needs manual review</string>
@@ -1199,7 +1255,6 @@
     <!-- restored fork strings lost in the upstream merge (round-3 CI fix) -->
     <string name="channel_task_notifications">Task notifications</string>
     <string name="channel_task_notifications_desc">Task completed or failed, and other updates</string>
-    <string name="chat_inactive_bar">Session inactive — send to resume, or</string>
     <string name="chat_perm_answer_all">Answer every question first</string>
     <string name="chat_perm_answer_required">Answer every required question first</string>
     <string name="chat_perm_optional_format">%1$s (optional)</string>
@@ -1207,10 +1262,8 @@
     <string name="chat_perm_submit">Submit</string>
     <string name="chat_perm_type_answer_first">Type an answer first</string>
     <string name="chat_reasoning">Reasoning</string>
-    <string name="sessions_clear_filter">Clear filter</string>
-    <string name="sessions_filter_summary">Filtered by: %1$s</string>
     <string name="sessions_search_clear">Clear search</string>
-    <string name="sessions_time_filter_label">Filter sessions by last activity</string>
+    <string name="sessions_time_filter_label">Filter sessions by update date</string>
     <!-- Passkeys: sign-in errors + Settings → Passkeys -->
     <string name="passkey_error_no_credential">This device has no HAPI passkey.</string>
     <string name="passkey_error_unavailable">Passkeys aren’t available on this device. Make sure a password manager such as Google Password Manager is set up.</string>
@@ -1226,14 +1279,14 @@
     <string name="settings_passkeys_summary">Sign in to this hub without the access token</string>
     <string name="settings_passkeys_description">Passkeys let this app sign in to this hub without the access token. They are tied to the hub’s current access token: rotating it makes them inactive.</string>
     <string name="settings_passkeys_add">Add passkey</string>
+    <string name="settings_passkeys_remove">Remove</string>
+    <string name="settings_passkeys_created">Added %1$s</string>
+    <string name="settings_passkeys_last_used">last used %1$s</string>
+    <string name="settings_passkeys_revoked">Inactive: the access token was rotated after this passkey was added.</string>
     <string name="settings_passkeys_add_message">Name this passkey so you can recognize it later.</string>
     <string name="settings_passkeys_name_label">Name</string>
     <string name="settings_passkeys_add_confirm">Continue</string>
-    <string name="settings_passkeys_empty">No passkeys yet.</string>
-    <string name="settings_passkeys_dates">Created %1$s · Last used %2$s</string>
-    <string name="settings_passkeys_dates_unused">Created %1$s · Never used</string>
-    <string name="settings_passkeys_tag_inactive">Inactive</string>
-    <string name="settings_passkeys_unnamed">Unnamed passkey</string>
+    <string name="settings_passkeys_unnamed">Passkey</string>
     <string name="settings_passkeys_delete_title">Delete passkey</string>
     <string name="settings_passkeys_delete_message">Delete “%1$s”? Anyone signed in with it will have to sign in again. It may stay in your password manager; remove it there separately.</string>
     <string name="settings_passkeys_delete_confirm">Delete</string>

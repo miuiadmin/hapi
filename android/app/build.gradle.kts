@@ -162,6 +162,18 @@ android {
                 "hapi.fixtures.dir",
                 rootDir.parentFile.resolve("shared/fixtures").absolutePath,
             )
+            // The theme parity suite reads the design tokens generated from
+            // the web client (HapiTokensParityTest).
+            test.systemProperty(
+                "hapi.tokens.file",
+                rootDir.parentFile.resolve("shared/tokens/hapi-tokens.json").absolutePath,
+            )
+            // The icon parity suite reads the icons generated from the web
+            // client's JSX (HapiIconsParityTest).
+            test.systemProperty(
+                "hapi.icons.file",
+                rootDir.parentFile.resolve("shared/icons/hapi-icons.json").absolutePath,
+            )
         }
     }
 }

@@ -3,8 +3,13 @@ package app.hapi.companion.specimens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import app.hapi.companion.feature.chat.ComposerUiState
 import app.hapi.companion.feature.chat.QueuedRowUi
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
@@ -21,8 +26,12 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import kotlin.test.assertEquals
 
-/** Composer states (iOS `ChatComposerView` parity review); fake data, no hub. */
+/**
+ * Composer states, drawn to the web composer's measurements (`HappyComposer.tsx`
+ * + `ComposerButtons.tsx` on a phone); fake data, no hub.
+ */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w412dp-h915dp-xxhdpi")
@@ -39,6 +48,63 @@ class ComposerSpecimenTest {
     @Test fun slashDark() = capture("composer-slash", SpecimenTheme.Dark) { Slash() }
     @Test fun mentionLight() = capture("composer-mention", SpecimenTheme.Light) { Mention() }
     @Test fun mentionDark() = capture("composer-mention", SpecimenTheme.Dark) { Mention() }
+    @Test fun toolbarLight() = capture("composer-toolbar", SpecimenTheme.Light) { Toolbar() }
+    @Test fun toolbarDark() = capture("composer-toolbar", SpecimenTheme.Dark) { Toolbar() }
+    @Test fun toolbarOled() = capture("composer-toolbar", SpecimenTheme.Oled) { Toolbar() }
+
+    /**
+     * The toolbar as the web draws it: 32px round buttons 4px apart, the first
+     * 8px in from the card's edge; the dictation button at the row's end,
+     * 4px before the send block; targets as tall as the 40px row.
+     */
+    @Test fun toolbarButtonsSitWhereTheWebPutsThem() {
+        compose.setContent {
+            Specimen(SpecimenTheme.Light) {
+                Composer(
+                    ComposerUiState(text = "", isSending = false, canSteer = false),
+                    scratchlistCount = 3,
+                    onToggleScratchlist = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        fun box(tag: String): DpRect = with(compose.density) {
+            val rect = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            DpRect(rect.left.toDp(), rect.top.toDp(), rect.right.toDp(), rect.bottom.toDp())
+        }
+        // The card starts at the canvas margin (16); the row pads it by 8.
+        assertEquals(24.dp, box("composer-attach").left)
+        assertEquals(60.dp, box("composer-settings").left)
+        // The web has a sixth button here (its full-screen editor); the rest
+        // follow 36px apart all the same.
+        assertEquals(96.dp, box("composer-scratchlist").left)
+        assertEquals(132.dp, box("composer-schedule").left)
+        assertEquals(168.dp, box("composer-abort").left)
+        // 32 wide each; the tool buttons' targets run the row's 40px height.
+        for (tag in TOOL_BUTTONS) {
+            val rect = box(tag)
+            assertEquals(32.dp, rect.right - rect.left, "$tag width")
+        }
+        for (tag in listOf("composer-attach", "composer-settings", "composer-schedule", "composer-abort", "composer-dictate")) {
+            assertEquals(40.dp, box(tag).bottom - box(tag).top, "$tag touch height")
+        }
+        // The scratchlist switch's box is its 32px circle; every circle starts
+        // at the top of the row (the web leaves the row's 8px below them).
+        val scratch = box("composer-scratchlist")
+        assertEquals(32.dp, scratch.bottom - scratch.top, "scratchlist height")
+        assertEquals(scratch.top, box("composer-attach").top, "circles share a top edge")
+        assertEquals(scratch.top, box("composer-abort").top, "circles share a top edge")
+        // The send block is 64 wide at the card's right edge (412 - 16 - 64);
+        // the row ends 8 inside it, the dictation button 32 before that.
+        assertEquals(292.dp, box("composer-dictate").left)
+        // At rest the abort button is there and dimmed, as on the web.
+        compose.onNodeWithContentDescription("Abort").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Attach file").assertIsEnabled()
+    }
+
+    private companion object {
+        val TOOL_BUTTONS = listOf("composer-attach", "composer-settings", "composer-scratchlist", "composer-schedule", "composer-abort")
+    }
 
     private fun capture(name: String, theme: SpecimenTheme, content: @Composable () -> Unit) {
         compose.setContent {
@@ -61,6 +127,35 @@ class ComposerSpecimenTest {
             ),
         )
         Composer(ComposerUiState(text = "Ship it", isSending = true, canSteer = false))
+    }
+
+    /**
+     * The toolbar's states, top to bottom: empty and idle (the abort button
+     * dimmed, as the web shows a session at rest), a turn running, a time
+     * picked (blue clock), scratchlist mode (amber switch, amber send), and
+     * three parked drafts behind the switch.
+     */
+    @Composable private fun Toolbar() {
+        Composer(ComposerUiState(text = "", isSending = false, canSteer = false))
+        Composer(ComposerUiState(text = "", isSending = false, canSteer = true))
+        Composer(
+            ComposerUiState(text = "Wrap up the release notes and ping me", isSending = false, canSteer = false),
+            pendingSchedule = PendingSchedule.Preset("+30m"),
+        )
+        Composer(
+            ComposerUiState(
+                text = "Park this until the tests pass",
+                isSending = false,
+                canSteer = false,
+                routesToScratchlist = true,
+            ),
+            onToggleScratchlist = {},
+        )
+        Composer(
+            ComposerUiState(text = "", isSending = false, canSteer = false),
+            scratchlistCount = 3,
+            onToggleScratchlist = {},
+        )
     }
 
     @Composable private fun Tray() {
@@ -137,13 +232,19 @@ class ComposerSpecimenTest {
         dictation: DictationState = DictationState.Idle,
         slashSuggestions: List<SlashCommand> = emptyList(),
         mentionSuggestions: List<MentionSuggestion> = emptyList(),
+        scratchlistCount: Int = 0,
+        onToggleScratchlist: (() -> Unit)? = null,
     ) {
         ChatComposer(
             state = state,
             onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
             attachments = attachments,
             onAddAttachment = {},
+            // The screen always passes it: the gear is always in the row.
+            onOpenSettings = {},
             pendingSchedule = pendingSchedule,
+            scratchlistCount = scratchlistCount,
+            onToggleScratchlist = onToggleScratchlist,
             dictation = dictation,
             slashSuggestions = slashSuggestions,
             mentionSuggestions = mentionSuggestions,

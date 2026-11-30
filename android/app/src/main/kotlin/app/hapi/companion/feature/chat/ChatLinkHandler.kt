@@ -4,9 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -18,6 +16,10 @@ import androidx.core.net.toUri
 import app.hapi.companion.R
 import app.hapi.companion.ui.markdown.MarkdownLinkHandler
 import app.hapi.protocol.markdown.HrefDecision
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+
 
 /**
  * The confirm-aware URL opener the M2d1 markdown module defers to this
@@ -38,20 +40,21 @@ fun rememberChatLinkHandler(
     var confirmUrl by remember { mutableStateOf<String?>(null) }
 
     confirmUrl?.let { url ->
-        AlertDialog(
+        HapiAlertDialog(
             onDismissRequest = { confirmUrl = null },
             title = { Text(stringResource(R.string.chat_link_open_title)) },
             text = { Text(url) },
             confirmButton = {
-                TextButton(
+                HapiDialogConfirmButton(
+                    stringResource(R.string.chat_link_open),
                     onClick = {
                         confirmUrl = null
                         context.openUrl(url)
                     },
-                ) { Text(stringResource(R.string.chat_link_open)) }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { confirmUrl = null }) { Text(stringResource(R.string.chat_cancel)) }
+                HapiDialogDismissButton(stringResource(R.string.chat_cancel), onClick = { confirmUrl = null })
             },
         )
     }

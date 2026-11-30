@@ -156,14 +156,17 @@ object SummaryPatching {
             agentSessionId = summaryAgentSessionId(metadata),
             lifecycleState = metadata.lifecycleState,
             hapiMcpUrl = metadata.hapiMcpUrl,
+            codexImportedAt = metadata.codexImportedAt,
+            lastModelError = metadata.lastModelError,
         )
     }
 
     /**
      * `toSessionSummary`: project a full [Session] (SSE full-session payload)
-     * into a list row. `futureScheduledMessageCount`/`nextScheduledAt` are
-     * hub-computed from the message table and NOT derivable from a `Session` —
-     * they project to 0/null; the caller preserves the previous row's values
+     * into a list row. `futureScheduledMessageCount`/`nextScheduledAt` and
+     * `activeTaskCount`/`nextTaskRunAt` are hub-computed from the message and
+     * task tables and NOT derivable from a `Session` — they project to
+     * 0/null; the caller preserves the previous row's values
      * (`upsertSessionSummary` in the web reference does exactly that).
      */
     fun toSessionSummary(session: Session): SessionSummary = SessionSummary(
@@ -188,8 +191,11 @@ object SummaryPatching {
         pendingRequestKinds = computePendingRequestKinds(session.agentState),
         pendingRequests = computePendingRequests(session.agentState, session.updatedAt),
         backgroundTaskCount = session.backgroundTaskCount ?: 0,
+        derivedToolWork = session.derivedToolWork == true,
         futureScheduledMessageCount = 0,
         nextScheduledAt = null,
+        activeTaskCount = 0,
+        nextTaskRunAt = null,
         model = session.model,
         modelReasoningEffort = session.modelReasoningEffort,
         effort = session.effort,
@@ -230,6 +236,7 @@ object SummaryPatching {
             updatedAt = patch.updatedAt?.let { max(current.updatedAt, it) } ?: current.updatedAt,
             lastUserMessageAt = patch.lastUserMessageAt?.let { max(current.lastUserMessageAt ?: 0, it) } ?: current.lastUserMessageAt,
             backgroundTaskCount = patch.backgroundTaskCount ?: current.backgroundTaskCount,
+            derivedToolWork = patch.derivedToolWork ?: current.derivedToolWork,
             model = when (val model = patch.model) {
                 is OptionalField.Present -> model.value
                 OptionalField.Absent -> current.model
@@ -331,6 +338,7 @@ object SummaryPatching {
             && current.updatedAt == next.updatedAt
             && current.lastUserMessageAt == next.lastUserMessageAt
             && current.backgroundTaskCount == next.backgroundTaskCount
+            && current.derivedToolWork == next.derivedToolWork
             && current.model == next.model
             && current.modelReasoningEffort == next.modelReasoningEffort
             && current.effort == next.effort

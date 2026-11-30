@@ -20,8 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -38,7 +36,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -49,11 +46,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.vector.ImageVector
+import app.hapi.companion.ui.components.HapiActionMenu
+import app.hapi.companion.ui.components.HapiActionMenuGap
+import app.hapi.companion.ui.components.HapiActionMenuHeading
+import app.hapi.companion.ui.components.HapiActionMenuItem
+import app.hapi.companion.ui.components.HapiActionMenuRow
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.QueuedRowUi
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
+
+
 
 /**
  * Queued (uninvoked) sends stacked above the composer — the Compose twin of
@@ -139,8 +145,9 @@ private fun QueuedRow(
                 )
                 .padding(start = 14.dp, end = 2.dp),
         ) {
+            // web `QueuedMessageList`: the mark of a message waiting its turn.
             Icon(
-                painterResource(R.drawable.ic_sym_subdirectory_arrow_right),
+                imageVector = HapiIcons.QueuedMessageList,
                 contentDescription = null,
                 tint = secondary,
                 modifier = Modifier.size(16.dp),
@@ -178,37 +185,47 @@ private fun QueuedRow(
                 }
             }
             if (row.indeterminate) {
-                QueuedIconAction(R.drawable.ic_sym_refresh, stringResource(R.string.chat_retry), row.canAct) { onRetry(row.id) }
+                QueuedIconAction(HapiIcons.Refresh, stringResource(R.string.chat_retry), row.canAct) { onRetry(row.id) }
             } else if (row.canSteer) {
                 QueuedIconAction(
-                    R.drawable.ic_sym_bolt,
+                    // web `SteerIcon`.
+                    HapiIcons.QueueSteer,
                     stringResource(R.string.chat_queued_steer),
                     enabled = true,
                     tint = MaterialTheme.colorScheme.primary,
                 ) { onSteer(row.id) }
             }
-            QueuedIconAction(R.drawable.ic_sym_close, stringResource(R.string.chat_cancel), row.canAct) { onCancel(row.id) }
+            QueuedIconAction(HapiIcons.QueueCross, stringResource(R.string.chat_cancel), row.canAct) { onCancel(row.id) }
         }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        HapiActionMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             if (row.indeterminate) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_retry)) },
+                // A retry that could not be told apart is the web's amber lock.
+                HapiActionMenuItem(
+                    text = stringResource(R.string.chat_retry),
+                    icon = HapiIcons.ToolStatusPending,
                     enabled = row.canAct,
                     onClick = { menuOpen = false; onRetry(row.id) },
                 )
+                HapiActionMenuGap()
             } else if (row.canSteer) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_queued_steer)) },
+                HapiActionMenuItem(
+                    text = stringResource(R.string.chat_queued_steer),
+                    icon = HapiIcons.QueueSteer,
                     onClick = { menuOpen = false; onSteer(row.id) },
                 )
+                HapiActionMenuGap()
             }
-            DropdownMenuItem(
-                text = { Text(editLabel) },
+            HapiActionMenuItem(
+                text = editLabel,
+                icon = HapiIcons.Edit,
                 enabled = row.canAct,
                 onClick = { menuOpen = false; onEdit(row.id) },
             )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.chat_cancel), color = MaterialTheme.colorScheme.error) },
+            HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_cancel),
+                icon = HapiIcons.QueueCross,
+                destructive = true,
                 enabled = row.canAct,
                 onClick = { menuOpen = false; onCancel(row.id) },
             )
@@ -218,7 +235,7 @@ private fun QueuedRow(
 
 @Composable
 private fun QueuedIconAction(
-    iconRes: Int,
+    icon: ImageVector,
     label: String,
     enabled: Boolean,
     tint: Color = MaterialTheme.hapi.textSecondary,
@@ -237,7 +254,7 @@ private fun QueuedIconAction(
             },
     ) {
         Icon(
-            painterResource(iconRes),
+            imageVector = icon,
             contentDescription = null,
             tint = if (enabled) tint else tint.copy(alpha = 0.38f),
             modifier = Modifier.size(18.dp),

@@ -4,8 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -14,12 +12,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import app.hapi.companion.R
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -105,17 +103,22 @@ internal fun rememberFullTextCopy(source: String, revertAfterMs: Long? = null): 
     return FullTextCopyState(export = export, copied = copied, busy = busy, label = label, invoke = action)
 }
 
-/** The copy/check/share glyph for [state], tinted primary after a copy. */
+/**
+ * The copy/check/share glyph for [state], in the web's outlines (`CopyIcon`,
+ * `CheckIcon`, `ShareIcon`); the check is green once copied, as the web's is
+ * (`text-green-500`).
+ */
 @Composable
 internal fun FullTextCopyIcon(state: FullTextCopyState, size: Dp, contentDescription: String? = state.label) {
     val iconModifier = Modifier.size(size)
-    val tint = if (state.copied && !state.export) MaterialTheme.colorScheme.primary else MaterialTheme.hapi.textSecondary
+    val tint = if (state.copied && !state.export) HapiPalette.green500 else MaterialTheme.hapi.textSecondary
     when {
-        state.export -> Icon(Icons.Default.Share, contentDescription, iconModifier, tint = tint)
-        state.copied -> Icon(painterResource(R.drawable.ic_sym_check), contentDescription, iconModifier, tint = tint)
-        else -> Icon(painterResource(R.drawable.ic_sym_content_copy), contentDescription, iconModifier, tint = tint)
+        state.export -> Icon(HapiIcons.Share, contentDescription, iconModifier, tint = tint)
+        state.copied -> Icon(HapiIcons.Check, contentDescription, iconModifier, tint = tint)
+        else -> Icon(HapiIcons.Copy, contentDescription, iconModifier, tint = tint)
     }
 }
+
 
 @Composable
 internal fun FullTextAction(source: String, compact: Boolean = false) {

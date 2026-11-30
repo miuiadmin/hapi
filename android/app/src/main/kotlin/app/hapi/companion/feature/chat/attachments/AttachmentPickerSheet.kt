@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,6 +28,8 @@ import app.hapi.companion.ui.components.HapiDocGlyph
 import app.hapi.companion.ui.components.HapiImageGlyph
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.components.HapiBottomSheet
+
 
 /**
  * The composer "+" sheet (B-M3f): attachment sources. The launchers (photo
@@ -47,7 +48,7 @@ fun AttachmentPickerSheet(
     clipboardLabel: String? = null,
     onPasteFromClipboard: (() -> Unit)? = null,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    HapiBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.padding(bottom = 20.dp)) {
             Text(
                 text = stringResource(R.string.chat_picker_title),

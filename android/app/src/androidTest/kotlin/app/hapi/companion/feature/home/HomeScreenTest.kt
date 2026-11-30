@@ -22,6 +22,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import app.hapi.companion.R
+import app.hapi.companion.feature.sessions.SessionDateRange
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.data.sse.SseSubscriptionKey
@@ -30,6 +31,7 @@ import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
 import app.hapi.protocol.wire.Machine
 import app.hapi.protocol.wire.ReopenSessionResponse
+import app.hapi.protocol.wire.SessionListSort
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
 import app.hapi.protocol.wire.SyncEvent
@@ -46,6 +48,7 @@ import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -215,41 +218,73 @@ class HomeScreenTest {
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label(R.string.sessions_filters_active)))
     }
 
-    @Test fun sheetShowsStatusAndSortChoicesBelowTheFilters() {
+    @Test fun theMenuListsSortThenStatusAndItsChoicesApplyWhileItStaysOpen() {
         sessions.sessions.value = sessions.sessions.value.map { if (it.id == "research") it.copy(active = false) else it }
         mount()
         openFilters()
-        // "Show" is one row whose value opens a menu of statuses.
-        compose.onNodeWithTag("session-status-filter").performClick()
-        compose.onNodeWithText(label(R.string.sessions_view_status_archived)).performClick()
+        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        // The web's order: "Sort by", then "Show".
+        val sort = compose.onNodeWithText(label(R.string.sessions_view_sort)).fetchSemanticsNode().positionInRoot
+        val status = compose.onNodeWithText(label(R.string.sessions_view_status)).fetchSemanticsNode().positionInRoot
+        assertTrue("sort comes first: ${sort.y} then ${status.y}", sort.y < status.y)
+        // A choice applies at once and the menu stays open, so several can be combined.
+        compose.onNodeWithTag("session-status-archived").performClick()
         compose.waitUntil(10_000) { viewModel.uiState.value.rows.map { it.id } == listOf("research") }
-        compose.onNodeWithTag("session-filters").performScrollToNode(hasTestTag("session-active-first"))
-        compose.onNodeWithTag("session-active-first").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        compose.onNodeWithTag("session-active-first").performClick()
         compose.waitUntil(10_000) { !viewModel.uiState.value.order.activeFirst && viewModel.uiState.value.isCustomized }
         compose.onNodeWithTag("session-active-first").performClick()
         compose.waitUntil(10_000) { viewModel.uiState.value.order.activeFirst }
-        compose.onNodeWithText(label(R.string.sessions_filters_reset)).performClick()
+        // "Reset to default" (web `onReset`) puts the filters and the order back,
+        // and is gone once nothing differs from the default.
+        compose.onNodeWithTag("session-sort-created").performClick()
+        compose.waitUntil(10_000) { viewModel.uiState.value.order.sort == SessionListSort.Created }
+        compose.onNodeWithTag("session-view-reset").performClick()
         compose.waitUntil(10_000) { !viewModel.uiState.value.hasActiveFilters && viewModel.uiState.value.rows.size == 3 }
-        compose.onNodeWithText(label(R.string.sessions_filters_done)).performClick()
+        compose.waitUntil(10_000) { viewModel.uiState.value.order.isDefault }
+        compose.onNodeWithTag("session-view-reset").assertDoesNotExist()
+        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
         compose.onNodeWithContentDescription(label(R.string.sessions_filters))
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label(R.string.sessions_filter_all)))
     }
 
-    @Test fun singleMachineStillOffersDateFilteringAndReset() {
+    /**
+     * The date row opens the web's date range picker over the menu; two days
+     * set the range and close it, leaving the menu, and its Clear empties the
+     * range and stays.
+     */
+    @Test
+    fun theDatePickerFloatsOverTheMenuAndTwoDaysSetTheRange() {
+        // Two days of the month the picker opens on, whichever day of the month
+        // it is: six days back may lie in the month before, which is not on screen.
+        val first = LocalDate.now().withDayOfMonth(1).toEpochDay()
         sessions.sessions.value = sessions.sessions.value.filter { it.metadata?.machineId == "laptop" }
-        viewModel.setDateRange(today, today)
         mount(expectedRows = 2)
         openFilters()
-        compose.onNodeWithText(label(R.string.sessions_filter_machines)).assertDoesNotExist()
-        compose.onNodeWithTag("session-date-filter").assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.sessions_filters_reset)).performClick()
-        compose.waitUntil(10_000) { !viewModel.uiState.value.hasActiveFilters }
-        compose.onNodeWithText(label(R.string.sessions_filter_any_date)).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.sessions_filters_reset)).assertIsNotEnabled()
-        compose.onNodeWithText(label(R.string.sessions_filters_done)).performClick()
-        compose.onNodeWithContentDescription(label(R.string.sessions_filters)).assertIsDisplayed()
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label(R.string.sessions_filter_all)))
-        assertNull(viewModel.uiState.value.activeMachineFilter)
+        compose.onNodeWithText(label(R.string.sessions_machine_filter_label)).assertDoesNotExist()
+        compose.onNodeWithTag("session-date-filter").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("hapi-date-picker").assertIsDisplayed()
+        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+
+        // The first day is the start; the picker waits for the end.
+        compose.onNodeWithTag("date-picker-day-$first").performClick()
+        assertNull(viewModel.uiState.value.dateRange)
+        compose.onNodeWithText(label(R.string.sessions_time_filter_pick_end)).assertIsDisplayed()
+        compose.onNodeWithTag("hapi-date-picker").assertIsDisplayed()
+        // The second is the end: the range is set and the picker is gone.
+        compose.onNodeWithTag("date-picker-day-${first + 1}").performClick()
+        compose.waitUntil(10_000) { viewModel.uiState.value.dateRange != null }
+        assertEquals(SessionDateRange(first, first + 1), viewModel.uiState.value.dateRange)
+        compose.onNodeWithTag("hapi-date-picker").assertDoesNotExist()
+        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+
+        // Opened again over the range, Clear empties it and the picker stays.
+        compose.onNodeWithTag("session-date-filter").performClick()
+        compose.onNodeWithText(label(R.string.sessions_time_filter_clear)).performClick()
+        compose.waitUntil(10_000) { viewModel.uiState.value.dateRange == null }
+        compose.onNodeWithText(label(R.string.sessions_time_filter_pick_start)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.sessions_time_filter_clear)).assertDoesNotExist()
+        compose.onNodeWithTag("hapi-date-picker").assertIsDisplayed()
     }
 
     @Test fun searchExpansionAndQuerySurviveStateRestoration() {

@@ -1,9 +1,10 @@
 package app.hapi.companion.feature.chat
 
 import android.content.res.Resources
-import androidx.annotation.DrawableRes
+import androidx.compose.ui.graphics.vector.ImageVector
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.codexPatchFiles
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.feature.chat.blocks.toolPresentationName
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.getInputStringAny
@@ -19,30 +20,35 @@ import kotlinx.serialization.json.JsonPrimitive
  * Collapsed tool-card header: icon glyph + title + optional subtitle. Port of
  * the presentation registry in `web/src/components/ToolCard/knownTools.tsx`
  * (the read-only subset — the web's `minimal` flag maps to "no inline body by
- * default" and is a per-card expansion default here). Icons are monochrome
- * Material Symbols mirroring the iOS SF Symbol choices, tinted at the call site.
+ * default" and is a per-card expansion default here). The icon is the web's
+ * own glyph for that kind of tool (`components/ToolCard/icons.tsx`, through
+ * `HapiIcons`), tinted at the call site.
  */
 data class ToolCardPresentation(
-    @param:DrawableRes val icon: Int,
+    val icon: ImageVector,
     val title: String,
     val subtitle: String?,
 )
 
+/** The web's glyph per kind of tool, as `knownTools.tsx` picks them. */
 private object ToolIcons {
-    val TERMINAL = R.drawable.ic_sym_terminal
-    val READ = R.drawable.ic_sym_visibility
-    val SEARCH = R.drawable.ic_sym_search
-    val EDIT = R.drawable.ic_sym_edit
-    val WEB = R.drawable.ic_sym_language
-    val AGENT = R.drawable.ic_sym_send
-    val QUESTION = R.drawable.ic_sym_help
-    val PLAN = R.drawable.ic_sym_assignment
-    val IDEA = R.drawable.ic_sym_lightbulb
-    val PUZZLE = R.drawable.ic_sym_extension
-    val MESSAGE = R.drawable.ic_sym_chat_bubble
-    val TEAM = R.drawable.ic_sym_group
-    val WARNING = R.drawable.ic_sym_warning
-    val WRENCH = R.drawable.ic_sym_build
+    val TERMINAL = HapiIcons.ToolTerminal
+    /** A read, and a grep (`Grep` → EyeIcon on the web). */
+    val READ = HapiIcons.ToolEye
+    val SEARCH = HapiIcons.ToolSearch
+    /** An edit, a write, a patch: the web's `FileDiffIcon`. */
+    val EDIT = HapiIcons.ToolFileDiff
+    val WEB = HapiIcons.ToolGlobe
+    val AGENT = HapiIcons.ToolRocket
+    val QUESTION = HapiIcons.ToolQuestion
+    /** A plan, a proposal, a background job: the web's `ClipboardIcon`. */
+    val PLAN = HapiIcons.ToolClipboard
+    val IDEA = HapiIcons.ToolBulb
+    val PUZZLE = HapiIcons.ToolPuzzle
+    val MESSAGE = HapiIcons.ToolMessageSquare
+    val TEAM = HapiIcons.ToolUsers
+    val WARNING = HapiIcons.ToolAlertTriangle
+    val WRENCH = HapiIcons.ToolWrench
 }
 
 // ---------------------------------------------------------------- helpers --
@@ -56,13 +62,12 @@ private fun countLines(text: String): Int = text.split('\n').size
 
 /** Strip the session root so paths read workspace-relative (web `resolveDisplayPath`). */
 internal fun displayPath(path: String, basePath: String?): String {
-    if (basePath.isNullOrEmpty()) return path
-    val root = basePath.trimEnd('/')
-    return when {
-        path == root -> "."
-        path.startsWith("$root/") -> path.removePrefix("$root/")
-        else -> path
-    }
+    val root = basePath?.takeIf { it.isNotEmpty() } ?: return path
+    // As on the web: the prefix is matched without regard to case and must end at a separator.
+    if (!path.lowercase().startsWith(root.lowercase())) return path
+    val remainder = path.substring(root.length)
+    if (remainder.isNotEmpty() && !remainder.startsWith('/') && !remainder.startsWith('\\')) return path
+    return remainder.trimStart('/', '\\').ifEmpty { "<root>" }
 }
 
 private fun basename(path: String): String =
@@ -167,6 +172,16 @@ private fun mcpTitle(toolName: String): String {
     }
 }
 
+/** `formatChecklistCount(extract…Checklist(input))`: how many items a list of [key] has, or nothing. */
+private fun checklistCount(input: JsonElement?, key: String, noun: String): String? {
+    val items = (input as? JsonObject)?.get(key) as? JsonArray ?: return null
+    val count = items.count { entry ->
+        val item = entry as? JsonObject ?: return@count false
+        (item["content"] as? JsonPrimitive)?.isString == true || (item["step"] as? JsonPrimitive)?.isString == true
+    }
+    return if (count == 0) null else "$count $noun" + if (count == 1) "" else "s"
+}
+
 // ------------------------------------------------------------ entry point --
 
 @Suppress("CyclomaticComplexMethod", "LongMethod")
@@ -265,7 +280,7 @@ fun toolCardPresentation(
         "Grep" -> {
             val pattern = getInputStringAny(input, listOf("pattern"))
             return ToolCardPresentation(
-                ToolIcons.SEARCH, pattern?.let { "grep(pattern: $it)" } ?: res.getString(R.string.tool_search_content), null,
+                ToolIcons.READ, pattern?.let { "grep(pattern: $it)" } ?: res.getString(R.string.tool_search_content), null,
             )
         }
 
@@ -345,9 +360,10 @@ fun toolCardPresentation(
 
         "TeamDelete" -> return ToolCardPresentation(ToolIcons.TEAM, res.getString(R.string.tool_delete_team), null)
 
-        "TodoWrite" -> return ToolCardPresentation(ToolIcons.IDEA, res.getString(R.string.tool_todo_list), null)
+        // web `formatChecklistCount`: "3 items" / "3 steps", in English in every locale.
+        "TodoWrite" -> return ToolCardPresentation(ToolIcons.IDEA, res.getString(R.string.tool_todo_list), checklistCount(input, "todos", "item"))
 
-        "update_plan" -> return ToolCardPresentation(ToolIcons.PLAN, res.getString(R.string.tool_plan), null)
+        "update_plan" -> return ToolCardPresentation(ToolIcons.PLAN, res.getString(R.string.tool_plan), checklistCount(input, "plan", "step"))
 
         "ExitPlanMode", "exit_plan_mode" -> return ToolCardPresentation(ToolIcons.PLAN, res.getString(R.string.tool_plan_proposal), null)
 
@@ -438,20 +454,8 @@ fun toolCardPresentation(
 
 /** Transcript labels have a layout budget independent of recorded input size. */
 internal fun toolSummaryPresentation(tool: ChatToolCall, basePath: String?, res: Resources): ToolCardPresentation {
-    val name = toolPresentationName(tool.name)
-    val fileAction = when (name) {
-        "Read", "NotebookRead" -> R.string.tool_read_file
-        "Edit", "MultiEdit", "NotebookEdit" -> R.string.tool_edit_file
-        "Write" -> R.string.tool_write_file
-        "LS" -> R.string.tool_list_files
-        "view_image", "mcp__hapi__display_image", "hapi__display_image", "hapi_display_image" -> R.string.chat_show_image
-        else -> null
-    }
-    if (fileAction != null) {
-        val path = getInputStringAny(tool.input, listOf("file_path", "path", "file", "notebook_path", "image_path"))
-        return ToolCardPresentation(if (name in setOf("Edit", "MultiEdit", "NotebookEdit", "Write")) ToolIcons.EDIT else ToolIcons.READ,
-            res.getString(fileAction) + (path?.let { " · " + basename(it.takeLast(240)) } ?: ""), null)
-    }
+    // The title is whatever the web's `getToolPresentation` makes of it: a
+    // file tool is named by its path, not by "what was done to which file".
     // Bound all textual preview inputs BEFORE title parsing (shell splitting, regexes,
     // question descriptions). The inspector always uses the original tool instead.
     fun bounded(value: JsonElement?, depth: Int = 0): JsonElement? = when {
@@ -461,7 +465,12 @@ internal fun toolSummaryPresentation(tool: ChatToolCall, basePath: String?, res:
         value is JsonArray -> JsonArray(value.take(8).mapNotNull { bounded(it, depth + 1) })
         else -> value
     }
-    val presentation = toolCardPresentation(tool.copy(input = bounded(tool.input), description = tool.description?.take(240), result = null), basePath, res)
+    val description = tool.description?.take(240)
+    val presentation = toolCardPresentation(tool.copy(input = bounded(tool.input), description = description, result = null), basePath, res)
+    // web `ToolCard.tsx`: `subtitle = presentation.subtitle ?? tool.description` —
+    // a tool with no subtitle of its own (Read, Edit, Grep…) shows what the
+    // agent said it was doing under the path.
+    val subtitle = presentation.subtitle ?: description?.takeIf { it.isNotBlank() }
     return presentation.copy(title = presentation.title.take(240),
-        subtitle = presentation.subtitle?.take(240)?.split(Regex("\\s+"))?.joinToString(" ")?.takeIf { it != presentation.title })
+        subtitle = subtitle?.take(240)?.split(Regex("\\s+"))?.joinToString(" ")?.takeIf { it != presentation.title })
 }

@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.sessions
 
+import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
 import kotlin.test.Test
@@ -9,11 +10,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * JVM tests for the running-bucket predicates — semantics pinned to
+ * JVM tests for the in-progress rules — semantics pinned to
  * `bucketRunningSessions` / `isPinnedInProgressSession` in
- * `web/src/components/SessionList.tsx`.
+ * `web/src/components/SessionList.tsx` and to `lib/sessionInProgress.ts`.
  */
 class SessionBucketsTest {
+    private val minute = 60_000L
+    private val now = 1_000 * minute
+
     private fun summary(
         id: String,
         active: Boolean = false,
@@ -23,6 +27,7 @@ class SessionBucketsTest {
         lifecycleState: String? = null,
         pinned: Boolean? = null,
         globalPinned: Boolean? = null,
+        job: AttachedJob? = null,
     ): SessionSummary = SessionSummary(
         id = id,
         active = active,
@@ -31,14 +36,21 @@ class SessionBucketsTest {
         pendingRequestsCount = pending,
         pinned = pinned,
         globalPinned = globalPinned,
+        attachedJob = job,
         metadata = SessionSummaryMetadata(path = "/repo/app", flavor = "claude", lifecycleState = lifecycleState),
+    )
+
+    /** A running job whose last heartbeat was [minutesAgo]. */
+    private fun job(minutesAgo: Long) = AttachedJob(
+        key = "import", label = "Import", status = AttachedJob.STATUS_RUNNING, done = 12.0, total = 30.0,
+        heartbeatAt = now - minutesAgo * minute, startedAt = now - 60 * minute, updatedAt = 0,
     )
 
     private fun row(summary: SessionSummary) = SessionRowUi(
         summary = summary,
         title = summary.id,
-        subtitle = null,
-        meta = null,
+        projectLabel = null,
+        worktreeLabel = null,
         flavor = null,
         unread = false,
     )
@@ -46,30 +58,41 @@ class SessionBucketsTest {
     // -------------------------------------------------------- predicates --
 
     @Test
-    fun `bucket chain resolves working before pending before idle`() {
-        // Thinking is working, even while a permission request pends.
-        assertEquals(RunningBucket.WORKING, SessionBuckets.bucketOf(summary("w1", active = true, thinking = true, pending = 3)))
+    fun `bucket chain resolves working before pending before jobs`() {
+        // Operator action outranks running: a session that waits is Pending, whatever `thinking` says.
+        assertEquals(RunningBucket.PENDING, SessionBuckets.bucketOf(summary("w1", active = true, thinking = true, pending = 3), now))
         // A background task alone is working too.
-        assertEquals(RunningBucket.WORKING, SessionBuckets.bucketOf(summary("w2", active = true, backgroundTasks = 2)))
-        // Pending only when not thinking/working.
-        assertEquals(RunningBucket.PENDING, SessionBuckets.bucketOf(summary("p1", active = true, pending = 1)))
-        // Idle: connected, quiet, but the hub has seen nothing but keepalives.
-        assertEquals(RunningBucket.IDLE, SessionBuckets.bucketOf(summary("i1", active = true, lifecycleState = SESSION_LIFECYCLE_IDLE)))
-        // Quiet but alive: finished executing, still connected.
-        assertEquals(RunningBucket.ACTIVE, SessionBuckets.bucketOf(summary("a1", active = true)))
-        // A non-idle lifecycle string is still a quiet active session.
-        assertEquals(RunningBucket.ACTIVE, SessionBuckets.bucketOf(summary("a2", active = true, lifecycleState = "busy")))
+        assertEquals(RunningBucket.WORKING, SessionBuckets.bucketOf(summary("w2", active = true, backgroundTasks = 2), now))
+        assertEquals(RunningBucket.PENDING, SessionBuckets.bucketOf(summary("p1", active = true, pending = 1), now))
+        // A job while the agent is idle: not "Running", its own bucket.
+        assertEquals(RunningBucket.JOBS, SessionBuckets.bucketOf(summary("j1", active = true, job = job(1)), now))
+        assertEquals(RunningBucket.JOBS, SessionBuckets.bucketOf(summary("j0", job = job(1)), now), "A job outlives the agent that started it")
+        // Work the hub sees in the tail moves the row's mark, not its bucket (web `hasAgentForegroundWork`).
+        assertEquals(RunningBucket.JOBS, SessionBuckets.bucketOf(summary("w3", active = true, job = job(1)).copy(derivedToolWork = true), now))
+        // Quiet connected never floats: that is not in-progress work.
+        assertNull(SessionBuckets.bucketOf(summary("a1", active = true), now))
+        assertNull(SessionBuckets.bucketOf(summary("i1", active = true, lifecycleState = "idle"), now))
     }
 
     @Test
     fun `pinned and disconnected sessions never float`() {
-        assertNull(SessionBuckets.bucketOf(summary("inactive", pending = 2))) // disconnected despite pending data
-        assertNull(SessionBuckets.bucketOf(summary("pinned", active = true, thinking = true, pinned = true)))
-        assertNull(SessionBuckets.bucketOf(summary("global", active = true, thinking = true, globalPinned = true)))
-        // Any connected session floats — that is the reference's
-        // isPinnedInProgressSession, used for the group-hiding half.
-        assertTrue(SessionBuckets.isPinnedInProgressSession(summary("live", active = true)))
-        assertFalse(SessionBuckets.isPinnedInProgressSession(summary("dead")))
+        assertNull(SessionBuckets.bucketOf(summary("inactive", pending = 2), now)) // disconnected despite pending data
+        assertNull(SessionBuckets.bucketOf(summary("pinned", active = true, thinking = true, pinned = true), now))
+        assertNull(SessionBuckets.bucketOf(summary("global", active = true, thinking = true, globalPinned = true), now))
+        assertNull(SessionBuckets.bucketOf(summary("pin-job", pinned = true, job = job(1)), now))
+    }
+
+    @Test
+    fun `isPinnedInProgressSession is a live job or an agent at work or waiting`() {
+        assertTrue(SessionBuckets.isPinnedInProgressSession(summary("think", active = true, thinking = true), now))
+        assertTrue(SessionBuckets.isPinnedInProgressSession(summary("wait", active = true, pending = 1), now))
+        assertTrue(SessionBuckets.isPinnedInProgressSession(summary("job", job = job(14)), now))
+        assertFalse(SessionBuckets.isPinnedInProgressSession(summary("quiet", active = true), now), "Merely connected")
+        // A job nobody hears from for a quarter of an hour is not in progress any more.
+        assertTrue(SessionBuckets.isPinnedInProgressSession(summary("live", job = job(15)), now), "15 minutes to the minute is still live")
+        assertFalse(SessionBuckets.isPinnedInProgressSession(summary("stale", job = job(16)), now))
+        // Nor one on an archived conversation.
+        assertFalse(SessionBuckets.isPinnedInProgressSession(summary("archived", job = job(1), lifecycleState = "archived"), now))
     }
 
     // --------------------------------------------------------- splitting --
@@ -80,27 +103,26 @@ class SessionBucketsTest {
             row(summary("pin", active = true, thinking = true, globalPinned = true)), // stays pinned
             row(summary("think", active = true, thinking = true)),
             row(summary("wait", active = true, pending = 1)),
-            row(summary("zombie", active = true, lifecycleState = SESSION_LIFECYCLE_IDLE)),
+            row(summary("job", active = true, job = job(1))),
+            row(summary("zombie", active = true, lifecycleState = "idle")),
             row(summary("quiet", active = true)),
             row(summary("gone")),
-            row(summary("live-again", active = true)), // second quiet-active row, after the rest row
+            row(summary("live-again", active = true)), // a second quiet-active row, after the rest row
         )
-        val buckets = SessionBuckets.bucketSessionRows(rows)
+        val buckets = SessionBuckets.bucketSessionRows(rows) { now }
         assertEquals(listOf("pin"), buckets.pinned.map { it.id })
+        assertEquals(listOf("job"), buckets.jobs.map { it.id })
         assertEquals(listOf("think"), buckets.working.map { it.id })
         assertEquals(listOf("wait"), buckets.pending.map { it.id })
-        assertEquals(listOf("quiet", "live-again"), buckets.active.map { it.id }) // order-preserving
-        assertEquals(listOf("zombie"), buckets.idle.map { it.id })
-        assertEquals(listOf("gone"), buckets.rest.map { it.id })
+        assertEquals(listOf("zombie", "quiet", "gone", "live-again"), buckets.rest.map { it.id }) // order-preserving
         // A partition: every row lands exactly once.
-        assertEquals(rows.size, buckets.pinned.size + buckets.working.size + buckets.pending.size +
-            buckets.active.size + buckets.idle.size + buckets.rest.size)
+        assertEquals(rows.size, buckets.pinned.size + buckets.jobs.size + buckets.working.size + buckets.pending.size + buckets.rest.size)
     }
 
     @Test
     fun `bucketSessionRows with no pinned prefix buckets everything`() {
         val rows = listOf(row(summary("work", active = true, thinking = true)), row(summary("off")))
-        val buckets = SessionBuckets.bucketSessionRows(rows)
+        val buckets = SessionBuckets.bucketSessionRows(rows) { now }
         assertTrue(buckets.pinned.isEmpty())
         assertEquals(listOf("work"), buckets.working.map { it.id })
         assertEquals(listOf("off"), buckets.rest.map { it.id })

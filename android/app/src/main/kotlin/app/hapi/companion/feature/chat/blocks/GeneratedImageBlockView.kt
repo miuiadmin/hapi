@@ -58,6 +58,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -69,6 +70,7 @@ import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.GeneratedImageBlock
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
@@ -100,23 +102,27 @@ fun GeneratedImageBlockView(block: GeneratedImageBlock, modifier: Modifier = Mod
 }
 
 /**
- * Web G14 card shell: rounded bordered card with a "{label}: {fileName}"
- * hint header, used by every generated media kind (images included).
+ * The card every generated media kind sits in (web `GeneratedImageCard`): a
+ * block at most 92% of the row wide — `max-w-[92%] rounded-2xl border
+ * border-[app-border] bg-[app-tool-card-bg] p-3` — with a 12px line in the
+ * hint color for its header, `mb-2 truncate font-medium`:
+ * "{label}: {fileName}".
  */
 @Composable
 private fun GeneratedMediaCard(block: GeneratedImageBlock, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     val kind = generatedMediaKind(block.mimeType)
     val label = stringResource(kind.labelRes)
+    val tokens = MaterialTheme.hapiTokens
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = modifier.fillMaxWidth(),
+        color = tokens.toolCardBg,
+        border = BorderStroke(1.dp, tokens.border),
+        modifier = modifier.fillMaxWidth(0.92f),
     ) {
         Column(Modifier.padding(12.dp)) {
             Text(
                 text = stringResource(R.string.media_displayed_header, label, block.fileName),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                 color = MaterialTheme.hapi.hint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -132,7 +138,7 @@ private fun GeneratedMediaCard(block: GeneratedImageBlock, modifier: Modifier = 
 private fun mediaLabel(block: GeneratedImageBlock): String =
     stringResource(generatedMediaKind(block.mimeType).labelRes)
 
-/** Web G8 error line: "{label} is unavailable. {error}". */
+/** Web: `{label} is unavailable. {error}` in `text-sm text-[app-hint]`. */
 @Composable
 private fun GeneratedMediaErrorLine(label: String, error: String?, modifier: Modifier = Modifier) {
     Text(
@@ -141,9 +147,9 @@ private fun GeneratedMediaErrorLine(label: String, error: String?, modifier: Mod
             label,
             error ?: stringResource(R.string.media_load_failed),
         ),
-        style = MaterialTheme.typography.bodySmall,
+        style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.hapi.hint,
-        modifier = modifier.padding(vertical = 4.dp),
+        modifier = modifier,
     )
 }
 
@@ -189,18 +195,30 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
             GeneratedMediaErrorLine(label, error = null)
             return@GeneratedMediaCard
         }
-        AsyncImage(
-            model = url,
-            imageLoader = loader,
-            contentDescription = block.fileName,
-            contentScale = ContentScale.Fit,
-            onState = { state -> failed = state is AsyncImagePainter.State.Error },
+        // `flex min-h-32 min-w-[12rem] items-center justify-center rounded-xl
+        // bg-[app-subtle-bg]` around the picture, `max-h-[min(28rem,60vh)]
+        // max-w-full rounded-xl` itself.
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp)
+                .heightIn(min = 128.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .clickable { viewerOpen = true },
-        )
+                .background(MaterialTheme.hapiTokens.subtleBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            AsyncImage(
+                model = url,
+                imageLoader = loader,
+                contentDescription = block.fileName,
+                contentScale = ContentScale.Fit,
+                onState = { state -> failed = state is AsyncImagePainter.State.Error },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 448.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { viewerOpen = true },
+            )
+        }
     }
 
     if (viewerOpen) {
@@ -266,14 +284,15 @@ private fun GeneratedMediaGateButton(kind: GeneratedMediaKind, onLoad: () -> Uni
     Surface(
         onClick = onLoad,
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.4f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = MaterialTheme.hapiTokens.subtleBg,
+        border = BorderStroke(1.dp, MaterialTheme.hapiTokens.border),
         modifier = Modifier.widthIn(max = 288.dp).fillMaxWidth().height(192.dp),
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
             Text(
                 text = stringResource(kind.loadActionRes ?: R.string.media_prepare_download),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
             )
         }
     }
@@ -296,7 +315,7 @@ private fun GeneratedMediaSkeleton() {
             .height(192.dp)
             .clip(RoundedCornerShape(12.dp))
             .alpha(alpha)
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.4f)),
+            .background(MaterialTheme.hapiTokens.subtleBg),
     )
 }
 
@@ -324,7 +343,7 @@ private fun GeneratedVideoPlayer(file: File, block: GeneratedImageBlock, label: 
             .fillMaxWidth()
             .heightIn(min = 128.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.4f)),
+            .background(MaterialTheme.hapiTokens.subtleBg),
         contentAlignment = Alignment.Center,
     ) {
         AndroidView(
@@ -503,18 +522,22 @@ private fun GeneratedFileActions(file: File, block: GeneratedImageBlock) {
             modifier = Modifier.padding(bottom = 4.dp),
         )
     }
+    // `flex items-center gap-3 rounded-xl border border-[app-border]
+    // bg-[app-subtle-bg] px-4 py-3 text-sm font-medium` — the web's row is a
+    // download link reading "Download {fileName}"; here its two outlets, Open
+    // and Save, stay as the two trailing buttons.
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .border(
-                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                BorderStroke(1.dp, MaterialTheme.hapiTokens.border),
                 RoundedCornerShape(12.dp),
             )
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.4f))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .background(MaterialTheme.hapiTokens.subtleBg)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
         Icon(
             painterResource(R.drawable.ic_file),
@@ -524,7 +547,8 @@ private fun GeneratedFileActions(file: File, block: GeneratedImageBlock) {
         )
         Text(
             text = block.fileName,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),

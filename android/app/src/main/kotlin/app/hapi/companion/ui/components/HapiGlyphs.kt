@@ -14,6 +14,11 @@ import androidx.compose.ui.unit.dp
 // Never hand-draw a glyph core Material already ships (Close/Check/Add/
 // KeyboardArrow×/Lock/Refresh/Warning/…), and never add the
 // material-icons-extended dependency (existing decision).
+//
+// Where the web client has the glyph, its own outline comes first: `HapiIcons`
+// is generated from the web's SVGs (`bun run gen:icons`) and is what the
+// surfaces aligned with the web draw with. The glyphs below are the ones the
+// web has no single icon for.
 
 private fun strokeIcon(name: String, pathData: String, strokeWidth: Float = 1.8f): ImageVector =
     ImageVector.Builder(
@@ -289,24 +294,5 @@ internal val MicGlyph: ImageVector by lazy {
         "HapiMic",
         "M12 3 a3 3 0 0 1 3 3 v5 a3 3 0 0 1 -6 0 v-5 a3 3 0 0 1 3 -3 " +
             "M6.5 11 a5.5 5.5 0 0 0 11 0 M12 16.5 L12 20.5 M9 20.5 L15 20.5",
-    )
-}
-
-/** Stop square — abort while a turn runs, and the recording-stop state. */
-internal val StopGlyph: ImageVector by lazy {
-    strokeIcon("HapiStop", "M8 8 h8 v8 h-8 z", 2f)
-}
-
-/** Upward arrow — send. */
-internal val ArrowUpGlyph: ImageVector by lazy {
-    strokeIcon("HapiArrowUp", "M12 19 L12 5.5 M6.5 11 L12 5.5 L17.5 11", 2.2f)
-}
-
-/** Clock — schedule-send toggle (web `ScheduleIcon`; accent-filled while pending). */
-internal val ScheduleGlyph: ImageVector by lazy {
-    strokeIcon(
-        "HapiSchedule",
-        "M12 5 a7 7 0 0 1 7 7 a7 7 0 0 1 -7 7 a7 7 0 0 1 -7 -7 a7 7 0 0 1 7 -7 " +
-            "M12 8.5 L12 12 L14.7 14",
     )
 }

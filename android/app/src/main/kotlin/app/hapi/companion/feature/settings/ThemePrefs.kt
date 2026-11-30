@@ -32,14 +32,15 @@ enum class ThemeMode(val storageKey: String) {
 }
 
 /**
- * The persisted appearance choice, defaults = follow system + Material You.
- * [preset] is the web-parity color theme; the default keeps the built-in
- * schemes in charge.
+ * The persisted appearance choice: follow the system's light/dark, in the
+ * web client's own theme. [dynamicColor] (Material You) is opt-in, so a fresh
+ * install looks like the web. [preset] is the web-parity color theme; the
+ * default keeps the built-in theme in charge.
  */
 data class ThemeSettings(
     val mode: ThemeMode = ThemeMode.SYSTEM,
     /** Material You wallpaper color (effective only on API 31+, non-OLED, no preset). */
-    val dynamicColor: Boolean = true,
+    val dynamicColor: Boolean = false,
     val preset: ColorThemePreset = ColorThemePreset.DEFAULT,
 )
 
@@ -60,7 +61,7 @@ class ThemePrefs(private val dataStore: DataStore<Preferences>) {
         .map { prefs ->
             ThemeSettings(
                 mode = ThemeMode.fromStorageKey(prefs[MODE_KEY]),
-                dynamicColor = prefs[DYNAMIC_COLOR_KEY] ?: true,
+                dynamicColor = prefs[DYNAMIC_COLOR_KEY] ?: false,
                 preset = ColorThemePreset.fromStorageKey(prefs[PRESET_KEY]),
             )
         }

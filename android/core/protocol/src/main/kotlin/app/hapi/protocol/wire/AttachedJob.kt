@@ -21,6 +21,8 @@ data class AttachedJob(
     val remaining: Double? = null,
     val unit: String? = null,
     val detail: String? = null,
+    /** In list projections: the newest heartbeat across the session's running jobs. */
+    val latestRunningHeartbeatAt: Long? = null,
     val heartbeatAt: Long,
     val startedAt: Long,
     val updatedAt: Long,
@@ -28,7 +30,12 @@ data class AttachedJob(
     val isRunning: Boolean get() = status == STATUS_RUNNING
 
     /** No heartbeat for [STALE_AFTER_MS]: the row turns amber but keeps its progress. */
-    fun isStale(nowMs: Long): Boolean = nowMs - heartbeatAt > STALE_AFTER_MS
+    fun isStale(nowMs: Long): Boolean = isStaleAt(heartbeatAt, nowMs)
+
+    /** The heartbeat the "in progress" section trusts: the newest running one when the hub names it (`hasInProgressJobSession`). */
+    fun isStaleForSection(nowMs: Long): Boolean = isStaleAt(latestRunningHeartbeatAt ?: heartbeatAt, nowMs)
+
+    private fun isStaleAt(heartbeat: Long, nowMs: Long): Boolean = nowMs - heartbeat > STALE_AFTER_MS
 
     /**
      * Whole percent from `done`/`total`, capped at 100; null without a positive
@@ -63,12 +70,14 @@ data class AttachedJob(
 
 /**
  * Lettered elapsed time for list chrome, at most two units (web
- * `formatCompactElapsed`), never an ETA. Rows tick per minute, so anything
- * under a minute reads `<1m` rather than a seconds count that would freeze.
+ * `formatCompactElapsed`), never an ETA: seconds under a minute, then
+ * minutes, hours with minutes, days with hours.
  */
 fun formatCompactElapsed(elapsedMs: Long): String {
-    if (elapsedMs < 60_000) return "<1m"
-    val totalMinutes = elapsedMs / 60_000
+    if (elapsedMs <= 0) return "0s"
+    val totalSeconds = elapsedMs / 1000
+    if (totalSeconds < 60) return "${totalSeconds}s"
+    val totalMinutes = totalSeconds / 60
     if (totalMinutes < 60) return "${totalMinutes}m"
     val hours = totalMinutes / 60
     val minutes = totalMinutes % 60

@@ -45,6 +45,15 @@ data class ToolGroupingOptions(
     val hasMoreMessages: Boolean,
     val previousGroups: List<ToolGroupBlock> = emptyList(),
     val codexExplorationCollapsed: Boolean? = null,
+    /**
+     * The web's `groupingMode`, which follows its tool-card display setting:
+     * `'grouped'` (the web's default) puts every eligible tool in an ordinary
+     * group; `'classified'` groups only the Codex exploration commands and
+     * leaves the other tools standalone; `'legacy'` (this port's first rule,
+     * kept as the default for callers that predate the setting) ordinary
+     * groups and the exploration ones side by side.
+     */
+    val groupingMode: String = "legacy",
 )
 
 /** The role a block renders under in the thread. */
@@ -286,7 +295,7 @@ private fun isInteractiveToolBlock(block: ToolCallBlock): Boolean =
         || isAskUserQuestionToolName(block.tool.name)
         || isRequestUserInputToolName(block.tool.name)
 
-fun isEligibleForToolGrouping(block: ToolCallBlock): Boolean {
+fun isEligibleForToolGrouping(block: ToolCallBlock, groupingMode: String = "legacy"): Boolean {
     val normalizedName = normalizeToolIdentifier(block.tool.name)
     if (isSubagentToolName(block.tool.name)) return false
     if (normalizedName in PLAN_TOOL_NAMES) return false
@@ -299,12 +308,22 @@ fun isEligibleForToolGrouping(block: ToolCallBlock): Boolean {
     ) {
         return false
     }
+    // In the classified mode a Codex command that says what it did is groupable
+    // only as an exploration; the others stand on their own.
+    if (groupingMode == "classified" && block.tool.name == "CodexBash" && getCodexCommandActions(block).isNotEmpty()) {
+        return isCodexExplorationTool(block)
+    }
     return true
 }
 
-private fun getGroupingFamily(block: ToolCallBlock): String? {
-    if (!isEligibleForToolGrouping(block)) return null
-    return if (isCodexExplorationTool(block)) "codex-exploration" else "default"
+private fun getGroupingFamily(block: ToolCallBlock, groupingMode: String): String? {
+    if (!isEligibleForToolGrouping(block, groupingMode)) return null
+    val exploration = isCodexExplorationTool(block)
+    return when (groupingMode) {
+        "grouped" -> "default"
+        "classified" -> if (exploration) "codex-exploration" else null
+        else -> if (exploration) "codex-exploration" else "default"
+    }
 }
 
 private fun createToolGroupId(
@@ -362,7 +381,7 @@ fun buildVisibleChatBlocks(
             index += 1
             continue
         }
-        val groupingFamily = getGroupingFamily(block)
+        val groupingFamily = getGroupingFamily(block, options.groupingMode)
         if (groupingFamily == null) {
             visibleBlocks.add(block)
             index += 1
@@ -373,7 +392,7 @@ fun buildVisibleChatBlocks(
         var cursor = index + 1
         while (cursor < blocks.size) {
             val candidate = blocks[cursor]
-            if (candidate !is ToolCallBlock || getGroupingFamily(candidate) != groupingFamily) {
+            if (candidate !is ToolCallBlock || getGroupingFamily(candidate, options.groupingMode) != groupingFamily) {
                 break
             }
             tools.add(candidate)

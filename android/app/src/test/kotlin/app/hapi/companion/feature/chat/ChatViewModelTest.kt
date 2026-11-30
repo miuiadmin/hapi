@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.test.assertFalse
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -454,7 +455,7 @@ class ChatViewModelTest {
     }
 
     @Test
-    fun `header metadata switches gate the chat header subtitle segments`() = runTest {
+    fun `header metadata switches pick the chat header's one item`() = runTest {
         val gates = MutableStateFlow(SessionHeaderMetadata())
         val h = Harness(this, ScriptedTransport(listOf("ok")), headerMetadata = gates)
         h.sessionStore.detailToLoad = detailSession().copy(
@@ -487,17 +488,30 @@ class ChatViewModelTest {
         )
         h.viewModel.start()
 
-        // Defaults (all segments visible): flavor label · machine · worktree.
-        val initial = h.viewModel.uiState.first { it.header.subtitle != null }
-        assertEquals("Claude · Beef box · 231", initial.header.subtitle)
+        // The web's phone header: the agent, then the one item that comes first
+        // in its order — the project before the machine.
+        val initial = h.viewModel.uiState.first { it.header.secondary != null }
+        assertEquals("claude", initial.header.agentLabel)
+        assertEquals(HeaderSecondary.Kind.PROJECT, initial.header.secondary?.kind)
+        assertEquals("github/hapi", initial.header.secondary?.value)
+        assertTrue(initial.header.showLabels)
 
-        // Machine off: the machine segment drops, the rest reflow.
-        gates.value = SessionHeaderMetadata(machine = false)
-        h.viewModel.uiState.first { it.header.subtitle == "Claude · 231" }
+        // Project off: the machine comes next.
+        gates.value = SessionHeaderMetadata(project = false)
+        val machine = h.viewModel.uiState.first { it.header.secondary?.kind == HeaderSecondary.Kind.MACHINE }
+        assertEquals("Beef box", machine.header.secondary?.value)
 
-        // All three off: nothing left, no subtitle.
-        gates.value = SessionHeaderMetadata(agent = false, machine = false, worktree = false)
-        h.viewModel.uiState.first { it.header.subtitle == null }
+        // Machine off too: the active time.
+        gates.value = SessionHeaderMetadata(project = false, machine = false)
+        h.viewModel.uiState.first { it.header.secondary?.kind == HeaderSecondary.Kind.LAST_ACTIVE }
+
+        // Every switch off: no agent, no second item.
+        gates.value = SessionHeaderMetadata(
+            showLabels = false, agent = false, project = false, machine = false, lastActive = false, model = false,
+            reasoning = false, fastMode = false, createdAt = false, updatedAt = false, worktree = false,
+        )
+        val none = h.viewModel.uiState.first { it.header.agentLabel == null && it.header.secondary == null }
+        assertFalse(none.header.showLabels)
 
         h.viewModel.stop()
     }

@@ -2,42 +2,30 @@ package app.hapi.companion.feature.settings
 
 import android.os.Build
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.appcompat.app.AppCompatDelegate
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.AlertDialog
+import app.hapi.companion.ui.components.HapiIcons
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.os.LocaleListCompat
 import app.hapi.companion.BuildConfig
@@ -46,6 +34,10 @@ import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.protocol.wire.SUPPORTED_PROTOCOL_VERSION
 import app.hapi.protocol.wire.TranscriptionProviderInfo
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.theme.hapi
+
 
 /**
  * General subpage of the settings hub (P2 IA): the catch-all category for
@@ -130,269 +122,244 @@ internal fun SettingsGeneralContent(
     onRefreshCursorRetry: () -> Unit = {},
     onBack: () -> Unit,
 ) {
-    var showThemeDialog by rememberSaveable { mutableStateOf(false) }
-    var showColorThemeDialog by rememberSaveable { mutableStateOf(false) }
-    var showLanguageDialog by rememberSaveable { mutableStateOf(false) }
     var showDictationProviderDialog by rememberSaveable { mutableStateOf(false) }
     var showDictationLanguageDialog by rememberSaveable { mutableStateOf(false) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.settings_category_general)) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.settings_back),
-                        )
-                    }
+    SettingsPage(
+        title = stringResource(R.string.settings_category_general),
+        onBack = onBack,
+        description = stringResource(R.string.settings_category_general_summary),
+    ) {
+        SettingsSection(title = stringResource(R.string.settings_section_appearance)) {
+            // web: the display mode is a two-column grid of the modes, the chosen
+            // one in the link color (no dialog).
+            SettingsChoiceGroup(
+                label = stringResource(R.string.settings_theme),
+                options = ThemeMode.entries.map { mode ->
+                    SettingsChoice(value = mode, label = stringResource(themeModeLabelRes(mode)))
                 },
+                selected = theme.mode,
+                onSelect = onSetThemeMode,
             )
-        },
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            SettingsSection(title = stringResource(R.string.settings_section_appearance)) {
-                SettingsRow(
-                    label = stringResource(R.string.settings_theme),
-                    value = stringResource(themeModeLabelRes(theme.mode)),
-                    onClick = { showThemeDialog = true },
-                )
+            SettingsDivider()
+            // web `ColorThemePicker`: every theme with its light/dark swatch.
+            SettingsChoiceGroup(
+                label = stringResource(R.string.settings_color_theme),
+                options = ColorThemePreset.entries.map { preset ->
+                    SettingsChoice(
+                        value = preset,
+                        label = stringResource(colorThemePresetLabelRes(preset)),
+                        swatch = colorThemePresetSwatch(preset),
+                    )
+                },
+                selected = theme.preset,
+                onSelect = onSetPreset,
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // Material You cannot run under the OLED scheme or a color
+                // theme preset (both pin their own palettes), so the switch
+                // reflects that and explains why it is off.
+                val dynamicColorAvailable =
+                    theme.mode != ThemeMode.OLED && theme.preset == ColorThemePreset.DEFAULT
                 SettingsDivider()
-                SettingsRow(
-                    label = stringResource(R.string.settings_color_theme),
-                    value = stringResource(colorThemePresetLabelRes(theme.preset)),
-                    onClick = { showColorThemeDialog = true },
+                SettingsSwitchRow(
+                    label = stringResource(R.string.settings_dynamic_color),
+                    description = stringResource(
+                        when {
+                            theme.mode == ThemeMode.OLED -> R.string.settings_dynamic_color_oled_note
+                            theme.preset != ColorThemePreset.DEFAULT ->
+                                R.string.settings_dynamic_color_preset_note
+                            else -> R.string.settings_dynamic_color_description
+                        }
+                    ),
+                    checked = theme.dynamicColor && dynamicColorAvailable,
+                    enabled = dynamicColorAvailable,
+                    onCheckedChange = onSetDynamicColor,
                 )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    // Material You cannot run under the OLED scheme or a color
-                    // theme preset (both pin their own palettes), so the switch
-                    // reflects that and explains why it is off.
-                    val dynamicColorAvailable =
-                        theme.mode != ThemeMode.OLED && theme.preset == ColorThemePreset.DEFAULT
-                    SettingsDivider()
-                    SwitchRow(
-                        label = stringResource(R.string.settings_dynamic_color),
-                        description = stringResource(
-                            when {
-                                theme.mode == ThemeMode.OLED -> R.string.settings_dynamic_color_oled_note
-                                theme.preset != ColorThemePreset.DEFAULT ->
-                                    R.string.settings_dynamic_color_preset_note
-                                else -> R.string.settings_dynamic_color_description
-                            }
-                        ),
-                        checked = theme.dynamicColor && dynamicColorAvailable,
-                        enabled = dynamicColorAvailable,
-                        onCheckedChange = onSetDynamicColor,
-                    )
-                }
-            }
-
-            if (cursorRetry.enabled != null || cursorRetry.error != null) {
-                SettingsSection(title = "Cursor") {
-                    if (cursorRetry.enabled != null) {
-                        SwitchRow(
-                            label = stringResource(R.string.settings_cursor_retry),
-                            checked = cursorRetry.enabled,
-                            enabled = !cursorRetry.pending,
-                            onCheckedChange = onSetCursorRetry,
-                        )
-                    } else {
-                        SettingsRow(
-                            label = stringResource(R.string.settings_cursor_retry),
-                            value = stringResource(R.string.settings_retry),
-                            onClick = onRefreshCursorRetry,
-                        )
-                    }
-                    cursorRetry.error?.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                }
-            }
-            SettingsSection(title = stringResource(R.string.settings_section_language)) {
-                SettingsRow(
-                    label = stringResource(R.string.settings_language),
-                    value = languageLabel(language),
-                    onClick = { showLanguageDialog = true },
-                )
-            }
-
-            if (isOwner && hubSettings is HubSettingsState.Loaded) {
-                val settings = (hubSettings as HubSettingsState.Loaded).settings
-
-                // Web twin: settings/general.tsx — sections render only when
-                // the query has data; the fork's extra fields are absent on
-                // upstream hubs (null ⇒ hide, matching upstream web).
-                SettingsSection(title = stringResource(R.string.settings_section_summaries)) {
-                    SwitchRow(
-                        label = stringResource(R.string.settings_summary_contract),
-                        description = stringResource(R.string.settings_summary_contract_desc),
-                        checked = settings.sessionSummaryContract,
-                        enabled = true,
-                        onCheckedChange = { checked ->
-                            onUpdateHubSettings(
-                                UpdateHubSettingsRequest(sessionSummaryContract = checked),
-                            )
-                        },
-                    )
-                    SettingsDivider()
-                    SwitchRow(
-                        label = stringResource(R.string.settings_summary_in_chat),
-                        description = stringResource(R.string.settings_summary_in_chat_desc),
-                        checked = settings.sessionSummaryInChat,
-                        enabled = true,
-                        onCheckedChange = { checked ->
-                            onUpdateHubSettings(
-                                UpdateHubSettingsRequest(sessionSummaryInChat = checked),
-                            )
-                        },
-                    )
-                }
-
-                settings.autoTitlePerTurn?.let { autoTitle ->
-                    SettingsSection(title = stringResource(R.string.settings_section_titles)) {
-                        SwitchRow(
-                            label = stringResource(R.string.settings_auto_title_per_turn),
-                            description = stringResource(R.string.settings_auto_title_per_turn_desc),
-                            checked = autoTitle,
-                            enabled = true,
-                            onCheckedChange = { checked ->
-                                onUpdateHubSettings(
-                                    UpdateHubSettingsRequest(autoTitlePerTurn = checked),
-                                )
-                            },
-                        )
-                    }
-                }
-
-                settings.disablePeerTools?.let { disablePeerTools ->
-                    SettingsSection(title = stringResource(R.string.settings_section_peer_tools)) {
-                        SwitchRow(
-                            label = stringResource(R.string.settings_disable_peer_tools),
-                            description = stringResource(R.string.settings_disable_peer_tools_desc),
-                            checked = disablePeerTools,
-                            enabled = true,
-                            onCheckedChange = { checked ->
-                                onUpdateHubSettings(
-                                    UpdateHubSettingsRequest(disablePeerTools = checked),
-                                )
-                            },
-                        )
-                    }
-                }
-
-                if (hubSettingsSaveError != null) {
-                    Text(
-                        text = stringResource(R.string.settings_hub_save_failed, hubSettingsSaveError!!),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
-                }
-            }
-
-            // Hidden until the hub confirms a standard-capable provider — the
-            // chat mic button follows the same availability rule.
-            if (dictationState.loaded && dictationState.providers.isNotEmpty()) {
-                SettingsSection(title = stringResource(R.string.settings_section_dictation)) {
-                    SettingsRow(
-                        label = stringResource(R.string.settings_dictation_provider),
-                        value = dictationState.providers
-                            .firstOrNull { it.id == dictationState.resolvedProviderId }
-                            ?.label,
-                        onClick = { showDictationProviderDialog = true },
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        label = stringResource(R.string.settings_dictation_language),
-                        value = dictationLanguageValue(dictationState.language),
-                        onClick = { showDictationLanguageDialog = true },
-                    )
-                }
-            }
-
-            SettingsSection(title = stringResource(R.string.settings_machines)) {
-                SettingsRow(
-                    label = stringResource(R.string.settings_machines),
-                    description = stringResource(R.string.settings_machines_summary),
-                    onClick = onOpenMachines,
-                )
-            }
-
-            SettingsSection(title = stringResource(R.string.settings_section_about)) {
-                SettingsRow(
-                    label = stringResource(R.string.settings_app_version),
-                    value = BuildConfig.VERSION_NAME,
-                )
-                SettingsDivider()
-                SettingsRow(
-                    label = stringResource(R.string.settings_protocol_version),
-                    value = SUPPORTED_PROTOCOL_VERSION.toString(),
-                )
-                SettingsDivider()
-                SettingsRow(
-                    label = stringResource(R.string.settings_hub),
-                    value = hubUrl,
-                    description = when (val info = hubInfo) {
-                        is HubInfoState.Loading -> stringResource(R.string.settings_hub_checking)
-                        is HubInfoState.Loaded -> stringResource(
-                            R.string.settings_hub_health,
-                            info.health.status,
-                            info.health.protocolVersion,
-                        )
-                        is HubInfoState.Failed -> stringResource(R.string.settings_hub_unreachable)
-                    },
-                    onClick = if (hubInfo is HubInfoState.Failed) onRetryHubInfo else null,
-                )
-                SettingsDivider()
-                app.hapi.companion.ui.components.PrivacyPolicyLink()
             }
         }
-    }
 
-    if (showThemeDialog) {
-        ThemeModeDialog(
-            selected = theme.mode,
-            onSelect = { mode ->
-                showThemeDialog = false
-                onSetThemeMode(mode)
-            },
-            onDismiss = { showThemeDialog = false },
-        )
-    }
+        // The Cursor automatic retry setting: a switch while the hub reports
+        // it, otherwise a row that asks again.
+        if (cursorRetry.enabled != null || cursorRetry.error != null) {
+            SettingsSection(title = "Cursor") {
+                if (cursorRetry.enabled != null) {
+                    SettingsSwitchRow(
+                        label = stringResource(R.string.settings_cursor_retry),
+                        checked = cursorRetry.enabled,
+                        enabled = !cursorRetry.pending,
+                        onCheckedChange = onSetCursorRetry,
+                    )
+                } else {
+                    SettingsLinkRow(
+                        label = stringResource(R.string.settings_cursor_retry),
+                        value = stringResource(R.string.settings_retry),
+                        onClick = onRefreshCursorRetry,
+                    )
+                }
+                cursorRetry.error?.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        }
 
-    if (showColorThemeDialog) {
-        ColorThemeDialog(
-            selected = theme.preset,
-            onSelect = { preset ->
-                showColorThemeDialog = false
-                onSetPreset(preset)
-            },
-            onDismiss = { showColorThemeDialog = false },
-        )
-    }
+        SettingsSection(title = stringResource(R.string.settings_section_language)) {
+            // web: a two-column grid of the languages under the section's own
+            // title, with no label of its own (`hideLabel`).
+            SettingsChoiceGroup(
+                label = stringResource(R.string.settings_language),
+                showLabel = false,
+                options = AppLanguage.entries.map { choice ->
+                    SettingsChoice(value = choice, label = languageLabel(choice))
+                },
+                selected = language,
+                onSelect = { choice ->
+                    onSetLanguage(choice)
+                    // Apply immediately (B-M5a): appcompat recreates the activity
+                    // with the new locale and, thanks to autoStoreLocales in the
+                    // manifest, re-applies it on every cold start. The DataStore
+                    // write above keeps the settings row in sync.
+                    AppCompatDelegate.setApplicationLocales(
+                        LocaleListCompat.forLanguageTags(choice.localeTags),
+                    )
+                },
+            )
+        }
 
-    if (showLanguageDialog) {
-        LanguageDialog(
-            selected = language,
-            onSelect = { choice ->
-                showLanguageDialog = false
-                onSetLanguage(choice)
-                // Apply immediately (B-M5a): appcompat recreates the activity
-                // with the new locale and, thanks to autoStoreLocales in the
-                // manifest, re-applies it on every cold start. The DataStore
-                // write above keeps the settings row in sync.
-                AppCompatDelegate.setApplicationLocales(
-                    LocaleListCompat.forLanguageTags(choice.localeTags),
+        if (isOwner && hubSettings is HubSettingsState.Loaded) {
+            val settings = (hubSettings as HubSettingsState.Loaded).settings
+
+            // Web twin: settings/general.tsx — sections render only when
+            // the query has data; the fork's extra fields are absent on
+            // upstream hubs (null ⇒ hide, matching upstream web).
+            SettingsSection(title = stringResource(R.string.settings_section_summaries)) {
+                SettingsSwitchRow(
+                    label = stringResource(R.string.settings_summary_contract),
+                    description = stringResource(R.string.settings_summary_contract_desc),
+                    checked = settings.sessionSummaryContract,
+                    enabled = true,
+                    onCheckedChange = { checked ->
+                        onUpdateHubSettings(
+                            UpdateHubSettingsRequest(sessionSummaryContract = checked),
+                        )
+                    },
                 )
-            },
-            onDismiss = { showLanguageDialog = false },
-        )
+                SettingsDivider()
+                SettingsSwitchRow(
+                    label = stringResource(R.string.settings_summary_in_chat),
+                    description = stringResource(R.string.settings_summary_in_chat_desc),
+                    checked = settings.sessionSummaryInChat,
+                    enabled = true,
+                    onCheckedChange = { checked ->
+                        onUpdateHubSettings(
+                            UpdateHubSettingsRequest(sessionSummaryInChat = checked),
+                        )
+                    },
+                )
+            }
+
+            settings.autoTitlePerTurn?.let { autoTitle ->
+                SettingsSection(title = stringResource(R.string.settings_section_titles)) {
+                    SettingsSwitchRow(
+                        label = stringResource(R.string.settings_auto_title_per_turn),
+                        description = stringResource(R.string.settings_auto_title_per_turn_desc),
+                        checked = autoTitle,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            onUpdateHubSettings(
+                                UpdateHubSettingsRequest(autoTitlePerTurn = checked),
+                            )
+                        },
+                    )
+                }
+            }
+
+            settings.disablePeerTools?.let { disablePeerTools ->
+                SettingsSection(title = stringResource(R.string.settings_section_peer_tools)) {
+                    SettingsSwitchRow(
+                        label = stringResource(R.string.settings_disable_peer_tools),
+                        description = stringResource(R.string.settings_disable_peer_tools_desc),
+                        checked = disablePeerTools,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            onUpdateHubSettings(
+                                UpdateHubSettingsRequest(disablePeerTools = checked),
+                            )
+                        },
+                    )
+                }
+            }
+
+            if (hubSettingsSaveError != null) {
+                Text(
+                    text = stringResource(R.string.settings_hub_save_failed, hubSettingsSaveError!!),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+
+        // Hidden until the hub confirms a standard-capable provider — the
+        // chat mic button follows the same availability rule.
+        if (dictationState.loaded && dictationState.providers.isNotEmpty()) {
+            SettingsSection(title = stringResource(R.string.settings_section_dictation)) {
+                SettingsLinkRow(
+                    label = stringResource(R.string.settings_dictation_provider),
+                    value = dictationState.providers
+                        .firstOrNull { it.id == dictationState.resolvedProviderId }
+                        ?.label,
+                    onClick = { showDictationProviderDialog = true },
+                )
+                SettingsDivider()
+                SettingsLinkRow(
+                    label = stringResource(R.string.settings_dictation_language),
+                    value = dictationLanguageValue(dictationState.language),
+                    onClick = { showDictationLanguageDialog = true },
+                )
+            }
+        }
+
+        SettingsSection(title = stringResource(R.string.settings_machines)) {
+            SettingsLinkRow(
+                label = stringResource(R.string.settings_machines),
+                description = stringResource(R.string.settings_machines_summary),
+                onClick = onOpenMachines,
+            )
+        }
+
+        SettingsSection(title = stringResource(R.string.settings_section_about)) {
+            SettingsRow(
+                label = stringResource(R.string.settings_app_version),
+                value = BuildConfig.VERSION_NAME,
+            )
+            SettingsDivider()
+            SettingsRow(
+                label = stringResource(R.string.settings_protocol_version),
+                value = SUPPORTED_PROTOCOL_VERSION.toString(),
+            )
+            SettingsDivider()
+            // The row is a link only while the hub is unreachable (tap to retry).
+            val unreachable = hubInfo is HubInfoState.Failed
+            SettingsRow(
+                label = stringResource(R.string.settings_hub),
+                value = hubUrl,
+                description = when (val info = hubInfo) {
+                    is HubInfoState.Loading -> stringResource(R.string.settings_hub_checking)
+                    is HubInfoState.Loaded -> stringResource(
+                        R.string.settings_hub_health,
+                        info.health.status,
+                        info.health.protocolVersion,
+                    )
+                    is HubInfoState.Failed -> stringResource(R.string.settings_hub_unreachable)
+                },
+                onClick = if (unreachable) onRetryHubInfo else null,
+                trailing = if (unreachable) {
+                    { Icon(imageVector = HapiIcons.Chevron, contentDescription = null, tint = MaterialTheme.hapi.hint, modifier = Modifier.size(16.dp)) }
+                } else {
+                    null
+                },
+            )
+            SettingsDivider()
+            app.hapi.companion.ui.components.PrivacyPolicyLink()
+        }
     }
 
     if (showDictationProviderDialog) {
@@ -419,176 +386,9 @@ internal fun SettingsGeneralContent(
     }
 }
 
-// ------------------------------------------------------------- primitives --
-
-@Composable
-private fun SettingsSection(title: String, content: @Composable () -> Unit) {
-    Column {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
-        )
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column { content() }
-        }
-    }
-}
-
-@Composable
-private fun SettingsDivider() {
-    HorizontalDivider(
-        color = MaterialTheme.colorScheme.outlineVariant,
-        modifier = Modifier.padding(horizontal = 16.dp),
-    )
-}
-
-@Composable
-private fun SettingsRow(
-    label: String,
-    value: String? = null,
-    description: String? = null,
-    onClick: (() -> Unit)? = null,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = label, style = MaterialTheme.typography.bodyLarge)
-            if (description != null) {
-                Text(
-                    text = description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
-        }
-        if (value != null) {
-            Text(
-                text = value,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(start = 12.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SwitchRow(
-    label: String,
-    description: String? = null,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = label, style = MaterialTheme.typography.bodyLarge)
-            if (description != null) Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-        Spacer(modifier = Modifier.padding(start = 12.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
-    }
-}
-
 // ---------------------------------------------------------------- dialogs --
 
-/** Expressive theme picker: choice cards with fixed light/dark preview swatches. */
-@Composable
-private fun ThemeModeDialog(
-    selected: ThemeMode,
-    onSelect: (ThemeMode) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ChoiceDialog(
-        title = stringResource(R.string.settings_theme),
-        options = ThemeMode.entries.map { mode ->
-            ChoiceOption(
-                value = mode,
-                label = stringResource(themeModeLabelRes(mode)),
-                swatch = themeModeSwatch(mode),
-            )
-        },
-        selected = selected,
-        onSelect = onSelect,
-        onDismiss = onDismiss,
-        dismissLabel = stringResource(R.string.settings_cancel),
-    )
-}
-
-/** Expressive language picker: choice cards; names render in their own language. */
-@Composable
-private fun LanguageDialog(
-    selected: AppLanguage,
-    onSelect: (AppLanguage) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ChoiceDialog(
-        title = stringResource(R.string.settings_language),
-        options = AppLanguage.entries.map { language ->
-            ChoiceOption(
-                value = language,
-                label = languageLabel(language),
-            )
-        },
-        selected = selected,
-        onSelect = onSelect,
-        onDismiss = onDismiss,
-        dismissLabel = stringResource(R.string.settings_cancel),
-    )
-}
-
-/**
- * Expressive color-theme picker: each card carries the preset's light/dark
- * canvas split plus its accent strip, so the options are recognizable at a
- * glance. Proper nouns stay untranslated on every locale (web parity); only
- * the default entry localizes.
- */
-@Composable
-private fun ColorThemeDialog(
-    selected: ColorThemePreset,
-    onSelect: (ColorThemePreset) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ChoiceDialog(
-        title = stringResource(R.string.settings_color_theme),
-        options = ColorThemePreset.entries.map { preset ->
-            ChoiceOption(
-                value = preset,
-                label = stringResource(colorThemePresetLabelRes(preset)),
-                swatch = colorThemePresetSwatch(preset),
-            )
-        },
-        selected = selected,
-        onSelect = onSelect,
-        onDismiss = onDismiss,
-        dismissLabel = stringResource(R.string.settings_cancel),
-    )
-}
-
+/** Transcription provider picker — the hub's standard-capable entries only. */
 @Composable
 private fun RadioRow(label: String, selected: Boolean, onClick: () -> Unit) {
     Row(
@@ -615,7 +415,7 @@ private fun DictationProviderDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.settings_dictation_provider)) },
         text = {
@@ -630,7 +430,7 @@ private fun DictationProviderDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.settings_cancel)) }
+            HapiDialogConfirmButton(stringResource(R.string.settings_cancel), onClick = onDismiss)
         },
     )
 }
@@ -642,7 +442,7 @@ private fun DictationLanguageDialog(
     onSelect: (String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.settings_dictation_language)) },
         text = {
@@ -662,7 +462,7 @@ private fun DictationLanguageDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.settings_cancel)) }
+            HapiDialogConfirmButton(stringResource(R.string.settings_cancel), onClick = onDismiss)
         },
     )
 }

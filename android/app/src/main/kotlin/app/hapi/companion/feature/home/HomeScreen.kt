@@ -3,29 +3,30 @@ package app.hapi.companion.feature.home
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import app.hapi.companion.R
-import app.hapi.companion.feature.sessions.SessionDateRangePickerDialog
+import app.hapi.companion.feature.sessions.MarkAllReadDialog
 import app.hapi.companion.feature.sessions.SessionExportSupport
-import app.hapi.companion.feature.sessions.SessionFilterSheet
+import app.hapi.companion.feature.sessions.SessionViewMenu
 import app.hapi.companion.feature.sessions.SessionListScreen
 import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
 
-private enum class FilterDestination { Closed, Filters, Dates }
 
-/** Session list with a full-width search mode and one consolidated filter sheet. */
+/** Session list with a full-width search mode and the sort and filter menu under the header's button. */
 @Composable
 fun HomeScreen(
     viewModel: SessionListViewModel,
@@ -39,7 +40,7 @@ fun HomeScreen(
     onNewSession: (() -> Unit)? = null,
     /** Hub menu → settings scaffold (B-M4e). */
     onOpenSettings: (() -> Unit)? = null,
-    /** null ⇒ no export entry in the session actions sheet (tests / previews). */
+    /** null ⇒ no export entry in the session's menu (tests / previews). */
     sessionExport: SessionExportSupport? = null,
     /** Global connection banner state; null hides the banner (slice C-①). */
     connectionChrome: ConnectionChrome? = null,
@@ -47,9 +48,17 @@ fun HomeScreen(
     runnerSkewChrome: RunnerSkewChrome? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
+    // The web header's summary line (`MachineSummaryRow`): the machine's name
+    // and session count — the one a filter selects, or the hub's only machine.
+    val machineLine = remember(state.machineFilters, state.activeMachineFilter) {
+        val filters = state.machineFilters
+        (state.activeMachineFilter?.let { id -> filters.firstOrNull { it.id == id } } ?: filters.singleOrNull())
+            ?.let { it.label to it.sessionCount }
+    }
     var searchExpanded by rememberSaveable(activeHubUrl) { mutableStateOf(state.searchQuery.isNotEmpty()) }
-    var filterDestination by rememberSaveable(activeHubUrl) { mutableStateOf(FilterDestination.Closed) }
+    var viewMenuOpen by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
     var showSignOutConfirm by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
+    var showMarkAllReadConfirm by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -67,11 +76,36 @@ fun HomeScreen(
                     viewModel.setSearchQuery("")
                     searchExpanded = false
                 },
-                onOpenFilters = { filterDestination = FilterDestination.Filters },
+                onOpenFilters = { viewMenuOpen = true },
                 onSwitchHub = onSwitchHub,
                 onPairAnotherHub = onPairAnotherHub,
                 onOpenSettings = onOpenSettings,
                 onSignOut = { showSignOutConfirm = true },
+                onNewSession = onNewSession,
+                machine = machineLine,
+                viewMenuOpen = viewMenuOpen,
+                // A touch outside the menu, or outside the date picker it opens, closes it.
+                onViewMenuDismiss = { viewMenuOpen = false },
+                // Only while something is unread, as on the web.
+                markAllRead = if (state.unreadCount > 0) {
+                    state.unreadCount to { showMarkAllReadConfirm = true }
+                } else {
+                    null
+                },
+                viewMenu = {
+                    SessionViewMenu(
+                        state = state,
+                        onSelectSort = viewModel::setSort,
+                        onSetActiveFirst = viewModel::setActiveFirst,
+                        onSelectStatus = viewModel::setStatusFilter,
+                        onSetUnreadOnly = viewModel::setUnreadOnly,
+                        onSelectMachine = viewModel::setMachineFilter,
+                        onDateRangeChange = viewModel::setDateRange,
+                        onClearDates = viewModel::clearDateRange,
+                        onDismissRequest = { viewMenuOpen = false },
+                        onReset = viewModel::resetView,
+                    )
+                },
             )
         },
     ) { padding ->
@@ -82,57 +116,39 @@ fun HomeScreen(
                 viewModel = viewModel,
                 onOpenSession = onOpenSession,
                 modifier = Modifier.fillMaxSize(),
-                onNewSession = onNewSession,
                 sessionExport = sessionExport,
             )
         }
     }
 
-    if (filterDestination == FilterDestination.Filters) {
-        SessionFilterSheet(
-            state = state,
-            onSelectSort = viewModel::setSort,
-            onSetActiveFirst = viewModel::setActiveFirst,
-            onSelectStatus = viewModel::setStatusFilter,
-            onSetUnreadOnly = viewModel::setUnreadOnly,
-            onSelectMachine = viewModel::setMachineFilter,
-            onOpenDates = { filterDestination = FilterDestination.Dates },
-            onClearDates = viewModel::clearDateRange,
-            onReset = viewModel::clearFilters,
-            onDismiss = { filterDestination = FilterDestination.Closed },
-        )
-    }
-    if (filterDestination == FilterDestination.Dates) {
-        SessionDateRangePickerDialog(
-            current = state.dateRange,
-            activityEpochDays = state.dateActivityEpochDays,
-            onApply = { startEpochDay, endEpochDay ->
-                viewModel.setDateRange(startEpochDay, endEpochDay)
-                filterDestination = FilterDestination.Filters
+    if (showMarkAllReadConfirm) {
+        MarkAllReadDialog(
+            count = state.unreadCount,
+            onConfirm = {
+                viewModel.markAllSessionsRead()
+                showMarkAllReadConfirm = false
             },
-            onClear = { viewModel.clearDateRange() },
-            onDismiss = { filterDestination = FilterDestination.Filters },
+            onDismiss = { showMarkAllReadConfirm = false },
         )
     }
+
     if (showSignOutConfirm) {
-        AlertDialog(
+        HapiAlertDialog(
             onDismissRequest = { showSignOutConfirm = false },
             title = { Text(stringResource(R.string.home_sign_out)) },
             text = { Text(stringResource(R.string.home_sign_out_message)) },
             confirmButton = {
-                TextButton(
+                HapiDialogConfirmButton(
+                    stringResource(R.string.home_sign_out),
                     onClick = {
                         showSignOutConfirm = false
                         onSignOut()
                     },
-                ) {
-                    Text(stringResource(R.string.home_sign_out), color = MaterialTheme.colorScheme.error)
-                }
+                    variant = HapiButtonVariant.Destructive,
+                )
             },
             dismissButton = {
-                TextButton(onClick = { showSignOutConfirm = false }) {
-                    Text(stringResource(R.string.home_cancel))
-                }
+                HapiDialogDismissButton(stringResource(R.string.home_cancel), onClick = { showSignOutConfirm = false })
             },
         )
     }

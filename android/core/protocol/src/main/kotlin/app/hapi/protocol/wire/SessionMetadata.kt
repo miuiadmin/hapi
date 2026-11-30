@@ -26,6 +26,10 @@ data class SessionMetadata(
     /** `'local' | 'remote' | 'pty'`. */
     val startingMode: String? = null,
     val lifecycleState: String? = null,
+    /** Hub-owned: when a Codex session was imported (a CLI's update-metadata cannot forge or erase it). */
+    val codexImportedAt: Long? = null,
+    /** The last model error the agent hit: the chat shows its banner, the list row its amber mark. */
+    val lastModelError: LastModelError? = null,
     val worktree: WorktreeMetadata? = null,
     val capabilities: SessionCapabilities? = null,
     /** Loopback MCP URL when the session's CLI happy server is running. */

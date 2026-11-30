@@ -4,38 +4,31 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,13 +37,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -58,11 +52,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.HomeConnectionStatus
+import app.hapi.companion.ui.components.HapiDropdownMenu
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiMenuItem
+import app.hapi.companion.ui.components.HapiMenuHeading
+import app.hapi.companion.ui.components.HapiMenuSeparator
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HomeTopBar(
     activeHubUrl: String,
@@ -80,6 +82,23 @@ internal fun HomeTopBar(
     onPairAnotherHub: () -> Unit,
     onOpenSettings: (() -> Unit)?,
     onSignOut: () -> Unit,
+    /** Starts a session from the header, as the web's `+` does; null hides it. */
+    onNewSession: (() -> Unit)? = null,
+    /** The web header's summary line: machine name and its session count; null hides it. */
+    machine: Pair<String, Int>? = null,
+    /**
+     * The sort and filter menu (the web's `SessionListViewMenu`), drawn under
+     * the button while [viewMenuOpen]. Null keeps the button only calling
+     * [onOpenFilters].
+     */
+    viewMenu: (@Composable () -> Unit)? = null,
+    viewMenuOpen: Boolean = false,
+    onViewMenuDismiss: (() -> Unit)? = null,
+    /**
+     * The web's last header button, "Mark all as read (n)", which it shows
+     * only while something is unread: the count and what the button does.
+     */
+    markAllRead: Pair<Int, () -> Unit>? = null,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -97,64 +116,182 @@ internal fun HomeTopBar(
     }
 
     Crossfade(targetState = searchExpanded, animationSpec = tween(150), label = "home-search") { searching ->
-        CenterAlignedTopAppBar(
-            title = {
-                if (searching) {
-                    HomeSearchField(searchQuery, onSearchQueryChange, hideKeyboard, closeSearch)
-                } else {
-                    // The subtitle shares the bar, so a reconnect never
-                    // shifts the list (iOS 26 navigation-subtitle parity).
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            stringResource(R.string.sessions_section_sessions),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        connectionStatus?.let { status ->
-                            Text(
-                                stringResource(
-                                    when (status) {
-                                        HomeConnectionStatus.Connecting -> R.string.sessions_status_connecting
-                                        HomeConnectionStatus.Reconnecting -> R.string.sessions_status_reconnecting
-                                        HomeConnectionStatus.Paused -> R.string.sessions_status_paused
-                                    },
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                modifier = Modifier.testTag("home-connection-status"),
+        if (searching) {
+            HomeSearchField(searchQuery, onSearchQueryChange, hideKeyboard, closeSearch)
+        } else {
+            // The web header (`SessionList.tsx`): a row of glyph buttons — search
+            // at 40px, then sort & filter, new session and the overflow menu at
+            // 36/32px — over a line naming the machine and counting its sessions.
+            // No page title and no floating button.
+            Column(Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        // web: 16px before the first glyph, 8px after the last.
+                        .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    HeaderGlyph(
+                        onClick = onOpenSearch,
+                        size = 40.dp,
+                        glyph = {
+                            // web `SearchIcon`: a 20px stroked magnifier.
+                            Icon(
+                                HapiIcons.Search,
+                                contentDescription = stringResource(R.string.sessions_search_open),
+                                modifier = Modifier.size(20.dp),
                             )
-                        }
-                    }
-                }
-            },
-            navigationIcon = {
-                if (!searching) {
-                    // Match the two action widths so a truncated title stays centered.
-                    Box(Modifier.width(96.dp)) {
-                        HubMenu(activeHubUrl, pairedHubs, onSwitchHub, onPairAnotherHub, onOpenSettings, onSignOut)
-                    }
-                }
-            },
-            actions = {
-                if (!searching) {
-                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.Search, stringResource(R.string.sessions_search_open))
-                    }
+                        },
+                    )
                     val filterState = stringResource(
                         if (hasActiveFilters) R.string.sessions_filters_active else R.string.sessions_filter_all,
                     )
-                    IconButton(
-                        onClick = onOpenFilters,
-                        modifier = Modifier.size(48.dp).semantics { stateDescription = filterState },
-                    ) {
-                        BadgedBox(badge = { if (hasActiveFilters) Badge() }) {
-                            Icon(painterResource(R.drawable.ic_filter_list), stringResource(R.string.sessions_filters))
+                    val filterButton: @Composable () -> Unit = {
+                        // Web's trigger: the link color, and a 6px dot of it 4px in
+                        // from the top-right corner, while any choice differs from its default.
+                        val link = MaterialTheme.hapiTokens.link
+                        HeaderGlyph(
+                            onClick = onOpenFilters,
+                            size = 36.dp,
+                            tint = if (hasActiveFilters) link else MaterialTheme.hapi.hint,
+                            dot = hasActiveFilters,
+                            modifier = Modifier.testTag("home-filter-button").semantics { stateDescription = filterState },
+                            glyph = {
+                                // web `SortFilterIcon`: three lines and an arrow.
+                                Icon(
+                                    HapiIcons.SortFilter,
+                                    contentDescription = stringResource(R.string.sessions_filters),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
+                        )
+                    }
+                    if (viewMenu == null) {
+                        filterButton()
+                    } else {
+                        Box {
+                            filterButton()
+                            // Opened 4px under the button (`mt-1`), centered on it.
+                            HapiDropdownMenu(expanded = viewMenuOpen, onDismissRequest = { onViewMenuDismiss?.invoke() }) { viewMenu() }
                         }
                     }
+                    onNewSession?.let { open ->
+                        HeaderGlyph(
+                            onClick = open,
+                            size = 36.dp,
+                            // web: `text-[var(--app-link)]`.
+                            tint = MaterialTheme.hapiTokens.link,
+                            glyph = {
+                                Icon(
+                                    HapiIcons.Plus,
+                                    contentDescription = stringResource(R.string.new_session_fab),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
+                        )
+                    }
+                    HubMenu(activeHubUrl, pairedHubs, onSwitchHub, onPairAnotherHub, onOpenSettings, onSignOut)
+                    // web: `h-9 w-9` in the hint color, its 20px `MarkAllReadIcon`.
+                    markAllRead?.let { (unread, mark) ->
+                        HeaderGlyph(
+                            onClick = mark,
+                            size = 36.dp,
+                            modifier = Modifier.testTag("home-mark-all-button"),
+                            glyph = {
+                                Icon(
+                                    HapiIcons.MarkAllRead,
+                                    contentDescription = stringResource(R.string.sessions_mark_all_read, unread),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
+                        )
+                    }
                 }
-            },
-        )
+                when {
+                    // A reconnect never shifts the list: the status takes the
+                    // summary line's place while it shows.
+                    connectionStatus != null -> Text(
+                        stringResource(
+                            when (connectionStatus) {
+                                HomeConnectionStatus.Connecting -> R.string.sessions_status_connecting
+                                HomeConnectionStatus.Reconnecting -> R.string.sessions_status_reconnecting
+                                HomeConnectionStatus.Paused -> R.string.sessions_status_paused
+                            },
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                            .testTag("home-connection-status"),
+                    )
+                    // The web's `MachineSummaryRow`: the machine's name, then `(n)`.
+                    machine != null -> Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            machine.first,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Text(
+                            "(${machine.second})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.hapi.hint,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One header glyph button: a [size]-wide circle with the glyph centered in
+ * [tint] (the hint color, like most of the web's toolbar glyphs), Material's
+ * minimum touch target still applied. [dot] is the web's marker for a control
+ * whose choice differs from its default: a 6px dot of the link color, 4px in
+ * from the top-right corner, with the glyph in the link color too.
+ */
+@Composable
+private fun HeaderGlyph(
+    onClick: () -> Unit,
+    size: Dp,
+    glyph: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    tint: Color = MaterialTheme.hapi.hint,
+    dot: Boolean = false,
+) {
+    // The caller's semantics (a state description, say) belong to the clickable
+    // node itself, which merges the glyph's description.
+    Box(Modifier.size(size)) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .then(modifier)
+                .clip(CircleShape)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            CompositionLocalProvider(LocalContentColor provides tint) { glyph() }
+        }
+        if (dot) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    // After the padding: the tagged box is the dot itself, 6px.
+                    .testTag("hapi-header-dot")
+                    .size(6.dp)
+                    .background(MaterialTheme.hapiTokens.link, CircleShape),
+            )
+        }
     }
 }
 
@@ -171,10 +308,10 @@ private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSe
 
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(
-            Icons.Default.Search,
+            HapiIcons.Search,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 4.dp, end = 12.dp),
+            modifier = Modifier.padding(start = 4.dp, end = 12.dp).size(20.dp),
         )
         BasicTextField(
             value = query,
@@ -202,7 +339,8 @@ private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSe
             },
         )
         IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Default.Close, stringResource(R.string.sessions_search_close))
+            // web `XIcon`, 20px.
+            Icon(HapiIcons.X, stringResource(R.string.sessions_search_close), modifier = Modifier.size(20.dp))
         }
     }
 }
@@ -218,23 +356,26 @@ private fun HubMenu(
 ) {
     var menuOpen by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
     Box {
-        IconButton(
+        // The web's last header button: a gear, 20px in a 32px button.
+        HeaderGlyph(
             onClick = { menuOpen = true },
-            modifier = Modifier.size(48.dp).semantics { stateDescription = activeHubUrl },
-        ) {
-            Icon(painterResource(R.drawable.ic_hubs), stringResource(R.string.home_hub_menu))
-        }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-            Text(
-                stringResource(R.string.home_switch_hub),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
+            size = 32.dp,
+            modifier = Modifier.testTag("home-hub-button").semantics { stateDescription = activeHubUrl },
+            glyph = {
+                Icon(
+                    HapiIcons.Settings,
+                    contentDescription = stringResource(R.string.home_hub_menu),
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+        )
+        HapiDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            HapiMenuHeading(stringResource(R.string.home_switch_hub))
             pairedHubs.forEach { hub ->
-                DropdownMenuItem(
-                    text = { Text(Uri.parse(hub).authority ?: hub, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                    trailingIcon = { if (hub == activeHubUrl) Icon(Icons.Default.Check, contentDescription = null) },
+                HapiMenuItem(
+                    // One line, like every row of the web's menus; a long address is cut with an ellipsis.
+                    text = { Text(Uri.parse(hub).authority ?: hub, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    checked = hub == activeHubUrl,
                     modifier = Modifier.semantics { selected = hub == activeHubUrl },
                     onClick = {
                         menuOpen = false
@@ -242,21 +383,22 @@ private fun HubMenu(
                     },
                 )
             }
-            DropdownMenuItem(
+            HapiMenuItem(
                 text = { Text(stringResource(R.string.home_pair_another)) },
-                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
+                leadingIcon = { Icon(HapiIcons.Plus, contentDescription = null) },
                 onClick = { menuOpen = false; onPairAnotherHub() },
             )
-            HorizontalDivider()
+            HapiMenuSeparator()
             if (onOpenSettings != null) {
-                DropdownMenuItem(
+                HapiMenuItem(
                     text = { Text(stringResource(R.string.home_settings)) },
-                    leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                    leadingIcon = { Icon(HapiIcons.Settings, contentDescription = null) },
                     onClick = { menuOpen = false; onOpenSettings() },
                 )
             }
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.home_sign_out), color = MaterialTheme.colorScheme.error) },
+            HapiMenuItem(
+                text = { Text(stringResource(R.string.home_sign_out)) },
+                destructive = true,
                 onClick = { menuOpen = false; onSignOut() },
             )
         }

@@ -18,14 +18,12 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +35,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FolderGlyph
+import app.hapi.companion.ui.components.HapiMenuItem
+import app.hapi.companion.ui.components.HapiBottomSheet
+
+
 
 /** Reusable presentation for [RemoteDirectoryBrowserController]. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -51,7 +53,7 @@ fun RemoteDirectoryBrowserSheet(
     onIncludeHiddenChange: (Boolean) -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    HapiBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -120,7 +122,7 @@ fun RemoteDirectoryBrowserSheet(
                     state.entries.forEachIndexed { index, entry ->
                         if (index > 0) HorizontalDivider()
                         val gitRepo = entry.isGitRepo == true
-                        DropdownMenuItem(
+                        HapiMenuItem(
                             text = { Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             onClick = { onNavigateEntry(entry.name) },
                             // Web `WorkspaceBrowser` row: a git-repo directory

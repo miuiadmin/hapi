@@ -134,6 +134,8 @@ data class RequestUserInputQuestion(
     val prefill: String?,
     val inputType: String? = null,
     val isOther: Boolean = false,
+    /** The question's own header when the request carries one ("Choice"); Codex's usually do not. */
+    val header: String? = null,
 ) {
     val answerOptions: List<AskOption>
         get() = if (isOther && options.isNotEmpty()) {
@@ -228,6 +230,7 @@ fun parseRequestUserInputQuestions(input: JsonElement?): List<RequestUserInputQu
             prefill = obj["prefill"].stringOrNull,
             inputType = obj["inputType"].stringOrNull?.takeIf { it == "editor" },
             isOther = obj["isOther"].boolOrNull == true,
+            header = obj["header"].stringOrNull?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
     return questions

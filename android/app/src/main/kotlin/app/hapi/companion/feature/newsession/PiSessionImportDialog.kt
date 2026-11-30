@@ -13,14 +13,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,6 +37,10 @@ import app.hapi.companion.R
 import app.hapi.protocol.wire.PiLocalSessionSummary
 import java.text.DateFormat
 import java.util.Date
+import app.hapi.companion.ui.components.HapiMenuItem
+import app.hapi.companion.ui.components.HapiBottomSheet
+
+
 
 /**
  * Pi session-import sheet — Android presentation of the web
@@ -66,7 +68,7 @@ fun PiSessionImportDialog(
     val busy = state.importing || state.loading
     val dateFormat = remember { DateFormat.getDateTimeInstance() }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    HapiBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -246,7 +248,7 @@ private fun DirectoryFilterDropdown(
             expanded = expanded && enabled,
             onDismissRequest = { expanded = false },
         ) {
-            DropdownMenuItem(
+            HapiMenuItem(
                 text = { Text(allLabel) },
                 onClick = {
                     expanded = false
@@ -254,7 +256,7 @@ private fun DirectoryFilterDropdown(
                 },
             )
             options.forEach { option ->
-                DropdownMenuItem(
+                HapiMenuItem(
                     text = { Text(option, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     onClick = {
                         expanded = false

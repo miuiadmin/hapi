@@ -1,31 +1,24 @@
 package app.hapi.companion.feature.chat
 
 import android.text.format.DateFormat
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextCopyIcon
 import app.hapi.companion.ui.components.rememberFullTextCopy
@@ -36,75 +29,115 @@ import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Date
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.feature.chat.share.ShareTurnEntry
+import app.hapi.companion.ui.components.HapiIcons
+
 
 /**
- * The row closing one agent response (web `MessageActions`, start-aligned):
- * copy, details and time. Glyphs sit in 28dp circles whose 16dp artwork
- * lines up with the prose's leading edge; Compose extends their touch
- * bounds to the 48dp minimum without padding the transcript.
+ * The row under a message (web `MessageActions`): 20px tall, 4px between its
+ * items, each a 20px button with a 14px glyph in the hint color. An agent
+ * response's row reads copy, the fork options, share-a-turn, details, time; a
+ * user message's runs the other way (web `align="end"`): the time, share,
+ * the fork options, copy. An item with nothing to show is left out.
  */
+@Composable
+internal fun MessageActionsRow(
+    modifier: Modifier = Modifier,
+    alignEnd: Boolean = false,
+    copyText: String? = null,
+    history: (@Composable () -> Unit)? = null,
+    share: (() -> Unit)? = null,
+    info: (() -> Unit)? = null,
+    timestamp: String? = null,
+) {
+    val copy = copyText?.takeIf { it.isNotBlank() }?.let { rememberFullTextCopy(it, revertAfterMs = 1_500) }
+    val detailsLabel = stringResource(R.string.chat_message_details)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        // web: `mt-1` over a 20px row.
+        modifier = modifier
+            .padding(top = 4.dp)
+            .height(20.dp)
+            .testTag("chat-response-actions"),
+    ) {
+        val copyButton: @Composable () -> Unit = {
+            copy?.let { state ->
+                MessageActionButton(
+                    onClick = state.invoke,
+                    tag = "chat-message-copy",
+                    description = state.label,
+                    enabled = !state.busy,
+                ) {
+                    // web `CopyIcon`, then a green `CheckIcon` once copied.
+                    FullTextCopyIcon(state, 14.dp, contentDescription = null)
+                }
+            }
+        }
+        val shareButton: @Composable () -> Unit = {
+            share?.let { ShareTurnEntry(onClick = it) }
+        }
+        val historyActions: @Composable () -> Unit = {
+            history?.invoke()
+        }
+        val infoButton: @Composable () -> Unit = {
+            info?.let { onClick ->
+                MessageActionButton(onClick = onClick, tag = "chat-message-info", description = detailsLabel) {
+                    // web `InfoIcon`, 14px.
+                    Icon(HapiIcons.Info, contentDescription = null, tint = MaterialTheme.hapi.hint, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+        val time: @Composable () -> Unit = {
+            if (timestamp != null) {
+                // web: the time is 10px in the hint color, 4px further in (`ml-1`).
+                Text(
+                    text = timestamp,
+                    style = HapiTypography.caption.copy(fontSize = 10.sp, lineHeight = 10.sp, fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier
+                        .padding(start = 4.dp)
+                        .testTag("chat-message-time"),
+                )
+            }
+        }
+        if (alignEnd) {
+            // A user message's row is the mirror image (web `align="end"`):
+            // the time, share, the fork options, copy last.
+            time()
+            shareButton()
+            historyActions()
+            copyButton()
+        } else {
+            // An agent response's: copy, the fork options, share, details, the time.
+            copyButton()
+            historyActions()
+            shareButton()
+            infoButton()
+            time()
+        }
+    }
+}
+
+/** An agent response's row: its footer's copy, details and time, with [history] and [share] between. */
 @Composable
 internal fun ResponseActions(
     footer: ResponseFooter,
     onShowDetails: (VisibleChatBlock) -> Unit,
     modifier: Modifier = Modifier,
+    history: (@Composable () -> Unit)? = null,
+    share: (() -> Unit)? = null,
 ) {
-    val copy = footer.copyText?.let { rememberFullTextCopy(it, revertAfterMs = 1_500) }
-    val details = footer.detailsBlock
-    val leadsWithGlyph = copy != null || details != null
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier
-            .padding(top = if (leadsWithGlyph) 2.dp else 6.dp)
-            .offset(x = if (leadsWithGlyph) (-6).dp else 0.dp)
-            .testTag("chat-response-actions"),
-    ) {
-        if (copy != null) {
-            ResponseActionGlyph(onClick = copy.invoke, enabled = !copy.busy, tag = "chat-message-copy") {
-                val label = when {
-                    copy.export -> copy.label
-                    copy.copied -> stringResource(R.string.code_copied)
-                    else -> stringResource(R.string.code_copy)
-                }
-                FullTextCopyIcon(copy, 16.dp, contentDescription = label)
-            }
-        }
-        if (details != null) {
-            ResponseActionGlyph(onClick = { onShowDetails(details) }, tag = "chat-message-info") {
-                Icon(
-                    painterResource(R.drawable.ic_sym_info),
-                    contentDescription = stringResource(R.string.chat_message_details),
-                    tint = MaterialTheme.hapi.textSecondary,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-        Text(
-            text = rememberMessageTimestamp(footer.timestamp),
-            style = HapiTypography.caption.copy(fontFeatureSettings = "tnum"),
-            color = MaterialTheme.hapi.hint,
-            modifier = Modifier
-                .padding(start = if (leadsWithGlyph) 4.dp else 0.dp)
-                .testTag("chat-message-time"),
-        )
-    }
-}
-
-@Composable
-private fun ResponseActionGlyph(
-    onClick: () -> Unit,
-    tag: String,
-    enabled: Boolean = true,
-    content: @Composable () -> Unit,
-) {
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .size(28.dp)
-            .clip(CircleShape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .testTag(tag),
-    ) { content() }
+    MessageActionsRow(
+        modifier = modifier,
+        copyText = footer.copyText,
+        history = history,
+        share = share,
+        info = footer.detailsBlock?.let { details -> { onShowDetails(details) } },
+        timestamp = rememberMessageTimestamp(footer.timestamp),
+    )
 }
 
 /** Which date fields a message timestamp shows (web `formatMessageTimestamp`). */
@@ -131,7 +164,7 @@ internal fun messageTimestampSkeleton(epochMs: Long, nowMs: Long, zone: ZoneId):
 
 /** Locale-ordered, always 24-hour (web uses `hourCycle: 'h23'`). */
 @Composable
-private fun rememberMessageTimestamp(epochMs: Long): String {
+internal fun rememberMessageTimestamp(epochMs: Long): String {
     val locale = LocalConfiguration.current.locales[0]
     val skeleton = messageTimestampSkeleton(epochMs, System.currentTimeMillis(), ZoneId.systemDefault())
     return remember(epochMs, locale, skeleton) {
@@ -148,7 +181,7 @@ internal fun MessageMetadataDialog(
     labels: List<String>,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.chat_message_details)) },
         text = {
@@ -162,11 +195,8 @@ internal fun MessageMetadataDialog(
                 }
             }
         },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.chat_message_details_close))
-            }
+        confirmButton = {
+            HapiDialogDismissButton(stringResource(R.string.chat_message_details_close), onClick = onDismiss)
         },
     )
 }

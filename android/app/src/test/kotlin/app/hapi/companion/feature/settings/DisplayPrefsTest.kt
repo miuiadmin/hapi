@@ -27,10 +27,11 @@ class DisplayPrefsTest {
         assertEquals(SessionListStatusMode.STANDARD, settings.sessionListStatusMode)
         assertEquals(AppFontScale.M, settings.fontScale)
 
-        // Web `hapi-session-header-metadata`: seven on, createdAt/updatedAt off.
+        // Web `hapi-session-header-metadata`: eight on, createdAt/updatedAt off.
         val meta = settings.headerMetadata
         assertTrue(meta.showLabels)
         assertTrue(meta.agent)
+        assertTrue(meta.project)
         assertTrue(meta.machine)
         assertTrue(meta.lastActive)
         assertTrue(meta.model)
