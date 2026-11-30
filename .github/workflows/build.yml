@@ -189,7 +189,7 @@ jobs:
         run: |
           set -euo pipefail
           apk="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f)"
-          aapt2="$(find "$ANDROID_HOME/build-tools -name aapt2 -type f | sort -V | tail -1)"
+          aapt2="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -1)"
           test -n "$aapt2"
           got="$("$aapt2" dump badging "$apk" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")"
           echo "versionCode in the APK: $got; commits reachable from HEAD: $(git -C .. rev-list --count HEAD)"
