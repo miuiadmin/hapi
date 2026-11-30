@@ -1046,6 +1046,7 @@ export default {
   'pendingPanel.tabLabelNext': 'Отложено: {count}, следующее {when}',
   'pendingPanel.next': 'Следующее {when}',
   'pendingPanel.scheduled': 'Запланированные отправки',
+  'pendingPanel.waiting': 'В очереди',
   'pendingPanel.attention': 'Задача требует внимания',
 
   // Блокнот (рабочее пространство сессии)

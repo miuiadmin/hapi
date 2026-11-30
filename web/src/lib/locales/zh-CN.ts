@@ -1196,6 +1196,7 @@ export default {
   'pendingPanel.tabLabelNext': '待处理：{count} 项，下一个 {when}',
   'pendingPanel.next': '下一个 {when}',
   'pendingPanel.scheduled': '定时发送',
+  'pendingPanel.waiting': '排队中',
   'pendingPanel.attention': '有任务需要你看一下',
 
   // Fork / rewind preview, fed by the hub fork-preview endpoint

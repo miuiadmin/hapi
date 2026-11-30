@@ -2990,13 +2990,9 @@ export const HappyThread = memo(function HappyThread(props: {
     //
     // It runs with the tail-following above because a waiting row nearly always arrives with a new
     // window, which is what this effect is keyed on; the last row not being a new arrival costs
-    // one attribute read. A new arrival is the last of the waiting rows, so the last row is the one
-    // looked at. The rows drawn before it do not arrive, whatever moves them: they only change
-    // place as the ones ahead of them are taken.
-    //
-    // The one other way a waiting row arrives is with no new window at all — a message typed while
-    // another is still on its way — so the row itself reports that it was drawn (`pendingRowShown`),
-    // which plays it first; this effect finds it played.
+    // one attribute read. The one other way a waiting row arrives is the agent turning free while
+    // a message waits in the pending panel (placeWaitingMessages): that changes no window, so the row
+    // itself reports that it was drawn (`pendingRowShown`).
     useLayoutEffect(() => {
         const list = messageListRef.current
         const row = list?.lastElementChild
@@ -3015,11 +3011,7 @@ export const HappyThread = memo(function HappyThread(props: {
     /**
      * A waiting row has just been drawn in the thread: the tail follows it and, if it is a new
      * arrival, it rises. The same as the two effects above do for a new window, run from the row so
-     * that it also happens when no window came with it.
-     *
-     * Only the last of the waiting rows rises. A new arrival is always that one, and a row that is
-     * not the last is drawn as it was — it moved up as the one ahead of it was taken — so there is
-     * nothing for it to rise out of. It counts as played all the same: nothing plays it later.
+     * that it also happens when only the agent's being free has changed.
      */
     const pendingRowShown = useCallback((row: HTMLElement) => {
         const viewport = viewportRef.current
@@ -3037,7 +3029,6 @@ export const HappyThread = memo(function HappyThread(props: {
         const list = messageListRef.current
         if (!list || row.dataset.hapiLocalSend !== 'true' || arrivalsPlayed.current.has(row)) return
         arrivalsPlayed.current.add(row)
-        if (row !== list.lastElementChild) return
         playUserBubbleEntrance({
             list,
             row,
@@ -3279,7 +3270,6 @@ export const HappyThread = memo(function HappyThread(props: {
                                 <PendingUserMessages
                                     sessionId={props.sessionId}
                                     agentBusy={props.session.thinking}
-                                    turnStartedAt={props.session.activeTurnStartedAt ?? null}
                                     onRowShown={pendingRowShown}
                                 />
                             </div>

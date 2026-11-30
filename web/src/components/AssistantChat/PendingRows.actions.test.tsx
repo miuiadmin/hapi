@@ -14,6 +14,7 @@ import { sortQueuedMessages } from '@/lib/pending-messages'
 import { formatScheduledTime } from '@/lib/scheduledTime'
 import { clearQueuedEditRecovery, getQueuedEditRecovery } from '@/lib/queued-edit-recovery'
 import { isSendAborted, resetAbortedSends } from '@/lib/abortedSends'
+import { resetWaitingPlacement } from '@/lib/pending-messages'
 import { PendingPanelHost } from './PendingPanel'
 import { QueuedMessageActionsProvider } from './queuedMessageActions'
 import { PendingUserMessages } from './PendingUserMessages'
@@ -121,8 +122,9 @@ type RowOptions = {
     agentBusy?: boolean
 }
 
-/** Both places a queued row lives, sharing the actions the session gives them: the thread, for every
- *  message waiting for the agent, and the pending panel, open, for the ones scheduled for later. */
+/** Both places a queued row lives, sharing the actions the session gives them: the thread, for the one
+ *  message on its way while the agent is free, and the pending panel, open, for the others and for the
+ *  ones scheduled for later. */
 function Rows(props: RowOptions) {
     return (
         <QueuedMessageActionsProvider
@@ -137,7 +139,7 @@ function Rows(props: RowOptions) {
             compactionPendingMessageIds={props.compactionPendingMessageIds}
             onCancelSending={props.onCancelSending}
         >
-            <PendingPanelHost api={null} sessionId="session-1" open onOpenChange={() => {}} />
+            <PendingPanelHost api={null} sessionId="session-1" agentBusy={props.agentBusy ?? false} open onOpenChange={() => {}} />
             <PendingUserMessages sessionId="session-1" agentBusy={props.agentBusy ?? false} />
         </QueuedMessageActionsProvider>
     )
@@ -212,6 +214,8 @@ beforeEach(() => {
     mocks.messageWindowState = { messages: [] }
     clearQueuedEditRecovery('session-1')
     resetAbortedSends()
+    // Which rows the thread has shown is remembered per session for as long as the page lives.
+    resetWaitingPlacement()
     mocks.mutateAsync.mockImplementation(() => new Promise<DeferredCancelResult>((resolve, reject) => {
         mocks.resolveCancel = resolve
         mocks.rejectCancel = reject
@@ -316,33 +320,33 @@ describe('the pending panel, open', () => {
         }
     }
 
-    it('holds nothing while nothing is scheduled for later, be one message waiting or several', () => {
+    it('holds the messages waiting behind the first, which alone is in the thread while the agent is free', () => {
         renderPanel([sent('server-a', 1_000, 'first'), sent('server-b', 2_000, 'second'), sent('server-c', 3_000, 'third')])
-        // Every message waiting for the agent is in the thread, in line. None of them is the panel's, which
-        // has nothing to show and so is not drawn at all.
-        expect(threadRows().map((row) => row.textContent)).toEqual([
-            expect.stringContaining('first'),
+        // The first is on its way into the agent: the thread's. The others wait their turn in the panel.
+        expect(threadRows().map((row) => row.textContent)).toEqual([expect.stringContaining('first')])
+        expect(screen.getByRole('dialog', { name: 'pendingPanel.title' })).toBeTruthy()
+        expect(screen.getByRole('heading', { name: 'pendingPanel.waiting' })).toBeTruthy()
+        expect(panelRows().map((row) => row.textContent)).toEqual([
             expect.stringContaining('second'),
             expect.stringContaining('third'),
         ])
-        expect(screen.queryByRole('dialog')).toBeNull()
-        expect(panelRows()).toHaveLength(0)
     })
 
-    it('holds nothing for the waiting messages while the agent is working either: the thread has them all the same', () => {
+    it('holds all of them while the agent is working, and hands the first to the thread once it is free', () => {
         const view = renderPanel([sent('server-a', 1_000, 'first'), sent('server-b', 2_000, 'second')], { agentBusy: true })
-        expect(threadRows().map((row) => row.textContent)).toEqual([
+        // Sent while the agent is working: none is on its way into anything until the turn ends.
+        expect(threadRows()).toHaveLength(0)
+        expect(panelRows().map((row) => row.textContent)).toEqual([
             expect.stringContaining('first'),
             expect.stringContaining('second'),
         ])
-        expect(screen.queryByRole('dialog')).toBeNull()
-        // The agent free again changes what they say, not where they are.
+        // The agent free again: the first is on its way, and the second waits behind it.
         view.agent(false)
-        expect(threadRows()).toHaveLength(2)
-        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(threadRows().map((row) => row.textContent)).toEqual([expect.stringContaining('first')])
+        expect(panelRows().map((row) => row.textContent)).toEqual([expect.stringContaining('second')])
     })
 
-    it('lists what is scheduled for later, in fire order, and only that', () => {
+    it('lists what is scheduled for later, in fire order, under their own heading, after the messages waiting', () => {
         const later = Date.now() + 60 * 60_000
         const sooner = Date.now() + 30 * 60_000
         renderPanel([
@@ -351,13 +355,12 @@ describe('the pending panel, open', () => {
             makeQueuedMessage(later, 'server-later', { createdAt: 500, content: text('later'), localId: 'local-server-later' }),
             makeQueuedMessage(sooner, 'server-sooner', { createdAt: 400, content: text('sooner'), localId: 'local-server-sooner' }),
         ])
-        expect(threadRows().map((row) => row.textContent)).toEqual([
-            expect.stringContaining('first'),
-            expect.stringContaining('third'),
-        ])
+        expect(threadRows().map((row) => row.textContent)).toEqual([expect.stringContaining('first')])
         expect(screen.getByRole('dialog', { name: 'pendingPanel.title' })).toBeTruthy()
+        expect(screen.getByRole('heading', { name: 'pendingPanel.waiting' })).toBeTruthy()
         expect(screen.getByRole('heading', { name: 'pendingPanel.scheduled' })).toBeTruthy()
         expect(panelRows().map((row) => row.textContent)).toEqual([
+            expect.stringContaining('third'),
             expect.stringContaining('sooner'),
             expect.stringContaining('later'),
         ])

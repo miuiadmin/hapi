@@ -40,71 +40,26 @@ export function usePendingMessageRow(
 export type UserSendPhase = 'failed' | 'sending' | 'waiting'
 
 /**
- * How long a message the hub holds is given to be on its way into the agent.
- *
- * The hub reports a session as thinking from the moment a prompt is queued on it (`markMessageQueued`),
- * so a message sent while the agent was free makes the session look busy the instant its request
- * arrives, and the CLI takes it within a second or two. One the hub has held for longer than this,
- * with the agent still working, is waiting for the turn to end.
- */
-export const HUB_HOLD_GRACE_MS = 5_000
-
-/**
  * What the user needs to know about a row the agent does not have yet.
  *
  * A row is `sending` while its POST is on the wire, and still `sending` once the hub has it: until
- * the agent takes it, "sending" is the honest word. It is `waiting` while the agent is working on
- * a turn that was already under way when the hub took it: then it does wait for that turn to end.
+ * the agent takes it, "sending" is the honest word. It is `waiting` only while the agent is working
+ * on a turn that was already under way when the hub took it: useSendMessage marks such a row
+ * `queued`, and then it does wait for that turn to end.
  *
- * The agent's being busy alone does not make a row wait: nothing is ahead of a message sent while
- * the agent was free, and to call it queued would be to say it waits when it does not.
- *
- * Whether the turn was under way is read two ways. A row the page has its own word on — its status,
- * set as its request was answered (`useSendMessage`) or as it was retried — goes by that: `queued`
- * waits, anything else is on its way. A row with no word of the page's own is judged by the hub's
- * times: that is a row loaded with the conversation (after a reload), or served again by a tail
- * sync, which carries no status (the hub stores none). It waits when the turn the agent is on began
- * before the hub took it, or when the hub has held it for longer than `HUB_HOLD_GRACE_MS`; a turn
- * that began with the message itself is not older than it. The page reads such a row again when
- * that time is up (PendingUserMessages).
- *
- * A row behind another waiting one waits all the same, whatever its own request is doing: it is not
- * going anywhere until the ones ahead of it are taken.
+ * The agent's being busy alone does not make a row wait. The hub reports a session as thinking
+ * from the moment a prompt is queued on it (`markMessageQueued`), so a message sent while the
+ * agent was free makes the session look busy the instant its request arrives. Nothing is ahead of
+ * that message: to call it queued there would be to say it waits when it does not.
  */
-export function getUserSendPhase(
-    row: DecryptedMessage,
-    agentBusy: boolean,
-    position = 1,
-    turnStartedAt: number | null = null,
-    now: number = Date.now(),
-): UserSendPhase {
+export function getUserSendPhase(row: DecryptedMessage, agentBusy: boolean): UserSendPhase {
     if (row.status === 'failed') return 'failed'
-    if (position > 1) return 'waiting'
-    if (!agentBusy) return 'sending'
-    if (row.status === 'queued') return 'waiting'
-    // The page's own word on its own send: its request is out, or the agent was free to take it.
-    if (row.status != null) return 'sending'
-    // Still on this device only: its own request is what is out, and nothing is ahead of it.
-    if (row.seq == null) return 'sending'
-    // The hub has it, and the page has no word of its own: the hub's times say.
-    if (turnStartedAt !== null && (row.createdAt ?? 0) > turnStartedAt) return 'waiting'
-    return now - (row.createdAt ?? 0) > HUB_HOLD_GRACE_MS ? 'waiting' : 'sending'
+    if (row.status !== 'queued' || !agentBusy) return 'sending'
+    return 'waiting'
 }
 
-/**
- * The sentence under the text of a row the agent does not have yet.
- *
- * `position` is where the row stands in the line of those waiting for the agent. The first keeps
- * the words of a message on its way; the others say where they stand.
- */
-export function getUserSendStatusKey(
-    row: DecryptedMessage,
-    actions: QueuedRowActions,
-    agentBusy: boolean,
-    position = 1,
-    turnStartedAt: number | null = null,
-    now: number = Date.now(),
-): string {
+/** The sentence under the text of a row the agent does not have yet. */
+export function getUserSendStatusKey(row: DecryptedMessage, actions: QueuedRowActions, agentBusy: boolean): string {
     if (row.status === 'failed') return 'queuedMessages.failed'
     if (row.status !== 'sending') {
         // The hub has it. What is still unsettled about its delivery comes before where it waits.
@@ -113,10 +68,7 @@ export function getUserSendStatusKey(
         if (actions.needsResolution) return 'queuedMessages.steerOutcomeUnknown'
         if (actions.steerPending) return 'queuedMessages.steerRequesting'
     }
-    if (position > 1) return 'queuedMessages.queuedPosition'
-    return getUserSendPhase(row, agentBusy, position, turnStartedAt, now) === 'waiting'
-        ? 'queuedMessages.waiting'
-        : 'queuedMessages.sending'
+    return getUserSendPhase(row, agentBusy) === 'waiting' ? 'queuedMessages.waiting' : 'queuedMessages.sending'
 }
 
 export type UserSendStateProps = {
@@ -125,10 +77,6 @@ export type UserSendStateProps = {
     actions: QueuedRowActions
     /** The agent is working: a message the hub took while it already was waits for its turn. */
     agentBusy: boolean
-    /** Where the row stands in the line of those waiting for the agent; the first is 1. */
-    position?: number
-    /** When the turn the agent is on began, if one is; see `getUserSendPhase`. */
-    turnStartedAt?: number | null
     /** Retries the failed send from its row. */
     onRetry?: () => void
 }
@@ -145,17 +93,15 @@ export function UserSendLine(props: UserSendStateProps) {
     )
 }
 
-/** A spinner while the message is on its way, the clock once it waits — for the agent, or for its turn
- *  behind the ones ahead of it — and the failure with its retry. It gives way first when the line is too narrow,
- *  so that the buttons stay within reach. */
+/** A spinner while the message is on its way, the clock once it waits for the agent, and the failure with its
+ *  retry. It gives way first when the line is too narrow, so that the buttons stay within reach. */
 export function UserSendStatus(props: UserSendStateProps) {
     const { t } = useTranslation()
-    const phase = getUserSendPhase(props.row, props.agentBusy, props.position, props.turnStartedAt ?? null, Date.now())
+    const phase = getUserSendPhase(props.row, props.agentBusy)
     const { actions } = props
     const reason = phase === 'failed' ? getSendFailure(props.sessionId, props.row.localId) : null
-    const key = getUserSendStatusKey(props.row, actions, props.agentBusy, props.position, props.turnStartedAt ?? null)
+    const key = getUserSendStatusKey(props.row, actions, props.agentBusy)
     const settledWords = key === 'queuedMessages.waiting'
-        || key === 'queuedMessages.queuedPosition'
         || key === 'queuedMessages.compactionPending'
         || key === 'queuedMessages.deliveryPending'
         || key === 'queuedMessages.steerOutcomeUnknown'
@@ -184,7 +130,7 @@ export function UserSendStatus(props: UserSendStateProps) {
                 </svg>
             )}
             <span className="min-w-0 truncate">
-                {t(key, key === 'queuedMessages.queuedPosition' ? { position: props.position ?? 1 } : undefined)}
+                {t(key)}
                 {reason ? <span className="opacity-70"> · {reason}</span> : null}
             </span>
             {phase === 'failed' && props.onRetry ? (

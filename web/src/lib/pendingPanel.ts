@@ -3,7 +3,7 @@ import type { DecryptedMessage } from '@/types/api'
 import { nextScheduledRelease } from '@/lib/pending-messages'
 
 export type PendingPanelSummary = {
-    /** The scheduled sends and the tasks. */
+    /** The messages waiting for the agent, the scheduled sends and the tasks. */
     count: number
     /** The earliest moment something here goes out by itself; null when nothing is due ahead. */
     nextAt: number | null
@@ -16,9 +16,14 @@ export type PendingPanelSummary = {
 /**
  * What the tab on the thread's right edge says about what waits in the pending panel: how many
  * things there are, when the next one goes out by itself, and whether one of them needs a look.
+ *
+ * `waiting` are the messages sent while the agent was working. They are the panel's and not the
+ * thread's until the agent is free to take them (placeWaitingMessages), and they count: they are
+ * what the tab is most often there for.
  */
 export function summarizePendingPanel(
     scheduled: readonly DecryptedMessage[],
+    waiting: readonly DecryptedMessage[],
     tasks: readonly SessionTask[],
     /** The task list could not be read on a hub that has the routes. */
     tasksFailed: boolean,
@@ -31,10 +36,10 @@ export function summarizePendingPanel(
         if (nextAt === null || task.nextRunAt < nextAt) nextAt = task.nextRunAt
     }
     return {
-        count: scheduled.length + tasks.length,
+        count: waiting.length + scheduled.length + tasks.length,
         nextAt,
         needsAttention: tasksFailed || tasks.some((task) => task.lastError !== null),
-        visible: scheduled.length + tasks.length > 0 || tasksFailed,
+        visible: waiting.length + scheduled.length + tasks.length > 0 || tasksFailed,
     }
 }
 

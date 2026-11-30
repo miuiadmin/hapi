@@ -135,7 +135,8 @@ type UseSendMessageOptions = {
      *
      * - The composer is never locked by a POST in flight (`isComposerLocked`),
      *   so the next message can be typed straight away. Every row goes up the
-     *   moment it is sent — in the thread, whatever the agent is doing —
+     *   moment it is sent — in the thread while the agent is free to take it,
+     *   in the pending panel while the agent is working (placeWaitingMessages) —
      *   and one message is on its way to the agent at a time: the next one is
      *   posted once the agent has taken the one before it (see
      *   SEND_ORDERING_GRACE_MS for the one limit on that wait).

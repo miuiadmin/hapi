@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, type KeyboardEvent } from 'react'
 import type { ApiClient } from '@/api/client'
-import { useParkedScheduled } from '@/hooks/useQueuedMessages'
+import { useParkedScheduled, useWaitingPlacement } from '@/hooks/useQueuedMessages'
 import { useSessionTasks } from '@/hooks/queries/useSessionTasks'
 import { useMinuteTick } from '@/hooks/useMinuteTick'
 import { formatPendingTabTime, summarizePendingPanel } from '@/lib/pendingPanel'
@@ -10,6 +10,7 @@ import { useOptionalQueuedMessageActions } from '@/components/AssistantChat/queu
 import { ClockIcon } from '@/components/AssistantChat/queuedRowParts'
 import { PendingSection } from '@/components/AssistantChat/PendingSection'
 import { ScheduledSendRow } from '@/components/AssistantChat/ScheduledSendRow'
+import { WaitingRow } from '@/components/AssistantChat/WaitingRow'
 import { SessionTaskList } from '@/components/AssistantChat/SessionTaskList'
 import {
     THREAD_SIDE_PANEL_HEADER_CLASS,
@@ -28,15 +29,16 @@ const TAB_CLASS = 'absolute right-0 top-1/2 z-20 flex -translate-y-1/2 flex-col 
 
 /**
  * What is still ahead of the conversation, in one place behind a tab on the thread's right edge:
- * the messages scheduled for a time still ahead, and the session's tasks. None of it takes room
- * from the conversation, which was the point: the two bars that used to sit above the composer left
- * 135 px of thread on a phone with one task, one queued message and one scheduled send.
+ * the messages sent while the agent was working, which wait for their turn; the messages scheduled
+ * for a time still ahead; and the session's tasks. None of it takes room from the conversation,
+ * which was the point: the two bars that used to sit above the composer left 135 px of thread on a
+ * phone with one task, one queued message and one scheduled send.
  *
  * The tab says how many things wait there and when the next one goes out by itself, and carries a
  * mark when a task is held up. It is not drawn while there is nothing to show. A press opens the
- * panel over the thread (see ThreadSidePanel), with the same ✎ and ✕ on a scheduled message and
- * the same actions on a task as the bars had. On a phone the panel stops short of the left edge, so
- * that there is a strip of scrim to press to close it.
+ * panel over the thread (see ThreadSidePanel), with the same ✎ and ✕ on a waiting or a scheduled
+ * message as the thread's bubble has, and the same actions on a task as the bar had. On a phone the
+ * panel stops short of the left edge, so that there is a strip of scrim to press to close it.
  *
  * The panel closes on its scrim, its ✕, Escape, when the last row is gone, and when the focus
  * leaves it (the user went back to the composer). It starts closed every time a session is opened.
@@ -44,11 +46,15 @@ const TAB_CLASS = 'absolute right-0 top-1/2 z-20 flex -translate-y-1/2 flex-col 
 export function PendingPanelHost(props: {
     api: ApiClient | null
     sessionId: string
+    /** The agent is working: a message sent now waits in the panel, not in the thread. */
+    agentBusy: boolean
     /** The panel is open. The session keeps this: opening it closes the conversation outline, and the other way round. */
     open: boolean
     onOpenChange: (open: boolean) => void
 }) {
     const { t, locale } = useTranslation()
+    // The waiting message in the thread is not this panel's; the others are.
+    const { inPanel: waiting } = useWaitingPlacement(props.sessionId, props.agentBusy)
     const scheduled = useParkedScheduled(props.sessionId)
     const { tasks, error, unsupported, refetch } = useSessionTasks(props.api, props.sessionId)
     const queuedActions = useOptionalQueuedMessageActions()
@@ -56,9 +62,10 @@ export function PendingPanelHost(props: {
     const tasksFailed = error !== null && !unsupported
     // The tab says when the next one goes out. That is read against the clock, so it is read again every minute.
     useMinuteTick(scheduled.length + tasks.length > 0 || tasksFailed)
-    const summary = summarizePendingPanel(scheduled, tasks, tasksFailed, Date.now())
+    const summary = summarizePendingPanel(scheduled, waiting, tasks, tasksFailed, Date.now())
 
     const baseId = useId()
+    const waitingHeadingId = `${baseId}-waiting`
     const scheduledHeadingId = `${baseId}-scheduled`
     const tasksHeadingId = `${baseId}-tasks`
     const panelRef = useRef<HTMLElement>(null)
@@ -144,6 +151,15 @@ export function PendingPanelHost(props: {
                     </div>
                     <div className="app-scroll-y min-h-0 flex-1 p-3">
                         <div className="flex flex-col gap-4">
+                            {waiting.length > 0 ? (
+                                <PendingSection id={waitingHeadingId} icon={<ClockIcon />} title={t('pendingPanel.waiting')} count={waiting.length}>
+                                    <ul className="flex flex-col gap-1.5" aria-labelledby={waitingHeadingId}>
+                                        {waiting.map((msg, index) => (
+                                            <WaitingRow key={msg.localId ?? msg.id} msg={msg} position={index + 1} actions={queuedActions?.row(msg)} />
+                                        ))}
+                                    </ul>
+                                </PendingSection>
+                            ) : null}
                             {scheduled.length > 0 ? (
                                 <PendingSection id={scheduledHeadingId} icon={<ClockIcon />} title={t('pendingPanel.scheduled')} count={scheduled.length}>
                                     <ul className="flex flex-col gap-1.5" aria-labelledby={scheduledHeadingId}>

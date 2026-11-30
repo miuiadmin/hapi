@@ -12,9 +12,9 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
 
 ### Queue (default)
 
-A message you send while the agent is mid-turn is **queued**. It is not lost or dropped — in the web app it stays in the conversation as a bubble that says where it stands in the line, and it is delivered when the current turn ends.
+A message you send while the agent is mid-turn is **queued**. It is not lost or dropped — in the web app it waits in the [Pending panel](#the-pending-panel), saying where it stands in the line, and it is delivered when the current turn ends.
 
-In the web app, every message is part of the conversation from the moment it leaves the composer, whatever the agent is doing: it is the last bubble in the thread. The line under its text says **Sending…** until the agent takes it; sent while the agent was working, it says **Queued · waiting for the agent** until the turn ends. One message is on its way at a time: a message typed behind another waits its turn in the conversation too, and its line says **Queued · 2 in line to send**. The next one waits until the hub has answered for the one before it; it is posted as soon as the agent takes that one, and two seconds after the answer at the latest, so that each message is a turn of its own. If the agent is still busy then, the message is posted anyway and delivered when the turn ends — where, as before, one turn can take the messages queued for it together.
+In the web app, a message sent while the agent is free is part of the conversation from the moment it leaves the composer: it is the last bubble in the thread, and the line under its text says **Sending…** until the agent takes it. A message sent while the agent is working waits in the Pending panel instead — it cannot go anywhere until the turn ends, and a long one standing in the conversation would cover the answer being written — and is in the conversation when the agent takes it. One message is on its way at a time: a message typed behind another waits in the same panel, with the messages scheduled for later, each saying where it stands (**Queued · 2 in line to send**). The next one waits until the hub has answered for the one before it; it is posted as soon as the agent takes that one, and two seconds after the answer at the latest, so that each message is a turn of its own. If the agent is still busy then, the message is posted anyway and delivered when the turn ends — where, as before, one turn can take the messages queued for it together.
 
 
 Each waiting row has (a prompt sent by a repeat or queue task is the exception, see [Repeat and queue tasks](#repeat-and-queue-tasks)):
@@ -26,16 +26,17 @@ Each waiting row has (a prompt sent by a repeat or queue task is the exception, 
 
 Sending in the web app always queues. To push a queued message into the running turn, press its **Steer** button.
 
-A message just sent rises out of the composer; the others only move up a place as the ones ahead of them are taken.
+A message just sent rises out of the composer; so does the first one waiting in the panel, once the agent is free to take it.
 
 ### The Pending panel
 
-What has not been sent yet is kept out of the conversation, so that the conversation keeps the whole height of the screen:
+What would otherwise stand in the way of the conversation is kept out of it, so that the conversation keeps the whole height of the screen:
 
+- **Messages waiting for the agent** — sent while the agent was working. They go out, in order, once the agent is free, each with **Edit**, **Cancel** and, where the agent allows it, **Steer**.
 - **Scheduled sends** — messages set to go out at a time still ahead.
 - **Tasks** — the session's repeat and queue tasks (see [Repeat and queue tasks](#repeat-and-queue-tasks)).
 
-Both are in one panel behind a tab on the right edge of the conversation, halfway down. The tab says how many things wait there and shows the clock time of the next one that goes out by itself; it carries an amber mark when a task is held up. It is not shown while there is nothing to show.
+All three are in one panel behind a tab on the right edge of the conversation, halfway down. The tab says how many things wait there and shows the clock time of the next one that goes out by itself; it carries an amber mark when a task is held up. It is not shown while there is nothing to show.
 
 Press the tab to open the panel over the conversation. It closes on a press outside it, on its **✕**, on Escape, and when the last row is gone; on a phone it takes the composer's place while it is open, as the outline does. Taking a scheduled message back with **Edit** closes it, since the text is in the composer now.
 
@@ -68,7 +69,7 @@ Use the **clock** button in the composer toolbar to send a message later.
 - **Relative** presets: +5m, +30m, +1h, +4h. The delay is counted from when you press Send, not from when you pick the preset.
 - **Specific** time: any time up to 7 days ahead.
 
-In the web app, scheduled messages wait in the [Pending panel](#the-pending-panel), each as **Scheduled for …**, soonest first, with **Edit** and **Cancel** until it fires. When its time comes, the message is one waiting for the agent like any other, and is in the conversation. The iOS and Android apps list them in the queued-message bar.
+In the web app, scheduled messages wait in the [Pending panel](#the-pending-panel), each as **Scheduled for …**, soonest first, with **Edit** and **Cancel** until it fires. When its time comes, the message is one waiting for the agent like any other: in the conversation if the agent is free to take it, in the panel until then. The iOS and Android apps list them in the queued-message bar.
 
 Limits:
 
@@ -94,7 +95,7 @@ Tasks are listed under **Tasks** in the web app's [Pending panel](#the-pending-p
 - **Pause / Resume** stops new prompts or continues. Pausing also pulls back a prompt that is still waiting in the queue — that prompt is then sent again on resume. When the agent's process is not connected, the hub removes the prompt itself and has the process drop its copy when it is back; the task waits with sending that prompt again until then. When the process cannot confirm that it dropped the prompt, the prompt stays queued and still goes out; a note says so.
 - **Run now** sends the next prompt at once, also on a paused task, which becomes active again and then follows its interval. It is withheld while one of the task's prompts is still waiting for the agent: a task never has more than one prompt out.
 - **Edit** opens the task's fields under the row — the same fields as the clock panel's form. For a **Repeat** task: the message, the interval and the run limit. For a **Queue**: only the messages not sent yet, and the gap; the ones already sent stay as they are. **Save changes** sends only what you changed; **Escape** closes the editor. If the queue sends a message while the editor is open, **Save changes** first refreshes the rows to what is left and asks you to review and save again, so a message that went out is never queued twice.
-- **Delete** asks first (**Keep task / Delete**), because the messages not sent yet exist only in the task. A note then says what became of a prompt the task had sent: it was pulled back, the agent had already taken it (and will run it), or the cancel could not be confirmed — in which case the row stays among the conversation's waiting messages for you to retry or discard. Either way the task itself is gone and will not send again. If the hub then finds that the agent took a cancelled prompt after all (its process still held a copy), a note says so and the history shows that prompt as sent.
+- **Delete** asks first (**Keep task / Delete**), because the messages not sent yet exist only in the task. A note then says what became of a prompt the task had sent: it was pulled back, the agent had already taken it (and will run it), or the cancel could not be confirmed — in which case the row stays among the messages waiting for the agent, in the Pending panel, for you to retry or discard. Either way the task itself is gone and will not send again. If the hub then finds that the agent took a cancelled prompt after all (its process still held a copy), a note says so and the history shows that prompt as sent.
 
 **History** is behind the clock button: in the **Schedule and tasks** panel, **History** in the header replaces the forms with what the tasks did — every prompt sent (and whether the agent took it), skipped slots (the first one of each waiting prompt, then at most one line an hour while it keeps waiting), every failed run with its reason, and prompts cancelled. The runs are loaded when **History** is opened, not when the session is. Runs stay after their task is gone, so a finished, cancelled or deleted queue or repeat task can still be looked up there; a run whose cancel the hub could not confirm with the agent yet says **Cancel not confirmed yet**, until the hub has confirmed it.
 
@@ -108,7 +109,7 @@ How the hub runs them:
 - If the session's machine is offline, the task waits and shows **Sends once the machine is back online**. Other reasons are shown the same way — the session cannot be resumed right now, the session is archived, the prompt was sent but whether the agent took it is unknown (retry or discard it in the queued messages), the agent has not taken the prompt, or the send failed. None of these pauses the task: it stays due and goes on by itself once the cause is gone.
 - A finished task removes itself from the list; its prompts stay in the conversation and its runs in the history. A session may hold at most 20 active tasks.
 
-While a prompt a task sent waits for the agent, its bubble in the conversation is marked **From task**. It offers **Skip this message** (the prompt is cancelled, which the history lists as **Cancelled**, and the task moves on: a queue sends its next message one gap after the skip, a repeat task keeps its grid) and, when its delivery is uncertain, **Retry** — but not **Edit** or **Steer**: the task tracks that row. Once it has gone out, the message keeps the **From task** mark in the conversation, so it does not read as something you typed.
+While a prompt a task sent waits for the agent — in the conversation if the agent is free to take it, else in the Pending panel — it is marked **From task**. It offers **Skip this message** (the prompt is cancelled, which the history lists as **Cancelled**, and the task moves on: a queue sends its next message one gap after the skip, a repeat task keeps its grid) and, when its delivery is uncertain, **Retry** — but not **Edit** or **Steer**: the task tracks that row. Once it has gone out, the message keeps the **From task** mark in the conversation, so it does not read as something you typed.
 
 Tasks run with the session's permission mode. Where that mode does not ask before it acts, the Repeat and Queue forms say so.
 

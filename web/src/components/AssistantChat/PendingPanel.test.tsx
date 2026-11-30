@@ -7,6 +7,7 @@ import type { ApiClient } from '@/api/client'
 import { ApiError } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import { clearMessageWindow, ingestIncomingMessages } from '@/lib/message-window-store'
+import { resetWaitingPlacement } from '@/lib/pending-messages'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ToastProvider } from '@/lib/toast-context'
 import { QueuedMessageActionsProvider } from './queuedMessageActions'
@@ -42,7 +43,7 @@ function task(overrides: Partial<SessionTask> = {}): SessionTask {
  * it opens over, and the composer the user may go back to. Whether it is open is the session's to
  * keep, as in the chat.
  */
-function Host(props: { api: ApiClient; queryClient: QueryClient; initiallyOpen?: boolean; onOpenChange?: (open: boolean) => void }) {
+function Host(props: { api: ApiClient; queryClient: QueryClient; agentBusy?: boolean; initiallyOpen?: boolean; onOpenChange?: (open: boolean) => void }) {
     const [open, setOpen] = useState(props.initiallyOpen ?? false)
     const { queryClient } = props
     return (
@@ -55,6 +56,7 @@ function Host(props: { api: ApiClient; queryClient: QueryClient; initiallyOpen?:
                             <PendingPanelHost
                                 api={props.api}
                                 sessionId={sid}
+                                agentBusy={props.agentBusy ?? false}
                                 open={open}
                                 onOpenChange={(next) => {
                                     setOpen(next)
@@ -72,7 +74,19 @@ function Host(props: { api: ApiClient; queryClient: QueryClient; initiallyOpen?:
     )
 }
 
+/** A message sent while the agent was working: it waits in the panel until the agent is free. */
+function waiting(text: string, localId: string, seq: number, overrides: Partial<DecryptedMessage> = {}): DecryptedMessage {
+    return {
+        id: `server-${localId}`, localId, seq, createdAt: seq, invokedAt: null, scheduledAt: null, status: 'queued',
+        content: { role: 'user', content: { type: 'text', text } },
+        ...overrides,
+    } as DecryptedMessage
+}
+
 type Options = {
+    waiting?: DecryptedMessage[]
+    /** The agent is working: what waits for it is the panel's, not the thread's. */
+    agentBusy?: boolean
     scheduled?: DecryptedMessage[]
     tasks?: SessionTask[]
     open?: boolean
@@ -88,10 +102,10 @@ async function mount(options: Options = {}) {
         }),
         cancelMessage: vi.fn(async (_sessionId: string, messageId: string) => ({ status: 'cancelled', localId: messageId.replace('server-', '') })),
     } as unknown as ApiClient
-    ingestIncomingMessages(sid, options.scheduled ?? [])
+    ingestIncomingMessages(sid, [...(options.waiting ?? []), ...(options.scheduled ?? [])])
     const onOpenChange = vi.fn()
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
-    const view = render(<Host api={api} queryClient={queryClient} initiallyOpen={options.open} onOpenChange={onOpenChange} />)
+    const view = render(<Host api={api} queryClient={queryClient} agentBusy={options.agentBusy} initiallyOpen={options.open} onOpenChange={onOpenChange} />)
     // The task list has been asked for, and answered, and the page has drawn what it says. (A 5xx is
     // retried for a few seconds first: there the test waits for what it expects.)
     await waitFor(() => expect(api.listSessionTasks).toHaveBeenCalled())
@@ -113,10 +127,111 @@ async function open() {
 beforeEach(() => {
     mocks.setText.mockReset()
     clearMessageWindow(sid)
+    // Which rows the thread has shown is remembered per session for as long as the page lives: each
+    // case starts from nothing shown, or a row of the case before, with the same local id, would claim the thread.
+    resetWaitingPlacement()
 })
 afterEach(() => {
     cleanup()
     clearMessageWindow(sid)
+})
+
+describe('the messages waiting for the agent', () => {
+    const rowTexts = () => panelRows().map((row) => row.textContent ?? '')
+
+    it('while the agent is working, they are the panel\'s: the tab counts them', async () => {
+        await mount({ waiting: [waiting('typed during the turn', 'l-a', 3), waiting('typed behind it', 'l-b', 4)], agentBusy: true })
+        expect(tab()).toHaveAttribute('aria-label', 'Pending: 2')
+        expect(panel()).toBeNull()
+    })
+
+    it('lists them under their heading, in the order the agent takes them, each saying where it stands in the line', async () => {
+        await mount({
+            waiting: [waiting('typed behind it', 'l-b', 4), waiting('typed during the turn', 'l-a', 3)],
+            agentBusy: true,
+            open: true,
+        })
+        const opened = await screen.findByRole('dialog', { name: 'Pending' })
+        const heading = within(opened).getByRole('heading', { name: 'In line to send' })
+        expect(heading.parentElement!.textContent).toBe('In line to send· 2')
+        expect(rowTexts()).toEqual([
+            expect.stringContaining('typed during the turn'),
+            expect.stringContaining('typed behind it'),
+        ])
+        expect(within(panelRows()[0]!).getByText('Queued · waiting for the agent')).toBeTruthy()
+        expect(within(panelRows()[1]!).getByText('Queued · 2 in line to send')).toBeTruthy()
+    })
+
+    it('keeps a message the hub has answered but not yet echoed ahead of the one typed behind it', async () => {
+        // Both sent while the agent works. The first request is answered — its entry in the outbox goes —
+        // and the hub's echo lands a moment later; meanwhile the row is still this device's own. For
+        // that moment the first must not drop behind the second and come back.
+        const { resetSendOutbox, rememberSend } = await import('@/lib/sendOutbox')
+        resetSendOutbox()
+        rememberSend({ sessionId: sid, text: 'second', localId: 'local-second', createdAt: 2_000, attachments: [], scheduledAt: null, deliveryMode: 'queue', live: true, draftWrites: [] })
+        clearMessageWindow(sid)
+        ingestIncomingMessages(sid, [
+            { ...waiting('first, answered', 'local-first', 0, { seq: null, createdAt: 1_000, status: 'queued' }) },
+            { ...waiting('second, on its way', 'local-second', 0, { seq: null, createdAt: 2_000, status: 'sending' }) },
+        ])
+        render(<Host api={{} as ApiClient} queryClient={new QueryClient()} agentBusy initiallyOpen />)
+        await screen.findByRole('dialog', { name: 'Pending' })
+        expect(rowTexts()).toEqual([
+            expect.stringContaining('first, answered'),
+            expect.stringContaining('second, on its way'),
+        ])
+        resetSendOutbox()
+    })
+
+    it('keeps what is still unsettled about a delivery ahead of its place in the line', async () => {
+        await mount({
+            waiting: [waiting('cannot be made out', 'l-a', 3, { deliveryState: 'indeterminate' }), waiting('behind it', 'l-b', 4)],
+            agentBusy: true,
+            open: true,
+        })
+        await screen.findByRole('dialog', { name: 'Pending' })
+        expect(panelRows()[0]).toHaveTextContent('Delivery outcome unknown')
+        expect(panelRows()[0]).not.toHaveTextContent('Queued ·')
+        expect(panelRows()[1]).toHaveTextContent('Queued · 2 in line to send')
+    })
+
+    it('gives each of them the edit and cancel of the session', async () => {
+        const view = await mount({ waiting: [waiting('typed during the turn', 'l-a', 3)], agentBusy: true, open: true })
+        await screen.findByRole('dialog', { name: 'Pending' })
+        fireEvent.click(within(panelRows()[0]!).getByRole('button', { name: 'Cancel message' }))
+        await waitFor(() => expect(view.api.cancelMessage).toHaveBeenCalledWith(sid, 'server-l-a'))
+        // Gone from the panel, and with it the panel: nothing else waits there.
+        await waitFor(() => expect(panel()).toBeNull())
+        expect(tab()).toBeNull()
+    })
+
+    it('labels a prompt a task sent and offers only to skip it', async () => {
+        await mount({ waiting: [waiting('check progress', 'hapi-task:task-1:2', 3)], agentBusy: true, open: true })
+        await screen.findByRole('dialog', { name: 'Pending' })
+        const row = within(panelRows()[0]!)
+        expect(row.getByText('From task')).toBeTruthy()
+        expect(row.queryByRole('button', { name: 'Edit message' })).toBeNull()
+        expect(row.getByRole('button', { name: 'Skip this message' })).toBeTruthy()
+    })
+
+    it('hands the first of them to the thread once the agent is free, and keeps the others', async () => {
+        const view = await mount({ waiting: [waiting('typed during the turn', 'l-a', 3), waiting('typed behind it', 'l-b', 4)], agentBusy: true, open: true })
+        await screen.findByRole('dialog', { name: 'Pending' })
+        expect(panelRows()).toHaveLength(2)
+        view.rerender(<Host api={view.api} queryClient={view.queryClient} agentBusy={false} initiallyOpen onOpenChange={vi.fn()} />)
+        // The first is on its way into the thread now; the second still waits here.
+        await waitFor(() => expect(panelRows()).toHaveLength(1))
+        expect(panelRows()[0]).toHaveTextContent('typed behind it')
+        expect(within(panelRows()[0]!).getByText('Queued · waiting for the agent')).toBeTruthy()
+    })
+
+    it('is gone, panel and tab, once the agent has taken them', async () => {
+        const view = await mount({ waiting: [waiting('typed during the turn', 'l-a', 3)], agentBusy: true, open: true })
+        await screen.findByRole('dialog', { name: 'Pending' })
+        act(() => { clearMessageWindow(sid) })
+        await waitFor(() => expect(panel()).toBeNull())
+        expect(tab()).toBeNull()
+    })
 })
 
 describe('the pending panel tab', () => {

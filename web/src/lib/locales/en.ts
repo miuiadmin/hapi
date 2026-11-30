@@ -1198,6 +1198,7 @@ export default {
   'pendingPanel.tabLabelNext': 'Pending: {count}, next {when}',
   'pendingPanel.next': 'Next {when}',
   'pendingPanel.scheduled': 'Scheduled sends',
+  'pendingPanel.waiting': 'In line to send',
   'pendingPanel.attention': 'A task needs a look',
 
   // Fork / rewind preview, fed by the hub fork-preview endpoint

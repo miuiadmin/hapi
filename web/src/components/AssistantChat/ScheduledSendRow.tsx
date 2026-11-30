@@ -15,17 +15,18 @@ import {
 /**
  * One message scheduled for a time still ahead: a row of the pending panel. It has not been sent,
  * and can be taken back or dropped until its time comes. Then it is a message waiting for the
- * agent like any other, and is drawn in the thread.
+ * agent like any other: in the thread if the agent is free to take it, in the panel's waiting list
+ * until then.
  *
  * Edit takes its text and its schedule back to the composer, cancel drops it; both are the actions
- * the session shares with the thread's waiting rows (QueuedMessageActionsProvider). Outside a
+ * the session shares with the thread's waiting bubble (QueuedMessageActionsProvider). Outside a
  * session there are none, and the row only shows the message.
  */
 export function ScheduledSendRow(props: { msg: DecryptedMessage; actions: QueuedRowActions | undefined }) {
     const { t } = useTranslation()
     const { msg, actions } = props
     const { text, attachmentNames } = getQueuedMessagePreview(msg)
-    const cancelLabel = t('queuedMessages.cancel')
+    const cancelLabel = actions?.sending ? t('queuedMessages.cancelSending') : t('queuedMessages.cancel')
     return (
         <li
             data-testid="pending-panel-row"

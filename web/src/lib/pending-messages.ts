@@ -90,9 +90,9 @@ export function isParkedScheduled(msg: DecryptedMessage, now: number, sessionId:
 
 /**
  * A queued row that is waiting for the agent: sent now or at a time that has passed, not
- * dismissed, and not a send the user cancelled while it was in flight. Every one of them is drawn
- * in the thread (PendingUserMessages), in the order the agent takes them, whatever the agent is
- * doing meanwhile.
+ * dismissed, and not a send the user cancelled while it was in flight. Where such a row is drawn
+ * is `placeWaitingMessages`' to say: the thread for the one on its way while the agent is free,
+ * the pending panel for the rest.
  */
 export function isWaitingForAgent(msg: DecryptedMessage, now: number, sessionId: string): boolean {
     return isQueuedForInvocation(msg)
@@ -113,4 +113,104 @@ export function nextScheduledRelease(messages: readonly DecryptedMessage[], now:
 
 export function waitingRowKey(row: DecryptedMessage): string {
     return row.localId ?? row.id
+}
+
+/**
+ * Per session, the waiting rows that have been drawn in the thread and are not known to be settled,
+ * oldest first.
+ */
+const risen = new Map<string, Set<string>>()
+
+/** A row is taken or fails within moments; this only keeps the set from growing for ever. */
+const RISEN_KEEP = 32
+
+/** Whether this waiting row has already been drawn in the thread of its session. */
+function hasRisen(sessionId: string, key: string): boolean {
+    return risen.get(sessionId)?.has(key) ?? false
+}
+
+/** Notes that this row is drawn in the thread of its session, so it stays there while it waits. */
+function rememberRisen(sessionId: string, key: string): void {
+    const keys = risen.get(sessionId) ?? new Set<string>()
+    keys.delete(key)
+    keys.add(key)
+    for (const oldest of keys) {
+        if (keys.size <= RISEN_KEEP) break
+        keys.delete(oldest)
+    }
+    risen.set(sessionId, keys)
+}
+
+/** Per session, the key of the row the thread shows now, for as long as that row waits. */
+const occupants = new Map<string, string>()
+
+/**
+ * A row is settled for good — taken, or failed — is not waiting any more, so it is forgotten: as
+ * one that was shown, and as the one shown.
+ */
+export function forgetSettledWaiting(sessionId: string, isSettled: (key: string) => boolean): void {
+    const keys = risen.get(sessionId)
+    if (keys) {
+        for (const key of keys) {
+            if (isSettled(key)) keys.delete(key)
+        }
+        if (keys.size === 0) risen.delete(sessionId)
+    }
+    const shown = occupants.get(sessionId)
+    if (shown !== undefined && !keys?.has(shown)) occupants.delete(sessionId)
+}
+
+/** Back to nothing drawn anywhere: what a test starts from, between its cases. */
+export function resetWaitingPlacement(): void {
+    risen.clear()
+    occupants.clear()
+}
+
+export type WaitingPlacement = {
+    /** The message in the thread, after the thread's own messages; null while the agent is working, unless a message it already showed is still waiting. */
+    inThread: DecryptedMessage | null
+    /** What waits in the pending panel. */
+    inPanel: DecryptedMessage[]
+}
+
+/**
+ * Where the messages waiting for the agent are drawn.
+ *
+ * The thread shows a sent message at once only when the agent is free to take it: that is what
+ * makes it the last thing said, on its way into the agent's next answer. While the agent is
+ * working, a message sent now is not going anywhere until the turn ends, so it is not drawn in the
+ * thread — a long one standing there covers the answer being written. It waits in the pending
+ * panel with the others, and rises into the thread if the agent turns free before taking it.
+ *
+ * There is never more than one in the thread: the first in line while the agent is free. A message
+ * already there stays until the agent takes it, whatever the agent does in the meantime. It went up
+ * when the agent was free, and the hub reports a session as thinking from the moment a prompt is
+ * queued on it (`markMessageQueued`, a grace that lasts until the CLI has taken the prompt), so
+ * without this every message would drop out of the thread the instant its request reached the hub.
+ *
+ * Each session remembers the rows it has drawn (a row is forgotten once the window holds it and no
+ * longer as a waiting one), so the thread and the panel, which read the same list separately,
+ * always agree on where a row is: a row that was shown and still waits claims the thread's place
+ * again, wherever it sorts. The memory lives in the page only — after a reload nothing is
+ * remembered, and a row still waiting while the agent works is the panel's.
+ */
+export function placeWaitingMessages(
+    waiting: readonly DecryptedMessage[],
+    agentBusy: boolean,
+    sessionId: string,
+): WaitingPlacement {
+    // The row shown, if it still waits: once it does not, its time in the thread is over.
+    const shownKey = occupants.get(sessionId)
+    let shown = shownKey === undefined ? undefined : waiting.find((row) => waitingRowKey(row) === shownKey)
+    if (shownKey !== undefined && !shown) occupants.delete(sessionId)
+    if (!shown) {
+        // The place is free: a row shown before claims it, the first in order if there are several;
+        // otherwise the first waiting message, and only while the agent can take it.
+        shown = waiting.find((row) => hasRisen(sessionId, waitingRowKey(row)))
+            ?? (agentBusy ? undefined : waiting[0])
+        if (!shown) return { inThread: null, inPanel: [...waiting] }
+    }
+    occupants.set(sessionId, waitingRowKey(shown))
+    rememberRisen(sessionId, waitingRowKey(shown))
+    return { inThread: shown, inPanel: waiting.filter((row) => row !== shown) }
 }

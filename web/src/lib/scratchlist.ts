@@ -3,7 +3,7 @@
  *
  * The scratchlist is the operator's *workbench*: notes / drafts / parking lot
  * entries that are explicitly **not** queued for sending. Compare to the
- * queue (the messages waiting for the agent, drawn in the thread), which is
+ * queue (the messages waiting for the agent, in the thread or in the pending panel), which is
  * a conveyor belt that auto-fires
  * messages in order. Scratchlist entries are held until the operator
  * promotes them (to the composer or into the queue) or deletes them.

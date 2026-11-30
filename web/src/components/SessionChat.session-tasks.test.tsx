@@ -7,6 +7,7 @@ import { SessionChat } from './SessionChat'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ToastProvider } from '@/lib/toast-context'
 import { clearMessageWindow, ingestIncomingMessages } from '@/lib/message-window-store'
+import { resetWaitingPlacement } from '@/lib/pending-messages'
 import type { DecryptedMessage, Session } from '@/types/api'
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
@@ -57,6 +58,12 @@ function scheduledRow(): DecryptedMessage {
         content: { role: 'user', content: { type: 'text', text: 'the report' } } } as DecryptedMessage
 }
 
+/** A message sent while the agent was working: it waits in the pending panel until the agent is free. */
+function waitingRow(localId: string, text: string, seq: number): DecryptedMessage {
+    return { id: `server-${localId}`, localId, seq, createdAt: 1_000 + seq, invokedAt: null, scheduledAt: null, status: 'queued',
+        content: { role: 'user', content: { type: 'text', text } } } as DecryptedMessage
+}
+
 const repeatTask = {
     id: 'task-1', sessionId: 'ses-1', kind: 'repeat', state: 'active', items: [{ text: 'check progress' }],
     intervalMs: 10 * 60_000, maxRuns: null, runCount: 0, totalRuns: null, nextRunAt: Date.now() + 10 * 60_000, pending: false,
@@ -66,7 +73,8 @@ const repeatTask = {
 function shell(
     api: Record<string, unknown>,
     permissionMode: Session['permissionMode'] = 'default',
-    metadata: Record<string, unknown> = {}
+    metadata: Record<string, unknown> = {},
+    extra: Record<string, unknown> = {}
 ) {
     api.fetchTranscriptionProviders = vi.fn(async () => [])
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -96,6 +104,7 @@ function shell(
                         onSend={async () => false}
                         onViewModeChange={() => {}}
                         onJumpToTail={() => {}}
+                        {...extra}
                     />
                 </ToastProvider>
             </I18nProvider>
@@ -108,6 +117,37 @@ describe('session tasks in the chat', () => {
         cleanup()
         vi.restoreAllMocks()
         clearMessageWindow('ses-1')
+        resetWaitingPlacement()
+    })
+
+    it('keeps a message waiting for the agent out of the thread while the agent is working: it is behind the tab', async () => {
+        // Sent while the agent was working: it cannot go anywhere until the turn ends, so it is not
+        // drawn in the conversation — a long one standing there would cover the answer being written.
+        const api = { listSessionTasks: vi.fn(async () => ({ tasks: [] })) }
+        ingestIncomingMessages('ses-1', [waitingRow('w1', 'the follow-up, sent during the turn', 2)])
+        render(shell(api, 'default', {}, { session: { ...makeSession(), thinking: true } as Session }))
+        const tab = await screen.findByRole('button', { name: 'Pending: 1' })
+        expect(document.querySelector('[data-hapi-pending-row]')).toBeNull()
+        expect(screen.queryByText('the follow-up, sent during the turn')).toBeNull()
+
+        fireEvent.click(tab)
+        const panel = await screen.findByRole('dialog', { name: 'Pending' })
+        expect(within(panel).getByText('the follow-up, sent during the turn')).toBeTruthy()
+        expect(within(panel).getByText('Queued · waiting for the agent')).toBeTruthy()
+        expect(within(panel).getByRole('button', { name: 'Cancel message' })).toBeTruthy()
+    })
+
+    it('shows the first waiting message in the thread once the agent is free, and keeps the rest behind the tab', async () => {
+        const api = { listSessionTasks: vi.fn(async () => ({ tasks: [] })) }
+        ingestIncomingMessages('ses-1', [waitingRow('w1', 'first in line', 2), waitingRow('w2', 'second in line', 3)])
+        const view = render(shell(api, 'default', {}, { session: { ...makeSession(), thinking: true } as Session }))
+        await screen.findByRole('button', { name: 'Pending: 2' })
+        expect(document.querySelector('[data-hapi-pending-row]')).toBeNull()
+        // The agent is free: the first is on its way into the thread, the second still waits.
+        view.rerender(shell(api, 'default', {}, { session: makeSession() }))
+        await waitFor(() => expect(document.querySelectorAll('[data-hapi-pending-row]')).toHaveLength(1))
+        expect(document.querySelector('[data-hapi-pending-row]')).toHaveTextContent('first in line')
+        expect(screen.getByRole('button', { name: 'Pending: 1' })).toBeTruthy()
     })
 
     it('keeps the conversation whole: what waits ahead is behind a tab on its right edge, not above the composer', async () => {

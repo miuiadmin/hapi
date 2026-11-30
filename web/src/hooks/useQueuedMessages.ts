@@ -5,14 +5,18 @@ import { EMPTY_STATE } from '@/hooks/queries/useMessages'
 import { useScheduledReleaseTick } from '@/hooks/useScheduledReleaseTick'
 import { getAbortedSendsVersion, subscribeAbortedSends } from '@/lib/abortedSends'
 import {
+    forgetSettledWaiting,
     isParkedScheduled,
     isWaitingForAgent,
+    placeWaitingMessages,
     sortQueuedMessages,
+    waitingRowKey,
+    type WaitingPlacement,
 } from '@/lib/pending-messages'
 
 type RowSelector = (messages: readonly DecryptedMessage[], now: number, sessionId: string) => DecryptedMessage[]
 
-/** Every message the agent has not taken yet, in the order it takes them: what the thread draws. */
+/** Every message the agent has not taken yet, in the order it takes them. */
 const selectWaiting: RowSelector = (messages, now, sessionId) => {
     return sortQueuedMessages(messages.filter((row) => isWaitingForAgent(row, now, sessionId)), sessionId)
 }
@@ -51,12 +55,26 @@ export function useParkedScheduled(sessionId: string): DecryptedMessage[] {
 }
 
 /**
- * Every message waiting for the agent, in the order it takes them — all of them drawn in the
- * thread (PendingUserMessages), from the moment it leaves the composer until the agent takes it.
- * Whether the agent is working changes what a row says (it waits for the turn to end), not where
- * it is drawn.
+ * Where the messages waiting for the agent are drawn (the rule is `placeWaitingMessages`): at most
+ * one in the thread, the rest in the pending panel. While the agent is working the thread has
+ * none, unless a message it already showed is still waiting.
+ *
+ * The thread and the panel each read this for themselves; which rows the thread has shown is
+ * remembered per session, so the two never disagree about a row.
  */
-export function useWaitingMessages(sessionId: string): DecryptedMessage[] {
+export function useWaitingPlacement(sessionId: string, agentBusy: boolean): WaitingPlacement {
     const window = useWindowRows(sessionId)
-    return useMemo(() => selectWaiting(window.messages, window.now, sessionId), [window, sessionId])
+    return useMemo(() => {
+        const waiting = selectWaiting(window.messages, window.now, sessionId)
+        const placement = placeWaitingMessages(waiting, agentBusy, sessionId)
+        const waitingKeys = new Set(waiting.map(waitingRowKey))
+        forgetSettledWaiting(sessionId, (key) => {
+            if (waitingKeys.has(key)) return false
+            // Only a row the window still holds, and no longer as a waiting one, is settled for
+            // good; one it does not hold at all may be back next tick (a refused cancel puts it back).
+            const row = window.messages.find((message) => waitingRowKey(message) === key)
+            return row !== undefined && !isWaitingForAgent(row, window.now, sessionId)
+        })
+        return placement
+    }, [window, agentBusy, sessionId])
 }

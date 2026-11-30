@@ -1129,6 +1129,7 @@ export default {
   'pendingPanel.tabLabelNext': '未処理：{count} 件、次は {when}',
   'pendingPanel.next': '次は {when}',
   'pendingPanel.scheduled': '予約送信',
+  'pendingPanel.waiting': '送信待ち',
   'pendingPanel.attention': '確認が必要なタスクがあります',
 
   // スクラッチリスト（セッションごとのワークベンチ、issue #11）
