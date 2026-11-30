@@ -1,6 +1,6 @@
 import type { ApiClient } from '@/api/client'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
-import { useParkedScheduled, useWaitingPlacement } from '@/hooks/useQueuedMessages'
+import { useParkedScheduled } from '@/hooks/useQueuedMessages'
 import { useTranslation } from '@/lib/use-translation'
 import { formatScheduledTime } from '@/lib/scheduledTime'
 import { getQueuedMessagePreview } from '@/lib/queuedMessageRules'
@@ -40,24 +40,16 @@ type QueuedMessagesBarProps = {
      */
     onEdit?: (params: { text: string; pendingSchedule: PendingSchedule | null }) => void
     onCancelSending?: (localId: string) => 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false
-    /** The agent is working, so no message is on its way into the thread now. */
-    agentBusy: boolean
 }
 
 /**
- * The queue panel above the composer: the messages waiting their turn, each with an edit button
- * (✎) and a cancel button (✕).
+ * The list above the composer of the messages scheduled for a time still ahead. The messages
+ * waiting for the agent are not here: every one of them is in the thread (PendingUserMessages),
+ * from the moment it is sent until the agent takes it. A scheduled one has not been sent at all,
+ * so it waits here, each with an edit button (✎) and a cancel button (✕).
  *
- * While the agent is free, one message is in the thread at a time, the one on its way to the agent
- * now (PendingUserMessages), and a message typed behind it waits here, in the order sent, until the
- * one before it is taken. While the agent is working nothing is in the thread: a message sent then
- * waits here, since it cannot go anywhere until the turn ends. The messages scheduled for a time
- * still ahead wait here too; they have not been sent at all.
- *
- * Edit = cancel + restore the text to the composer. A message that has not left this device is
- * stopped here; one the hub holds is cancelled there.
- * Cancel = DELETE /sessions/:id/messages/:messageId with optimistic removal, or here for a message
- * still on this device.
+ * Edit = cancel + restore the text to the composer.
+ * Cancel = DELETE /sessions/:id/messages/:messageId with optimistic removal.
  *
  * Inside a session the actions come from the QueuedMessageActionsProvider the chat shares with the
  * thread, so a row is never acted on twice from two places. Rendered on its own (a test), the
@@ -65,7 +57,7 @@ type QueuedMessagesBarProps = {
  */
 export function QueuedMessagesBar(props: QueuedMessagesBarProps) {
     const shared = useOptionalQueuedMessageActions()
-    const panel = <QueuedMessageList sessionId={props.sessionId} agentBusy={props.agentBusy} />
+    const panel = <QueuedMessageList sessionId={props.sessionId} />
     if (shared) return panel
     return (
         <QueuedMessageActionsProvider
@@ -81,18 +73,16 @@ export function QueuedMessagesBar(props: QueuedMessagesBarProps) {
     )
 }
 
-function QueuedMessageList({ sessionId, agentBusy }: { sessionId: string; agentBusy: boolean }) {
-    // The waiting message in the thread is not this panel's; the others are.
-    const behind = useWaitingPlacement(sessionId, agentBusy).inPanel
+function QueuedMessageList({ sessionId }: { sessionId: string }) {
     const scheduled = useParkedScheduled(sessionId)
     const actions = useOptionalQueuedMessageActions()
     const { t } = useTranslation()
 
-    if (behind.length === 0 && scheduled.length === 0) {
+    if (scheduled.length === 0) {
         return null
     }
 
-    const rows = [...behind, ...scheduled]
+    const rows = scheduled
     return (
         <div
             role="status"

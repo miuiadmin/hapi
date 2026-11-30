@@ -13,8 +13,8 @@ import {
     removeOptimisticMessage,
     updateMessageStatus,
 } from '@/lib/message-window-store'
-import { isSendAborted, markSendAborted, resetAbortedSends } from '@/lib/abortedSends'
-import { rememberInThread, resetWaitingPlacement } from '@/lib/pending-messages'
+import { forgetSendAborted, isSendAborted, markSendAborted, resetAbortedSends } from '@/lib/abortedSends'
+import { markSendFailed, rememberSend, resetSendOutbox } from '@/lib/sendOutbox'
 import { QueuedMessageActionsProvider } from './queuedMessageActions'
 import { PendingUserMessages } from './PendingUserMessages'
 
@@ -32,7 +32,8 @@ vi.mock('@assistant-ui/react', () => ({
     }),
     useAuiState: () => '',
 }))
-vi.mock('@/lib/use-translation', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+// The key stands in for the sentence; what a sentence is given to say is shown after it.
+vi.mock('@/lib/use-translation', () => ({ useTranslation: () => ({ t: (key: string, params?: Record<string, unknown>) => (params ? `${key} ${JSON.stringify(params)}` : key) }) }))
 vi.mock('@/lib/toast-context', () => ({ useToast: () => ({ addToast: mocks.addToast }) }))
 vi.mock('./messages/MessageAttachments', () => ({
     MessageAttachments: (props: { attachments: { filename: string }[] }) => (
@@ -86,6 +87,13 @@ const stoppedWaitingRetry = () => vi.fn((): 'dropped-again' => {
 const waitingRows = () => [...document.querySelectorAll('[data-hapi-pending-row]')]
 const row = (text: string) => within(screen.getByText(text).closest('[data-hapi-pending-row]')!)
 const statusOf = (text: string) => row(text).getByTestId('user-send-status')
+/** What the rows say, top to bottom. */
+const textsOf = () => waitingRows().map((waiting) => waiting.textContent)
+const typed = (localId: string, text: string, createdAt: number) =>
+    userRow(localId, localId, text, { seq: null, createdAt, status: 'sending', originalText: text })
+/** A row the hub holds, under an id of its own. */
+const hubRow = (text: string, localId: string, seq: number, overrides: Partial<DecryptedMessage> = {}) =>
+    userRow(`server-${localId}`, localId, text, { seq, ...overrides })
 
 describe('PendingUserMessages', () => {
     beforeEach(() => {
@@ -97,12 +105,12 @@ describe('PendingUserMessages', () => {
         mocks.cancelMessage.mockResolvedValue({ status: 'cancelled', localId: 'local-1' })
         clearMessageWindow(sid)
         resetAbortedSends()
-        resetWaitingPlacement()
+        resetSendOutbox()
     })
     afterEach(() => {
         clearMessageWindow(sid)
         resetAbortedSends()
-        resetWaitingPlacement()
+        resetSendOutbox()
     })
 
     it('draws a message the agent does not have yet as the last row of the list, right-aligned like any bubble', () => {
@@ -133,10 +141,10 @@ describe('PendingUserMessages', () => {
     it('says it is queued only for a message the hub took while the agent was already working', () => {
         ingestIncomingMessages(sid, [serverRow()])
         const view = mount({ agentBusy: true })
-        // Sent while the agent was working: that message is the queue panel's (see below), so give the
-        // thread the one case in which it holds such a row — a failed row retried from the thread.
-        rememberInThread(sid, 'local-1')
-        view.show({ agentBusy: true })
+        // Still on its way to the hub, with the agent already working: on its way all the same.
+        expect(statusOf('take this')).toHaveAttribute('data-phase', 'sending')
+        expect(statusOf('take this')).toHaveTextContent('queuedMessages.sending')
+        // The hub has it, and it cannot go anywhere until the turn ends.
         updateMessageStatus(sid, 'local-1', 'queued')
         view.show({ agentBusy: true })
         expect(waitingRows()).toHaveLength(1)
@@ -220,37 +228,135 @@ describe('PendingUserMessages', () => {
         expect(waitingRows()[0]).not.toHaveAttribute('data-hapi-local-send')
     })
 
-    it('keeps the first of several waiting messages: the ones behind it are the queue panel\'s, not the thread\'s', () => {
-        ingestIncomingMessages(sid, [serverRow('first', 'local-a'), { ...serverRow('second', 'local-b'), createdAt: 2_000, seq: 4 }])
+    it('draws every message waiting for the agent, in the order it takes them: the first on its way, the rest with their place in the line', () => {
+        ingestIncomingMessages(sid, [
+            hubRow('second', 'local-b', 4),
+            { ...hubRow('third', 'local-c', 5), createdAt: 3_000 },
+            { ...hubRow('first', 'local-a', 3), createdAt: 1_000 },
+        ])
         mount()
-        expect(waitingRows()).toHaveLength(1)
-        expect(waitingRows()[0]).toHaveTextContent('first')
-        expect(screen.queryByText('second')).toBeNull()
+        expect(textsOf()).toEqual([
+            expect.stringContaining('first'),
+            expect.stringContaining('second'),
+            expect.stringContaining('third'),
+        ])
+        expect(statusOf('first')).toHaveAttribute('data-phase', 'sending')
+        expect(statusOf('first')).toHaveTextContent('queuedMessages.sending')
+        for (const [text, position] of [['second', 2], ['third', 3]] as const) {
+            expect(waitingRows()[position - 1]).toHaveAttribute('data-hapi-send-phase', 'waiting')
+            expect(statusOf(text)).toHaveAttribute('data-phase', 'waiting')
+            expect(statusOf(text)).toHaveTextContent(`queuedMessages.queuedPosition {"position":${position}}`)
+            // It waits; nothing is turning.
+            expect(statusOf(text).querySelector('.animate-spin')).toBeNull()
+        }
+        // Each keeps its own buttons.
+        for (const name of ['queuedMessages.edit', 'queuedMessages.cancel']) {
+            expect(row('third').getByRole('button', { name })).toBeEnabled()
+        }
     })
 
-    it('while the agent is working, draws none of them: they are all the queue panel\'s', () => {
-        ingestIncomingMessages(sid, [serverRow('first', 'local-a'), { ...serverRow('second', 'local-b'), createdAt: 2_000, seq: 4 }])
-        const view = mount({ agentBusy: true })
-        expect(waitingRows()).toHaveLength(0)
-        expect(screen.queryByText('first')).toBeNull()
-        // The agent is free again: the first is on its way into the thread, the second still waits behind it.
-        view.show({ agentBusy: false })
-        expect(waitingRows()).toHaveLength(1)
-        expect(waitingRows()[0]).toHaveTextContent('first')
-        expect(screen.queryByText('second')).toBeNull()
+    it('while the agent is working, draws them all the same: the first waits for the agent, the rest for their turn', () => {
+        ingestIncomingMessages(sid, [hubRow('first', 'local-a', 3, { status: 'queued' }), { ...hubRow('second', 'local-b', 4, { status: 'queued' }), createdAt: 2_000 }])
+        mount({ agentBusy: true })
+        expect(waitingRows()).toHaveLength(2)
+        expect(statusOf('first')).toHaveAttribute('data-phase', 'waiting')
+        expect(statusOf('first')).toHaveTextContent('queuedMessages.waiting')
+        expect(statusOf('second')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+        // One typed behind them now, still on this device only: third in line.
+        act(() => { appendOptimisticMessage(sid, typed('local-c', 'typed during the turn', 3_000)) })
+        expect(textsOf()).toEqual([
+            expect.stringContaining('first'),
+            expect.stringContaining('second'),
+            expect.stringContaining('typed during the turn'),
+        ])
+        expect(statusOf('typed during the turn')).toHaveTextContent('queuedMessages.queuedPosition {"position":3}')
+        expect(waitingRows()[2]).toHaveAttribute('data-hapi-local-send', 'true')
     })
 
-    it('does not draw a message sent while the agent is working, and draws it as an arrival once the agent is free', () => {
+    it('moves each row up a place as the one before it is taken, and none of them arrives then', async () => {
+        ingestIncomingMessages(sid, [hubRow('first', 'local-a', 3, { status: 'queued' }), { ...hubRow('second', 'local-b', 4, { status: 'queued' }), createdAt: 2_000 }])
         const view = mount({ agentBusy: true })
-        act(() => {
-            appendOptimisticMessage(sid, userRow('local-new', 'local-new', 'typed during the turn', { seq: null, createdAt: 2_000, status: 'sending', originalText: 'typed during the turn' }))
-        })
-        // It left the composer, but it is not on its way into anything until the turn ends: the queue panel has it.
-        expect(waitingRows()).toHaveLength(0)
-        expect(screen.queryByText('typed during the turn')).toBeNull()
-        view.show({ agentBusy: false })
+        expect(statusOf('first')).toHaveTextContent('queuedMessages.waiting')
+        expect(statusOf('second')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+        // The agent takes the first and starts on it; the second is now next, and waits for that turn.
+        act(() => { markMessagesConsumed(sid, ['local-a'], 9_000) })
+        await waitFor(() => expect(screen.queryByText('first')).toBeNull())
         expect(waitingRows()).toHaveLength(1)
-        expect(waitingRows()[0]).toHaveTextContent('typed during the turn')
+        expect(statusOf('second')).toHaveTextContent('queuedMessages.waiting')
+        // It was drawn already: it does not arrive a second time.
+        expect(waitingRows()[0]).not.toHaveAttribute('data-hapi-local-send')
+        // That turn over, the second is on its way.
+        view.show({ agentBusy: false })
+        expect(statusOf('second')).toHaveAttribute('data-phase', 'sending')
+        expect(statusOf('second')).toHaveTextContent('queuedMessages.sending')
+    })
+
+    it('keeps the first ahead of the second typed behind it, whatever time the hub stamps on the first', () => {
+        const view = mount()
+        act(() => { appendOptimisticMessage(sid, typed('local-a', 'first', 1_000)) })
+        act(() => { appendOptimisticMessage(sid, typed('local-b', 'second', 2_000)) })
+        expect(textsOf()).toEqual([expect.stringContaining('first'), expect.stringContaining('second')])
+        expect(statusOf('second')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+
+        // The hub's copy of the first takes over from this device's. Its request was on its way
+        // while the second was typed, so the hub's clock says it is the newer.
+        act(() => { ingestIncomingMessages(sid, [{ ...userRow('server-a', 'local-a', 'first', { seq: 7, createdAt: 9_000 }) }]) })
+        view.show({ agentBusy: true })
+        expect(textsOf()).toEqual([expect.stringContaining('first'), expect.stringContaining('second')])
+        expect(statusOf('second')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+        // Both taken together: both leave.
+        act(() => { markMessagesConsumed(sid, ['local-a', 'local-b'], 9_500) })
+        view.show({ agentBusy: true })
+        expect(waitingRows()).toHaveLength(0)
+    })
+
+    it('shows a retried row behind what was typed since it, as it will be posted', () => {
+        // The first send failed; another was typed and waits here; then the failed one was retried,
+        // which puts it at the end of this device's line.
+        const view = mount()
+        const line = (localId: string, createdAt: number) => rememberSend({ sessionId: sid, text: localId, localId, createdAt, attachments: [], scheduledAt: null, deliveryMode: 'queue', live: true, draftWrites: [] })
+        // The outbox as the sends left it: the first of the two failed.
+        line('local-retry', 1_000)
+        markSendFailed(sid, 'local-retry', 'HTTP 502 Bad Gateway')
+        line('local-current', 2_000)
+        act(() => { appendOptimisticMessage(sid, typed('local-current', 'typed later', 2_000)) })
+        act(() => { appendOptimisticMessage(sid, typed('local-retry', 'sent earlier, retried', 1_000)) })
+        // The retry waits again, but has not been dispatched yet: its entry still says it failed, so it
+        // is not on its way. It goes after the send that is, older though it is.
+        expect(textsOf()).toEqual([expect.stringContaining('typed later'), expect.stringContaining('sent earlier, retried')])
+        expect(statusOf('typed later')).toHaveTextContent('queuedMessages.sending')
+        expect(statusOf('sent earlier, retried')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+        // Said again as it leaves (dispatchSend): at the end of the line, and there it stays.
+        line('local-retry', 1_000)
+        // (The outbox is not what the rows are read from: say the window changed.)
+        act(() => { markSendAborted(sid, 'local-none'); forgetSendAborted(sid, 'local-none') })
+        expect(textsOf()).toEqual([expect.stringContaining('typed later'), expect.stringContaining('sent earlier, retried')])
+        expect(statusOf('sent earlier, retried')).toHaveTextContent('queuedMessages.queuedPosition {"position":2}')
+    })
+
+    it('keeps what is still unsettled about a delivery ahead of the place in line', () => {
+        // The second row's steer was asked for and its outcome is not known: that comes first.
+        ingestIncomingMessages(sid, [hubRow('first', 'local-a', 3), hubRow('second', 'local-b', 4, { deliveryState: 'indeterminate' })])
+        mount({ agentBusy: true })
+        expect(statusOf('second')).toHaveTextContent('queuedMessages.steerOutcomeUnknown')
+        expect(statusOf('first')).not.toHaveTextContent('queuedMessages.queuedPosition')
+    })
+
+    it('keeps no more than the last few dozen drawn rows in mind', async () => {
+        mount()
+        act(() => { appendOptimisticMessage(sid, typed('local-old', 'drawn long ago', 1_000)) })
+        expect(waitingRows()[0]).toHaveAttribute('data-hapi-local-send', 'true')
+        // It leaves the list — a cancel the hub refuses puts such a row back — and 32 others are drawn after it.
+        act(() => { markSendAborted(sid, 'local-old') })
+        await waitFor(() => expect(waitingRows()).toHaveLength(0))
+        for (let index = 0; index < 32; index += 1) {
+            act(() => { appendOptimisticMessage(sid, typed(`local-${index}`, `row ${index}`, 3_000 + index)) })
+            act(() => { markMessagesConsumed(sid, [`local-${index}`], 10_000 + index) })
+        }
+        await waitFor(() => expect(waitingRows()).toHaveLength(0))
+        // Back in the list: it is so long since it was drawn that it is not remembered any more, and it arrives.
+        act(() => { resetAbortedSends() })
+        await waitFor(() => expect(waitingRows()).toHaveLength(1))
         expect(waitingRows()[0]).toHaveAttribute('data-hapi-local-send', 'true')
     })
 
@@ -270,57 +376,6 @@ describe('PendingUserMessages', () => {
         expect(waitingRows()).toHaveLength(1)
         expect(statusOf('just sent')).toHaveAttribute('data-phase', 'sending')
         expect(statusOf('just sent')).toHaveTextContent('queuedMessages.sending')
-    })
-
-    it('forgets a row once the agent has taken it: the next one does not inherit its place', async () => {
-        ingestIncomingMessages(sid, [serverRow('first', 'local-a'), { ...serverRow('second', 'local-b'), createdAt: 2_000, seq: 4 }])
-        const view = mount()
-        expect(waitingRows()[0]).toHaveTextContent('first')
-        // The agent takes the first and starts on it; the second now waits for that turn to end.
-        view.show({ agentBusy: true })
-        act(() => { markMessagesConsumed(sid, ['local-a'], 9_000) })
-        await waitFor(() => expect(screen.queryByText('first')).toBeNull())
-        expect(waitingRows()).toHaveLength(0)
-        expect(screen.queryByText('second')).toBeNull()
-        // That turn over, the second is on its way.
-        view.show({ agentBusy: false })
-        expect(waitingRows()).toHaveLength(1)
-        expect(waitingRows()[0]).toHaveTextContent('second')
-    })
-
-    it('keeps the first in the thread when the hub stamps it later than the second typed behind it', () => {
-        const view = mount()
-        act(() => {
-            appendOptimisticMessage(sid, userRow('local-a', 'local-a', 'first', { seq: null, createdAt: 1_000, status: 'sending', originalText: 'first' }))
-        })
-        act(() => {
-            appendOptimisticMessage(sid, userRow('local-b', 'local-b', 'second', { seq: null, createdAt: 2_000, status: 'sending', originalText: 'second' }))
-        })
-        expect(waitingRows()).toHaveLength(1)
-        expect(waitingRows()[0]).toHaveTextContent('first')
-        expect(screen.queryByText('second')).toBeNull()
-
-        // The hub's copy of the first takes over from this device's. Its request was on its way
-        // while the second was typed, so the hub's clock says it is the newer.
-        act(() => { ingestIncomingMessages(sid, [userRow('server-a', 'local-a', 'first', { seq: 7, createdAt: 9_000 })]) })
-        view.show({ agentBusy: true })
-        expect(waitingRows()).toHaveLength(1)
-        expect(waitingRows()[0]).toHaveTextContent('first')
-        expect(screen.queryByText('second')).toBeNull()
-    })
-
-    it('hands the thread\'s place to the next one when the one before it is taken, and that is when it arrives', async () => {
-        ingestIncomingMessages(sid, [serverRow('first', 'local-a'), { ...serverRow('second', 'local-b'), createdAt: 2_000, seq: 4 }])
-        mount()
-        expect(waitingRows()[0]).not.toHaveAttribute('data-hapi-local-send')
-        act(() => { markMessagesConsumed(sid, ['local-a'], 9_000) })
-        await waitFor(() => expect(screen.queryByText('first')).toBeNull())
-        expect(waitingRows()).toHaveLength(1)
-        expect(waitingRows()[0]).toHaveTextContent('second')
-        expect(waitingRows()[0]).toHaveAttribute('data-hapi-local-send', 'true')
-        // Taken together, they leave together: nothing is handed on.
-        act(() => { markMessagesConsumed(sid, ['local-b'], 9_500) })
-        await waitFor(() => expect(waitingRows()).toHaveLength(0))
     })
 
     it('cancel asks the hub to drop it, and the row goes', async () => {

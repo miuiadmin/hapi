@@ -11,7 +11,6 @@ import {
     updateMessageStatus,
 } from '@/lib/message-window-store'
 import { isSendAborted, markSendAborted, subscribeAbortedSends } from '@/lib/abortedSends'
-import { rememberInThread } from '@/lib/pending-messages'
 import { clearSendFailure, noteSendFailure } from '@/lib/sendFailures'
 import { usePlatform } from '@/hooks/usePlatform'
 import { readDraftWrites, type DraftWrites } from '@/lib/clearDraftsAfterSend'
@@ -136,8 +135,7 @@ type UseSendMessageOptions = {
      *
      * - The composer is never locked by a POST in flight (`isComposerLocked`),
      *   so the next message can be typed straight away. Every row goes up the
-     *   moment it is sent — in the thread while the agent is free to take it,
-     *   in the queue panel while the agent is working (placeWaitingMessages) —
+     *   moment it is sent — in the thread, whatever the agent is doing —
      *   and one message is on its way to the agent at a time: the next one is
      *   posted once the agent has taken the one before it (see
      *   SEND_ORDERING_GRACE_MS for the one limit on that wait).
@@ -171,7 +169,7 @@ function createOptimisticMessage(input: SendMessageInput, status: 'queued' | 'se
         createdAt: input.createdAt,
         // Explicit null so the strict-null queued check matches. A pre-V8 hub
         // response that omits the field entirely (`undefined`) is treated as
-        // already-invoked and stays in the thread, not the floating bar.
+        // already-invoked and drawn as a message the agent has, not one still waiting.
         invokedAt: null,
         scheduledAt: input.scheduledAt ?? null,
         status,
@@ -1109,9 +1107,9 @@ export function useSendMessage(
         // A new attempt outruns an earlier cancel of this same row.
         pipeline.userAborted.delete(localId)
         updateMessageStatus(sessionId, localId, 'sending')
-        // The failed row was in the thread; the retry stays there too, even while the agent is
-        // working (it then says it is queued) instead of dropping into the queue panel.
-        rememberInThread(sessionId, localId)
+        // The row is waiting again, where it was as a failed bubble: in the thread. It takes its
+        // place at the end of the line (dispatchSend remembers it again there), behind what was
+        // typed since.
         // A row the hub echoed may not carry its files' previews (message pages leave large image
         // previews out), and the CLI rebuilds a file from its preview: what is missing is fetched
         // back before the retry goes out.

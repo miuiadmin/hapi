@@ -1179,6 +1179,7 @@ export default {
   'queuedMessages.heading': 'Queued',
   'queuedMessages.sending': 'Sending…',
   'queuedMessages.waiting': 'Queued · waiting for the agent',
+  'queuedMessages.queuedPosition': 'Queued · {position} in line to send',
   'queuedMessages.failed': 'Not sent',
   'queuedMessages.retry': 'Retry',
   'queuedMessages.cancel': 'Cancel message',

@@ -2177,38 +2177,15 @@ describe('a live session', () => {
         expect(retried).toBe(true)
         expect(vi.mocked(updateMessageStatus)).toHaveBeenCalledWith('session-A', 'local-failed', 'sending')
         expect(sendMessage).toHaveBeenCalledTimes(1)
+        // Older by its creation time, but said again after the newer message: behind it in the line
+        // this device posts from, which is the order the thread shows the two in.
+        const { sendOrderRank } = await import('@/lib/sendOutbox')
+        expect([...sendOrderRank('session-A')]).toEqual([['local-a', 0], ['local-failed', 1]])
 
         await act(async () => { posts[0]!.resolve() })
         await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2))
         expect(sendMessage).toHaveBeenLastCalledWith('session-A', 'try me again', 'local-failed', undefined, null, 'queue', { signal: expect.any(AbortSignal) })
         await act(async () => { posts[1]!.resolve() })
-    })
-
-    it('keeps a retried row in the thread, even while the agent is working: there it says it is queued', async () => {
-        const { posts, api } = holdingApi()
-        const { getMessageWindowState } = await import('@/lib/message-window-store')
-        const { hasRisenIntoThread, placeWaitingMessages, resetWaitingPlacement } = await import('@/lib/pending-messages')
-        resetWaitingPlacement()
-        const failedRow = {
-            id: 'local-failed', seq: null, localId: 'local-failed',
-            content: { role: 'user', content: { type: 'text', text: 'try me again' } },
-            createdAt: 1_000, invokedAt: null, scheduledAt: null, status: 'failed', originalText: 'try me again',
-        }
-        vi.mocked(getMessageWindowState).mockReturnValue({ messages: [failedRow] } as never)
-        const { result } = renderHook(
-            () => useSendMessage(api, 'session-A', { isActive: true, isSessionThinking: true }),
-            { wrapper: createWrapper() },
-        )
-        let retried = false
-        act(() => { retried = result.current.retryMessage('local-failed') })
-        expect(retried).toBe(true)
-        // The row is waiting again and the agent is working: a row the thread had not drawn yet would
-        // be the queue panel's now. This one was in the thread as a failed row, and stays there.
-        expect(hasRisenIntoThread('session-A', 'local-failed')).toBe(true)
-        expect(placeWaitingMessages([failedRow] as never[], true, 'session-A').inThread).toBe(failedRow)
-        await waitFor(() => expect(posts.length).toBe(1))
-        await act(async () => { posts[0]!.resolve() })
-        resetWaitingPlacement()
     })
 })
 

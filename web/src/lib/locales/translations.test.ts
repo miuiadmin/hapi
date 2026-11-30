@@ -281,3 +281,23 @@ describe('archive and restore copy', () => {
         }
     })
 })
+
+describe('waiting messages copy', () => {
+    const english: Record<string, string> = en
+    const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
+
+    it('says in every locale where a message stands behind the first in line, not the English copy', () => {
+        const key = 'queuedMessages.queuedPosition'
+        expect(english[key], 'en should define the key').toBeTruthy()
+        const every: Array<[string, Record<string, string>]> = [...dictionaries, ['en', english]]
+        for (const [locale, dict] of every) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            // The place is a number of the sentence, not something stuck on after it.
+            expect(translate(dict)(key, { position: 3 }), locale).toMatch(/3/)
+            expect(translate(dict)(key, { position: 3 }), locale).not.toContain('{position}')
+        }
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+        }
+    })
+})

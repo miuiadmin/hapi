@@ -35,6 +35,8 @@ export type OutboxedSend = {
 }
 
 let cache: OutboxedSend[] | null = null
+/** Counts the writes, for what is derived from the entries (see `sendOrderRank`): an entry can change in place. */
+let version = 0
 
 function storage(): Storage | null {
     try {
@@ -66,6 +68,7 @@ function load(): OutboxedSend[] {
 
 function write(entries: OutboxedSend[]): void {
     cache = entries
+    version += 1
     try {
         storage()?.setItem(STORAGE_KEY, JSON.stringify(entries))
     } catch {
@@ -102,9 +105,36 @@ export function listSends(sessionId: string): OutboxedSend[] {
     return load().filter((entry) => entry.input.sessionId === sessionId).map((entry) => ({ ...entry, input: { ...entry.input } }))
 }
 
+let orderCache: { version: number; sessionId: string; rank: ReadonlyMap<string, number> } | null = null
+
+/**
+ * Where each send this session still has on its way sits in the line to go out: the order they were
+ * posted in, and will be posted again in after a reload. A send said again — a retry — was
+ * remembered at the end, so that is where it is: it goes out behind what was typed since, whatever
+ * time it was first sent at. The thread orders this device's waiting messages by it.
+ *
+ * A send that failed is not in the line. Its row may be waiting again already — retried — while
+ * its entry still says it failed, until the retry is dispatched a moment later; such a row has no
+ * place yet, and so comes after the ones that have, which is where it will be posted from.
+ */
+export function sendOrderRank(sessionId: string): ReadonlyMap<string, number> {
+    const entries = load()
+    if (orderCache?.version === version && orderCache.sessionId === sessionId) return orderCache.rank
+    const rank = new Map<string, number>()
+    let place = 0
+    for (const entry of entries) {
+        if (entry.input.sessionId !== sessionId || entry.failed !== null) continue
+        rank.set(entry.input.localId, place)
+        place += 1
+    }
+    orderCache = { version, sessionId, rank }
+    return rank
+}
+
 /** Test seam: the page is reloaded, so the next read comes back from storage. */
 export function reloadSendOutboxForTests(): void {
     cache = null
+    version += 1
 }
 
 /** Test seam: nothing is waiting. */

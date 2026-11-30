@@ -2558,7 +2558,7 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
 
             <AssistantRuntimeProvider runtime={runtime}>
             {/* What can still be done with a message the agent does not have yet, shared by the
-                thread's waiting bubble and the queue panel above the composer. It reads the composer,
+                thread's waiting bubbles and the list of scheduled sends. It reads the composer,
                 so it sits inside the runtime. */}
             <QueuedMessageActionsProvider
                 api={props.api}
@@ -2793,7 +2793,6 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                             <QueuedMessagesBar
                                 sessionId={props.session.id}
                                 api={props.api}
-                                agentBusy={props.session.thinking}
                                 pendingSchedule={pendingSchedule}
                                 pendingScheduleRevision={pendingScheduleRevision}
                                 onEdit={({ pendingSchedule: restored }) => {

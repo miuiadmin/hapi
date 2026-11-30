@@ -7,6 +7,7 @@ import {
     reloadSendOutboxForTests,
     rememberSend,
     resetSendOutbox,
+    sendOrderRank,
 } from './sendOutbox'
 
 const input = (localId: string, sessionId = 'session-1'): SendMessageInput => ({
@@ -37,10 +38,13 @@ describe('send outbox', () => {
 
     it('marks a failed send with its reason, and only a send it has', () => {
         rememberSend(input('local-a'))
+        rememberSend(input('local-b'))
         markSendFailed('session-1', 'local-a', 'HTTP 502 Bad Gateway')
         expect(listSends('session-1')[0]?.failed).toBe('HTTP 502 Bad Gateway')
         markSendFailed('session-1', 'local-x', 'nothing to mark')
-        expect(listSends('session-1')).toHaveLength(1)
+        expect(listSends('session-1')).toHaveLength(2)
+        // A send that failed has left the line: the one behind it is first now.
+        expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0]])
     })
 
     it('is per session, and survives a reload', () => {
@@ -58,5 +62,27 @@ describe('send outbox', () => {
         expect(listSends('session-1')).toEqual([])
         rememberSend(input('local-a'))
         expect(listSends('session-1')).toHaveLength(1)
+    })
+
+    it('says where each send sits in the line to go out, and puts one said again — a retry — at the end', () => {
+        rememberSend(input('local-a'))
+        rememberSend(input('local-b'))
+        expect([...sendOrderRank('session-1')]).toEqual([['local-a', 0], ['local-b', 1]])
+        // Said again: one entry still, now behind the other. That is where it will be posted from.
+        rememberSend(input('local-a'))
+        expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0], ['local-a', 1]])
+        forgetSend('session-1', 'local-b')
+        expect([...sendOrderRank('session-1')]).toEqual([['local-a', 0]])
+    })
+
+    it('is per session, and follows the outbox through a reload and a reset', () => {
+        rememberSend(input('local-a', 'session-1'))
+        rememberSend(input('local-b', 'session-2'))
+        expect([...sendOrderRank('session-1')]).toEqual([['local-a', 0]])
+        expect([...sendOrderRank('session-2')]).toEqual([['local-b', 0]])
+        reloadSendOutboxForTests()
+        expect(sendOrderRank('session-1').get('local-a')).toBe(0)
+        resetSendOutbox()
+        expect(sendOrderRank('session-1').size).toBe(0)
     })
 })
