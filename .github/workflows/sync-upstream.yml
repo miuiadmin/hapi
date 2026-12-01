@@ -123,6 +123,10 @@ jobs:
         if: steps.merge.outputs.conflicted == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The checkout has two remotes by now (this step runs after `git remote add upstream`),
+          # and gh takes `upstream` for the repository when there is one: without this the label
+          # and the issue were asked of tiann/hapi, and refused (2026-12-01, twice).
+          GH_REPO: ${{ github.repository }}
           BEFORE: ${{ steps.merge.outputs.before }}
           UPSTREAM: ${{ steps.merge.outputs.upstream }}
           COUNT: ${{ steps.merge.outputs.count }}
