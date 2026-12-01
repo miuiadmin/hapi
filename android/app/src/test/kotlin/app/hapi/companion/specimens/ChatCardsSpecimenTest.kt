@@ -1,6 +1,36 @@
 package app.hapi.companion.specimens
 
 import android.content.Context
+import android.view.View
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import app.hapi.companion.feature.chat.ChatMedia
+import app.hapi.companion.feature.chat.LocalChatMedia
+import app.hapi.companion.feature.chat.LocalChatSettings
+import app.hapi.companion.feature.chat.SessionStatusPanel
+import app.hapi.companion.feature.chat.blocks.AgentReasoningBlockView
+import app.hapi.companion.feature.chat.blocks.GeneratedImageBlockView
+import app.hapi.companion.feature.chat.blocks.previewToolCall
+import app.hapi.companion.feature.chat.blocks.unbrokenPaths
+import app.hapi.companion.feature.settings.ChatSettings
+import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.theme.HapiTokensLight
+import app.hapi.protocol.chat.AgentReasoningBlock
+import app.hapi.protocol.chat.GeneratedImageBlock
+import app.hapi.protocol.chat.SessionStatusData
+import app.hapi.protocol.chat.ThreadGoal
+import app.hapi.protocol.chat.ThreadGoalStatus
+import app.hapi.protocol.wire.TodoItem
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -20,6 +50,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -79,6 +110,10 @@ class ChatCardsSpecimenTest {
     @Test fun listsDark() = lists(SpecimenTheme.Dark)
     @Test fun promptsLight() = prompts(SpecimenTheme.Light)
     @Test fun promptsDark() = prompts(SpecimenTheme.Dark)
+    @Test fun mediaLight() = media(SpecimenTheme.Light)
+    @Test fun mediaDark() = media(SpecimenTheme.Dark)
+    @Test fun statusLight() = status(SpecimenTheme.Light)
+    @Test fun statusDark() = status(SpecimenTheme.Dark)
 
     // ------------------------------------------------------------- measuring --
 
@@ -187,6 +222,70 @@ class ChatCardsSpecimenTest {
         obj("todos" to JsonArray(items.map { (content, status) -> obj("content" to JsonPrimitive(content), "status" to JsonPrimitive(status)) })),
     )
 
+    private fun failingImageLoader(): coil.ImageLoader {
+        // The reference hub's image endpoint answers 404 (web `fx-codex-generated-image`).
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val request = okhttp3.Request.Builder().url("https://hub.invalid/api/sessions/x/generated-images/y").build()
+        val response = okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(404).message("Not Found").build()
+        return coil.ImageLoader.Builder(context)
+            .components {
+                add(coil.intercept.Interceptor { chain ->
+                    coil.request.ErrorResult(drawable = null, request = chain.request, throwable = coil.network.HttpException(response))
+                })
+            }
+            .build()
+    }
+
+    private fun mediaOf(loader: coil.ImageLoader) = ChatMedia(
+        imageLoader = loader,
+        generatedImageUrl = { imageId -> "https://hub.invalid/api/sessions/s1/generated-images/$imageId" },
+    )
+
+    private fun imageBlock() = GeneratedImageBlock(
+        id = "m1", localId = null, createdAt = 0, invokedAt = null, imageId = "latency-chart",
+        fileName = "latency-chart.png", mimeType = null, source = null, meta = null,
+    )
+
+    /** `/goal` as the reference hub's `fx-codex-thread-goal-updated` carries it. */
+    private fun goalStatus() = SessionStatusData(
+        goal = ThreadGoal(
+            threadId = "t1", objective = "Ship the pagination fix", status = ThreadGoalStatus.ACTIVE, timeUsedSeconds = 42.0,
+        ),
+        tasks = listOf(
+            TodoItem(content = "Reproduce the crash", status = "completed"),
+            TodoItem(content = "Fix the null check in session list", status = "in_progress"),
+            TodoItem(content = "Add a regression test", status = "pending"),
+        ),
+    )
+
+    private fun reasoning(id: String) = AgentReasoningBlock(
+        id = id, localId = null, createdAt = 0, invokedAt = null, meta = null,
+        text = "Reconnect stampedes: if every client retries at once, a hub restart is followed by a thundering-herd of reconnects.",
+    )
+
+    /** A question whose turn is still running and has no answer yet (web `fx-permission-local-question-pending`). */
+    private fun pendingQuestion(): ToolCallBlock {
+        val block = previewToolCall("q1", "AskUserQuestion", state = ToolState.RUNNING)
+        block.tool = block.tool.copy(
+            input = obj(
+                "questions" to JsonArray(
+                    listOf(
+                        obj(
+                            "header" to JsonPrimitive("Database"),
+                            "question" to JsonPrimitive("Which database?"),
+                            "options" to JsonArray(
+                                listOf("Postgres", "SQLite").map { option ->
+                                    obj("label" to JsonPrimitive(option), "description" to JsonPrimitive(""))
+                                },
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        return block
+    }
+
     // -------------------------------------------------------------- specimens --
 
     private fun compaction(theme: SpecimenTheme) {
@@ -239,6 +338,32 @@ class ChatCardsSpecimenTest {
             }
         }
         compose.captureSpecimen("chat-lists", theme)
+    }
+
+    /** A generated image the hub cannot serve: the card's title and the unavailable line. */
+    private fun media(theme: SpecimenTheme) {
+        val loader = failingImageLoader()
+        compose.setContent {
+            CompositionLocalProvider(LocalChatMedia provides mediaOf(loader)) {
+                Specimen(theme, margins = 12.dp) {
+                    // As the transcript gives a tool-only message: 4px at either end.
+                    GeneratedImageBlockView(imageBlock(), Modifier.padding(vertical = 4.dp))
+                }
+            }
+        }
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasText("HTTP 404", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.captureSpecimen("chat-media-unavailable", theme)
+    }
+
+    /** The session status of a `/goal` session, open. */
+    private fun status(theme: SpecimenTheme) {
+        compose.setContent {
+            Specimen(theme, margins = 0.dp) { SessionStatusPanel(status = goalStatus()) }
+        }
+        compose.onNodeWithText(strings.getString(R.string.session_status_title), useUnmergedTree = true).performClick()
+        compose.captureSpecimen("chat-status", theme)
     }
 
     private fun prompts(theme: SpecimenTheme) {
@@ -431,8 +556,9 @@ class ChatCardsSpecimenTest {
         val count = textRect(strings.getString(R.string.chat_review_findings_one))
         val item = rect("review-finding")
         near(20.dp + 4.dp, card.top, "the card's own 4px above")
-        near(12.dp + 4.dp + 4.dp, card.left, "inset 8px")
-        near(400.dp - 8.dp, card.right, "inset 8px")
+        // `my-1`: above and below only; at the sides the message's own 4px is all there is.
+        near(12.dp + 4.dp, card.left, "inset 4px")
+        near(400.dp - 4.dp, card.right, "inset 4px")
         near(card.left + 1.dp + 12.dp, title.left, "the title 12px in")
         near(card.top + 1.dp + 8.dp + 1.dp, title.top, "the title centred in the badge's 22px")
         near(20.dp, title.h(), "a 14/20 title")
@@ -450,9 +576,224 @@ class ChatCardsSpecimenTest {
         near(count.bottom + 8.dp + 1.dp + 12.dp, item.top, "the finding 8px under the count")
         near(card.left + 1.dp + 12.dp + 1.dp + 12.dp, item.left, "the finding 12px in")
         near(card.right - 1.dp - 12.dp - 1.dp - 12.dp, item.right, "the finding 12px in")
-        compose.onNodeWithText(strings.getString(R.string.chat_review_confidence, "82%")).assertIsDisplayed()
-        compose.onNodeWithText("/repo/hub/src/pairing/manager.ts:1614-1619").assertIsDisplayed()
+        // `mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs leading-5`: two 12/20 lines.
+        val location = textRect("/repo/hub/src/pairing/manager.ts:1614-1619")
+        val confidenceLine = textRect(strings.getString(R.string.chat_review_confidence, "82%"))
+        near(item.top + 48.dp + 8.dp + 24.dp + 8.dp, location.top, "the location 8px under the body")
+        near(20.dp, location.h(), "a 12/20 line")
+        // Neither fits beside the other in the finding's width: the confidence wraps under the location, 4px below.
+        near(location.left, confidenceLine.left, "the confidence wraps under the location")
+        near(location.bottom + 4.dp, confidenceLine.top, "4px below it (`gap-y-1`)")
+        near(20.dp, confidenceLine.h(), "a 12/20 line")
+        near(item.bottom + 12.dp + 1.dp + 12.dp + 1.dp, card.bottom, "the finding's 12px and border, the body's 12px, the card's border")
     }
+
+    /**
+     * `GeneratedImageCard` for an image the hub answers 404 (web
+     * `fx-codex-generated-image`): a card 92% of the row wide at its start;
+     * 13px in, a 12/16 medium title in the hint color; 8px under it the
+     * unavailable line at 14/20 with the status as the web's loader reports
+     * it; 13px above the card's end.
+     */
+    @Test fun `an image that cannot load says so under its title`() {
+        val loader = failingImageLoader()
+        var view: View? = null
+        compose.setContent {
+            CompositionLocalProvider(LocalChatMedia provides mediaOf(loader)) {
+                Specimen(SpecimenTheme.Light, margins = 12.dp) {
+                    Box(Modifier.fillMaxWidth().testTag("stage")) {
+                        GeneratedImageBlockView(imageBlock(), Modifier.padding(vertical = 4.dp))
+                    }
+                }
+            }
+            view = LocalView.current
+        }
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasText("HTTP 404", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        val title = one("latency-chart.png")
+        val line = one("HTTP 404")
+        // The card's fill along the title's middle: from the thread's edge to 92% of the row.
+        val bitmap = compose.pixelsOf(view!!, "stage")
+        val row = ((title.midY().value - 20.dp.value) * 3f).toInt().coerceIn(0, bitmap.height - 1)
+        val fill = HapiTokensLight.toolCardBg.toArgb()
+        var left = -1
+        var right = -1
+        for (x in 0 until bitmap.width) {
+            if (sameInk(bitmap.getPixel(x, row), fill, 2)) {
+                if (left < 0) left = x
+                right = x
+            }
+        }
+        // (The stage begins at the thread's edge; the card's 1px border comes first.)
+        assertTrue(left in 2..4, "the card starts at the thread's edge, under its border: $left px")
+        assertTrue(
+            abs((right + 3 + 1) - 388.dp.value * 0.92f * 3f) <= 1.5f,
+            "the card ends at 92% of the row: ${right + 4} px",
+        )
+        near(12.dp + 1.dp + 12.dp, title.left, "the title 13px in")
+        near(20.dp + 4.dp + 1.dp + 12.dp, title.top, "13px under the card's top")
+        near(16.dp, title.h(), "a 12/16 title")
+        near(title.bottom + 8.dp, line.top, "the line 8px under the title (`mb-2`)")
+        near(25.dp, line.left, "the line where the title starts")
+        near(20.dp, line.h(), "a 14/20 line")
+    }
+
+    /**
+     * `SessionStatusPanel` on the web's reference (`fx-codex-thread-goal-updated`):
+     * a 6px-cornered box 12px in from the sides with a hairline border; its
+     * line 12px in and 8px under reads "Session status" at 12/16 semibold with
+     * a 10px `▼` at the other end; open, a rule, then 10px under it the goal
+     * under an 11px semibold upper-case heading — the objective at 14/20 and
+     * 2px under it the status and the time at 12/16.
+     */
+    @Test fun `the session status is the web's box over the thread`() {
+        compose.setContent {
+            Specimen(SpecimenTheme.Light, margins = 0.dp) { SessionStatusPanel(status = goalStatus()) }
+        }
+        compose.waitForIdle()
+        val title = one(strings.getString(R.string.session_status_title))
+        val marker = one("▼")
+        // The panel pads 12 at the sides and the top; the box is 1 + 32 + 1 tall while closed.
+        val boxTop = 20.dp + 12.dp
+        near(12.dp + 1.dp + 12.dp, title.left, "12px in")
+        near(boxTop + 1.dp + 8.dp, title.top, "8px under the top")
+        near(16.dp, title.h(), "a 12/16 title")
+        near(400.dp - 1.dp - 12.dp, marker.right, "the marker at the other end, 12px in")
+        compose.onNodeWithText(strings.getString(R.string.session_status_title), useUnmergedTree = true).performClick()
+        val heading = one(strings.getString(R.string.session_status_goal).uppercase())
+        val objective = one("Ship the pagination fix")
+        val state = one(strings.getString(R.string.session_status_goal_active) + " · 42.0s")
+        // (1) the top border, 32 the line, (1) the rule, then 10.
+        near(boxTop + 1.dp + 32.dp + 1.dp + 10.dp, heading.top, "the heading 10px under the rule")
+        near(16.5.dp, heading.h(), "an 11/16.5 heading")
+        near(25.dp, heading.left, "the section 12px in")
+        near(heading.bottom + 4.dp, objective.top, "the objective 4px under the heading (`mb-1`)")
+        near(20.dp, objective.h(), "a 14/20 line")
+        near(objective.bottom + 2.dp, state.top, "the state 2px under it (`mt-0.5`)")
+        near(16.dp, state.h(), "a 12/16 line")
+        // The tasks come 12px under the goal: their heading, then the list —
+        // its 14px mark and 5px before the first item's 14/20 line.
+        val tasks = one(strings.getString(R.string.session_status_tasks).uppercase() + " · 1/3")
+        near(state.bottom + 12.dp, tasks.top, "the tasks' heading 12px under the goal")
+        val firstTask = one("Reproduce the crash")
+        near(tasks.bottom + 4.dp, firstTask.top, "the first item 4px under the heading")
+        near(20.dp, firstTask.h(), "a 14/20 item")
+        near(25.dp + 18.dp, firstTask.left, "the mark and 5px before the item")
+    }
+
+    /**
+     * `ReasoningGroup` (`aui-reasoning-group my-3`, web
+     * `fx-claude-thinking-block`): 12px above the card and 12px below it; open,
+     * the text is 13px under the line (a 1px rule and 12px), in the foreground
+     * color like any other prose.
+     */
+    @Test fun `the reasoning card keeps 12px above and below it and opens under a rule`() {
+        var view: View? = null
+        compose.setContent {
+            CompositionLocalProvider(LocalChatSettings provides ChatSettings(reasoningCollapsed = true)) {
+                Specimen(SpecimenTheme.Light, margins = 12.dp) {
+                    Column {
+                        AgentReasoningBlockView(reasoning("r1"))
+                        Text(
+                            "Jitter desynchronizes clients so a hub restart does not trigger a thundering-herd.",
+                            modifier = Modifier.testTag("after"),
+                        )
+                    }
+                }
+            }
+            view = LocalView.current
+        }
+        compose.waitForIdle()
+        val card = rect("reasoning-card")
+        val toggle = rect("reasoning-toggle")
+        val after = rect("after")
+        // The card's tag is on the box that carries the margin.
+        near(20.dp, card.top, "the box begins with the thread")
+        near(card.top + 12.dp, toggle.top, "12px of margin above the card's line")
+        near(36.dp, toggle.h(), "10 + 16 + 10")
+        near(12.dp, card.bottom - toggle.bottom, "12px of margin under it")
+        near(card.bottom, after.top, "what follows starts at the box's end")
+        compose.onNodeWithTag("reasoning-toggle", useUnmergedTree = true).performClick()
+        val body = rect("reasoning-body")
+        val text = one("Reconnect stampedes")
+        near(toggle.bottom, body.top, "the body begins where the line ends")
+        near(toggle.bottom + 1.dp + 12.dp, text.top, "the rule's pixel, then 12px (a first paragraph has no top margin)")
+        assertTrue(abs((text.h().value * 3f) % 28f) <= 1f, "whole 15/28 lines: ${text.h()}")
+        near(26.dp, text.left, "14px in from the card's edge (12 + 14)")
+        val ink = compose.pixelsOf(view!!, "reasoning-body")
+        val pixels = IntArray(ink.width * ink.height).also { ink.getPixels(it, 0, ink.width, 0, 0, ink.width, ink.height) }
+        val foreground = HapiTokensLight.fg.toArgb()
+        val hint = HapiTokensLight.hint.toArgb()
+        val inForeground = pixels.count { sameInk(it, foreground, 24) }
+        val inHint = pixels.count { sameInk(it, hint, 12) }
+        assertTrue(inForeground > 400, "the text is in the foreground color: $inForeground px")
+        assertTrue(inHint * 20 < inForeground, "not in the hint color: $inHint px against $inForeground")
+    }
+
+    /** A question nothing has answered yet is the web's closed card (`fx-permission-local-question-pending`): its summary, 8px under the detail line, and no room kept below. */
+    @Test fun `a pending question leaves no empty room under its summary`() {
+        compose.setContent {
+            Specimen(SpecimenTheme.Light, margins = 12.dp) {
+                ToolCallBlockView(pendingQuestion(), basePath = null, modifier = Modifier.testTag("question-card"))
+            }
+        }
+        compose.waitForIdle()
+        val card = rect("question-card")
+        val subtitle = one("Which database?")
+        near(20.dp, card.top, "the card at the specimen's top")
+        near(20.dp + 12.dp, one("Database").top, "the title 12px under the card's top")
+        near(24.dp, subtitle.left, "the detail line from the column's start")
+        near(16.dp, subtitle.h(), "a 12/16 line")
+        // `p-3 pb-2`: 8px under the detail line and nothing after it.
+        near(subtitle.bottom + 8.dp, card.bottom, "8px under the detail line")
+        near(57.5.dp, card.h(), "12 + 17.5 + 4 + 16 + 8")
+    }
+
+    /**
+     * The web's `break-words`: Chrome never ends a line after a `/`, so a path
+     * in a tool card's title is one word, cut where it stops fitting (measured
+     * in the web's engine with `webref/linebreak-probe.cjs`); Android's line
+     * breaker ends a line after every slash.
+     */
+    @Test fun `a path in a tool card title is one word`() {
+        val path = "/repo/hub/migrations/0007_add_index.sql"
+        assertEquals("README.md", unbrokenPaths("README.md"), "no slash, nothing to join")
+        assertEquals("/\u2060a/\u2060b/\u2060c", unbrokenPaths("/a/b/c"))
+        var lines: List<String> = emptyList()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    Text(
+                        unbrokenPaths(path),
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 17.5.sp, fontWeight = FontWeight.Medium),
+                        onTextLayout = { result ->
+                            // The joiners are invisible; read the lines without them.
+                            lines = (0 until result.lineCount).map {
+                                result.layoutInput.text.subSequence(result.getLineStart(it), result.getLineEnd(it)).toString().replace("\u2060", "")
+                            }
+                        },
+                        modifier = Modifier.width(210.dp),
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        // Roboto at 14px in 210px: the slash is never where it breaks.
+        assertEquals(listOf("/repo/hub/migrations/0007_add", "_index.sql"), lines)
+    }
+
+    /** The one node whose text contains [part], as a box. */
+    private fun one(part: String): DpRect =
+        compose.onAllNodes(hasText(part, substring = true), useUnmergedTree = true).fetchSemanticsNodes().single().box()
+
+    private fun SemanticsNode.box(): DpRect = with(compose.density) {
+        DpRect(boundsInRoot.left.toDp(), boundsInRoot.top.toDp(), boundsInRoot.right.toDp(), boundsInRoot.bottom.toDp())
+    }
+
+    private fun sameInk(pixel: Int, colour: Int, tolerance: Int): Boolean =
+        listOf(16, 8, 0).all { shift -> abs(((pixel shr shift) and 0xFF) - ((colour shr shift) and 0xFF)) <= tolerance }
+
 
     @Test fun `a to-do or plan card counts its items in English and shows them in the card`() {
         compose.setContent {

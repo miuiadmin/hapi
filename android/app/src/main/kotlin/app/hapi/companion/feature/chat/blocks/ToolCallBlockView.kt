@@ -40,6 +40,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -280,6 +283,14 @@ internal fun ToolSummaryRow(
     }
 }
 
+/**
+ * [title] with a word joiner (U+2060) after every `/`, which is where the
+ * web's engine never ends a line and Android's does. Zero width, and the
+ * caller keeps the text as written for whatever reads it.
+ */
+internal fun unbrokenPaths(title: String): String =
+    if ('/' in title) title.replace("/", "/\u2060") else title
+
 @Composable
 internal fun ToolSummaryLayout(
     icon: ImageVector,
@@ -314,13 +325,20 @@ internal fun ToolSummaryLayout(
                         imageVector = icon, contentDescription = null, tint = tokens.toolCardAccent,
                         modifier = Modifier.padding(top = 1.75.dp, end = 8.dp).size(14.dp),
                     )
+                    // web: `break-words`. Chrome never breaks a line after a
+                    // `/`, so a path in the title is one word, cut where it
+                    // stops fitting; Android's line breaker breaks after every
+                    // `/`. A word joiner after each keeps it whole, and the
+                    // node still reads as written.
                     Text(
-                        title,
+                        unbrokenPaths(title),
                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 17.5.sp, fontWeight = FontWeight.Medium),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = if (stacked) 2 else Int.MAX_VALUE,
                         overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clearAndSetSemantics { text = AnnotatedString(title) },
                     )
                 }
                 subtitle?.let {

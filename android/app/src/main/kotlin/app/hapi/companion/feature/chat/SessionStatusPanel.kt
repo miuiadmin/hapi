@@ -1,23 +1,22 @@
 package app.hapi.companion.feature.chat
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -29,36 +28,51 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
-import app.hapi.companion.ui.components.HapiCircleDotGlyph
-import app.hapi.companion.ui.components.HapiSquareCheckGlyph
-import app.hapi.companion.ui.components.HapiSquareGlyph
+import app.hapi.companion.ui.theme.HapiPalette
+import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.companion.feature.chat.blocks.ChecklistItem
+import app.hapi.companion.feature.chat.blocks.ChecklistList
+import app.hapi.companion.feature.chat.blocks.ChecklistState
+import app.hapi.protocol.chat.formatDuration
 import app.hapi.protocol.chat.SessionStatusData
 import app.hapi.protocol.chat.SessionStatusSubagent
 import app.hapi.protocol.chat.SessionSubagentState
 import app.hapi.protocol.chat.ThreadGoalStatus
 import app.hapi.protocol.chat.elapsedSince
-import app.hapi.protocol.chat.formatCompactDuration
 import kotlinx.coroutines.delay
 
-/** Live-state tone for still-running rows (emerald in the shared palette). */
-private val RunningTone = androidx.compose.ui.graphics.Color(0xFF059669)
+/** Live-state tone for still-running rows (the web's `text-emerald-600`). */
+private val RunningTone = HapiPalette.emerald600
 
-/** Live-state tone for rows blocked on someone else (amber in the shared palette). */
-private val WaitingTone = androidx.compose.ui.graphics.Color(0xFFD97706)
+/** Live-state tone for rows blocked on someone else (the web's `text-amber-600`). */
+private val WaitingTone = HapiPalette.amber600
+
+/** The summary's `▼`: `text-[10px]` on the line height it inherits (4/3). */
+private val MarkerStyle = HapiTypography.wholeLines(TextStyle(fontSize = 10.sp, lineHeight = (40f / 3).sp))
+
+/** A section's heading: `mb-1 text-[11px] font-semibold uppercase tracking-wide text-[hint]` on the 1.5 line a bare `text-[11px]` inherits. */
+private val HeadingStyle = HapiTypography.wholeLines(
+    TextStyle(fontSize = 11.sp, lineHeight = 16.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.275.sp),
+)
 
 /** Two columns once the panel is at least this wide (phone portrait stays single-column). */
 private val TwoColumnMinWidth = 640.dp
 
-/** Scroll cap for the expanded body: half the screen, never more than 24rem. */
+/** Scroll cap for the expanded body: half the window, never more than 24rem (`max-h-[min(50dvh,24rem)]`). */
 private val BodyMaxHeight = 384.dp
 
 /**
@@ -66,6 +80,14 @@ private val BodyMaxHeight = 384.dp
  * todo snapshot, in-flight subagents and background terminals. Collapsed by
  * default; expands in place above the transcript. The clock only ticks while
  * at least one row is still moving.
+ *
+ * Drawn as the web's `SessionStatusPanel`: a box 12px in from the sides and
+ * the top (`mx-3 mt-3`), 6px corners, a hairline border on the subtle
+ * background; its one line, 12px in and 8px under, reads "Session status" at
+ * 12/16 semibold with a 10px `▼` in the hint color at the other end that
+ * turns over once open; under a rule, the sections 12px in, 10px under and
+ * 12px apart, each under an 11px semibold upper-case heading in the hint
+ * color.
  */
 @Composable
 internal fun SessionStatusPanel(
@@ -75,40 +97,45 @@ internal fun SessionStatusPanel(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val nowMs = rememberNowMillis(status.hasLiveElapsed)
 
-    Surface(
+    val tokens = MaterialTheme.hapiTokens
+    // The border takes a pixel of the box, as a CSS border does.
+    val shape = RoundedCornerShape(6.dp)
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.hapi.divider),
+            .padding(start = 12.dp, end = 12.dp, top = 12.dp)
+            .clip(shape)
+            .background(tokens.subtleBg)
+            .border(1.dp, tokens.border, shape)
+            .padding(1.dp),
     ) {
-        Column {
-            Row(
+        // web: `flex items-center gap-2 px-3 py-2 text-xs font-semibold text-[fg]`.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.session_status_title),
+                style = HapiTypography.wholeLines(MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)),
+                color = tokens.fg,
+            )
+            // web: `ml-auto text-[10px] text-[hint]`, turned over once open.
+            Text(
+                text = "▼",
+                style = MarkerStyle,
+                color = MaterialTheme.hapi.hint,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.session_status_title),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = "▼",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.hapi.hint,
-                    modifier = Modifier
-                        .padding(start = 8.dp)
-                        .rotate(if (expanded) 180f else 0f),
-                )
-            }
-            if (expanded) {
-                HorizontalDivider(color = MaterialTheme.hapi.divider)
-                StatusSections(status = status, nowMs = nowMs)
-            }
+                    .weight(1f)
+                    .wrapContentWidth(Alignment.End)
+                    .rotate(if (expanded) 180f else 0f),
+            )
+        }
+        if (expanded) {
+            HorizontalDivider(color = tokens.border)
+            StatusSections(status = status, nowMs = nowMs)
         }
     }
 }
@@ -143,11 +170,11 @@ private fun StatusSections(status: SessionStatusData, nowMs: Long) {
             status.terminals.isNotEmpty() || status.undiscoveredTerminalCount > 0
         },
     )
-    val halfScreen = LocalConfiguration.current.screenHeightDp.dp * 0.5f
+    val halfWindow = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * 0.5f
 
     BoxWithConstraints(
         modifier = Modifier
-            .heightIn(max = minOf(halfScreen, BodyMaxHeight))
+            .heightIn(max = minOf(halfWindow, BodyMaxHeight))
             .verticalScroll(rememberScrollState()),
     ) {
         val rows: List<List<StatusSectionKind>> = if (maxWidth >= TwoColumnMinWidth) {
@@ -188,7 +215,7 @@ private fun SectionContent(kind: StatusSectionKind, status: SessionStatusData, n
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 val used = if (goal.timeUsedSeconds > 0) {
-                    " · " + formatCompactDuration(goal.timeUsedSeconds * 1000)
+                    " · " + formatDuration(goal.timeUsedSeconds * 1000)
                 } else {
                     ""
                 }
@@ -205,13 +232,22 @@ private fun SectionContent(kind: StatusSectionKind, status: SessionStatusData, n
             title = stringResource(R.string.session_status_tasks) +
                 " · ${status.tasks.count { it.status == "completed" }}/${status.tasks.size}",
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                status.tasks.forEach { task ->
-                    TaskRow(text = task.content, status = task.status)
-                }
-            }
+            // The same list the to-do and plan cards draw (web `ChecklistList`).
+            ChecklistList(
+                items = status.tasks.map { task ->
+                    ChecklistItem(
+                        state = when (task.status) {
+                            "completed" -> ChecklistState.DONE
+                            "in_progress" -> ChecklistState.IN_PROGRESS
+                            else -> ChecklistState.PENDING
+                        },
+                        text = task.content.ifEmpty { stringResource(R.string.session_status_task_empty) },
+                    )
+                },
+            )
         }
 
+        // web: `flex flex-col gap-1.5`.
         StatusSectionKind.SUBAGENTS -> Section(title = stringResource(R.string.session_status_subagents)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 status.subagents.forEach { subagent ->
@@ -277,14 +313,11 @@ private fun goalStatusLabel(status: String): String = when (status) {
     else -> status
 }
 
+/** web: `<section class="min-w-0">` under an `h3` of `mb-1 text-[11px] font-semibold uppercase tracking-wide text-[hint]`. */
 @Composable
 private fun Section(title: String, content: @Composable () -> Unit) {
     Column {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.hapi.hint,
-        )
+        Text(text = title.uppercase(), style = HeadingStyle, color = MaterialTheme.hapi.hint)
         Column(modifier = Modifier.padding(top = 4.dp)) {
             content()
         }
@@ -292,42 +325,9 @@ private fun Section(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun TaskRow(text: String, status: String) {
-    val completed = status == "completed"
-    val inProgress = status == "in_progress"
-    val tone = when {
-        completed -> RunningTone
-        inProgress -> MaterialTheme.hapi.link
-        else -> MaterialTheme.hapi.hint
-    }
-    val trimmed = text.trim()
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        // Status mark follows the batch-11 glyph ruling: OEM emoji fonts
-        // colorize ☑/◉/☐, so the mark renders as stroke glyphs (14dp, toned).
-        Icon(
-            imageVector = when {
-                completed -> HapiSquareCheckGlyph
-                inProgress -> HapiCircleDotGlyph
-                else -> HapiSquareGlyph
-            },
-            contentDescription = null,
-            modifier = Modifier.size(14.dp),
-            tint = tone,
-        )
-        Text(
-            text = trimmed.ifEmpty { stringResource(R.string.session_status_task_empty) },
-            style = MaterialTheme.typography.bodyMedium,
-            color = tone,
-            textDecoration = if (completed) TextDecoration.LineThrough else null,
-            modifier = Modifier.padding(start = 6.dp),
-        )
-    }
-}
-
-@Composable
 private fun SubagentRow(subagent: SessionStatusSubagent, nowMs: Long) {
     val tone = when (subagent.state) {
-        SessionSubagentState.ERROR -> MaterialTheme.colorScheme.error
+        SessionSubagentState.ERROR -> HapiPalette.red600
         SessionSubagentState.WAITING -> WaitingTone
         else -> RunningTone
     }
@@ -338,8 +338,10 @@ private fun SubagentRow(subagent: SessionStatusSubagent, nowMs: Long) {
     }
     val elapsed = elapsedSince(subagent.startedAt, subagent.endedAt ?: nowMs)
     Column {
+        // web: `flex min-w-0 items-baseline gap-1.5`: the dot and the state
+        // `text-xs` in the tone, the title `text-sm` in the foreground color.
         Row(verticalAlignment = Alignment.Top) {
-            Text("●", style = MaterialTheme.typography.labelSmall, color = tone)
+            Text("●", style = MaterialTheme.typography.labelMedium, color = tone)
             Text(
                 text = subagent.title,
                 style = MaterialTheme.typography.bodyMedium,
@@ -352,7 +354,7 @@ private fun SubagentRow(subagent: SessionStatusSubagent, nowMs: Long) {
                 text = label + (elapsed?.let { " · $it" } ?: ""),
                 style = MaterialTheme.typography.labelMedium,
                 color = tone,
-                modifier = Modifier.padding(start = 8.dp),
+                modifier = Modifier.padding(start = 6.dp),
             )
         }
         subagent.detail?.let { detail ->

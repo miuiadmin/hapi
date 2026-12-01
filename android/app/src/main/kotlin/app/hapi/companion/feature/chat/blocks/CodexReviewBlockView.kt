@@ -52,7 +52,8 @@ import kotlin.math.roundToInt
 fun CodexReviewBlockView(block: CodexReviewBlock, modifier: Modifier = Modifier) {
     val review = block.review
     val tokens = MaterialTheme.hapiTokens
-    // `my-1` in a message that is `px-1` wide: 4px around the card. (A
+    // `my-1` in a message that is `px-1` wide: 4px above and below the card,
+    // and nothing at its sides — the message's own 4px are the row's. (A
     // border takes a pixel of its box, as a CSS border does.)
     val shape = RoundedCornerShape(8.dp)
     Surface(
@@ -60,7 +61,7 @@ fun CodexReviewBlockView(block: CodexReviewBlock, modifier: Modifier = Modifier)
         color = tokens.subtleBg,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 4.dp)
+            .padding(vertical = 4.dp)
             .border(1.dp, tokens.border, shape)
             .testTag("review-card-${block.id}"),
     ) {
@@ -207,13 +208,18 @@ private fun FindingItem(finding: CodexReviewFinding) {
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.padding(top = 8.dp),
             ) {
+                // `mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs leading-5 text-[hint]`: 12/20 lines.
                 Text(
                     text = formatLocation(finding) ?: stringResource(R.string.chat_review_location_missing),
-                    style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 20.sp),
+                    style = HapiTypography.wholeLines(HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 20.sp)),
                     color = hint,
                 )
                 formatPercent(finding.confidenceScore)?.let {
-                    Text(text = stringResource(R.string.chat_review_confidence, it), style = HapiTypography.caption, color = hint)
+                    Text(
+                        text = stringResource(R.string.chat_review_confidence, it),
+                        style = HapiTypography.wholeLines(HapiTypography.caption.copy(lineHeight = 20.sp)),
+                        color = hint,
+                    )
                 }
             }
         }

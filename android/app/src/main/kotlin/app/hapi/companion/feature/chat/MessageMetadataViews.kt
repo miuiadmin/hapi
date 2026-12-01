@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
@@ -41,6 +42,10 @@ import app.hapi.companion.ui.components.HapiIcons
  * response's row reads copy, the fork options, share-a-turn, details, time; a
  * user message's runs the other way (web `align="end"`): the time, share,
  * the fork options, copy. An item with nothing to show is left out.
+ *
+ * @param afterEndMargin the margin the block above ends with on the web (a
+ * reasoning block's `my-3`, a review card's `my-1`): the row's own `mt-1`
+ * folds into it, as CSS margins of neighbours do.
  */
 @Composable
 internal fun MessageActionsRow(
@@ -51,15 +56,17 @@ internal fun MessageActionsRow(
     share: (() -> Unit)? = null,
     info: (() -> Unit)? = null,
     timestamp: String? = null,
+    afterEndMargin: Dp = 0.dp,
 ) {
     val copy = copyText?.takeIf { it.isNotBlank() }?.let { rememberFullTextCopy(it, revertAfterMs = 1_500) }
     val detailsLabel = stringResource(R.string.chat_message_details)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
-        // web: `mt-1` over a 20px row.
+        // web: `mt-1` over a 20px row, unless the block above already ends
+        // with a margin at least that wide.
         modifier = modifier
-            .padding(top = 4.dp)
+            .padding(top = (4.dp - afterEndMargin).coerceAtLeast(0.dp))
             .height(20.dp)
             .testTag("chat-response-actions"),
     ) {

@@ -74,7 +74,11 @@ import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.GeneratedImageBlock
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
+import coil.network.HttpException
+import coil.request.ErrorResult
+import coil.request.ImageResult
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -119,16 +123,19 @@ private fun GeneratedMediaCard(block: GeneratedImageBlock, modifier: Modifier = 
         border = BorderStroke(1.dp, tokens.border),
         modifier = modifier.fillMaxWidth(0.92f),
     ) {
-        Column(Modifier.padding(12.dp)) {
-            Text(
-                text = stringResource(R.string.media_displayed_header, label, block.fileName),
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.hapi.hint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            content()
+        // The border takes a pixel of the box, as a CSS border does.
+        Box(Modifier.padding(1.dp)) {
+            Column(Modifier.padding(12.dp)) {
+                Text(
+                    text = stringResource(R.string.media_displayed_header, label, block.fileName),
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.hapi.hint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                content()
+            }
         }
     }
 }
@@ -137,6 +144,18 @@ private fun GeneratedMediaCard(block: GeneratedImageBlock, modifier: Modifier = 
 @Composable
 private fun mediaLabel(block: GeneratedImageBlock): String =
     stringResource(generatedMediaKind(block.mimeType).labelRes)
+
+/**
+ * What the web's loader reports for a failed load, which is what it shows
+ * after "{label} is unavailable": for a bad status "HTTP 404", for an I/O
+ * error its message; nothing for the rest (a decode error), and the caller's
+ * own wording stands in.
+ */
+private fun mediaFailureText(result: ImageResult): String? = when (val cause = (result as? ErrorResult)?.throwable) {
+    is HttpException -> "HTTP ${cause.response.code}"
+    is IOException -> cause.message?.takeIf { it.isNotBlank() }
+    else -> null
+}
 
 /** Web: `{label} is unavailable. {error}` in `text-sm text-[app-hint]`. */
 @Composable
@@ -164,7 +183,7 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
     val media = LocalChatMedia.current
     val url = remember(block.imageId) { media.generatedImageUrl(block.imageId) }
     var viewerOpen by remember(block.id) { mutableStateOf(false) }
-    var failed by remember(block.id) { mutableStateOf(false) }
+    var failure by remember(block.id) { mutableStateOf<String?>(null) }
     val label = mediaLabel(block)
     val loader = media.imageLoader
 
@@ -191,8 +210,8 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
     }
 
     GeneratedMediaCard(block, modifier) {
-        if (failed) {
-            GeneratedMediaErrorLine(label, error = null)
+        if (failure != null) {
+            GeneratedMediaErrorLine(label, error = failure)
             return@GeneratedMediaCard
         }
         // `flex min-h-32 min-w-[12rem] items-center justify-center rounded-xl
@@ -211,7 +230,7 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
                 imageLoader = loader,
                 contentDescription = block.fileName,
                 contentScale = ContentScale.Fit,
-                onState = { state -> failed = state is AsyncImagePainter.State.Error },
+                onState = { state -> failure = (state as? AsyncImagePainter.State.Error)?.let { mediaFailureText(it.result) } },
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 448.dp)

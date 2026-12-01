@@ -152,23 +152,31 @@ private fun QuestionSummary(tool: ChatToolCall, details: QuestionToolDetails, st
             ToolTiming(tool)
             ToolStatusIndicator(tool.state)
         }
-        // The answers; a question's own line only when there are several.
-        Column(
-            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            details.questions.forEach { q ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (count > 1) {
-                        (q.header ?: q.question).takeIf { it.isNotEmpty() }?.let {
-                            Text(it, style = HapiTypography.caption, color = MaterialTheme.hapi.hint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // The answers; a question's own line only when there are several. A
+        // question nothing has answered yet (the web's closed pending card)
+        // leaves the box out altogether rather than reserving room under it.
+        val hasAnswers = details.questions.any { question ->
+            (count > 1 && !(question.header ?: question.question).isNullOrEmpty()) ||
+                questionAnswerSummary(question, otherLabel, emptyLabel) != null
+        }
+        if (hasAnswers) {
+            Column(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                details.questions.forEach { q ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (count > 1) {
+                            (q.header ?: q.question).takeIf { it.isNotEmpty() }?.let {
+                                Text(it, style = HapiTypography.caption, color = MaterialTheme.hapi.hint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
-                    }
-                    questionAnswerSummary(q, otherLabel, emptyLabel)?.let { answer ->
-                        Text(
-                            answer, style = MaterialTheme.typography.bodyMedium,
-                            maxLines = if (count == 1) 2 else 1, overflow = TextOverflow.Ellipsis,
-                        )
+                        questionAnswerSummary(q, otherLabel, emptyLabel)?.let { answer ->
+                            Text(
+                                answer, style = MaterialTheme.typography.bodyMedium,
+                                maxLines = if (count == 1) 2 else 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }

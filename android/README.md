@@ -667,6 +667,36 @@ user's command output sits at the end of the row at 92% of it; an assistant's
 takes the row. `TerminalText` is the plain terminal-look panel that tool
 stdout is still shown in.
 
+### Cards that sit in a message
+
+- **A path in a tool card's title is one word.** The web's titles wrap with
+  `break-words`, and Chrome never ends a line after a `/`: a path too long
+  for a line is cut where it stops fitting, not at a slash. Android's line
+  breaker ends a line after every slash, so `unbrokenPaths()` puts a word
+  joiner (U+2060) after each one; the node's text stays as written
+  (`clearAndSetSemantics`). Prose wraps as before.
+- **The action row under a message** has `mt-1`: 4px. A block that ends with
+  a margin of its own — a reasoning card's `my-3`, a review card's `my-1` —
+  swallows it, as neighbouring CSS margins collapse into the wider one:
+  `MessageActionsRow(afterEndMargin = …)`, which `ChatTranscript` works out
+  from the message's last block.
+- **The reasoning card** (`AgentReasoningBlockView`) is `aui-reasoning-group
+  my-3 rounded-2xl`: 12px above and below it, inside the message. Open, the
+  text sits under a 1px rule at 12px from it and 14 from the sides, in the
+  foreground color like any other Markdown, in a box at most 60% of the
+  window high that scrolls inside.
+- **The session status** (`SessionStatusPanel`) is the web's `<details>`: a
+  box 12px in from the sides and the top, 6px corners, a hairline border on
+  the subtle background; its line reads the title at 12/16 semibold with a
+  10px `▼` at the other end; open, a rule and the sections — goal, tasks
+  (the same `ChecklistList` the to-do and plan cards draw), subagents,
+  terminals — 12px in, 10px under, 12px apart, each under an 11px semibold
+  upper-case heading.
+- **A generated image the hub cannot serve** shows the web's line under the
+  card's title — "{label} is unavailable. HTTP 404" — with the status the
+  loader reported; a question with no answer yet leaves no empty room under
+  its summary.
+
 Icons the web client has are drawn in its own outlines:
 `ui/components/HapiIcons.kt` is generated from the web's SVGs by
 `bun run gen:icons` (repo root; the list is `ICONS` in

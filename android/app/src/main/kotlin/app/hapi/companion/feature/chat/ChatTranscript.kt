@@ -49,7 +49,9 @@ import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
 import app.hapi.companion.feature.chat.share.ShareTurnSelection
 import app.hapi.data.store.ChatHistoryPagingState
 import app.hapi.protocol.chat.AggregatedAssistantMeta
+import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.CliOutputBlock
+import app.hapi.protocol.chat.CodexReviewBlock
 import app.hapi.protocol.chat.GeneratedImageBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupBlock
@@ -399,6 +401,7 @@ internal fun ChatTranscript(
                                     share = if (shareable) ({ onShareTurn(row.block) }) else null,
                                     info = footer?.detailsBlock?.let { details -> { onShowMessageInfo(details) } },
                                     timestamp = (footer?.timestamp ?: userTime)?.let { rememberMessageTimestamp(it) },
+                                    afterEndMargin = endMarginOf(row.block),
                                 )
                             }
                         }
@@ -503,6 +506,15 @@ internal class MessageLayout(
  * assistant's and every part of it is a tool part (`toolOnly` in
  * `AssistantMessage.tsx`, which then pads the root `py-1` instead of `px-1`).
  */
+/** The margin the web gives a block at its end, which the action row's `mt-1` folds into. */
+private fun endMarginOf(block: VisibleChatBlock): Dp = when (block) {
+    // `aui-reasoning-group my-3`
+    is AgentReasoningBlock -> 12.dp
+    // `CodexReviewCard`: `my-1`
+    is CodexReviewBlock -> 4.dp
+    else -> 0.dp
+}
+
 internal fun messageLayout(blocks: List<VisibleChatBlock>): MessageLayout {
     val n = blocks.size
     val starts = BooleanArray(n)
