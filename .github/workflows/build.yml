@@ -320,8 +320,8 @@ jobs:
   # binaries are built with: on a Linux runner that one's bundler cannot read the installed store
   # in passkey.bundle.test.ts ("Unexpected reading file … node_modules/.bun/…").
   #
-  # Not in `release`'s `needs` yet: a few runs on this line first, to see which suites hold on a
-  # GitHub runner; after that it holds the release back.
+  # `release` waits for it: all three legs held on a GitHub runner on 2026-12-01 (core 1.5 min,
+  # web 3 min, cli 3.5 min), and a release is not published from a line whose suites are red.
   tests:
     runs-on: ubuntu-latest
     strategy:
@@ -386,7 +386,7 @@ jobs:
         run: bun run test:cli
 
   release:
-    needs: [binaries, android, android-web]
+    needs: [binaries, android, android-web, tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

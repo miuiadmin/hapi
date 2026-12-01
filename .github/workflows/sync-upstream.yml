@@ -146,13 +146,23 @@ jobs:
             echo
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } > "$BODY"
-          gh label create upstream-sync --color D93F0B --description 'The daily sync could not merge upstream main into stack' >/dev/null 2>&1 || true
-          NUMBER=$(gh issue list --label upstream-sync --state open --json number,title | jq -r --arg title "$TITLE" '.[] | select(.title == $title) | .number' | head -n 1)
+          # The label is a convenience. On its first run (2026-12-01) it could not be made and the
+          # issue was not opened either; the issue no longer depends on it.
+          if gh label create upstream-sync --color D93F0B --description 'The daily sync could not merge upstream main into stack' 2> "$RUNNER_TEMP/label.err"; then
+            LABEL=upstream-sync
+          else
+            echo "::warning::could not make the label upstream-sync: $(tr '\n' ' ' < "$RUNNER_TEMP/label.err" | cut -c1-200)"
+            LABEL=$(gh label list --search upstream-sync --json name --jq '.[] | select(.name == "upstream-sync") | .name' 2>/dev/null | head -n 1)
+          fi
+          NUMBER=$(gh issue list --state open --limit 100 --json number,title | jq -r --arg title "$TITLE" '.[] | select(.title == $title) | .number' | head -n 1)
           if [ -n "$NUMBER" ]; then
             gh issue comment "$NUMBER" --body-file "$BODY"
+          elif [ -n "$LABEL" ]; then
+            NUMBER=$(gh issue create --title "$TITLE" --label "$LABEL" --body-file "$BODY" | sed -E 's|.*/issues/([0-9]+).*|\1|')
           else
-            NUMBER=$(gh issue create --title "$TITLE" --label upstream-sync --body-file "$BODY" | sed -E 's|.*/issues/([0-9]+).*|\1|')
+            NUMBER=$(gh issue create --title "$TITLE" --body-file "$BODY" | sed -E 's|.*/issues/([0-9]+).*|\1|')
           fi
+          [ -n "$NUMBER" ] || { echo '::error::the conflict was found, but no issue was written; the lines above say why'; exit 1; }
           echo "::error::upstream/main conflicts with stack: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$NUMBER"
           if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
             curl -fsS -m 20 -o /dev/null -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
