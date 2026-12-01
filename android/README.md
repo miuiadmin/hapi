@@ -469,15 +469,8 @@ baseline and 5.9px below — measured on the web); captions 12sp/16sp; markdown
 headings 16.8/16/15.2/14.7/14.4/14.1sp semibold as the web's
 `markdown-text.tsx`, the second on a 24sp line and the rest on the body's 28sp.
 `HapiTypography.wholeLines(style)` gives any style such whole line boxes.
-**Known gap:** a line with a glyph Roboto lacks in it — measured with Chinese
-characters and `→` — is taller on Android than the line-height it is given.
-The platform's text engine sizes a line by the tallest font any of its runs
-uses, and the fallback fonts have more leading than Roboto: 12/16 comes out
-18, 14/17.5 comes out 21, 10/10 comes out 15, and `includeFontPadding`,
-`LineHeightStyle.Mode.Fixed` and `BasicText` change none of it. A browser
-keeps the line box of the first font and lets the glyph overflow it. Styles
-with room to spare (15/28, 14/24, 16/24) are not affected; the tight ones are
-not pinned to the web's height yet.
+How a line keeps its height when a glyph of it comes from another font —
+Chinese, an arrow, an emoji — is under **Text** below.
 Markdown blocks sit as the web's margins leave them (`Markdown.kt`, the larger
 of two neighbours' margins wins): paragraphs 10dp apart, 16dp above an h1/h2
 and 12dp above an h3/h4, lists 10dp, quotes and tables 12dp, a rule 16dp, list
@@ -567,6 +560,112 @@ Generated images, videos and files sit in the web's `GeneratedImageCard`
 blue chip with a sparkle and the command's name — on the line of the text, or
 above it once the text wraps (`extractLeadingDirectives`,
 `blocks/UserTextBlockView.kt`); a lone `/compact` is the whole bubble.
+
+### Text
+
+`Text` is the app's own (`ui/components/HapiText.kt`), not Material's: a file
+that imports `androidx.compose.material3.Text` again — a screen or a specimen —
+fails `TextImportsTest`. It has Material's signature and resolves its
+arguments as Material's does. What it adds is the browser's rule for
+`line-height`: a line box comes from the style's first font and its
+`line-height`, and a glyph that fell back to another font — Chinese, an arrow,
+an emoji — does not make the line taller. Android sizes a line by the tallest
+font any run of it used, and Compose always asks for that: its
+`fallbackLineSpacing` is `true` in every version up to 1.11, and
+`LineHeightStyle.Mode.Fixed` only spaces the lines evenly and then pads the
+paragraph back. Under Material's `Text` a 12/16 line was 16 with Latin text
+and 18 with one Chinese character in it, 14/17.5 was 21, 11/16 was 16.3.
+
+The text is laid out with whole, fixed line boxes and then put where the same
+text would sit if nothing in it had needed another font: its first baseline
+where that Latin reference's is, as tall as the reference, its baselines passed
+on to `alignByBaseline()`, its intrinsic heights read the same way. The
+reference is a paragraph of `x` and one of `x x` wrapping onto a second line,
+measured once per style with the measurer the theme provides
+(`LocalLineBoxes`). Latin text ends up pixel for pixel where Material's `Text`
+put it, the trimmed first and last lines of a style included. Two things
+follow the web instead:
+
+- A `line-height` under the font's own height, for one line (`10/10`, `11/11`):
+  the font's box is centred on the line and the text is as tall as the line,
+  as `leading-none` boxes on the web. Compose cannot make a line shorter than
+  its font, so the box is cut, not the layout; several such lines keep the
+  step Compose gives them.
+- What reads a text's box — the accessibility services, the tests — is told
+  it the box the caller sees, not the taller one the paragraphs were laid out
+  at.
+
+Text is left alone when the rule does not apply to it: no `line-height`, a
+style that includes the font padding, inline content, or a span that changes a
+font, a size or a baseline.
+
+For the people adding text:
+
+- Give every style a `line-height`. Text without one is not corrected.
+- A text's box already is its line. Don't pin a text's height to its
+  `line-height` around it (`Modifier.lineBox` once did, in the menus, the
+  date picker and the session list): the wrapper only hid the problem.
+- Where a text's box decides how tall something is, and the web's element is
+  one line, the style needs whole line boxes —
+  `HapiTypography.wholeLines(style)`, or `LineHeightStyle(Alignment.Center,
+  Trim.None)` in the style itself (the action menu's heading and the date
+  picker's weekdays have them). A style that trims its first and last line
+  (Material's slots don't; `HapiTypography.caption` and its kin do) is as
+  tall as the font's box, in every script alike.
+
+### Code blocks
+
+`CodeBlock` (`ui/markdown/CodeBlock.kt`) is the web's code surface, in either
+of its two looks:
+
+- **Markdown's** (`SyntaxHighlighter` + `CodeHeader`): pass `compact = false`
+  and `codeEndPadding = 16.dp`. 14/20 text, the language — or `text` — as the
+  label, on the body's 28px line (the header 44px with its buttons), the code
+  16px from the right edge.
+- **The web `CodeBlock`'s own** (the default): tool results and terminal
+  output. 12/16 text, the code 32px from the right edge, a label of its own —
+  `title` when it is not blank, else the language, else "Code" — on a 16.5px
+  line (the header 38px with its buttons, 32.5px without).
+
+Shared by both: the header's 22px buttons (`showActions = false` inside
+something that is itself a button), a gutter of line numbers as wide as the
+widest of them — three digits at least — in the code's font plus 12px at
+either side (`startLine` for a slice of a file), one trailing newline closing
+the last line rather than starting another, wrapping at container width when
+`LocalCodeWrap` is on and horizontal scrolling otherwise.
+`collapseLongContent` cuts the body at `collapsedHeight` under a "Preview
+truncated" note when the code is over 18 lines or 1800 characters; what is
+cut is laid out at its whole height and clipped from the top, as `max-height`
+with `overflow: hidden` does — a text measured inside the shorter box centres
+its lines in it.
+
+**Colours** are the web's (`CodeHighlights.kt`): shiki's `github-light` /
+`github-dark` — red keywords, dark-blue strings, blue numbers, booleans and
+built-ins, purple function, class and command names, gray comments, and
+everything else in the code's own colour. The `highlights` library classifies
+the C-like languages (with `true` and the scripts' own types read as
+constants, and `fun name(`, `class Name(`, `new Name(` and a capital after a
+`:` coloured as names); shell — which the CLI output card is passed off as
+too — and JSON are two small scanners written here, following the web's
+grammar where it is regular: the word that starts a command is a command name
+(its built-ins are constants, its control words keywords), what follows is an
+argument, options and integers are constants, a quote closes on its own line,
+a `#` that starts a word comments the line out, heredoc text is a string.
+Still plain here and coloured on the web: types the C-like languages write in
+lower case, object properties, template strings, and every other language
+(YAML, SQL, HTML, CSS, diffs…).
+
+**The CLI output card** (`feature/chat/blocks/CliOutputBlockView.kt`) is what
+a user's `/command` echoes as: a card in the tool card's colour (20px
+corners, 12px inside) with the command's name over the output as a code block
+labelled "Terminal output" — the tagged sections built and labelled as the
+web's `CliOutputBlock` does it (`CliOutputContent.kt`: "Command", "Command
+message", "Command args", "Stdout", "Stderr"), a preview over 14 lines or
+1600 characters. The card is a button that opens the whole output in a dialog
+(`HapiAlertDialog` with a body, `content = …`, and no row of buttons). A
+user's command output sits at the end of the row at 92% of it; an assistant's
+takes the row. `TerminalText` is the plain terminal-look panel that tool
+stdout is still shown in.
 
 Icons the web client has are drawn in its own outlines:
 `ui/components/HapiIcons.kt` is generated from the web's SVGs by
@@ -794,6 +893,10 @@ and lint passed. Pixel 6 (Android 17/API 37): installed and visually checked the
 home toolbar, hub/settings menu, applying/clearing filters, English/Chinese
 switching and code-copy feedback. Code headers keep an 18dp action icon inside
 a 48dp touch target, at the trailing edge even with short language labels.
+(Since the fork's 18th styling batch the code header is the web's instead: a
+22px button with a 14px glyph, 10px from the block's trailing edge — see
+`CodeBlock.kt`; `CodeBlockLayoutTest` measures the new size, `CodeSpecimenTest`
+the rest of the block and the CLI output card.)
 
 API 36 ARM64 emulator (macOS Hypervisor.Framework): 8 targeted instrumentation
 tests passed, including 5 new toolbar/code-layout regressions (320dp width,

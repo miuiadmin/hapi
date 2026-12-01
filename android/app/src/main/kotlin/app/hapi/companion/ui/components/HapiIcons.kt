@@ -117,6 +117,7 @@ object HapiIcons {
     val ToolStatusPending: ImageVector by lazy { webIcon(Specs.ToolStatusPending) }
     val ToolStatusRunning: ImageVector by lazy { webIcon(Specs.ToolStatusRunning) }
     val ToolDetails: ImageVector by lazy { webIcon(Specs.ToolDetails) }
+    val CliOutput: ImageVector by lazy { webIcon(Specs.CliOutput) }
     val ReasoningChevron: ImageVector by lazy { webIcon(Specs.ReasoningChevron) }
 
     /** Every spec by the icon's name in `shared/icons/hapi-icons.json`; `HapiIconsParityTest` reads it. */
@@ -219,6 +220,7 @@ object HapiIcons {
         "tool-status-pending" to Specs.ToolStatusPending,
         "tool-status-running" to Specs.ToolStatusRunning,
         "tool-details" to Specs.ToolDetails,
+        "cli-output" to Specs.CliOutput,
         "reasoning-chevron" to Specs.ReasoningChevron,
     )
 
@@ -1025,6 +1027,15 @@ object HapiIcons {
 
         /** `DetailsIcon` — `components/ToolCard/ToolCard.tsx`. */
         val ToolDetails = spec("ToolDetails", viewport = 16f, shapes = arrayOf(shape("M6 3l5 5-5 5", stroke = true, strokeWidth = 1.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)))
+
+        /** `CliIcon` — `components/CliOutputBlock.tsx`. */
+        val CliOutput = spec(
+            "CliOutput", viewport = 16f,
+            shapes = arrayOf(
+                shape("M3 4.5l3 3-3 3", stroke = true, strokeWidth = 1.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                shape("M8.5 10.5h4", stroke = true, strokeWidth = 1.5f, cap = StrokeCap.Round),
+            ),
+        )
 
         /** `ChevronIcon` — `components/assistant-ui/reasoning.tsx`. */
         val ReasoningChevron = spec("ReasoningChevron", stroke = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round, shapes = arrayOf(shape("M9 18 L15 12 L9 6")))

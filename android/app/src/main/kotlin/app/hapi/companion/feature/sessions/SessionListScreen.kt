@@ -53,7 +53,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
-import androidx.compose.material3.Text
+import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberSwipeToDismissBoxState
@@ -129,7 +129,6 @@ import app.hapi.companion.ui.components.HapiActionMenuItem
 import app.hapi.companion.ui.components.HapiBottomSheet
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMenuAnchor
-import app.hapi.companion.ui.components.lineBox
 import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
@@ -845,7 +844,7 @@ private fun SectionHeader(
                 color = MaterialTheme.hapiTokens.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.lineBox(20.sp),
+                modifier = Modifier,
             )
             if (pinned) {
                 // web `PinnedSectionIcon`: 14px in the hint color, a pixel up.
@@ -870,7 +869,7 @@ private fun CountLabel(count: Int) {
         ),
         color = MaterialTheme.hapi.hint,
         maxLines = 1,
-        modifier = Modifier.lineBox(16.5.sp),
+        modifier = Modifier,
     )
 }
 
@@ -947,7 +946,7 @@ private fun DirectoryGroupHeader(
             color = MaterialTheme.hapiTokens.fg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).lineBox(20.sp),
+            modifier = Modifier.weight(1f),
         )
         CountLabel(count)
     }
@@ -996,7 +995,7 @@ private fun BucketLabel(kind: RunningBucket, count: Int) {
             ),
             color = color,
             maxLines = 1,
-            modifier = Modifier.lineBox(16.5.sp),
+            modifier = Modifier,
         )
     }
 }
@@ -1303,7 +1302,7 @@ private fun SessionRowHeaderLine(
             color = tokens.fg.copy(alpha = if (summary.active) 1f else 0.5f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).lineBox(20.sp).testTag("session-title"),
+            modifier = Modifier.weight(1f).testTag("session-title"),
         )
         // A model error outranks the other marks (web): it gets a dot of its own.
         if (marks.modelError) {
@@ -1335,7 +1334,7 @@ private fun SessionRowHeaderLine(
                         ),
                         color = tokens.badgeWarningText,
                         maxLines = 1,
-                        modifier = Modifier.lineBox(11.sp).testTag("session-pending-word"),
+                        modifier = Modifier.testTag("session-pending-word"),
                     )
                 }
             }
@@ -1382,7 +1381,7 @@ private fun SessionRowHeaderLine(
                         style = MaterialTheme.typography.bodySmall,
                         color = hint,
                         maxLines = 1,
-                        modifier = Modifier.lineBox(16.sp).testTag("session-todo"),
+                        modifier = Modifier.testTag("session-todo"),
                     )
                 }
             }
@@ -1392,7 +1391,7 @@ private fun SessionRowHeaderLine(
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.badgeWarningText,
                     maxLines = 1,
-                    modifier = Modifier.lineBox(16.sp).testTag("session-pending-count"),
+                    modifier = Modifier.testTag("session-pending-count"),
                 )
             }
             if (marks.running) {
@@ -1428,7 +1427,7 @@ private fun SessionRowHeaderLine(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .offset { IntOffset(0, with(density) { 0.5.dp.roundToPx() }) }
-                    .lineBox(16.sp)
+                    
                     .testTag("session-time"),
             )
         }
@@ -1480,7 +1479,7 @@ private fun MetaLine(text: String) {
         color = MaterialTheme.hapi.hint,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.lineBox(16.sp).testTag("session-meta"),
+        modifier = Modifier.testTag("session-meta"),
     )
 }
 
@@ -1540,7 +1539,7 @@ private fun AttachedJobLine(job: AttachedJob, now: Long) {
                     color = color,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.lineBox(11.sp),
+                    modifier = Modifier,
                 )
             },
             status = {
@@ -1550,7 +1549,7 @@ private fun AttachedJobLine(job: AttachedJob, now: Long) {
                     color = color.copy(alpha = 0.8f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.lineBox(11.sp).testTag("session-attached-job-status"),
+                    modifier = Modifier.testTag("session-attached-job-status"),
                 )
             },
         )
@@ -1734,7 +1733,7 @@ private fun RowScope.FoldButton(onClick: () -> Unit, icon: ImageVector, text: St
             style = MaterialTheme.typography.bodySmall,
             color = hint,
             maxLines = 1,
-            modifier = Modifier.lineBox(16.sp).testTag("$tag-text"),
+            modifier = Modifier.testTag("$tag-text"),
         )
     }
 }

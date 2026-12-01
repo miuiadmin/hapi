@@ -15,7 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +62,15 @@ import kotlinx.serialization.json.JsonPrimitive
  * the web `chat/presentation.ts` port), and its icon is an emoji the web shows
  * as-is — so does this, in the system's emoji font.
  */
+/**
+ * A time inside a 12/16 line, as the web's `MessageTimestamp` without
+ * `leading-none` is (`text-[10px]` under `text-xs`): 10px type on a line of
+ * 10 × 4/3, and narrow enough to wrap when the row is tight.
+ */
+private val lineTime = HapiTypography.wholeLines(
+    HapiTypography.caption.copy(fontSize = 10.sp, lineHeight = (40f / 3).sp, fontFeatureSettings = "tnum"),
+)
+
 @Composable
 fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
     val compact = remember(block) { getCompactionPresentation(block.event) }
@@ -115,13 +124,8 @@ fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
                             compact.tokenDelta?.let { Text("· $it", style = body, color = hint) }
                             Text(
                                 text = rememberMessageTimestamp(block.createdAt),
-                                style = HapiTypography.wholeLines(
-                                    HapiTypography.caption.copy(
-                                        fontSize = 10.sp, lineHeight = 10.sp, fontFeatureSettings = "tnum",
-                                    ),
-                                ),
+                                style = lineTime,
                                 color = hint,
-                                modifier = Modifier.noShrink(),
                             )
                             if (compact.hasSummary) Icon(
                                 imageVector = HapiIcons.ChevronDown,
@@ -156,9 +160,7 @@ fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
     val presentation = remember(block) { getEventPresentation(block.event) }
     val hint = MaterialTheme.hapi.hint
     val body = HapiTypography.wholeLines(MaterialTheme.typography.bodySmall)
-    val time = HapiTypography.wholeLines(
-        HapiTypography.caption.copy(fontSize = 10.sp, lineHeight = 10.sp, fontFeatureSettings = "tnum"),
-    )
+    val time = lineTime
     // web `SystemStatusLine`: a message padded 4px above and below, its line
     // centred and at most 92% of the row wide — `mx-auto w-fit max-w-[92%] px-2
     // text-center text-xs text-[app-hint] opacity-80` — one flex row of the
@@ -178,10 +180,11 @@ fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
             ) {
                 presentation.icon?.let { StatusEmoji(it, Modifier.noShrink()) }
                 Text(text = presentation.text, style = body, color = hint, textAlign = TextAlign.Center)
-                // web `MessageTimestamp`: the event's own time, 10px.
+                // web `MessageTimestamp`: the event's own time, 10px on a 13.3px
+                // line; a time with its date in it wraps when the row is tight.
                 Text(
                     text = rememberMessageTimestamp(block.createdAt), style = time, color = hint,
-                    modifier = Modifier.noShrink().testTag("status-time"),
+                    modifier = Modifier.testTag("status-time"),
                 )
             }
         }

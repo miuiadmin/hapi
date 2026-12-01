@@ -2,7 +2,7 @@ package app.hapi.companion.feature.chat.blocks
 
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue

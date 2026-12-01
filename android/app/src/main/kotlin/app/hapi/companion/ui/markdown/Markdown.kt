@@ -24,7 +24,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import app.hapi.companion.R
+import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -44,6 +45,7 @@ import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
@@ -302,10 +304,24 @@ private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolea
                 // the code header and raw-source fallback kept around it.
                 MermaidDiagramView(code = code)
             } else {
-                CodeBlock(code = code, language = language)
+                // Markdown's block (web `SyntaxHighlighter` + `CodeHeader`): 14/20, labelled
+                // with the language or "text", the code 16px from the right edge.
+                CodeBlock(
+                    code = code,
+                    language = language?.takeIf { it != "unknown" },
+                    compact = false,
+                    codeEndPadding = 16.dp,
+                    fallbackLabel = stringResource(R.string.code_plain_fallback),
+                )
             }
         }
-        is IndentedCodeBlock -> CodeBlock(code = node.literal.orEmpty().trimEnd('\n'), language = null)
+        is IndentedCodeBlock -> CodeBlock(
+            code = node.literal.orEmpty().trimEnd('\n'),
+            language = null,
+            compact = false,
+            codeEndPadding = 16.dp,
+            fallbackLabel = stringResource(R.string.code_plain_fallback),
+        )
         is TableBlock -> MarkdownTable(node)
         is ThematicBreak -> HorizontalDivider(color = MaterialTheme.hapi.divider)
         is HtmlBlock -> HtmlBlockFallback(node.literal.orEmpty())

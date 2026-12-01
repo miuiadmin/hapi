@@ -191,6 +191,7 @@ export const ICONS: readonly IconSource[] = [
     { id: 'tool-status-pending', file: 'components/ToolCard/ToolCard.tsx', component: 'ToolStatusIcon', nth: 2 },
     { id: 'tool-status-running', file: 'components/ToolCard/ToolCard.tsx', component: 'ToolStatusIcon', nth: 3 },
     { id: 'tool-details', file: 'components/ToolCard/ToolCard.tsx', component: 'DetailsIcon' },
+    { id: 'cli-output', file: 'components/CliOutputBlock.tsx', component: 'CliIcon' },
     // The reasoning block's toggle: a 12px chevron that turns a quarter when open.
     { id: 'reasoning-chevron', file: 'components/assistant-ui/reasoning.tsx', component: 'ChevronIcon' },
 ]

@@ -1,7 +1,7 @@
 package app.hapi.companion.feature.chat
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.Text
+import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule

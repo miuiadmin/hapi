@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -27,6 +29,13 @@ import app.hapi.companion.R
  * delegates scaling (including Android 14's nonlinear scaling) to the
  * platform.
  */
+/**
+ * The measurer the app's `Text` lays its Latin references out with (see
+ * `ui/components/HapiText.kt`): one for the whole composition, given by
+ * `HapiTheme`. A text outside the theme measures with one of its own.
+ */
+val LocalLineBoxes = staticCompositionLocalOf<TextMeasurer?> { null }
+
 object HapiTypography {
     /**
      * JetBrains Mono NL (SIL OFL 1.1; license in the font's name table). The

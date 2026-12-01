@@ -12,7 +12,16 @@
     <!-- Markdown / code / diff rendering (B-M2d1) -->
     <string name="code_copy">コピー</string>
     <string name="code_copied">コピーしました</string>
-    <string name="code_plain_fallback">テキスト</string>
+<string name="code_plain_fallback">text</string>
+    <!-- Code blocks and the CLI output card, labelled as the web labels them (its own English, not translated there). -->
+    <string name="code_block_fallback">Code</string>
+    <string name="code_truncated">プレビューは切り詰められています — 詳細を開くと全出力を表示します</string>
+    <string name="cli_section_command_name">コマンド</string>
+    <string name="cli_section_command_message">コマンドメッセージ</string>
+    <string name="cli_section_command_args">コマンド引数</string>
+    <string name="cli_section_stdout">標準出力</string>
+    <string name="cli_section_stderr">標準エラー</string>
+    <string name="cli_output_terminal_label">Terminal output</string>
     <string name="mermaid_render_error">図を表示できませんでした。</string>
     <string name="diff_binary_file">バイナリファイルは表示されません</string>
     <string name="diff_show_more">さらに %1$d 行を表示</string>

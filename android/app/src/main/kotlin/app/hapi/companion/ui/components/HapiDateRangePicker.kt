@@ -20,7 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +38,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -85,7 +85,15 @@ object HapiDatePickerDefaults {
     val ArrowShape = RoundedCornerShape(8.dp)
     /** `mb-2` under the month's name, `mb-1` under the weekdays, `mt-2` over the footer. */
     val Gaps: Dp = 8.dp
-    val WeekdayStyle: TextStyle = TextStyle(fontSize = 10.sp, lineHeight = 15.sp, letterSpacing = 0.sp)
+    // Whole line boxes (`leading-[15px]`): the row is as tall as the line, in
+    // every script.
+    val WeekdayStyle: TextStyle =
+        TextStyle(
+            fontSize = 10.sp,
+            lineHeight = 15.sp,
+            letterSpacing = 0.sp,
+            lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+        )
 }
 
 /**
@@ -173,7 +181,7 @@ fun HapiDateRangePickerPanel(
             MonthArrow(stringResource(R.string.sessions_time_filter_previous_month), "‹", Modifier.align(Alignment.CenterStart).testTag("date-picker-previous")) {
                 month = month.minusMonths(1)
             }
-            Box(Modifier.align(Alignment.Center).lineBox(20.sp)) {
+            Box(Modifier.align(Alignment.Center)) {
                 Text(
                     text = monthTitle,
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
@@ -190,7 +198,7 @@ fun HapiDateRangePickerPanel(
         Row(Modifier.fillMaxWidth()) {
             weekdays.forEach { weekday ->
                 Box(Modifier.weight(1f).padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-                    Text(text = weekday, style = HapiDatePickerDefaults.WeekdayStyle, color = hint, maxLines = 1, modifier = Modifier.lineBox(15.sp))
+                    Text(text = weekday, style = HapiDatePickerDefaults.WeekdayStyle, color = hint, maxLines = 1, modifier = Modifier)
                 }
             }
         }
@@ -240,7 +248,7 @@ fun HapiDateRangePickerPanel(
                                         else -> hint
                                     },
                                     maxLines = 1,
-                                    modifier = Modifier.lineBox(16.sp),
+                                    modifier = Modifier,
                                 )
                             }
                         } else {
@@ -268,7 +276,7 @@ fun HapiDateRangePickerPanel(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 // One line of 12/16: the line's box is 16px whatever the script's font (CJK at 12px is taller).
-                modifier = Modifier.testTag("date-picker-hint").lineBox(16.sp),
+                modifier = Modifier.testTag("date-picker-hint"),
             )
             if (start != null) {
                 Text(
@@ -280,7 +288,7 @@ fun HapiDateRangePickerPanel(
                         .clip(HapiDatePickerDefaults.DayShape)
                         .clickable(onClick = onClear)
                         .testTag("date-picker-clear")
-                        .lineBox(16.sp),
+                        ,
                 )
             }
         }
@@ -299,7 +307,7 @@ private fun MonthArrow(label: String, glyph: String, modifier: Modifier, onClick
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.lineBox(24.sp)) {
+        Box(Modifier) {
             Text(text = glyph, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.hapi.hint, maxLines = 1)
         }
     }

@@ -22,7 +22,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -293,11 +293,13 @@ internal fun ToolSummaryLayout(
     val tokens = MaterialTheme.hapiTokens
     val hint = MaterialTheme.hapi.hint
     // The web tool card header (`CardHeader p-3`, `pb-2` under a detail line):
-    // 12px of padding — 8px below when there is a detail line — a 14px glyph
-    // 8px before a 14/17.5 medium title (`break-words`: it wraps), the detail
-    // line 4px under it in monospace at 12/16 (`font-mono text-xs
-    // text-[tool-card-subtitle] break-all`), and the trailing icons centred
-    // on the whole column, 2px up when there is a detail line.
+    // 12px of padding — 8px below when there is a detail line — then a column
+    // (`flex-1 flex-col gap-1`) of a row and, 4px under it, the detail line.
+    // The row: a 14px glyph 8px before a 14/17.5 medium title (`break-words`:
+    // it wraps). The detail line starts where the column does, under the glyph
+    // too, in monospace at 12/16 (`font-mono text-xs text-[tool-card-subtitle]
+    // break-all`). The trailing icons sit beside the column, centred on it,
+    // 2px up when there is a detail line.
     Column(
         Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 38.dp)
@@ -305,29 +307,30 @@ internal fun ToolSummaryLayout(
         verticalArrangement = Arrangement.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.Top) {
-                // The web's glyph for the tool, 14px, stroked at 1.8.
-                Icon(
-                    imageVector = icon, contentDescription = null, tint = tokens.toolCardAccent,
-                    modifier = Modifier.padding(top = 1.75.dp, end = 8.dp).size(14.dp),
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // The web's glyph for the tool, 14px, stroked at 1.8.
+                    Icon(
+                        imageVector = icon, contentDescription = null, tint = tokens.toolCardAccent,
+                        modifier = Modifier.padding(top = 1.75.dp, end = 8.dp).size(14.dp),
+                    )
                     Text(
                         title,
                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 17.5.sp, fontWeight = FontWeight.Medium),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = if (stacked) 2 else Int.MAX_VALUE,
                         overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
+                        modifier = Modifier.weight(1f),
                     )
-                    subtitle?.let {
-                        Text(
-                            it,
-                            style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                            color = tokens.toolCardSubtitle,
-                            maxLines = if (stacked) 2 else Int.MAX_VALUE,
-                            overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
-                        )
-                    }
+                }
+                subtitle?.let {
+                    Text(
+                        it,
+                        style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                        color = tokens.toolCardSubtitle,
+                        maxLines = if (stacked) 2 else Int.MAX_VALUE,
+                        overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    )
                 }
             }
             if (!stacked) SummaryTrailing(expanded, status, if (subtitle == null) Modifier else Modifier.offset(y = -2.dp))

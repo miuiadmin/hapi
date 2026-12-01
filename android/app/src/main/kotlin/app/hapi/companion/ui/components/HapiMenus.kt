@@ -27,7 +27,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ProvidableCompositionLocal
@@ -47,7 +46,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.composed
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -57,8 +55,8 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -77,7 +75,6 @@ import app.hapi.companion.ui.theme.HapiTokenSet
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
  * The web client's menus, for the code that still draws with Material's.
@@ -114,7 +111,13 @@ object HapiActionMenuDefaults {
     val ItemSpacing: Dp = 12.dp
     /** Between two rows of the menu (`gap-1`). */
     val RowGap: Dp = 4.dp
-    val HeadingStyle: TextStyle = TextStyle(fontSize = 10.sp, lineHeight = 15.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.25.sp)
+    val HeadingStyle: TextStyle = TextStyle(
+        fontSize = 10.sp,
+        lineHeight = 15.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.25.sp,
+        lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+    )
 }
 
 /** A view menu's measures. */
@@ -130,21 +133,6 @@ object HapiMenuDefaults {
     val ItemSpacing: Dp = 8.dp
     val HeadingStyle: TextStyle
         @Composable get() = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)
-}
-
-/**
- * A text's box is exactly its line's height, as a CSS line-height makes it:
- * a script whose font is taller than the line (CJK at 12px is) would else
- * make the row taller, since Compose never makes a line shorter than its
- * font's box. The glyphs' box is centered on the line, and cut to it when it
- * is taller. For one line of text.
- */
-internal fun Modifier.lineBox(lineHeight: TextUnit): Modifier = composed {
-    val heightPx = with (LocalDensity.current) { lineHeight.toPx() }.roundToInt()
-    layout { measurable, constraints ->
-        val placeable = measurable.measure(constraints)
-        layout(placeable.width, heightPx) { placeable.placeRelative(0, (heightPx - placeable.height) / 2) }
-    }
 }
 
 /** The menu's box, as the web's: shadow, hairline, canvas, 4px of padding (the hairline laid out inside the shadow). */
@@ -330,7 +318,7 @@ fun HapiMenuHeading(text: String, modifier: Modifier = Modifier) {
         color = MaterialTheme.hapi.hint,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier.padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 4.dp).lineBox(16.sp),
+        modifier = modifier.padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 4.dp),
     )
 }
 
@@ -396,7 +384,7 @@ fun HapiMenuItem(
             }
         }
         // One line of 14/20: the label's box is 20px tall whatever its script's font.
-        Box(Modifier.weight(1f, fill = false).lineBox(20.sp)) {
+        Box(Modifier.weight(1f, fill = false)) {
             CompositionLocalProvider(
                 LocalContentColor provides if (enabled) color else color.copy(alpha = 0.38f),
                 LocalTextStyle provides MaterialTheme.typography.bodyMedium,
@@ -455,10 +443,10 @@ fun HapiMenuDetailItem(
                 LocalContentColor provides tokens.fg,
                 LocalTextStyle provides MaterialTheme.typography.bodyMedium,
             ) {
-                Box(Modifier.lineBox(20.sp)) { label() }
+                Box(Modifier) { label() }
             }
             if (detail != null) {
-                Box(Modifier.padding(top = 2.dp).lineBox(16.sp)) {
+                Box(Modifier.padding(top = 2.dp)) {
                     CompositionLocalProvider(
                         LocalContentColor provides MaterialTheme.hapi.hint,
                         LocalTextStyle provides MaterialTheme.typography.bodySmall,
@@ -512,7 +500,7 @@ fun HapiMenuDateRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(Modifier.lineBox(20.sp)) {
+            Box(Modifier) {
                 Text(
                     text = label,
                     style = MaterialTheme.typography.bodyMedium,
@@ -542,7 +530,7 @@ fun HapiActionMenuHeading(modifier: Modifier = Modifier, text: String = stringRe
         color = MaterialTheme.hapi.hint,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier.padding(horizontal = 12.dp, vertical = 6.dp).lineBox(15.sp),
+        modifier = modifier.padding(horizontal = 12.dp, vertical = 6.dp),
     )
 }
 
@@ -590,7 +578,7 @@ fun HapiActionMenuItem(
                 color = tint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false).lineBox(24.sp),
+                modifier = Modifier.weight(1f, fill = false),
             )
             trailing?.invoke()
         }
@@ -637,7 +625,7 @@ fun HapiActionMenuRow(
         Box(Modifier.size(HapiActionMenuDefaults.ItemIcon), contentAlignment = Alignment.Center) {
             if (icon != null) CompositionLocalProvider(LocalContentColor provides hint) { icon() }
         }
-        Box(Modifier.weight(1f, fill = false).lineBox(24.sp)) {
+        Box(Modifier.weight(1f, fill = false)) {
             CompositionLocalProvider(
                 LocalContentColor provides if (enabled) color else color.copy(alpha = 0.38f),
                 LocalTextStyle provides MaterialTheme.typography.bodyLarge,

@@ -5,7 +5,16 @@
     <!-- Markdown / code / diff rendering (B-M2d1) -->
     <string name="code_copy">Копировать</string>
     <string name="code_copied">Скопировано</string>
-    <string name="code_plain_fallback">текст</string>
+<string name="code_plain_fallback">text</string>
+    <!-- Code blocks and the CLI output card, labelled as the web labels them (its own English, not translated there). -->
+    <string name="code_block_fallback">Code</string>
+    <string name="code_truncated">Предпросмотр обрезан — откройте детали для полного вывода</string>
+    <string name="cli_section_command_name">Команда</string>
+    <string name="cli_section_command_message">Сообщение команды</string>
+    <string name="cli_section_command_args">Аргументы команды</string>
+    <string name="cli_section_stdout">Stdout</string>
+    <string name="cli_section_stderr">Stderr</string>
+    <string name="cli_output_terminal_label">Terminal output</string>
     <string name="code_wrap_enable">Включить перенос строк</string>
     <string name="code_wrap_disable">Отключить перенос строк</string>
     <string name="mermaid_render_error">Не удалось отобразить диаграмму.</string>

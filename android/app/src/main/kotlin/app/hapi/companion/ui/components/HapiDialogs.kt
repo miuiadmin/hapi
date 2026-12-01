@@ -2,9 +2,12 @@ package app.hapi.companion.ui.components
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -61,12 +64,20 @@ import app.hapi.companion.ui.theme.hapiTokens
 @Composable
 fun HapiAlertDialog(
     onDismissRequest: () -> Unit,
-    confirmButton: @Composable () -> Unit,
     modifier: Modifier = Modifier,
+    confirmButton: (@Composable () -> Unit)? = null,
     dismissButton: (@Composable () -> Unit)? = null,
     icon: (@Composable () -> Unit)? = null,
     title: (@Composable () -> Unit)? = null,
     text: (@Composable () -> Unit)? = null,
+    /**
+     * Something shown rather than said: the dialog's body under its header,
+     * 12px below it (`mt-3`), in the foreground colour, at most three
+     * quarters of the window high and scrolled inside
+     * (`max-h-[75vh] overflow-auto`). A dialog with a body and no buttons
+     * has no row of buttons.
+     */
+    content: (@Composable () -> Unit)? = null,
     showCloseButton: Boolean = true,
     /** The whole last row, for a dialog whose buttons are not simply at its end (the rename dialog's). */
     footer: (@Composable RowScope.() -> Unit)? = null,
@@ -107,15 +118,29 @@ fun HapiAlertDialog(
                             CompositionLocalProvider(LocalTextStyle provides bodyStyle, LocalContentColor provides hint) { text() }
                         }
                     }
+                    if (content != null) {
+                        BoxWithConstraints(modifier = Modifier.padding(top = if (title != null || text != null) 12.dp else 0.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = maxHeight * 0.75f)
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                CompositionLocalProvider(LocalContentColor provides tokens.fg) { content() }
+                            }
+                        }
+                    }
                     // The footer: `mt-4 flex gap-2 justify-end`.
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (footer != null) footer() else {
-                            dismissButton?.invoke()
-                            confirmButton()
+                    if (footer != null || confirmButton != null || dismissButton != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (footer != null) footer() else {
+                                dismissButton?.invoke()
+                                confirmButton?.invoke()
+                            }
                         }
                     }
                 }

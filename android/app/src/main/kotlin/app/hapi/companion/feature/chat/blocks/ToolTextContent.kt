@@ -10,7 +10,8 @@ import app.hapi.companion.ui.markdown.CodeBlock
 @Composable
 internal fun ToolTextContent(code: String, language: String? = null, terminal: Boolean = false, isError: Boolean = false) {
     val render: @Composable (String) -> Unit = {
-        if (terminal) TerminalText(it, isError = isError) else CodeBlock(code = it, language = language)
+        // Tool details show the web dialog's size of a `CodeBlock` (`size="comfortable"`).
+        if (terminal) TerminalText(it, isError = isError) else CodeBlock(code = it, language = language, compact = false)
     }
     if (fitsToolPage(code)) render(code)
     else PagedTextContent(code, ToolPageBudget, content = render)

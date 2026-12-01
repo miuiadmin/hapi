@@ -12,9 +12,18 @@
     <!-- Markdown / code / diff rendering (B-M2d1) -->
     <string name="code_copy">复制</string>
     <string name="code_copied">已复制</string>
-    <string name="code_plain_fallback">文本</string>
+    <string name="code_plain_fallback">text</string>
     <string name="code_wrap_enable">开启自动换行</string>
     <string name="code_wrap_disable">关闭自动换行</string>
+    <!-- Code blocks and the CLI output card, labelled as the web labels them (its own English, not translated there). -->
+    <string name="code_block_fallback">Code</string>
+    <string name="code_truncated">预览已截断 — 打开详情查看完整输出</string>
+    <string name="cli_section_command_name">命令</string>
+    <string name="cli_section_command_message">命令消息</string>
+    <string name="cli_section_command_args">命令参数</string>
+    <string name="cli_section_stdout">标准输出</string>
+    <string name="cli_section_stderr">标准错误</string>
+    <string name="cli_output_terminal_label">Terminal output</string>
     <string name="mermaid_render_error">无法渲染图表。</string>
     <string name="diff_binary_file">二进制文件不显示</string>
     <string name="diff_show_more">显示另外 %1$d 行</string>

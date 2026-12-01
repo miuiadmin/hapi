@@ -12,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.rememberTextMeasurer
 
 /**
  * Neutral (hue-free) surface ladders mirroring iOS `HapiTheme.light/.dark`.
@@ -181,11 +182,15 @@ fun HapiTheme(
     // Under Material You the transcript still reads from the web's tokens,
     // the same way it keeps its neutral surfaces (see [NeutralChatSurfaces]).
     val extendedColors = tokens.toExtendedColors()
+    // The app's `Text` measures how a paragraph of Latin letters would sit in
+    // a style; one measurer serves every text of the composition.
+    val lineBoxes = rememberTextMeasurer(cacheSize = 64)
 
     CompositionLocalProvider(
         LocalHapiExtendedColors provides extendedColors,
         LocalHapiTokens provides tokens,
         LocalThemeSchemeSource provides schemeSource,
+        LocalLineBoxes provides lineBoxes,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

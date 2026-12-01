@@ -3,14 +3,20 @@ package app.hapi.companion.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
@@ -121,13 +127,35 @@ internal fun FullTextCopyIcon(state: FullTextCopyState, size: Dp, contentDescrip
 
 
 @Composable
-internal fun FullTextAction(source: String, compact: Boolean = false) {
+internal fun FullTextAction(
+    source: String,
+    compact: Boolean = false,
+    buttonSize: Dp = 48.dp,
+    glyphSize: Dp = 16.dp,
+) {
     val state = rememberFullTextCopy(source)
     if (compact) {
-        // Compact artwork, not a smaller touch target. Keep all states the
-        // same size so copying/exporting never changes the code header layout.
-        IconButton(enabled = !state.busy, onClick = state.invoke, modifier = Modifier.size(48.dp)) {
-            FullTextCopyIcon(state, 16.dp)
+        // Compact artwork, not a smaller touch target: by default a 48px
+        // button whatever the glyph. The web's code header draws a 22px one
+        // (`rounded-md p-1`), and a caller that names that size gets exactly
+        // it. Every state is the same size, so copying or exporting never
+        // moves the header.
+        if (buttonSize >= 48.dp) {
+            IconButton(enabled = !state.busy, onClick = state.invoke, modifier = Modifier.size(48.dp)) {
+                FullTextCopyIcon(state, glyphSize)
+            }
+        } else {
+            val description = state.label
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(buttonSize)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = !state.busy, onClickLabel = description, onClick = state.invoke)
+                    .semantics { contentDescription = description },
+            ) {
+                FullTextCopyIcon(state, glyphSize, contentDescription = null)
+            }
         }
     } else {
         TextButton(enabled = !state.busy, onClick = state.invoke) { Text(state.label) }

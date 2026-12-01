@@ -2,52 +2,63 @@ package app.hapi.companion.ui.markdown
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.runtime.remember
-import app.hapi.companion.ui.components.HapiIcons
-import app.hapi.companion.ui.theme.hapiTokens
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.testTag
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiTypography
+import app.hapi.companion.ui.theme.LocalLineBoxes
 import app.hapi.companion.ui.theme.hapi
-import dev.snipme.highlights.Highlights
+import app.hapi.companion.ui.theme.hapiTokens
 import dev.snipme.highlights.model.BoldHighlight
 import dev.snipme.highlights.model.CodeHighlight
 import dev.snipme.highlights.model.ColorHighlight
-import dev.snipme.highlights.model.SyntaxLanguage
-import dev.snipme.highlights.model.SyntaxThemes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -56,11 +67,19 @@ private const val MAX_HIGHLIGHT_LINES = 400
 
 private const val HIGHLIGHT_CACHE_SIZE = 200
 
+/** The web's `DEFAULT_COLLAPSE_LINE_THRESHOLD` / `DEFAULT_COLLAPSE_CHAR_THRESHOLD`. */
+private const val COLLAPSE_LINE_THRESHOLD = 18
+private const val COLLAPSE_CHAR_THRESHOLD = 1800
+
+/** The gutter's `px-3` (`getCodeGutterTrack`: Nch + 1.5rem). */
+private val GUTTER_PADDING = 24.dp
+
 private data class HighlightKey(
     val codeHash: Int,
     val codeLength: Int,
     val language: String?,
     val dark: Boolean,
+    val text: Int,
 )
 
 /** LRU (access-order) cache of computed highlight spans, shared app-wide. */
@@ -86,115 +105,267 @@ class CodeWrapState(val wrap: Boolean, val onToggle: (Boolean) -> Unit)
 val LocalCodeWrap = staticCompositionLocalOf { CodeWrapState(wrap = false, onToggle = {}) }
 
 /**
- * Fenced-code surface: language chip + wrap/copy buttons header, monospaced
- * body with `highlights`-based syntax coloring computed off the main thread
- * ([produceState] + LRU cache). Long blocks ([MAX_HIGHLIGHT_LINES] lines+)
- * and unknown languages stay plain. The body wraps at container width when
- * [LocalCodeWrap] is on, else scrolls horizontally (web `Pre` twin).
+ * A line of Markdown code with its box whole: the web's `text-sm` keeps a
+ * 20px line box over and under the first and the last line too, so a block
+ * of n lines is 12 + 20n + 12.
+ */
+private val codeLine = HapiTypography.wholeLines(HapiTypography.code)
+
+/** The web `CodeBlock`'s `text-xs`. */
+private val compactCodeLine = HapiTypography.wholeLines(HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp))
+
+/** The header's label, `text-[11px] uppercase tracking-[0.08em]`, its line box whole. */
+private val codeLabel = HapiTypography.wholeLines(
+    HapiTypography.code.copy(fontSize = 11.sp, lineHeight = 16.5.sp, letterSpacing = 0.88.sp),
+)
+private val markdownCodeLabel = codeLabel.copy(lineHeight = 28.sp)
+
+private val truncatedLabelStyle = HapiTypography.wholeLines(HapiTypography.caption.copy(fontSize = 10.sp, lineHeight = 15.sp))
+
+/** A 22px button of the code header (`rounded-md p-1`), as wide and tall as it looks. */
+@Composable
+private fun CodeHeaderButton(onClick: () -> Unit, description: String, content: @Composable () -> Unit) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(22.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClickLabel = description, onClick = onClick)
+            .semantics { contentDescription = description },
+    ) { content() }
+}
+
+/**
+ * A fenced-code surface: a header with the block's label and (unless
+ * [showActions] is off) the wrap and copy buttons, then the code with a
+ * gutter of line numbers — in the web's colours ([CodeHighlighter]),
+ * computed off the main thread ([produceState] + LRU cache). Long blocks
+ * ([MAX_HIGHLIGHT_LINES] lines+) and unknown languages stay plain. The body
+ * wraps at container width when [LocalCodeWrap] is on, else scrolls
+ * horizontally (web `Pre` twin).
+ *
+ * The defaults are the web's `CodeBlock` (tool results, terminal output):
+ * `text-xs` (12/16) text whose cell ends 32px before the right edge, and a
+ * label of its own — [title] when it is not blank, else the language, else
+ * [fallbackLabel]. Markdown's (`SyntaxHighlighter` + `CodeHeader`) is the
+ * comfortable size with its code 16px from the right edge, labelled with the
+ * language or "text".
+ *
+ * @param collapseLongContent cut the body at [collapsedHeight] under a
+ * "preview truncated" note when the code is longer than the web's
+ * thresholds (18 lines, 1800 characters).
+ * @param startLine the gutter's first number, for a slice of a file.
  */
 @Composable
-fun CodeBlock(code: String, language: String?, modifier: Modifier = Modifier) {
+fun CodeBlock(
+    code: String,
+    language: String?,
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    showActions: Boolean = true,
+    compact: Boolean = true,
+    codeEndPadding: Dp = 32.dp,
+    collapseLongContent: Boolean = false,
+    collapsedHeight: Dp = 260.dp,
+    startLine: Int = 1,
+    fallbackLabel: String = stringResource(R.string.code_block_fallback),
+) {
     val colors = MaterialTheme.hapi
+    val tokens = MaterialTheme.hapiTokens
     val codeWrap = LocalCodeWrap.current
+    val textColor = LocalContentColor.current
+    // The web's `stripTrailingNewline`: one newline at the end closes the
+    // last line, it does not start another (the gutter and the code both).
+    val shown = remember(code) { code.removeSuffix("\n") }
+    val lines = remember(shown) { countLines(shown) }
+    val bodyStyle = codeLineOr(compact)
+    // Nothing left to lay out still takes its line.
+    val oneLine = if (shown.isEmpty()) with(LocalDensity.current) { bodyStyle.lineHeight.toDp() } else 0.dp
+    val collapsed = collapseLongContent && (code.length > COLLAPSE_CHAR_THRESHOLD || lines > COLLAPSE_LINE_THRESHOLD)
+    // CSS `uppercase`; Compose 1.8 has no text transform, so the label itself is.
+    val label = (title?.takeIf { it.isNotBlank() } ?: language?.takeIf { it != "unknown" } ?: fallbackLabel)
+        .lowercase().uppercase()
 
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.codeBackground),
-    ) {
-        // web: the bar above the code carries an 11px uppercase mono label
-        // (`tracking-[0.08em]`) and 22px round buttons with 14px glyphs.
-        Row(
+    Box(modifier) {
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.codeHeaderBackground)
-                .heightIn(min = 40.dp)
-                .padding(start = 12.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.codeBackground),
         ) {
-            Text(
-                text = (language ?: stringResource(R.string.code_plain_fallback)).lowercase().uppercase(),
-                style = HapiTypography.code.copy(
-                    fontSize = 11.sp,
-                    lineHeight = 28.sp,
-                    letterSpacing = 0.88.sp,
-                ),
-                color = colors.codeHeaderForeground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                // Fill the remainder so short labels cannot pull the action
-                // away from the trailing edge (weight(fill = false) did).
-                modifier = Modifier.weight(1f),
-            )
-            IconButton(
-                onClick = { codeWrap.onToggle(!codeWrap.wrap) },
-                modifier = Modifier.size(36.dp),
+            // web: the bar above the code — `pl-[22px] pr-[10px] py-2`: an 11px
+            // uppercase mono label (`tracking-[0.08em]`), then (`gap-3`) two 22px
+            // buttons 4px apart with 14px glyphs. Markdown's label sits on the
+            // body's 28px line (44 tall with the buttons); the CodeBlock's on its
+            // own 16.5px one (38 with them, 32.5 without).
+            Row(
+                modifier = Modifier
+                    .testTag("code-header")
+                    .fillMaxWidth()
+                    .background(colors.codeHeaderBackground)
+                    .padding(start = 22.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // web `WrapIcon`, 14px.
-                Icon(
-                    imageVector = HapiIcons.Wrap,
-                    contentDescription = stringResource(if (codeWrap.wrap) R.string.code_wrap_disable else R.string.code_wrap_enable),
-                    Modifier.size(14.dp),
-                    // Active state reads as on-surface; idle matches the label.
-                    tint = if (codeWrap.wrap) MaterialTheme.colorScheme.onSurface else colors.codeHeaderForeground,
-                )
-            }
-            FullTextAction(code, compact = true)
-        }
-        val highlighted = rememberHighlightedCode(code, language, colors.isDark)
-        if (codeWrap.wrap) {
-            // Web pre-wrap + break-word: soft wraps at container width.
-            Box(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = highlighted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    softWrap = true,
-                    // web: `pl-4 pr-4 pt-3 pb-3`.
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    text = label,
+                    style = if (compact) codeLabel else markdownCodeLabel,
+                    color = colors.codeHeaderForeground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    // Fill the remainder so short labels cannot pull the action
+                    // away from the trailing edge (weight(fill = false) did).
+                    modifier = Modifier.weight(1f),
                 )
+                if (showActions) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CodeHeaderButton(
+                            onClick = { codeWrap.onToggle(!codeWrap.wrap) },
+                            description = stringResource(if (codeWrap.wrap) R.string.code_wrap_disable else R.string.code_wrap_enable),
+                        ) {
+                            // web `WrapIcon`, 14px. Active reads as on-surface; idle is
+                            // the label's colour.
+                            Icon(
+                                imageVector = HapiIcons.Wrap,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = if (codeWrap.wrap) MaterialTheme.colorScheme.onSurface else colors.codeHeaderForeground,
+                            )
+                        }
+                        FullTextAction(code, compact = true, buttonSize = 22.dp, glyphSize = 14.dp)
+                    }
+                }
             }
-        } else {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-        ) {
-            // web: a gutter of line numbers on the header's fill (`px-3`, the
-            // hint color at 70%), then the code at `pl-4 pr-4 pt-3 pb-3`.
-            Row {
-                val lines = remember(code) { countLines(code) }
-                Text(
-                    text = (1..lines).joinToString("\n"),
-                    style = HapiTypography.code,
-                    color = MaterialTheme.hapiTokens.hint.copy(alpha = 0.70f),
-                    textAlign = TextAlign.End,
-                    softWrap = false,
+            Box(
+                modifier = Modifier
+                    .testTag("code-body")
+                    .fillMaxWidth()
+                    .then(if (collapsed) Modifier.heightIn(max = collapsedHeight) else Modifier),
+            ) {
+                // Measured at its whole height whatever the box is cut to, from
+                // the top: a text given a shorter box centres its lines in it.
+                Box(
                     modifier = Modifier
-                        .widthIn(min = 49.dp)
-                        .background(colors.codeHeaderBackground)
-                        .padding(top = 12.dp, bottom = 12.dp, start = 8.dp, end = 12.dp),
-                )
-                Text(
-                    text = highlighted,
-                    style = HapiTypography.code,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                )
+                        .fillMaxWidth()
+                        .wrapContentHeight(align = Alignment.Top, unbounded = true),
+                ) {
+                if (codeWrap.wrap) {
+                    // Web pre-wrap + break-word: soft wraps at container width.
+                    Text(
+                        text = highlightedCode(shown, language, textColor),
+                        style = bodyStyle,
+                        softWrap = true,
+                        color = textColor,
+                        // web: `pl-4 pr-8 pt-3 pb-3` (Markdown: `pr-4`).
+                        modifier = Modifier
+                            .heightIn(min = oneLine)
+                            .padding(start = 16.dp, end = codeEndPadding, top = 12.dp, bottom = 12.dp),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        // web: a gutter of line numbers as wide as the widest of
+                        // them (three digits at least) plus its padding, on the
+                        // header's fill; then the code at `pl-4 pr-8 pt-3 pb-3`.
+                        Row {
+                            Text(
+                                text = (startLine until startLine + lines).joinToString("\n"),
+                                style = bodyStyle,
+                                color = tokens.hint.copy(alpha = 0.70f),
+                                textAlign = TextAlign.End,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .testTag("code-gutter")
+                                    .widthIn(min = gutterWidth(bodyStyle, maxOf(digits(startLine + lines - 1), 3)))
+                                    .background(colors.codeHeaderBackground)
+                                    .padding(top = 12.dp, bottom = 12.dp, start = 8.dp, end = 12.dp),
+                            )
+                            Text(
+                                text = highlightedCode(shown, language, textColor),
+                                style = bodyStyle,
+                                softWrap = false,
+                                color = textColor,
+                                modifier = Modifier
+                                    .heightIn(min = oneLine)
+                                    .padding(start = 16.dp, end = codeEndPadding, top = 12.dp, bottom = 12.dp),
+                            )
+                        }
+                    }
+                }
+                }
             }
         }
+        if (collapsed) {
+            // web: a fade from the code's own colour with a note on it
+            // (`pt-10 pb-2 px-2` — the note 8px above the cut).
+            Box(
+                contentAlignment = Alignment.BottomCenter,
+                modifier = Modifier.matchParentSize(),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    colors.codeBackground.copy(alpha = 0f),
+                                    colors.codeBackground.copy(alpha = 0.94f),
+                                    colors.codeBackground,
+                                ),
+                            ),
+                        )
+                        .padding(start = 8.dp, end = 8.dp, top = 40.dp, bottom = 8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.code_truncated),
+                        style = truncatedLabelStyle,
+                        color = tokens.hint,
+                        modifier = Modifier
+                            .testTag("code-truncated")
+                            .clip(CircleShape)
+                            .background(tokens.chatUserChipBg)
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
     }
 }
 
+private fun codeLineOr(compact: Boolean): TextStyle = if (compact) compactCodeLine else codeLine
+
+private fun digits(number: Int): Int = number.toString().length
+
+/** The gutter's least width: its digits' advance in the code's font, plus the padding on either side. */
 @Composable
-private fun rememberHighlightedCode(code: String, language: String?, dark: Boolean): AnnotatedString {
+private fun gutterWidth(style: TextStyle, digits: Int): Dp {
+    val density = LocalDensity.current
+    val fonts = LocalFontFamilyResolver.current
+    val measurer = LocalLineBoxes.current ?: rememberTextMeasurer()
+    return remember(style, digits, measurer, density, fonts) {
+        val ten = measurer.measure(
+            AnnotatedString("0".repeat(10)),
+            style,
+            softWrap = false,
+            density = density,
+            fontFamilyResolver = fonts,
+        ).size.width
+        with(density) { (ten / 10f * digits).toDp() } + GUTTER_PADDING
+    }
+}
+
+@Composable
+private fun highlightedCode(code: String, language: String?, textColor: Color): AnnotatedString {
     val eligible = language != null &&
         code.isNotBlank() &&
         countLines(code) <= MAX_HIGHLIGHT_LINES &&
-        resolveLanguage(language) != SyntaxLanguage.DEFAULT
-    val key = HighlightKey(code.hashCode(), code.length, language?.lowercase(), dark)
+        CodeHighlighter.knows(language)
+    val text = textColor.toArgb()
+    val dark = MaterialTheme.hapi.isDark
+    val key = HighlightKey(code.hashCode(), code.length, language?.lowercase(), dark, text)
 
     val highlighted by produceState(
         initialValue = HighlightCache.get(key)?.let { applyHighlights(code, it) } ?: AnnotatedString(code),
@@ -206,7 +377,7 @@ private fun rememberHighlightedCode(code: String, language: String?, dark: Boole
         value = cached?.let { applyHighlights(code, it) } ?: AnnotatedString(code)
         if (cached == null && eligible) {
             val spans = withContext(Dispatchers.Default) {
-                computeHighlights(code, language!!, dark)
+                CodeHighlighter.highlight(code, language, CodeColors(dark, text))
             }
             HighlightCache.put(key, spans)
             value = applyHighlights(code, spans)
@@ -215,50 +386,12 @@ private fun rememberHighlightedCode(code: String, language: String?, dark: Boole
     return highlighted
 }
 
+/** The lines [code] lays out as: newlines plus one, an empty text being one line of nothing. */
 private fun countLines(code: String): Int {
     var lines = 1
     for (ch in code) if (ch == '\n') lines += 1
     return lines
 }
-
-private val LANGUAGE_ALIASES = mapOf(
-    "js" to "javascript",
-    "jsx" to "javascript",
-    "mjs" to "javascript",
-    "cjs" to "javascript",
-    "ts" to "typescript",
-    "tsx" to "typescript",
-    "py" to "python",
-    "rb" to "ruby",
-    "kts" to "kotlin",
-    "sh" to "shell",
-    "bash" to "shell",
-    "zsh" to "shell",
-    "shellsession" to "shell",
-    "c++" to "cpp",
-    "cs" to "csharp",
-    "golang" to "go",
-)
-
-private fun resolveLanguage(raw: String?): SyntaxLanguage {
-    if (raw == null) return SyntaxLanguage.DEFAULT
-    val name = LANGUAGE_ALIASES[raw.lowercase()] ?: raw.lowercase()
-    return SyntaxLanguage.values().firstOrNull { it.name.equals(name, ignoreCase = true) }
-        ?: SyntaxLanguage.DEFAULT
-}
-
-private fun computeHighlights(code: String, language: String, dark: Boolean): List<CodeHighlight> =
-    try {
-        Highlights.Builder()
-            .code(code)
-            .language(resolveLanguage(language))
-            .theme(SyntaxThemes.darcula(darkMode = dark))
-            .build()
-            .getHighlights()
-    } catch (_: Exception) {
-        // Highlighting is cosmetic; malformed input must never take the UI down.
-        emptyList()
-    }
 
 private fun applyHighlights(code: String, highlights: List<CodeHighlight>): AnnotatedString {
     if (highlights.isEmpty()) return AnnotatedString(code)

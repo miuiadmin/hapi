@@ -2309,6 +2309,34 @@
         }
       ]
     },
+    "cli-output": {
+      "$source": "components/CliOutputBlock.tsx CliIcon",
+      "viewBox": [
+        0,
+        0,
+        16,
+        16
+      ],
+      "fill": false,
+      "strokeWidth": null,
+      "strokeLinecap": "butt",
+      "strokeLinejoin": "miter",
+      "shapes": [
+        {
+          "d": "M3 4.5l3 3-3 3",
+          "stroke": true,
+          "strokeWidth": 1.5,
+          "strokeLinecap": "round",
+          "strokeLinejoin": "round"
+        },
+        {
+          "d": "M8.5 10.5h4",
+          "stroke": true,
+          "strokeWidth": 1.5,
+          "strokeLinecap": "round"
+        }
+      ]
+    },
     "reasoning-chevron": {
       "$source": "components/assistant-ui/reasoning.tsx ChevronIcon",
       "viewBox": [

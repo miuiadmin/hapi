@@ -20,7 +20,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -380,8 +380,12 @@ internal fun ChatTranscript(
                             }
                             val isUserRow = historyRole == "user"
                             // web `MessageTimestamp`: the message's own time, for a user message too.
-                            val userTime = (row.block as? UserTextBlock)?.let { it.invokedAt ?: it.createdAt }
-                                ?.takeIf { isUserRow }
+                            // A user's command output is a message with a time too (web `MessageActions align="end"`).
+                            val userTime = when (val block = row.block) {
+                                is UserTextBlock -> block.invokedAt ?: block.createdAt
+                                is CliOutputBlock -> block.invokedAt ?: block.createdAt
+                                else -> null
+                            }?.takeIf { isUserRow }
                             // The web draws one action row per assistant message, under its
                             // last part ([buildResponseFooters]); a text part that is followed
                             // by a tool or more text in the same run gets none, share button
