@@ -14,8 +14,14 @@
 # Actions GITHUB_TOKEN cannot push workflow-file changes (see the 08-15/08-16
 # incidents) and this fork manages its own workflow set. Clean merges auto-push
 # (note: GITHUB_TOKEN pushes never re-trigger workflows — the daily build cron
-# picks the result up instead); merge conflicts fail loudly for manual
-# resolution, which is correct for a curated line.
+# picks the result up instead).
+#
+# A merge that conflicts pushes nothing, and is said so (2026-12-01): until then
+# the job went red and nobody was told, and 16 of 18 runs had failed that way
+# in sixteen days. The conflicted files are written up in an issue of this
+# repository — one issue while it lasts, a comment for each day it goes on —
+# and a Telegram message goes out when the two TG_* secrets are set. The job
+# still fails: the merge is for a person to do.
 name: sync-upstream
 
 on:
@@ -26,6 +32,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 # NOTE: there is NO "workflows" permission key for GITHUB_TOKEN in workflow YAML
 # (it parsed-fail → this workflow stopped registering/scheduling 08-15). Actions
 # tokens can never push .github/workflows changes — so the merge step below
@@ -60,13 +67,39 @@ jobs:
         run: |
           set -eu
           BEFORE=$(git rev-parse HEAD)
+          echo "upstream=$(git rev-parse --short upstream/main)" >> "$GITHUB_OUTPUT"
           # Discard upstream changes to workflow files BEFORE committing the merge:
           # the Actions GITHUB_TOKEN cannot push .github/workflows/* changes, so a
           # merge carrying them would be rejected at push (root cause of the
           # 08-13/08-14 sync failures). We keep this fork's workflow set as-is.
-          git merge upstream/main --no-commit --no-ff || true
+          #
+          # The merge's own exit status is kept — it used to be thrown away with
+          # `|| true`. A conflict is neither "nothing to do" nor a clean merge: it
+          # leaves nothing committed, is written up by the next step, and the job
+          # fails after that.
+          set +e
+          git merge upstream/main --no-commit --no-ff
+          MERGE_STATUS=$?
+          set -e
           if [ -z "$(git rev-parse -q --verify MERGE_HEAD)" ]; then
+            # No merge was started: the lines are already up to date, or git refused outright.
+            if [ "$MERGE_STATUS" -ne 0 ]; then
+              echo "::error::git merge did not start (exit $MERGE_STATUS); the log above says why"
+              exit 1
+            fi
             echo "stack: already up to date"
+            exit 0
+          fi
+          CONFLICTED=$(git diff --name-only --diff-filter=U)
+          if [ -n "$CONFLICTED" ]; then
+            {
+              echo "conflicted=true"
+              echo "before=$BEFORE"
+              echo "count=$(printf '%s\n' "$CONFLICTED" | wc -l | tr -d ' ')"
+            } >> "$GITHUB_OUTPUT"
+            printf '%s\n' "$CONFLICTED" > "$RUNNER_TEMP/conflicted.txt"
+            echo "::error::upstream/main conflicts with stack in $(printf '%s\n' "$CONFLICTED" | wc -l | tr -d ' ') file(s). Nothing was pushed; the issue this run writes lists them."
+            git merge --abort
             exit 0
           fi
           if ! git diff --cached --name-only | grep -q '^\.github/workflows/'; then
@@ -85,6 +118,49 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "stack advanced: $BEFORE -> $AFTER (workflow-file changes discarded)"
           fi
+
+      - name: A conflict is written up in an issue, then the job fails
+        if: steps.merge.outputs.conflicted == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEFORE: ${{ steps.merge.outputs.before }}
+          UPSTREAM: ${{ steps.merge.outputs.upstream }}
+          COUNT: ${{ steps.merge.outputs.count }}
+          # Optional: with both set, the same word goes to Telegram.
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          set -eu
+          TITLE='Upstream sync: stack conflicts with tiann/hapi main, and needs a merge by hand'
+          BODY="$RUNNER_TEMP/sync-conflict.md"
+          {
+            echo "The daily sync could not merge \`upstream/main\` (\`$UPSTREAM\`) into \`stack\` (\`$BEFORE\`): $COUNT file(s) conflict. Nothing was committed and nothing was pushed, so the fork stays on what it had until someone merges by hand."
+            echo
+            echo 'To do it: in a checkout of this repository, `git fetch upstream && git merge upstream/main`; resolve the files below, run the gates, push `stack`. Then close this issue.'
+            echo
+            echo "<details><summary>$COUNT conflicted file(s)</summary>"
+            echo
+            sed 's|^|- `|; s|$|`|' "$RUNNER_TEMP/conflicted.txt"
+            echo
+            echo '</details>'
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$BODY"
+          gh label create upstream-sync --color D93F0B --description 'The daily sync could not merge upstream main into stack' >/dev/null 2>&1 || true
+          NUMBER=$(gh issue list --label upstream-sync --state open --json number,title | jq -r --arg title "$TITLE" '.[] | select(.title == $title) | .number' | head -n 1)
+          if [ -n "$NUMBER" ]; then
+            gh issue comment "$NUMBER" --body-file "$BODY"
+          else
+            NUMBER=$(gh issue create --title "$TITLE" --label upstream-sync --body-file "$BODY" | sed -E 's|.*/issues/([0-9]+).*|\1|')
+          fi
+          echo "::error::upstream/main conflicts with stack: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$NUMBER"
+          if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+            curl -fsS -m 20 -o /dev/null -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=hapi fork: the daily upstream sync hit conflicts (${COUNT} file(s)) and pushed nothing. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$NUMBER" \
+              || echo '::warning::the issue is there, but Telegram could not be reached'
+          fi
+          exit 1
 
       - name: push stack
         if: steps.merge.outputs.changed == 'true'

@@ -310,6 +310,63 @@ jobs:
           if-no-files-found: error
           path: stage/
 
+  # The release line's own gate (2026-12-01): what is built here is tested here. The fork's
+  # customizations live in hub/, web/, shared/ and cli/, and until now only the Android unit tests
+  # ran on this line, so a red suite was found only when a hub built from it was run by hand.
+  #
+  # It runs on the tree `binaries` builds: the strip patch applied, the lockfile installed the same
+  # way. One step per suite, so that the red one is named in the run's summary.
+  #
+  # Not in `release`'s `needs` yet: a few runs on this line first, to see which suites hold on a
+  # GitHub runner; after that it holds the release back.
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: apply strip patch
+        run: git apply --verbose patches/strip-tunwg.patch
+
+      - name: install
+        run: bun install
+
+      - name: typecheck
+        run: bun typecheck
+
+      - name: shared
+        run: bun run test:shared
+
+      - name: hub
+        run: bun run test:hub
+
+      - name: web
+        run: bun run test:web
+
+      - name: relay
+        run: bun run test:relay
+
+      - name: fixtures are what the web pipeline generates
+        run: |
+          set -eu
+          bun run gen:fixtures
+          # Any difference at all counts: a new file, a changed one, a deleted one.
+          if [ -n "$(git status --porcelain -- shared/fixtures)" ]; then
+            git status --porcelain -- shared/fixtures
+            echo "::error::shared/fixtures is not what the web pipeline generates. Run 'bun run gen:fixtures' and commit it, so that the native ports see the change."
+            exit 1
+          fi
+
+      # The CLI suite checks a generated PowerShell under a real pwsh, and fails hard on CI
+      # without the image (cli/src/utils/windowsProcessTree.pwsh.test.ts).
+      - run: docker pull mcr.microsoft.com/powershell:latest
+
+      - name: cli
+        run: bun run test:cli
+
   release:
     needs: [binaries, android, android-web]
     runs-on: ubuntu-latest
