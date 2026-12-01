@@ -148,6 +148,19 @@ jobs:
       # Android SDK is preinstalled on GitHub ubuntu runners (licenses
       # accepted); AGP auto-installs any missing platform/build-tools.
       - uses: gradle/actions/setup-gradle@v4
+      # Robolectric fetches its android-all jars from Maven Central the first
+      # time a test needs one, into ~/.m2, which the Gradle cache above does not
+      # cover. On 2026-12-01 three of four runs died in that download
+      # (MavenArtifactFetcher → IOException) and no release went out. What was
+      # fetched once is kept here, and fetched again only when the Android
+      # build's dependencies change. It is saved on a green job only, so a
+      # download that died is never what is kept.
+      - name: Keep the android-all jars Robolectric downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('android/gradle/libs.versions.toml', 'android/**/build.gradle.kts', 'android/gradle.properties') }}
+          restore-keys: robolectric-
       - name: Install fork upload keystore
         env:
           UPLOAD_KEYSTORE_BASE64: ${{ secrets.HAPI_UPLOAD_KEYSTORE_BASE64 }}
