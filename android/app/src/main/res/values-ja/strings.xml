@@ -461,6 +461,14 @@
     <string name="pending_row_unknown">配信結果が不明です — 再試行するか、明示的にキャンセルしてください</string>
     <string name="pending_action_steer">実行中のターンに今すぐ配信</string>
     <string name="pending_action_deliver_now">今すぐ送信（キューをスキップ）</string>
+    <string name="pending_row_parked">停止しました。まだ送信されていません</string>
+    <string name="pending_action_send_parked">送信</string>
+    <string name="pending_action_resume_and_send">再開して送信</string>
+    <string name="send_status_sending">送信中…</string>
+    <string name="send_status_failed">送信失敗</string>
+    <string name="send_action_retry">再試行</string>
+    <string name="send_action_cancel_sending">送信をキャンセル</string>
+    <string name="send_action_dismiss_failed">このメッセージを削除</string>
     <string name="pending_action_edit">このメッセージを編集</string>
     <string name="pending_action_cancel">このメッセージをキャンセル</string>
     <string name="pending_action_retry">不確かな配信を再試行</string>
@@ -563,8 +571,6 @@
     <string name="chat_reasoning">Reasoning</string>
     <string name="chat_reasoning_state_expanded">展開済み</string>
     <string name="chat_reasoning_state_collapsed">折りたたみ済み</string>
-    <string name="chat_not_delivered_retry">未配信 — タップして再試行</string>
-    <string name="chat_not_delivered">未配信</string>
     <string name="chat_review_title">Codex レビュー</string>
     <string name="chat_review_findings_one">1 件の指摘</string>
     <string name="chat_review_findings_many">%1$d 件の指摘</string>

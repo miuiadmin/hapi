@@ -593,6 +593,14 @@
     <string name="pending_row_unknown">Delivery outcome unknown — retry or cancel explicitly</string>
     <string name="pending_action_steer">Deliver into the running turn now</string>
     <string name="pending_action_deliver_now">Send now (skip the queue)</string>
+    <string name="pending_row_parked">Stopped. Not sent yet</string>
+    <string name="pending_action_send_parked">Send</string>
+    <string name="pending_action_resume_and_send">Resume and send</string>
+    <string name="send_status_sending">Sending…</string>
+    <string name="send_status_failed">Not sent</string>
+    <string name="send_action_retry">Retry</string>
+    <string name="send_action_cancel_sending">Cancel sending</string>
+    <string name="send_action_dismiss_failed">Remove this message</string>
     <string name="pending_action_edit">Edit message</string>
     <string name="pending_action_cancel">Cancel message</string>
     <string name="pending_action_retry">Retry uncertain delivery</string>
@@ -707,8 +715,6 @@
     <string name="chat_result_error">Result · error</string>
     <string name="chat_reasoning_state_expanded">Expanded</string>
     <string name="chat_reasoning_state_collapsed">Collapsed</string>
-    <string name="chat_not_delivered_retry">Not delivered — tap to retry</string>
-    <string name="chat_not_delivered">Not delivered</string>
     <string name="chat_steered_badge">Steered</string>
     <string name="chat_steered_badge_hint">Steered into the active turn</string>
     <string name="chat_send_error_session_inactive">This session is archived. Reopen it to send your message.</string>

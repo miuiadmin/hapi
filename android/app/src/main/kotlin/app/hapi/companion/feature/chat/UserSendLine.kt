@@ -1,0 +1,374 @@
+package app.hapi.companion.feature.chat
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.theme.HapiPalette
+import app.hapi.companion.ui.theme.HapiTypography
+import app.hapi.companion.ui.theme.hapiTokens
+
+/** What is happening to a row the agent does not have yet (web `UserSendPhase`, and `parked`). */
+internal enum class SendPhase {
+    /** The send failed on the way (a failed row is a message of the thread, not a waiting one). */
+    Failed,
+    /** On its way: until the agent takes it, "sending" is the honest word. */
+    Sending,
+    /** The agent is working on a turn that was already under way when the hub took it. */
+    Waiting,
+    /** The agent is free and has not taken it: it is not on its way, and goes out only when it is sent. */
+    Parked,
+}
+
+/**
+ * What a waiting row's line says (web `getUserSendStatusKey`): that it is
+ * parked comes first; otherwise where it waits — "waiting" only while the
+ * agent works a turn that was already under way when the hub took it, for the
+ * agent's being busy alone does not make a row wait: the hub reports a session
+ * as thinking from the moment a prompt is queued on it.
+ */
+internal fun sendPhaseOf(row: QueuedRowUi, agentBusy: Boolean): SendPhase = when {
+    row.parked -> SendPhase.Parked
+    row.queued && agentBusy -> SendPhase.Waiting
+    else -> SendPhase.Sending
+}
+
+/** Which surface the line is drawn on: a prompt's bubble in its own colours, or the pending panel's row. */
+internal enum class SendLineSurface { Bubble, Panel }
+
+/** The web's `text-[11px] leading-4`: what a send line is written in. */
+internal val sendLineStyle: TextStyle =
+    HapiTypography.wholeLines(HapiTypography.caption.copy(fontSize = 11.sp, lineHeight = 16.sp))
+
+/** The web's `text-sm leading-none font-semibold`: a row's ↻ and ↑, 14px of text in a 14px box. */
+internal val sendGlyphStyle: TextStyle =
+    HapiTypography.wholeLines(HapiTypography.caption.copy(fontSize = 14.sp, lineHeight = 14.sp)).copy(fontWeight = FontWeight.SemiBold)
+
+/** The colour the line and its buttons take on [surface]: the bubble's own text colour at 60%, or the panel's hint. */
+@Composable
+internal fun sendLineInk(surface: SendLineSurface): Color = when (surface) {
+    SendLineSurface.Bubble -> MaterialTheme.hapiTokens.chatUserFg.copy(alpha = 0.6f)
+    SendLineSurface.Panel -> MaterialTheme.hapiTokens.hint
+}
+
+/** "Send" on a parked row takes the link colour in the panel; on a bubble it is as its neighbours are. */
+@Composable
+internal fun sendWordInk(surface: SendLineSurface): Color = when (surface) {
+    SendLineSurface.Bubble -> sendLineInk(surface)
+    SendLineSurface.Panel -> MaterialTheme.hapiTokens.link
+}
+
+/** How the line's parts sit: `gap-2` before what can be done, `gap-1.5` inside what is said. */
+private val lineGap = 8.dp
+private val saidGap = 6.dp
+
+/**
+ * The line under the text of a row the agent does not have yet (web
+ * `UserSendLine`): what is happening to the message and, at the end of the
+ * same line, what can still be done with it. The line is as wide as the
+ * bubble, so the buttons cost the text no room: a long message wraps at the
+ * width of the bubble and not at the width of what is left beside it.
+ *
+ * On a bubble the line is 16 high and its buttons overhang it above and
+ * below, so the reach under a finger is a full 32 while a bubble gains one
+ * line only.
+ *
+ * Asked how wide it is, it is as wide as its parts — the bubble grows for it,
+ * up to its cap (web `w-fit`). Told how wide to be, it takes that and the
+ * words give way first — they are measured last — so that the buttons keep
+ * their room at the end of the line (`ml-auto`).
+ */
+@Composable
+internal fun UserSendLine(
+    phase: SendPhase,
+    surface: SendLineSurface,
+    modifier: Modifier = Modifier,
+    /** Why a failed send failed, after the word for it (web `getSendFailure`); null says nothing. */
+    failure: String? = null,
+    /** Retries the failed send from its row. */
+    onRetry: (() -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    val failed = phase == SendPhase.Failed
+    val colour = if (failed) HapiPalette.red500 else sendLineInk(surface)
+    val words = stringResource(
+        when (phase) {
+            SendPhase.Failed -> R.string.send_status_failed
+            SendPhase.Sending -> R.string.send_status_sending
+            SendPhase.Waiting -> R.string.pending_row_waiting
+            SendPhase.Parked -> R.string.pending_row_parked
+        },
+    )
+    // One run of text that truncates as a whole: the word, then — at 70% — why.
+    val said = buildAnnotatedString {
+        append(words)
+        if (failure != null) withStyle(SpanStyle(color = colour.copy(alpha = 0.7f))) { append(" · "); append(failure) }
+    }
+    // The parts, in the order the web's flex row holds them.
+    val mark: @Composable () -> Unit = {
+        when (phase) {
+            // The web's failure mark.
+            SendPhase.Failed -> FailedGlyph(Modifier.size(14.dp).testTag("send-status-icon"), colour)
+            // A spinner while the message is on its way: a ring at 30%, a quarter of it whole.
+            SendPhase.Sending -> CircularProgressIndicator(
+                modifier = Modifier.size(12.dp).testTag("send-spinner"),
+                color = colour,
+                strokeWidth = 1.5.dp,
+                trackColor = colour.copy(alpha = 0.3f),
+                strokeCap = StrokeCap.Round,
+            )
+            // The clock once it waits for the agent or is parked.
+            SendPhase.Waiting, SendPhase.Parked -> Icon(
+                HapiIcons.QueueClock, contentDescription = null, tint = colour,
+                modifier = Modifier.size(14.dp).testTag("send-status-icon"),
+            )
+        }
+    }
+    val saidSlot: @Composable () -> Unit = {
+        Text(
+            text = said,
+            style = sendLineStyle,
+            color = colour,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("user-send-words").semantics { contentDescription = said.text },
+        )
+    }
+    // `shrink-0 font-medium`, underlined: the way to say the message again from here.
+    val call: (() -> Unit)? = onRetry?.takeIf { failed }
+    var retry: (@Composable () -> Unit)? = null
+    if (call != null) {
+        retry = @Composable {
+            val label = stringResource(R.string.send_action_retry)
+            Text(
+                text = label,
+                style = sendLineStyle.copy(fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline),
+                color = colour,
+                maxLines = 1,
+                modifier = Modifier
+                    .testTag("send-retry")
+                    .clickable(role = Role.Button, onClick = call)
+                    .semantics { contentDescription = label; role = Role.Button },
+            )
+        }
+    }
+    val done: @Composable () -> Unit = {
+        Row(
+            Modifier.testTag("user-send-actions"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            content = actions,
+        )
+    }
+    Layout(
+        contents = listOfNotNull(mark, saidSlot, retry, done),
+        // `mt-1`: 4px under the text or the attachments.
+        modifier = modifier.padding(top = 4.dp).testTag("user-send-line"),
+    ) { slots, constraints ->
+        // One part in each slot, as they were given.
+        val parts = slots.map { it.single() }
+        val markM = parts[0]
+        val wordsM = parts[1]
+        val againM = parts.getOrNull(2)?.takeIf { parts.size == 4 }
+        val doneM = parts.last()
+        val tight = saidGap.roundToPx()
+        val gap = lineGap.roundToPx()
+        val free = Constraints(maxWidth = constraints.maxWidth)
+        // What can be done keeps its room, and so does the retry; the mark is what it is.
+        val doneP = doneM.measure(free)
+        val againP = againM?.measure(Constraints(maxWidth = (constraints.maxWidth - doneP.width - gap).coerceAtLeast(0)))
+        val markP = markM.measure(Constraints())
+        val kept = doneP.width + gap + (againP?.let { it.width + tight } ?: 0) + markP.width + tight
+        // The words have what is left, and say less if that is not enough for all of it.
+        val wordsP = wordsM.measure(Constraints(maxWidth = (constraints.maxWidth - kept).coerceAtLeast(0)))
+        val width = maxOf(constraints.minWidth, kept + wordsP.width)
+        val height = 16.dp.roundToPx()
+        layout(width, height) {
+            var x = 0
+            markP.placeRelative(x, (height - markP.height) / 2)
+            x += markP.width + tight
+            wordsP.placeRelative(x, (height - wordsP.height) / 2)
+            if (againP != null) {
+                againP.placeRelative(x + wordsP.width + tight, (height - againP.height) / 2)
+            }
+            doneP.placeRelative(width - doneP.width, (height - doneP.height) / 2)
+        }
+    }
+}
+
+/** The web's failure mark: a ring, a stroke and a dot, in the failure's colour. */
+@Composable
+private fun FailedGlyph(modifier: Modifier, colour: Color) {
+    Canvas(modifier) {
+        val x = center.x
+        val stroke = 1.5.dp.toPx()
+        drawCircle(colour, 6.25.dp.toPx(), center, style = Stroke(stroke))
+        drawLine(colour, Offset(x, 4.75.dp.toPx()), Offset(x, 8.75.dp.toPx()), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawCircle(colour, 0.8.dp.toPx(), Offset(x, 11.25.dp.toPx()))
+    }
+}
+
+/**
+ * A button of a send line, in the size and shape of the pending panel's (web
+ * `ROW_BUTTON_CLASS`, `BUBBLE_BUTTON_CLASS`): a 32px square for a finger with
+ * a 14px glyph, at 40% while disabled. [overhang] is the bubble's: the button
+ * is laid out 32 tall on a line 16 high, centred on it.
+ */
+@Composable
+internal fun SendLineButton(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    tag: String,
+    ink: Color,
+    overhang: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier
+            .then(if (overhang) Modifier.height(16.dp).requiredHeight(32.dp).width(32.dp) else Modifier.size(32.dp))
+            .clip(RoundedCornerShape(4.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .testTag(tag)
+            .semantics(mergeDescendants = true) {
+                contentDescription = label
+                role = Role.Button
+                if (!enabled) disabled()
+            }
+            .alpha(if (enabled) 1f else 0.4f),
+        contentAlignment = Alignment.Center,
+    ) { content() }
+}
+
+/**
+ * A button in words where its neighbours have an icon: "Send" on a parked row
+ * (web `ROW_WORD_BUTTON_CLASS`, `BUBBLE_WORD_BUTTON_CLASS`). The height, the
+ * overhang and the reach under a finger are those of the icon buttons beside
+ * it.
+ */
+@Composable
+internal fun SendLineWordButton(
+    text: String,
+    onClick: () -> Unit,
+    tag: String,
+    ink: Color,
+    overhang: Boolean,
+) {
+    Box(
+        Modifier
+            .then(if (overhang) Modifier.height(16.dp).requiredHeight(32.dp) else Modifier.height(32.dp))
+            .clip(RoundedCornerShape(4.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .testTag(tag)
+            .semantics(mergeDescendants = true) { contentDescription = text; role = Role.Button }
+            // `px-2.5` where a finger does the tapping.
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = text, style = sendLineStyle.copy(fontWeight = FontWeight.SemiBold), color = ink, maxLines = 1)
+    }
+}
+
+/** Web `cancelLabel`: a send still on this device is stopped, not cancelled. */
+@Composable
+internal fun cancelLabel(row: QueuedRowUi): String =
+    stringResource(if (row.sending) R.string.send_action_cancel_sending else R.string.pending_action_cancel)
+
+/**
+ * What a message the agent does not have yet offers, in the web's order
+ * (`UserSendActions`, `WaitingRow`): ↻ when its delivery could not be made
+ * out; ⚡ while the agent runs a turn that takes steering; then ↑ "send now"
+ * — a button in words on a parked row — where nothing is running to deliver
+ * it into; then ✎, which hands the text back, and ✕, which is last, at the
+ * edge, and red.
+ */
+@Composable
+internal fun RowScope.WaitingRowActions(
+    row: QueuedRowUi,
+    surface: SendLineSurface,
+    onSteer: (String) -> Unit,
+    onDeliverNow: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onEdit: (String) -> Unit,
+    onCancel: (String) -> Unit,
+) {
+    val overhang = surface == SendLineSurface.Bubble
+    val ink = sendLineInk(surface)
+    when {
+        row.indeterminate -> SendLineButton(
+            stringResource(R.string.pending_action_retry), row.canAct, { onRetry(row.id) }, "pending-row-retry", ink, overhang,
+        ) {
+            // The web's ↻: the font's own glyph, as on it.
+            Text(text = "↻", style = sendGlyphStyle, color = ink)
+        }
+        row.canSteer -> SendLineButton(
+            stringResource(R.string.pending_action_steer), true, { onSteer(row.id) }, "pending-row-steer", ink, overhang,
+        ) {
+            Icon(HapiIcons.QueueSteer, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+        }
+        // Not on its way: the agent is free and left it in the queue (a stop), or the session is
+        // not there to take it. It is sent from its row, by words and not by an arrow.
+        row.canDeliverNow && row.parked -> SendLineWordButton(
+            text = stringResource(if (row.resumeToSend) R.string.pending_action_resume_and_send else R.string.pending_action_send_parked),
+            onClick = { onDeliverNow(row.id) },
+            tag = "pending-row-parked-send",
+            ink = sendWordInk(surface),
+            overhang = overhang,
+        )
+        row.canDeliverNow -> SendLineButton(
+            stringResource(R.string.pending_action_deliver_now), true, { onDeliverNow(row.id) }, "pending-row-deliver-now", ink, overhang,
+        ) {
+            Text(text = "↑", style = sendGlyphStyle, color = ink)
+        }
+    }
+    // Edit and cancel keep their place while a request for this row is on its
+    // way: a control that comes and goes makes the line lurch.
+    SendLineButton(stringResource(R.string.pending_action_edit), row.canAct, { onEdit(row.id) }, "pending-row-edit", ink, overhang) {
+        Icon(HapiIcons.QueueEdit, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+    }
+    SendLineButton(cancelLabel(row), row.canAct, { onCancel(row.id) }, "pending-row-cancel", HapiPalette.red500, overhang) {
+        Icon(HapiIcons.QueueCross, contentDescription = null, tint = HapiPalette.red500, modifier = Modifier.size(14.dp))
+    }
+}

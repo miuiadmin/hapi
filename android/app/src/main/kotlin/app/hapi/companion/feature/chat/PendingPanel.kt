@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -37,7 +38,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -347,10 +347,6 @@ internal fun PendingTab(count: Int, time: String?, label: String, onClick: () ->
 /** The web's `text-xs` line, 12px of text in a 16px box: what the panel's small print is written in. */
 private val lineStyle: TextStyle = HapiTypography.wholeLines(HapiTypography.caption)
 
-/** The web's `text-sm leading-none font-semibold`: a row's ↻ and ↑, 14px of text in a 14px box. */
-private val glyphStyle: TextStyle =
-    HapiTypography.wholeLines(HapiTypography.caption.copy(fontSize = 14.sp, lineHeight = 14.sp)).copy(fontWeight = FontWeight.SemiBold)
-
 /** A line of a single height, as wide as its digits are alike: the tab's `leading-none tabular-nums` texts. */
 private fun tabular(fontSize: TextUnit, lineHeight: TextUnit, fontWeight: FontWeight? = null) = HapiTypography.wholeLines(
     HapiTypography.caption.copy(fontSize = fontSize, lineHeight = lineHeight),
@@ -395,13 +391,35 @@ internal fun PendingSection(title: String, count: Int, content: @Composable () -
 }
 
 /**
+ * One message scheduled for a time still ahead: it has not been sent, and can
+ * be taken back or dropped until its time comes. ✎ takes its text and its
+ * schedule back to the composer, ✕ drops it (web `ScheduledSendRow`).
+ */
+@Composable
+internal fun ScheduledRow(
+    row: QueuedRowUi,
+    onEdit: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    PendingRow(
+        row = row,
+        modifier = modifier,
+        status = StatusLine.WithClock(stringResource(R.string.chat_queued_scheduled, ScheduleSend.formatScheduledTime(row.scheduledAt ?: 0L))),
+        onEdit = onEdit,
+        onCancel = onCancel,
+    )
+}
+
+/**
  * One message waiting for the agent: it has been sent, and cannot go anywhere
- * until the agent is free. It says where it stands in the line. ✎ takes its
- * text back to the composer, ✕ drops it. Before those, as the session stands
- * (web `WaitingRow`): while it works a turn that takes steering, ⚡ delivers
- * the message into that turn now; while nothing is being dispatched, ↑ sends
- * it now, which is how a row an abort left behind gets going; a message whose
- * delivery could not be made out offers ↻ to try again, and nothing else.
+ * until the agent is free. It says where it stands in the line — or, parked,
+ * that the agent is free and has not taken it. ✎ takes its text back to the
+ * composer, ✕ drops it. Before those, as the session stands (web `WaitingRow`):
+ * while the agent works a turn that takes steering, ⚡ delivers the message
+ * into that turn now; while nothing is being dispatched, ↑ sends it now — in
+ * words, "Send", on a parked row, which is how what a stop left behind goes
+ * out; a message whose delivery could not be made out offers ↻, and nothing else.
  */
 @Composable
 internal fun WaitingRow(
@@ -419,47 +437,11 @@ internal fun WaitingRow(
         modifier = modifier,
         status = when {
             row.indeterminate -> StatusLine.Plain(stringResource(R.string.pending_row_unknown))
+            row.parked -> StatusLine.WithClock(stringResource(R.string.pending_row_parked))
             position == 1 -> StatusLine.WithClock(stringResource(R.string.pending_row_waiting))
             else -> StatusLine.WithClock(stringResource(R.string.pending_row_position, position))
         },
-        actions = {
-            if (row.indeterminate) {
-                RowButton(stringResource(R.string.pending_action_retry), enabled = row.canAct, onClick = { onRetry(row.id) }, tag = "pending-row-retry") {
-                    // The web's ↻ and ↑: the font's own glyphs, as on it.
-                    Text(text = "↻", style = glyphStyle, color = MaterialTheme.hapiTokens.hint)
-                }
-            } else if (row.canSteer) {
-                RowButton(stringResource(R.string.pending_action_steer), enabled = true, onClick = { onSteer(row.id) }, tag = "pending-row-steer") {
-                    Icon(HapiIcons.QueueSteer, contentDescription = null, tint = MaterialTheme.hapiTokens.hint, modifier = Modifier.size(14.dp))
-                }
-            } else if (row.canDeliverNow) {
-                RowButton(stringResource(R.string.pending_action_deliver_now), enabled = true, onClick = { onDeliverNow(row.id) }, tag = "pending-row-deliver-now") {
-                    Text(text = "↑", style = glyphStyle, color = MaterialTheme.hapiTokens.hint)
-                }
-            }
-        },
-        onEdit = onEdit,
-        onCancel = onCancel,
-    )
-}
-
-/**
- * One message scheduled for a time still ahead: it has not been sent, and can
- * be taken back or dropped until its time comes. ✎ takes its text and its
- * schedule back to the composer, ✕ drops it (web `ScheduledSendRow`).
- */
-@Composable
-internal fun ScheduledRow(
-    row: QueuedRowUi,
-    onEdit: (String) -> Unit,
-    onCancel: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    PendingRow(
-        row = row,
-        modifier = modifier,
-        status = StatusLine.WithClock(stringResource(R.string.chat_queued_scheduled, ScheduleSend.formatScheduledTime(row.scheduledAt ?: 0L))),
-        actions = {},
+        actions = { WaitingRowActions(row, SendLineSurface.Panel, onSteer, onDeliverNow, onRetry, onEdit, onCancel) },
         onEdit = onEdit,
         onCancel = onCancel,
     )
@@ -471,7 +453,12 @@ private sealed interface StatusLine {
     data class Plain(val text: String) : StatusLine
 }
 
-/** The row the two lists share (web `WaitingRow`, `ScheduledSendRow`): a card with the message, its state and its two buttons. */
+/**
+ * The row the two lists share (web `WaitingRow`, `ScheduledSendRow`): a card
+ * with the message, its state and its buttons. A send scheduled for later has
+ * ✎ and ✕ only: it has not been sent, and can be taken back or dropped until
+ * its time comes.
+ */
 @Composable
 private fun PendingRow(
     row: QueuedRowUi,
@@ -479,7 +466,15 @@ private fun PendingRow(
     onEdit: (String) -> Unit,
     onCancel: (String) -> Unit,
     modifier: Modifier = Modifier,
-    actions: @Composable () -> Unit = {},
+    actions: @Composable RowScope.() -> Unit = {
+        val ink = sendLineInk(SendLineSurface.Panel)
+        SendLineButton(stringResource(R.string.pending_action_edit), row.canAct, { onEdit(row.id) }, "pending-row-edit", ink, overhang = false) {
+            Icon(HapiIcons.QueueEdit, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+        }
+        SendLineButton(cancelLabel(row), row.canAct, { onCancel(row.id) }, "pending-row-cancel", HapiPalette.red500, overhang = false) {
+            Icon(HapiIcons.QueueCross, contentDescription = null, tint = HapiPalette.red500, modifier = Modifier.size(14.dp))
+        }
+    },
 ) {
     val tokens = MaterialTheme.hapiTokens
     val shape = RoundedCornerShape(8.dp)
@@ -529,43 +524,6 @@ private fun PendingRow(
             }
         }
         // At the top of the row, as on the web (`items-start`): the buttons stand on the message's first line.
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            actions()
-            RowButton(stringResource(R.string.pending_action_edit), enabled = row.canAct, onClick = { onEdit(row.id) }, tag = "pending-row-edit") {
-                Icon(HapiIcons.QueueEdit, contentDescription = null, tint = tokens.hint, modifier = Modifier.size(14.dp))
-            }
-            RowButton(stringResource(R.string.pending_action_cancel), enabled = row.canAct, onClick = { onCancel(row.id) }, tag = "pending-row-cancel") {
-                Icon(HapiIcons.QueueCross, contentDescription = null, tint = HapiPalette.red500, modifier = Modifier.size(14.dp))
-            }
-        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), content = actions)
     }
-}
-
-/**
- * A row's button: a 32px square for a finger (24px under a mouse on the web),
- * with a 14px glyph, at 40% while disabled (web `ROW_BUTTON_CLASS`). The
- * cancel is the one red control on a row the agent does not have yet.
- */
-@Composable
-private fun RowButton(
-    label: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    tag: String,
-    content: @Composable () -> Unit,
-) {
-    Box(
-        Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .testTag(tag)
-            .semantics(mergeDescendants = true) {
-                contentDescription = label
-                role = Role.Button
-                if (!enabled) disabled()
-            }
-            .alpha(if (enabled) 1f else 0.4f),
-        contentAlignment = Alignment.Center,
-    ) { content() }
 }

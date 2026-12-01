@@ -1,5 +1,8 @@
 package app.hapi.companion.feature.chat
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +39,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -46,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
+import app.hapi.companion.feature.chat.blocks.UserTextBlockView
 import app.hapi.companion.feature.chat.share.ShareTurnSelection
 import app.hapi.data.store.ChatHistoryPagingState
 import app.hapi.protocol.chat.AggregatedAssistantMeta
@@ -67,6 +72,22 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 
 private const val HISTORY_KEY = "chat-history-control"
+
+/** The key of the thread's waiting row, which follows the thread's own messages. */
+private fun waitingKey(id: String) = "chat-waiting-$id"
+
+/** What the thread's waiting row can do: the pending panel's callbacks. */
+internal data class WaitingRowActions(
+    val steer: (String) -> Unit = {},
+    val deliverNow: (String) -> Unit = {},
+    val retry: (String) -> Unit = {},
+    val edit: (String) -> Unit = {},
+    val cancel: (String) -> Unit = {},
+)
+
+/** How long a sent message takes to settle into the thread (web `SEND_ENTRANCE_MS`). */
+private const val SEND_ENTRANCE_MS = 320
+private val SendEntranceEasing = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
 
 private data class TranscriptItem(val block: VisibleChatBlock) {
     val id: String get() = block.stableId
@@ -92,6 +113,13 @@ internal fun ChatTranscript(
     messageAggregates: Map<String, AggregatedAssistantMeta> = emptyMap(),
     onShowMessageInfo: (VisibleChatBlock) -> Unit = {},
     onShareTurn: (VisibleChatBlock) -> Unit = {},
+    /**
+     * The message on its way to the agent that the thread shows after its own
+     * messages, for as long as the agent has not taken it (web
+     * `PendingUserMessages`): at most one, the first in line while the agent is free.
+     */
+    waitingRow: ThreadWaitingRow? = null,
+    waitingActions: WaitingRowActions = WaitingRowActions(),
 ) {
     val rowState = rememberSaveableStateHolder()
     val stateKeys = remember(state.sessionId) { mutableSetOf<String>() }
@@ -115,6 +143,9 @@ internal fun ChatTranscript(
     var renderedHistoryVersion by remember(state.sessionId) { mutableLongStateOf(-1) }
     var renderedMessagesVersion by remember(state.sessionId) { mutableLongStateOf(-1) }
     val currentRows by rememberUpdatedState(rows)
+    // The waiting row is the list's last item while there is one; the list's checks below count on it.
+    val currentWaiting by rememberUpdatedState(waitingRow)
+    val currentWaitingKey = waitingRow?.let { waitingKey(it.id) }
     val rowIDs = remember(rows) { rows.mapTo(mutableSetOf()) { it.id } }
     val currentIDs by rememberUpdatedState(rowIDs)
     val currentState by rememberUpdatedState(state)
@@ -137,10 +168,14 @@ internal fun ChatTranscript(
             val height = info.viewportEndOffset - info.viewportStartOffset
             // Wait until visible keys occupy their NEW indices. A same-size
             // bounded-window replacement is not identified by count alone.
-            val matches = info.totalItemsCount == current.size + 1 &&
+            val waiting = currentWaiting != null
+            val matches = info.totalItemsCount == current.size + 1 + (if (waiting) 1 else 0) &&
                 info.visibleItemsInfo.all { item ->
-                    if (item.index == 0) item.key == HISTORY_KEY
-                    else current.getOrNull(item.index - 1)?.id == item.key
+                    when {
+                        item.index == 0 -> item.key == HISTORY_KEY
+                        waiting && item.index == current.size + 1 -> item.key == currentWaitingKey
+                        else -> current.getOrNull(item.index - 1)?.id == item.key
+                    }
                 }
             var distance = listState.firstVisibleItemScrollOffset
             for (index in 0 until listState.firstVisibleItemIndex) {
@@ -224,7 +259,8 @@ internal fun ChatTranscript(
         snapshotFlow {
             if (!followsTail || isDragged) null else {
                 val info = listState.layoutInfo
-                val lastIndex = currentRows.size
+                // The waiting row, when there is one, is what the tail follows to.
+                val lastIndex = currentRows.size + (if (currentWaiting != null) 1 else 0)
                 TailLayout(
                     lastIndex = lastIndex,
                     itemCount = info.totalItemsCount,
@@ -408,6 +444,40 @@ internal fun ChatTranscript(
                     }
                 }
             }
+            waitingRow?.let { waiting ->
+                item(key = waitingKey(waiting.id), contentType = "user-text") {
+                    // Said once, as the row is first drawn: whether it rises into the thread.
+                    val arrived = remember(waiting.id) { waiting.arrived }
+                    WaitingRowEntrance(arrived) {
+                        // web `happy-thread-messages gap-3`: 12px under the last message, as
+                        // between any two; a thread with no message yet starts under its own padding.
+                        app.hapi.companion.ui.theme.ReadingColumn(
+                            modifier = Modifier
+                                .padding(top = if (rows.isEmpty()) 0.dp else 12.dp)
+                                .testTag("chat-row-waiting"),
+                            horizontal = 12.dp,
+                        ) {
+                            UserTextBlockView(
+                                block = waiting.block,
+                                modifier = Modifier.fillMaxWidth().testTag("chat-waiting-row"),
+                                sendLine = {
+                                    UserSendLine(phase = waiting.phase, surface = SendLineSurface.Bubble) {
+                                        WaitingRowActions(
+                                            row = waiting.row,
+                                            surface = SendLineSurface.Bubble,
+                                            onSteer = waitingActions.steer,
+                                            onDeliverNow = waitingActions.deliverNow,
+                                            onRetry = waitingActions.retry,
+                                            onEdit = waitingActions.edit,
+                                            onCancel = waitingActions.cancel,
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
         }
         if (!followsTail || state.requiresLatestReset || jumpingLatest) {
             Surface(
@@ -430,6 +500,35 @@ internal fun ChatTranscript(
             }
         }
     }
+}
+
+/**
+ * How a message just sent arrives in the thread (web `playUserBubbleEntrance`):
+ * its bubble rises a little way and fades in, over 320ms, and settles. A row
+ * that was already waiting when the conversation opened, or was drawn here
+ * before, does not arrive: it is simply there.
+ *
+ * (Where the conversation is long enough to scroll, the web moves the whole
+ * list back by one row for a frame and glides it up, so the bubble rises out
+ * from under the composer; the list here follows its tail at once, and only
+ * the bubble's own settling is played.)
+ */
+@Composable
+private fun WaitingRowEntrance(arrived: Boolean, content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    val progress = remember { Animatable(if (arrived) 0f else 1f) }
+    LaunchedEffect(arrived) {
+        if (arrived) progress.animateTo(1f, tween(SEND_ENTRANCE_MS, easing = SendEntranceEasing))
+    }
+    val settled = progress.value >= 1f
+    val modifier = if (settled) Modifier else Modifier.graphicsLayer {
+        alpha = progress.value
+        translationY = (1f - progress.value) * with(density) { 20.dp.toPx() }
+        val scale = 0.97f + 0.03f * progress.value
+        scaleX = scale
+        scaleY = scale
+    }
+    Box(modifier) { content() }
 }
 
 private data class LayoutReport(

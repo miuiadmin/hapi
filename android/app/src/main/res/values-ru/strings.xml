@@ -596,6 +596,14 @@
     <string name="pending_row_unknown">Исход доставки неизвестен — повторите или явно отмените</string>
     <string name="pending_action_steer">Доставить в текущий ход сейчас</string>
     <string name="pending_action_deliver_now">Отправить сейчас (без очереди)</string>
+    <string name="pending_row_parked">Остановлено · ещё не отправлено</string>
+    <string name="pending_action_send_parked">Отправить</string>
+    <string name="pending_action_resume_and_send">Возобновить и отправить</string>
+    <string name="send_status_sending">Отправка…</string>
+    <string name="send_status_failed">Не отправлено</string>
+    <string name="send_action_retry">Повторить</string>
+    <string name="send_action_cancel_sending">Отменить отправку</string>
+    <string name="send_action_dismiss_failed">Удалить это сообщение</string>
     <string name="pending_action_edit">Изменить сообщение</string>
     <string name="pending_action_cancel">Отменить сообщение</string>
     <string name="pending_action_retry">Повторить неопределённую доставку</string>
@@ -722,8 +730,6 @@
     <string name="chat_result_error">Результат · ошибка</string>
     <string name="chat_reasoning_state_expanded">Развёрнуто</string>
     <string name="chat_reasoning_state_collapsed">Свёрнуто</string>
-    <string name="chat_not_delivered_retry">Не доставлено — нажмите, чтобы повторить</string>
-    <string name="chat_not_delivered">Не доставлено</string>
     <string name="chat_steered_badge">Направлено</string>
     <string name="chat_steered_badge_hint">Направлено в активный ход</string>
     <string name="chat_send_error_session_inactive">Эта сессия заархивирована. Откройте её заново, чтобы отправить сообщение.</string>

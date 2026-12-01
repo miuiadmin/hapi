@@ -786,13 +786,57 @@ follows the session (`ChatViewModel.buildQueuedRows`, as the web's
 - **↑** while nothing is being dispatched — the row an abort left behind. It
   posts `deliver-now`; when no runner takes the row, a notice says so.
 - **↻** when the delivery could not be made out, and nothing else.
+- **"Send"**, a button in words where the arrow was, on a **parked** row: the
+  agent is free and has not taken it for a moment and a half (`ParkedTracker`,
+  from `lib/parked-messages.ts`) — what a stop left behind, or a row the hub
+  holds for a session that is not there. Its words say so ("Stopped. Not sent
+  yet"); in a session that is offline they are "Resume and send", and sending
+  it resumes the session.
 - **✎** hands the text, and its schedule, back to the composer and closes the
   sheet; **✕** drops the message.
 
-Not as on the web yet: while the agent is free, the web keeps the first
-waiting message in the thread as the last thing said, with its state and
-buttons under the text (`PendingUserMessages`); here every waiting message
-stays behind the tab until the agent takes it.
+While the agent is free, the first message on its way is **not** behind the
+tab: the thread shows it after its own messages, as the last thing said, until
+the agent takes it (`WaitingPlacement.place`, from `placeWaitingMessages`;
+`ChatTranscript(waitingRow = …)` draws it). A message already shown there stays
+until it is taken, whatever the agent does in the meantime — the hub reports a
+session as thinking from the moment a prompt is queued on it. While the agent
+works nothing is shown there and everything waits in the panel; the first in
+line rises into the thread when it turns free, arriving with the web's 320ms
+entrance (`WaitingRowEntrance`). What was waiting when the conversation opened
+does not arrive. The panel's count is what is behind the tab only.
+
+Not as on the web yet: where the conversation is long enough to scroll, the web
+moves the whole list back by one row for a frame and glides it up, so the new
+bubble rises out from under the composer; here only the bubble's own settling
+is played. A send still on its wire can be cancelled on the web; here ✎ and ✕
+wait for the hub's echo.
+
+### The line under a prompt
+
+A message the agent does not have yet says what is becoming of it under its
+text, inside the bubble (web `UserSendState.tsx`; `feature/chat/UserSendLine.kt`):
+a 16px line 4px under the text, 11px words in the bubble's text colour at 60%,
+and at its end what can still be done — 32px buttons for a finger that
+overhang the line by 8 above and below, so the bubble gains one line only. A
+spinner (12px) while the message is on its way, the clock (14px) once it waits
+or is parked, the failure's mark in red. The words give way first when the line
+is narrow; the buttons keep their room.
+
+`UserSendLine` lays itself out (`Layout`, no weights: what can be done is
+measured first, the words last) and reports only what it needs when it is asked
+how wide it is. `SendBubble`, in `UserTextBlockView`, measures the text, then
+measures the line with the text's width as its minimum: the bubble is as wide
+as the wider of the two, up to its 92%, and what can be done always stands at
+the bubble's end (web `w-fit` + `ml-auto`). Compose's multi-slot `Layout`
+hands its children over as one list per slot, and a `Box` keeps its minimum
+constraints to itself unless `propagateMinConstraints = true`.
+
+A **send that failed** stays in the thread as a message with that line in red:
+"Not sent · *why*" (the view model keeps why, `sendFailures`), an underlined
+**Retry**, ✎ — its text back into an empty composer, unless it carries files —
+and ✕, which drops the row (`ChatViewModel.editFailedMessage` /
+`dropFailedMessage`).
 
 ### The edges of the window
 

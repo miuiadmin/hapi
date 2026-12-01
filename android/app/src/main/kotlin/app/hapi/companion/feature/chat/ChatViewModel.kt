@@ -64,6 +64,7 @@ import app.hapi.protocol.chat.TeamRosterModel
 import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupingOptions
+import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.aggregateResponseGroups
 import app.hapi.protocol.chat.buildConversationOutline
@@ -318,7 +319,11 @@ fun scratchlistSendRouting(scratchlistMode: Boolean, schedulePending: Boolean): 
 
 data class ShareImportFailure(val fileId: String, val status: SharedFileStatus)
 
-/** One row of the conversation's pending panel (an uninvoked send). */
+/**
+ * One message the agent does not have yet (an uninvoked send): a row of the
+ * conversation's pending panel, or — the first in line while the agent is
+ * free — the one the thread shows on its way (web `WaitingRow`, `PendingUserMessage`).
+ */
 data class QueuedRowUi(
     val id: String,
     val localId: String?,
@@ -345,6 +350,25 @@ data class QueuedRowUi(
     val canDeliverNow: Boolean = false,
     /** Native delivery outcome is unknown; show explicit retry instead of normal Steer. */
     val indeterminate: Boolean = false,
+    /**
+     * The agent is free and has not taken this row (web `parked`): it is not
+     * on its way, and goes out only when it is sent — what a stop leaves in
+     * the queue looks like this, and so does a row the hub holds for a session
+     * that is not there. Its words say so, and its "send now" is a button in words.
+     */
+    val parked: Boolean = false,
+    /** A parked row of a session that is offline: sending it resumes the session, whose queue then goes out (web `resumeToSend`). */
+    val resumeToSend: Boolean = false,
+    /** Still on its way to the hub: its request is out, and the hub has not echoed it (web `sending`). */
+    val sending: Boolean = false,
+    /** The hub has it, and the agent was already working when it was taken: it waits for that turn (web `queued`). */
+    val queued: Boolean = false,
+    /**
+     * The hub holds the row, its delivery is not in doubt and it did not fail
+     * (web `canBeParked`): with the agent free and not taking it, it is parked
+     * after a moment. A row still on this device may yet be on its way.
+     */
+    val canBeParked: Boolean = false,
 ) {
     /**
      * Web `isScheduledForLater`: due at a time still ahead of [now]. One whose
@@ -1022,17 +1046,67 @@ class ChatViewModel(
         )
     }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
 
-    /** Uninvoked sends for the pending panel, ordered like the web (immediate first, then scheduled). */
+    /**
+     * The messages waiting for the agent, and where each is drawn (web
+     * `useWaitingPlacement`): at most one in the thread, after the thread's own
+     * messages — the first in line while the agent is free, and one it already
+     * showed for as long as it waits — and the rest in the pending panel, with
+     * the sends scheduled for later after them. The thread and the panel read
+     * this one, so they never disagree about a row.
+     */
     @OptIn(ExperimentalCoroutinesApi::class)
-    val queuedRows: StateFlow<List<QueuedRowUi>> = windowStore
+    internal val waiting: StateFlow<WaitingModel> = windowStore
         .filterNotNull()
         .flatMapLatest { store ->
-            combine(store.state, queuedOpPending, sessionStateFlow()) { window, opPending, session ->
-                buildQueuedRows(window, opPending, session)
+            combine(store.state, queuedOpPending, sessionStateFlow(), parkedTick) { window, opPending, session, _ ->
+                buildWaiting(window, opPending, session)
             }
         }
+        .stateIn(scope, SharingStarted.Eagerly, WaitingModel(inThread = null, inPanel = emptyList()))
+
+    /** What waits in the pending panel, ordered like the web (immediate first, then scheduled). */
+    val queuedRows: StateFlow<List<QueuedRowUi>> = waiting
+        .map { it.inPanel }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    /** Where the waiting rows are drawn, and which have been (web `placeWaitingMessages`). */
+    private val waitingPlacement = WaitingPlacement()
+
+    /** Which waiting rows are parked: the agent is free and has not taken them (web `lib/parked-messages.ts`). */
+    private val parked = ParkedTracker(now)
+
+    /** Counted whenever a row's wait is up, so the rows are read again with it parked. */
+    private val parkedTick = MutableStateFlow(0L)
+
+    init {
+        scope.launch { parkWhatTheAgentLeaves() }
+    }
+
+    /**
+     * Judged once the rows are placed, never while they are read (web
+     * `useWaitingPlacement`'s effects): a row seen waiting with the agent free
+     * is parked once its time is up, and the rows are read again with it so.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun parkWhatTheAgentLeaves() {
+        windowStore.filterNotNull().flatMapLatest { store ->
+            combine(store.state, queuedOpPending, sessionStateFlow()) { window, opPending, session ->
+                Triple(window, opPending, session)
+            }
+        }.collect { (window, opPending, session) ->
+            // Read without the flags, so that judging never reads what it is about to change.
+            val keys = buildQueuedRows(window, opPending, session, parked = null).filter { it.canBeParked }.map { it.waitingKey }
+            parked.judge(keys, session.thinking)
+            while (true) {
+                val dueAt = parked.nextDueAt() ?: break
+                delay((dueAt - now()).coerceAtLeast(0L))
+                parked.markDue()
+                parkedTick.value++
+                // A clock that did not move past the time leaves the rest for the next change.
+                if (parked.nextDueAt() == dueAt) break
+            }
+        }
+    }
     /**
      * Send-failure reopen card above the composer: visible only while the last
      * send failed inactive and the session is still inactive (web
@@ -2057,6 +2131,7 @@ class ChatViewModel(
     /** Tap-to-retry on a failed optimistic row: re-fires the send with the same localId. */
     fun retryFailedMessage(localId: String) {
         if (sendInFlight.value) return
+        forgetSendFailure(localId)
         scope.launch {
             val store = awaitWindowStore()
             val row = store.state.value.messages
@@ -2074,6 +2149,58 @@ class ChatViewModel(
                 scheduledAt = row.wire.scheduledAt,
                 isRetry = true,
             )
+        }
+    }
+
+    private val sendFailuresState = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** Why each failed send failed, by local id (web `sendFailures`): what its row says after the word for it. */
+    val sendFailures: StateFlow<Map<String, String>> = sendFailuresState.asStateFlow()
+
+    /** Marks the row failed, and keeps why for its row to say (web `keepSendFailure`). */
+    private suspend fun failSend(store: MessageWindowStore, localId: String, error: Exception?) {
+        val reason = error?.message?.takeIf { it.isNotBlank() }
+        sendFailuresState.value = if (reason != null) sendFailuresState.value + (localId to reason) else sendFailuresState.value - localId
+        store.updateStatus(localId, MessageStatus.Failed)
+    }
+
+    private fun forgetSendFailure(localId: String) {
+        sendFailuresState.value = sendFailuresState.value - localId
+    }
+
+    /** ✕ on a failed send (web `dismiss`): its row is nowhere but here, and goes. */
+    fun dropFailedMessage(localId: String) {
+        scope.launch {
+            val store = awaitWindowStore()
+            val row = store.state.value.messages
+                .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
+                ?: return@launch
+            if (queuedOpPending.value) return@launch
+            forgetSendFailure(localId)
+            store.removeMessage(row.id)
+        }
+    }
+
+    /**
+     * ✎ on a failed send (web `edit` of a failed row): its text goes back to
+     * the composer — only into an empty one, a draft already there is the
+     * user's — and the row goes.
+     */
+    fun editFailedMessage(localId: String) {
+        scope.launch {
+            val store = awaitWindowStore()
+            val row = store.state.value.messages
+                .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
+                ?: return@launch
+            if (queuedOpPending.value) return@launch
+            if (composerDraft.value.text.isNotEmpty()) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.QueuedEditKeptDraft))
+                return@launch
+            }
+            val text = sendPayloadOf(row)?.text ?: return@launch
+            forgetSendFailure(localId)
+            store.removeMessage(row.id)
+            setComposerText(text)
         }
     }
 
@@ -2147,7 +2274,7 @@ class ChatViewModel(
                 if (error.isSessionInactive()) {
                     resumeAndRetry(store, request, localId)
                 } else {
-                    store.updateStatus(localId, MessageStatus.Failed)
+                    failSend(store, localId, error)
                     false
                 }
             }
@@ -2183,7 +2310,7 @@ class ChatViewModel(
                 cursorChatOnDisk = (cursorChatStoreProbe.value as? CursorChatStoreProbe.Loaded)?.onDisk,
             )
         ) {
-            store.updateStatus(localId, MessageStatus.Failed)
+            failSend(store, localId, null)
             _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
             return false
         }
@@ -2192,7 +2319,7 @@ class ChatViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            store.updateStatus(localId, MessageStatus.Failed)
+            failSend(store, localId, error)
             // Snackbar detail + the persistent reopen card (web surfaces both:
             // the inline error and its session-inactive action).
             sendReopenFailure.value = true
@@ -2226,7 +2353,7 @@ class ChatViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            targetStore.updateStatus(localId, MessageStatus.Failed)
+            failSend(targetStore, localId, error)
         }
         if (targetSessionId != sessionId) {
             _events.tryEmit(ChatEvent.SessionSuperseded(targetSessionId))
@@ -2670,6 +2797,13 @@ class ChatViewModel(
      * and a runner that cannot take it is said out loud.
      */
     fun deliverQueuedMessageNow(messageId: String) {
+        // A parked row of a session that is offline goes out by the session coming
+        // back: the hub replays its queue to it once it is (web `resumeToSend`).
+        val drawn = listOfNotNull(waiting.value.inThread?.row) + waiting.value.inPanel
+        if (drawn.any { it.id == messageId && it.resumeToSend }) {
+            reopenSession()
+            return
+        }
         scope.launch {
             val store = awaitWindowStore()
             val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
@@ -2718,14 +2852,20 @@ class ChatViewModel(
         )
     }
 
+    /**
+     * Every message the agent does not have yet, ordered like the web
+     * (`sortQueuedMessages`: immediate first in submission order, then
+     * scheduled by fire time). With [parked] the rows say whether they are
+     * parked; the judging itself reads them without, so that it never reads
+     * what it is about to change.
+     */
     private fun buildQueuedRows(
         window: MessageWindowState,
         opPending: Boolean,
         session: SessionLiveState,
+        parked: ParkedTracker? = this.parked,
     ): List<QueuedRowUi> {
         val queued = window.messages.filter { it.isQueuedForInvocation }
-        // Web `sortQueuedMessages`: immediate first (submission order), then
-        // scheduled by fire time.
         val sorted = queued.sortedWith(
             compareBy<WindowMessage> { it.wire.scheduledAt != null }
                 .thenBy { it.wire.scheduledAt ?: it.createdAt },
@@ -2734,8 +2874,15 @@ class ChatViewModel(
             val preview = queuedPreview(row)
             val hasServerEcho = row.localId == null || row.id != row.localId
             val canAct = hasServerEcho && !opPending
+            val failed = row.status == MessageStatus.Failed
             val unsettled = row.status == MessageStatus.Indeterminate
             val canSteer = canAct && session.canSteer && row.wire.scheduledAt == null && !unsettled
+            // Web `canBeParked`.
+            val canBeParked = hasServerEcho && !unsettled && !failed
+            val key = row.localId ?: row.id
+            val isParked = parked?.isParked(key, canBeParked) == true
+            // A parked row of an offline session is sent by resuming the session, which is the session's to do.
+            val resumeToSend = isParked && !session.active
             QueuedRowUi(
                 id = row.id,
                 localId = row.localId,
@@ -2746,10 +2893,72 @@ class ChatViewModel(
                 canSteer = canSteer,
                 // Web `canDeliverNowRow`: only where ⚡ cannot run, in a
                 // session nobody else is driving (`sharedNative`).
-                canDeliverNow = canAct && !canSteer && !session.deliveryActive && !session.sharedNative && !unsettled,
+                canDeliverNow = resumeToSend ||
+                    (canAct && !canSteer && !session.deliveryActive && !session.sharedNative && !unsettled),
                 indeterminate = unsettled,
+                parked = isParked,
+                resumeToSend = resumeToSend,
+                sending = row.status == MessageStatus.Sending,
+                queued = row.status == MessageStatus.Queued,
+                canBeParked = canBeParked,
             )
         }
+    }
+
+    /**
+     * Where the messages waiting for the agent are drawn (web
+     * `useWaitingPlacement`): the sends not scheduled ahead are placed — one
+     * in the thread at most — and the rest go to the panel, after which come
+     * the scheduled.
+     */
+    private fun buildWaiting(window: MessageWindowState, opPending: Boolean, session: SessionLiveState): WaitingModel {
+        val rows = buildQueuedRows(window, opPending, session)
+        val waiting = rows.filterNot { it.isScheduledLater(now()) }
+        val waitingKeys = waiting.mapTo(HashSet()) { it.waitingKey }
+        // Rows the window holds that are not waiting any more — taken, or failed —
+        // are forgotten as drawn (web `forgetSettledWaiting`).
+        val settled = window.messages.mapTo(HashSet()) { it.localId ?: it.id }
+        settled.removeAll(waitingKeys)
+        val placed = waitingPlacement.place(waiting, session.thinking, settled)
+        val head = placed?.first
+        val threadRow = placed?.let { (row, arrived) ->
+            window.messages.firstOrNull { it.localId == row.localId && it.id == row.id }
+                ?.let { message ->
+                    threadBlock(message)?.let { ThreadWaitingRow(row, it, sendPhaseOf(row, session.thinking), arrived) }
+                }
+        }
+        return WaitingModel(
+            inThread = threadRow,
+            inPanel = rows.filter { it !== head },
+        )
+    }
+
+    /** The row as the thread draws a prompt (web `PendingUserMessage` reads the same content); null for one that is not a user's text. */
+    private var threadBlockCache: Pair<WindowMessage, UserTextBlock?>? = null
+
+    private fun threadBlock(message: WindowMessage): UserTextBlock? {
+        threadBlockCache?.let { (source, block) -> if (source === message) return block }
+        val normalized = normalizeDecryptedMessage(message.wire) as? NormalizedMessage.User
+        val block = normalized?.let { user ->
+            // As the thread's own rows carry it: the window row's status and steered marker onto the normalized one.
+            val status = message.status
+            val steered = message.steered
+            val full = if (status != null || steered) user.copy(status = status?.wire, steered = steered) else user
+            UserTextBlock(
+                id = full.id,
+                localId = full.localId,
+                createdAt = full.createdAt,
+                invokedAt = full.invokedAt,
+                text = full.text,
+                attachments = full.attachments,
+                status = full.status,
+                originalText = full.originalText,
+                meta = full.meta,
+                steered = full.steered,
+            )
+        }
+        threadBlockCache = message to block
+        return block
     }
 
     // ---------------------------------------------------------- permissions --

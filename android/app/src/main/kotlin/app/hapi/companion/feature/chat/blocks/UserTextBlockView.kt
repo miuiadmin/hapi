@@ -3,6 +3,7 @@ package app.hapi.companion.feature.chat.blocks
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.shape.CircleShape
 import app.hapi.companion.ui.components.FlexRow
@@ -24,6 +25,7 @@ import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -32,6 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -46,6 +50,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
+import app.hapi.companion.feature.chat.SendLineButton
+import app.hapi.companion.feature.chat.SendLineSurface
+import app.hapi.companion.feature.chat.SendPhase
+import app.hapi.companion.feature.chat.UserSendLine
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.feature.chat.LocalChatInspection
 import app.hapi.companion.feature.chat.LocalChatSurfaceColors
 import app.hapi.companion.feature.chat.messagePreview
@@ -100,18 +109,21 @@ internal fun formatDirectiveLabel(value: String): String =
  * Hub-translated prompts (`meta.translatedFrom`) show what the user typed by
  * default; a caption under the bubble flips to the English actually sent to
  * the agent (web `HappyUserMessage`). Selection copies the visible variant.
+ *
+ * Under the text, inside the bubble, a message the agent does not have yet
+ * says what is becoming of it and what can still be done with it (web
+ * `UserSendLine`): a send that failed draws it on its own; [sendLine] is the
+ * one of a message on its way, which the thread draws after its own messages.
  */
 @Composable
-fun UserTextBlockView(block: UserTextBlock, modifier: Modifier = Modifier) {
+fun UserTextBlockView(
+    block: UserTextBlock,
+    modifier: Modifier = Modifier,
+    sendLine: (@Composable () -> Unit)? = null,
+) {
     val translatedFrom = block.translatedFrom
     var showSentText by rememberSaveable(block.id) { mutableStateOf(false) }
     val visibleText = if (translatedFrom != null && !showSentText) translatedFrom else block.text
-    // A prompt that opens with `/command`s shows each as a chip before its
-    // words (web `UserBubbleContent`); the words are what follows them.
-    val (directives, afterDirectives) = remember(visibleText) { extractLeadingDirectives(visibleText) }
-    val body = if (directives.isEmpty()) visibleText else afterDirectives
-    val preview = remember(body) { messagePreview(body) }
-    val inspection = LocalChatInspection.current
     BoxWithConstraints(modifier.fillMaxWidth()) {
         // web `user-bubble.tsx`: max-w-[92%] of the message row.
         val maxBubbleWidth = maxWidth * 0.92f
@@ -130,55 +142,18 @@ fun UserTextBlockView(block: UserTextBlock, modifier: Modifier = Modifier) {
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.widthIn(max = maxBubbleWidth).testTag("chat-user-bubble"),
                 ) {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                        SelectionContainer {
-                            val style = LocalHapiTypeStyles.current.body
-                            if (directives.isEmpty()) {
-                                Text(text = preview.text, style = style)
-                            } else if (preview.text.isNotBlank() && !preview.text.contains('\n') && !preview.text.contains('\r')) {
-                                // On one line with its words: `inline-flex items-center gap-x-1`.
-                                FlexRow(gap = 4.dp) {
-                                    directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
-                                    Text(text = preview.text, style = style)
-                                }
-                            } else {
-                                // …or over them, 8px above: `flex-col gap-2`.
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FlexRow(gap = 6.dp) {
-                                        directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
-                                    }
-                                    if (preview.text.isNotBlank()) Text(text = preview.text, style = style)
-                                }
-                            }
-                        }
-                        if (preview.end < body.length) {
-                            TextButton(onClick = { inspection?.openMessage(block.id) }, enabled = inspection != null) {
-                                Text(stringResource(R.string.chat_view_full_message))
-                            }
-                        }
-                        block.attachments?.takeIf { it.isNotEmpty() }?.let { attachments ->
-                            Column(
-                                modifier = Modifier.padding(top = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                horizontalAlignment = Alignment.End,
-                            ) {
-                                attachments.forEach { AttachmentView(it) }
-                            }
-                        }
-                        // Live-only steered marker (web: hint-colored 10px span
-                        // inside the bubble, below content/attachments; the
-                        // title tooltip maps to a semantics contentDescription).
-                        if (block.steered) {
-                            val steeredHint = stringResource(R.string.chat_steered_badge_hint)
-                            Text(
-                                text = stringResource(R.string.chat_steered_badge),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .align(Alignment.End)
-                                    .padding(top = 2.dp)
-                                    .semantics { contentDescription = steeredHint },
-                            )
+                    if (sendLine != null || block.status == "failed") {
+                        // A line under the text decides with it how wide the bubble is.
+                        SendBubble(
+                            body = { BubbleBody(block, visibleText) },
+                            line = { if (sendLine != null) sendLine() else FailedSendLine(block) },
+                            after = { SteeredMark(block) },
+                        )
+                    } else {
+                        // web: px-4 py-2.5.
+                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                            BubbleBody(block, visibleText)
+                            SteeredMark(block)
                         }
                     }
                 }
@@ -203,28 +178,146 @@ fun UserTextBlockView(block: UserTextBlock, modifier: Modifier = Modifier) {
                         Text(action, style = Caption, color = MaterialTheme.hapi.hint)
                     }
                 }
-                if (block.status == "failed") {
-                    val interactions = LocalChatInteractions.current
-                    val retryLocalId = block.localId
-                    val retryModifier = if (interactions != null && retryLocalId != null) {
-                        Modifier.clickable { interactions.retryFailedMessage(retryLocalId) }
-                    } else {
-                        Modifier
-                    }
-                    Text(
-                        text = stringResource(
-                            if (interactions != null && retryLocalId != null) {
-                                R.string.chat_not_delivered_retry
-                            } else {
-                                R.string.chat_not_delivered
-                            },
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = retryModifier.padding(top = 2.dp, end = 4.dp),
-                    )
-                }
             }
+        }
+    }
+}
+
+/** The words of a prompt and what it carries (web `UserBubbleContent`, `MessageAttachments`): what a bubble holds above anything else. */
+@Composable
+private fun BubbleBody(block: UserTextBlock, text: String) {
+    // A prompt that opens with `/command`s shows each as a chip before its
+    // words (web `UserBubbleContent`); the words are what follows them.
+    val (directives, words) = remember(text) { extractLeadingDirectives(text) }
+    val preview = remember(words) { messagePreview(words) }
+    val inspection = LocalChatInspection.current
+    SelectionContainer {
+        val style = LocalHapiTypeStyles.current.body
+        if (directives.isEmpty()) {
+            Text(text = preview.text, style = style)
+        } else if (preview.text.isNotBlank() && !preview.text.contains('\n') && !preview.text.contains('\r')) {
+            // On one line with its words: `inline-flex items-center gap-x-1`.
+            FlexRow(gap = 4.dp) {
+                directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
+                Text(text = preview.text, style = style)
+            }
+        } else {
+            // …or over them, 8px above: `flex-col gap-2`.
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlexRow(gap = 6.dp) {
+                    directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
+                }
+                if (preview.text.isNotBlank()) Text(text = preview.text, style = style)
+            }
+        }
+    }
+    if (preview.end < words.length) {
+        TextButton(onClick = { inspection?.openMessage(block.id) }, enabled = inspection != null) {
+            Text(stringResource(R.string.chat_view_full_message))
+        }
+    }
+    block.attachments?.takeIf { it.isNotEmpty() }?.let { attachments ->
+        Column(
+            modifier = Modifier.padding(top = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalAlignment = Alignment.End,
+        ) {
+            attachments.forEach { AttachmentView(it) }
+        }
+    }
+}
+
+/** Live-only steered marker (web: hint-colored 10px span inside the bubble, below everything else). */
+@Composable
+private fun SteeredMark(block: UserTextBlock) {
+    if (!block.steered) return
+    val steeredHint = stringResource(R.string.chat_steered_badge_hint)
+    Text(
+        text = stringResource(R.string.chat_steered_badge),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+            .padding(top = 2.dp)
+            .semantics { contentDescription = steeredHint },
+    )
+}
+
+/**
+ * A bubble with a send line under its text (web `w-fit` with `max-w-[92%]`):
+ * as wide as the wider of the two asks, and no wider than its cap; told its
+ * width, the line spans it, so that what can be done stands at the bubble's
+ * end. The padding is the bubble's, `px-4 py-2.5`, with the line 4px under
+ * the text (`mt-1`).
+ */
+@Composable
+private fun SendBubble(body: @Composable () -> Unit, line: @Composable () -> Unit, after: @Composable () -> Unit) {
+    // Spelled out: a list of composables is not inferred as one otherwise.
+    // The line and what follows are told how wide to be (a Box hands its min constraints
+    // to its content only when asked); the text is asked how wide it is.
+    val contents: List<@Composable () -> Unit> = listOf(
+        { Column(Modifier.padding(start = 16.dp, top = 10.dp, end = 16.dp)) { body() } },
+        { Box(Modifier.padding(start = 16.dp, end = 16.dp), propagateMinConstraints = true) { line() } },
+        { Box(Modifier.padding(start = 16.dp, end = 16.dp), propagateMinConstraints = true) { after() } },
+    )
+    Layout(contents = contents) { slots, constraints ->
+        // One thing in each slot: the text, the line, what comes after it.
+        val body = slots[0].single()
+        val line = slots[1].single()
+        val after = slots[2].single()
+        val free = Constraints(maxWidth = constraints.maxWidth, maxHeight = Constraints.Infinity)
+        val text = body.measure(free)
+        // The line spans at least the text's width — what can be done stands at the bubble's end —
+        // and grows for its own parts, up to the cap.
+        val spanning = line.measure(Constraints(minWidth = text.width, maxWidth = constraints.maxWidth, maxHeight = Constraints.Infinity))
+        val width = spanning.width
+        val rest = after.measure(Constraints(minWidth = width, maxWidth = width, maxHeight = Constraints.Infinity))
+        val height = text.height + spanning.height + rest.height + 10.dp.roundToPx()
+        layout(width, height) {
+            text.placeRelative(width - text.width, 0)
+            spanning.placeRelative(width - spanning.width, text.height)
+            rest.placeRelative(width - rest.width, text.height + spanning.height)
+        }
+    }
+}
+
+/**
+ * A send that failed says so under its text, with what can be done about it
+ * at the end of the line (web `UserMessage`'s failed row): it was not sent,
+ * it can be said again from here, its text can go back to the composer —
+ * unless it carries files, which could only follow a new send — and the row
+ * can be dropped.
+ */
+@Composable
+private fun FailedSendLine(block: UserTextBlock) {
+    val interactions = LocalChatInteractions.current
+    val localId = block.localId
+    val ink = app.hapi.companion.feature.chat.sendLineInk(SendLineSurface.Bubble)
+    if (interactions == null || localId == null) {
+        // Nothing here can act on it (a preview, a read-only embedding): the row only says it.
+        UserSendLine(phase = SendPhase.Failed, surface = SendLineSurface.Bubble) {}
+        return
+    }
+    // Web `keepsItsFiles`: what it carries is in the request that failed, for a retry only.
+    val canEdit = block.attachments.isNullOrEmpty()
+    // Why it failed, after the word for it (web `getSendFailure`).
+    val failures = interactions.sendFailures?.collectAsState()?.value.orEmpty()
+    UserSendLine(
+        phase = SendPhase.Failed,
+        surface = SendLineSurface.Bubble,
+        failure = failures[localId],
+        onRetry = { interactions.retryFailedMessage(localId) },
+    ) {
+        SendLineButton(
+            stringResource(R.string.pending_action_edit), canEdit, { interactions.editFailedMessage(localId) },
+            "pending-row-edit", ink, overhang = true,
+        ) {
+            Icon(HapiIcons.QueueEdit, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+        }
+        SendLineButton(
+            stringResource(R.string.send_action_dismiss_failed), true, { interactions.dropFailedMessage(localId) },
+            "pending-row-cancel", HapiPalette.red500, overhang = true,
+        ) {
+            Icon(HapiIcons.QueueCross, contentDescription = null, tint = HapiPalette.red500, modifier = Modifier.size(14.dp))
         }
     }
 }

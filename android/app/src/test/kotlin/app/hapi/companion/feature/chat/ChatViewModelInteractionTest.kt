@@ -589,6 +589,8 @@ private class InteractionHarness(
     val recentSkills: RecentSkills = InMemoryRecentSkills(),
     blobFetcher: ScratchlistPromoter.AttachmentFetcher? = null,
     pickPreparer: ScratchlistPromoter.PickPreparer? = null,
+    /** The wall clock the model reads; a test that parks a row moves it. */
+    clock: () -> Long = { 1_000L },
 ) {
     val api = RecordingChatApi()
     val scope = testScope.backgroundScope
@@ -623,7 +625,7 @@ private class InteractionHarness(
         pipelineDispatcher = StandardTestDispatcher(testScope.testScheduler),
         uiDispatcher = StandardTestDispatcher(testScope.testScheduler),
         draftSaveDebounceMs = 10,
-        now = { 1_000L },
+        now = clock,
         localIdGenerator = { "local-${++localIdCounter}" },
     )
 
@@ -1227,7 +1229,8 @@ class ChatViewModelInteractionTest {
 
     @Test
     fun `queued cancel invoked-race ingests the authoritative row as sent`() = runTest {
-        val harness = InteractionHarness(this)
+        // The agent works, so the row waits in the panel; free, the thread would show it.
+        val harness = InteractionHarness(this, detail(thinking = true))
         harness.viewModel.start()
         val window = harness.window()
         window.ingestSseMessages(
@@ -1257,10 +1260,14 @@ class ChatViewModelInteractionTest {
         harness.window().ingestSseMessages(
             listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-row", "l-row", "waiting", scheduledAt))),
         )
-        val row = harness.viewModel.queuedRows.first { rows -> rows.any { it.id == "srv-row" && it.canAct } }
-            .single { it.id == "srv-row" }
+        val model = harness.viewModel.waiting.first { model -> drawnRows(model).any { it.id == "srv-row" && it.canAct } }
+        val row = drawnRows(model).single { it.id == "srv-row" }
         return row.canSteer to row.canDeliverNow
     }
+
+    /** The rows the model holds, in the thread and in the panel. */
+    private fun drawnRows(model: WaitingModel): List<QueuedRowUi> =
+        listOfNotNull(model.inThread?.row) + model.inPanel
 
     private fun Session.withMetadata(transform: (SessionMetadata) -> SessionMetadata): Session =
         copy(metadata = metadata?.let(transform))
@@ -1302,6 +1309,132 @@ class ChatViewModelInteractionTest {
         ))
     }
 
+    private fun waitingRow(id: String, localId: String, text: String, scheduledAt: Long? = null) =
+        app.hapi.protocol.window.WindowMessage(queuedServerRow(id, localId, text, scheduledAt))
+
+    @Test
+    fun `while the agent is free the first message on its way is in the thread and the rest behind the tab`() = runTest {
+        val harness = InteractionHarness(this, detail())
+        harness.viewModel.start()
+        harness.window().ingestSseMessages(
+            listOf(waitingRow("t-1", "l-1", "first"), waitingRow("t-2", "l-2", "second"), waitingRow("t-3", "l-3", "later", 50_000)),
+        )
+
+        val ids = listOf("t-2", "t-3")
+        val model = harness.viewModel.waiting.first {
+            it.inThread?.row?.let { r -> r.id == "t-1" && r.canAct } == true && it.inPanel.map { row -> row.id } == ids
+        }
+        // The thread's row is the first in line, drawn as a prompt is.
+        assertEquals("first", model.inThread?.row?.text)
+        assertEquals("first", model.inThread?.block?.text)
+        assertEquals("l-1", model.inThread?.block?.localId)
+        assertEquals(SendPhase.Sending, model.inThread?.phase)
+        // It was already waiting when the conversation opened: it did not arrive, it is there.
+        assertFalse(model.inThread?.arrived == true)
+        // The rest is the panel's, waiting ones first; the screen reads them as one.
+        assertEquals(listOf("t-2", "t-3"), model.inPanel.map { it.id })
+        harness.viewModel.queuedRows.first { rows -> rows.map { it.id } == ids }
+    }
+
+    @Test
+    fun `while the agent works everything on its way waits in the panel, and the first rises into the thread when it turns free`() = runTest {
+        val harness = InteractionHarness(this, detail(thinking = true))
+        harness.viewModel.start()
+        harness.window().ingestSseMessages(listOf(waitingRow("t-1", "l-1", "first"), waitingRow("t-2", "l-2", "second")))
+
+        val busy = harness.viewModel.waiting.first { model -> model.inPanel.size == 2 && model.inPanel.all { it.canAct } }
+        assertNull(busy.inThread)
+        assertTrue(busy.inPanel.none { it.parked })
+
+        harness.sessionStore.updateDetailLocal(IX_SESSION) { it.copy(thinking = false) }
+        val free = harness.viewModel.waiting.first { it.inThread?.row?.id == "t-1" }
+        // It left the panel for the thread: it arrives.
+        assertTrue(free.inThread?.arrived == true)
+        assertEquals(listOf("t-2"), free.inPanel.map { it.id })
+
+        // The hub reports a session as thinking from the moment a prompt is
+        // queued on it: the row shown stays until the agent takes it, whatever
+        // the agent does meanwhile.
+        harness.sessionStore.updateDetailLocal(IX_SESSION) { it.copy(thinking = true) }
+        testScheduler.advanceUntilIdle()
+        assertEquals("t-1", harness.viewModel.waiting.value.inThread?.row?.id)
+        assertEquals(listOf("t-2"), harness.viewModel.waiting.value.inPanel.map { it.id })
+
+        // Taken: its time in the thread is over. The agent works, so the next in line waits in the panel.
+        harness.window().markConsumed(listOf("l-1"), 700)
+        val taken = harness.viewModel.waiting.first { it.inThread == null && it.inPanel.map { r -> r.id } == listOf("t-2") }
+        // Free: it rises into the thread, and arrives.
+        harness.sessionStore.updateDetailLocal(IX_SESSION) { it.copy(thinking = false) }
+        val next = harness.viewModel.waiting.first { it.inThread?.row?.id == "t-2" }
+        assertTrue(next.inThread?.arrived == true)
+        assertTrue(next.inPanel.isEmpty())
+    }
+
+    @Test
+    fun `a message the free agent has not taken for a moment and a half is parked, and an offline session's is sent by reopening it`() = runTest {
+        var clock = 1_000L
+        val harness = InteractionHarness(this, detail(), clock = { clock })
+        harness.viewModel.start()
+        harness.window().ingestSseMessages(listOf(waitingRow("p-1", "lp-1", "left behind")))
+        harness.viewModel.waiting.first { it.inThread?.row?.let { r -> r.id == "p-1" && r.canAct } == true }
+        assertFalse(harness.viewModel.waiting.value.inThread?.row?.parked == true)
+
+        // The wait is up: the scheduler's time for the wait, the clock for the row.
+        clock += 1_600
+        testScheduler.advanceTimeBy(1_600)
+        testScheduler.runCurrent()
+        val parked = harness.viewModel.waiting.first { it.inThread?.row?.parked == true }
+        assertEquals(SendPhase.Parked, parked.inThread?.phase)
+        assertTrue(parked.inThread?.row?.canDeliverNow == true)
+        assertFalse(parked.inThread?.row?.resumeToSend == true)
+
+        // The session is not there to take it: sending it resumes the session,
+        // whose queue then goes out.
+        harness.sessionStore.updateDetailLocal(IX_SESSION) { it.copy(active = false) }
+        harness.viewModel.waiting.first { it.inThread?.row?.resumeToSend == true }
+        harness.viewModel.deliverQueuedMessageNow("p-1")
+        harness.sessionStore.calls.first { calls -> calls.any { it == "reopen:$IX_SESSION" } }
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, harness.sessionStore.calls.value.count { it.startsWith("reopen") })
+        assertTrue(harness.api.deliverNowCalls.value.isEmpty())
+    }
+
+    @Test
+    fun `a failed send's row hands its text to an empty composer or goes`() = runTest {
+        val harness = InteractionHarness(this)
+        harness.viewModel.start()
+        val window = harness.window()
+        fun failed(id: String, text: String) =
+            app.hapi.protocol.window.buildOptimisticMessage(id, text, createdAt = 500).copy(status = MessageStatus.Failed)
+        window.ingestSseMessages(listOf(failed("f-1", "try again")))
+        window.ingestSseMessages(listOf(failed("f-2", "and this")))
+        testScheduler.advanceUntilIdle()
+
+        // A draft already in the composer is the user's: the row stays.
+        harness.viewModel.setComposerText("typing")
+        harness.viewModel.editFailedMessage("f-1")
+        val notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        assertEquals(ChatNotice.QueuedEditKeptDraft, notice)
+        assertTrue(window.state.value.messages.any { it.localId == "f-1" })
+
+        harness.viewModel.setComposerText("")
+        harness.viewModel.editFailedMessage("f-1")
+        harness.viewModel.composer.first { it.text == "try again" }
+        testScheduler.advanceUntilIdle()
+        assertTrue(window.state.value.messages.none { it.localId == "f-1" })
+
+        harness.viewModel.dropFailedMessage("f-2")
+        window.state.first { state -> state.messages.none { it.localId == "f-2" } }
+
+        // A send that fails says why on its row, until the row is gone.
+        harness.api.sendFailures.add(java.io.IOException("hub unreachable"))
+        harness.viewModel.setComposerText("hello?")
+        harness.viewModel.sendMessage()
+        harness.viewModel.sendFailures.first { failures -> failures["local-1"] == "hub unreachable" }
+        harness.viewModel.dropFailedMessage("local-1")
+        harness.viewModel.sendFailures.first { failures -> "local-1" !in failures }
+    }
+
     @Test
     fun `send now posts and an invoked answer reconciles a missed consume`() = runTest {
         val harness = InteractionHarness(this, detail())
@@ -1310,7 +1443,7 @@ class ChatViewModelInteractionTest {
         window.ingestSseMessages(
             listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-12", "l-12", "send me now"))),
         )
-        harness.viewModel.queuedRows.first { rows -> rows.any { it.id == "srv-12" && it.canDeliverNow } }
+        harness.viewModel.waiting.first { it.inThread?.row?.let { row -> row.id == "srv-12" && row.canDeliverNow } == true }
 
         harness.api.deliverNowResult = DeliverQueuedMessageNowResponse(
             status = "invoked",
@@ -1333,7 +1466,7 @@ class ChatViewModelInteractionTest {
         window.ingestSseMessages(
             listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-13", "l-13", "send me later"))),
         )
-        harness.viewModel.queuedRows.first { rows -> rows.any { it.id == "srv-13" && it.canDeliverNow } }
+        harness.viewModel.waiting.first { it.inThread?.row?.let { row -> row.id == "srv-13" && row.canDeliverNow } == true }
 
         harness.api.deliverNowResult = DeliverQueuedMessageNowResponse(status = "unavailable")
         harness.viewModel.deliverQueuedMessageNow("srv-13")
@@ -1342,7 +1475,7 @@ class ChatViewModelInteractionTest {
         assertEquals(ChatNotice.DeliverNowUnavailable, notice)
         testScheduler.advanceUntilIdle()
         // The row is where it was, and can be acted on again.
-        val row = harness.viewModel.queuedRows.value.single { it.id == "srv-13" }
+        val row = harness.viewModel.waiting.value.inThread?.row?.takeIf { it.id == "srv-13" } ?: error("the row left the thread")
         assertTrue(row.canAct && row.canDeliverNow)
         assertEquals(listOf("srv-13"), harness.api.deliverNowCalls.value)
     }
@@ -1387,7 +1520,7 @@ class ChatViewModelInteractionTest {
 
     @Test
     fun `edit cancels and prefills the composer`() = runTest {
-        val harness = InteractionHarness(this)
+        val harness = InteractionHarness(this, detail(thinking = true))
         harness.viewModel.start()
         harness.window().ingestSseMessages(
             listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-3", "l-3", "edit me"))),
@@ -1494,7 +1627,7 @@ class ChatViewModelInteractionTest {
 
     @Test
     fun `edit of an unscheduled row clears any pending pick`() = runTest {
-        val harness = InteractionHarness(this)
+        val harness = InteractionHarness(this, detail(thinking = true))
         harness.viewModel.start()
         harness.window().ingestSseMessages(
             listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-5", "l-5", "plain edit"))),

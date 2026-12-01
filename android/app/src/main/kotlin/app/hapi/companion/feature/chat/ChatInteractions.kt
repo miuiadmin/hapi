@@ -2,6 +2,7 @@ package app.hapi.companion.feature.chat
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Interaction callbacks + optimistic overlay for chat blocks (B-M3ab),
@@ -30,6 +31,12 @@ data class ChatInteractions(
     val requestForkCurrent: () -> Unit = {},
     val requestForkAtMessage: (messageLocalId: String) -> Unit = {},
     val requestRewind: (messageLocalId: String) -> Unit = {},
+    /** ✕ on a send that failed: its row goes (web `dismiss` of a failed row). */
+    val dropFailedMessage: (localId: String) -> Unit = {},
+    /** ✎ on a send that failed: its text goes back to an empty composer, and its row goes. */
+    val editFailedMessage: (localId: String) -> Unit = {},
+    /** Why each failed send failed, by local id: what its row says after the word for it. */
+    val sendFailures: StateFlow<Map<String, String>>? = null,
 )
 
 /** Dynamic local: override churn invalidates readers only, not the whole tree. */

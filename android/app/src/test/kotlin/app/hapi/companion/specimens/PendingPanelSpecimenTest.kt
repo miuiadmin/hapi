@@ -15,10 +15,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.Dp
@@ -46,9 +48,10 @@ import kotlin.test.assertTrue
  *
  * Three kinds of waiting row, as the session stands: plain (`pending-panel`),
  * with ⚡ while the agent runs a turn that takes steering
- * (`pending-steer-panel`), and with ↑ where nothing is running to deliver
- * into (`pending-idle-panel`, whose sheet starts 64 lower under the web's
- * "agent is not connected" banner).
+ * (`pending-steer-panel`), with ↑ where nothing is running to deliver into
+ * (`pending-idle-panel`, whose sheet starts 64 lower under the web's "agent
+ * is not connected" banner), and parked — "Stopped. Not sent yet" with its
+ * send as a button in words (`pending-parked-panel`, the same 64 lower).
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -82,6 +85,9 @@ class PendingPanelSpecimenTest {
         QueuedRowUi("m3", "l3", "Remind me to release next weekday morning", emptyList(), null, canAct = true, canSteer = false, canDeliverNow = true),
     )
 
+    /** Those rows once they count as parked, in a session that is offline: "Resume and send" in words. */
+    private fun parked() = stranded().map { it.copy(parked = true, resumeToSend = true) }
+
     @Test fun tabLight() = capture("pending-tab", SpecimenTheme.Light, open = false, scheduled = false)
     @Test fun tabDark() = capture("pending-tab", SpecimenTheme.Dark, open = false, scheduled = false)
     @Test fun panelLight() = capture("pending-panel", SpecimenTheme.Light, open = true, scheduled = false)
@@ -94,6 +100,8 @@ class PendingPanelSpecimenTest {
     @Test fun steerPanelDark() = capture("pending-panel-steer", SpecimenTheme.Dark, steerable())
     @Test fun sendNowPanelLight() = capture("pending-panel-send-now", SpecimenTheme.Light, stranded())
     @Test fun sendNowPanelDark() = capture("pending-panel-send-now", SpecimenTheme.Dark, stranded())
+    @Test fun parkedPanelLight() = capture("pending-panel-parked", SpecimenTheme.Light, parked())
+    @Test fun parkedPanelDark() = capture("pending-panel-parked", SpecimenTheme.Dark, parked())
 
     /** Coordinates are the page's: the canvas is the whole 412×915 window, as the web reference's. */
     @Test fun theTabAndTheOpenSheetSitWhereTheWebPutsThem() {
@@ -235,6 +243,30 @@ class PendingPanelSpecimenTest {
         assertClose(296.dp, (arrow.left + arrow.right) / 2)
     }
 
+    /** Parked: the row says the agent is free and has not taken it, and its send is a button in words. */
+    @Test
+    fun `a parked row says so and offers its send in words`() {
+        mount(Stage(open = true, rows = parked()))
+
+        compose.onAllNodesWithTag("pending-row-deliver-now", useUnmergedTree = true).assertCountEquals(0)
+        // The word button keeps the icon buttons' height; it ends 6 before the ✎, which is where it was as an arrow.
+        val first = box("pending-row-parked-send", 0)
+        assertEquals(312.dp, first.right)
+        assertEquals(32.dp, first.bottom - first.top)
+        assertEquals(box("pending-row-edit", 0).top, first.top)
+        assertEquals(318.dp, box("pending-row-edit", 0).left)
+        assertEquals(356.dp, box("pending-row-cancel", 0).left)
+        assertEquals(388.dp, box("pending-row-cancel", 0).right)
+        assertEquals(312.dp, box("pending-row-parked-send", 1).right)
+        // The rows are as tall as their words make them, 6 apart, the first where every first row is.
+        val row = box("pending-row", 0)
+        assertEquals(159.dp, row.top)
+        assertEquals(row.bottom + 6.dp, box("pending-row", 1).top)
+        val words = text("Stopped. Not sent yet")
+        assertEquals(90.dp, words.left)
+        assertEquals(row.top + 84.dp, words.top)
+    }
+
     /** What the page shows; a test changes it between its phases, since a test composes once. */
     private class Stage(open: Boolean, rows: List<QueuedRowUi>) {
         var open by mutableStateOf(open)
@@ -252,6 +284,15 @@ class PendingPanelSpecimenTest {
     private fun capture(name: String, theme: SpecimenTheme, rows: List<QueuedRowUi>, open: Boolean = true) {
         mount(Stage(open, rows), theme)
         compose.captureSpecimen(name, theme)
+    }
+
+    /** A text's box in the page's dp. */
+    private fun text(t: String): DpRect = with(compose.density) {
+        val node = compose.onAllNodesWithText(t, useUnmergedTree = true)[0].fetchSemanticsNode()
+        DpRect(
+            node.positionInRoot.x.toDp(), node.positionInRoot.y.toDp(),
+            (node.positionInRoot.x + node.size.width).toDp(), (node.positionInRoot.y + node.size.height).toDp(),
+        )
     }
 
     /** A centre falls between pixels at 3x: a third of a dp either way is rounding, not layout. */

@@ -599,6 +599,14 @@
     <string name="pending_row_unknown">发送结果未知，请明确重试或取消</string>
     <string name="pending_action_steer">立即插入当前回合</string>
     <string name="pending_action_deliver_now">立即发送（不用排队）</string>
+    <string name="pending_row_parked">已停下，还没发出</string>
+    <string name="pending_action_send_parked">发送</string>
+    <string name="pending_action_resume_and_send">恢复会话并发送</string>
+    <string name="send_status_sending">正在发送…</string>
+    <string name="send_status_failed">发送失败</string>
+    <string name="send_action_retry">重试</string>
+    <string name="send_action_cancel_sending">取消发送</string>
+    <string name="send_action_dismiss_failed">删掉这条消息</string>
     <string name="pending_action_edit">编辑这条消息</string>
     <string name="pending_action_cancel">取消这条消息</string>
     <string name="pending_action_retry">重试不确定的消息发送</string>
@@ -707,8 +715,6 @@
     <string name="chat_result_error">结果 · 错误</string>
     <string name="chat_reasoning_state_expanded">已展开</string>
     <string name="chat_reasoning_state_collapsed">已收起</string>
-    <string name="chat_not_delivered_retry">未送达 — 点按重试</string>
-    <string name="chat_not_delivered">未送达</string>
     <string name="chat_steered_badge">已介入</string>
     <string name="chat_steered_badge_hint">已介入当前进行中的回合</string>
     <string name="chat_send_error_session_inactive">此会话已归档。请先重新打开再发送消息。</string>
