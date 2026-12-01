@@ -201,7 +201,7 @@ class PairingViewModel(
         if (expectedHub == null) probeHub(client, hubUrl)?.let { return it }
 
         val login = try {
-            client.passkeyLoginVerify(NativePasskeys.credentialResponse(assertion))
+            withContext(ioDispatcher) { client.passkeyLoginVerify(NativePasskeys.credentialResponse(assertion)) }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
@@ -237,10 +237,19 @@ class PairingViewModel(
         )
     }
 
-    /** `GET /health` reachability + protocol check; null when the hub is usable. */
+    /**
+     * `GET /health` reachability + protocol check; null when the hub is usable.
+     *
+     * Each call reads its response body where it resumes, and this model runs on
+     * the main thread: when the body arrives in a later read than the headers
+     * (the hub's headers and body are separate writes), that read is network on
+     * the main thread, which Android throws `NetworkOnMainThreadException` for —
+     * shown as "not like a HAPI hub" below. So every pairing call goes to
+     * [ioDispatcher]; only storing the credential did before.
+     */
     private suspend fun probeHub(client: PairingClient, hubUrl: String): PairingUiState.Error? {
         val health = try {
-            client.health()
+            withContext(ioDispatcher) { client.health() }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: IOException) {
@@ -263,7 +272,7 @@ class PairingViewModel(
         probeHub(client, hubUrl)?.let { return it }
 
         val auth = try {
-            client.authenticate(accessToken)
+            withContext(ioDispatcher) { client.authenticate(accessToken) }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: ApiError) {
