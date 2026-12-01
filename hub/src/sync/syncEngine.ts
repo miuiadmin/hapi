@@ -3777,7 +3777,7 @@ export class SyncEngine {
         let outcome: ForceStopOutcome = 'detached'
         try {
             const metadata = this.sessionCache.getSession(sessionId)?.metadata
-            if (kill && metadata && await this.endSessionProcess(sessionId, metadata, state)) {
+            if (kill && metadata && await this.endSessionProcess(sessionId, session.namespace, metadata, state)) {
                 state.processEnded = true
                 await this.settleEndedProcess(sessionId, state)
                 // A task may have put a prompt in the queue while the stop was under way.
@@ -3838,6 +3838,7 @@ export class SyncEngine {
      */
     private async endSessionProcess(
         sessionId: string,
+        namespace: string,
         meta: NonNullable<Session['metadata']>,
         state: { askedAt: number }
     ): Promise<boolean> {
@@ -3845,6 +3846,9 @@ export class SyncEngine {
         const startedByRunner = Boolean(meta.codexResumePending) || meta.startedBy === 'runner' || meta.startedFromRunner === true
         // A wrapper that serves several sessions at once is not one session's to end.
         if (!machineId || !startedByRunner || meta.capabilities?.concurrentClients === true) return false
+        // Which Runner started the session is the CLI's word: the metadata is its own to write.
+        // Only a Runner of the session's own namespace is asked to end anything.
+        if (!this.getMachineByNamespace(machineId, namespace)) return false
 
         const askedAt = Date.now()
         state.askedAt = askedAt
@@ -3855,12 +3859,15 @@ export class SyncEngine {
         const timeLeft = (): number => Math.max(1_000, askedAt + FORCE_STOP_STOP_TIMEOUT_MS - Date.now())
         let status: Awaited<ReturnType<RpcGateway['stopRunnerSession']>>
         try {
-            status = await this.rpcGateway.stopRunnerSession(machineId, sessionId, { timeoutMs: timeLeft() })
+            // Sent only to a Runner socket of that namespace: which socket answers to the machine's
+            // name is registered by the socket itself.
+            status = await this.rpcGateway.stopRunnerSession(machineId, sessionId, { timeoutMs: timeLeft(), namespace })
             // The runner may not know the session, and still know the process the hub has on record.
             // With its start marker the runner ends that process; without one it only says whether it is gone.
             if (status === 'unknown' && typeof meta.hostPid === 'number' && meta.hostPid > 0) {
                 status = await this.rpcGateway.stopRunnerSession(machineId, `PID-${meta.hostPid}`, {
                     timeoutMs: timeLeft(),
+                    namespace,
                     ...(meta.hostStartMarker ? { processStartMarker: meta.hostStartMarker } : {})
                 })
             }
