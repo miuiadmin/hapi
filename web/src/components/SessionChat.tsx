@@ -35,6 +35,8 @@ import { useCodexExplorationCollapse } from '@/hooks/useCodexExplorationCollapse
 import { isQueuedForInvocation } from '@/lib/messages'
 import { sendVoiceMessage } from '@/lib/dictationSend'
 import { inactiveSessionBannerKey, inactiveSessionCanResume } from '@/lib/sessionResume'
+import { noteStopped, useParked } from '@/lib/parked-messages'
+import { useStopSession } from '@/hooks/useStopSession'
 import { getDshReasoningEffortSourceOptions, getHermesReasoningEffortSourceOptions } from '@/components/AssistantChat/codexReasoningEffortOptions'
 import {
     getCodexModelReasoningEfforts,
@@ -51,7 +53,7 @@ import { codexModelAdvertisesFastTier, getEffectiveCodexServiceTier } from '@/co
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
 import { resolvePendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
 import { HappyThread } from '@/components/AssistantChat/HappyThread'
-import { QueuedMessageActionsProvider } from '@/components/AssistantChat/queuedMessageActions'
+import { QueuedMessageActionsProvider, useOptionalQueuedMessageActions, type QueuedMessageActions } from '@/components/AssistantChat/queuedMessageActions'
 import { PendingPanelHost } from '@/components/AssistantChat/PendingPanel'
 import { AsyncQuestionsPanel } from '@/components/AssistantChat/AsyncQuestionsPanel'
 import { isAsyncRequestUserInput } from '@/components/ToolCard/requestUserInput'
@@ -795,6 +797,20 @@ type SessionChatProps = {
  */
 export function SessionChat(props: SessionChatProps) {
     return <SessionChatInner key={props.session.id} {...props} />
+}
+
+/**
+ * Hands the session's queued-row actions, which are made inside their provider,
+ * to the view that holds the provider and draws the notice of a stop: its
+ * "send" is pressed outside the rows.
+ */
+function QueuedActionsBridge(props: { capture: (actions: QueuedMessageActions | null) => void }) {
+    const actions = useOptionalQueuedMessageActions()
+    const { capture } = props
+    useEffect(() => {
+        capture(actions)
+    }, [actions, capture])
+    return null
 }
 
 // memo: SessionPage re-renders on every message-window store notification
@@ -1698,8 +1714,6 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
             : null
     ), [agentFlavor, cursorModelEffortOptions, props.session.model])
     const {
-        abortSession,
-        isAborting,
         switchSession,
         setPermissionMode,
         setCollaborationMode,
@@ -2001,6 +2015,43 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         [reduced.blocks]
     )
 
+    // What is parked in the queue: sent, and the agent has not taken it. Read here for the stop's
+    // notice (how many, and sending them), which is drawn outside the rows' own actions.
+    const parked = useParked(props.session.id)
+    const parkedRef = useRef(parked)
+    parkedRef.current = parked
+    // The rows' actions are made inside their provider (below); the notice's "send" is pressed outside it.
+    const queuedActionsRef = useRef<QueuedMessageActions | null>(null)
+    // Whether the conversation could be picked up again were its process ended now: only then may a
+    // stop end it (the session is offline until its next message, and that message resumes it).
+    const canEndProcess = inactiveSessionCanResume(
+        { ...props.session, active: false },
+        props.messages.length,
+        props.cursorChatOnDisk
+    )
+    const stop = useStopSession({
+        api: props.api,
+        sessionId: props.session.id,
+        running: props.session.thinking || hasRunningChildAgent,
+        canKill: canEndProcess,
+        parkedCount: parked.rows.length,
+        // The hub took the abort: what it holds for the session is read again.
+        onAborted: () => props.onRefresh(),
+        sendParked: async () => {
+            const rows = parkedRef.current.rows
+            if (rows.length === 0) return
+            if (!props.session.active) {
+                // The session is offline (it was ended): resuming it replays its queue to the agent.
+                await props.resolveSessionIdForUpload?.(props.session.id)
+                return
+            }
+            await queuedActionsRef.current?.deliverRows(rows)
+        },
+    })
+    useEffect(() => {
+        noteStopped(props.session.id, stop.parkedAtOnce)
+    }, [props.session.id, stop.parkedAtOnce])
+
     useEffect(() => {
         blocksByIdRef.current = reconciled.byId
     }, [reconciled.byId])
@@ -2261,15 +2312,15 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         }
     }, [setServiceTier, props.onRefresh, haptic])
 
-    // Abort handler
+    // Abort handler. The stop is its own to run (useStopSession): the notice is up at once, and
+    // what follows the stop is not this handler's to await.
     const handleAbort = useCallback(async () => {
-        await abortSession()
         // Abort cancels pending/in-flight Bridge without recovered/failed/superseded
         // metadata, and the session stays active — drop the local latch so Bridge
         // is not stuck as "Bridging…" until remount.
         setPendingBridgeEventId(null)
-        props.onRefresh()
-    }, [abortSession, props.onRefresh])
+        stop.stop()
+    }, [stop.stop])
 
     // Switch to remote handler
     const handleSwitchToRemote = useCallback(async () => {
@@ -2589,11 +2640,14 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                     && hasActiveSteeringTurn(props.session)
                     && !controlledByUser}
                 sharedNative={props.session.metadata?.capabilities?.concurrentClients === true}
+                sessionOffline={!props.session.active}
+                resumeSession={props.resolveSessionIdForUpload}
                 compactionPendingMessageIds={agentFlavor === 'codex' && props.session.active
                     && props.session.agentState?.steeringActive === true
                     ? props.session.agentState.codexCompactionPendingMessageIds ?? undefined : undefined}
                 onCancelSending={props.onCancelSending}
             >
+                <QueuedActionsBridge capture={(actions) => { queuedActionsRef.current = actions }} />
                 <ShareSeedConsumer sessionId={props.session.id} sessionActive={props.session.active} />
                 {forkFlow.preview ? (
                     <ForkPreviewDialog
@@ -2824,7 +2878,7 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                         key={`composer-${props.session.id}`}
                         sessionId={props.session.id}
                         canRestoreAttachments={props.session.active}
-                        isAborting={isAborting}
+                        isAborting={stop.busy}
                         attachmentsEnabled={attachmentAdapter !== undefined}
                         onUploadDraftSnapshot={(text, attachments) => {
                             uploadDraftSnapshotRef.current = { text, attachments }

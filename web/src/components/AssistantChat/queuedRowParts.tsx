@@ -20,6 +20,15 @@ const BUBBLE_BUTTON_BASE = 'flex h-6 w-6 -my-1 shrink-0 items-center justify-cen
 export const BUBBLE_BUTTON_CLASS = `${BUBBLE_BUTTON_BASE} text-[var(--app-chat-user-fg)] opacity-60 hover:opacity-100 hover:bg-[var(--app-chat-user-fg)]/10`
 export const BUBBLE_CANCEL_BUTTON_CLASS = `${BUBBLE_BUTTON_BASE} text-red-500 hover:bg-red-500/10`
 
+/**
+ * A button in words where its neighbours have an icon: "Send" on a parked row. The height, the
+ * overhang and the reach under a finger are those of the icon buttons beside it.
+ */
+const WORD_BUTTON_BASE = 'inline-flex h-6 shrink-0 items-center justify-center rounded px-2 text-[11px] leading-4 font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:h-8 pointer-coarse:px-2.5'
+
+export const ROW_WORD_BUTTON_CLASS = `${WORD_BUTTON_BASE} text-[var(--app-link)] hover:bg-[var(--app-border)]`
+export const BUBBLE_WORD_BUTTON_CLASS = `${WORD_BUTTON_BASE} -my-1 text-[var(--app-chat-user-fg)] opacity-60 hover:bg-[var(--app-chat-user-fg)]/10 hover:opacity-100 pointer-coarse:-my-2`
+
 export function ClockIcon({ className = 'h-[14px] w-[14px]' }: { className?: string }) {
     return (
         <svg className={`${className} shrink-0`} viewBox="0 0 16 16" fill="none" aria-hidden="true">

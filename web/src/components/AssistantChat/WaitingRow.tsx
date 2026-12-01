@@ -10,6 +10,7 @@ import {
     EditIcon,
     ROW_BUTTON_CLASS,
     ROW_BUTTON_GROUP_CLASS,
+    ROW_WORD_BUTTON_CLASS,
     SteerIcon,
 } from '@/components/AssistantChat/queuedRowParts'
 
@@ -23,6 +24,9 @@ import {
  * and the resolution of a delivery that could not be made out. A prompt sent by a task is the
  * exception: the task tracks that row, so it offers only Skip. Outside a session there are none,
  * and the row only shows the message.
+ *
+ * A row that is parked is not waiting its turn: the agent is free and has not taken it (a stop),
+ * or the session is not there. It says so, and its "send now" is a button in words.
  */
 export function WaitingRow(props: { msg: DecryptedMessage; position: number; actions: QueuedRowActions | undefined }) {
     const { t } = useTranslation()
@@ -34,6 +38,10 @@ export function WaitingRow(props: { msg: DecryptedMessage; position: number; act
         : actions?.sending ? t('queuedMessages.cancelSending') : t('queuedMessages.cancel')
     // What is still unsettled about its delivery is said in place of where it stands.
     const unsettled = msg.deliveryState === 'indeterminate'
+    const parked = actions?.parked === true
+    const sendLabel = actions?.resumeToSend
+        ? t('queuedMessages.resumeAndSend')
+        : t('queuedMessages.sendParked')
     return (
         <li
             data-testid="pending-panel-row"
@@ -71,10 +79,12 @@ export function WaitingRow(props: { msg: DecryptedMessage; position: number; act
                 ) : (
                     <div className="mt-1 flex items-center gap-1 text-xs text-[var(--app-hint)]">
                         <ClockIcon />
-                        <span>
-                            {props.position === 1
-                                ? t('queuedMessages.waiting')
-                                : t('queuedMessages.queuedPosition', { position: props.position })}
+                        <span data-testid={parked ? 'pending-row-parked' : undefined}>
+                            {parked
+                                ? t('queuedMessages.parked')
+                                : props.position === 1
+                                    ? t('queuedMessages.waiting')
+                                    : t('queuedMessages.queuedPosition', { position: props.position })}
                         </span>
                     </div>
                 )}
@@ -120,7 +130,19 @@ export function WaitingRow(props: { msg: DecryptedMessage; position: number; act
                         <SteerIcon />
                     </button>
                 ) : null}
-                {actions?.canDeliverNow ? (
+                {actions?.canDeliverNow && parked ? (
+                    <button
+                        type="button"
+                        aria-label={sendLabel}
+                        title={sendLabel}
+                        onClick={actions.deliverNow}
+                        onMouseDown={(e) => e.preventDefault()}
+                        className={ROW_WORD_BUTTON_CLASS}
+                        data-testid="pending-row-parked-send"
+                    >
+                        {sendLabel}
+                    </button>
+                ) : actions?.canDeliverNow ? (
                     <button
                         type="button"
                         aria-label={t('queuedMessages.deliverNow')}

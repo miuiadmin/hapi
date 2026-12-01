@@ -29,6 +29,8 @@ const NO_ACTIONS: QueuedRowActions = {
     canDeliverNow: false,
     deliverNow: () => {},
     deliverNowPending: false,
+    parked: false,
+    resumeToSend: false,
     needsResolution: false,
     waitingForCompaction: false,
     deliveryPending: false,

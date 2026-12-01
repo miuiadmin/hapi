@@ -7,6 +7,7 @@ import type { QueuedRowActions } from '@/components/AssistantChat/queuedMessageA
 import {
     BUBBLE_BUTTON_CLASS,
     BUBBLE_CANCEL_BUTTON_CLASS,
+    BUBBLE_WORD_BUTTON_CLASS,
     ClockIcon,
     CrossIcon,
     EditIcon,
@@ -68,6 +69,8 @@ export function getUserSendStatusKey(row: DecryptedMessage, actions: QueuedRowAc
         if (actions.needsResolution) return 'queuedMessages.steerOutcomeUnknown'
         if (actions.steerPending) return 'queuedMessages.steerRequesting'
     }
+    // It is not on its way at all, which comes before where it would wait.
+    if (actions.parked) return 'queuedMessages.parked'
     return getUserSendPhase(row, agentBusy) === 'waiting' ? 'queuedMessages.waiting' : 'queuedMessages.sending'
 }
 
@@ -106,6 +109,7 @@ export function UserSendStatus(props: UserSendStateProps) {
         : null
     const key = getUserSendStatusKey(props.row, actions, props.agentBusy)
     const settledWords = key === 'queuedMessages.waiting'
+        || key === 'queuedMessages.parked'
         || key === 'queuedMessages.compactionPending'
         || key === 'queuedMessages.deliveryPending'
         || key === 'queuedMessages.steerOutcomeUnknown'
@@ -166,6 +170,7 @@ export function UserSendActions(props: UserSendStateProps) {
         : actions.fromTask
             ? t('queuedMessages.skipTaskPrompt')
             : actions.sending ? t('queuedMessages.cancelSending') : t('queuedMessages.cancel')
+    const sendLabel = actions.resumeToSend ? t('queuedMessages.resumeAndSend') : t('queuedMessages.sendParked')
     return (
         <div
             data-testid="user-send-actions"
@@ -195,7 +200,20 @@ export function UserSendActions(props: UserSendStateProps) {
                     <SteerIcon />
                 </button>
             ) : null}
-            {actions.canDeliverNow ? (
+            {actions.canDeliverNow && actions.parked ? (
+                // A parked row says what will become of it: nothing, until it is sent.
+                <button
+                    type="button"
+                    aria-label={sendLabel}
+                    title={sendLabel}
+                    disabled={actions.deliverNowPending}
+                    onClick={actions.deliverNow}
+                    className={BUBBLE_WORD_BUTTON_CLASS}
+                    data-testid="user-send-parked-send"
+                >
+                    {sendLabel}
+                </button>
+            ) : actions.canDeliverNow ? (
                 <button
                     type="button"
                     aria-label={t('queuedMessages.deliverNow')}

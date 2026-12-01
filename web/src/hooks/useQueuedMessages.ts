@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react'
 import type { DecryptedMessage } from '@/types/api'
 import { getMessageWindowState, subscribeMessageWindow } from '@/lib/message-window-store'
 import { EMPTY_STATE } from '@/hooks/queries/useMessages'
@@ -13,6 +13,7 @@ import {
     waitingRowKey,
     type WaitingPlacement,
 } from '@/lib/pending-messages'
+import { judgeParked, markParkedDue, parkedDueAt, useParked } from '@/lib/parked-messages'
 
 type RowSelector = (messages: readonly DecryptedMessage[], now: number, sessionId: string) => DecryptedMessage[]
 
@@ -61,10 +62,16 @@ export function useParkedScheduled(sessionId: string): DecryptedMessage[] {
  *
  * The thread and the panel each read this for themselves; which rows the thread has shown is
  * remembered per session, so the two never disagree about a row.
+ *
+ * The same rows are judged here for which of them are parked (`lib/parked-messages`): read again
+ * when that changes, so a row never says it is on its way while it is parked, or the reverse.
  */
 export function useWaitingPlacement(sessionId: string, agentBusy: boolean): WaitingPlacement {
     const window = useWindowRows(sessionId)
-    return useMemo(() => {
+    // Read for its change: it makes this component read the rows and their actions again, and
+    // has the next row whose wait is up looked for.
+    const parked = useParked(sessionId)
+    const { placement, waiting } = useMemo(() => {
         const waiting = selectWaiting(window.messages, window.now, sessionId)
         const placement = placeWaitingMessages(waiting, agentBusy, sessionId)
         const waitingKeys = new Set(waiting.map(waitingRowKey))
@@ -75,6 +82,18 @@ export function useWaitingPlacement(sessionId: string, agentBusy: boolean): Wait
             const row = window.messages.find((message) => waitingRowKey(message) === key)
             return row !== undefined && !isWaitingForAgent(row, window.now, sessionId)
         })
-        return placement
+        return { placement, waiting }
     }, [window, agentBusy, sessionId])
+    // After the rows are placed, since judging them tells whoever reads them.
+    useLayoutEffect(() => {
+        judgeParked(sessionId, waiting, agentBusy)
+    }, [sessionId, waiting, agentBusy])
+    // A row seen waiting with the agent free is parked once its time is up.
+    useEffect(() => {
+        const dueAt = parkedDueAt(sessionId)
+        if (dueAt === null) return
+        const timer = setTimeout(() => markParkedDue(sessionId), Math.max(0, dueAt - Date.now()))
+        return () => clearTimeout(timer)
+    }, [sessionId, waiting, agentBusy, parked])
+    return placement
 }

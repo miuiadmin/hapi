@@ -13,6 +13,26 @@ describe('question card locale strings', () => {
     })
 })
 
+describe('stop notice and parked row copy', () => {
+    const english: Record<string, string> = en
+    const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
+    const keys = Object.keys(english).filter((key) => key.startsWith('stopNotice.')
+        || ['queuedMessages.parked', 'queuedMessages.sendParked', 'queuedMessages.resumeAndSend'].includes(key))
+    const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort()
+
+    it('ships every key in every locale, with the same placeholders', () => {
+        // A missing key falls back to English silently; nothing else in the suite would notice.
+        expect(keys.length).toBeGreaterThanOrEqual(17)
+        for (const [locale, dict] of dictionaries) {
+            const missing = keys.filter((key) => !(key in dict))
+            expect(missing, `${locale} is missing keys`).toEqual([])
+            for (const key of keys) {
+                expect(placeholders(dict[key] ?? ''), `${locale} ${key}`).toEqual(placeholders(english[key]))
+            }
+        }
+    })
+})
+
 describe('delete-session attached job copy', () => {
     const english: Record<string, string> = en
     const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]

@@ -12,7 +12,7 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
 
 ### Queue (default)
 
-A message you send while the agent is mid-turn is **queued**. It is not lost or dropped — in the web app it waits in the [Pending panel](#the-pending-panel), saying where it stands in the line, and it is delivered when the current turn ends.
+A message you send while the agent is mid-turn is **queued**. It is not lost or dropped — in the web app it waits in the [Pending panel](#the-pending-panel), saying where it stands in the line, and it is delivered when the current turn ends. If you stop the turn instead, the message stays in the queue until you send it (see [Messages left by a stop](#messages-left-by-a-stop)).
 
 In the web app, a message sent while the agent is free is part of the conversation from the moment it leaves the composer: it is the last bubble in the thread, and the line under its text says **Sending…** until the agent takes it. A message sent while the agent is working waits in the Pending panel instead — it cannot go anywhere until the turn ends, and a long one standing in the conversation would cover the answer being written — and is in the conversation when the agent takes it. One message is on its way at a time: a message typed behind another waits in the same panel, with the messages scheduled for later, each saying where it stands (**Queued · 2 in line to send**). The next one waits until the hub has answered for the one before it; it is posted as soon as the agent takes that one, and two seconds after the answer at the latest, so that each message is a turn of its own. If the agent is still busy then, the message is posted anyway and delivered when the turn ends — where, as before, one turn can take the messages queued for it together.
 
@@ -27,6 +27,20 @@ Each waiting row has (a prompt sent by a repeat or queue task is the exception, 
 Sending in the web app always queues. To push a queued message into the running turn, press its **Steer** button.
 
 A message just sent rises out of the composer; so does the first one waiting in the panel, once the agent is free to take it.
+
+### Stopping the turn
+
+**Stop** in the composer's toolbar (or Esc) asks the agent to stop the turn it is on. A notice comes up at once and says **Stopping**; it then says what became of it. **Stopped** is said once the agent has stopped, which usually takes about a second. Meanwhile the Stop button spins and does nothing.
+
+A turn that has not stopped five seconds later is stopped for good: the hub has the agent's process ended. The conversation is kept, and the next message you send picks it up again; the notice says **Stopped for good**. To not wait for the five seconds, press **Force stop** on the notice. If the agent's machine cannot be reached, the hub can only mark the session as stopped here, and stops the turn again once the machine is back — the notice says so. A stop the hub could not make at all is said too, with **Retry**.
+
+A forced stop pauses any repeat or queue task whose prompt was still waiting — that prompt would wake the session again within seconds — and takes the prompt back. Resume the task when it is to go on.
+
+### Messages left by a stop
+
+Every agent drops the messages queued for a turn when that turn is stopped. They stay in the queue, in the conversation and in the Pending panel, saying **Stopped. Not sent yet** instead of **Sending…**: nothing is on its way until you say so. Press **Send** on the row, or **Send** on the notice, which says how many are waiting, and they go out in order. A row of a session that is offline (after its process was ended) has **Resume and send**: resuming the session sends its queue.
+
+The same is said of a row that has waited with the agent free for a second and a half without being taken, wherever it came from. **Edit** and **Cancel** are where they were. A prompt a task sent is the task's own: it offers **Skip**, as ever.
 
 ### The Pending panel
 

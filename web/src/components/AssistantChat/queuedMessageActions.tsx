@@ -13,6 +13,7 @@ import { useRetryIndeterminateMessage } from '@/hooks/mutations/useRetryIndeterm
 import { useDeliverQueuedMessageNow } from '@/hooks/mutations/useDeliverQueuedMessageNow'
 import { useTranslation } from '@/lib/use-translation'
 import { useToast } from '@/lib/toast-context'
+import { isRowParked } from '@/lib/parked-messages'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
 import { isSessionTaskMessageLocalId } from '@hapi/protocol'
 import {
@@ -86,6 +87,14 @@ export type QueuedRowActions = {
     canDeliverNow: boolean
     deliverNow: () => void
     deliverNowPending: boolean
+    /**
+     * The agent is free and has not taken this row: it is not on its way, and goes out only when
+     * it is sent. What a stop leaves in the queue looks like this, and so does a row the hub
+     * holds for a session that is not there.
+     */
+    parked: boolean
+    /** A parked row of a session that is offline: sending it resumes the session, whose queue then goes out. */
+    resumeToSend: boolean
     /** A steer whose outcome is unknown and not still confirming: the row asks to be resolved. */
     needsResolution: boolean
     waitingForCompaction: boolean
@@ -98,6 +107,8 @@ export type QueuedRowActions = {
 export type QueuedMessageActions = {
     /** Computed when asked, from the row as it is now. */
     row: (msg: DecryptedMessage) => QueuedRowActions
+    /** "Send now" for each of these rows, one after the other in the order given: what sends what a stop left in the queue. */
+    deliverRows: (messages: readonly DecryptedMessage[]) => Promise<void>
 }
 
 const QueuedMessageActionsContext = createContext<QueuedMessageActions | null>(null)
@@ -119,6 +130,9 @@ function useQueuedMessageActions(input: {
     canSteer?: boolean
     deliveryActive?: boolean
     sharedNative?: boolean
+    /** The session is not online. A parked row is sent by resuming it (the hub replays its queue to the session once it is back). */
+    sessionOffline?: boolean
+    resumeSession?: (sessionId: string) => Promise<string>
     onCancelSending?: (localId: string) => 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false
 }): QueuedMessageActions {
     const { api, sessionId } = input
@@ -716,6 +730,14 @@ function useQueuedMessageActions(input: {
             && deliverNow.variables?.sessionId === sessionId
             && deliverNow.variables.messageId === msg.id
 
+        // Not on its way: the agent is free and left it in the queue (a stop), or the session is
+        // not there to take it. It is sent from its row, by words and not by an arrow.
+        const parked = isRowParked(sessionId, msg)
+        // A parked row of an offline session is sent by resuming the session, which is the session's to do.
+        const canResumeToSend = parked && inputRef.current.sessionOffline === true
+            && typeof inputRef.current.resumeSession === 'function'
+        const canSendRow = canDeliverNowRow || canResumeToSend
+
         const retryPending = retry.isPending && retry.variables?.messageId === msg.id
 
         return {
@@ -732,9 +754,13 @@ function useQueuedMessageActions(input: {
             canSteer: canSteerRow,
             steer: () => run(() => steer.mutateAsync({ sessionId, messageId: msg.id })),
             steerPending,
-            canDeliverNow: canDeliverNowRow,
-            deliverNow: () => run(() => deliverNow.mutateAsync({ sessionId, messageId: msg.id })),
+            canDeliverNow: canSendRow,
+            deliverNow: () => run(() => canResumeToSend
+                ? inputRef.current.resumeSession!(sessionId)
+                : deliverNow.mutateAsync({ sessionId, messageId: msg.id })),
             deliverNowPending,
+            parked,
+            resumeToSend: canResumeToSend,
             needsResolution,
             waitingForCompaction,
             deliveryPending,
@@ -743,9 +769,24 @@ function useQueuedMessageActions(input: {
         }
     }, [assistantApi, sessionId, queuedOperationPending, abortedSendWordsVersion])
 
-    // The function itself is the same object from mount to unmount; it changes only when a
-    // queued operation starts or ends, which is what its flags depend on.
-    return useMemo<QueuedMessageActions>(() => ({ row }), [row])
+    /** "Send now" for each of these rows, one after the other in the order given. */
+    const deliverRows = useCallback(async (messages: readonly DecryptedMessage[]): Promise<void> => {
+        const token = beginQueuedOperation(sessionId)
+        if (!token) return
+        try {
+            for (const message of messages) {
+                await deliverNowMutationRef.current.mutateAsync({ sessionId, messageId: message.id })
+            }
+        } catch {
+            // The mutation already said why; the rows stay as they are.
+        } finally {
+            endQueuedOperation(sessionId, token)
+        }
+    }, [sessionId])
+
+    // The functions themselves are the same objects from mount to unmount; they change only when
+    // a queued operation starts or ends, which is what the flags depend on.
+    return useMemo<QueuedMessageActions>(() => ({ row, deliverRows }), [row, deliverRows])
 }
 
 export function QueuedMessageActionsProvider(props: {
@@ -759,6 +800,8 @@ export function QueuedMessageActionsProvider(props: {
     canSteer?: boolean
     deliveryActive?: boolean
     sharedNative?: boolean
+    sessionOffline?: boolean
+    resumeSession?: (sessionId: string) => Promise<string>
     onCancelSending?: (localId: string) => 'dropped' | 'dropped-again' | 'aborted' | 'aborted-again' | false
 }) {
     const { children, ...input } = props
