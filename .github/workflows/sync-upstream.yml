@@ -166,14 +166,22 @@ jobs:
           else
             NUMBER=$(gh issue create --title "$TITLE" --body-file "$BODY" | sed -E 's|.*/issues/([0-9]+).*|\1|')
           fi
-          [ -n "$NUMBER" ] || { echo '::error::the conflict was found, but no issue was written; the lines above say why'; exit 1; }
-          echo "::error::upstream/main conflicts with stack: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$NUMBER"
+          # Where it was written up, if anywhere.
+          WRITTEN=""
+          if [ -n "$NUMBER" ]; then WRITTEN="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$NUMBER"; fi
           if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
             curl -fsS -m 20 -o /dev/null -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
               --data-urlencode "chat_id=${TG_CHAT_ID}" \
-              --data-urlencode "text=hapi fork: the daily upstream sync hit conflicts (${COUNT} file(s)) and pushed nothing. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$NUMBER" \
-              || echo '::warning::the issue is there, but Telegram could not be reached'
+              --data-urlencode "text=hapi fork: the daily upstream sync hit conflicts (${COUNT} file(s)) and pushed nothing. $WRITTEN" \
+              || echo '::warning::Telegram could not be reached'
           fi
+          if [ -z "$NUMBER" ]; then
+            # A fork has its issues off until they are turned on in its settings (2026-12-01: three
+            # runs by hand before this was why), and then Telegram is the only way the word goes out.
+            echo "::error::upstream/main conflicts with stack in ${COUNT} file(s), and no issue was written: the lines above say why. Nothing was committed and nothing was pushed."
+            exit 1
+          fi
+          echo "::error::upstream/main conflicts with stack in ${COUNT} file(s): $WRITTEN. Nothing was committed and nothing was pushed."
           exit 1
 
       - name: push stack
