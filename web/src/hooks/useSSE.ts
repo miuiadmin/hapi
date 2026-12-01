@@ -273,6 +273,13 @@ function buildEventsUrl(
     if (lastEventId) {
         params.set('lastEventId', lastEventId)
     }
+    // Hold while hidden. A phone that has put the browser away stops
+    // acknowledging what the hub sends it, and whatever the hub keeps sending
+    // waits in the socket: the first request the page makes on waking queues
+    // behind it, for as long as the socket's retransmissions stay unanswered.
+    // The hub writes nothing to a holding connection until the page is visible
+    // again, and replays what it missed then.
+    params.set('hold', 'true')
 
     const path = `/api/events?${params.toString()}`
     try {

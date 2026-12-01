@@ -63,6 +63,7 @@ class FakeEventSource {
 
 function renderUseSSE(options?: {
     onDisconnect?: (reason: string) => void
+    onConnect?: (info: SseConnectInfo) => void
     scope?: 'global' | 'full'
 }) {
     const queryClient = new QueryClient()
@@ -75,7 +76,8 @@ function renderUseSSE(options?: {
         subscription: { all: true },
         scope: options?.scope,
         onEvent: () => {},
-        onDisconnect: options?.onDisconnect
+        onDisconnect: options?.onDisconnect,
+        onConnect: options?.onConnect
     }), { wrapper })
     return { ...hook, queryClient }
 }
@@ -124,6 +126,51 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         act(() => { document.dispatchEvent(new Event('visibilitychange')) })
 
         expect(onDisconnect).not.toHaveBeenCalled()
+        expect(FakeEventSource.instances).toHaveLength(1)
+
+        unmount()
+    })
+
+    it('asks the hub to hold its events while the page is hidden, on every connection', () => {
+        const { unmount } = renderUseSSE()
+
+        const holdOf = (index: number) => new URL(FakeEventSource.instances[index]!.url).searchParams.get('hold')
+        expect(holdOf(0)).toBe('true')
+
+        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+        act(() => { FakeEventSource.instances[0]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(600) })
+        expect(FakeEventSource.instances).toHaveLength(2)
+        expect(holdOf(1)).toBe('true')
+
+        unmount()
+    })
+
+    it('is caught up by the hub on the same connection after a short hide', () => {
+        const onConnect = vi.fn()
+        const onDisconnect = vi.fn()
+        const { unmount } = renderUseSSE({ onConnect, onDisconnect })
+
+        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-1', resume: 'gap' } }) })
+        expect(onConnect).toHaveBeenLastCalledWith({ resumed: false, initial: true, sessionId: null })
+
+        // Hidden for 20s: under the 45s threshold, so the connection is kept.
+        act(() => { vi.advanceTimersByTime(20_000) })
+        act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+        expect(FakeEventSource.instances).toHaveLength(1)
+
+        // The page is back: the hub replays what it held, headed by a resumed handshake.
+        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'resumed', subscriptionId: 'sub-1', resume: 'ok' } }) })
+        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'session-updated', sessionId: 's1' }) })
+
+        expect(onConnect).toHaveBeenLastCalledWith({ resumed: true, initial: true, sessionId: null })
+        expect(onDisconnect).not.toHaveBeenCalled()
+        expect(FakeEventSource.instances).toHaveLength(1)
+
+        // A catch-up the hub could not complete is a gap to resync from.
+        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'resumed', subscriptionId: 'sub-1', resume: 'gap' } }) })
+        expect(onConnect).toHaveBeenLastCalledWith({ resumed: false, initial: true, sessionId: null })
         expect(FakeEventSource.instances).toHaveLength(1)
 
         unmount()

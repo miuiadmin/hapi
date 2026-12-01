@@ -32,7 +32,28 @@ type SSEConnection = SSESubscription & {
     visible: boolean
     /** Sessions already sent a hidden-marker this hidden period. */
     invalidatedWhileHidden: Set<string>
+    /**
+     * Opted in to `hold`: while its page is hidden nothing at all is written
+     * to this connection (no events, no heartbeats) and what it missed is
+     * replayed on the same connection when the page is visible again.
+     */
+    hold: boolean
+    /** Seq of the last event that reached the page before it went hidden; null while live. */
+    heldFromSeq: number | null
+    /** A replay is being written to the page; live traffic waits in `pending`. */
+    catchingUp: boolean
+    /** `drainPending` is running for this connection; a second call must not race it for the queue. */
+    draining: boolean
+    /** When the page last went hidden (set by `startHolding`). */
+    hiddenSince: number
 }
+
+/**
+ * A holding connection whose page never came back is ended after this long.
+ * Nothing else would ever notice it is gone: a page that is not there to read
+ * gets no heartbeat whose loss could betray a dead socket.
+ */
+const HOLD_MAX_MS = 6 * 60 * 60 * 1000
 
 export type SSEResumeResult = {
     /** 'ok': `replay` holds every missed event; client may skip its resync. */
@@ -124,6 +145,7 @@ export class SSEManager {
     private heartbeatTimer: NodeJS.Timeout | null = null
     private readonly heartbeatMs: number
     private readonly visibilityTracker: VisibilityTracker
+    private readonly holdMaxMs: number
     /**
      * Replay ring buffer. Event ids are `${epoch}:${seq}:${nsTag}`: the epoch
      * is per-process so a cursor from before a hub restart can never match a
@@ -141,9 +163,14 @@ export class SSEManager {
     private messageEventBytes = 0
     private readonly namespaceTags = new Map<string, string>()
 
-    constructor(heartbeatMs = 30_000, visibilityTracker: VisibilityTracker) {
+    constructor(
+        heartbeatMs = 30_000,
+        visibilityTracker: VisibilityTracker,
+        options: { holdMaxMs?: number } = {}
+    ) {
         this.heartbeatMs = heartbeatMs
         this.visibilityTracker = visibilityTracker
+        this.holdMaxMs = options.holdMaxMs ?? HOLD_MAX_MS
     }
 
     subscribe(options: {
@@ -153,6 +180,15 @@ export class SSEManager {
         sessionId?: string | null
         machineId?: string | null
         visibility?: VisibilityState
+        /**
+         * Hold this connection while its page is hidden. A phone that has put
+         * its browser away stops acknowledging what is sent to it; whatever
+         * the hub writes to it then waits in the socket, unacknowledged, and
+         * the page's first request on waking queues behind it. A holding
+         * connection is written to nothing until the page reports that it is
+         * visible again (see `noteVisibility`).
+         */
+        hold?: boolean
         /** Last event id the client saw; enables replay instead of resync. */
         resumeFrom?: string | null
         send: (event: SyncEvent, eventId?: string, serializedEvent?: string) => void | Promise<void>
@@ -173,7 +209,15 @@ export class SSEManager {
             pendingBytes: 0,
             pending: null,
             visible: options.visibility === 'visible',
-            invalidatedWhileHidden: new Set()
+            invalidatedWhileHidden: new Set(),
+            hold: Boolean(options.hold),
+            heldFromSeq: null,
+            catchingUp: false,
+            draining: false,
+            hiddenSince: 0
+        }
+        if (subscription.hold && !subscription.visible) {
+            this.startHolding(subscription)
         }
 
         const { resume, replay } = this.resolveResume(subscription, options.resumeFrom ?? null)
@@ -210,26 +254,31 @@ export class SSEManager {
      */
     async drainPending(id: string): Promise<void> {
         const connection = this.connections.get(id)
-        if (!connection) {
+        if (!connection || connection.draining) {
             return
         }
-        while (connection.pending) {
-            const batch = foldSnapshotBatch(connection.pending.splice(0))
-            connection.pendingBytes = 0
-            if (batch.length === 0) {
-                // No await between this check and the assignment, so no
-                // broadcast can slip into the queue and be dropped.
-                connection.pending = null
-                break
-            }
-            for (const item of batch) {
-                try {
-                    await connection.send(item.event, item.eventId, item.serialized)
-                } catch {
-                    this.unsubscribe(connection.id)
-                    return
+        connection.draining = true
+        try {
+            while (connection.pending) {
+                const batch = foldSnapshotBatch(connection.pending.splice(0))
+                connection.pendingBytes = 0
+                if (batch.length === 0) {
+                    // No await between this check and the assignment, so no
+                    // broadcast can slip into the queue and be dropped.
+                    connection.pending = null
+                    break
+                }
+                for (const item of batch) {
+                    try {
+                        await connection.send(item.event, item.eventId, item.serialized)
+                    } catch {
+                        this.unsubscribe(connection.id)
+                        return
+                    }
                 }
             }
+        } finally {
+            connection.draining = false
         }
     }
 
@@ -264,6 +313,18 @@ export class SSEManager {
         const seq = Number(parts[1])
         if (!Number.isSafeInteger(seq) || seq < 1 || seq >= this.nextSeq) {
             return { resume: 'gap', replay: [] }
+        }
+        return this.replayAfter(connection, seq)
+    }
+
+    /**
+     * Everything this connection is sent to that was recorded after `seq`, or
+     * a gap when some of it was evicted from the ring. `seq` 0 asks for all
+     * of it (a page hidden before the first event).
+     */
+    private replayAfter(connection: SSEConnection, seq: number): SSEResumeResult {
+        if (seq >= this.nextSeq - 1) {
+            return { resume: 'ok', replay: [] }
         }
         const oldestBuffered = this.eventBuffer[0]?.seq ?? this.nextSeq
         if (seq < oldestBuffered - 1) {
@@ -358,6 +419,103 @@ export class SSEManager {
         return this.connections.has(id)
     }
 
+    /**
+     * A holding connection's page reported its visibility. Hidden: from this
+     * moment nothing is written to it. Visible again: what it missed is
+     * replayed to it on the same connection — a `connection-changed` handshake
+     * with its verdict (`status: 'resumed'`), then the events — and live
+     * traffic follows. Any other connection is left alone.
+     */
+    noteVisibility(id: string, state: VisibilityState): void {
+        const connection = this.connections.get(id)
+        if (!connection || !connection.hold) {
+            return
+        }
+        if (state === 'hidden') {
+            if (connection.heldFromSeq === null) {
+                this.startHolding(connection)
+            }
+            return
+        }
+        if (connection.heldFromSeq === null || connection.catchingUp) {
+            return
+        }
+        if (connection.pending) {
+            // Events accepted before the page hid are still going out. They
+            // are not in the replay to come (they were recorded before it
+            // starts), so the replay must wait for them.
+            connection.catchingUp = true
+            void this.drainPending(connection.id).then(() => {
+                if (this.connections.get(connection.id) !== connection) {
+                    return
+                }
+                connection.catchingUp = false
+                this.noteVisibility(connection.id, 'visible')
+            })
+            return
+        }
+        this.catchUp(connection)
+    }
+
+    /** From now on nothing is written to this connection until its page is visible again. */
+    private startHolding(connection: SSEConnection, lastReachedSeq = this.nextSeq - 1): void {
+        connection.heldFromSeq = lastReachedSeq
+        connection.hiddenSince = Date.now()
+    }
+
+    private catchUp(connection: SSEConnection): void {
+        const heldFrom = connection.heldFromSeq
+        if (heldFrom === null || heldFrom >= this.nextSeq - 1) {
+            // Nothing was missed: there is nothing to say either.
+            connection.heldFromSeq = null
+            return
+        }
+        connection.heldFromSeq = null
+        connection.catchingUp = true
+        // Live broadcasts must not overtake the replay about to be written.
+        connection.pending = []
+        void this.writeCatchUp(connection, this.replayAfter(connection, heldFrom))
+    }
+
+    private async writeCatchUp(
+        connection: SSEConnection,
+        { resume, replay }: SSEResumeResult
+    ): Promise<void> {
+        const handshake: SyncEvent = {
+            type: 'connection-changed',
+            data: { status: 'resumed', subscriptionId: connection.id, resume }
+        }
+        try {
+            await connection.send(handshake, undefined, JSON.stringify(handshake))
+            for (const item of replay) {
+                await connection.send(item.event, item.eventId, item.serialized)
+            }
+        } catch {
+            this.unsubscribe(connection.id)
+            connection.close?.()
+            return
+        }
+        await this.drainPending(connection.id)
+        if (this.connections.get(connection.id) !== connection) {
+            return
+        }
+        // No await between here and the end: no broadcast can land in a
+        // closed queue, or slip in before the page is found hidden again.
+        connection.catchingUp = false
+        if (!this.refreshVisibility(connection)) {
+            // The page hid while the replay was being written. What was
+            // accepted before that has just gone out; the rest is held.
+            if (connection.heldFromSeq === null) {
+                this.startHolding(connection)
+            }
+            return
+        }
+        if (connection.heldFromSeq !== null) {
+            // Hidden and back before the replay was done: catch up on the rest.
+            this.catchUp(connection)
+        }
+    }
+
     async sendToast(namespace: string, event: Extract<SyncEvent, { type: 'toast' }>): Promise<number> {
         let serialized: string | undefined
         const deliveries: Array<Promise<{ id: string; ok: boolean }>> = []
@@ -404,6 +562,14 @@ export class SSEManager {
         let hiddenMarker: SyncEvent | null = null
         let hiddenMarkerSerialized = ''
         for (const connection of this.connections.values()) {
+            if (connection.hold && !this.refreshVisibility(connection)) {
+                // Held. Nothing goes to a page that is not looking: the event
+                // stays in the replay ring for when the page comes back.
+                if (connection.heldFromSeq === null) {
+                    this.startHolding(connection, seq - 1)
+                }
+                continue
+            }
             if (!this.shouldSend(connection, event)) {
                 continue
             }
@@ -563,7 +729,23 @@ export class SSEManager {
         }
 
         this.heartbeatTimer = setInterval(() => {
+            const now = Date.now()
             for (const connection of this.connections.values()) {
+                if (connection.hold) {
+                    if (connection.catchingUp) {
+                        continue
+                    }
+                    if (!this.refreshVisibility(connection)) {
+                        // Held: no heartbeat. A page that never came back is let go of.
+                        if (connection.heldFromSeq === null) {
+                            this.startHolding(connection)
+                        } else if (now - connection.hiddenSince >= this.holdMaxMs) {
+                            this.unsubscribe(connection.id)
+                            connection.close?.()
+                        }
+                        continue
+                    }
+                }
                 void Promise.resolve(connection.sendHeartbeat()).catch(() => {
                     this.unsubscribe(connection.id)
                 })

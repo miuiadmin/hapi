@@ -52,6 +52,7 @@ export function createEventsRoutes(
         const machineId = parseOptionalId(query.machineId)
         const subscriptionId = randomUUID()
         const visibility = parseVisibility(query.visibility)
+        const hold = parseBoolean(query.hold)
         // Native EventSource auto-reconnects keep the original URL and carry
         // the freshest cursor in the standard Last-Event-ID header; the query
         // parameter covers manually created reconnects (new EventSource with
@@ -95,6 +96,7 @@ export function createEventsRoutes(
                 sessionId: resolvedSessionId,
                 machineId,
                 visibility,
+                hold,
                 resumeFrom,
                 send: (event, eventId, serializedEvent) => stream.writeSSE({ data: serializedEvent ?? JSON.stringify(event), id: eventId }),
                 close: () => stream.abort(),
@@ -162,6 +164,10 @@ export function createEventsRoutes(
         if (!updated) {
             return c.json({ error: 'Subscription not found' }, 404)
         }
+        // A connection that asked to be held while its page is hidden is
+        // silent from this report on, and caught up on the next one that says
+        // visible (see SSEManager.subscribe).
+        getSseManager()?.noteVisibility(parsed.data.subscriptionId, parsed.data.visibility)
 
         return c.json({ ok: true })
     })
