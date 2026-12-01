@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -115,7 +116,14 @@ internal fun HomeTopBar(
         if (imeVisible) hideKeyboard() else closeSearch()
     }
 
-    Crossfade(targetState = searchExpanded, animationSpec = tween(150), label = "home-search") { searching ->
+    // The page is edge-to-edge, so the header keeps clear of the status bar
+    // itself, search field and button row alike (the bar a `TopAppBar` pads by).
+    Crossfade(
+        targetState = searchExpanded,
+        modifier = Modifier.fillMaxWidth().statusBarsPadding(),
+        animationSpec = tween(150),
+        label = "home-search",
+    ) { searching ->
         if (searching) {
             HomeSearchField(searchQuery, onSearchQueryChange, hideKeyboard, closeSearch)
         } else {

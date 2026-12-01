@@ -753,6 +753,39 @@ client with the same data by `UsageSpecimenTest`, `StorageSpecimenTest`,
 part of its box — the first row of a card starts a pixel inside it — so the
 kit lays borders out rather than only drawing them.
 
+### The edges of the window
+
+The app is edge-to-edge (`enableEdgeToEdge()` in `MainActivity`): its pages
+draw under the status bar, the navigation bar and the keyboard, and keep clear
+of them themselves.
+
+- **The top.** A `TopAppBar` pads the status bar by default. A header drawn by
+  hand gets nothing for free: `HomeTopBar` asks with `statusBarsPadding()`,
+  search field and button row alike. The first releases of the web styling
+  (v29.87–v29.89) left it out, and the home header sat under the notch.
+- **The display cutout** is kept clear once, for every page, by
+  `HapiAppRoot` — the root `MainActivity` composes the pages in. A cutout can
+  be deeper than the status bar (on the stock emulator image with the corner
+  or hole overlay it is twice as deep), and no page's top bar should end up
+  under it whichever way that bar is drawn. The root also paints the page
+  background under what it keeps free, since the framework theme's window
+  background follows the system's dark mode and not the app's.
+- **The bottom.** A page's bottom strip pads the navigation bar and the
+  keyboard (`navigationBarsPadding().imePadding()`, as the conversation's
+  composer does); a `Scaffold` without a bottom bar hands the navigation bar
+  to its content padding.
+- **The icons in the system bars** follow the app's theme, as the web's
+  `theme-color` does: `MainActivity` re-applies `enableEdgeToEdge()` with the
+  resolved theme whenever the choice changes. Left to the default they follow
+  the system's dark mode, which leaves them invisible whenever the theme is
+  pinned the other way in Settings.
+
+Specimens cannot show any of this — they are recorded without system bars —
+and neither can the ATD emulator image, which has no SystemUI at all. Device
+tests need the stock image for it (`TopOfWindowTest` is skipped where there is
+no status bar and no cutout): make an AVD from
+`system-images;android-35;default;arm64-v8a` for anything about insets.
+
 ### Theme
 
 The built-in light, dark and OLED themes are the web client's.

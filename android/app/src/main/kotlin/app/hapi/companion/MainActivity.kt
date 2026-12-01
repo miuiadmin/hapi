@@ -6,12 +6,14 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -30,6 +32,7 @@ import app.hapi.companion.feature.settings.ThemeMode
 import app.hapi.companion.feature.settings.ThemeSettings
 import app.hapi.companion.feature.share.parseSharedIntent
 import app.hapi.companion.push.PushBinding
+import app.hapi.companion.ui.components.HapiAppRoot
 import app.hapi.companion.ui.markdown.CodeWrapState
 import app.hapi.companion.ui.markdown.LocalCodeWrap
 import app.hapi.companion.ui.theme.HapiTheme
@@ -38,6 +41,10 @@ import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.protocol.pairing.BindLink
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+/** The scrims `enableEdgeToEdge()` draws behind the bar icons by default (Android 8–9 only). */
+private val LightScrim: Int = android.graphics.Color.argb(0xE6, 0xFF, 0xFF, 0xFF)
+private val DarkScrim: Int = android.graphics.Color.argb(0x80, 0x1B, 0x1B, 0x1B)
 
 /**
  * Single-activity entry point (`launchMode="singleTask"`). Hosts the
@@ -110,6 +117,16 @@ class MainActivity : AppCompatActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK, ThemeMode.OLED -> true
             }
+            // The system bars' icons follow the app's theme — as the web's
+            // `theme-color` does — not the system's dark mode: the two differ
+            // whenever the theme is pinned in Settings. Re-applied whenever the
+            // choice changes; the scrims are the library's own defaults.
+            LaunchedEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(LightScrim, DarkScrim) { darkTheme },
+                    navigationBarStyle = SystemBarStyle.auto(LightScrim, DarkScrim) { darkTheme },
+                )
+            }
             HapiTheme(
                 darkTheme = darkTheme,
                 dynamicColor = theme.dynamicColor,
@@ -134,7 +151,10 @@ class MainActivity : AppCompatActivity() {
                     LocalChatSettings provides chatSettings,
                     LocalChatSurfaceColors provides chatSurfaceColors,
                 ) {
-                    HapiNavigation()
+                    // Pages pad themselves past the status and navigation bars
+                    // (edge-to-edge); the display cutout is kept clear for all
+                    // of them at once here.
+                    HapiAppRoot { HapiNavigation() }
                 }
             }
         }
