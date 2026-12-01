@@ -331,6 +331,10 @@ jobs:
     name: tests (${{ matrix.suite }})
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The whole history: web's icon tests read what an earlier commit holds
+          # (web/src/hooks/designIcons.test.ts), and a one-commit clone cannot.
+          fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
 
