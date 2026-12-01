@@ -11,14 +11,12 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import app.hapi.companion.feature.chat.ComposerUiState
-import app.hapi.companion.feature.chat.QueuedRowUi
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentUi
 import app.hapi.companion.feature.chat.composer.ChatComposer
 import app.hapi.companion.feature.chat.composer.DictationState
 import app.hapi.companion.feature.chat.composer.MentionSuggestion
 import app.hapi.companion.feature.chat.composer.PendingSchedule
-import app.hapi.companion.feature.chat.composer.QueuedMessagesBar
 import app.hapi.protocol.wire.SlashCommand
 import org.junit.Rule
 import org.junit.Test
@@ -42,8 +40,6 @@ class ComposerSpecimenTest {
     @Test fun statesDark() = capture("composer-states", SpecimenTheme.Dark) { States() }
     @Test fun trayLight() = capture("composer-tray", SpecimenTheme.Light) { Tray() }
     @Test fun trayDark() = capture("composer-tray", SpecimenTheme.Dark) { Tray() }
-    @Test fun queuedLight() = capture("composer-queued", SpecimenTheme.Light) { Queued() }
-    @Test fun queuedDark() = capture("composer-queued", SpecimenTheme.Dark) { Queued() }
     @Test fun slashLight() = capture("composer-slash", SpecimenTheme.Light) { Slash() }
     @Test fun slashDark() = capture("composer-slash", SpecimenTheme.Dark) { Slash() }
     @Test fun mentionLight() = capture("composer-mention", SpecimenTheme.Light) { Mention() }
@@ -175,23 +171,6 @@ class ComposerSpecimenTest {
             ComposerUiState(text = "", isSending = false, canSteer = false),
             dictation = DictationState.Recording(startedAtMs = System.currentTimeMillis() - 42_000),
         )
-    }
-
-    @Composable private fun Queued() {
-        Column {
-            QueuedMessagesBar(
-                rows = listOf(
-                    QueuedRowUi("m1", "l1", "Also add tests for the pagination edge cases", emptyList(), null, canAct = true, canSteer = true),
-                    QueuedRowUi("l2", "l2", "Waiting for the server echo before acting on this row", emptyList(), null, canAct = false, canSteer = false),
-                    QueuedRowUi(
-                        "m3", "l3", "Ship it", listOf("notes.txt"),
-                        scheduledAt = System.currentTimeMillis() + 3_600_000, canAct = true, canSteer = false,
-                    ),
-                ),
-                onSteer = {}, onRetry = {}, onEdit = {}, onCancel = {},
-            )
-            Composer(ComposerUiState(text = "", isSending = false, canSteer = true))
-        }
     }
 
     @Composable private fun Slash() {

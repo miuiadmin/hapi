@@ -36,6 +36,7 @@ import app.hapi.protocol.wire.SessionMetadata
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SlashCommandsResponse
 import app.hapi.protocol.wire.SteerQueuedMessageResponse
+import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
 import app.hapi.protocol.wire.SyncEvent
 import app.hapi.protocol.wire.UploadFileResponse
 import app.hapi.protocol.wire.ZcodeModelsResponse
@@ -112,6 +113,9 @@ private class LeanApi : ChatSessionApi {
 
     override suspend fun steerMessage(sessionId: String, messageId: String) =
         SteerQueuedMessageResponse(status = "steered")
+
+    override suspend fun deliverQueuedMessageNow(sessionId: String, messageId: String) =
+        DeliverQueuedMessageNowResponse(status = "delivered")
 
     override suspend fun abortSession(sessionId: String) = Unit
 

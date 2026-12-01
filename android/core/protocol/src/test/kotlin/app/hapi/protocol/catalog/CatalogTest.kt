@@ -1,5 +1,6 @@
 package app.hapi.protocol.catalog
 
+import app.hapi.protocol.wire.SessionMetadata
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -169,5 +170,34 @@ class CatalogTest {
         assertEquals(CopilotAgentMode.Interactive, CopilotAgentMode.normalize("nonsense"))
         assertEquals(CopilotAgentMode.Interactive, CopilotAgentMode.normalize(null))
         assertEquals(CopilotAgentMode.Plan, CopilotAgentMode.normalize("plan"))
+    }
+
+    /** `isSteeringSupportedForSession` and `hasActiveSteeringTurn`. */
+    @Test
+    fun `steering follows flavors-ts`() {
+        val agyAcp = SessionMetadata(path = "/repo", host = "devbox", agyProtocol = "acp")
+        val cursorAcp = SessionMetadata(path = "/repo", host = "devbox", cursorSessionProtocol = "acp", cursorSessionId = "c-1")
+
+        // Pi steers while it thinks, whatever its CLI says.
+        assertTrue(Flavors.hasActiveSteeringTurn("pi", null, thinking = true, steeringActive = null))
+        assertFalse(Flavors.hasActiveSteeringTurn("pi", null, thinking = false, steeringActive = true))
+        // The others need their CLI's word that the turn takes it.
+        for (flavor in listOf("claude", "codex", "opencode")) {
+            assertTrue(Flavors.hasActiveSteeringTurn(flavor, null, thinking = true, steeringActive = true), flavor)
+            assertFalse(Flavors.hasActiveSteeringTurn(flavor, null, thinking = true, steeringActive = null), flavor)
+        }
+        // Aggy and Cursor steer on ACP sessions only.
+        assertTrue(Flavors.hasActiveSteeringTurn("agy", agyAcp, thinking = true, steeringActive = true))
+        assertFalse(Flavors.hasActiveSteeringTurn("agy", null, thinking = true, steeringActive = true))
+        assertTrue(Flavors.hasActiveSteeringTurn("cursor", cursorAcp, thinking = true, steeringActive = true))
+        assertFalse(
+            Flavors.hasActiveSteeringTurn("cursor", cursorAcp.copy(cursorSessionProtocol = "stream-json"), thinking = true, steeringActive = true),
+        )
+        // A Cursor session known by its id alone is a legacy one.
+        assertFalse(Flavors.hasActiveSteeringTurn("cursor", cursorAcp.copy(cursorSessionProtocol = null), thinking = true, steeringActive = true))
+        // Flavours without steering, and one this build does not know.
+        for (flavor in listOf("dsh", "copilot", "gemini", "grok", "kimi", "hermes", "berry", "zcode", "some-new-agent", null)) {
+            assertFalse(Flavors.hasActiveSteeringTurn(flavor, agyAcp, thinking = true, steeringActive = true), "$flavor")
+        }
     }
 }

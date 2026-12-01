@@ -38,6 +38,7 @@ import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.AgentStateRequest
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.CancelMessageResponse
+import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
 import app.hapi.protocol.wire.MessageContextResponse
 import app.hapi.protocol.chat.NormalizedMessage
 import app.hapi.protocol.chat.normalizeDecryptedMessage
@@ -209,6 +210,9 @@ private class RecordingChatApi : ChatSessionApi {
     var steerResult: SteerQueuedMessageResponse = SteerQueuedMessageResponse(status = "steered")
     val steerCalls = MutableStateFlow<List<String>>(emptyList())
 
+    var deliverNowResult: DeliverQueuedMessageNowResponse = DeliverQueuedMessageNowResponse(status = "delivered")
+    val deliverNowCalls = MutableStateFlow<List<String>>(emptyList())
+
     val approveCalls = MutableStateFlow<List<Pair<String, ApprovePermissionRequest>>>(emptyList())
     var approveFailure: Exception? = null
     val denyCalls = MutableStateFlow<List<Pair<String, String?>>>(emptyList())
@@ -258,6 +262,11 @@ private class RecordingChatApi : ChatSessionApi {
     override suspend fun steerMessage(sessionId: String, messageId: String): SteerQueuedMessageResponse {
         steerCalls.value = steerCalls.value + messageId
         return steerResult
+    }
+
+    override suspend fun deliverQueuedMessageNow(sessionId: String, messageId: String): DeliverQueuedMessageNowResponse {
+        deliverNowCalls.value = deliverNowCalls.value + messageId
+        return deliverNowResult
     }
 
     override suspend fun abortSession(sessionId: String) {
@@ -1241,9 +1250,121 @@ class ChatViewModelInteractionTest {
         assertEquals(listOf("srv-1"), harness.api.cancelCalls.value)
     }
 
+    /** The ⚡ and the ↑ a waiting row offers in [session] (web `canSteerRow` and `canDeliverNowRow`). */
+    private suspend fun TestScope.rowActions(session: Session, scheduledAt: Long? = null): Pair<Boolean, Boolean> {
+        val harness = InteractionHarness(this, session)
+        harness.viewModel.start()
+        harness.window().ingestSseMessages(
+            listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-row", "l-row", "waiting", scheduledAt))),
+        )
+        val row = harness.viewModel.queuedRows.first { rows -> rows.any { it.id == "srv-row" && it.canAct } }
+            .single { it.id == "srv-row" }
+        return row.canSteer to row.canDeliverNow
+    }
+
+    private fun Session.withMetadata(transform: (SessionMetadata) -> SessionMetadata): Session =
+        copy(metadata = metadata?.let(transform))
+
+    @Test
+    fun `a waiting row offers steer and send now as the web's rules do`() = runTest {
+        val steerable = AgentState(steeringActive = true)
+
+        // While a turn is being dispatched there is no ↑, and no ⚡ unless the flavour has one to steer into.
+        assertEquals(false to false, rowActions(detail(thinking = true)))
+        // Claude, Codex and OpenCode steer once their CLI says the turn takes it.
+        assertEquals(true to false, rowActions(detail(thinking = true, agentState = steerable)))
+        assertEquals(true to false, rowActions(detail(flavor = "codex", thinking = true, agentState = steerable)))
+        // Pi needs no word from its CLI.
+        assertEquals(true to false, rowActions(detail(flavor = "pi", thinking = true)))
+        // A flavour without steering never offers it, however busy.
+        assertEquals(false to false, rowActions(detail(flavor = "dsh", thinking = true, agentState = steerable)))
+        assertEquals(false to false, rowActions(detail(flavor = "copilot", thinking = true, agentState = steerable)))
+        // Aggy and Cursor steer on ACP sessions only.
+        assertEquals(false to false, rowActions(detail(flavor = "agy", thinking = true, agentState = steerable)))
+        assertEquals(true to false, rowActions(
+            detail(flavor = "agy", thinking = true, agentState = steerable).withMetadata { it.copy(agyProtocol = "acp") },
+        ))
+        assertEquals(true to false, rowActions(detail(flavor = "cursor", thinking = true, agentState = steerable)))
+        assertEquals(false to false, rowActions(
+            detail(flavor = "cursor", thinking = true, agentState = steerable).withMetadata { it.copy(cursorSessionProtocol = "stream-json") },
+        ))
+        // Driven from a terminal alone: no ⚡ even then.
+        assertEquals(false to false, rowActions(detail(thinking = true, agentState = AgentState(steeringActive = true, controlledByUser = true))))
+
+        // Nothing being dispatched — an abort left the row behind: ↑ sends it now.
+        assertEquals(false to true, rowActions(detail()))
+        assertEquals(false to true, rowActions(detail(active = false)))
+        // A send whose time has passed waits like any other message.
+        assertEquals(false to true, rowActions(detail(), scheduledAt = 500))
+        // Not where another client may be driving the session as well.
+        assertEquals(false to false, rowActions(
+            detail().withMetadata { it.copy(capabilities = SessionCapabilities(concurrentClients = true)) },
+        ))
+    }
+
+    @Test
+    fun `send now posts and an invoked answer reconciles a missed consume`() = runTest {
+        val harness = InteractionHarness(this, detail())
+        harness.viewModel.start()
+        val window = harness.window()
+        window.ingestSseMessages(
+            listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-12", "l-12", "send me now"))),
+        )
+        harness.viewModel.queuedRows.first { rows -> rows.any { it.id == "srv-12" && it.canDeliverNow } }
+
+        harness.api.deliverNowResult = DeliverQueuedMessageNowResponse(
+            status = "invoked",
+            message = queuedServerRow("srv-12", "l-12", "send me now").copy(invokedAt = OptionalField.Present(960)),
+        )
+        harness.viewModel.deliverQueuedMessageNow("srv-12")
+
+        val row = window.state.first { state ->
+            state.messages.any { it.localId == "l-12" && it.invokedAtOrNull == 960L }
+        }.messages.single { it.localId == "l-12" }
+        assertNotNull(row)
+        assertEquals(listOf("srv-12"), harness.api.deliverNowCalls.value)
+    }
+
+    @Test
+    fun `send now with no runner to take the row says so and leaves it waiting`() = runTest {
+        val harness = InteractionHarness(this, detail())
+        harness.viewModel.start()
+        val window = harness.window()
+        window.ingestSseMessages(
+            listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-13", "l-13", "send me later"))),
+        )
+        harness.viewModel.queuedRows.first { rows -> rows.any { it.id == "srv-13" && it.canDeliverNow } }
+
+        harness.api.deliverNowResult = DeliverQueuedMessageNowResponse(status = "unavailable")
+        harness.viewModel.deliverQueuedMessageNow("srv-13")
+
+        val notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        assertEquals(ChatNotice.DeliverNowUnavailable, notice)
+        testScheduler.advanceUntilIdle()
+        // The row is where it was, and can be acted on again.
+        val row = harness.viewModel.queuedRows.value.single { it.id == "srv-13" }
+        assertTrue(row.canAct && row.canDeliverNow)
+        assertEquals(listOf("srv-13"), harness.api.deliverNowCalls.value)
+    }
+
+    @Test
+    fun `a send still ahead of its time is not sent by hand`() = runTest {
+        val harness = InteractionHarness(this, detail())
+        harness.viewModel.start()
+        // The fixture clock reads 1_000: this one is 49 seconds ahead.
+        harness.window().ingestSseMessages(
+            listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-14", "l-14", "at noon", scheduledAt = 50_000))),
+        )
+        harness.viewModel.queuedRows.first { rows -> rows.any { it.id == "srv-14" && it.canAct } }
+
+        harness.viewModel.deliverQueuedMessageNow("srv-14")
+        testScheduler.advanceUntilIdle()
+        assertTrue(harness.api.deliverNowCalls.value.isEmpty())
+    }
+
     @Test
     fun `steer posts and an invoked answer reconciles a missed consume`() = runTest {
-        val harness = InteractionHarness(this, detail(thinking = true))
+        val harness = InteractionHarness(this, detail(thinking = true, agentState = AgentState(steeringActive = true)))
         harness.viewModel.start()
         val window = harness.window()
         window.ingestSseMessages(

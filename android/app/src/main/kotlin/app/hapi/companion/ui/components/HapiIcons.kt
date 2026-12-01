@@ -80,11 +80,11 @@ object HapiIcons {
     val AttachmentRemove: ImageVector by lazy { webIcon(Specs.AttachmentRemove) }
     val AttachmentError: ImageVector by lazy { webIcon(Specs.AttachmentError) }
     val AttachmentDrag: ImageVector by lazy { webIcon(Specs.AttachmentDrag) }
-    val QueuedMessageList: ImageVector by lazy { webIcon(Specs.QueuedMessageList) }
     val ShareTurn: ImageVector by lazy { webIcon(Specs.ShareTurn) }
     val QueueClock: ImageVector by lazy { webIcon(Specs.QueueClock) }
     val QueueSteer: ImageVector by lazy { webIcon(Specs.QueueSteer) }
     val QueueCross: ImageVector by lazy { webIcon(Specs.QueueCross) }
+    val QueueEdit: ImageVector by lazy { webIcon(Specs.QueueEdit) }
     val Pin: ImageVector by lazy { webIcon(Specs.Pin) }
     val PinFilled: ImageVector by lazy { webIcon(Specs.PinFilled) }
     val Trash: ImageVector by lazy { webIcon(Specs.Trash) }
@@ -183,11 +183,11 @@ object HapiIcons {
         "attachment-remove" to Specs.AttachmentRemove,
         "attachment-error" to Specs.AttachmentError,
         "attachment-drag" to Specs.AttachmentDrag,
-        "queued-message-list" to Specs.QueuedMessageList,
         "share-turn" to Specs.ShareTurn,
         "queue-clock" to Specs.QueueClock,
         "queue-steer" to Specs.QueueSteer,
         "queue-cross" to Specs.QueueCross,
+        "queue-edit" to Specs.QueueEdit,
         "pin" to Specs.Pin,
         "pin-filled" to Specs.PinFilled,
         "trash" to Specs.Trash,
@@ -707,15 +707,6 @@ object HapiIcons {
             ),
         )
 
-        /** `QueuedMessageList` — `components/AssistantChat/QueuedMessagesBar.tsx`. */
-        val QueuedMessageList = spec(
-            "QueuedMessageList", stroke = 2f,
-            shapes = arrayOf(
-                shape("M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z", strokeAlpha = 0.25f),
-                shape("M12 2a10 10 0 0 1 10 10"),
-            ),
-        )
-
         /** `ShareIcon` — `components/AssistantChat/messages/ShareTurnButton.tsx`. */
         val ShareTurn = spec(
             "ShareTurn", stroke = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round,
@@ -742,6 +733,9 @@ object HapiIcons {
 
         /** `CrossIcon` — `components/AssistantChat/queuedRowParts.tsx`. */
         val QueueCross = spec("QueueCross", viewport = 16f, shapes = arrayOf(shape("M4 4l8 8M12 4l-8 8", stroke = true, strokeWidth = 1.5f, cap = StrokeCap.Round)))
+
+        /** `EditIcon` — `components/AssistantChat/queuedRowParts.tsx`. */
+        val QueueEdit = spec("QueueEdit", viewport = 16f, shapes = arrayOf(shape("M11.5 2.5a1.414 1.414 0 0 1 2 2L5 13H3v-2L11.5 2.5Z", stroke = true, strokeWidth = 1.4f, cap = StrokeCap.Round, join = StrokeJoin.Round)))
 
         /** `PinIcon` — `components/SessionActionMenu.tsx`. */
         val Pin = spec(

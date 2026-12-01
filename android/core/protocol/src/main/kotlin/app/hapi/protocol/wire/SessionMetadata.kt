@@ -66,6 +66,14 @@ data class SessionMetadata(
      */
     val cursorMigrationState: String? = null,
     /**
+     * Which protocol the session's Cursor CLI speaks (`'acp'` | `'stream-json'`).
+     * With [cursorSessionId] it tells an ACP session, which can steer, from a
+     * legacy stream-json one, which cannot (`isCursorAcpSession`).
+     */
+    val cursorSessionProtocol: String? = null,
+    /** `metadata.agyProtocol` (`'acp'` for an ACP session): only those can steer (`isAgyAcpSession`). */
+    val agyProtocol: String? = null,
+    /**
      * Provider-qualified Pi selection the hub persists alongside the legacy
      * bare modelId — disambiguates when two providers share a modelId (the
      * session config sheet resolves the thinking-level map through it).

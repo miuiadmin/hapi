@@ -3,6 +3,7 @@ package app.hapi.data.api
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CursorChatStoreStatus
+import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
 import app.hapi.protocol.wire.RetryIndeterminateMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.CursorModelsResponse
@@ -73,6 +74,9 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi {
 
     /** `POST /api/sessions/:id/messages/:messageId/steer` — `steered`/`invoked`/`failed`. */
     suspend fun steerMessage(sessionId: String, messageId: String): SteerQueuedMessageResponse
+
+    /** `POST /api/sessions/:id/messages/:messageId/deliver-now` — `delivered`/`invoked`/`busy`/`unavailable`/`scheduled`/`not-found`. */
+    suspend fun deliverQueuedMessageNow(sessionId: String, messageId: String): DeliverQueuedMessageNowResponse
 
     /** `POST /api/sessions/:id/abort` — active sessions only, confirm-free. */
     suspend fun abortSession(sessionId: String)

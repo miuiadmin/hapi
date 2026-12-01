@@ -700,9 +700,8 @@ stdout is still shown in.
 Icons the web client has are drawn in its own outlines:
 `ui/components/HapiIcons.kt` is generated from the web's SVGs by
 `bun run gen:icons` (repo root; the list is `ICONS` in
-`web/scripts/icons/generate.ts` — an entry's `until` names the last commit
-that still had a source file the web has since removed, the queue bar's, which
-the generator reads from git) and holds each as a spec and an
+`web/scripts/icons/generate.ts`, which reads each source file from the
+working tree) and holds each as a spec and an
 `ImageVector` built by `WebIcon.kt` — a 24-unit box, stroked or filled the
 way the SVG is, colored by the `Icon` that draws it. `HapiIconsParityTest`
 checks every spec against `shared/icons/hapi-icons.json`. It is what the
@@ -711,7 +710,7 @@ transcript draws with — tool cards (the web's glyph per kind of tool, and its
 waits on the operator, a red crossed circle when it failed, a green circled
 check when it is done), question cards, the row under a message — and the
 home and session headers, the session list and its sort-and-filter menu, the
-queue bar and the composer. The screens not yet aligned with the web (files,
+pending panel and the composer. The screens not yet aligned with the web (files,
 the scratchlist, share) still use Material Symbols Rounded vector drawables
 (`res/drawable/ic_sym_*`, Apache-2.0) and the hand-written glyphs of
 `HapiGlyphs.kt`; never emoji or text glyphs. A tool card's glyph is
@@ -752,6 +751,48 @@ client with the same data by `UsageSpecimenTest`, `StorageSpecimenTest`,
 `MachinesSpecimenTest` and `PasskeysSpecimenTest`. A hairline in the web is
 part of its box — the first row of a card starts a pixel inside it — so the
 kit lays borders out rather than only drawing them.
+
+### The pending panel
+
+What waits ahead of a conversation is the web's `PendingPanelHost`
+(`feature/chat/PendingPanel.kt`). While the agent is working, a message sent
+now waits for its turn; a send scheduled for later waits for its time. None
+of it takes room from the conversation. A tab on the thread's right edge — a
+clock, how many things wait and, when one goes out by itself, when — is
+centred in the thread above the composer (the strip under the thread is
+measured and taken off), 25×44 with its hairline on three sides only and its
+background at 90%. It is not drawn when there is nothing to show.
+
+A press opens a sheet from the right over the thread and the composer
+(`ThreadSidePanel.kt`, the web's `ThreadSidePanel`): 48dp of scrim stay to
+press to close it, the sheet takes the rest up to 384dp, slides in over
+200ms and covers everything under the header to the bottom of the window. On
+a phone the composer is not drawn while it is open. Its ✕ and the back key
+close it; it closes by itself when the last row is gone.
+
+Inside, under a heading with its count ("In line to send", "Scheduled
+sends"): a row per message on the subtle background, 8dp corners, its text
+at 16/24 in at most three lines, the state under it at 12/16, and 32px
+buttons for a finger at the end of its first line. What a waiting row offers
+follows the session (`ChatViewModel.buildQueuedRows`, as the web's
+`canSteerRow` and `canDeliverNowRow`):
+
+- **⚡** while the agent runs a turn that takes steering. Which flavours steer
+  at all is `Flavors.hasActiveSteeringTurn` (`core/protocol`, from
+  `shared/src/flavors.ts`): Pi while it thinks; Claude, Codex and OpenCode
+  when the CLI reports `agentState.steeringActive`; Aggy and Cursor on ACP
+  sessions only; the others never. A session driven from a terminal alone
+  offers it in no case.
+- **↑** while nothing is being dispatched — the row an abort left behind. It
+  posts `deliver-now`; when no runner takes the row, a notice says so.
+- **↻** when the delivery could not be made out, and nothing else.
+- **✎** hands the text, and its schedule, back to the composer and closes the
+  sheet; **✕** drops the message.
+
+Not as on the web yet: while the agent is free, the web keeps the first
+waiting message in the thread as the last thing said, with its state and
+buttons under the text (`PendingUserMessages`); here every waiting message
+stays behind the tab until the agent takes it.
 
 ### The edges of the window
 

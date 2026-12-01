@@ -47,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 
@@ -62,7 +63,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
@@ -87,7 +91,6 @@ import app.hapi.companion.feature.chat.composer.ComposerStatus
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
-import app.hapi.companion.feature.chat.composer.QueuedMessagesBar
 import app.hapi.companion.feature.chat.composer.displayedPermissionMode
 import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
@@ -213,6 +216,27 @@ internal fun ChatScreen(
     // fresh app entry like the web's per-mount useState.
     var agentTerminalVisible by rememberSaveable { mutableStateOf(false) }
     var outlineSheetOpen by remember { mutableStateOf(false) }
+    // Web `pendingOpen`: the panel of what waits — messages sent while the agent
+    // works, sends scheduled ahead — opens over the conversation from its right
+    // edge. Closed every time the session is opened.
+    var pendingOpen by rememberSaveable { mutableStateOf(false) }
+    // The panel is drawn from under the header's notices to the bottom of the
+    // screen, and its tab is centred in the thread alone: all read off what is
+    // laid out.
+    var headerHeight by remember { mutableIntStateOf(0) }
+    var noticesHeight by remember { mutableIntStateOf(0) }
+    var composerStripHeight by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    // Web: as the panel opens it takes the focus itself, so the composer lets go
+    // of it — on a phone the keyboard goes with it.
+    LaunchedEffect(pendingOpen) {
+        if (pendingOpen) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        }
+    }
     var messageInfoBlock by remember { mutableStateOf<VisibleChatBlock?>(null) }
     var shareTurnBlock by remember { mutableStateOf<VisibleChatBlock?>(null) }
 
@@ -430,15 +454,16 @@ internal fun ChatScreen(
         }
     }
 
+    Box(modifier.fillMaxSize()) {
     Scaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         topBar = {
             ChatHeader(
                 header = state.header,
                 reconnecting = reconnecting,
                 onBack = onBack,
                 onRetry = viewModel::retry,
-                modifier = Modifier.padding(end = HeaderActionsEnd),
+                modifier = Modifier.onSizeChanged { headerHeight = it.height }.padding(end = HeaderActionsEnd),
             ) {
                 // Two icons max (device feedback: four icons squeezed the
                 // title out). The web's own first header button: the session's
@@ -466,7 +491,11 @@ internal fun ChatScreen(
                         } else {
                             null
                         },
-                        onOpenOutline = { outlineSheetOpen = true },
+                        // The two panels open over the same conversation: opening one closes the other, as on the web.
+                        onOpenOutline = {
+                            pendingOpen = false
+                            outlineSheetOpen = true
+                        },
                         onRename = { renameDialogOpen = true },
                         onExport = if (sessionExport != null) {
                             { exportDialogOpen = true }
@@ -489,95 +518,95 @@ internal fun ChatScreen(
                 }
             }
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        // While the sheet is open it covers the Scaffold's corner: its notices
+        // are drawn over the sheet instead (below).
+        snackbarHost = { if (!pendingOpen) SnackbarHost(snackbarHostState) },
         bottomBar = {
-            // web: the composer strip is `px-3`.
-            app.hapi.companion.ui.theme.ReadingColumn(horizontal = 12.dp) {
-                // Edge-to-edge (enforced by targetSdk 35+): the bar owns its own
-                // system insets — nav-bar padding when the keyboard is closed,
-                // IME padding when open (inset consumption prevents doubling).
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .imePadding(),
-                ) {
-                    // A send that failed because the session was stopped and
-                    // would not resume (the notice for a stopped session
-                    // itself sits under the header, as on the web).
-                    if (!state.header.active && !state.isInitialLoading && !state.loadFailed && reopenCard.visible) {
-                        SendFailureReopenCard(card = reopenCard, onReopen = viewModel::reopenSession)
-                    }
-                    QueuedMessagesBar(
-                        rows = queuedRows,
-                        onSteer = viewModel::steerQueuedMessage,
-                        onRetry = viewModel::retryIndeterminateMessage,
-                        onEdit = viewModel::editQueuedMessage,
-                        onCancel = viewModel::cancelQueuedMessage,
-                    )
-                    // The line above the composer carries the context meter,
-                    // the effort and the permission mode (web `StatusBar`); the
-                    // first and the last open the config sheet, which hosts
-                    // the context readout and the mode switcher.
-                    val permissionMode = displayedPermissionMode(configState.permissionMode, configState.flavor)
-                    ChatComposer(
-                        state = composerState,
-                        connected = !reconnecting,
-                        status = ComposerStatus(
-                            thinking = state.header.thinking,
-                            pendingRequests = state.header.pendingRequestsCount,
-                            pendingRequestKinds = state.header.pendingRequestKinds,
-                            backgroundTasks = state.header.backgroundTaskCount,
-                            restoring = reopenPending,
-                            contextUsage = state.contextUsage,
-                            effortLabel = effortStatusLabel(configState.flavor, configState.effort),
-                            fastMode = configState.flavor == "codex" &&
-                                SessionConfigSections.isFastServiceTier(configState.serviceTier),
-                            permissionMode = permissionMode,
-                        ),
-                        onContextClick = { configSheetOpen = true },
-                        onPermissionClick = { configSheetOpen = true },
-                        // The toolbar's gear opens the same sheet (web `composer.settings`).
-                        onOpenSettings = { configSheetOpen = true },
-                        onTextChange = viewModel::onComposerChange,
-                        onSend = { viewModel.sendMessage() },
-                        onSendSteer = { viewModel.sendMessage(steer = true) },
-                        onAbort = viewModel::abortSession,
-                        attachments = attachmentItems,
-                        onAddAttachment = { attachmentSheetOpen = true },
-                        onAttachmentRetry = viewModel.attachments::retry,
-                        onAttachmentRemove = viewModel.attachments::remove,
-                        onAttachmentMove = viewModel.attachments::move,
-                        onPasteFromClipboard = pasteFromClipboard,
-                        slashSuggestions = slashSuggestions,
-                        onSlashCommandSelected = viewModel::selectSlashCommand,
-                        skillSuggestions = skillSuggestions,
-                        onSkillSelected = viewModel::selectSkill,
-                        mentionSuggestions = mentionSuggestions,
-                        onMentionSelected = viewModel::selectMentionSuggestion,
-                        pendingSchedule = pendingSchedule,
-                        onScheduleSelected = viewModel::setPendingSchedule,
-                        onClearSchedule = { viewModel.setPendingSchedule(null) },
-                        dictation = if (dictationAvailable) dictationState else null,
-                        onDictationToggle = onDictationToggle,
-                        onDictationCancel = { dictation?.cancel() },
-                        onOpenFiles = onOpenFiles,
-                        onOpenScratchlist = if (viewModel.scratchlistEnabled) onOpenScratchlist else null,
-                        onParkDraft = if (
-                            parkDraftEligible(viewModel.scratchlistEnabled, composerState.text)
-                        ) {
-                            viewModel::parkComposerDraft
-                        } else {
-                            null
-                        },
-                        scratchlistCount = scratchlistCount,
-                        onToggleScratchlist = if (viewModel.scratchlistEnabled) {
-                            { viewModel.setScratchlistMode(!composerState.routesToScratchlist) }
-                        } else {
-                            null
-                        },
-                    )
-                }
+            // A panel open over the conversation takes the composer's place on a
+            // phone (web: `max-sm:hidden`): the sheet then reaches the bottom.
+            if (!pendingOpen) {
+              // web: the composer strip is `px-3`.
+              app.hapi.companion.ui.theme.ReadingColumn(horizontal = 12.dp) {
+                  // Edge-to-edge (enforced by targetSdk 35+): the bar owns its own
+                  // system insets — nav-bar padding when the keyboard is closed,
+                  // IME padding when open (inset consumption prevents doubling).
+                  Column(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .onSizeChanged { composerStripHeight = it.height }
+                          .navigationBarsPadding()
+                          .imePadding(),
+                  ) {
+                      // A send that failed because the session was stopped and
+                      // would not resume (the notice for a stopped session
+                      // itself sits under the header, as on the web).
+                      if (!state.header.active && !state.isInitialLoading && !state.loadFailed && reopenCard.visible) {
+                          SendFailureReopenCard(card = reopenCard, onReopen = viewModel::reopenSession)
+                      }
+                      // The line above the composer carries the context meter,
+                      // the effort and the permission mode (web `StatusBar`); the
+                      // first and the last open the config sheet, which hosts
+                      // the context readout and the mode switcher.
+                      val permissionMode = displayedPermissionMode(configState.permissionMode, configState.flavor)
+                      ChatComposer(
+                          state = composerState,
+                          connected = !reconnecting,
+                          status = ComposerStatus(
+                              thinking = state.header.thinking,
+                              pendingRequests = state.header.pendingRequestsCount,
+                              pendingRequestKinds = state.header.pendingRequestKinds,
+                              backgroundTasks = state.header.backgroundTaskCount,
+                              restoring = reopenPending,
+                              contextUsage = state.contextUsage,
+                              effortLabel = effortStatusLabel(configState.flavor, configState.effort),
+                              fastMode = configState.flavor == "codex" &&
+                                  SessionConfigSections.isFastServiceTier(configState.serviceTier),
+                              permissionMode = permissionMode,
+                          ),
+                          onContextClick = { configSheetOpen = true },
+                          onPermissionClick = { configSheetOpen = true },
+                          // The toolbar's gear opens the same sheet (web `composer.settings`).
+                          onOpenSettings = { configSheetOpen = true },
+                          onTextChange = viewModel::onComposerChange,
+                          onSend = { viewModel.sendMessage() },
+                          onSendSteer = { viewModel.sendMessage(steer = true) },
+                          onAbort = viewModel::abortSession,
+                          attachments = attachmentItems,
+                          onAddAttachment = { attachmentSheetOpen = true },
+                          onAttachmentRetry = viewModel.attachments::retry,
+                          onAttachmentRemove = viewModel.attachments::remove,
+                          onAttachmentMove = viewModel.attachments::move,
+                          onPasteFromClipboard = pasteFromClipboard,
+                          slashSuggestions = slashSuggestions,
+                          onSlashCommandSelected = viewModel::selectSlashCommand,
+                          skillSuggestions = skillSuggestions,
+                          onSkillSelected = viewModel::selectSkill,
+                          mentionSuggestions = mentionSuggestions,
+                          onMentionSelected = viewModel::selectMentionSuggestion,
+                          pendingSchedule = pendingSchedule,
+                          onScheduleSelected = viewModel::setPendingSchedule,
+                          onClearSchedule = { viewModel.setPendingSchedule(null) },
+                          dictation = if (dictationAvailable) dictationState else null,
+                          onDictationToggle = onDictationToggle,
+                          onDictationCancel = { dictation?.cancel() },
+                          onOpenFiles = onOpenFiles,
+                          onOpenScratchlist = if (viewModel.scratchlistEnabled) onOpenScratchlist else null,
+                          onParkDraft = if (
+                              parkDraftEligible(viewModel.scratchlistEnabled, composerState.text)
+                          ) {
+                              viewModel::parkComposerDraft
+                          } else {
+                              null
+                          },
+                          scratchlistCount = scratchlistCount,
+                          onToggleScratchlist = if (viewModel.scratchlistEnabled) {
+                              { viewModel.setScratchlistMode(!composerState.routesToScratchlist) }
+                          } else {
+                              null
+                          },
+                      )
+                  }
+              }
             }
         },
     ) { padding ->
@@ -592,29 +621,32 @@ internal fun ChatScreen(
                     .fillMaxSize()
                     .padding(padding),
             ) {
-                // Web mounts the banner between header and thread
-                // (`SessionChat.tsx`) — metadata-driven via SSE, visible even
-                // while the transcript is still loading (#873).
-                cursorMigrationBanner?.let { CursorMigrationBanner(state = it) }
-                // Collapsed-by-default live summary; null when the session has
-                // no goal, todos, subagents or background terminals.
-                state.sessionStatus?.let { status ->
-                    SessionStatusPanel(status = status)
-                }
-                // Roster of the session's subagent team; null while the
-                // session carries no team state.
-                state.teamRoster?.let { roster ->
-                    TeamRosterPanel(roster = roster)
-                }
-                // The stopped session's notice (web `inactiveBanner`), last of
-                // the header's notices. It goes while a reopen is in flight:
-                // the status line above the composer says "restoring" instead.
-                if (!state.header.active && !reopenPending && !state.isInitialLoading && !state.loadFailed) {
-                    inactiveSessionBanner(
-                        active = false,
-                        archived = state.inactiveArchived,
-                        canResume = state.inactiveCanResume,
-                    )?.let { InactiveSessionBanner(it) }
+                // The header's notices, between the header and the thread as on
+                // the web (`SessionChat.tsx`), where its pending panel starts too.
+                Column(Modifier.onSizeChanged { noticesHeight = it.height }) {
+                    // Metadata-driven via SSE, visible even while the transcript is
+                    // still loading (#873).
+                    cursorMigrationBanner?.let { CursorMigrationBanner(state = it) }
+                    // Collapsed-by-default live summary; null when the session has
+                    // no goal, todos, subagents or background terminals.
+                    state.sessionStatus?.let { status ->
+                        SessionStatusPanel(status = status)
+                    }
+                    // Roster of the session's subagent team; null while the
+                    // session carries no team state.
+                    state.teamRoster?.let { roster ->
+                        TeamRosterPanel(roster = roster)
+                    }
+                    // The stopped session's notice (web `inactiveBanner`), last of
+                    // the header's notices. It goes while a reopen is in flight:
+                    // the status line above the composer says "restoring" instead.
+                    if (!state.header.active && !reopenPending && !state.isInitialLoading && !state.loadFailed) {
+                        inactiveSessionBanner(
+                            active = false,
+                            archived = state.inactiveArchived,
+                            canResume = state.inactiveCanResume,
+                        )?.let { InactiveSessionBanner(it) }
+                    }
                 }
                 Box(modifier = Modifier.weight(1f)) {
                     when {
@@ -651,6 +683,27 @@ internal fun ChatScreen(
                 }
             }
         }
+    }
+    // What waits behind the tab on the thread's right edge (web `PendingPanelHost`):
+    // over the thread and the composer together, from under the header's notices.
+    PendingPanelHost(
+        rows = queuedRows,
+        open = pendingOpen,
+        onOpenChange = { open ->
+            pendingOpen = open
+            if (open) outlineSheetOpen = false
+        },
+        onSteer = viewModel::steerQueuedMessage,
+        onDeliverNow = viewModel::deliverQueuedMessageNow,
+        onRetry = viewModel::retryIndeterminateMessage,
+        onEdit = viewModel::editQueuedMessage,
+        onCancel = viewModel::cancelQueuedMessage,
+        composerHeight = with(density) { composerStripHeight.toDp() },
+        modifier = Modifier.fillMaxSize().padding(top = with(density) { (headerHeight + noticesHeight).toDp() }),
+    )
+    if (pendingOpen) {
+        SnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+    }
     }
 
     if (attachmentSheetOpen) {
@@ -1225,6 +1278,8 @@ internal fun chatNoticeText(context: Context, notice: ChatNotice): String = when
     is ChatNotice.ReopenFailed -> notice.detail ?: context.getString(R.string.sessions_reopen_failed_fallback)
     is ChatNotice.CancelQueuedFailed -> notice.detail ?: context.getString(R.string.chat_notice_cancel_failed)
     is ChatNotice.SteerFailed -> notice.detail ?: context.getString(R.string.chat_notice_steer_failed)
+    ChatNotice.DeliverNowUnavailable -> context.getString(R.string.chat_notice_deliver_now_unavailable)
+    is ChatNotice.DeliverNowFailed -> notice.detail ?: context.getString(R.string.chat_notice_deliver_now_failed)
     is ChatNotice.PermissionRequestFailed -> notice.detail ?: context.getString(R.string.chat_notice_request_failed)
     is ChatNotice.ModelsLoadFailed -> notice.detail ?: context.getString(R.string.chat_notice_models_failed)
     is ChatNotice.ReadStateFailed -> notice.detail ?: context.getString(R.string.chat_notice_read_state_failed)

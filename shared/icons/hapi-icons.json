@@ -1422,28 +1422,6 @@
         }
       ]
     },
-    "queued-message-list": {
-      "$source": "components/AssistantChat/QueuedMessagesBar.tsx QueuedMessageList",
-      "viewBox": [
-        0,
-        0,
-        24,
-        24
-      ],
-      "fill": false,
-      "strokeWidth": 2,
-      "strokeLinecap": "butt",
-      "strokeLinejoin": "miter",
-      "shapes": [
-        {
-          "d": "M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z",
-          "strokeOpacity": 0.25
-        },
-        {
-          "d": "M12 2a10 10 0 0 1 10 10"
-        }
-      ]
-    },
     "share-turn": {
       "$source": "components/AssistantChat/messages/ShareTurnButton.tsx ShareIcon",
       "viewBox": [
@@ -1540,6 +1518,28 @@
           "stroke": true,
           "strokeWidth": 1.5,
           "strokeLinecap": "round"
+        }
+      ]
+    },
+    "queue-edit": {
+      "$source": "components/AssistantChat/queuedRowParts.tsx EditIcon",
+      "viewBox": [
+        0,
+        0,
+        16,
+        16
+      ],
+      "fill": false,
+      "strokeWidth": null,
+      "strokeLinecap": "butt",
+      "strokeLinejoin": "miter",
+      "shapes": [
+        {
+          "d": "M11.5 2.5a1.414 1.414 0 0 1 2 2L5 13H3v-2L11.5 2.5Z",
+          "stroke": true,
+          "strokeWidth": 1.4,
+          "strokeLinecap": "round",
+          "strokeLinejoin": "round"
         }
       ]
     },

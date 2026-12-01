@@ -318,7 +318,7 @@ fun scratchlistSendRouting(scratchlistMode: Boolean, schedulePending: Boolean): 
 
 data class ShareImportFailure(val fileId: String, val status: SharedFileStatus)
 
-/** One row of the queued-messages bar (uninvoked sends). */
+/** One row of the conversation's pending panel (an uninvoked send). */
 data class QueuedRowUi(
     val id: String,
     val localId: String?,
@@ -330,11 +330,31 @@ data class QueuedRowUi(
      * flight — Cancel/Edit act only then (web `computeCanCancel`).
      */
     val canAct: Boolean,
-    /** Steer offered: turn active, not future-scheduled, actionable. */
+    /**
+     * ⚡ offered (web `canSteerRow`): the session runs a turn that takes
+     * steering — for most flavours the CLI has to say so — the message is
+     * neither scheduled ahead nor of unknown delivery, and it can be acted on.
+     */
     val canSteer: Boolean,
+    /**
+     * ↑ offered (web `canDeliverNowRow`): no turn is being dispatched and no
+     * ⚡ can run, so the row would sit until sent by hand. A send still ahead
+     * of its time is one of the scheduled rows, which have no buttons but
+     * ✎ and ✕.
+     */
+    val canDeliverNow: Boolean = false,
     /** Native delivery outcome is unknown; show explicit retry instead of normal Steer. */
     val indeterminate: Boolean = false,
-)
+) {
+    /**
+     * Web `isScheduledForLater`: due at a time still ahead of [now]. One whose
+     * time has passed waits for the agent like any other message.
+     */
+    fun isScheduledLater(now: Long): Boolean {
+        val at = scheduledAt ?: return false
+        return at > now
+    }
+}
 
 /** Session config sheet model (M3b switching; slice C adds the breadth sections). */
 data class SessionConfigUi(
@@ -411,6 +431,10 @@ sealed interface ChatNotice {
     data class ReopenFailed(val detail: String?) : ChatNotice
     data class CancelQueuedFailed(val detail: String?) : ChatNotice
     data class SteerFailed(val detail: String?) : ChatNotice
+
+    /** "Send now" found no runner to take the row; it stays where it is (web `queuedMessages.deliverNowUnavailable`). */
+    data object DeliverNowUnavailable : ChatNotice
+    data class DeliverNowFailed(val detail: String?) : ChatNotice
     data class PermissionRequestFailed(val detail: String?) : ChatNotice
     data class ModelsLoadFailed(val detail: String?) : ChatNotice
     data class ReadStateFailed(val detail: String?) : ChatNotice
@@ -998,13 +1022,13 @@ class ChatViewModel(
         )
     }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
 
-    /** Uninvoked sends for the queued bar, ordered like the web (immediate first, then scheduled). */
+    /** Uninvoked sends for the pending panel, ordered like the web (immediate first, then scheduled). */
     @OptIn(ExperimentalCoroutinesApi::class)
     val queuedRows: StateFlow<List<QueuedRowUi>> = windowStore
         .filterNotNull()
         .flatMapLatest { store ->
             combine(store.state, queuedOpPending, sessionStateFlow()) { window, opPending, session ->
-                buildQueuedRows(window, opPending, session.thinking)
+                buildQueuedRows(window, opPending, session)
             }
         }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
@@ -2638,6 +2662,46 @@ class ChatViewModel(
         }
     }
 
+    /**
+     * Send one waiting message now, past the queue (web
+     * `useDeliverQueuedMessageNow`): the way out for a row an abort left
+     * behind, since nothing is dispatching it. Non-optimistic like
+     * [steerQueuedMessage]; an `invoked` answer reconciles a missed consume,
+     * and a runner that cannot take it is said out loud.
+     */
+    fun deliverQueuedMessageNow(messageId: String) {
+        scope.launch {
+            val store = awaitWindowStore()
+            val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
+            if (!canActOnQueuedRow(row)) return@launch
+            // A send still ahead of its time goes out by itself (hub: "scheduled").
+            val fireAt = row.wire.scheduledAt
+            if (fireAt != null && fireAt > now()) return@launch
+            if (!queuedOpPending.compareAndSet(expect = false, update = true)) return@launch
+            try {
+                val response = api.deliverQueuedMessageNow(sessionId, messageId)
+                when (response.status) {
+                    "unavailable" -> _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliverNowUnavailable))
+                    "invoked" -> {
+                        val message = response.message
+                        val invokedLocalId = message?.localId
+                        val invokedAt = message?.invokedAtOrNull
+                        if (invokedLocalId != null && invokedAt != null) {
+                            store.markConsumed(listOf(invokedLocalId), invokedAt)
+                        }
+                    }
+                    else -> Unit // "delivered": messages-consumed removes the row.
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliverNowFailed(error.message)))
+            } finally {
+                queuedOpPending.value = false
+            }
+        }
+    }
+
     private fun canActOnQueuedRow(row: WindowMessage): Boolean {
         val hasServerEcho = row.localId == null || row.id != row.localId
         return hasServerEcho && !queuedOpPending.value
@@ -2657,7 +2721,7 @@ class ChatViewModel(
     private fun buildQueuedRows(
         window: MessageWindowState,
         opPending: Boolean,
-        thinking: Boolean,
+        session: SessionLiveState,
     ): List<QueuedRowUi> {
         val queued = window.messages.filter { it.isQueuedForInvocation }
         // Web `sortQueuedMessages`: immediate first (submission order), then
@@ -2670,6 +2734,8 @@ class ChatViewModel(
             val preview = queuedPreview(row)
             val hasServerEcho = row.localId == null || row.id != row.localId
             val canAct = hasServerEcho && !opPending
+            val unsettled = row.status == MessageStatus.Indeterminate
+            val canSteer = canAct && session.canSteer && row.wire.scheduledAt == null && !unsettled
             QueuedRowUi(
                 id = row.id,
                 localId = row.localId,
@@ -2677,9 +2743,11 @@ class ChatViewModel(
                 attachmentNames = preview.attachmentNames,
                 scheduledAt = row.wire.scheduledAt,
                 canAct = canAct,
-                canSteer = canAct && thinking && row.wire.scheduledAt == null
-                    && row.status != MessageStatus.Indeterminate,
-                indeterminate = row.status == MessageStatus.Indeterminate,
+                canSteer = canSteer,
+                // Web `canDeliverNowRow`: only where ⚡ cannot run, in a
+                // session nobody else is driving (`sharedNative`).
+                canDeliverNow = canAct && !canSteer && !session.deliveryActive && !session.sharedNative && !unsettled,
+                indeterminate = unsettled,
             )
         }
     }
@@ -3304,11 +3372,38 @@ class ChatViewModel(
         currentDetail()?.metadata?.flavor
             ?: sessionStore.sessions.value.firstOrNull { it.id == sessionId }?.metadata?.flavor
 
-    private class SessionLiveState(val active: Boolean, val thinking: Boolean)
+    /**
+     * The session as its pending rows read it. [canSteer] is the web's
+     * `canSteer` for them: a turn is running, the flavour has one to steer
+     * into, and the session is not driven from a terminal alone.
+     * [sharedNative] is a session several clients may drive at once, where a
+     * send by hand could land twice.
+     */
+    private class SessionLiveState(
+        val active: Boolean,
+        val thinking: Boolean,
+        val canSteer: Boolean = false,
+        val sharedNative: Boolean = false,
+    ) {
+        /** Web `deliveryActive`: a turn is being dispatched, so nothing needs sending by hand. */
+        val deliveryActive: Boolean get() = active && thinking
+    }
+
+    /** The state from the session's detail, where the agent state and the capabilities are. */
+    private fun liveStateOf(detail: Session): SessionLiveState {
+        val metadata = detail.metadata
+        return SessionLiveState(
+            active = detail.active,
+            thinking = detail.thinking,
+            canSteer = detail.active && detail.thinking && !terminalControlled(detail) &&
+                Flavors.hasActiveSteeringTurn(metadata?.flavor, metadata, detail.thinking, detail.agentState?.steeringActive),
+            sharedNative = metadata?.capabilities?.concurrentClients == true,
+        )
+    }
 
     private fun currentSessionState(): SessionLiveState {
         val detail = currentDetail()
-        if (detail != null) return SessionLiveState(detail.active, detail.thinking)
+        if (detail != null) return liveStateOf(detail)
         val summary = sessionStore.sessions.value.firstOrNull { it.id == sessionId }
         return SessionLiveState(summary?.active ?: false, summary?.thinking ?: false)
     }
@@ -3317,10 +3412,14 @@ class ChatViewModel(
         sessionStore.sessionDetail(sessionId),
         summaryFlow(),
     ) { detail, summary ->
-        SessionLiveState(
-            active = detail?.active ?: summary?.active ?: false,
-            thinking = detail?.thinking ?: summary?.thinking ?: false,
-        )
+        if (detail != null) {
+            liveStateOf(detail)
+        } else {
+            SessionLiveState(
+                active = summary?.active ?: false,
+                thinking = summary?.thinking ?: false,
+            )
+        }
     }
 
     private fun summaryFlow() = sessionStore.sessions

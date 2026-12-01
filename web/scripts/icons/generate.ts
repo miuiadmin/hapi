@@ -6,7 +6,6 @@
 //   shared/icons/hapi-icons.json                       every icon, tool-readable
 //   android/.../ui/components/HapiIcons.kt             the same as Compose vectors
 // `bun run gen:icons --check` only compares them with what is on disk.
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -78,12 +77,6 @@ export interface IconSource {
      * in source order; an entry picks one.
      */
     branch?: number
-    /**
-     * The last commit at which the web had [file], for an icon of a surface
-     * the web has since redrawn or removed and a client still draws: the
-     * source is read from git at that commit (`git show <until>:web/src/<file>`).
-     */
-    until?: string
 }
 
 const SHARED = 'components/icons.tsx'
@@ -159,15 +152,12 @@ export const ICONS: readonly IconSource[] = [
     { id: 'attachment-remove', file: 'components/AssistantChat/AttachmentItem.tsx', component: 'RemoveIcon' },
     { id: 'attachment-error', file: 'components/AssistantChat/AttachmentItem.tsx', component: 'ErrorIcon' },
     { id: 'attachment-drag', file: 'components/AssistantChat/AttachmentItem.tsx', component: 'DragHandleIcon' },
-    // The queue bar's list mark. The web took the bar out in fcb837d7 (what
-    // waits went behind a tab on the conversation's right edge); Android still
-    // draws the bar, so the glyph is read from the last commit that had it.
-    { id: 'queued-message-list', file: 'components/AssistantChat/QueuedMessagesBar.tsx', component: 'QueuedMessageList', until: '68b2f371' },
     // The row under a message.
     { id: 'share-turn', file: 'components/AssistantChat/messages/ShareTurnButton.tsx', component: 'ShareIcon' },
     { id: 'queue-clock', file: 'components/AssistantChat/queuedRowParts.tsx', component: 'ClockIcon' },
     { id: 'queue-steer', file: 'components/AssistantChat/queuedRowParts.tsx', component: 'SteerIcon' },
     { id: 'queue-cross', file: 'components/AssistantChat/queuedRowParts.tsx', component: 'CrossIcon' },
+    { id: 'queue-edit', file: 'components/AssistantChat/queuedRowParts.tsx', component: 'EditIcon' },
     // The session list's actions.
     { id: 'pin', file: 'components/SessionActionMenu.tsx', component: 'PinIcon', fill: false },
     { id: 'pin-filled', file: 'components/SessionActionMenu.tsx', component: 'PinIcon', fill: true },
@@ -565,10 +555,7 @@ export function readIcon(source: IconSource, files = new Map<string, ts.SourceFi
     const path = join(webDir(), 'src', source.file)
     let parsed = files.get(path)
     if (!parsed) {
-        // An icon the web no longer draws is read where it last did.
-        const text = source.until
-            ? execFileSync('git', ['show', `${source.until}:web/src/${source.file}`], { cwd: resolve(webDir(), '..'), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
-            : readFileSync(path, 'utf8')
+        const text = readFileSync(path, 'utf8')
         parsed = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
         files.set(path, parsed)
     }

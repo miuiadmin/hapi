@@ -11,6 +11,7 @@ import app.hapi.protocol.wire.AgyModelsResponse
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.MessageContextResponse
 import app.hapi.protocol.wire.RetryIndeterminateMessageResponse
+import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
 import app.hapi.protocol.wire.CursorChatStoreStatus
 import app.hapi.protocol.wire.CodexArchiveSessionRequest
 import app.hapi.protocol.wire.CodexArchiveSessionResponse
@@ -423,6 +424,10 @@ class HapiApi internal constructor(
     /** `POST /api/sessions/:id/messages/:messageId/steer`. */
     override suspend fun steerMessage(sessionId: String, messageId: String): SteerQueuedMessageResponse =
         request("POST", url("api", "sessions", sessionId, "messages", messageId, "steer").build(), EMPTY_JSON)
+
+    /** `POST /api/sessions/:id/messages/:messageId/deliver-now` — the row's "send now". */
+    override suspend fun deliverQueuedMessageNow(sessionId: String, messageId: String): DeliverQueuedMessageNowResponse =
+        request("POST", url("api", "sessions", sessionId, "messages", messageId, "deliver-now").build(), EMPTY_JSON)
 
     /** `POST /api/sessions/:id/messages/queued-state` — resync optimistic sends after reconnect. */
     override suspend fun getQueuedState(sessionId: String, localIds: List<String>): QueuedStateResponse =

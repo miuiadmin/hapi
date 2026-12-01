@@ -16,6 +16,12 @@ import kotlinx.serialization.json.JsonNull
 @Serializable
 data class AgentState(
     val controlledByUser: Boolean? = null,
+    /**
+     * The CLI reports a turn running that a queued message can be delivered
+     * into right away (`catalog.Flavors.hasActiveSteeringTurn`); absent when
+     * it says nothing.
+     */
+    val steeringActive: Boolean? = null,
     /** `'local' | 'remote' | 'pty'` — mode the session was started in. */
     val startingMode: String? = null,
     /** Pending requests keyed by request id (the `:rid` in the approve/deny routes). */

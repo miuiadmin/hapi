@@ -253,6 +253,19 @@ data class SteerQueuedMessageResponse(
 )
 
 /**
+ * `POST /api/sessions/:id/messages/:messageId/deliver-now`
+ * (`DeliverQueuedMessageNowResponseSchema` — discriminated on [status]):
+ * `'delivered'`, `'busy'`, `'unavailable'` and `'scheduled'` → [localId];
+ * `'invoked'` → [message]; `'not-found'` → neither.
+ */
+@Serializable
+data class DeliverQueuedMessageNowResponse(
+    val status: String,
+    val localId: String? = null,
+    val message: DecryptedMessage? = null,
+)
+
+/**
  * `POST /api/sessions/:id/messages/queued-state` — resyncs optimistic sends
  * after reconnect (`QueuedStateResponse`, `shared/src/apiTypes.ts`).
  */

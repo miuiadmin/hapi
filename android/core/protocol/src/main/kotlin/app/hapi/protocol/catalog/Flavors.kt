@@ -1,5 +1,7 @@
 package app.hapi.protocol.catalog
 
+import app.hapi.protocol.wire.SessionMetadata
+
 /**
  * Agent flavor catalog — port of `shared/src/modes.ts` (`AGENT_FLAVORS`) and
  * `shared/src/flavors.ts` (capabilities/labels). Wire models keep flavor as a
@@ -118,4 +120,38 @@ object Flavors {
     fun isCodexFamily(flavor: String?): Boolean =
         flavor == "codex" || flavor == "gemini" || flavor == "grok"
             || flavor == "kimi" || flavor == "copilot" || flavor == "opencode"
+
+    // Steering (`SteeringCapability` per flavor). Which flavours can steer at
+    // all is the table's business; whether a turn is running for them to
+    // steer into is the session's.
+
+    /** Flavours that steer on their ACP sessions only (`supportsSession`). */
+    private const val AGY = "agy"
+    private const val CURSOR = "cursor"
+
+    /** Pi steers while it thinks; every other steerable flavour goes by the agent state's `steeringActive`. */
+    private const val STEERING_ON_THINKING = "pi"
+    private val STEERING_ON_AGENT_STATE = setOf(AGY, "claude", "codex", CURSOR, "opencode")
+
+    /**
+     * `isSteeringSupportedForSession`: whether the flavour steers at all, and
+     * — for Aggy and Cursor — only on ACP sessions. A legacy stream-json
+     * Cursor session cannot, nor one known by its id alone.
+     */
+    fun supportsSteering(flavor: String?, metadata: SessionMetadata?): Boolean = when (flavor) {
+        AGY -> metadata?.agyProtocol == "acp"
+        // As the web reads it, an absent field and an empty one are alike.
+        CURSOR -> metadata?.cursorSessionProtocol != "stream-json" &&
+            (!metadata?.cursorSessionProtocol.isNullOrEmpty() || metadata?.cursorSessionId.isNullOrEmpty())
+        else -> flavor in STEERING_ON_AGENT_STATE || flavor == STEERING_ON_THINKING
+    }
+
+    /**
+     * `hasActiveSteeringTurn`: the provider reports a turn that takes
+     * steering. It does not follow that the session is active, or will accept one.
+     */
+    fun hasActiveSteeringTurn(flavor: String?, metadata: SessionMetadata?, thinking: Boolean, steeringActive: Boolean?): Boolean {
+        if (!supportsSteering(flavor, metadata)) return false
+        return if (flavor == STEERING_ON_THINKING) thinking else steeringActive == true
+    }
 }
