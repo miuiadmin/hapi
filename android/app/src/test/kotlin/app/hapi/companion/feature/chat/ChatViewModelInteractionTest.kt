@@ -39,6 +39,9 @@ import app.hapi.protocol.wire.AgentStateRequest
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
+import app.hapi.protocol.wire.ForceStopOutcome
+import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.ForceStopResponse
 import app.hapi.protocol.wire.MessageContextResponse
 import app.hapi.protocol.chat.NormalizedMessage
 import app.hapi.protocol.chat.normalizeDecryptedMessage
@@ -269,8 +272,27 @@ private class RecordingChatApi : ChatSessionApi {
         return deliverNowResult
     }
 
+    /** Each abort, in order; held while [abortGate] is set, and failing with [abortFailure] when set. */
+    val abortCalls = MutableStateFlow<List<String>>(emptyList())
+    var abortGate: CompletableDeferred<Unit>? = null
+    var abortFailure: Exception? = null
     override suspend fun abortSession(sessionId: String) {
         configCalls.value = configCalls.value + "abort:$sessionId"
+        abortCalls.value = abortCalls.value + sessionId
+        abortGate?.await()
+        abortFailure?.let { throw it }
+    }
+
+    /** Each force-stop with the `kill` it asked with; held while [forceStopGate] is set, failing with [forceStopFailure] when set. */
+    val forceStopCalls = MutableStateFlow<List<Pair<String, Boolean>>>(emptyList())
+    var forceStopGate: CompletableDeferred<Unit>? = null
+    var forceStopFailure: Exception? = null
+    var forceStopResult: ForceStopResponse? = null
+    override suspend fun forceStopSession(sessionId: String, request: ForceStopRequest): ForceStopResponse {
+        forceStopCalls.value = forceStopCalls.value + (sessionId to request.kill)
+        forceStopGate?.await()
+        forceStopFailure?.let { throw it }
+        return forceStopResult ?: error("no scripted force-stop answer")
     }
 
     override suspend fun clearConversation(sessionId: String): ResumeSessionResponse = error("Unexpected clear")
@@ -2548,6 +2570,417 @@ class ChatViewModelInteractionTest {
         harness.viewModel.start()
         harness.viewModel.abortSession()
         harness.api.configCalls.first { "abort:$IX_SESSION" in it }
+    }
+
+    // ------------------------------------------------------------- the stop --
+    // The web's `useStopSession.test.tsx`, case by case.
+
+    /** Lets what is due now land, without moving time: a stop keeps a five-second timer pending. */
+    private fun TestScope.settle() = testScheduler.runCurrent()
+
+    /** Lets time pass, with what it sets off. */
+    private fun TestScope.pass(ms: Long) {
+        testScheduler.advanceTimeBy(ms)
+        testScheduler.runCurrent()
+    }
+
+    private fun ChatViewModel.phase(): StopPhase? = stopProgress.value.phase
+
+    /** A session whose agent is working, its conversation started. */
+    private suspend fun TestScope.workingSession(): InteractionHarness {
+        val harness = InteractionHarness(this, detail(thinking = true))
+        harness.viewModel.start()
+        // Its Stop button is live: the hub's word on the turn has reached the screen.
+        harness.viewModel.composer.first { it.canSteer }
+        settle()
+        return harness
+    }
+
+    /** Leaves two sends with the agent, which does not take them. */
+    private suspend fun TestScope.leaveTwoRows(harness: InteractionHarness) {
+        harness.window().ingestSseMessages(listOf(waitingRow("p-1", "lp-1", "first"), waitingRow("p-2", "lp-2", "second")))
+        harness.viewModel.waiting.first { it.inPanel.map { row -> row.id } == listOf("p-1", "p-2") }
+    }
+
+    @Test
+    fun `the notice of a stop is up at once, before the hub answers, and Stop again does nothing`() = runTest {
+        val harness = workingSession()
+        assertNull(harness.viewModel.stopNotice.value)
+
+        val answer = CompletableDeferred<Unit>()
+        harness.api.abortGate = answer
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopPhase.STOPPING, harness.viewModel.phase())
+        assertEquals(StopNoticeFacts(StopPhase.STOPPING, parkedCount = 0, pausedTasks = 0), harness.viewModel.stopNotice.value)
+        assertTrue(harness.viewModel.composer.value.aborting)
+        harness.viewModel.abortSession()
+        assertEquals(1, harness.api.abortCalls.value.size)
+
+        // The hub took the abort: what it holds for the session is read again.
+        // That alone does not make the session stopped.
+        answer.complete(Unit)
+        settle()
+        assertEquals(1, harness.sessionStore.calls.value.count { it == "scheduleRefresh" })
+        assertEquals(StopPhase.STOPPING, harness.viewModel.phase())
+        assertTrue(harness.api.forceStopCalls.value.isEmpty())
+    }
+
+    @Test
+    fun `a session is stopped when the hub says its turn is over, and the notice goes by itself`() = runTest {
+        val harness = workingSession()
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopNoticeFacts(StopPhase.STOPPING, 0, 0), harness.viewModel.stopNotice.value)
+
+        harness.sessionStore.setDetail(detail(thinking = false))
+        settle()
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+        assertFalse(harness.viewModel.composer.value.aborting)
+        assertTrue(harness.viewModel.stopProgress.value.parkedAtOnce)
+        assertEquals(StopNoticeFacts(StopPhase.STOPPED, 0, 0), harness.viewModel.stopNotice.value)
+        assertTrue(harness.api.forceStopCalls.value.isEmpty())
+
+        // Up for two seconds, and no more; the stop itself is still the last one.
+        pass(1_999)
+        assertNotNull(harness.viewModel.stopNotice.value)
+        pass(1)
+        assertNull(harness.viewModel.stopNotice.value)
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+    }
+
+    @Test
+    fun `five seconds on, an agent still running is made to stop`() = runTest {
+        val harness = workingSession()
+        val answer = CompletableDeferred<Unit>()
+        harness.api.forceStopGate = answer
+        harness.viewModel.abortSession()
+        settle()
+        pass(STOP_FORCE_AFTER_MS - 1)
+        assertEquals(StopPhase.STOPPING, harness.viewModel.phase())
+        pass(1)
+        assertEquals(StopPhase.FORCING, harness.viewModel.phase())
+        assertEquals(StopNoticeFacts(StopPhase.FORCING, 0, 0), harness.viewModel.stopNotice.value)
+        assertEquals(listOf(IX_SESSION to true), harness.api.forceStopCalls.value)
+        settle()
+        assertTrue(harness.viewModel.composer.value.aborting)
+
+        harness.api.forceStopResult = ForceStopResponse(outcome = ForceStopOutcome.KILLED, pausedTasks = 2)
+        answer.complete(Unit)
+        settle()
+        assertEquals(StopPhase.FORCED, harness.viewModel.phase())
+        assertEquals(StopNoticeFacts(StopPhase.FORCED, 0, 2), harness.viewModel.stopNotice.value)
+        // Eight seconds.
+        pass(7_999)
+        assertNotNull(harness.viewModel.stopNotice.value)
+        pass(1)
+        assertNull(harness.viewModel.stopNotice.value)
+    }
+
+    @Test
+    fun `the process is ended only on the word that the session can be resumed`() = runTest {
+        // A session whose path is not known could not be picked up again.
+        val harness = InteractionHarness(
+            this, detail(thinking = true).copy(metadata = SessionMetadata(path = "", host = "devbox", flavor = "claude")),
+        )
+        harness.api.forceStopResult = ForceStopResponse(outcome = ForceStopOutcome.DETACHED)
+        harness.viewModel.start()
+        // The screen knows the session could not be resumed, and its Stop button is live.
+        harness.viewModel.uiState.first { !it.canEndProcess }
+        harness.viewModel.composer.first { it.canSteer }
+        settle()
+        harness.viewModel.abortSession()
+        settle()
+        pass(STOP_FORCE_AFTER_MS)
+        assertEquals(listOf(IX_SESSION to false), harness.api.forceStopCalls.value)
+        assertEquals(StopPhase.DETACHED, harness.viewModel.phase())
+    }
+
+    private suspend fun TestScope.nothingTookTheAbort(code: String): InteractionHarness {
+        val harness = workingSession()
+        harness.api.abortFailure = ApiError(status = 503, code = code)
+        harness.api.forceStopResult = ForceStopResponse(outcome = ForceStopOutcome.KILLED)
+        harness.viewModel.abortSession()
+        settle()
+        return harness
+    }
+
+    @Test
+    fun `an abort with no CLI to take it has the hub end the process at once, without the five seconds`() = runTest {
+        val harness = nothingTookTheAbort("rpc_target_missing")
+        assertEquals(StopPhase.FORCED, harness.viewModel.phase())
+        assertEquals(1, harness.api.forceStopCalls.value.size)
+    }
+
+    @Test
+    fun `an abort a wedged CLI did not answer has the hub end the process at once`() = runTest {
+        val harness = nothingTookTheAbort("engine_unresponsive")
+        assertEquals(StopPhase.FORCED, harness.viewModel.phase())
+        assertEquals(1, harness.api.forceStopCalls.value.size)
+    }
+
+    @Test
+    fun `a session the hub already calls inactive is stopped`() = runTest {
+        val harness = workingSession()
+        harness.api.abortFailure = ApiError(status = 409, code = "session_inactive")
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+        pass(STOP_FORCE_AFTER_MS)
+        assertTrue(harness.api.forceStopCalls.value.isEmpty())
+    }
+
+    @Test
+    fun `the notice's force ends the process now, once however many times it is pressed`() = runTest {
+        val harness = workingSession()
+        // With no stop on, there is nothing to force.
+        harness.viewModel.forceStopSession()
+        settle()
+        assertNull(harness.viewModel.stopNotice.value)
+        assertTrue(harness.api.forceStopCalls.value.isEmpty())
+
+        harness.api.forceStopGate = CompletableDeferred()
+        harness.viewModel.abortSession()
+        settle()
+        harness.viewModel.forceStopSession()
+        assertEquals(StopPhase.FORCING, harness.viewModel.phase())
+        settle()
+        assertEquals(1, harness.api.forceStopCalls.value.size)
+        harness.viewModel.forceStopSession()
+        settle()
+        assertEquals(1, harness.api.forceStopCalls.value.size)
+    }
+
+    /** A forced stop the hub answers with [outcome]: shown as [phase], counting what is parked and offering to send it. */
+    private suspend fun TestScope.assertShownAs(outcome: ForceStopOutcome, phase: StopPhase) {
+        val harness = workingSession()
+        harness.api.abortFailure = ApiError(status = 503, code = "rpc_target_missing")
+        harness.api.forceStopResult = ForceStopResponse(outcome = outcome)
+        leaveTwoRows(harness)
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(phase, harness.viewModel.phase(), outcome.name)
+
+        // The session does not run any more: nothing is on its way for the two rows, which are parked at once.
+        harness.sessionStore.setDetail(detail(active = false, thinking = false))
+        settle()
+        val notice = harness.viewModel.stopNotice.first { it?.parkedCount == 2 } ?: error("the notice does not count the rows")
+        assertEquals(phase, notice.phase)
+        assertNull(stopNoticeLingerMs(notice), "it stays until they are sent or it is closed")
+        assertTrue(harness.viewModel.stopProgress.value.parkedAtOnce)
+    }
+
+    @Test fun `the hub's already-idle is shown as stopped, with what is parked`() = runTest { assertShownAs(ForceStopOutcome.ALREADY_IDLE, StopPhase.STOPPED) }
+    @Test fun `the hub's aborted is shown as stopped, with what is parked`() = runTest { assertShownAs(ForceStopOutcome.ABORTED, StopPhase.STOPPED) }
+    @Test fun `the hub's killed is shown as stopped for good, with what is parked`() = runTest { assertShownAs(ForceStopOutcome.KILLED, StopPhase.FORCED) }
+    @Test fun `the hub's detached is shown as marked stopped here, with what is parked`() = runTest { assertShownAs(ForceStopOutcome.DETACHED, StopPhase.DETACHED) }
+
+    @Test
+    fun `the notice's send sends what is parked and closes the notice`() = runTest {
+        val harness = workingSession()
+        leaveTwoRows(harness)
+        harness.viewModel.abortSession()
+        settle()
+        harness.sessionStore.setDetail(detail(thinking = false))
+        settle()
+        harness.viewModel.stopNotice.first { it?.parkedCount == 2 }
+        assertTrue(harness.viewModel.stopNotice.value != null)
+
+        harness.viewModel.sendParked()
+        settle()
+        assertNull(harness.viewModel.stopNotice.value)
+        assertEquals(listOf("p-1", "p-2"), harness.api.deliverNowCalls.value)
+        // The stop itself is still the last one.
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+    }
+
+    @Test
+    fun `in a session that is offline the notice's send resumes the session`() = runTest {
+        val harness = workingSession()
+        harness.viewModel.abortSession()
+        settle()
+        harness.sessionStore.setDetail(detail(active = false, thinking = false))
+        settle()
+        harness.window().ingestSseMessages(listOf(waitingRow("p-1", "lp-1", "first"), waitingRow("p-2", "lp-2", "second")))
+        harness.viewModel.stopNotice.first { it?.parkedCount == 2 }
+
+        harness.viewModel.sendParked()
+        harness.sessionStore.calls.first { calls -> calls.any { it == "reopen:$IX_SESSION" } }
+        settle()
+        assertEquals(1, harness.sessionStore.calls.value.count { it.startsWith("reopen") })
+        assertTrue(harness.api.deliverNowCalls.value.isEmpty())
+        assertNull(harness.viewModel.stopNotice.value)
+    }
+
+    @Test
+    fun `a row a stop left waiting is parked at once`() = runTest {
+        val harness = workingSession()
+        leaveTwoRows(harness)
+        assertTrue(harness.viewModel.waiting.value.inPanel.none { it.parked })
+
+        harness.viewModel.abortSession()
+        settle()
+        harness.sessionStore.setDetail(detail(thinking = false))
+        // No moment and a half: the agent is free and did not take them because the session was stopped.
+        val model = harness.viewModel.waiting.first { it.inPanel.all { row -> row.parked } && it.inThread?.row?.parked == true }
+        assertEquals(listOf("p-1"), model.inThread?.let { listOf(it.row.id) })
+    }
+
+    @Test
+    fun `a stop the hub could not make is said, and can be asked for again`() = runTest {
+        val harness = workingSession()
+        harness.api.abortFailure = ApiError(status = 503, code = "rpc_target_missing")
+        harness.api.forceStopFailure = RuntimeException("hub gone")
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopPhase.FAILED, harness.viewModel.phase())
+        assertFalse(harness.viewModel.composer.value.aborting)
+        assertEquals(StopNoticeFacts(StopPhase.FAILED, 0, 0), harness.viewModel.stopNotice.value)
+        assertFalse(harness.viewModel.stopProgress.value.parkedAtOnce)
+
+        // Retry: the same ask, the abort having had its chance.
+        harness.api.forceStopFailure = null
+        harness.api.forceStopResult = ForceStopResponse(outcome = ForceStopOutcome.ABORTED)
+        harness.viewModel.forceStopSession()
+        assertEquals(StopPhase.FORCING, harness.viewModel.phase())
+        settle()
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+        assertEquals(2, harness.api.forceStopCalls.value.size)
+        assertEquals(1, harness.api.abortCalls.value.size)
+    }
+
+    @Test
+    fun `a hub that does not answer in time is a failed stop`() = runTest {
+        val harness = workingSession()
+        harness.api.forceStopGate = CompletableDeferred()
+        harness.viewModel.abortSession()
+        settle()
+        pass(STOP_FORCE_AFTER_MS)
+        pass(FORCE_STOP_DEADLINE_MS - 1)
+        assertEquals(StopPhase.FORCING, harness.viewModel.phase())
+        pass(1)
+        assertEquals(StopPhase.FAILED, harness.viewModel.phase())
+    }
+
+    @Test
+    fun `a session that stopped after all is not left as one that could not be stopped`() = runTest {
+        val harness = workingSession()
+        harness.api.abortFailure = ApiError(status = 503, code = "rpc_target_missing")
+        harness.api.forceStopFailure = RuntimeException("hub gone")
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopPhase.FAILED, harness.viewModel.phase())
+        harness.sessionStore.setDetail(detail(thinking = false))
+        settle()
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+    }
+
+    @Test
+    fun `a stop that could only be marked here keeps its notice when the turn comes back, and stops parking rows`() = runTest {
+        val harness = workingSession()
+        harness.api.abortFailure = ApiError(status = 503, code = "rpc_target_missing")
+        harness.api.forceStopResult = ForceStopResponse(outcome = ForceStopOutcome.DETACHED)
+        leaveTwoRows(harness)
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopPhase.DETACHED, harness.viewModel.phase())
+        // The machine answered with the turn still on, and the hub showed the session stopped for a moment.
+        harness.sessionStore.setDetail(detail(thinking = false))
+        settle()
+        harness.viewModel.stopNotice.first { it?.parkedCount == 2 }
+        assertTrue(harness.viewModel.stopProgress.value.parkedAtOnce)
+
+        harness.sessionStore.setDetail(detail(thinking = true))
+        settle()
+        assertEquals(StopPhase.DETACHED, harness.viewModel.phase())
+        assertFalse(harness.viewModel.stopProgress.value.parkedAtOnce)
+        assertFalse(harness.viewModel.composer.value.aborting)
+        assertEquals(StopNoticeFacts(StopPhase.DETACHED, 0, 0), harness.viewModel.stopNotice.value)
+
+        // The user tries again: a new stop, and its notice.
+        harness.api.abortFailure = null
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopPhase.STOPPING, harness.viewModel.phase())
+        assertEquals(StopNoticeFacts(StopPhase.STOPPING, 0, 0), harness.viewModel.stopNotice.value)
+    }
+
+    @Test
+    fun `the notice of a stopped session is over once the agent works again`() = runTest {
+        val harness = workingSession()
+        harness.viewModel.abortSession()
+        settle()
+        harness.sessionStore.setDetail(detail(thinking = false))
+        settle()
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+        assertNotNull(harness.viewModel.stopNotice.value)
+
+        harness.sessionStore.setDetail(detail(thinking = true))
+        settle()
+        assertNull(harness.viewModel.phase())
+        assertFalse(harness.viewModel.stopProgress.value.parkedAtOnce)
+        assertNull(harness.viewModel.stopNotice.value)
+    }
+
+    @Test
+    fun `a notice closed stays closed for the rest of that stop, and the next stop is a new notice`() = runTest {
+        val harness = workingSession()
+        harness.viewModel.abortSession()
+        settle()
+        harness.sessionStore.setDetail(detail(thinking = false))
+        settle()
+        assertNotNull(harness.viewModel.stopNotice.value)
+
+        // Closed by the user; what is parked changes — it stays closed.
+        harness.viewModel.dismissStopNotice()
+        settle()
+        assertNull(harness.viewModel.stopNotice.value)
+        harness.window().ingestSseMessages(listOf(waitingRow("p-1", "lp-1", "first")))
+        harness.viewModel.stopNotice.first { it == null }
+        harness.viewModel.waiting.first { it.inThread?.row?.parked == true }
+        assertNull(harness.viewModel.stopNotice.value)
+        assertEquals(StopPhase.STOPPED, harness.viewModel.phase())
+
+        harness.sessionStore.setDetail(detail(thinking = true))
+        settle()
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopNoticeFacts(StopPhase.STOPPING, 0, 0), harness.viewModel.stopNotice.value)
+    }
+
+    @Test
+    fun `a notice closed while the stop is under way is said again if the stop fails`() = runTest {
+        val harness = workingSession()
+        harness.api.abortFailure = ApiError(status = 503, code = "rpc_target_missing")
+        harness.api.forceStopGate = CompletableDeferred()
+        harness.viewModel.abortSession()
+        settle()
+        harness.viewModel.dismissStopNotice()
+        settle()
+        assertNull(harness.viewModel.stopNotice.value)
+        assertEquals(StopPhase.FORCING, harness.viewModel.phase())
+
+        harness.api.forceStopFailure = RuntimeException("hub gone")
+        pass(FORCE_STOP_DEADLINE_MS)
+        assertEquals(StopPhase.FAILED, harness.viewModel.phase())
+        assertEquals(StopNoticeFacts(StopPhase.FAILED, 0, 0), harness.viewModel.stopNotice.value)
+    }
+
+    @Test
+    fun `a stop leaves no snackbar of its own`() = runTest {
+        val harness = InteractionHarness(this, detail(thinking = true))
+        harness.api.abortFailure = ApiError(status = 503, code = "rpc_target_missing")
+        harness.api.forceStopFailure = RuntimeException("hub gone")
+        val notices = mutableListOf<ChatNotice>()
+        val collector = backgroundScope.launch { harness.viewModel.events.collect { if (it is ChatEvent.Notice) notices += it.notice } }
+        harness.viewModel.start()
+        harness.viewModel.composer.first { it.canSteer }
+        settle()
+        harness.viewModel.abortSession()
+        settle()
+        assertEquals(StopPhase.FAILED, harness.viewModel.phase())
+        assertTrue(notices.isEmpty(), "$notices")
+        collector.cancel()
     }
 
     // -------------------------------------------------------- session ops --

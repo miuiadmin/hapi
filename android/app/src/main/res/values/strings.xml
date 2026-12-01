@@ -519,7 +519,6 @@
     <string name="chat_notice_scratchlist_rehydrate_failed">Couldn’t re-add some attachments to the composer</string>
     <string name="chat_notice_attachments_uploading">Attachments are still uploading — wait, or retry/remove the failed ones</string>
     <string name="chat_notice_resume_failed">Session is inactive and could not be resumed</string>
-    <string name="chat_notice_abort_failed">Failed to abort</string>
     <string name="chat_notice_rename_failed">Failed to rename session</string>
     <string name="chat_notice_delete_failed">Failed to delete session</string>
     <string name="chat_notice_cancel_failed">Failed to cancel queued message</string>
@@ -601,6 +600,21 @@
     <string name="send_action_retry">Retry</string>
     <string name="send_action_cancel_sending">Cancel sending</string>
     <string name="send_action_dismiss_failed">Remove this message</string>
+    <!-- The notice of a stop (web `stopNotice.*`), over the top of the conversation at each stage of the stop. -->
+    <string name="stop_notice_stopping">Stopping</string>
+    <string name="stop_notice_stopping_body">It usually stops within a second. If it has not stopped in 5 seconds, it is stopped for good.</string>
+    <string name="stop_notice_force">Force stop</string>
+    <string name="stop_notice_forcing">Stopping for good</string>
+    <string name="stop_notice_stopped">Stopped</string>
+    <string name="stop_notice_stopped_parked">%1$d in the queue not sent yet.</string>
+    <string name="stop_notice_send">Send</string>
+    <string name="stop_notice_forced">Stopped for good</string>
+    <string name="stop_notice_forced_body">The session process has been ended. Your next message picks the conversation back up.</string>
+    <string name="stop_notice_forced_tasks">%1$d scheduled tasks were paused; they can be resumed under Tasks.</string>
+    <string name="stop_notice_detached">Marked as stopped here</string>
+    <string name="stop_notice_detached_body">The agent\'s machine cannot be reached right now. It will be stopped again once it is back.</string>
+    <string name="stop_notice_failed">Could not stop</string>
+    <string name="stop_notice_retry">Retry</string>
     <string name="pending_action_edit">Edit message</string>
     <string name="pending_action_cancel">Cancel message</string>
     <string name="pending_action_retry">Retry uncertain delivery</string>

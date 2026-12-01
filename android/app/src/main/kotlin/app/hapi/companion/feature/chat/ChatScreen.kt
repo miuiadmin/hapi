@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -192,6 +193,9 @@ internal fun ChatScreen(
     // Read once, for the thread and the pending panel alike (web `useWaitingPlacement`): they never disagree about a row.
     val waiting by viewModel.waiting.collectAsState()
     val queuedRows = waiting.inPanel
+    // The notice of a stop, over the top of everything (web `ToastContainer`):
+    // what it says is made here, from where the stop stands.
+    val stopFacts by viewModel.stopNotice.collectAsState()
     val reopenCard by viewModel.reopenCard.collectAsState()
     val reopenPending by viewModel.reopenPending.collectAsState()
     val configState by viewModel.config.collectAsState()
@@ -717,6 +721,24 @@ internal fun ChatScreen(
     )
     if (pendingOpen) {
         SnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+    }
+    // Over everything, as the web's notices are (`fixed … z-50`): under the
+    // status bar's inset and 16px, centred, 12px from the sides at most as wide as 384.
+    stopFacts?.let { facts ->
+        StopNotice(
+            view = stopNoticeFor(
+                facts,
+                // Retry is the same ask: the abort had its chance.
+                StopNoticeActions(force = viewModel::forceStopSession, retry = viewModel::forceStopSession, send = viewModel::sendParked),
+                context,
+            ),
+            onDismiss = viewModel::dismissStopNotice,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 16.dp)
+                .padding(horizontal = 12.dp),
+        )
     }
     }
 
@@ -1286,7 +1308,6 @@ internal fun chatNoticeText(context: Context, notice: ChatNotice): String = when
     ChatNotice.QueuedAlreadyDelivered -> context.getString(R.string.chat_notice_already_delivered)
     ChatNotice.PermissionAlreadyHandled -> context.getString(R.string.chat_notice_request_already_handled)
     ChatNotice.DeleteConflictActive -> context.getString(R.string.sessions_error_delete_active)
-    is ChatNotice.AbortFailed -> notice.detail ?: context.getString(R.string.chat_notice_abort_failed)
     is ChatNotice.RenameFailed -> notice.detail ?: context.getString(R.string.chat_notice_rename_failed)
     is ChatNotice.DeleteFailed -> notice.detail ?: context.getString(R.string.chat_notice_delete_failed)
     is ChatNotice.ReopenFailed -> notice.detail ?: context.getString(R.string.sessions_reopen_failed_fallback)

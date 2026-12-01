@@ -28,6 +28,9 @@ import app.hapi.protocol.wire.RetryIndeterminateMessageResponse
 import app.hapi.protocol.wire.SendMessageRequest
 import app.hapi.protocol.wire.SteerQueuedMessageResponse
 import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
+import app.hapi.protocol.wire.ForceStopOutcome
+import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.ForceStopResponse
 import app.hapi.protocol.wire.Machine
 import app.hapi.protocol.wire.MachineMetadata
 import app.hapi.protocol.wire.MessagesPage
@@ -198,6 +201,8 @@ internal open class FakeMessagesApi : ChatSessionApi {
     override suspend fun deliverQueuedMessageNow(sessionId: String, messageId: String): DeliverQueuedMessageNowResponse =
         DeliverQueuedMessageNowResponse(status = "delivered", localId = messageId)
     override suspend fun abortSession(sessionId: String) {}
+    override suspend fun forceStopSession(sessionId: String, request: ForceStopRequest): ForceStopResponse =
+        ForceStopResponse(outcome = ForceStopOutcome.KILLED)
     override suspend fun clearConversation(sessionId: String): ResumeSessionResponse = error("Unexpected clear")
     override suspend fun implementCodexPlan(sessionId: String, planId: String) = error("Unexpected plan implementation")
     override suspend fun getFeatures(): app.hapi.protocol.wire.FeaturesResponse =

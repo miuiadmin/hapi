@@ -82,6 +82,7 @@ import app.hapi.protocol.window.OlderLoadOutcome
 import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.ForceStopRequest
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.AttachmentMetadata
 import app.hapi.protocol.wire.AcpCatalogModelSummary
@@ -249,6 +250,12 @@ data class ChatUiState(
      */
     val inactiveArchived: Boolean = false,
     /**
+     * The conversation could be picked up again were its process ended now
+     * (web `canEndProcess`): only then may a stop end it — the session is
+     * offline until its next message, and that message resumes it.
+     */
+    val canEndProcess: Boolean = true,
+    /**
      * Conversation-history action availability shared by every message row
      * (fork current / fork at message / rewind). Default = off — inspection
      * hosts and pre-detail states render no actions.
@@ -298,6 +305,8 @@ data class ComposerUiState(
      */
     val routesToScratchlist: Boolean = false,
     val isImportingShare: Boolean = false,
+    /** A stop is under way (web `isAborting`): the Stop button spins and does nothing. */
+    val aborting: Boolean = false,
     /**
      * Where the caret rests after a VM-driven text change (mention insert,
      * draft prefill, send-clear) — consumed by the composer when it adopts
@@ -449,7 +458,6 @@ sealed interface ChatNotice {
     /** `DELETE` answered 409 — the session is still active (archive first). */
     data object DeleteConflictActive : ChatNotice
 
-    data class AbortFailed(val detail: String?) : ChatNotice
     data class RenameFailed(val detail: String?) : ChatNotice
     data class DeleteFailed(val detail: String?) : ChatNotice
     data class ReopenFailed(val detail: String?) : ChatNotice
@@ -1025,6 +1033,22 @@ class ChatViewModel(
         scratchlistMode.value = enabled
     }
 
+    /**
+     * The stop of this session and what is becoming of it (web `useStopSession`;
+     * [StopFlow]). The Stop button starts it; the notice over the
+     * conversation's top says where it stands.
+     */
+    private val stopFlow = StopFlow(
+        scope = uiScope,
+        sessionId = sessionId,
+        abort = { api.abortSession(it) },
+        forceStop = { id, kill -> api.forceStopSession(id, ForceStopRequest(kill)) },
+        // Read when due: the pipeline's last word on the session.
+        canKill = { uiState.value.canEndProcess },
+        // The hub took the abort: what it holds for the session is read again.
+        onAborted = { sessionStore.scheduleRefresh() },
+    )
+
     /** Composer bar state (text is VM-owned so drafts and edit-prefill flow through it). */
     val composer: StateFlow<ComposerUiState> = combine(
         composerDraft,
@@ -1033,6 +1057,7 @@ class ChatViewModel(
         composerFocusRequest,
         scratchlistMode,
         importingShare,
+        stopFlow.progress,
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         ComposerUiState(
@@ -1042,6 +1067,7 @@ class ChatViewModel(
             focusRequest = values[3] as Long,
             routesToScratchlist = scratchlistSendRouting(values[4] as Boolean, schedulePending = false),
             isImportingShare = values[5] as Boolean,
+            aborting = (values[6] as StopProgress).busy,
             caretPosition = (values[0] as ComposerDraft).selectionEnd,
         )
     }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
@@ -1107,6 +1133,52 @@ class ChatViewModel(
             }
         }
     }
+
+    // ------------------------------------------------------------- the stop --
+
+    /**
+     * The turn the Stop button is for is still on (web `running`): the hub's
+     * word on the session, or a child agent still at work among its blocks.
+     */
+    private val turnIsOn = combine(sessionStateFlow(), uiState) { session, state ->
+        session.thinking || hasAbortableAgentRun(state.blocks)
+    }.stateIn(uiScope, SharingStarted.Eagerly, false)
+
+    /** How many waiting rows are parked: sent, and the agent has not taken them (web `parked.rows`). */
+    private fun parkedCount(model: WaitingModel): Int =
+        (model.inPanel + listOfNotNull(model.inThread?.row)).count { it.parked }
+
+    /** Where the stop stands, whether or not its notice is up. */
+    internal val stopProgress: StateFlow<StopProgress> = stopFlow.progress
+
+    /** The notice of the stop that is up, for the screen to put into words ([stopNoticeFor]); null when none is. */
+    internal val stopNotice: StateFlow<StopNoticeFacts?> = combine(stopFlow.progress, waiting) { progress, model ->
+        progress.notice(parkedCount(model))
+    }.stateIn(uiScope, SharingStarted.Eagerly, null)
+
+    init {
+        // What the hub says of the session is what the notice goes by.
+        uiScope.launch { turnIsOn.collect { stopFlow.running.value = it } }
+        uiScope.launch {
+            // A notice that asks nothing stays its time and is closed (the web toast's own
+            // timer), and the time starts again whenever the notice is replaced.
+            var timer: Job? = null
+            stopNotice.collect { facts ->
+                timer?.cancel()
+                val linger = facts?.let(::stopNoticeLingerMs) ?: return@collect
+                timer = launch { delay(linger); stopFlow.dismiss() }
+            }
+        }
+        uiScope.launch {
+            // The session's last stop left rows waiting, or it did not: from then on they are
+            // parked at once (web `noteStopped`).
+            stopFlow.progress.map { it.parkedAtOnce }.distinctUntilChanged().collect { leftWaiting ->
+                parked.noteStopped(leftWaiting)
+                parkedTick.value++
+            }
+        }
+    }
+
     /**
      * Send-failure reopen card above the composer: visible only while the last
      * send failed inactive and the session is still inactive (web
@@ -2361,17 +2433,25 @@ class ChatViewModel(
         return accepted
     }
 
-    /** `POST /abort` — confirm-free stop of the active turn. */
-    fun abortSession() {
-        scope.launch {
-            try {
-                api.abortSession(sessionId)
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.AbortFailed(error.message)))
-            }
-        }
+    /**
+     * The Stop button (web `handleAbort` → `stop.stop()`): the stop is its
+     * own to run ([StopFlow]) — the notice is up at once, and what follows
+     * the stop is not the button's to await. Does nothing while a stop is
+     * under way.
+     */
+    fun abortSession() = stopFlow.stop()
+
+    /** The notice's "Force stop" — and its "Retry" once the hub could not: the hub is asked to end the session's process now. */
+    fun forceStopSession() = stopFlow.force()
+
+    /** A touch on the notice, or its time up: it is closed. The stop itself goes on. */
+    fun dismissStopNotice() = stopFlow.dismiss()
+
+    /** The notice's "Send": sends what is parked, and closes the notice. */
+    fun sendParked() {
+        stopFlow.dismiss()
+        // The sender says why itself if it could not (a resume is the session's, and it has its own notice).
+        scope.launch { sendParkedRows() }
     }
 
     // ---------------------------------------------------------- session ops --
@@ -2809,30 +2889,73 @@ class ChatViewModel(
             val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
             if (!canActOnQueuedRow(row)) return@launch
             // A send still ahead of its time goes out by itself (hub: "scheduled").
-            val fireAt = row.wire.scheduledAt
-            if (fireAt != null && fireAt > now()) return@launch
+            if (isStillAheadOfItsTime(row)) return@launch
             if (!queuedOpPending.compareAndSet(expect = false, update = true)) return@launch
             try {
-                val response = api.deliverQueuedMessageNow(sessionId, messageId)
-                when (response.status) {
-                    "unavailable" -> _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliverNowUnavailable))
-                    "invoked" -> {
-                        val message = response.message
-                        val invokedLocalId = message?.localId
-                        val invokedAt = message?.invokedAtOrNull
-                        if (invokedLocalId != null && invokedAt != null) {
-                            store.markConsumed(listOf(invokedLocalId), invokedAt)
-                        }
-                    }
-                    else -> Unit // "delivered": messages-consumed removes the row.
-                }
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliverNowFailed(error.message)))
+                deliverQueuedRow(store, row)
             } finally {
                 queuedOpPending.value = false
             }
+        }
+    }
+
+    /**
+     * "Send now" for each parked row, one after the other in the order they
+     * are drawn (web `deliverRows`): what the stop's notice offers for what a
+     * stop left in the queue. A session that is offline is resumed instead:
+     * the hub replays its queue to the agent once it is back.
+     */
+    private suspend fun sendParkedRows() {
+        val rows = (listOfNotNull(waiting.value.inThread?.row) + waiting.value.inPanel).filter { it.parked }
+        if (rows.isEmpty()) return
+        if (!currentSessionState().active) {
+            reopenSession()
+            return
+        }
+        if (!queuedOpPending.compareAndSet(expect = false, update = true)) return
+        try {
+            val store = awaitWindowStore()
+            // One that could not be sent ends it, as on the web: the rows stay as they are.
+            for (parked in rows) {
+                val row = store.state.value.messages.firstOrNull { it.id == parked.id } ?: continue
+                if (!deliverQueuedRow(store, row)) break
+            }
+        } finally {
+            queuedOpPending.value = false
+        }
+    }
+
+    /** A send still ahead of its time goes out by itself (hub: "scheduled"). */
+    private fun isStillAheadOfItsTime(row: WindowMessage): Boolean {
+        val fireAt = row.wire.scheduledAt
+        return fireAt != null && fireAt > now()
+    }
+
+    /**
+     * One "send now", the queue's operation already held ([queuedOpPending]).
+     * Says why itself if it could not, and then answers false.
+     */
+    private suspend fun deliverQueuedRow(store: MessageWindowStore, row: WindowMessage): Boolean {
+        return try {
+            val response = api.deliverQueuedMessageNow(sessionId, row.id)
+            when (response.status) {
+                "unavailable" -> _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliverNowUnavailable))
+                "invoked" -> {
+                    val message = response.message
+                    val invokedLocalId = message?.localId
+                    val invokedAt = message?.invokedAtOrNull
+                    if (invokedLocalId != null && invokedAt != null) {
+                        store.markConsumed(listOf(invokedLocalId), invokedAt)
+                    }
+                }
+                else -> Unit // "delivered": messages-consumed removes the row.
+            }
+            true
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliverNowFailed(error.message)))
+            false
         }
     }
 
@@ -2880,7 +3003,8 @@ class ChatViewModel(
             // Web `canBeParked`.
             val canBeParked = hasServerEcho && !unsettled && !failed
             val key = row.localId ?: row.id
-            val isParked = parked?.isParked(key, canBeParked) == true
+            // With the agent working nothing is parked (web `judgeParked` keeps no waiting rows then).
+            val isParked = parked?.isParked(key, canBeParked) == true && !session.thinking
             // A parked row of an offline session is sent by resuming the session, which is the session's to do.
             val resumeToSend = isParked && !session.active
             QueuedRowUi(
@@ -3877,6 +4001,7 @@ class ChatViewModel(
             requiresLatestReset = window.requiresLatestReset,
             inactiveCanResume = buildInactiveCanResume(inputs, visibleMessages.size),
             inactiveArchived = inputs.detail?.metadata?.lifecycleState == "archived",
+            canEndProcess = buildCanEndProcess(inputs, visibleMessages.size),
             historyGate = buildHistoryGate(inputs, visibleBlocks),
             sessionStatus = sessionStatus,
             teamRoster = teamRoster,
@@ -3898,6 +4023,17 @@ class ChatViewModel(
     private fun buildInactiveCanResume(inputs: PipelineInputs, messageCount: Int): Boolean {
         val detail = inputs.detail ?: return true
         if (detail.active) return true
+        return buildCanEndProcess(inputs, messageCount)
+    }
+
+    /**
+     * Web `canEndProcess` — `inactiveSessionCanResume({ ...session, active:
+     * false }, …)`: whether the conversation could be picked up again were its
+     * process ended now, whatever the session's state. Only then may a stop
+     * end it.
+     */
+    private fun buildCanEndProcess(inputs: PipelineInputs, messageCount: Int): Boolean {
+        val detail = inputs.detail ?: return true
         return inactiveSessionCanResume(
             active = false,
             metadata = detail.metadata,

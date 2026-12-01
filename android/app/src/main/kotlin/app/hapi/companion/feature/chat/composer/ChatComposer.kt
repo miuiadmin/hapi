@@ -1,6 +1,11 @@
 package app.hapi.companion.feature.chat.composer
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -53,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -553,16 +559,21 @@ fun ChatComposer(
                                     )
                                     // web: the abort button is always in the row and dimmed
                                     // unless a turn is running (`abortDisabled = … ||
-                                    // !threadIsRunning`); the primary block stays a send.
+                                    // !threadIsRunning`); the primary block stays a send. While
+                                    // a stop is under way its ring turns and it does nothing (web
+                                    // `isAborting`).
                                     ComposerToolButton(
                                         iconRes = 0,
-                                        // web `AbortIcon`: a ring with a filled square, 18px.
-                                        icon = HapiIcons.Abort,
+                                        // web `AbortIcon`: a ring with a filled square, 18px — a turning ring
+                                        // with a quarter of it darker while the stop is under way.
+                                        icon = if (state.aborting) HapiIcons.AbortSpinner else HapiIcons.Abort,
                                         contentDescription = stringResource(R.string.chat_composer_abort),
                                         onClick = onAbort,
-                                        enabled = state.canSteer && !state.isSending && !state.isImportingShare,
+                                        enabled = state.canSteer && !state.isSending && !state.isImportingShare &&
+                                            !state.aborting,
                                         touchHeight = 40.dp,
                                         tag = "composer-abort",
+                                        spinning = state.aborting,
                                     )
                                 }
                                 if (dictation != null) {
@@ -812,8 +823,17 @@ private fun ComposerToolButton(
     container: Color? = null,
     touchHeight: Dp = slotSize,
     tag: String? = null,
+    /** The icon turns while it is waited on (web `animate-spin`). */
+    spinning: Boolean = false,
 ) {
     val base = tint ?: MaterialTheme.hapiTokens.fg.copy(alpha = 0.60f)
+    // Tailwind's `animate-spin`: one turn a second, in a straight line.
+    val turn by rememberInfiniteTransition(label = "composer-tool-spin").animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
+        label = "composer-tool-spin-turn",
+    )
     // A target taller than its circle hangs the circle from its top edge, the
     // way the web's row leaves its spare 8px below the buttons.
     val anchor = if (touchHeight > slotSize) Alignment.TopCenter else Alignment.Center
@@ -838,12 +858,12 @@ private fun ComposerToolButton(
                     if (!enabled) disabled()
                 },
         ) {
-            val glyph = if (icon != null) {
-                Icon(imageVector = icon, contentDescription = null, tint = base, modifier = Modifier.size(iconSize))
+            val glyphModifier = Modifier.size(iconSize).then(if (spinning) Modifier.rotate(turn) else Modifier)
+            if (icon != null) {
+                Icon(imageVector = icon, contentDescription = null, tint = base, modifier = glyphModifier)
             } else {
-                Icon(painter = painterResource(iconRes), contentDescription = null, tint = base, modifier = Modifier.size(iconSize))
+                Icon(painter = painterResource(iconRes), contentDescription = null, tint = base, modifier = glyphModifier)
             }
-            glyph
         }
     }
 }

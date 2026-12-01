@@ -1,5 +1,6 @@
 package app.hapi.protocol.wire
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
@@ -264,6 +265,36 @@ data class DeliverQueuedMessageNowResponse(
     val localId: String? = null,
     val message: DecryptedMessage? = null,
 )
+
+/**
+ * `POST /api/sessions/:id/force-stop` (`ForceStopResponseSchema`): what the
+ * hub answers to a stop for a session that an abort did not stop or cannot
+ * reach. [outcome] says which way it went; [pausedTasks] is how many of the
+ * session's scheduled tasks were paused because their prompt was still
+ * waiting.
+ */
+@Serializable
+data class ForceStopResponse(
+    val ok: Boolean = true,
+    val outcome: ForceStopOutcome,
+    val pausedTasks: Int = 0,
+)
+
+/**
+ * The way a forced stop went, as the hub reports it.
+ *
+ * - [ALREADY_IDLE]: the session was not running.
+ * - [ABORTED]: one more Abort did it; the process is still there.
+ * - [KILLED]: the Runner ended the process.
+ * - [DETACHED]: the hub could not end it, and only marked the session stopped.
+ */
+@Serializable
+enum class ForceStopOutcome {
+    @SerialName("already-idle") ALREADY_IDLE,
+    @SerialName("aborted") ABORTED,
+    @SerialName("killed") KILLED,
+    @SerialName("detached") DETACHED,
+}
 
 /**
  * `POST /api/sessions/:id/messages/queued-state` — resyncs optimistic sends

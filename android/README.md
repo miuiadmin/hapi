@@ -838,6 +838,39 @@ A **send that failed** stays in the thread as a message with that line in red:
 and ✕, which drops the row (`ChatViewModel.editFailedMessage` /
 `dropFailedMessage`).
 
+### Stopping a session
+
+The Stop button starts a stop of its own, and a notice over the top of the
+conversation says what is becoming of it (web `useStopSession.ts`,
+`StopNotice.tsx`, `Toast.tsx`; `feature/chat/StopFlow.kt`, `StopNotice.kt`).
+
+- The notice is up at once, before anything is asked of the hub: "Stopping",
+  what a stop usually takes, and **Force stop**. The composer's Stop button
+  turns meanwhile and does nothing.
+- The session is stopped when the hub reports its turn as over, whatever became
+  of the abort request. An abort nothing could take (no CLI socket in the
+  session, or one that did not answer) has the hub end the process at once; so
+  does an agent still running five seconds on, or **Force stop**. The hub's
+  word for it (`POST /api/sessions/:id/force-stop`, asked with `kill` only for
+  a session that could be picked up again) is shown as: `already-idle` /
+  `aborted` → "Stopped"; `killed` → "Stopped for good" — the session is offline
+  until its next message, with how many scheduled tasks were paused;
+  `detached` → "Marked as stopped here" — the hub could only mark it. No answer
+  in 35 seconds, or an error, is "Could not stop" with **Retry**.
+- Rows a stop left in the queue are parked at once (web `noteStopped`), and the
+  notice counts them with a **Send** that sends them all — or resumes a session
+  that is offline — and then stays until they are sent or it is closed. Without
+  rows it goes by itself: 2 seconds after "Stopped", 8 after the other two. A
+  touch anywhere on the notice closes it; it is put back only if the stop
+  fails. The notice of a stopped session is over once the agent works again.
+- The card is the web's toast: under the status bar's inset and 16px, centred,
+  as wide as the screen less its 12px margins and at most 384px; a 1px border,
+  12px of padding, a 14/20 semibold title, a 12/16 body in the hint's colour,
+  the word to press at the top right and a literal "x". The word's own box is
+  24px high as on the web; what takes a finger is the notice's whole height
+  beside the words. The shadow is Tailwind's `shadow-lg`, drawn with
+  `softShadow`.
+
 ### The edges of the window
 
 The app is edge-to-edge (`enableEdgeToEdge()` in `MainActivity`): its pages

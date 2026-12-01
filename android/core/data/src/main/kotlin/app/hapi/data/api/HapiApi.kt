@@ -12,6 +12,8 @@ import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.MessageContextResponse
 import app.hapi.protocol.wire.RetryIndeterminateMessageResponse
 import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
+import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.ForceStopResponse
 import app.hapi.protocol.wire.CursorChatStoreStatus
 import app.hapi.protocol.wire.CodexArchiveSessionRequest
 import app.hapi.protocol.wire.CodexArchiveSessionResponse
@@ -454,6 +456,10 @@ class HapiApi internal constructor(
     override suspend fun abortSession(sessionId: String) {
         request<Unit>("POST", url("api", "sessions", sessionId, "abort").build(), EMPTY_JSON)
     }
+
+    /** `POST /api/sessions/:id/force-stop` — says which way the stop went. */
+    override suspend fun forceStopSession(sessionId: String, request: ForceStopRequest): ForceStopResponse =
+        this.request("POST", url("api", "sessions", sessionId, "force-stop").build(), request.toJsonBody())
 
     /** `POST /api/sessions/:id/switch` — hand a terminal-controlled session to remote control. */
     suspend fun switchSession(sessionId: String) {

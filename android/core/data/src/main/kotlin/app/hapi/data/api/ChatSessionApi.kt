@@ -4,6 +4,8 @@ import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CursorChatStoreStatus
 import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
+import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.ForceStopResponse
 import app.hapi.protocol.wire.RetryIndeterminateMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.CursorModelsResponse
@@ -80,6 +82,14 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi {
 
     /** `POST /api/sessions/:id/abort` — active sessions only, confirm-free. */
     suspend fun abortSession(sessionId: String)
+
+    /**
+     * `POST /api/sessions/:id/force-stop` — a stop for a session that an abort
+     * did not stop or cannot reach (it need not be online). [request]'s `kill`
+     * is the caller's word that the session can be resumed once its process is
+     * gone, so the Runner may end it. Answers with which way the stop went.
+     */
+    suspend fun forceStopSession(sessionId: String, request: ForceStopRequest): ForceStopResponse
 
     /** `GET /api/features` — hub feature discovery (input translation availability). */
     suspend fun getFeatures(): FeaturesResponse

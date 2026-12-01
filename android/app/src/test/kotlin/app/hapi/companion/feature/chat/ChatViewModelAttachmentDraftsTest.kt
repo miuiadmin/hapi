@@ -37,6 +37,9 @@ import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SlashCommandsResponse
 import app.hapi.protocol.wire.SteerQueuedMessageResponse
 import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
+import app.hapi.protocol.wire.ForceStopOutcome
+import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.ForceStopResponse
 import app.hapi.protocol.wire.SyncEvent
 import app.hapi.protocol.wire.UploadFileResponse
 import app.hapi.protocol.wire.ZcodeModelsResponse
@@ -118,6 +121,8 @@ private class LeanApi : ChatSessionApi {
         DeliverQueuedMessageNowResponse(status = "delivered")
 
     override suspend fun abortSession(sessionId: String) = Unit
+    override suspend fun forceStopSession(sessionId: String, request: ForceStopRequest): ForceStopResponse =
+        ForceStopResponse(outcome = ForceStopOutcome.KILLED)
 
     override suspend fun clearConversation(sessionId: String): ResumeSessionResponse = error("unused")
 

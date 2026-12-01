@@ -57,6 +57,15 @@ data class QueuedStateRequest(
 )
 
 /**
+ * `POST /api/sessions/:id/force-stop`. [kill] is the caller's word that the
+ * session can be resumed once its process is gone, so the Runner may end it.
+ */
+@Serializable
+data class ForceStopRequest(
+    val kill: Boolean,
+)
+
+/**
  * `POST /api/sessions/:id/permissions/:requestId/approve`
  * (`hub/src/web/routes/permissions.ts`).
  *
