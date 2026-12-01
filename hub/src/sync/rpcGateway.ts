@@ -262,8 +262,9 @@ export class RpcGateway {
         assertPermissionResponseAccepted(response, requestId)
     }
 
-    async abortSession(sessionId: string): Promise<void> {
-        await this.sessionRpc(sessionId, RPC_METHODS.Abort, { reason: 'User aborted via Telegram Bot' })
+    /** `timeoutMs` bounds the wait for the CLI's acknowledgement; the default is the one every caller used before the parameter existed. */
+    async abortSession(sessionId: string, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS): Promise<void> {
+        await this.sessionRpc(sessionId, RPC_METHODS.Abort, { reason: 'User aborted via Telegram Bot' }, timeoutMs)
     }
 
     async switchSession(sessionId: string, to: 'remote' | 'local'): Promise<void> {

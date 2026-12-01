@@ -103,8 +103,13 @@ function nextPrompt(task: StoredSessionTask): string | undefined {
 
 export class SessionTaskRunner {
     private readonly inFlight = new Set<string>()
-    /** Tasks the engine is working on itself (a pause taking its prompt back): the tick leaves them alone. */
-    private readonly held = new Set<string>()
+    /**
+     * Tasks the engine is working on itself (a pause taking its prompt back,
+     * a stop holding the tasks of a session that is offline): the tick leaves
+     * them alone. Holds are counted: two holders on one task do not release
+     * each other.
+     */
+    private readonly held = new Map<string, number>()
     private readonly retryAt = new Map<string, number>()
     /** Wake attempts so far, per pending prompt localId. */
     private readonly pendingWakeAttempts = new Map<string, number>()
@@ -122,11 +127,14 @@ export class SessionTaskRunner {
      * await, and the engine holds before it awaits).
      */
     hold(taskId: string): void {
-        this.held.add(taskId)
+        this.held.set(taskId, (this.held.get(taskId) ?? 0) + 1)
     }
 
     release(taskId: string): void {
-        this.held.delete(taskId)
+        const holders = this.held.get(taskId)
+        if (holders === undefined) return
+        if (holders <= 1) this.held.delete(taskId)
+        else this.held.set(taskId, holders - 1)
     }
 
     /** Look at every task that needs attention now. Safe to call on every tick. */
