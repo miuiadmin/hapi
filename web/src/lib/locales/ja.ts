@@ -1117,7 +1117,8 @@ export default {
   'queuedMessages.cancelSending': '送信をキャンセル',
   'queuedMessages.dismissFailed': 'このメッセージを削除',
   'queuedMessages.cancelled': '送信をキャンセルしました',
-  'queuedMessages.cancelPending': 'キャンセルしました。サーバーにはまだ届いていないため、後でもう一度確認します',
+  'queuedMessages.cancelPending': 'サーバーにはまだこのメッセージが届いていません。キャンセルできたかどうか、後でもう一度確認します',
+  'queuedMessages.cancelNotReached': 'キャンセルをサーバーに届けられませんでした。もう一度試します',
   'queuedMessages.cancelFailed': 'キャンセルできませんでした。メッセージは残っています',
   'queuedMessages.cancelUnconfirmed': 'キャンセルを確認できませんでした。会話を確認してください',
   'queuedMessages.edit': 'このメッセージを編集',
@@ -1131,6 +1132,9 @@ export default {
   'pendingPanel.scheduled': '予約送信',
   'pendingPanel.waiting': '送信待ち',
   'pendingPanel.attention': '確認が必要なタスクがあります',
+  'queuedMessages.editKeptAsUnsent': '入力欄に下書きがあるため、このメッセージは未送信のまま残しました。そこから編集できます。',
+  'queuedMessages.editNotReachedKept': 'サーバーに接続できず、キャンセルはまだ確認されていません。このメッセージは未送信として残しました。',
+  'queuedMessages.editAwaitingCancel': '未送信 — 元のメッセージのキャンセルが確認されるまで再送信できません',
 
   // スクラッチリスト（セッションごとのワークベンチ、issue #11）
   'scratchlist.title': 'スクラッチリスト',
@@ -1211,6 +1215,8 @@ export default {
   // 送信ブロック
   'send.blocked.title': 'メッセージを送信できません',
   'send.blocked.noConnection': 'サーバーに接続されていません',
+  'send.blocked.outboxFull': 'このタブには未送信のメッセージが多すぎます。先にいくつか再送か削除してください。このメッセージは送信されていません。',
+  'send.blocked.outboxFullKept': 'このタブには未送信のメッセージが多すぎます。先にいくつか再送か削除してください。このメッセージは入力欄に残っています。',
   'resume.failed.title': '再開に失敗しました',
   'toast.ready.title': '入力待ちです',
   'toast.ready.body': '{agent} が {session} で待機中です',

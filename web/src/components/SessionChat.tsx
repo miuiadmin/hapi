@@ -758,6 +758,10 @@ type SessionChatProps = {
     onSuppressSendErrorRestore?: (id: number) => void
     /** The composer could not take a failed send's text back (it holds a draft): keep the message as a failed row. */
     onSendErrorNotRestored?: (sendError: ComposerSendError) => void
+    /** The composer holds the text of a failed send that was handed back to it: the sender need not carry it any more. */
+    onSendErrorRestored?: (sendError: ComposerSendError) => void
+    /** The composer refused a send before it left, since the page carries as many unsent sends as it keeps: to say why. */
+    onSendBlocked?: (reason: 'outbox-full') => void
     initialOutlineOpen?: boolean
     onInitialOutlineConsumed?: () => void
     initialTargetMessageId?: string
@@ -3085,6 +3089,8 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                         onClearSendError={handleClearSendError}
                         onSuppressSendErrorRestore={props.onSuppressSendErrorRestore}
                         onSendErrorNotRestored={props.onSendErrorNotRestored}
+                        onSendErrorRestored={props.onSendErrorRestored}
+                        onSendRefused={props.onSendBlocked}
                         pendingSendIntentRef={pendingSendIntentRef}
                         />
                     </div>

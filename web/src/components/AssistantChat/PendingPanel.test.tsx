@@ -199,7 +199,7 @@ describe('the messages waiting for the agent', () => {
         const view = await mount({ waiting: [waiting('typed during the turn', 'l-a', 3)], agentBusy: true, open: true })
         await screen.findByRole('dialog', { name: 'Pending' })
         fireEvent.click(within(panelRows()[0]!).getByRole('button', { name: 'Cancel message' }))
-        await waitFor(() => expect(view.api.cancelMessage).toHaveBeenCalledWith(sid, 'server-l-a'))
+        await waitFor(() => expect(view.api.cancelMessage).toHaveBeenCalledWith(sid, 'server-l-a', {}))
         // Gone from the panel, and with it the panel: nothing else waits there.
         await waitFor(() => expect(panel()).toBeNull())
         expect(tab()).toBeNull()
@@ -414,7 +414,7 @@ describe('the pending panel', () => {
         expect(within(panelRows()[0]!).getByText(/^Scheduled for /)).toBeTruthy()
         // Edit takes the text back to the composer, once the hub has dropped the message.
         fireEvent.click(within(panelRows()[0]!).getByRole('button', { name: 'Edit message' }))
-        await waitFor(() => expect(view.api.cancelMessage).toHaveBeenCalledWith(sid, 'server-l-sooner'))
+        await waitFor(() => expect(view.api.cancelMessage).toHaveBeenCalledWith(sid, 'server-l-sooner', {}))
         await waitFor(() => expect(mocks.setText).toHaveBeenCalledWith('sooner one'))
         // Gone from the panel; the other one is left.
         await waitFor(() => expect(panelRows()).toHaveLength(1))

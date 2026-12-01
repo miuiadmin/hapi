@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { SendMessageInput } from '@/hooks/mutations/useSendMessage'
 import {
+    SEND_OUTBOX_CAPACITY,
     failedSends,
     forgetSend,
     listSends,
+    markSendAttempted,
     markSendFailed,
+    outboxIsFull,
+    putSendBehindTheLine,
     reloadSendOutboxForTests,
     rememberSend,
     resetSendOutbox,
@@ -48,6 +52,35 @@ describe('send outbox', () => {
         expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0]])
     })
 
+    it('keeps every send: full, it says so, and the oldest is not let go to make room', () => {
+        expect(outboxIsFull()).toBe(false)
+        for (let at = 0; at < SEND_OUTBOX_CAPACITY; at++) rememberSend(input(`local-${at}`))
+        expect(outboxIsFull()).toBe(true)
+        // One more is not this store's to refuse (the sender is asked first); but nor is it carried by dropping the oldest.
+        rememberSend(input('one-more'))
+        expect(listSends('session-1')).toHaveLength(SEND_OUTBOX_CAPACITY + 1)
+        expect(listSends('session-1')[0]?.input.localId).toBe('local-0')
+        forgetSend('session-1', 'local-0')
+        expect(outboxIsFull()).toBe(true)
+        forgetSend('session-1', 'local-1')
+        expect(outboxIsFull()).toBe(false)
+    })
+
+    it('notes when a send\'s request left the page, and keeps that across a reload', () => {
+        rememberSend(input('local-a'))
+        expect(listSends('session-1')[0]?.attemptedAt).toBeUndefined()
+        const now = Date.now()
+        markSendAttempted('session-1', 'local-a')
+        const attemptedAt = listSends('session-1')[0]?.attemptedAt
+        // Noted at the time of the call: the same moment, to within what a loaded machine may take.
+        expect(Math.abs(attemptedAt! - now)).toBeLessThan(1_000)
+        reloadSendOutboxForTests()
+        expect(listSends('session-1')[0]?.attemptedAt).toBe(attemptedAt)
+        // A send it does not have is nothing to note.
+        markSendAttempted('session-1', 'local-x')
+        expect(listSends('session-1')).toHaveLength(1)
+    })
+
     it('is per session, and survives a reload', () => {
         rememberSend(input('local-a', 'session-1'))
         rememberSend(input('local-a', 'session-2'))
@@ -65,15 +98,39 @@ describe('send outbox', () => {
         expect(listSends('session-1')).toHaveLength(1)
     })
 
-    it('says where each send sits in the line to go out, and puts one said again — a retry — at the end', () => {
+    it('says where each send sits in the line to go out, and a send said again keeps its place in it', () => {
         rememberSend(input('local-a'))
         rememberSend(input('local-b'))
         expect([...sendOrderRank('session-1')]).toEqual([['local-a', 0], ['local-b', 1]])
-        // Said again: one entry still, now behind the other. That is where it will be posted from.
+        // Said again: one entry still, where it was. That is where it will be posted from.
         rememberSend(input('local-a'))
-        expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0], ['local-a', 1]])
+        expect([...sendOrderRank('session-1')]).toEqual([['local-a', 0], ['local-b', 1]])
         forgetSend('session-1', 'local-b')
         expect([...sendOrderRank('session-1')]).toEqual([['local-a', 0]])
+    })
+
+    it('puts a retry typed here behind the line, as the pipeline posts it, and keeps what its entry carries', () => {
+        rememberSend(input('local-a'))
+        markSendAttempted('session-1', 'local-a')
+        markSendFailed('session-1', 'local-a', 'HTTP 502 Bad Gateway')
+        rememberSend(input('local-b'))
+        // Still a failed one: behind everything, not on its way.
+        expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0]])
+        // Retried by the user: behind the other, where the pipeline posts it, and said again there.
+        putSendBehindTheLine('session-1', 'local-a')
+        rememberSend(input('local-a'))
+        expect(listSends('session-1').map((send) => send.input.localId)).toEqual(['local-b', 'local-a'])
+        expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0], ['local-a', 1]])
+        // What it carried is kept: a page that comes after a reload asks the hub about it first.
+        expect(listSends('session-1')[1]?.attemptedAt).toBeTypeOf('number')
+        // A send typed after the retry waits behind it.
+        rememberSend(input('local-c'))
+        expect([...sendOrderRank('session-1')]).toEqual([['local-b', 0], ['local-a', 1], ['local-c', 2]])
+        // Another session's send is not moved, nor one that is not here.
+        rememberSend(input('local-d', 'session-2'))
+        putSendBehindTheLine('session-2', 'local-a')
+        putSendBehindTheLine('session-1', 'local-none')
+        expect(listSends('session-1').map((send) => send.input.localId)).toEqual(['local-b', 'local-a', 'local-c'])
     })
 
     it('names the sends that failed and have not been said again since', () => {

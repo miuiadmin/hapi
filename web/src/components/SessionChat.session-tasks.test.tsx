@@ -252,7 +252,7 @@ describe('session tasks in the chat', () => {
         fireEvent.click(await screen.findByRole('button', { name: /^Pending: 2/ }))
         const panel = await screen.findByRole('dialog', { name: 'Pending' })
         fireEvent.click(within(panel).getByRole('button', { name: 'Edit message' }))
-        await waitFor(() => expect(api.cancelMessage).toHaveBeenCalledWith('ses-1', 'u2'))
+        await waitFor(() => expect(api.cancelMessage).toHaveBeenCalledWith('ses-1', 'u2', {}))
         // The text is in the composer now: the user is done with the panel, which closes on its own.
         // The task it still holds stays behind the tab.
         await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Pending' })).toBeNull())

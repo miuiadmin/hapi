@@ -20,18 +20,33 @@ import type { SendMessageInput } from '@/hooks/mutations/useSendMessage'
  *
  * A page mounted for the session finds what is still here and deals with it (see
  * `recoverSends` in useSendMessage): what was on its way goes out again under its own local id,
- * which the hub takes as the same message; what had failed comes back as a failed row.
+ * which the hub takes as the same message — unless its request had left this page before, when the
+ * hub is asked first what became of it; what had failed comes back as a failed row.
  *
- * Kept for the tab, as the message window is: a reload finds it, another tab does not.
+ * Kept for the tab, as the message window is: a reload finds it, another tab does not. At most
+ * SEND_OUTBOX_CAPACITY are kept. One more is not carried by dropping the oldest — that may be a
+ * message the user has no other copy of: a send is refused before it leaves the composer instead
+ * (see useSendMessage), which keeps it.
  */
 const STORAGE_KEY = 'hapi:send-outbox:v1'
-/** What one page can leave behind; the oldest beyond that are dropped. */
-const MAX_SENDS = 50
+/** How many sends one page keeps here at most. */
+export const SEND_OUTBOX_CAPACITY = 50
 
 export type OutboxedSend = {
     input: SendMessageInput
     /** Why the request failed, once it did; null while the send is on its way. */
     failed: string | null
+    /**
+     * When its request left this page, once it did: what became of that request is then not this
+     * page's to know, and a page that comes after a reload asks the hub before sending it again.
+     */
+    attemptedAt?: number
+    /**
+     * This is a copy kept for an edit of a send stopped on the wire, made under a new id since the hub
+     * was told of a cancel for the old one. The old id: the message whose text this carries. Should that
+     * message turn out to have gone out after all, the copy goes (useSendMessage's dropKeptCopiesOf).
+     */
+    keptFrom?: string
 }
 
 let cache: OutboxedSend[] | null = null
@@ -66,6 +81,8 @@ function load(): OutboxedSend[] {
     return cache
 }
 
+const listeners = new Set<() => void>()
+
 function write(entries: OutboxedSend[]): void {
     cache = entries
     version += 1
@@ -74,13 +91,78 @@ function write(entries: OutboxedSend[]): void {
     } catch {
         // Full or blocked storage: the entry works for this page only.
     }
+    for (const listener of [...listeners]) listener()
 }
 
-/** A send left the composer: it is the hub's once its request is answered, and this page's until then. */
-export function rememberSend(input: SendMessageInput): void {
-    const entries = load().filter((entry) => !(entry.input.sessionId === input.sessionId && entry.input.localId === input.localId))
-    entries.push({ input, failed: null })
-    write(entries.slice(-MAX_SENDS))
+/** Told whenever an entry is added or goes: whether the page is full may have changed. */
+export function subscribeSendOutbox(listener: () => void): () => void {
+    listeners.add(listener)
+    return () => {
+        listeners.delete(listener)
+    }
+}
+
+/**
+ * A send left the composer: it is the hub's once its request is answered, and this page's until then.
+ * Nothing is dropped to make room for it; a full outbox refuses the send before this (see
+ * `outboxIsFull`), so that no message is lost by being the oldest.
+ */
+export function rememberSend(input: SendMessageInput, kept?: { keptFrom: string }): void {
+    const entries = load()
+    const before = entries.find((entry) => entry.input.sessionId === input.sessionId && entry.input.localId === input.localId)
+    // Sent again — a retry, or a send found in the outbox — the request of its earlier attempt may have
+    // reached the hub. That is still so while it waits for the wire here: a page that comes meanwhile
+    // asks the hub about it before sending it again (see `attemptedAt`).
+    const attemptedAt = before?.attemptedAt
+    const again: OutboxedSend = {
+        input, failed: null,
+        ...(attemptedAt === undefined ? {} : { attemptedAt }),
+        ...(kept?.keptFrom ?? before?.keptFrom ? { keptFrom: kept?.keptFrom ?? before?.keptFrom } : {}),
+    }
+    if (before) {
+        // Where it was. It is the same send, sent again: what was typed after it is still after it, and a
+        // page that comes while it is on its way again finds the two in the order they were sent in.
+        entries[entries.indexOf(before)] = again
+    } else {
+        entries.push(again)
+    }
+    write(entries)
+}
+
+/**
+ * A failed send said again by the user's own hand — its row's retry — takes its place at the end of
+ * the line, behind every send of this session waiting here: the pipeline posts it there, behind what
+ * was typed since (useSendMessage's `retryMessage`), so its entry goes there first, and a page that
+ * comes after a reload finds it there, in that order. What the entry carries stays with it.
+ *
+ * A send a page finds in the outbox and says again is not this: `rememberSend` keeps it where it was,
+ * and the pipeline posts it ahead of anything typed since.
+ */
+export function putSendBehindTheLine(sessionId: string, localId: string): void {
+    const entries = load()
+    const index = entries.findIndex((entry) => entry.input.sessionId === sessionId && entry.input.localId === localId)
+    if (index === -1 || index === entries.length - 1) return
+    const [entry] = entries.splice(index, 1)
+    entries.push(entry)
+    write(entries)
+}
+
+/** The copies kept for an edit of the message sent under this local id. */
+export function keptCopiesOf(sessionId: string, localId: string): OutboxedSend[] {
+    return load().filter((entry) => entry.input.sessionId === sessionId && entry.keptFrom === localId).map((entry) => ({ ...entry, input: { ...entry.input } }))
+}
+
+/** Whether this page carries as many sends as it keeps: another is refused, not an older one dropped. */
+export function outboxIsFull(): boolean {
+    return load().length >= SEND_OUTBOX_CAPACITY
+}
+
+/** The send's request is leaving this page: a page that comes after a reload will not know what it came to. */
+export function markSendAttempted(sessionId: string, localId: string): void {
+    const entry = load().find((item) => item.input.sessionId === sessionId && item.input.localId === localId)
+    if (!entry) return
+    entry.attemptedAt = Date.now()
+    write(load())
 }
 
 /** Its request failed and the row stayed in the thread: it must come back as that failed row. */
@@ -131,10 +213,11 @@ function sendLine(sessionId: string): SendLine {
 }
 
 /**
- * Where each send this session still has on its way sits in the line to go out: the order they were
- * posted in, and will be posted again in after a reload. A send said again — a retry — was
- * remembered at the end, so that is where it is: it goes out behind what was typed since, whatever
- * time it was first sent at. The thread orders this device's waiting messages by it.
+ * Where each send this session still has on its way sits in the line to go out: its place in the
+ * outbox, which is the order the pipeline posts them in, and posts them again in after a reload.
+ * A retry typed here was put behind the line first (`putSendBehindTheLine`), so that is where it
+ * is: it goes out behind what was typed since, whatever time it was first sent at. The thread
+ * orders this device's waiting messages by it, so that what it shows as next is what goes out next.
  *
  * An entry leaves the outbox when the hub answers its request, a moment before the hub's echo of
  * the row reaches the page with its sequence number; and it stays, saying it failed, when the

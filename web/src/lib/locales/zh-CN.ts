@@ -1184,7 +1184,8 @@ export default {
   'queuedMessages.cancelSending': '取消发送',
   'queuedMessages.dismissFailed': '删掉这条消息',
   'queuedMessages.cancelled': '已取消发送',
-  'queuedMessages.cancelPending': '已取消发送，服务器还没收到这条消息，稍后再核对一次',
+  'queuedMessages.cancelPending': '服务器还没收到这条消息，稍后再核对一次有没有取消掉',
+  'queuedMessages.cancelNotReached': '没连上服务器，取消会再试',
   'queuedMessages.cancelFailed': '没取消成，消息还在',
   'queuedMessages.cancelUnconfirmed': '没能确认这条消息是否取消了，请回对话里看一眼',
   'queuedMessages.edit': '编辑这条消息',
@@ -1198,6 +1199,9 @@ export default {
   'pendingPanel.scheduled': '定时发送',
   'pendingPanel.waiting': '排队中',
   'pendingPanel.attention': '有任务需要你看一下',
+  'queuedMessages.editKeptAsUnsent': '输入框里还有没发的内容，这条消息留成了没发出去的一条，可以从那里再编辑。',
+  'queuedMessages.editNotReachedKept': '没连上服务器，还没确认取消。这条消息留着没发出去。',
+  'queuedMessages.editAwaitingCancel': '没发出去，等确认原来那条已取消后才能再发',
 
   // Fork / rewind preview, fed by the hub fork-preview endpoint
   'forkPreview.title': '从这里开始一个新会话',
@@ -1303,6 +1307,8 @@ export default {
   // Send blocked
   'send.blocked.title': '无法发送消息',
   'send.blocked.noConnection': '未连接到服务器',
+  'send.blocked.outboxFull': '这个标签页里没发出去的消息太多了，先重试或删掉几条再发；这一条没有发。',
+  'send.blocked.outboxFullKept': '这个标签页里没发出去的消息太多了，先重试或删掉几条再发；这一条还留在输入框里。',
   'resume.failed.title': '恢复会话失败',
   'toast.ready.title': '等待输入',
   'toast.ready.body': '{agent} 正在 {session} 等待你的输入',

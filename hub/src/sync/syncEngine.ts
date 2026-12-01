@@ -3453,10 +3453,11 @@ export class SyncEngine {
         this.sessionCache.recordSessionActivity(actualSessionId, Date.now())
     }
 
+    /** `automatic`: the request is the page's own and not the user's hand (see MessageService.cancelQueuedMessage). */
     async cancelQueuedMessage(
         sessionId: string,
         messageId: string,
-        options?: CancelQueuedMessageOptions
+        options?: CancelQueuedMessageOptions & { automatic?: true }
     ): Promise<CancelQueuedMessageResult> {
         return this.messageService.cancelQueuedMessage(sessionId, messageId, options)
     }
@@ -6011,11 +6012,20 @@ export class SyncEngine {
             if ((required.requireInactive && latest.active)
                 || current.replacementSessionId !== required.replacementSessionId
                 || current.state !== required.state) break
+            if (this.store.inAnotherNamespaceThan(sessionId, current.replacementSessionId)) {
+                // The session's metadata names a replacement in another namespace. An abort gives the
+                // replacement's uninvoked messages back to this session, and its cancels with them: from
+                // another namespace, none of that is this session's to have. The reservation stands.
+                return { type: 'error', message: 'Clear reservation is not in this namespace', code: 'clear_unavailable' }
+            }
             const result = this.store.abortOpenCodeClearOperation(sessionId, current.replacementSessionId, {
                 ...latest.metadata,
                 opencodeClearOperation: { ...current, state: 'aborted', updatedAt: Date.now(), error: undefined }
             }, latest.metadataVersion, namespace, required)
             if (result.result === 'success') {
+                // The messages went back to this session; the cancels that stood for them in the replacement
+                // go with them, as a later request of one is stored here again.
+                this.messageService.carryCancelsBack(current.replacementSessionId, sessionId)
                 this.sessionCache.refreshSession(sessionId)
                 this.sessionCache.refreshConversationContent(current.replacementSessionId)
                 return { type: 'success', sessionId }

@@ -16,6 +16,7 @@ const NO_ACTIONS: QueuedRowActions = {
     fromTask: false,
     sending: true,
     failed: false,
+    awaitingCancel: false,
     canCancel: false,
     cancel: () => {},
     canDismiss: false,

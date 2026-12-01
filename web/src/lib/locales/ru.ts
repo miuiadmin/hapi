@@ -1034,7 +1034,8 @@ export default {
   'queuedMessages.cancelSending': 'Отменить отправку',
   'queuedMessages.dismissFailed': 'Удалить это сообщение',
   'queuedMessages.cancelled': 'Отправка отменена',
-  'queuedMessages.cancelPending': 'Отменено — сервер ещё ничего не получил; будет проверено ещё раз',
+  'queuedMessages.cancelPending': 'Сервер ещё ничего не получил от этого сообщения; будет проверено ещё раз, отменено ли оно',
+  'queuedMessages.cancelNotReached': 'Не удалось связаться с сервером для отмены — попытка будет повторена',
   'queuedMessages.cancelFailed': 'Не удалось отменить — сообщение на месте',
   'queuedMessages.cancelUnconfirmed': 'Не удалось подтвердить отмену — проверите разговор',
   'queuedMessages.edit': 'Изменить сообщение',
@@ -1048,6 +1049,9 @@ export default {
   'pendingPanel.scheduled': 'Запланированные отправки',
   'pendingPanel.waiting': 'В очереди',
   'pendingPanel.attention': 'Задача требует внимания',
+  'queuedMessages.editKeptAsUnsent': 'В поле ввода есть черновик, поэтому сообщение сохранено как неотправленное — его можно отредактировать там.',
+  'queuedMessages.editNotReachedKept': 'Не удалось связаться с сервером, отмена пока не подтверждена. Сообщение сохранено как неотправленное.',
+  'queuedMessages.editAwaitingCancel': 'Не отправлено — можно отправить снова, только когда подтвердится отмена исходного',
 
   // Блокнот (рабочее пространство сессии)
   'scratchlist.title': 'Блокнот',
@@ -1128,6 +1132,8 @@ export default {
   // Отправка заблокирована
   'send.blocked.title': 'Не удаётся отправить сообщение',
   'send.blocked.noConnection': 'Нет соединения с сервером',
+  'send.blocked.outboxFull': 'В этой вкладке слишком много неотправленных сообщений. Сначала повторите или удалите часть из них; это сообщение не отправлено.',
+  'send.blocked.outboxFullKept': 'В этой вкладке слишком много неотправленных сообщений. Сначала повторите или удалите часть из них; это сообщение осталось в поле ввода.',
   'resume.failed.title': 'Не удалось возобновить',
   'toast.ready.title': 'Готово к вводу',
   'toast.ready.body': '{agent} ожидает в {session}',

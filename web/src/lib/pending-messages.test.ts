@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { DecryptedMessage } from '@/types/api'
 import type { SendMessageInput } from '@/hooks/mutations/useSendMessage'
 import { markSendAborted, resetAbortedSends } from '@/lib/abortedSends'
-import { markSendFailed, rememberSend, resetSendOutbox } from '@/lib/sendOutbox'
+import { forgetSend, markSendFailed, putSendBehindTheLine, rememberSend, resetSendOutbox } from '@/lib/sendOutbox'
 import {
     forgetSettledWaiting,
     isParkedScheduled,
@@ -145,8 +145,11 @@ describe('sortQueuedMessages', () => {
 
     it('orders the messages still on this device as it will post them: a retry goes behind what was typed since', () => {
         // The first send failed; another was typed and waits here; then the failed one was retried,
-        // which remembers it again, at the end of the line.
+        // which puts it behind the line and says it again there.
+        rememberSend(outboxInput('local-retry', 1_000))
+        markSendFailed('session-1', 'local-retry', 'HTTP 502 Bad Gateway')
         rememberSend(outboxInput('local-current', 2_000))
+        putSendBehindTheLine('session-1', 'local-retry')
         rememberSend(outboxInput('local-retry', 1_000))
         const current = row('current', { localId: 'local-current', seq: null, createdAt: 2_000, status: 'sending' })
         const retry = row('retry', { localId: 'local-retry', seq: null, createdAt: 1_000, status: 'sending' })
@@ -178,9 +181,19 @@ describe('sortQueuedMessages', () => {
         const failed = row('failed', { localId: 'local-failed', seq: null, createdAt: 500, status: 'sending' })
         const queued = [row('c', { localId: 'local-c', seq: null, status: 'sending' }), row('a', { localId: 'local-a', seq: null, status: 'sending' })]
         expect(sortQueuedMessages([failed, queued[0], queued[1]], sessionId).map((m) => m.id)).toEqual(['a', 'c', 'failed'])
-        // Said again as it leaves: in the line, at the end.
+        // Said again as it leaves: in the line, at the end — the pipeline posts it behind what was
+        // waiting already. A send typed after it waits behind it, where it was typed.
+        putSendBehindTheLine('session-1', 'local-failed')
         rememberSend(outboxInput('local-failed', 500))
         expect(sortQueuedMessages([failed, queued[0], queued[1]], sessionId).map((m) => m.id)).toEqual(['a', 'c', 'failed'])
+        const later = row('later', { localId: 'local-later', seq: null, status: 'sending' })
+        rememberSend(outboxInput('local-later', 4_000))
+        expect(sortQueuedMessages([later, failed, queued[0], queued[1]], sessionId).map((m) => m.id)).toEqual(['a', 'c', 'failed', 'later'])
+        // A send a page finds in the outbox and says again keeps its place: the pipeline posts it
+        // ahead of anything typed since.
+        forgetSend('session-1', 'local-later')
+        rememberSend(outboxInput('local-c', 3_000))
+        expect(sortQueuedMessages([queued[0], queued[1]], sessionId).map((m) => m.id)).toEqual(['a', 'c'])
     })
 
     it('combined: immediate first, then scheduled in fire-time order', () => {
