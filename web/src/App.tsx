@@ -226,6 +226,14 @@ function AppInner() {
         reportConnect: reportSseConnect,
         reportDisconnect: reportSseDisconnect
     } = useReconnectingState()
+    // The open conversation's own stream. It can drop while the list's stays up — one connection cut
+    // and the other not — and the conversation then stands still; it was only written down (telemetry).
+    const {
+        isReconnecting: sessionStreamDisconnected,
+        reason: sessionStreamDisconnectReason,
+        reportConnect: reportSessionStreamConnect,
+        reportDisconnect: reportSessionStreamDisconnect
+    } = useReconnectingState()
     const syncTokenRef = useRef(0)
     const isFirstConnectRef = useRef(true)
     const baseUrlRef = useRef(baseUrl)
@@ -422,6 +430,7 @@ function AppInner() {
     }, [api, selectedSessionId])
 
     const handleSessionSseConnect = useCallback((info: SseConnectInfo) => {
+        reportSessionStreamConnect()
         if (!api || !selectedSessionId) {
             return
         }
@@ -444,18 +453,18 @@ function AppInner() {
         void reconcileQueuedStateAfterConnect(api, selectedSessionId).catch((error) => {
             console.error('Failed to reconcile queued state after SSE connect:', error)
         })
-    }, [api, selectedSessionId])
+    }, [api, selectedSessionId, reportSessionStreamConnect])
 
-    // Observation only (sse_anomaly disconnect + storm for the session-scoped
-    // connection): telemetry has no banner/error side effects, so unlike the
-    // global handler above it does not participate in reconnecting state.
+    // The session-scoped connection's drop: said by the banner like the global one's, and written down
+    // (sse_anomaly disconnect + storm) as before.
     const handleSessionSseDisconnect = useCallback((reason: string) => {
+        reportSessionStreamDisconnect(reason)
         try {
             noteSseDisconnected('full', reason, document.hidden)
         } catch {
             // fail-silent
         }
-    }, [])
+    }, [reportSessionStreamDisconnect])
 
     const handleToast = useCallback((event: ToastEvent) => {
         const localized = translateIncomingToast(event.data.title, event.data.body, t)
@@ -502,11 +511,21 @@ function AppInner() {
         onEvent: handleSseEvent
     })
 
+    // A conversation left for good is not a conversation whose stream is down: the next one's stream is another's.
+    useEffect(() => {
+        reportSessionStreamConnect()
+    }, [sessionEventSubscription, reportSessionStreamConnect])
+
     const streamConnected = globalSubscriptionId !== null
-    const showReconnectingBanner = !streamConnected && !isSyncing && (Boolean(connectionError) || sseDisconnected || !isOnline)
+    const sessionStreamDown = Boolean(sessionEventSubscription) && sessionStreamDisconnected
+    const showReconnectingBanner = !isSyncing && (
+        (!streamConnected && (Boolean(connectionError) || sseDisconnected || !isOnline))
+        || sessionStreamDown
+    )
     const showAuthRefreshBanner = streamConnected && !isSyncing && isOnline && Boolean(connectionError)
-    // Transient states wait before showing; quick reconnects never flash.
-    const revealReconnecting = useDelayedFlag(showReconnectingBanner, CONNECTION_STATUS_DELAY_MS)
+    // The streams' own state has waited its two seconds after the drop (useReconnectingState): the banner
+    // is shown as it is. The other transient states wait before showing; quick reconnects never flash.
+    const revealReconnecting = showReconnectingBanner
     const revealAuthRefresh = useDelayedFlag(showAuthRefreshBanner, CONNECTION_STATUS_DELAY_MS)
     const [connectionBannerHeight, setConnectionBannerHeight] = useState(0)
     const revealSyncing = useDelayedFlag(isSyncing, CONNECTION_STATUS_DELAY_MS)
@@ -661,8 +680,10 @@ function AppInner() {
             <VoiceProvider>
                 <SyncingBanner isSyncing={revealSyncing} />
                 <ReconnectingBanner
-                    isReconnecting={revealReconnecting && !streamConnected}
-                    reason={!isOnline ? authConnectionMessage({}, false) : connectionMessage ?? sseDisconnectReason}
+                    isReconnecting={revealReconnecting && (!streamConnected || sessionStreamDown)}
+                    reason={!isOnline
+                        ? authConnectionMessage({}, false)
+                        : streamConnected ? sessionStreamDisconnectReason : connectionMessage ?? sseDisconnectReason}
                     onHeightChange={setConnectionBannerHeight}
                 />
                 <ReconnectingBanner
@@ -682,7 +703,7 @@ function AppInner() {
                 } as CSSProperties}>
                     <PwaUpdateBannerWithStatusOffset
                         isSyncing={revealSyncing}
-                        isReconnecting={revealReconnecting || revealAuthRefresh}
+                        isReconnecting={(revealReconnecting && (!streamConnected || sessionStreamDown)) || revealAuthRefresh}
                         inStatusStack={connectionBannerHeight > 0}
                     />
                     <RunnerVersionSkewBanner inStatusStack={connectionBannerHeight > 0} />
