@@ -277,6 +277,7 @@ internal fun MermaidDiagramView(code: String, modifier: Modifier = Modifier) {
                     .semantics { contentDescription = code },
                 factory = { context ->
                     MermaidWebView(context).also { view ->
+                        view.overScrollMode = android.view.View.OVER_SCROLL_NEVER
                         view.onEvent = { event ->
                             when (event) {
                                 is MermaidViewEvent.Height -> if (event.px > 0) heightPx = event.px

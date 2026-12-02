@@ -2,8 +2,11 @@ package app.hapi.companion.feature.home
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -60,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.HomeConnectionStatus
 import app.hapi.companion.ui.components.HapiDropdownMenu
+import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMenuItem
 import app.hapi.companion.ui.components.HapiMenuHeading
@@ -120,10 +124,17 @@ internal fun HomeTopBar(
 
     // The page is edge-to-edge, so the header keeps clear of the status bar
     // itself, search field and button row alike (the bar a `TopAppBar` pads by).
-    Crossfade(
+    AnimatedContent(
         targetState = searchExpanded,
         modifier = Modifier.fillMaxWidth().statusBarsPadding(),
-        animationSpec = tween(150),
+        transitionSpec = {
+            val spec = tween<androidx.compose.ui.unit.IntOffset>(220, easing = HapiMotion.PageEasing)
+            if (targetState) {
+                slideInHorizontally(spec) { it / 3 } togetherWith slideOutHorizontally(spec) { -it / 3 }
+            } else {
+                slideInHorizontally(spec) { -it / 3 } togetherWith slideOutHorizontally(spec) { it / 3 }
+            }
+        },
         label = "home-search",
     ) { searching ->
         if (searching) {

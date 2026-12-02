@@ -1,7 +1,5 @@
 package app.hapi.companion.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,6 +41,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
@@ -214,13 +213,15 @@ internal fun menuPositionProvider(kind: HapiMenuKind, anchor: HapiMenuAnchor, de
  */
 val LocalPopupWindowOffset: ProvidableCompositionLocal<IntOffset?> = staticCompositionLocalOf { null }
 
-/** A provider that also tells where it put the popup. */
+/** A provider that also tells where it put the popup and whether it opened above its anchor. */
 private class RecordingPositionProvider(
     private val delegate: PopupPositionProvider,
-    private val onPlaced: (IntOffset) -> Unit,
+    private val onPlaced: (IntOffset, Boolean) -> Unit,
 ) : PopupPositionProvider {
     override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset =
-        delegate.calculatePosition(anchorBounds, windowSize, layoutDirection, popupContentSize).also(onPlaced)
+        delegate.calculatePosition(anchorBounds, windowSize, layoutDirection, popupContentSize).also { pos ->
+            onPlaced(pos, pos.y + popupContentSize.height <= anchorBounds.top)
+        }
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -241,20 +242,32 @@ private fun HapiMenuPopup(
     val maxWidth = (configuration.screenWidthDp - 16).dp
     // Where this menu's window ends up, for a popup opened from inside it.
     val windowOffset = remember { mutableStateOf<IntOffset?>(null) }
+    val openedAbove = remember { mutableStateOf(false) }
     val density = LocalDensity.current
-    val provider = remember(kind, anchor, density) { RecordingPositionProvider(menuPositionProvider(kind, anchor, density)) { windowOffset.value = it } }
+    val provider = remember(kind, anchor, density) {
+        RecordingPositionProvider(menuPositionProvider(kind, anchor, density)) { pos, above ->
+            windowOffset.value = pos
+            openedAbove.value = above
+        }
+    }
     Popup(
         onDismissRequest = onDismissRequest,
         properties = PopupProperties(focusable = true, excludeFromSystemGesture = true),
         popupPositionProvider = provider,
     ) {
         CompositionLocalProvider(LocalPopupWindowOffset provides windowOffset.value) {
-            // `animate-menu-pop`: a short fade in.
-            var shown by remember { mutableStateOf(false) }
-            LaunchedEffect(Unit) { shown = true }
-            val progress by animateFloatAsState(if (shown) 1f else 0f, tween(120), label = "menu-pop")
+            // iOS-style spring scale from the anchor edge; no opacity fade.
+            val scale = rememberIosPopupScale(initialScale = 0.92f)
+            val pivotY = if (openedAbove.value) 1f else 0f
             Box(Modifier.widthIn(max = maxWidth).width(IntrinsicSize.Max)) {
-                HapiMenuSurface(kind, modifier.graphicsLayer { alpha = progress; scaleX = 0.96f + 0.04f * progress; scaleY = 0.96f + 0.04f * progress }) {
+                HapiMenuSurface(
+                    kind,
+                    modifier.graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        transformOrigin = TransformOrigin(0.5f, pivotY)
+                    },
+                ) {
                     Column(Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState(0)), content = content)
                 }
             }

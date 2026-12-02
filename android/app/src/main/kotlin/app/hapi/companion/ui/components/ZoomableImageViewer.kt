@@ -138,10 +138,16 @@ fun ZoomableImageViewerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        DisableDialogWindowAnimation()
+        val entryScale = rememberIosPopupScale(initialScale = 0.94f)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.9f)),
+                .background(Color.Black.copy(alpha = 0.9f))
+                .graphicsLayer {
+                    scaleX = entryScale
+                    scaleY = entryScale
+                },
         ) {
             ZoomableTitleBar(
                 fileName = current.fileName,

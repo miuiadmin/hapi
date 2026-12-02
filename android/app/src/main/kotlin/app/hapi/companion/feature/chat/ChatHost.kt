@@ -33,6 +33,7 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.ui.components.HapiToastHost
@@ -163,7 +164,14 @@ internal fun ChatHost(
     ) {
         NeutralChatSurfaces {
             Box(Modifier.fillMaxSize()) {
-                NavHost(navigation, startDestination = "thread") {
+                NavHost(
+                    navigation,
+                    startDestination = "thread",
+                    enterTransition = { HapiMotion.pushEnter() },
+                    exitTransition = { HapiMotion.pushExit() },
+                    popEnterTransition = { HapiMotion.popEnter() },
+                    popExitTransition = { HapiMotion.popExit() },
+                ) {
                     composable("thread") {
                         ChatScreen(
                             viewModel, media, onBack, toasts = toasts,

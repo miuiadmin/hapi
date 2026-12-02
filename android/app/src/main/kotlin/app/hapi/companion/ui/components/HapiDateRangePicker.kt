@@ -30,6 +30,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -442,6 +444,7 @@ fun HapiDateRangePickerPopup(
         properties = PopupProperties(focusable = false),
         popupPositionProvider = remember(windowOffset, anchor, density) { DatePickerPositionProvider(windowOffset, anchor, density) },
     ) {
+        val scale = rememberIosPopupScale(initialScale = 0.92f)
         HapiDateRangePickerPanel(
             start = selection.start,
             end = selection.end,
@@ -454,7 +457,13 @@ fun HapiDateRangePickerPopup(
                 selection.clear()
                 onRangeChanged(null, null)
             },
-            modifier = modifier.widthIn(max = with(density) { (screenWidth - margin * 2).toDp() }),
+            modifier = modifier
+                .widthIn(max = with(density) { (screenWidth - margin * 2).toDp() })
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                },
             // `max-h-[calc(100dvh-1rem)]`: what is left of the screen inside the margins.
             maxHeight = with(density) { (screenHeight - margin * 2).toDp() },
         )

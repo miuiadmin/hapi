@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -92,8 +93,18 @@ fun HapiAlertDialog(
     )
     val bodyStyle = MaterialTheme.typography.bodyMedium
     Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        DisableDialogWindowAnimation()
+        val scale = rememberIosPopupScale(initialScale = 0.92f)
         Surface(
-            modifier = modifier.fillMaxWidth().padding(horizontal = 14.dp).widthIn(max = 512.dp).testTag("hapi-dialog"),
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .widthIn(max = 512.dp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .testTag("hapi-dialog"),
             shape = RoundedCornerShape(12.dp),
             color = tokens.dialogBg,
             contentColor = tokens.fg,
@@ -211,6 +222,8 @@ fun HapiBottomSheet(
         containerColor = tokens.dialogBg,
         contentColor = tokens.fg,
         tonalElevation = tonalElevation,
-        content = content,
-    )
+    ) {
+        DisableDialogWindowAnimation()
+        content()
+    }
 }

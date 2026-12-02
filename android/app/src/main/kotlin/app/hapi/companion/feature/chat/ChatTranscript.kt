@@ -2,6 +2,8 @@ package app.hapi.companion.feature.chat
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,12 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -38,15 +42,21 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
 import app.hapi.companion.feature.chat.blocks.UserTextBlockView
@@ -537,23 +547,59 @@ internal fun ChatTranscript(
             }
         }
         if (!followsTail || state.requiresLatestReset || jumpingLatest) {
-            Surface(
-                shape = androidx.compose.foundation.shape.CircleShape,
-                tonalElevation = 4.dp,
-                modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-            ) {
-                TextButton(
-                    onClick = onJumpToLatest, enabled = !jumpingLatest,
-                    modifier = Modifier.testTag("chat-latest"),
-                ) {
-                    if (jumpingLatest) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                    Text(stringResource(R.string.chat_back_to_latest))
-                    Icon(
-                        imageVector = HapiIcons.ChevronDown,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
+            JumpToLatestButton(
+                jumping = jumpingLatest,
+                onClick = onJumpToLatest,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 12.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Floating round button to jump back to the latest messages in the thread —
+ * matches the web's circular `ScrollToBottomButton` and native iOS/Android
+ * circular floating controls rather than a labelled text pill.
+ */
+@Composable
+internal fun JumpToLatestButton(
+    jumping: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val label = stringResource(R.string.chat_back_to_latest)
+    Surface(
+        shape = CircleShape,
+        color = tokens.dialogBg,
+        contentColor = tokens.fg,
+        border = BorderStroke(1.dp, tokens.border),
+        shadowElevation = 6.dp,
+        tonalElevation = 0.dp,
+        modifier = modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(enabled = !jumping, role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                contentDescription = label
+                role = Role.Button
+            }
+            .testTag("chat-latest"),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (jumping) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = tokens.fg,
+                )
+            } else {
+                Icon(
+                    imageVector = HapiIcons.ChevronDown,
+                    contentDescription = null,
+                    tint = tokens.fg,
+                    modifier = Modifier.size(20.dp).offset(y = 0.5.dp),
+                )
             }
         }
     }

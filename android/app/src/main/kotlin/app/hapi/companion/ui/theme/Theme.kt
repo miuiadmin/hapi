@@ -1,6 +1,7 @@
 package app.hapi.companion.ui.theme
 
 import android.os.Build
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -186,7 +187,11 @@ fun HapiTheme(
     // a style; one measurer serves every text of the composition.
     val lineBoxes = rememberTextMeasurer(cacheSize = 64)
 
+    // Disable Android 12+'s stretch ("jelly") overscroll across every list,
+    // transcript, dialog and sheet in the app; PullToRefreshBox uses nested
+    // scroll and stays unaffected.
     CompositionLocalProvider(
+        LocalOverscrollFactory provides null,
         LocalHapiExtendedColors provides extendedColors,
         LocalHapiTokens provides tokens,
         LocalThemeSchemeSource provides schemeSource,
