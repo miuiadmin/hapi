@@ -379,8 +379,27 @@ function beginWait(callerSignal: AbortSignal | null | undefined, waitMs: number 
 /** Conversation rows a short latest page must contain before the hub stops widening it. */
 export const FIRST_PAINT_MIN_CONVERSATION = 1
 
-/** How long a page started on the tap (first page or reconcile's fingerprint list) waits for the session to ask for it. */
+/**
+ * How long a page started on the tap (first page or reconcile's fingerprint list) waits for the
+ * session to ask for it. This is the least it waits, and all it waits on a line that answers
+ * quickly.
+ */
 export const PREFETCHED_PAGE_TTL_MS = 5_000
+/**
+ * The most it waits, however slow the line showed itself to be: a page read half a minute ago
+ * is not the conversation as it is now.
+ */
+export const PREFETCHED_PAGE_TTL_MAX_MS = 30_000
+/**
+ * How many times the line's recent page time a page started on the tap waits for its reader.
+ * The list that leaves next to the first page is asked for once that page has landed: on a
+ * line where a page takes six seconds the list was dropped after five and read twice
+ * (measured: it came at 452 ms, the first page at 6 s, and the list was asked for again at
+ * 6.04 s). Four leaves room for a first page slower than the line's average.
+ */
+export const PREFETCHED_PAGE_TTL_PAGE_TIMES = 4
+/** How much the latest page counts against the ones before it in the line's recent page time. */
+const PAGE_TIME_EWMA_ALPHA = 0.5
 
 /**
  * A request the page cut on purpose, because something took its place before the answer
@@ -434,6 +453,11 @@ export class ApiClient {
      *  `prefetchReconcileManifest`), by session and query: the first page and
      *  the reconcile's fingerprint list of one open are in flight together. */
     private readonly prefetchedPages = new Map<string, PrefetchedPage>()
+    /**
+     * How long a page of messages took to come, lately: an average over the pages that landed,
+     * the latest counting most. Null until the first one lands. Read by `prefetchedPageTtlMs`.
+     */
+    private pageTimeEwma: number | null = null
 
     constructor(token: string, options?: ApiClientOptions) {
         this.token = token
@@ -948,12 +972,41 @@ export class ApiClient {
             this.cutPrefetchedWith(prefetched, signal)
             return await prefetched.response
         }
-        return await this.request<MessagesResponse>(this.messagesUrl(sessionId, full), { signal })
+        return await this.timedPage(() => this.request<MessagesResponse>(this.messagesUrl(sessionId, full), { signal }))
+    }
+
+    /**
+     * Notes how long a page of messages took to come. Only pages that landed are noted: a page
+     * that failed, was cut or timed out says nothing about how long the next one waits.
+     */
+    private notePageTime(startedAt: number): void {
+        // A single sample is bounded by the ceiling: a tab that was suspended, or a clock that
+        // jumped, must not keep the wait long for page after page once the line is itself again.
+        const took = Math.min(PREFETCHED_PAGE_TTL_MAX_MS, Math.max(0, Date.now() - startedAt))
+        this.pageTimeEwma = this.pageTimeEwma === null ? took : this.pageTimeEwma + PAGE_TIME_EWMA_ALPHA * (took - this.pageTimeEwma)
+    }
+
+    /**
+     * How long a page started on the tap waits for the session to ask for it: the line's
+     * recent page time, times `PREFETCHED_PAGE_TTL_PAGE_TIMES`, between `PREFETCHED_PAGE_TTL_MS`
+     * and `PREFETCHED_PAGE_TTL_MAX_MS`. Until a page has landed it is the least, as it always was.
+     */
+    getPrefetchedPageTtlMs(): number {
+        if (this.pageTimeEwma === null) return PREFETCHED_PAGE_TTL_MS
+        return Math.min(PREFETCHED_PAGE_TTL_MAX_MS, Math.max(PREFETCHED_PAGE_TTL_MS, this.pageTimeEwma * PREFETCHED_PAGE_TTL_PAGE_TIMES))
+    }
+
+    /** A page request of this client, timed for `getPrefetchedPageTtlMs` once it lands. */
+    private async timedPage<T>(start: () => Promise<T>): Promise<T> {
+        const startedAt = Date.now()
+        const response = await start()
+        this.notePageTime(startedAt)
+        return response
     }
 
     private dropExpiredPrefetchedPages(now: number = Date.now()): void {
         for (const [key, entry] of this.prefetchedPages) {
-            if (now - entry.at > PREFETCHED_PAGE_TTL_MS) {
+            if (now - entry.at > this.getPrefetchedPageTtlMs()) {
                 this.prefetchedPages.delete(key)
                 // Still out after all that time: nobody will take it, and it is only reading the line.
                 entry.abort(new SupersededRequestError('The prefetched page expired before anything asked for it'))
@@ -1040,8 +1093,10 @@ export class ApiClient {
             existing.abort(new SupersededRequestError('The prefetched page was asked for again before anything took it'))
         }
         const controller = new AbortController()
+        const startedAt = Date.now()
         const response = this.request<MessagesResponse>(this.messagesUrl(sessionId, query), { signal: controller.signal })
-        void response.catch(() => {})
+        // It is the line's page time this page shows, whoever takes the page and whenever they do.
+        void response.then(() => this.notePageTime(startedAt), () => {})
         this.prefetchedPages.set(key, {
             sessionId,
             query,
@@ -1105,7 +1160,7 @@ export class ApiClient {
         if (labelledRowCount(mark) < RECONCILE_MIN_LABELLED_ROWS) {
             return await fetchWholePage()
         }
-        const fetchList = () => this.request<MessagesResponse>(this.messagesUrl(sessionId, reconcileManifestQuery(mark.epoch)), { signal })
+        const fetchList = () => this.timedPage(() => this.request<MessagesResponse>(this.messagesUrl(sessionId, reconcileManifestQuery(mark.epoch)), { signal }))
         const isList = (response: MessagesResponse): response is ListResponse => response.page.rowHashes !== undefined
         let list: MessagesResponse
         const prefetched = this.takePrefetchedManifest(sessionId)
@@ -1153,13 +1208,13 @@ export class ApiClient {
         if (changed.length > 0) {
             // Asked for under the epoch the list named. The hub answers an id
             // list it has since left with the page itself: the page then.
-            const rows = await this.request<MessagesResponse>(
+            const rows = await this.timedPage(() => this.request<MessagesResponse>(
                 this.messagesUrl(
                     sessionId,
                     `limit=${MESSAGES_PAGE_MAX}&knownEpoch=${list.page.epoch}&withRowHashes=1&ids=${changed.map(encodeURIComponent).join(',')}`
                 ),
                 { signal }
-            )
+            ))
             if (rows.page.epoch !== list.page.epoch) {
                 return rows
             }
