@@ -1,7 +1,6 @@
 package app.hapi.companion.feature.share
 
 import android.net.Uri
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -13,6 +12,8 @@ import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.feature.chat.ChatViewModel
 import app.hapi.companion.feature.chat.attachments.AttachmentPreparer
 import app.hapi.companion.feature.chat.attachments.PrepareResult
+import app.hapi.companion.feature.chat.showNotice
+import app.hapi.companion.ui.components.HapiToastHostState
 
 /**
  * Consumes the AppGraph's armed [ArmedShareSeed] inside its target chat
@@ -25,7 +26,7 @@ import app.hapi.companion.feature.chat.attachments.PrepareResult
  * draft can never clobber a seeded paragraph.
  */
 @Composable
-internal fun ShareSeedConsumer(viewModel: ChatViewModel, snackbar: SnackbarHostState) {
+internal fun ShareSeedConsumer(viewModel: ChatViewModel, toasts: HapiToastHostState) {
     val appGraph = LocalAppGraph.current
     val context = LocalContext.current
     val preparer = remember { AttachmentPreparer(context.applicationContext) }
@@ -48,10 +49,10 @@ internal fun ShareSeedConsumer(viewModel: ChatViewModel, snackbar: SnackbarHostS
         for (uriString in seed.share.streamUris) {
             when (val result = preparer.prepare(Uri.parse(uriString))) {
                 is PrepareResult.Ready -> viewModel.attachments.add(result.attachment)
-                is PrepareResult.TooLarge -> snackbar.showSnackbar(
+                is PrepareResult.TooLarge -> toasts.showNotice(
                     context.getString(R.string.chat_notice_attachment_too_large, result.filename),
                 )
-                is PrepareResult.Unreadable -> snackbar.showSnackbar(
+                is PrepareResult.Unreadable -> toasts.showNotice(
                     context.getString(R.string.chat_notice_attachment_unreadable, result.filename),
                 )
             }

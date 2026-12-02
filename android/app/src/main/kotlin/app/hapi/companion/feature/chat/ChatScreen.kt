@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.padding
 
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,8 +33,6 @@ import androidx.compose.material3.MaterialTheme
 
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
@@ -107,6 +104,10 @@ import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiToastAction
+import app.hapi.companion.ui.components.HapiToastHost
+import app.hapi.companion.ui.components.HapiToastHostState
+import app.hapi.companion.ui.components.HapiToastWords
 
 import app.hapi.companion.ui.components.AgentFlavorIcon
 import app.hapi.protocol.chat.ConversationOutlineItem
@@ -156,7 +157,8 @@ internal fun ChatScreen(
     media: ChatMedia,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    /** The toasts shown over the top of this conversation (web `ToastContainer`): ChatHost's, so that what is said while an inspector covers the thread lands in the same strip. */
+    toasts: HapiToastHostState = remember { HapiToastHostState() },
     /** null ⇒ mic button hidden (tests / previews without a controller). */
     dictation: DictationController? = null,
     /** Top-bar folder icon → session files browser (B-M4c). */
@@ -258,6 +260,33 @@ internal fun ChatScreen(
     }
 
     val context = LocalContext.current
+    // It is a toast under its own name on the web (`useStopSession`), up until it is closed, and what
+    // follows the stop says the next thing in its place. Its word to press leaves it up: what it does is
+    // the next thing it says. A touch anywhere else on it closes it, for the rest of that stop.
+    LaunchedEffect(stopFacts) {
+        val facts = stopFacts
+        if (facts == null) {
+            toasts.dismiss(STOP_NOTICE_TOAST)
+        } else {
+            val words = stopNoticeFor(
+                facts,
+                // Retry is the same ask: the abort had its chance.
+                StopNoticeActions(force = viewModel::forceStopSession, retry = viewModel::forceStopSession, send = viewModel::sendParked),
+                context,
+            )
+            toasts.show(
+                HapiToastWords(
+                    title = words.title,
+                    body = words.body,
+                    key = STOP_NOTICE_TOAST,
+                    durationMs = null,
+                    action = words.action?.let { HapiToastAction(it.label, it.onClick) },
+                    actionDismisses = false,
+                    onClick = viewModel::dismissStopNotice,
+                ),
+            )
+        }
+    }
     // ------------------------------------------------------------ dictation --
     val dictationState = dictation?.state?.collectAsState()?.value ?: DictationState.Idle
     val dictationAvailable = dictation?.isAvailable?.collectAsState()?.value ?: false
@@ -268,10 +297,10 @@ internal fun ChatScreen(
         dictation?.events?.collect { event ->
             when (event) {
                 is DictationEvent.Transcribed -> viewModel.appendDictatedText(event.text)
-                DictationEvent.NoProvider -> snackbarHostState.showSnackbar(
+                DictationEvent.NoProvider -> toasts.showNotice(
                     context.getString(R.string.chat_notice_no_transcription),
                 )
-                is DictationEvent.Error -> snackbarHostState.showSnackbar(
+                is DictationEvent.Error -> toasts.showNotice(
                     event.detail ?: context.getString(
                         when (event.kind) {
                             DictationErrorKind.StartFailed -> R.string.chat_dictation_start_failed
@@ -293,7 +322,7 @@ internal fun ChatScreen(
             dictation?.toggle()
         } else {
             scope.launch {
-                snackbarHostState.showSnackbar(context.getString(R.string.chat_notice_mic_permission))
+                toasts.showNotice(context.getString(R.string.chat_notice_mic_permission))
             }
         }
     }
@@ -321,10 +350,10 @@ internal fun ChatScreen(
     suspend fun ingestUri(uri: Uri) {
         when (val result = preparer.prepare(uri)) {
             is PrepareResult.Ready -> viewModel.attachments.add(result.attachment)
-            is PrepareResult.TooLarge -> snackbarHostState.showSnackbar(
+            is PrepareResult.TooLarge -> toasts.showNotice(
                 context.getString(R.string.chat_notice_attachment_too_large, result.filename),
             )
-            is PrepareResult.Unreadable -> snackbarHostState.showSnackbar(
+            is PrepareResult.Unreadable -> toasts.showNotice(
                 context.getString(R.string.chat_notice_attachment_unreadable, result.filename),
             )
         }
@@ -415,7 +444,7 @@ internal fun ChatScreen(
             launchCamera()
         } else {
             scope.launch {
-                snackbarHostState.showSnackbar(context.getString(R.string.chat_notice_camera_permission))
+                toasts.showNotice(context.getString(R.string.chat_notice_camera_permission))
             }
         }
     }
@@ -528,9 +557,6 @@ internal fun ChatScreen(
                 }
             }
         },
-        // While the sheet is open it would cover the Scaffold's own snackbar
-        // corner: its notices are drawn over the sheet instead (below).
-        snackbarHost = { if (!pendingOpen) SnackbarHost(snackbarHostState) },
         bottomBar = {
             // A panel open over the conversation takes the composer's place on a
             // phone (web: `max-sm:hidden`): the sheet then reaches the bottom.
@@ -720,27 +746,9 @@ internal fun ChatScreen(
         composerHeight = with(density) { composerStripHeight.toDp() },
         modifier = Modifier.fillMaxSize().padding(top = with(density) { (headerHeight + noticesHeight).toDp() }),
     )
-    if (pendingOpen) {
-        SnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
-    }
-    // Over everything, as the web's notices are (`fixed … z-50`): under the
-    // status bar's inset and 16px, centred, 12px from the sides at most as wide as 384.
-    stopFacts?.let { facts ->
-        StopNotice(
-            view = stopNoticeFor(
-                facts,
-                // Retry is the same ask: the abort had its chance.
-                StopNoticeActions(force = viewModel::forceStopSession, retry = viewModel::forceStopSession, send = viewModel::sendParked),
-                context,
-            ),
-            onDismiss = viewModel::dismissStopNotice,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 16.dp)
-                .padding(horizontal = 12.dp),
-        )
-    }
+    // Over everything, as the web's toasts are (`fixed … z-50`): under the status bar's inset and 16px,
+    // centred, 12px from the sides at most as wide as 384, one under another.
+    HapiToastHost(toasts, Modifier.align(Alignment.TopCenter))
     }
 
     if (attachmentSheetOpen) {
@@ -809,8 +817,11 @@ internal fun ChatScreen(
             onDismiss = { exportDialogOpen = false },
             onSaved = { filename ->
                 scope.launch {
-                    snackbarHostState.showSnackbar(
-                        context.getString(R.string.session_export_saved, filename),
+                    toasts.show(
+                        HapiToastWords(
+                            title = context.getString(R.string.chat_export_toast_title),
+                            body = context.getString(R.string.chat_export_toast_body, filename),
+                        ),
                     )
                 }
             },
@@ -1288,51 +1299,65 @@ private fun EmptyChat() {
 
 // ------------------------------------------------------------- notices --
 
+/** The name the notice of a stop is shown under (web `noticeKey`). */
+private const val STOP_NOTICE_TOAST = "stop-notice"
+
+/** Puts up a toast that says just this, for as long as a toast stays (as the web's toasts that have nothing under their title). */
+internal fun HapiToastHostState.showNotice(title: String) = show(HapiToastWords(title = title))
+
 /**
- * Localize a [ChatNotice] (B-M5a). Server/exception detail text, when
- * present, is shown verbatim — matching the pre-i18n `message ?: fallback`
- * behavior — so hub-side wording is never mistranslated.
+ * What the toast of a [ChatNotice] says. As the web's toasts do (`addToast`):
+ * a title, and under it what went wrong when there is something to say of
+ * that (B-M5a). Server/exception detail text is shown verbatim, as on the
+ * web — so hub-side wording is never mistranslated. What has no detail to
+ * show says its one line and nothing under it.
+ *
+ * The words of the send's notices are the web's; the rest are the app's own
+ * as yet, under titles that stand for what the web's say.
  */
-internal fun chatNoticeText(context: Context, notice: ChatNotice): String = when (notice) {
-    ChatNotice.DraftParked -> context.getString(R.string.chat_notice_draft_parked)
-    ChatNotice.ScratchlistFull -> context.getString(R.string.chat_notice_scratchlist_full)
-    ChatNotice.ScratchlistParkFailed -> context.getString(R.string.chat_notice_park_failed)
-    ChatNotice.ScratchlistPromoteStagingFailed ->
-        context.getString(R.string.chat_notice_scratchlist_stage_failed)
-    ChatNotice.ScratchlistRehydratePartial ->
-        context.getString(R.string.chat_notice_scratchlist_rehydrate_failed)
-    ChatNotice.AttachmentsUploading -> context.getString(R.string.chat_notice_attachments_uploading)
-    ChatNotice.ResumeFailed -> context.getString(R.string.chat_notice_resume_failed)
-    ChatNotice.QueuedEditKeptDraft -> context.getString(R.string.chat_notice_edit_kept_draft)
-    ChatNotice.QueuedEditScheduleDropped -> context.getString(R.string.chat_notice_edit_schedule_dropped)
-    ChatNotice.ScheduleAttachmentConflict -> context.getString(R.string.chat_notice_schedule_attachment_conflict)
-    ChatNotice.QueuedAlreadyDelivered -> context.getString(R.string.chat_notice_already_delivered)
-    ChatNotice.PermissionAlreadyHandled -> context.getString(R.string.chat_notice_request_already_handled)
-    ChatNotice.DeleteConflictActive -> context.getString(R.string.sessions_error_delete_active)
-    is ChatNotice.RenameFailed -> notice.detail ?: context.getString(R.string.chat_notice_rename_failed)
-    is ChatNotice.DeleteFailed -> notice.detail ?: context.getString(R.string.chat_notice_delete_failed)
-    is ChatNotice.ReopenFailed -> notice.detail ?: context.getString(R.string.sessions_reopen_failed_fallback)
-    is ChatNotice.CancelQueuedFailed -> notice.detail ?: context.getString(R.string.chat_notice_cancel_failed)
-    is ChatNotice.SteerFailed -> notice.detail ?: context.getString(R.string.chat_notice_steer_failed)
-    ChatNotice.DeliverNowUnavailable -> context.getString(R.string.chat_notice_deliver_now_unavailable)
-    is ChatNotice.DeliverNowFailed -> notice.detail ?: context.getString(R.string.chat_notice_deliver_now_failed)
-    is ChatNotice.PermissionRequestFailed -> notice.detail ?: context.getString(R.string.chat_notice_request_failed)
-    is ChatNotice.ModelsLoadFailed -> notice.detail ?: context.getString(R.string.chat_notice_models_failed)
-    is ChatNotice.ReadStateFailed -> notice.detail ?: context.getString(R.string.chat_notice_read_state_failed)
-    is ChatNotice.ConfigUpdateFailed -> notice.detail ?: context.getString(R.string.chat_notice_config_failed)
-    is ChatNotice.ForkFailed -> notice.detail ?: context.getString(R.string.chat_notice_fork_failed)
-    is ChatNotice.RewindFailed -> notice.detail ?: context.getString(R.string.chat_notice_rewind_failed)
-    ChatNotice.RewindDiverged -> context.getString(R.string.chat_notice_rewind_diverged)
-    ChatNotice.SendCancelled -> context.getString(R.string.chat_notice_send_cancelled)
-    ChatNotice.SendCancelPending -> context.getString(R.string.chat_notice_send_cancel_pending)
-    ChatNotice.SendCancelNotReached -> context.getString(R.string.chat_notice_send_cancel_not_reached)
-    ChatNotice.SendCancelTooLate -> context.getString(R.string.chat_notice_send_cancel_too_late)
-    ChatNotice.SendCancelFailed -> context.getString(R.string.chat_notice_send_cancel_failed)
-    ChatNotice.SendCancelUnconfirmed -> context.getString(R.string.chat_notice_send_cancel_unconfirmed)
-    ChatNotice.SendEditDraftKept -> context.getString(R.string.chat_notice_send_edit_draft_kept)
-    ChatNotice.SendEditAlreadyInvoked -> context.getString(R.string.chat_notice_send_edit_already_invoked)
-    ChatNotice.SendEditBusyNotRestored -> context.getString(R.string.chat_notice_send_edit_busy_not_restored)
-    ChatNotice.SendEditKeptAsUnsent -> context.getString(R.string.chat_notice_send_edit_kept_as_unsent)
-    ChatNotice.SendEditNotReachedKept -> context.getString(R.string.chat_notice_send_edit_not_reached_kept)
-    is ChatNotice.TranslateInputFailed -> notice.detail ?: context.getString(R.string.chat_notice_config_failed)
-}
+internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWords {
+    fun says(res: Int) = HapiToastWords(title = context.getString(res))
+    fun failed(titleRes: Int, detail: String?) = HapiToastWords(title = context.getString(titleRes), body = detail.orEmpty())
+    return when (notice) {
+        ChatNotice.DraftParked -> says(R.string.chat_notice_draft_parked)
+        ChatNotice.ScratchlistFull -> says(R.string.chat_notice_scratchlist_full)
+        ChatNotice.ScratchlistParkFailed -> says(R.string.chat_notice_park_failed)
+        ChatNotice.ScratchlistPromoteStagingFailed -> says(R.string.chat_notice_scratchlist_stage_failed)
+        ChatNotice.ScratchlistRehydratePartial -> says(R.string.chat_notice_scratchlist_rehydrate_failed)
+        ChatNotice.AttachmentsUploading -> says(R.string.chat_notice_attachments_uploading)
+        // Web: the title, and under it what went wrong — or that much when there is nothing more to say.
+        ChatNotice.ResumeFailed -> failed(R.string.chat_notice_resume_failed, context.getString(R.string.chat_notice_failed_body))
+        ChatNotice.QueuedEditKeptDraft -> says(R.string.chat_notice_edit_kept_draft)
+        ChatNotice.QueuedEditScheduleDropped -> says(R.string.chat_notice_edit_schedule_dropped)
+        ChatNotice.ScheduleAttachmentConflict -> says(R.string.chat_notice_schedule_attachment_conflict)
+        ChatNotice.QueuedAlreadyDelivered -> says(R.string.chat_notice_already_delivered)
+        ChatNotice.PermissionAlreadyHandled -> says(R.string.chat_notice_request_already_handled)
+        ChatNotice.DeleteConflictActive -> says(R.string.sessions_error_delete_active)
+        is ChatNotice.RenameFailed -> failed(R.string.chat_notice_rename_failed, notice.detail)
+        is ChatNotice.DeleteFailed -> failed(R.string.chat_notice_delete_failed, notice.detail)
+        is ChatNotice.ReopenFailed -> failed(R.string.sessions_reopen_failed_fallback, notice.detail)
+        is ChatNotice.CancelQueuedFailed -> failed(R.string.chat_notice_cancel_failed, notice.detail)
+        is ChatNotice.SteerFailed -> failed(R.string.chat_notice_steer_failed, notice.detail)
+        ChatNotice.DeliverNowUnavailable -> says(R.string.chat_notice_deliver_now_unavailable)
+        is ChatNotice.DeliverNowFailed -> failed(R.string.chat_notice_deliver_now_failed, notice.detail)
+        is ChatNotice.PermissionRequestFailed -> failed(R.string.chat_notice_request_failed, notice.detail)
+        is ChatNotice.ModelsLoadFailed -> failed(R.string.chat_notice_models_failed, notice.detail)
+        is ChatNotice.ReadStateFailed -> failed(R.string.chat_notice_read_state_failed, notice.detail)
+        is ChatNotice.ConfigUpdateFailed -> failed(R.string.chat_notice_config_failed, notice.detail)
+        is ChatNotice.ForkFailed -> failed(R.string.chat_notice_fork_failed, notice.detail)
+        is ChatNotice.RewindFailed -> failed(R.string.chat_notice_rewind_failed, notice.detail)
+        ChatNotice.RewindDiverged -> says(R.string.chat_notice_rewind_diverged)
+        ChatNotice.SendCancelled -> says(R.string.chat_notice_send_cancelled)
+        ChatNotice.SendCancelPending -> says(R.string.chat_notice_send_cancel_pending)
+        ChatNotice.SendCancelNotReached -> says(R.string.chat_notice_send_cancel_not_reached)
+        ChatNotice.SendCancelTooLate -> says(R.string.chat_notice_send_cancel_too_late)
+        ChatNotice.SendCancelFailed -> says(R.string.chat_notice_send_cancel_failed)
+        ChatNotice.SendCancelUnconfirmed -> says(R.string.chat_notice_send_cancel_unconfirmed)
+        ChatNotice.SendEditDraftKept -> says(R.string.chat_notice_send_edit_draft_kept)
+        ChatNotice.SendEditAlreadyInvoked -> says(R.string.chat_notice_send_edit_already_invoked)
+        ChatNotice.SendEditBusyNotRestored -> says(R.string.chat_notice_send_edit_busy_not_restored)
+        ChatNotice.SendEditKeptAsUnsent -> says(R.string.chat_notice_send_edit_kept_as_unsent)
+        ChatNotice.SendEditNotReachedKept -> says(R.string.chat_notice_send_edit_not_reached_kept)
+        is ChatNotice.TranslateInputFailed -> failed(R.string.chat_notice_config_failed, notice.detail)
+        }
+    }

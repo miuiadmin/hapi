@@ -524,15 +524,15 @@
     <string name="chat_notice_scratchlist_stage_failed">无法准备笔记的附件 — 请检查 hub 连接</string>
     <string name="chat_notice_scratchlist_rehydrate_failed">部分附件无法恢复到输入框</string>
     <string name="chat_notice_attachments_uploading">附件仍在上传 — 请稍候，或重试/移除失败的附件</string>
-    <string name="chat_notice_resume_failed">会话已停止，且无法恢复</string>
+    <string name="chat_notice_resume_failed">恢复会话失败</string>
     <string name="chat_notice_rename_failed">重命名会话失败</string>
     <string name="chat_notice_delete_failed">删除会话失败</string>
-    <string name="chat_notice_cancel_failed">取消队列消息失败</string>
-    <string name="chat_notice_edit_kept_draft">消息已取消 — 已保留当前草稿</string>
+    <string name="chat_notice_cancel_failed">没取消成，消息还在</string>
+    <string name="chat_notice_edit_kept_draft">输入框里还有没发的内容，这条消息留在原处。</string>
     <string name="chat_notice_edit_schedule_dropped">定时已取消 — 附件不支持定时发送</string>
     <string name="chat_notice_schedule_attachment_conflict">定时发送不能携带附件 — 请移除附件或取消定时</string>
     <string name="chat_notice_already_delivered">已发送给智能体</string>
-    <string name="chat_notice_steer_failed">插入消息失败</string>
+    <string name="chat_notice_steer_failed">插入失败，消息仍在队列中</string>
     <string name="chat_notice_deliver_now_unavailable">客户端未连接或暂时无法接收，消息仍在队列中</string>
     <string name="chat_notice_deliver_now_failed">立即发送失败，消息仍在队列中</string>
     <string name="chat_notice_request_already_handled">该请求已被处理</string>
@@ -620,6 +620,11 @@
     <string name="chat_notice_send_edit_busy_not_restored">发送结果仍未确认，未恢复草稿（消息可能仍在发送中）</string>
     <string name="chat_notice_send_edit_kept_as_unsent">输入框里还有没发的内容，这条消息留成了没发出去的一条，可以从那里再编辑。</string>
     <string name="chat_notice_send_edit_not_reached_kept">没连上服务器，还没确认取消。这条消息留着没发出去。</string>
+    <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
+    <string name="chat_notice_failed_body">操作失败，请重试。</string>
+    <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
+    <string name="chat_export_toast_title">对话已导出</string>
+    <string name="chat_export_toast_body">已下载 %1$s</string>
     <string name="stop_notice_stopping">正在停止</string>
     <string name="stop_notice_stopping_body">通常 1 秒内停下；5 秒还没停会自动强制停止。</string>
     <string name="stop_notice_force">强制停止</string>

@@ -35,6 +35,8 @@ import androidx.navigation.navArgument
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
+import app.hapi.companion.ui.components.HapiToastHost
+import app.hapi.companion.ui.components.HapiToastHostState
 import app.hapi.companion.feature.chat.blocks.*
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.share.ShareSeedConsumer
@@ -82,7 +84,10 @@ internal fun ChatHost(
     val latestNavigate by rememberUpdatedState(onNavigateToSession)
     val latestOpenSession by rememberUpdatedState(onOpenSession)
     val context = LocalContext.current
-    val snackbar = remember { SnackbarHostState() }
+    // The toasts said in this conversation, drawn over the top of it as the web's are
+    // (`ToastContainer.tsx`): the conversation draws them, or — while an inspector covers
+    // it — this host does, in the same place.
+    val toasts = remember { HapiToastHostState() }
 
     // Keep session events alive while any inspector is covering the conversation.
     LaunchedEffect(viewModel, context) {
@@ -90,14 +95,14 @@ internal fun ChatHost(
             when (event) {
                 is ChatEvent.SessionSuperseded -> latestNavigate(event.sessionId)
                 ChatEvent.SessionDeleted -> latestBack()
-                is ChatEvent.Notice -> launch { snackbar.showSnackbar(chatNoticeText(context, event.notice)) }
+                is ChatEvent.Notice -> toasts.show(chatNoticeToast(context, event.notice))
             }
         }
     }
 
     // Share-into-app: seed the composer once this session is live
     // and an armed share names it (see ShareSeedConsumer for the gating).
-    ShareSeedConsumer(viewModel, snackbar)
+    ShareSeedConsumer(viewModel, toasts)
 
     fun pauseReading() {
         reading.followsTail = false
@@ -127,7 +132,11 @@ internal fun ChatHost(
     }
     DisposableEffect(viewModel) {
         viewModel.start()
-        onDispose { viewModel.setTranscriptVisible(false) }
+        // Leaving the conversation takes its toasts down with it: they were said of it.
+        onDispose {
+            viewModel.setTranscriptVisible(false)
+            toasts.dismissAll()
+        }
     }
     LaunchedEffect(entry?.destination?.route) {
         if (entry?.destination?.route == "thread") viewModel.inspection.clearSelections()
@@ -157,7 +166,7 @@ internal fun ChatHost(
                 NavHost(navigation, startDestination = "thread") {
                     composable("thread") {
                         ChatScreen(
-                            viewModel, media, onBack, snackbarHostState = snackbar,
+                            viewModel, media, onBack, toasts = toasts,
                             dictation = dictation, onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
                             onOpenSession = { pauseReading(); onOpenSession(it) },
                             onOpenScratchlist = onOpenScratchlist?.let { open -> { pauseReading(); open() } },
@@ -194,8 +203,10 @@ internal fun ChatHost(
                         }
                     }
                 }
+                // An inspector covers the conversation: what is said meanwhile is toasted over it, where the
+                // conversation's own toasts are.
                 if (entry?.destination?.route != "thread") {
-                    SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+                    HapiToastHost(toasts, Modifier.align(Alignment.TopCenter))
                 }
             }
         }

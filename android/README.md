@@ -915,8 +915,7 @@ this device — ✕ is "Cancel sending" there (web `stopSend`, `cancelRow` and
   send, as above: an earlier request of it may be on its way. See "Sends
   typed behind another".
 
-Not as on the web yet: these notices are bottom snackbars, not the web's
-toasts.
+Said as toasts, as on the web — see "Toasts".
 
 ### Sends typed behind another
 
@@ -981,6 +980,41 @@ the row back as sent or queued, a failure says why.
   gets its own. Nothing is said of it once the screen is gone for good, nor of
   a row stopped on its wire meanwhile, and it is said once.
 
+### Toasts
+
+What the conversation has to say of what became of what the user did is said
+as the web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
+`components/ToastContainer.tsx`, `components/ui/Toast.tsx`;
+`ui/components/HapiToast.kt`).
+
+- **The strip**: across the whole width under the status bar's inset and 16px,
+  centred; each toast as wide as the screen less its 12px margins and at most
+  384px; several stand one under another, 8 between them, the first shown on
+  top; over everything else, sheets included.
+- **The card**: the web's toast — a 1px border, 12px of padding, a 14/20
+  semibold title, a 12/16 body in the hint's colour when there is one, a word
+  to press when there is one, and a literal "x". The shadow is Tailwind's
+  `shadow-lg`, drawn with `softShadow`.
+- **What one says**: a title, and under it what went wrong when there is
+  something to say of that — the hub's own words, as on the web. A notice
+  with nothing more to say has nothing under its title.
+- **How long**: six seconds (web `TOAST_DURATION_MS`) unless the one showing it
+  says otherwise. Shown again under the same name, it takes the place of the
+  one there, its time starting over. A touch on it, its "x" or its word takes
+  it down; the word does what it says once it has.
+- **Who uses it**: everything the conversation says of a send (the notices of
+  "A send stopped on its wire" and "Sends typed behind another", of a cancel,
+  a steer, a send now, a resume that failed), what the chat screen says of an
+  attachment, the microphone, the camera and an export — and the notice of a
+  stop, which is a toast on the web too: under its own name, up until it is
+  closed, its word leaving it in place for what follows the stop to say.
+  Leaving the conversation takes its toasts down with it.
+
+The words are the web's for the send's notices and for a cancel, a steer and a
+resume that failed; the other notices keep the app's own as yet, as titles.
+The other pages — the session list, files, the scratchlist — still say things
+in Material snackbars at the bottom.
+
 ### Stopping a session
 
 The Stop button starts a stop of its own, and a notice over the top of the
@@ -1011,8 +1045,8 @@ conversation says what is becoming of it (web `useStopSession.ts`,
   12px of padding, a 14/20 semibold title, a 12/16 body in the hint's colour,
   the word to press at the top right and a literal "x". The word's own box is
   24px high as on the web; what takes a finger is the notice's whole height
-  beside the words. The shadow is Tailwind's `shadow-lg`, drawn with
-  `softShadow`.
+  beside the words. It stands in the conversation's strip of toasts with
+  everything else it says (see "Toasts").
 
 ### The edges of the window
 

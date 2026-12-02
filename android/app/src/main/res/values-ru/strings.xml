@@ -521,15 +521,15 @@
     <string name="chat_notice_scratchlist_stage_failed">Не удалось подготовить вложения заметки — проверьте подключение к хабу</string>
     <string name="chat_notice_scratchlist_rehydrate_failed">Не удалось вернуть часть вложений в поле ввода</string>
     <string name="chat_notice_attachments_uploading">Вложения ещё загружаются — подождите либо повторите или удалите неудачные</string>
-    <string name="chat_notice_resume_failed">Сессия неактивна, и её не удалось возобновить</string>
+    <string name="chat_notice_resume_failed">Не удалось возобновить</string>
     <string name="chat_notice_rename_failed">Не удалось переименовать сессию</string>
     <string name="chat_notice_delete_failed">Не удалось удалить сессию</string>
-    <string name="chat_notice_cancel_failed">Не удалось отменить сообщение в очереди</string>
-    <string name="chat_notice_edit_kept_draft">Сообщение отменено — текущий черновик сохранён</string>
+    <string name="chat_notice_cancel_failed">Не удалось отменить — сообщение на месте</string>
+    <string name="chat_notice_edit_kept_draft">В поле ввода есть черновик, поэтому сообщение оставлено на месте.</string>
     <string name="chat_notice_edit_schedule_dropped">Расписание убрано — вложения нельзя отправить по расписанию</string>
     <string name="chat_notice_schedule_attachment_conflict">Отложенную отправку нельзя сочетать с вложениями — уберите вложения или расписание</string>
     <string name="chat_notice_already_delivered">Уже доставлено агенту</string>
-    <string name="chat_notice_steer_failed">Не удалось направить сообщение</string>
+    <string name="chat_notice_steer_failed">Не удалось направить — сообщение остаётся в очереди</string>
     <string name="chat_notice_deliver_now_unavailable">Раннер недоступен — сообщение остаётся в очереди</string>
     <string name="chat_notice_deliver_now_failed">Не удалось отправить — сообщение остаётся в очереди</string>
     <string name="chat_notice_request_already_handled">Запрос уже обработан</string>
@@ -617,6 +617,11 @@
     <string name="chat_notice_send_edit_busy_not_restored">Доставка всё ещё не завершена — черновик не восстановлен (может ещё быть в пути)</string>
     <string name="chat_notice_send_edit_kept_as_unsent">В поле ввода есть черновик, поэтому сообщение сохранено как неотправленное — его можно отредактировать там.</string>
     <string name="chat_notice_send_edit_not_reached_kept">Не удалось связаться с сервером, отмена пока не подтверждена. Сообщение сохранено как неотправленное.</string>
+    <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
+    <string name="chat_notice_failed_body">Операция не удалась. Попробуйте ещё раз.</string>
+    <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
+    <string name="chat_export_toast_title">Диалог экспортирован</string>
+    <string name="chat_export_toast_body">Скачан %1$s</string>
     <string name="stop_notice_stopping">Останавливаем</string>
     <string name="stop_notice_stopping_body">Обычно останавливается за секунду. Если через 5 секунд не остановится — будет остановлен принудительно.</string>
     <string name="stop_notice_force">Остановить принудительно</string>

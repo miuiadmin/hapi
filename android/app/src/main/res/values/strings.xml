@@ -518,15 +518,15 @@
     <string name="chat_notice_scratchlist_stage_failed">Couldn’t prepare the note’s attachments — check the hub connection</string>
     <string name="chat_notice_scratchlist_rehydrate_failed">Couldn’t re-add some attachments to the composer</string>
     <string name="chat_notice_attachments_uploading">Attachments are still uploading — wait, or retry/remove the failed ones</string>
-    <string name="chat_notice_resume_failed">Session is inactive and could not be resumed</string>
+    <string name="chat_notice_resume_failed">Resume failed</string>
     <string name="chat_notice_rename_failed">Failed to rename session</string>
     <string name="chat_notice_delete_failed">Failed to delete session</string>
-    <string name="chat_notice_cancel_failed">Failed to cancel queued message</string>
-    <string name="chat_notice_edit_kept_draft">Message cancelled — kept your current draft</string>
+    <string name="chat_notice_cancel_failed">Could not cancel — the message is still there</string>
+    <string name="chat_notice_edit_kept_draft">The composer holds a draft, so this message was left in place.</string>
     <string name="chat_notice_edit_schedule_dropped">Schedule dropped — attachments cannot be scheduled</string>
     <string name="chat_notice_schedule_attachment_conflict">Scheduled sends cannot carry attachments — remove the chips or clear the schedule</string>
     <string name="chat_notice_already_delivered">Already delivered to the agent</string>
-    <string name="chat_notice_steer_failed">Failed to steer message</string>
+    <string name="chat_notice_steer_failed">Steer failed — message stays queued</string>
     <string name="chat_notice_deliver_now_unavailable">Runner unavailable — message stays queued</string>
     <string name="chat_notice_deliver_now_failed">Send now failed — message stays queued</string>
     <string name="chat_notice_request_already_handled">Request was already handled</string>
@@ -614,6 +614,11 @@
     <string name="chat_notice_send_edit_busy_not_restored">Delivery still unresolved — draft not restored (may still be in flight)</string>
     <string name="chat_notice_send_edit_kept_as_unsent">The composer holds a draft, so this message was kept as not sent — edit it from there.</string>
     <string name="chat_notice_send_edit_not_reached_kept">Could not reach the server, so the cancel is not confirmed yet. The message is kept as not sent.</string>
+    <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
+    <string name="chat_notice_failed_body">Operation failed. Please try again.</string>
+    <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
+    <string name="chat_export_toast_title">Conversation exported</string>
+    <string name="chat_export_toast_body">Downloaded %1$s</string>
     <!-- The notice of a stop (web `stopNotice.*`), over the top of the conversation at each stage of the stop. -->
     <string name="stop_notice_stopping">Stopping</string>
     <string name="stop_notice_stopping_body">It usually stops within a second. If it has not stopped in 5 seconds, it is stopped for good.</string>
