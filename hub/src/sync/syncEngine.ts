@@ -255,10 +255,9 @@ function resumeRunAt(task: StoredSessionTask, intervalMs: number, now: number): 
 
 /**
  * How long a task's cancel waits for the CLI's answer. The queued-message
- * bar's cancel waits 500 ms; a task's cancel is the user saying "this must
- * not go out", and the answer is the only proof that it will not. A round
- * trip to a distant machine takes a few hundred ms, so 500 ms read as "no
- * answer" now and then. One attempt, no retry: a second ask would be
+ * bar's cancel waits 2 s; a task's cancel is the user saying "this must
+ * not go out", and the answer is the only proof that it will not, so it
+ * waits a little longer (3 s). One attempt, no retry: a second ask would be
  * answered `not-found` by a wrapper that removed the item on the first, and
  * `not-found` is no proof (some flavours answer false while they hold it).
  */

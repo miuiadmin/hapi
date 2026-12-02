@@ -853,7 +853,7 @@ describe('SyncEngine session tasks', () => {
         it('waits for a slow CLI: the probe gets the patient budget and the answer is cancelled', async () => {
             const h = harness()
             const { task, localId } = await pendingPrompt(h)
-            // A CLI that answers after 900 ms: within the task's budget, past the bar's 500 ms.
+            // A CLI that answers after 900 ms: within the task's budget.
             setCancel(h, async (id, prompt, options) => {
                 h.cancelOptions.push(options)
                 if (options?.probeTimeoutMs !== 3000) return { status: 'busy', localId: prompt }

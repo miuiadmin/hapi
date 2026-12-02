@@ -3,7 +3,7 @@
  *
  * Race-A: CLI ack returns { removed: true }  → DB DELETE + status='cancelled'
  * Race-B: CLI ack returns { removed: false } → indeterminate + status='busy'
- * Race-C: CLI ack times out (500 ms)         → indeterminate + status='busy'
+ * Race-C: CLI ack times out (2000 ms)        → indeterminate + status='busy'
  * Race-D (CLI offline): no CLI socket in room → immediate DELETE, message-cancelled emit, no ack call
  * Race-E (partial ack): broadcast ack receives err + [{ removed: true }] → DELETE + status='cancelled'
  */
@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AGENT_MESSAGE_PAYLOAD_TYPE, SESSION_TASK_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol'
-import { CANCELLED_BEFORE_ARRIVAL_TTL_MS, MessageService } from './messageService'
+import { CANCEL_PROBE_DEFAULT_MS, CANCELLED_BEFORE_ARRIVAL_TTL_MS, MessageService } from './messageService'
 import type { EventPublisher } from './eventPublisher'
 import { JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX } from './sessionJobWake'
 import { Store } from '../store'
@@ -990,31 +990,50 @@ describe('MessageService.cancelQueuedMessage race scenarios', () => {
             return { session, msg }
         }
 
-        it('confirms a CLI that answers after 900 ms when the caller waits 3000 ms, and not with the default budget', async () => {
-            const confirmed = makeTimedIo(900, (callback) => callback(null, [{ removed: true }]))
-            {
-                const store = makeStore()
-                const { session, msg } = queuedMessage(store, 'slow-confirmed')
-                const service = new MessageService(store, confirmed.io, makePublisher() as any)
+        it('confirms a CLI that answers after 700 ms with the default 2000 ms budget', async () => {
+            const slow = makeTimedIo(700, (callback) => callback(null, [{ removed: true }]))
+            const store = makeStore()
+            try {
+                const { session, msg } = queuedMessage(store, 'slow-700ms-default')
+                const service = new MessageService(store, slow.io, makePublisher() as any)
                 const started = Date.now()
-                const result = await service.cancelQueuedMessage(session.id, msg.id, { probeTimeoutMs: 3000 })
-                expect(result).toEqual({ status: 'cancelled', localId: 'local-slow-confirmed' })
-                expect(Date.now() - started).toBeGreaterThanOrEqual(850)
+                const result = await service.cancelQueuedMessage(session.id, msg.id)
+                expect(result).toEqual({ status: 'cancelled', localId: 'local-slow-700ms-default' })
+                expect(Date.now() - started).toBeGreaterThanOrEqual(650)
                 expect(store.messages.lookupQueuedMessage(session.id, msg.id)).toEqual({ status: 'absent' })
+            } finally {
+                store.close()
+            }
+            expect(slow.timeouts).toEqual([2000])
+        })
+
+        it('confirms a CLI that answers after 2300 ms when the caller waits 3000 ms, and not with the default 2000 ms budget', async () => {
+            const confirmed = makeTimedIo(2300, (callback) => callback(null, [{ removed: true }]))
+            const impatient = makeTimedIo(2300, (callback) => callback(null, [{ removed: true }]))
+            const store1 = makeStore()
+            const store2 = makeStore()
+            try {
+                const c = queuedMessage(store1, 'slow-confirmed')
+                const d = queuedMessage(store2, 'slow-default')
+                const service1 = new MessageService(store1, confirmed.io, makePublisher() as any)
+                const service2 = new MessageService(store2, impatient.io, makePublisher() as any)
+                const started = Date.now()
+                const [resConfirmed, resDefault] = await Promise.all([
+                    service1.cancelQueuedMessage(c.session.id, c.msg.id, { probeTimeoutMs: 3000 }),
+                    service2.cancelQueuedMessage(d.session.id, d.msg.id)
+                ])
+                expect(resConfirmed).toEqual({ status: 'cancelled', localId: 'local-slow-confirmed' })
+                expect(Date.now() - started).toBeGreaterThanOrEqual(2200)
+                expect(store1.messages.lookupQueuedMessage(c.session.id, c.msg.id)).toEqual({ status: 'absent' })
+                // The hub gave up at 2000 ms: the row is held as indeterminate, not cancelled.
+                expect(resDefault).toEqual({ status: 'busy', localId: 'local-slow-default' })
+                expect(store2.messages.lookupQueuedMessage(d.session.id, d.msg.id)).toMatchObject({ status: 'indeterminate' })
+            } finally {
+                store1.close()
+                store2.close()
             }
             expect(confirmed.timeouts).toEqual([3000])
-
-            const impatient = makeTimedIo(900, (callback) => callback(null, [{ removed: true }]))
-            {
-                const store = makeStore()
-                const { session, msg } = queuedMessage(store, 'slow-default')
-                const service = new MessageService(store, impatient.io, makePublisher() as any)
-                const result = await service.cancelQueuedMessage(session.id, msg.id)
-                // The hub gave up at 500 ms: the row is held as indeterminate, not cancelled.
-                expect(result).toEqual({ status: 'busy', localId: 'local-slow-default' })
-                expect(store.messages.lookupQueuedMessage(session.id, msg.id)).toMatchObject({ status: 'indeterminate' })
-            }
-            expect(impatient.timeouts).toEqual([500])
+            expect(impatient.timeouts).toEqual([2000])
         })
 
         it('passes the budget to the probe of a dispatching row and of an indeterminate row', async () => {
@@ -1039,7 +1058,8 @@ describe('MessageService.cancelQueuedMessage race scenarios', () => {
             }
         })
 
-        it('a caller without options gets the 500 ms budget and the result as before', async () => {
+        it('a caller without options gets the 2000 ms budget and the result as before', async () => {
+            expect(CANCEL_PROBE_DEFAULT_MS).toBe(2000)
             const timed = makeTimedIo(0, (callback) => callback(null, [{ removed: true }]))
             const store = makeStore()
             const { session, msg } = queuedMessage(store, 'plain')
@@ -1047,11 +1067,70 @@ describe('MessageService.cancelQueuedMessage race scenarios', () => {
             const result = await service.cancelQueuedMessage(session.id, msg.id)
             expect(result).toEqual({ status: 'cancelled', localId: 'local-plain' })
             expect('unconfirmed' in result).toBe(false)
-            expect(timed.timeouts).toEqual([500])
+            expect(timed.timeouts).toEqual([2000])
             // An empty options object is the same as none.
             const second = queuedMessage(store, 'plain2')
             expect(await service.cancelQueuedMessage(second.session.id, second.msg.id, {})).toEqual({ status: 'cancelled', localId: 'local-plain2' })
-            expect(timed.timeouts).toEqual([500, 500])
+            expect(timed.timeouts).toEqual([2000, 2000])
+        })
+
+        it('uses the 2000 ms probe budget in retryIndeterminateMessage and deliverQueuedMessageNow (700 ms CLI answer)', async () => {
+            const makeSlowProbeIo = () => {
+                const timeouts: number[] = []
+                const socketSet = new Set(['socket-0'])
+                const io = {
+                    of: (_ns: string) => ({
+                        to: (_room: string) => ({
+                            timeout: (ms: number) => {
+                                timeouts.push(ms)
+                                return {
+                                    emit: (_event: string, data: { body?: { t?: string } }, callback: AckCallback) => {
+                                        const isCancel = data?.body?.t === 'cancel-queued-message'
+                                        const answerAfterMs = isCancel ? 700 : 10
+                                        const answerTimer = setTimeout(() => {
+                                            clearTimeout(timeoutTimer)
+                                            callback(null, isCancel
+                                                ? [{ removed: false }]
+                                                : [{ removed: false, accepted: true }])
+                                        }, answerAfterMs)
+                                        const timeoutTimer = setTimeout(() => {
+                                            clearTimeout(answerTimer)
+                                            callback(new Error('operation has timed out'), [])
+                                        }, ms)
+                                    }
+                                }
+                            },
+                            emit: () => {}
+                        }),
+                        adapter: { rooms: { get: (_roomName: string) => socketSet } }
+                    })
+                } as unknown as Server
+                return { io, timeouts }
+            }
+
+            const retryIo = makeSlowProbeIo()
+            const deliverIo = makeSlowProbeIo()
+            const store1 = makeStore()
+            const store2 = makeStore()
+            try {
+                const r = queuedMessage(store1, 'retry-700ms')
+                store1.messages.markMessagesIndeterminate(r.session.id, [r.msg.localId!])
+                const d = queuedMessage(store2, 'deliver-700ms')
+                const retrySvc = new MessageService(store1, retryIo.io, makePublisher() as any)
+                const deliverSvc = new MessageService(store2, deliverIo.io, makePublisher() as any)
+
+                const [retryResult, deliverResult] = await Promise.all([
+                    retrySvc.retryIndeterminateMessage(r.session.id, r.msg.id),
+                    deliverSvc.deliverQueuedMessageNow(d.session.id, d.msg.id)
+                ])
+                expect(retryResult).toEqual({ status: 'retried', localId: 'local-retry-700ms' })
+                expect(deliverResult).toEqual({ status: 'delivered', localId: 'local-deliver-700ms' })
+            } finally {
+                store1.close()
+                store2.close()
+            }
+            expect(retryIo.timeouts).toEqual([2000, 5000])
+            expect(deliverIo.timeouts).toEqual([2000, 5000])
         })
 
         it('reports unconfirmed when it removed the row with no CLI socket in the room', async () => {
@@ -2944,17 +3023,21 @@ describe('MessageService deliverQueuedMessageNow', () => {
         const session = makeSession(store, 'deliver-rollback')
         store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'rollback' } }, 'rb-q')
         let calls = 0
+        const timeouts: number[] = []
         const broadcastRoom = {
-            timeout: (_ms: number) => ({
-                emit: (_event: string, _data: unknown, callback: AckCallback) => {
-                    calls += 1
-                    // 1 = probe, 2 = retry (accepted), 3/4 = rollback cancel
-                    // fan-out to both sockets now in the room.
-                    callback(null, calls === 1
-                        ? [{ removed: false }]
-                        : [{ removed: false, accepted: true }])
+            timeout: (ms: number) => {
+                timeouts.push(ms)
+                return {
+                    emit: (_event: string, _data: unknown, callback: AckCallback) => {
+                        calls += 1
+                        // 1 = probe, 2 = retry (accepted), 3/4 = rollback cancel
+                        // fan-out to both sockets now in the room.
+                        callback(null, calls === 1
+                            ? [{ removed: false }]
+                            : [{ removed: false, accepted: true }])
+                    }
                 }
-            }),
+            },
             emit: () => {}
         }
         // socket-0 alone at entry and probe; socket-1 joins before the retry
@@ -2971,6 +3054,7 @@ describe('MessageService deliverQueuedMessageNow', () => {
         // Probe + retry + rollback cancel fan-out all left the hub; the row
         // reads as still queued to the caller.
         expect(calls).toBe(4)
+        expect(timeouts).toEqual([2000, 5000, 2000, 2000])
         expect(store.messages.lookupQueuedMessage(session.id, 'rb-q').status).toBe('queued')
         store.close()
     })

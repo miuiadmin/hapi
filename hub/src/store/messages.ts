@@ -1459,9 +1459,9 @@ export type CancelQueuedMessageResult =
 export type CancelQueuedMessageOptions = {
     /**
      * How long to wait for the CLI's answer to the cancel. The default
-     * (500 ms) suits the queued-message bar. A task cancelling its prompt
+     * (2 s) suits the queued-message bar. A task cancelling its prompt
      * waits longer: the answer is the only proof that the prompt will not go
-     * out, and a round trip to a distant machine takes a few hundred ms.
+     * out.
      */
     probeTimeoutMs?: number
 }

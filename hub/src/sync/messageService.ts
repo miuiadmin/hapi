@@ -35,7 +35,7 @@ type MessagePosition = { at: number; seq: number }
 export type CliCancelAckResult = 'removed' | 'in-flight' | 'indeterminate' | 'consumed' | 'not-found' | 'timeout'
 
 /** How long a cancel waits for the CLI's answer unless the caller asks for more. */
-export const CANCEL_PROBE_DEFAULT_MS = 500
+export const CANCEL_PROBE_DEFAULT_MS = 2_000
 
 /**
  * A device cancels a send while a request of it is on the wire, and may be gone by the time that
@@ -918,7 +918,10 @@ export class MessageService {
                 // the real outcome instead of a deferral it must retry.
                 await Promise.race([
                     inFlight,
-                    new Promise<void>(resolve => { const t = setTimeout(resolve, 7000); t.unref?.() })
+                    new Promise<void>(resolve => {
+                        const t = setTimeout(resolve, CANCEL_PROBE_DEFAULT_MS + MessageService.FORCED_RETRY_ACK_TIMEOUT_MS + 1_500)
+                        t.unref?.()
+                    })
                 ]).catch(() => {})
             }
             if (this.activeDeliverNow.has(key)) {
@@ -1255,7 +1258,7 @@ export class MessageService {
             return { status: 'retry-unavailable', localId: lookup.localId }
         }
 
-        const cancelResult = (await this.requestCliCancelAck(sessionId, lookup.localId, messageId, 500)).result
+        const cancelResult = (await this.requestCliCancelAck(sessionId, lookup.localId, messageId, CANCEL_PROBE_DEFAULT_MS)).result
         if (cancelResult === 'consumed') {
             const settled = this.recordConsumedAcknowledgement(sessionId, lookup.localId)
             return settled.status === 'invoked'
@@ -1472,7 +1475,7 @@ export class MessageService {
                 return { status: 'unavailable', localId: lookup.localId }
             }
 
-            const probe = await this.requestCliCancelAck(sessionId, lookup.localId, messageId, 500)
+            const probe = await this.requestCliCancelAck(sessionId, lookup.localId, messageId, CANCEL_PROBE_DEFAULT_MS)
             const cancelResult = probe.result
             if (cancelResult === 'consumed') {
                 const settled = this.recordConsumedAcknowledgement(sessionId, lookup.localId)
@@ -1555,7 +1558,7 @@ export class MessageService {
                 // socket just admitted (the cancel fan-out also reaches any
                 // copy a joining runner replayed), so the row cannot execute
                 // twice; the caller sees the row as still queued.
-                void this.requestCliCancelAck(sessionId, lookup.localId, messageId, 500)
+                void this.requestCliCancelAck(sessionId, lookup.localId, messageId, CANCEL_PROBE_DEFAULT_MS)
                 return { status: 'unavailable', localId: lookup.localId }
             }
             // Admission stamps the row dispatching: until the CLI's
