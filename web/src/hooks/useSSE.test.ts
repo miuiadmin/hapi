@@ -63,7 +63,6 @@ class FakeEventSource {
 
 function renderUseSSE(options?: {
     onDisconnect?: (reason: string) => void
-    onConnect?: (info: SseConnectInfo) => void
     scope?: 'global' | 'full'
 }) {
     const queryClient = new QueryClient()
@@ -76,8 +75,7 @@ function renderUseSSE(options?: {
         subscription: { all: true },
         scope: options?.scope,
         onEvent: () => {},
-        onDisconnect: options?.onDisconnect,
-        onConnect: options?.onConnect
+        onDisconnect: options?.onDisconnect
     }), { wrapper })
     return { ...hook, queryClient }
 }
@@ -131,7 +129,7 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         unmount()
     })
 
-    it('asks the hub to hold its events while the page is hidden, on every connection', () => {
+    it('asks the hub for hold on every connection it opens', () => {
         const { unmount } = renderUseSSE()
 
         const holdOf = (index: number) => new URL(FakeEventSource.instances[index]!.url).searchParams.get('hold')
@@ -146,32 +144,25 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         unmount()
     })
 
-    it('is caught up by the hub on the same connection after a short hide', () => {
-        const onConnect = vi.fn()
-        const onDisconnect = vi.fn()
-        const { unmount } = renderUseSSE({ onConnect, onDisconnect })
+    it('does not reopen a stream the hub ended while the page was hidden, and reopens it as soon as the page is back', () => {
+        // With `hold` the hub ends a stream a little after its page goes hidden — after ten seconds or
+        // so, well inside the 45 s after which the page would reconnect by itself.
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        const { unmount } = renderUseSSE()
 
         act(() => { FakeEventSource.instances[0]?.simulateOpen() })
-        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-1', resume: 'gap' } }) })
-        expect(onConnect).toHaveBeenLastCalledWith({ resumed: false, initial: true, sessionId: null })
+        // The stream is ended under a hidden page.
+        act(() => { FakeEventSource.instances[0]?.onerror?.({}) })
+        expect(FakeEventSource.instances[0]?.readyState).toBe(FakeEventSource.CLOSED)
 
-        // Hidden for 20s: under the 45s threshold, so the connection is kept.
-        act(() => { vi.advanceTimersByTime(20_000) })
+        // Nothing is reopened while nobody is looking, however long that takes.
+        act(() => { vi.advanceTimersByTime(120_000) })
+        expect(FakeEventSource.instances).toHaveLength(1)
+
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
         act(() => { document.dispatchEvent(new Event('visibilitychange')) })
-        expect(FakeEventSource.instances).toHaveLength(1)
-
-        // The page is back: the hub replays what it held, headed by a resumed handshake.
-        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'resumed', subscriptionId: 'sub-1', resume: 'ok' } }) })
-        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'session-updated', sessionId: 's1' }) })
-
-        expect(onConnect).toHaveBeenLastCalledWith({ resumed: true, initial: true, sessionId: null })
-        expect(onDisconnect).not.toHaveBeenCalled()
-        expect(FakeEventSource.instances).toHaveLength(1)
-
-        // A catch-up the hub could not complete is a gap to resync from.
-        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'resumed', subscriptionId: 'sub-1', resume: 'gap' } }) })
-        expect(onConnect).toHaveBeenLastCalledWith({ resumed: false, initial: true, sessionId: null })
-        expect(FakeEventSource.instances).toHaveLength(1)
+        expect(FakeEventSource.instances).toHaveLength(2)
+        expect(new URL(FakeEventSource.instances[1]!.url).searchParams.get('hold')).toBe('true')
 
         unmount()
     })

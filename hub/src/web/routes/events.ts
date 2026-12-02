@@ -164,9 +164,8 @@ export function createEventsRoutes(
         if (!updated) {
             return c.json({ error: 'Subscription not found' }, 404)
         }
-        // A connection that asked to be held while its page is hidden is
-        // silent from this report on, and caught up on the next one that says
-        // visible (see SSEManager.subscribe).
+        // A connection that asked to be held is ended once its page has
+        // been hidden for a while (see SSEManager.subscribe).
         getSseManager()?.noteVisibility(parsed.data.subscriptionId, parsed.data.visibility)
 
         return c.json({ ok: true })

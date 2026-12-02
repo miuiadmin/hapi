@@ -83,43 +83,20 @@ const update = (sessionId: string) => ({ type: 'session-updated', sessionId, nam
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 describe('GET /api/events with hold', () => {
-    it('is silent while the page is hidden and catches up on the same connection', async () => {
+    // A heartbeat every 5 ms; a stream is ended at the first heartbeat after its page has been
+    // hidden for 200 ms. A look at 60 ms is safely before that, one at 450 ms safely after it.
+    function build() {
         const tracker = new VisibilityTracker()
-        const manager = new SSEManager(0, tracker)
-        const app = buildApp(manager, tracker)
+        const manager = new SSEManager(5, tracker, { holdCloseMs: 200 })
+        return { app: buildApp(manager, tracker), manager }
+    }
 
-        const res = await app.request('/api/events?all=true&visibility=visible&hold=true')
-        const stream = pump(res)
-        await stream.wait(1)
-        const handshake = stream.frames[0]!.data.data as { status: string; subscriptionId: string }
-        expect(handshake.status).toBe('connected')
-        const { subscriptionId } = handshake
+    /** What the page was sent, without the heartbeats. */
+    const content = (stream: ReturnType<typeof pump>) =>
+        stream.frames.filter((frame) => frame.data.type !== 'heartbeat').map((frame) => frame.data.sessionId ?? frame.data.type)
 
-        expect((await report(app, subscriptionId, 'hidden')).status).toBe(200)
-        manager.broadcast(update('s1'))
-        manager.broadcast(update('s2'))
-        await pause(40)
-        expect(stream.frames).toHaveLength(1)
-
-        expect((await report(app, subscriptionId, 'visible')).status).toBe(200)
-        await stream.wait(4)
-        expect(stream.frames[1]).toMatchObject({
-            id: null,
-            data: { type: 'connection-changed', data: { status: 'resumed', subscriptionId, resume: 'ok' } }
-        })
-        expect(stream.frames.slice(2).map((frame) => [frame.id !== null, frame.data.sessionId])).toEqual([[true, 's1'], [true, 's2']])
-
-        // Live again, on the same connection.
-        manager.broadcast(update('s3'))
-        await stream.wait(5)
-        expect(stream.frames.slice(4).map((frame) => frame.data.sessionId)).toEqual(['s3'])
-        stream.cancel()
-    })
-
-    it('says gap when the page was hidden for more than the replay ring holds', async () => {
-        const tracker = new VisibilityTracker()
-        const manager = new SSEManager(0, tracker)
-        const app = buildApp(manager, tracker)
+    it('ends a stream once its page has been hidden for a while', async () => {
+        const { app, manager } = build()
 
         const res = await app.request('/api/events?all=true&visibility=visible&hold=true')
         const stream = pump(res)
@@ -127,40 +104,53 @@ describe('GET /api/events with hold', () => {
         const { subscriptionId } = stream.frames[0]!.data.data as { subscriptionId: string }
 
         expect((await report(app, subscriptionId, 'hidden')).status).toBe(200)
-        for (let i = 0; i < 600; i++) {
-            manager.broadcast(update(`s${i}`))
-        }
-        expect((await report(app, subscriptionId, 'visible')).status).toBe(200)
+        // Until the stream is ended the page gets what it always got.
+        manager.broadcast(update('s1'))
         await stream.wait(2)
-        await pause(20)
-        expect(stream.frames).toHaveLength(2)
-        expect(stream.frames[1]!.data).toMatchObject({ type: 'connection-changed', data: { status: 'resumed', resume: 'gap' } })
+
+        await stream.done
+        expect(stream.isEnded()).toBe(true)
+        expect(content(stream)).toEqual(['connection-changed', 's1'])
+        // Gone from the hub too: a later report for it is not known any more.
+        expect(manager.hasSubscription(subscriptionId)).toBe(false)
+        expect((await report(app, subscriptionId, 'visible')).status).toBe(404)
+    })
+
+    it('keeps a stream whose page came back before that', async () => {
+        const { app, manager } = build()
+
+        const res = await app.request('/api/events?all=true&visibility=visible&hold=true')
+        const stream = pump(res)
+        await stream.wait(1)
+        const { subscriptionId } = stream.frames[0]!.data.data as { subscriptionId: string }
+
+        expect((await report(app, subscriptionId, 'hidden')).status).toBe(200)
+        await pause(60)
+        expect((await report(app, subscriptionId, 'visible')).status).toBe(200)
+        await pause(390)
+        expect(stream.isEnded()).toBe(false)
+
+        // The same stream, still live.
+        manager.broadcast(update('s2'))
+        await stream.wait(stream.frames.length + 1)
+        expect(content(stream)).toEqual(['connection-changed', 's2'])
         stream.cancel()
     })
 
-    it('holds a page that is hidden when it connects', async () => {
-        const tracker = new VisibilityTracker()
-        const manager = new SSEManager(0, tracker)
-        const app = buildApp(manager, tracker)
+    it('ends a stream that connected while its page was hidden', async () => {
+        const { app } = build()
 
         const res = await app.request('/api/events?all=true&visibility=hidden&hold=true')
         const stream = pump(res)
         await stream.wait(1)
-        const { subscriptionId } = stream.frames[0]!.data.data as { subscriptionId: string }
-        manager.broadcast(update('s1'))
-        await pause(40)
-        expect(stream.frames).toHaveLength(1)
 
-        expect((await report(app, subscriptionId, 'visible')).status).toBe(200)
-        await stream.wait(3)
-        expect(stream.frames.slice(1).map((frame) => frame.data.sessionId ?? frame.data.type)).toEqual(['connection-changed', 's1'])
-        stream.cancel()
+        await stream.done
+        expect(stream.isEnded()).toBe(true)
+        expect(content(stream)).toEqual(['connection-changed'])
     })
 
-    it('a stream that did not ask to be held is written to while hidden, as before', async () => {
-        const tracker = new VisibilityTracker()
-        const manager = new SSEManager(0, tracker)
-        const app = buildApp(manager, tracker)
+    it('keeps a stream that did not ask for hold while its page is hidden, as before', async () => {
+        const { app, manager } = build()
 
         const res = await app.request('/api/events?all=true&visibility=visible')
         const stream = pump(res)
@@ -170,24 +160,9 @@ describe('GET /api/events with hold', () => {
         expect((await report(app, subscriptionId, 'hidden')).status).toBe(200)
         manager.broadcast(update('s1'))
         await stream.wait(2)
-        expect((await report(app, subscriptionId, 'visible')).status).toBe(200)
-        await pause(20)
-        expect(stream.frames.slice(1).map((frame) => frame.data.sessionId ?? frame.data.type)).toEqual(['s1'])
+        await pause(450)
+        expect(stream.isEnded()).toBe(false)
+        expect(content(stream)).toEqual(['connection-changed', 's1'])
         stream.cancel()
-    })
-
-    it('ends a holding stream whose page never came back', async () => {
-        const tracker = new VisibilityTracker()
-        const manager = new SSEManager(5, tracker, { holdMaxMs: 40 })
-        const app = buildApp(manager, tracker)
-
-        const res = await app.request('/api/events?all=true&visibility=hidden&hold=true')
-        const stream = pump(res)
-        await stream.wait(1)
-        await stream.done
-
-        expect(stream.isEnded()).toBe(true)
-        expect(stream.frames).toHaveLength(1)
-        expect(manager.hasSubscription((stream.frames[0]!.data.data as { subscriptionId: string }).subscriptionId)).toBe(false)
     })
 })

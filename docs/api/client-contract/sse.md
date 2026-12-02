@@ -21,8 +21,8 @@ Source of truth: `hub/src/web/routes/events.ts`, `hub/src/sse/sseManager.ts`, `h
 | `sessionId` | session id | Session-scoped subscription. |
 | `machineId` | machine id | Machine-scoped subscription (web does not use this). |
 | `visibility` | `visible` \| `hidden` | Initial visibility state. Anything other than the literal `visible` is treated as `hidden` (the default). See [Visibility](#visibility). |
+| `hold` | `true` \| `1` | Ask the hub to end this connection once its page has been hidden for a while, instead of keeping on writing to a page nobody is looking at. Off by default; the web client sets it. See [Hold while hidden](#hold-while-hidden). |
 | `lastEventId` | event id | Resume cursor for manually rebuilt connections. The standard `Last-Event-ID` **request header wins** over this param when both are present (auto-reconnecting EventSource implementations send the header). |
-| `hold` | `true` \| `1` | Hold this connection while its page is hidden. Off by default; the web client sets it. See [Hold while hidden](#hold-while-hidden). |
 
 Up-front checks, before any bytes stream:
 
@@ -76,8 +76,6 @@ On subscribe the hub emits, **in this guaranteed order**:
 
 Live broadcasts that occur while the replay is being written are queued server-side and flushed after it, so ordering is preserved.
 
-The same handshake is sent again **on a connection that is still open** when a holding one is caught up (see [Hold while hidden](#hold-while-hidden)), with `status: "resumed"` in place of `"connected"` and the same `subscriptionId`. Read it exactly as the subscribe handshake: the `resume` verdict says whether the replay that follows is complete.
-
 | `resume` verdict | Meaning | Client action |
 |---|---|---|
 | `ok` | The replay that follows contains **every** event missed since the cursor. | Skip the REST resync entirely. |
@@ -125,7 +123,7 @@ Hub-side delivery (`SSEManager.shouldSend`):
 | Event type | Delivered to |
 |---|---|
 | `connection-changed` | the connection itself |
-| `heartbeat` | every connection; not a holding one while its page is hidden |
+| `heartbeat` | every connection |
 | `toast` | every **visible** connection in the namespace, regardless of filter (no `id`, never replayed) |
 | `message-received`, `scheduled-matured` | `all=true` connections + matching `sessionId` connections |
 | `session-added` / `session-updated` / `session-removed` / `session-ended` / `messages-invalidated` / `messages-consumed` / `messages-indeterminate` / `messages-requeued` / `message-cancelled` / `session-tasks-changed` | `all=true` connections + matching `sessionId` connections |
@@ -159,7 +157,7 @@ Schema: `SyncEventSchema` in `shared/src/schemas.ts` (discriminated on `type`). 
 | `messages-requeued` | `sessionId`, `localIds: string[]` | An explicit Retry restored delivery to the normal queue. Clear the indeterminate marker. |
 | `message-cancelled` | `sessionId`, `messageId`, `localId?` | A queued message was cancelled: remove the row (match by `messageId` **or** `localId`). |
 | `heartbeat` | `data?: {timestamp}` | Feed the staleness watchdog. No other action. **Carries no `id`.** |
-| `connection-changed` | `data?: {status, subscriptionId?, resume?: 'ok'\|'gap'}` | Handshake (`status: "connected"` on subscribe, `"resumed"` when a holding connection is caught up); see [Handshake and resume](#handshake-and-resume). Store `subscriptionId` for visibility reporting. **Carries no `id`.** |
+| `connection-changed` | `data?: {status, subscriptionId?, resume?: 'ok'\|'gap'}` | Handshake; see [Handshake and resume](#handshake-and-resume). Store `subscriptionId` for visibility reporting. **Carries no `id`.** |
 
 ---
 
@@ -234,22 +232,21 @@ Client rules:
 
 Semantics (`hub/src/visibility/visibilityTracker.ts`, `hub/src/push/pushNotificationChannel.ts`): Android/iOS native delivery is independent of Web visibility. When a native provider accepts a notification for at least one device, the hub skips the Web Push/toast duplicate for that dispatch. Otherwise, if **any** connection in the namespace is visible, the hub first sends **`toast` SSE frames to visible connections**. Web Push is the fallback when no connection is visible or toast delivery reaches zero connections. Provider acceptance is not a handset delivery receipt — see the [native companion contract](../native-companion-contract.md).
 
-A client that uses `hold` relies on these reports: one that says `hidden` stops the stream, one that says `visible` restarts it (see [Hold while hidden](#hold-while-hidden)).
-
 Native rule: report `visible` on foreground and `hidden` on background, every time. A stale `visible` report can divert the namespace's Web Push fallback into unseen toast frames; it does not disable native push. The native app separately suppresses its local notification when the corresponding chat is already open in the foreground.
 
 ### Hold while hidden
 
-`GET /api/events?…&hold=true`. From the moment a page reports `hidden` nothing new is written to it — no events, no heartbeats — until it reports `visible` again, when everything it missed is replayed to it on the **same connection**, after a `connection-changed` handshake with `status: "resumed"`.
+`GET /api/events?…&hold=true`. Once the page has reported `hidden` and stays hidden for about ten seconds more, the hub ends the connection — at its next heartbeat, so somewhere in the ten to forty seconds after the report. Until then the page gets what it always got. A page that connects while already hidden is ended the same way, counted from when it connected.
 
-Why it exists: a phone that has put its browser away stops acknowledging what is sent to it. Whatever the hub keeps sending then waits in the socket, and the page's first request on waking queues behind it until that socket gives up — tens of seconds to minutes. A holding connection leaves nothing waiting. The cost: a page that is hidden misses its events until it is back, so a client that uses `hold` must act on the `resumed` handshake exactly like the subscribe one (a `gap` verdict is a full refetch).
+Why: a phone that has put its browser away keeps the page hidden for minutes before it suspends and stops acknowledging what is sent to it. Whatever the hub keeps writing then waits in the socket, and the page's first request on waking queues behind it for as long as the socket's retransmissions go unanswered — tens of seconds to minutes. A connection that was ended while the phone still acknowledges leaves nothing waiting.
 
-- While hidden, a holding connection is sent nothing new. What was already on its way when the page reported `hidden` — a replay it was still connecting with, events queued behind a slow write — still arrives, in order, and nothing follows it until the page is back. There is no heartbeat to watch meanwhile: do not judge such a connection stale because of silence while it is hidden.
-- The catch-up keeps its place in the page's stream: it goes after anything the page had already accepted and before anything that arrives once the page is back. Every event reaches the page once, in the order it was broadcast.
-- A page that was hidden for no event is not written to when it returns.
-- A holding connection whose page stays hidden for more than 6 hours is ended by the hub; the client reconnects as after any drop.
-- A proxy between the two may not let a response stay silent that long: Cloudflare's proxy, for one, ends a response whose origin sends nothing for its read timeout (125 s). Behind such a proxy a holding stream is cut while its page is hidden, and the page reconnects on return as it would without `hold`. The point of `hold` is for clients that reach the hub directly.
-- Replays fold live-stream snapshots and report a `gap` when the ring no longer reaches back to the moment the page went hidden, exactly as on reconnect.
+What a client that sets `hold` has to do:
+
+- Report visibility on every change, as above. The hub counts from the `hidden` report: a page that never reports is never ended and gets the stream it would get without `hold`.
+- Do not reconnect while hidden. The end of the stream arrives while nobody is looking; reconnect when the page is visible again, with `Last-Event-Id`, as after any drop.
+- Expect the connection to be gone after any hide longer than that. A hide of a moment usually keeps the same connection.
+
+Connections without `hold` are not affected.
 
 ---
 

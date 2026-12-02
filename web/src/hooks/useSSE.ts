@@ -277,8 +277,10 @@ function buildEventsUrl(
     // acknowledging what the hub sends it, and whatever the hub keeps sending
     // waits in the socket: the first request the page makes on waking queues
     // behind it, for as long as the socket's retransmissions stay unanswered.
-    // The hub writes nothing to a holding connection until the page is visible
-    // again, and replays what it missed then.
+    // With this the hub ends the connection a little after the page goes
+    // hidden, while the phone still acknowledges, and the page reconnects
+    // with its cursor once it is visible again — as it does on its own
+    // after 45 s away in any case.
     params.set('hold', 'true')
 
     const path = `/api/events?${params.toString()}`
