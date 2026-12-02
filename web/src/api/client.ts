@@ -382,6 +382,20 @@ export const FIRST_PAINT_MIN_CONVERSATION = 1
 /** How long a page started on the tap (first page or reconcile's fingerprint list) waits for the session to ask for it. */
 export const PREFETCHED_PAGE_TTL_MS = 5_000
 
+/**
+ * A request the page cut on purpose, because something took its place before the answer
+ * came: another request for the same page, a newer sync of the window, a new tap. Not a
+ * line that failed and not a page that timed out.
+ */
+export class SupersededRequestError extends Error {
+    readonly superseded = true
+
+    constructor(what: string) {
+        super(what)
+        this.name = 'SupersededRequestError'
+    }
+}
+
 export type MessagesPageOptions = {
     beforeSeq?: number | null
     beforeAt?: number | null
@@ -941,6 +955,8 @@ export class ApiClient {
         for (const [key, entry] of this.prefetchedPages) {
             if (now - entry.at > PREFETCHED_PAGE_TTL_MS) {
                 this.prefetchedPages.delete(key)
+                // Still out after all that time: nobody will take it, and it is only reading the line.
+                entry.abort(new SupersededRequestError('The prefetched page expired before anything asked for it'))
             }
         }
     }
@@ -1014,11 +1030,19 @@ export class ApiClient {
     }
 
     private stashPrefetchedPage(sessionId: string, query: string): void {
+        this.dropExpiredPrefetchedPages()
+        const key = ApiClient.prefetchedKey(sessionId, query)
+        // A second tap for the same page supersedes the unconsumed prefetch: cut it so two
+        // copies of the same manifest or first page do not download side by side (S14).
+        const existing = this.prefetchedPages.get(key)
+        if (existing) {
+            this.prefetchedPages.delete(key)
+            existing.abort(new SupersededRequestError('The prefetched page was asked for again before anything took it'))
+        }
         const controller = new AbortController()
         const response = this.request<MessagesResponse>(this.messagesUrl(sessionId, query), { signal: controller.signal })
         void response.catch(() => {})
-        this.dropExpiredPrefetchedPages()
-        this.prefetchedPages.set(ApiClient.prefetchedKey(sessionId, query), {
+        this.prefetchedPages.set(key, {
             sessionId,
             query,
             at: Date.now(),

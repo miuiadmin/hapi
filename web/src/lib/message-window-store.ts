@@ -1,7 +1,7 @@
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 import { sanitizeTelemetryText } from '@hapi/protocol/telemetry'
 import { getLiveReasoningStreamId, getReasoningStreamId, getTextLiveStreamId, getTextStreamId, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
-import type { ApiClient } from '@/api/client'
+import { SupersededRequestError, type ApiClient } from '@/api/client'
 import { normalizeDecryptedMessage } from '@/chat/normalize'
 import { reduceChatBlocks } from '@/chat/reducer'
 import { buildVisibleChatBlocks, isEligibleForToolGrouping } from '@/chat/toolGroups'
@@ -178,6 +178,69 @@ const states = new Map<string, InternalState>()
 const sessionAccessOrder = new Map<string, true>()
 const listeners = new Map<string, Set<() => void>>()
 const tailSyncControllers = new Map<string, TailSyncController>()
+
+/**
+ * The tail sync in flight for a session, and the paging request in flight for it (an older
+ * page, a newer page, a search hit's context). Each is cut once nothing of its answer can be
+ * applied any more — a newer generation spent it — instead of being left to go on reading the
+ * line for as long as it likes: on a weak line a request nobody is waiting for holds the
+ * connection the next request needs (Chrome lets one request for an address through at a
+ * time), and it was measured going on for eight seconds next to the request that replaced it.
+ *
+ * What is not cut: the requests of a window nobody is watching. The reader who leaves a session
+ * while its pages are out comes back to find them read and kept, which is what they would want;
+ * only the reader's next tap on that session, a new open, supersedes them (`noteSessionTap`).
+ */
+const tailSyncRequests = new Map<string, AbortController>()
+const pageLoadRequests = new Map<string, AbortController>()
+
+function cutTailSyncRequest(sessionId: string): void {
+    const request = tailSyncRequests.get(sessionId)
+    if (!request) return
+    tailSyncRequests.delete(sessionId)
+    request.abort(new SupersededRequestError('The tail sync was superseded'))
+}
+
+function cutPageLoadRequest(sessionId: string): void {
+    const request = pageLoadRequests.get(sessionId)
+    if (!request) return
+    pageLoadRequests.delete(sessionId)
+    request.abort(new SupersededRequestError('The page load was superseded'))
+}
+
+/** What an in-flight sync left behind once its generation is spent: its own request, and the paging request it invalidated. */
+function cutSpentRequests(sessionId: string): void {
+    cutTailSyncRequest(sessionId)
+    cutPageLoadRequest(sessionId)
+}
+
+/**
+ * A tap on `sessionId`: a new open of it. The sync a visit that is over left out — the reader
+ * left the session while its page was still out — is superseded here, and the open that
+ * follows starts its first page over instead of waiting on it. That request may be wedged
+ * (a proxy that holds without answering) and the reader's going back and tapping again is
+ * the most natural way of asking for another try; and the page the new tap prefetched is
+ * already on its way, complete with rows read now rather than when the old one left.
+ *
+ * A session whose page is open is not touched: there the tap is on what is already being read.
+ */
+export function noteSessionTap(sessionId: string): void {
+    if ((listeners.get(sessionId)?.size ?? 0) > 0) return
+    const controller = tailSyncControllers.get(sessionId)
+    const state = states.get(sessionId)
+    if (!controller?.running && !tailSyncRequests.has(sessionId) && !state?.isSyncingTail && !state?.isLoadingMore) return
+    cutSpentRequests(sessionId)
+    tailSyncControllers.delete(sessionId)
+    clearTailSyncRetry(sessionId)
+    updateState(sessionId, (previous) => buildState(previous, {
+        syncGeneration: previous.syncGeneration + 1,
+        olderGeneration: previous.olderGeneration + 1,
+        isSyncingTail: false,
+        isLoadingMore: false,
+        warning: null,
+        loadFailed: false
+    }))
+}
 const messageWindowTargetLocks = new Set<string>()
 const appliedRewindLocalIds = new Map<string, Set<string>>()
 /**
@@ -725,6 +788,7 @@ function evictExcessInactiveWindows(protectedSessionId?: string): void {
             state.olderGeneration + 1
         )
         states.delete(candidateId)
+        cutSpentRequests(candidateId)
         tailSyncControllers.delete(candidateId)
         clearTailSyncRetry(candidateId)
         appliedRewindLocalIds.delete(candidateId)
@@ -1439,7 +1503,10 @@ function applyReconcileResponse(
     })
 }
 
-function beginTailSync(sessionId: string): number {
+/** One run of a tail sync: the generation its commits are made under, and the request it may cut. */
+type TailSyncRun = { generation: number; cut: AbortController }
+
+function beginTailSync(sessionId: string): TailSyncRun {
     let generation = 0
     updateState(sessionId, (previous) => {
         generation = previous.syncGeneration + 1
@@ -1456,7 +1523,12 @@ function beginTailSync(sessionId: string): number {
     })
     // Open timeline (developer mode): a sync is in flight, so the open is not settled.
     cancelSessionOpenSettle(sessionId)
-    return generation
+    // The generations moved: nothing of the sync this one replaces can commit, nor of the
+    // paging request it invalidates. Both are cut where they are rather than read to the end.
+    cutSpentRequests(sessionId)
+    const cut = new AbortController()
+    tailSyncRequests.set(sessionId, cut)
+    return { generation, cut }
 }
 
 function isCurrentTailSync(sessionId: string, generation: number): boolean {
@@ -1574,11 +1646,26 @@ function scheduleTailSyncRetry(sessionId: string): void {
 /**
  * One request of a tail sync, given up on when it takes longer than
  * `TAIL_SYNC_PAGE_TIMEOUT_MS`. The request is aborted and the sync fails like
- * one whose request was refused. A page that was prefetched on the tap cannot
- * be aborted from here; it is only stopped being waited for.
+ * one whose request was refused.
+ *
+ * It is cut as well when the sync it belongs to is superseded while it is out
+ * (`supersededBy`): that abort ends the request, and the sync finds its
+ * generation spent when it gets to look — it is not a failure of the load.
+ * A page that was prefetched on the tap is cut the same way (`ApiClient`
+ * cuts it with this signal).
  */
-async function requestTailSyncPage<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function requestTailSyncPage<T>(supersededBy: AbortSignal, start: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (supersededBy.aborted) throw supersededBy.reason
     const controller = new AbortController()
+    let rejectSuperseded: ((reason?: unknown) => void) | null = null
+    const superseded = new Promise<never>((_resolve, reject) => {
+        rejectSuperseded = reject
+    })
+    const cut = () => {
+        controller.abort(supersededBy.reason)
+        rejectSuperseded?.(supersededBy.reason)
+    }
+    supersededBy.addEventListener('abort', cut, { once: true })
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
@@ -1588,9 +1675,10 @@ async function requestTailSyncPage<T>(run: (signal: AbortSignal) => Promise<T>):
         }, TAIL_SYNC_PAGE_TIMEOUT_MS)
     })
     try {
-        return await Promise.race([run(controller.signal), timeout])
+        return await Promise.race([start(controller.signal), timeout, superseded])
     } finally {
         clearTimeout(timer)
+        supersededBy.removeEventListener('abort', cut)
     }
 }
 
@@ -1636,7 +1724,8 @@ function isToolOnlyPage(messages: DecryptedMessage[]): boolean {
 async function fetchInitialContextPage(
     api: ApiClient,
     sessionId: string,
-    latest: MessagesResponse
+    latest: MessagesResponse,
+    supersededBy: AbortSignal
 ): Promise<MessagesResponse | null> {
     const before = pagePosition(latest.page.nextBeforeAt, latest.page.nextBeforeSeq)
     if (!latest.page.hasMore || !before || !isToolOnlyPage(latest.messages)) {
@@ -1644,7 +1733,7 @@ async function fetchInitialContextPage(
     }
     // The request is cut at the same deadline as every page of the sync: a
     // context page that never comes must not hold the tail page back with it.
-    const context = await requestTailSyncPage((signal) => api.getMessages(sessionId, {
+    const context = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, {
         beforeAt: before.at,
         beforeSeq: before.seq,
         limit: PAGE_SIZE
@@ -1654,7 +1743,8 @@ async function fetchInitialContextPage(
 }
 
 async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
-    const generation = beginTailSync(sessionId)
+    const { generation, cut } = beginTailSync(sessionId)
+    const supersededBy = cut.signal
     try {
         const initial = getState(sessionId)
         const initialCursor = getNewestCursor(initial)
@@ -1700,7 +1790,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             // The hub widens a short latest page whose rows are all tool
             // activity to the full page (see ApiClient.getMessages), so the
             // tool-only guard below usually needs no second, serial request.
-            const response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: latestPageSize }, signal))
+            const response = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, { limit: latestPageSize }, signal))
             if (!isCurrentTailSync(sessionId, generation)) return
             noteSessionOpenPage(sessionId, 'latest', response.messages.length)
             // The tool-only guard runs for every first-paint shape: a cached
@@ -1709,7 +1799,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             // conversation with a tool-only window and paint a blank thread.
             // fetchInitialContextPage itself gates on hasMore + tool-only, so
             // ordinary pages pay no extra request.
-            const context = await fetchInitialContextPage(api, sessionId, response)
+            const context = await fetchInitialContextPage(api, sessionId, response, supersededBy)
             if (!isCurrentTailSync(sessionId, generation)) return
             // This page opens the session — a cold window, or a cached one
             // re-entered whose activation asked for the reconcile — rather than
@@ -1852,7 +1942,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     && comparePosition(openReconcile.cursor, initialCursor) === 0))
         while (!skipCatchUp) {
             const requestBaseline = new Map(getState(sessionId).messages.map((message) => [message.id, message]))
-            const response = await requestTailSyncPage((signal) => api.getMessages(sessionId, {
+            const response = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, {
                 afterAt: after.at,
                 afterSeq: after.seq,
                 untilAt: until?.at ?? null,
@@ -1937,7 +2027,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             // between the old tail and the first page — and the reconcile the
             // open armed has nothing left to check.
             const requestBaseline = new Map(getState(sessionId).messages.map((message) => [message.id, message]))
-            const response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
+            const response = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
             if (!isCurrentTailSync(sessionId, generation)) return
             noteSessionOpenPage(sessionId, 'latest', response.messages.length)
             updateState(sessionId, (previous) => {
@@ -2043,7 +2133,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     })
                     return wantsPage
                 }
-                let response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
+                let response = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
                 if (!isCurrentTailSync(sessionId, generation)) return
                 noteSessionOpenPage(sessionId, 'latest', response.messages.length)
                 // The open found the epoch moved, so the catch-up was skipped:
@@ -2066,7 +2156,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     if (response.page.rowHashes !== undefined) {
                         // The list names the page's rows and carries only the
                         // ones that differ: the page itself is wanted.
-                        response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
+                        response = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
                         if (!isCurrentTailSync(sessionId, generation)) return
                         noteSessionOpenPage(sessionId, 'latest', response.messages.length)
                     }
@@ -2079,7 +2169,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                         return buildState(next, { preferLatestOnActivation: false })
                     })
                 } else if (applyReconcilePage(response)) {
-                    response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
+                    response = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
                     if (!isCurrentTailSync(sessionId, generation)) return
                     noteSessionOpenPage(sessionId, 'latest', response.messages.length)
                     applyReconcilePage(response)
@@ -2112,7 +2202,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                         // surfaces the usual warning; the row stays as is and
                         // the recovery stays pending, so the next sync —
                         // ordinary or recovery — retries the whole sweep.
-                        const context = await requestTailSyncPage((signal) => api.getMessageContext(sessionId, candidate.id, { signal }))
+                        const context = await requestTailSyncPage(supersededBy, (signal) => api.getMessageContext(sessionId, candidate.id, { signal }))
                         if (!isCurrentTailSync(sessionId, generation)) return
                         const refreshed = context?.messages.find((message) => message.id === candidate.id)
                         if (!refreshed) {
@@ -2161,6 +2251,10 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             generation,
             error instanceof Error ? error.message : 'Failed to synchronize messages'
         )
+    } finally {
+        if (tailSyncRequests.get(sessionId) === cut) {
+            tailSyncRequests.delete(sessionId)
+        }
     }
 }
 
@@ -2316,6 +2410,7 @@ export function activateMessageWindow(
         openReconciles.set(sessionId, { requested: true })
     }
     let requestedLatest = false
+    let invalidatedRunning = false
     // Set when this activation only flips `preferLatestOnActivation` and leaves
     // the rendered rows exactly as they are (the ordinary cached re-entry).
     let rowsUnchanged = false
@@ -2328,6 +2423,7 @@ export function activateMessageWindow(
         const preferLatestOnActivation = hasUsableCursor && kept.length > 0
         requestedLatest = preferLatestOnActivation && !previous.preferLatestOnActivation
         const invalidateRunningSync = requestedLatest && previous.isSyncingTail
+        invalidatedRunning = invalidateRunningSync
         const activationUpdates = preferLatestOnActivation
             ? {
                 preferLatestOnActivation: true,
@@ -2385,6 +2481,11 @@ export function activateMessageWindow(
         if (controller?.running) {
             controller.trailingRequested = true
         }
+    }
+    if (invalidatedRunning) {
+        // The sync generation moved: cut the superseded request now so the
+        // trailing re-entry sync starts at once instead of waiting behind it.
+        cutSpentRequests(sessionId)
     }
 }
 
@@ -2502,22 +2603,24 @@ export function setMessageWindowTargetLock(sessionId: string, locked: boolean): 
 }
 
 /**
- * Drop an in-flight latest-page reconciliation when a targeted history load
- * takes ownership of the window. The request itself cannot always be aborted
- * after fetch has started, but invalidating its generation prevents its large
- * response from replacing the historical context when it eventually arrives.
+ * Drop an in-flight latest-page reconciliation (and any pending cached
+ * re-entry flag) when a targeted history load takes ownership of the window.
+ * Cuts the request on the wire as well as invalidating its generation so the
+ * large page stops consuming bandwidth and cannot block the targeted load.
  */
 export function cancelTailSync(sessionId: string): void {
     const controller = tailSyncControllers.get(sessionId)
-    const state = getState(sessionId)
-    if (!controller?.running && !state.isSyncingTail) {
+    const state = states.get(sessionId)
+    if (!controller?.running && !tailSyncRequests.has(sessionId) && !state?.isSyncingTail && !state?.preferLatestOnActivation) {
         return
     }
+    cutTailSyncRequest(sessionId)
     tailSyncControllers.delete(sessionId)
     clearTailSyncRetry(sessionId)
     updateState(sessionId, (previous) => buildState(previous, {
         syncGeneration: previous.syncGeneration + 1,
         isSyncingTail: false,
+        preferLatestOnActivation: false,
         warning: null,
         loadFailed: false
     }), true)
@@ -2547,13 +2650,16 @@ export async function fetchOlderMessages(
         isLoadingMore: true,
         warning: null
     }))
+    cutPageLoadRequest(sessionId)
+    const cut = new AbortController()
+    pageLoadRequests.set(sessionId, cut)
 
     try {
         const response = await api.getMessages(sessionId, {
             beforeAt: before.at,
             beforeSeq: before.seq,
             limit: PAGE_SIZE
-        })
+        }, cut.signal)
         if (getState(sessionId).olderGeneration !== generation) {
             return { kind: 'stopped', reason: 'invalidated' }
         }
@@ -2628,6 +2734,10 @@ export async function fetchOlderMessages(
             })
         })
         return { kind: 'failed', error: loadError }
+    } finally {
+        if (pageLoadRequests.get(sessionId) === cut) {
+            pageLoadRequests.delete(sessionId)
+        }
     }
 }
 
@@ -2665,9 +2775,12 @@ export async function loadMessageContext(
         isLoadingMore: true,
         warning: null
     }), true)
+    cutPageLoadRequest(sessionId)
+    const cut = new AbortController()
+    pageLoadRequests.set(sessionId, cut)
 
     try {
-        const response = await api.getMessageContext(sessionId, messageId)
+        const response = await api.getMessageContext(sessionId, messageId, { signal: cut.signal })
         if (getState(sessionId).olderGeneration !== generation) {
             return false
         }
@@ -2766,6 +2879,10 @@ export async function loadMessageContext(
             })
         }, true)
         return false
+    } finally {
+        if (pageLoadRequests.get(sessionId) === cut) {
+            pageLoadRequests.delete(sessionId)
+        }
     }
 }
 
@@ -2808,13 +2925,16 @@ export async function fetchNewerMessages(
         isLoadingMore: true,
         warning: null
     }))
+    cutPageLoadRequest(sessionId)
+    const cut = new AbortController()
+    pageLoadRequests.set(sessionId, cut)
 
     try {
         const response = await api.getMessages(sessionId, {
             afterAt: after.at,
             afterSeq: after.seq,
             limit: PAGE_SIZE
-        })
+        }, cut.signal)
         if (getState(sessionId).olderGeneration !== generation) {
             return { kind: 'stopped', reason: 'invalidated' }
         }
@@ -2906,6 +3026,10 @@ export async function fetchNewerMessages(
             })
         }, true)
         return { kind: 'stopped', reason: 'failed' }
+    } finally {
+        if (pageLoadRequests.get(sessionId) === cut) {
+            pageLoadRequests.delete(sessionId)
+        }
     }
 }
 
@@ -2920,6 +3044,8 @@ export function cancelOlderMessageLoad(sessionId: string): void {
             warning: null
         })
     }, true)
+    // The reader stopped waiting: the page's generation is spent, and its request is cut with it.
+    cutPageLoadRequest(sessionId)
 }
 
 export function setMessageViewMode(sessionId: string, mode: MessageViewMode): void {
@@ -3120,6 +3246,7 @@ export function clearMessageWindow(sessionId: string): void {
     messageWindowTargetLocks.delete(sessionId)
     tailSyncControllers.delete(sessionId)
     clearTailSyncRetry(sessionId)
+    cutSpentRequests(sessionId)
     const previous = states.get(sessionId)
     if (!previous) {
         clearPersistedState(sessionId)
@@ -3142,6 +3269,7 @@ function markMessageWindowForLatestReset(sessionId: string, messages: DecryptedM
     messageWindowTargetLocks.delete(sessionId)
     tailSyncControllers.delete(sessionId)
     clearTailSyncRetry(sessionId)
+    cutSpentRequests(sessionId)
     clearPersistedState(sessionId)
     setState(sessionId, buildState(previous, {
         messages,
@@ -3218,6 +3346,7 @@ export function seedMessageWindowFromSession(fromSessionId: string, toSessionId:
         syncGeneration: target.syncGeneration + 1,
         olderGeneration: target.olderGeneration + 1
     })
+    cutSpentRequests(toSessionId)
     tailSyncControllers.delete(toSessionId)
     setState(toSessionId, seeded, true)
 }

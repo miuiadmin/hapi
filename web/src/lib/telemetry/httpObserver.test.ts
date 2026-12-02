@@ -161,6 +161,25 @@ describe('failure paths', () => {
         expect(row.code).toBe('timeout')
     })
 
+    it('a request the page cut because something took its place → status 0 + phase network + code superseded', async () => {
+        useCustomFetch((_url, init) => new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        }))
+        const controller = new AbortController()
+        const request = fetchThroughAuthProxy('https://hub.example/api/sessions/s-1/messages?limit=20', {
+            headers: { authorization: 'Bearer t' },
+            signal: controller.signal
+        })
+        const rejected = expect(request).rejects.toMatchObject({ superseded: true })
+        controller.abort(Object.assign(new Error('The tail sync was superseded'), { superseded: true }))
+        await rejected
+        await settle()
+        const row = httpEvents()[0]!
+        expect(row.status).toBe(0)
+        expect(row.phase).toBe('network')
+        expect(row.code).toBe('superseded')
+    })
+
     it('a line that fails is not written down as a timeout', async () => {
         useCustomFetch(() => {
             throw new TypeError('Failed to fetch')

@@ -311,6 +311,33 @@ describe('ApiClient first-page prefetch', () => {
         api.prefetchMessages('session-1', { beforeAt: 900, beforeSeq: 7, limit: 200 })
         expect(fetchMock).not.toHaveBeenCalled()
     })
+
+    it('aborts an unconsumed prefetched page when a newer tap overwrites it or it expires', () => {
+        const signals: Array<AbortSignal | undefined> = []
+        fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+            signals.push(init?.signal ?? undefined)
+            return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+            })
+        })
+        let now = 1_000_000
+        vi.spyOn(Date, 'now').mockImplementation(() => now)
+        const api = new ApiClient('test-token')
+
+        // A second tap for the same session overwrites the unconsumed manifest and first page:
+        // the earlier requests cannot be consumed any more and must be cut.
+        api.prefetchReconcileManifest('session-1', 3)
+        api.prefetchReconcileManifest('session-1', 3)
+        expect(signals).toHaveLength(2)
+        expect(signals[0]?.aborted).toBe(true)
+        expect(signals[1]?.aborted).toBe(false)
+
+        // Once the second prefetch outlives its TTL without being taken, dropping it cuts its fetch too.
+        now += PREFETCHED_PAGE_TTL_MS + 1
+        api.prefetchMessages('session-2', { limit: 20 })
+        expect(signals[1]?.aborted).toBe(true)
+        expect(signals[2]?.aborted).toBe(false)
+    })
 })
 
 describe('ApiClient reconcile list prefetch', () => {

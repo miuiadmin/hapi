@@ -1,5 +1,5 @@
 import type { ApiClient } from '@/api/client'
-import { INITIAL_PAGE_SIZE, getReconcileManifestEpoch } from '@/lib/message-window-store'
+import { INITIAL_PAGE_SIZE, getReconcileManifestEpoch, noteSessionTap } from '@/lib/message-window-store'
 import { prepareSessionOpenResourceTimings } from '@/lib/sessionOpenTrace'
 
 /**
@@ -24,6 +24,9 @@ import { prepareSessionOpenResourceTimings } from '@/lib/sessionOpenTrace'
 export function prefetchSessionOpenPage(api: ApiClient | null, sessionId: string): void {
     // Router tests drive the tap with a bare stand-in for the client.
     if (!api || typeof api.prefetchMessages !== 'function') return
+    // A previous visit's stalled sync (nobody is watching it now) would hold
+    // Chrome's per-URL slot and keep this tap's first page queued behind it.
+    noteSessionTap(sessionId)
     // The first request leaves now: the open timeline must not clear the
     // request log after it.
     prepareSessionOpenResourceTimings()

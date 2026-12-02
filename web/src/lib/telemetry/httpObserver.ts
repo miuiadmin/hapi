@@ -73,8 +73,13 @@ export async function observeFetchThrough(
     } catch (error) {
         // A request the page gave up waiting for is told apart from a line that failed: the client aborts it with a
         // TimeoutError (ApiClient.request), where a line that failed throws by itself.
-        const gaveUpWaiting = observedInit.signal?.aborted === true
-            && (observedInit.signal.reason as { name?: unknown } | undefined)?.name === 'TimeoutError'
+        const cutWith = observedInit.signal?.aborted === true
+            ? (observedInit.signal.reason as { name?: unknown; superseded?: unknown } | undefined)
+            : undefined
+        const gaveUpWaiting = cutWith?.name === 'TimeoutError'
+        // One the page cut because something took its place — a newer sync of a window, a new tap on a session —
+        // is neither: the line is fine, and nothing was waiting for the answer.
+        const superseded = cutWith?.superseded === true
         try {
             const failedAt = roundMs(performance.now() - t0)
             captureEvent('perf', 'http', {
@@ -83,7 +88,7 @@ export async function observeFetchThrough(
                 status: 0,
                 ttfbMs: failedAt,
                 totalMs: failedAt,
-                ...(gaveUpWaiting ? { code: 'timeout' } : {}),
+                ...(gaveUpWaiting ? { code: 'timeout' } : superseded ? { code: 'superseded' } : {}),
                 ...(reqBytes !== undefined ? { reqBytes } : {}),
                 traceId,
                 ...(trigger !== null ? { trigger: trigger.slice(0, 32) } : {}),

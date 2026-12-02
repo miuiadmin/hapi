@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ApiClient } from '@/api/client'
 import { RECONCILE_MIN_LABELLED_ROWS } from '@/api/reconcilePage'
-import { INITIAL_PAGE_SIZE, clearMessageWindow } from '@/lib/message-window-store'
+import { INITIAL_PAGE_SIZE, clearMessageWindow, subscribeMessageWindow, syncTailMessages } from '@/lib/message-window-store'
 import * as openTrace from '@/lib/sessionOpenTrace'
 import { prefetchSessionOpenPage } from '@/lib/sessionOpenPrefetch'
 import type { DecryptedMessage } from '@/types/api'
@@ -109,5 +109,34 @@ describe('prefetchSessionOpenPage', () => {
         const prefetchMessages = vi.fn()
         expect(() => prefetchSessionOpenPage({ prefetchMessages } as unknown as ApiClient, id)).not.toThrow()
         expect(prefetchMessages).toHaveBeenCalledWith(id, { limit: INITIAL_PAGE_SIZE })
+    })
+
+    it('cuts an unwatched stalled sync before starting the fresh tap\'s prefetch, and leaves a watched session alone', () => {
+        vi.spyOn(openTrace, 'prepareSessionOpenResourceTimings').mockImplementation(() => {})
+        const id = 'prefetch-open-retap'
+        touched.add(id)
+        const signals: Array<AbortSignal | undefined> = []
+        const api = {
+            getMessages: vi.fn((_sessionId: string, _options: unknown, signal?: AbortSignal) => {
+                signals.push(signal)
+                return new Promise((_resolve, reject) => {
+                    signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+                })
+            }),
+            prefetchMessages: vi.fn(),
+        } as unknown as ApiClient
+
+        const unsubscribe = subscribeMessageWindow(id, () => {})
+        void syncTailMessages(api, id)
+
+        // While the session page is open, a tap does not cancel its active sync.
+        prefetchSessionOpenPage(api, id)
+        expect(signals[0]?.aborted).toBe(false)
+
+        // Once the reader leaves, tapping the session again cuts the abandoned sync first.
+        unsubscribe()
+        prefetchSessionOpenPage(api, id)
+        expect(signals[0]?.aborted).toBe(true)
+        expect(api.prefetchMessages).toHaveBeenCalledTimes(2)
     })
 })

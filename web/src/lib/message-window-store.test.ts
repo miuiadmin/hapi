@@ -566,7 +566,7 @@ it('fetches one older context page before first paint when the cold page is tool
             beforeAt: 1_000,
             beforeSeq: 1,
             limit: 200
-        })
+        }, expect.any(AbortSignal))
         expect(getMessageWindowState(id).messages.map((message) => message.id)).toEqual([
             'older',
             ...latestMessages.map((message) => message.id)
@@ -1580,7 +1580,7 @@ describe('history view and older pagination', () => {
             beforeAt: 3,
             beforeSeq: 3,
             limit: 200
-        })
+        }, expect.any(AbortSignal))
         expect(getMessageWindowState(id).messages).toHaveLength(VISIBLE_WINDOW_SIZE + 2)
     })
 
@@ -2509,7 +2509,7 @@ describe('search-target message context', () => {
         tailResponse.resolve(latestResponse([latest], { epoch: 7 }))
         await syncing
         await expect(loading).resolves.toBe(true)
-        expect(getMessageContext).toHaveBeenCalledWith(id, 'target')
+        expect(getMessageContext).toHaveBeenCalledWith(id, 'target', { signal: expect.any(AbortSignal) })
     })
 
     it('waits for an active tail reconciliation before loading the searched context', async () => {
@@ -2539,7 +2539,7 @@ describe('search-target message context', () => {
         tailResponse.resolve(latestResponse([latest], { epoch: 7 }))
         await syncing
         await expect(loading).resolves.toBe(true)
-        expect(getMessageContext).toHaveBeenCalledWith(id, 'target')
+        expect(getMessageContext).toHaveBeenCalledWith(id, 'target', { signal: expect.any(AbortSignal) })
     })
 
     it('loads a bounded context, enters history mode, and preserves the latest reset boundary', async () => {
@@ -2566,7 +2566,7 @@ describe('search-target message context', () => {
 
         await expect(loadMessageContext(api, id, 'target')).resolves.toBe(true)
 
-        expect(getMessageContext).toHaveBeenCalledWith(id, 'target')
+        expect(getMessageContext).toHaveBeenCalledWith(id, 'target', { signal: expect.any(AbortSignal) })
         expect(getMessageWindowState(id)).toMatchObject({
             messages: [before, target, after],
             hasMore: true,
@@ -2602,7 +2602,7 @@ describe('search-target message context', () => {
         api.getMessageContext = getMessageContext
 
         const loading = loadMessageContext(api, id, target.id)
-        await vi.waitFor(() => expect(getMessageContext).toHaveBeenCalledWith(id, target.id))
+        await vi.waitFor(() => expect(getMessageContext).toHaveBeenCalledWith(id, target.id, { signal: expect.any(AbortSignal) }))
 
         markMessagesConsumed(id, ['queued-local'], 5_000)
         ingestIncomingMessages(id, [concurrent])
@@ -2642,7 +2642,7 @@ describe('search-target message context', () => {
         api.getMessageContext = getMessageContext
 
         await expect(loadMessageContext(api, id, 'tool-call:call-1')).resolves.toBe(true)
-        expect(getMessageContext).toHaveBeenCalledWith(id, 'tool-call:call-1')
+        expect(getMessageContext).toHaveBeenCalledWith(id, 'tool-call:call-1', { signal: expect.any(AbortSignal) })
         expect(getMessageWindowState(id).messages).toContainEqual(expect.objectContaining({ id: target.id }))
     })
 
