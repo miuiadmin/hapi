@@ -72,6 +72,7 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi.push.subscriptionChanged',
     'hapi.sessionReadState.changed',
     'hapi:codex-imported-sessions-updated',
+    'hapi.supertoken.lol', // a hub entry's host, classified for telemetry (lib/telemetry/device.ts)
 ])
 
 function sourceFiles(dir: string): string[] {
