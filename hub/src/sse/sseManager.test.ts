@@ -824,6 +824,45 @@ describe('SSEManager hold while hidden', () => {
         }
         return 'sessionId' in event ? `${event.type}:${event.sessionId}` : event.type
     }
+    /** A snapshot named by its stream, so two of them can be told apart. */
+    const snapshotName = (event: SyncEvent): string => (event.type === 'message-received' ? `snapshot:${event.message?.id}` : nameOf(event))
+    /**
+     * A connection whose writes do not go through until the test lets them, one call at a
+     * time — as the route's stream is: what is written first is written in the order it was
+     * asked for. `calls` is that order.
+     */
+    function slowConnection(manager: SSEManager, id: string) {
+        const calls: Array<{ name: string; done: () => void }> = []
+        manager.subscribe({
+            id,
+            namespace: 'alpha',
+            all: true,
+            visibility: 'visible',
+            hold: true,
+            send: (event) => {
+                let done: () => void = () => {}
+                calls.push({ name: snapshotName(event), done: () => { done() } })
+                return new Promise<void>((resolve) => { done = resolve })
+            },
+            sendHeartbeat: () => {}
+        })
+        /** Let every write through, first asked first. */
+        const releaseAll = async (): Promise<void> => {
+            for (let index = 0; ; index++) {
+                const call = calls[index]
+                if (!call) {
+                    await flush()
+                    if (!calls[index]) {
+                        return
+                    }
+                    continue
+                }
+                call.done()
+                await flush()
+            }
+        }
+        return { calls, releaseAll }
+    }
 
     it('writes nothing to a page that is hidden, and replays what it missed when it is back', async () => {
         const tracker = new VisibilityTracker()
@@ -976,6 +1015,69 @@ describe('SSEManager hold while hidden', () => {
         manager.broadcast(update('s3'))
         await flush()
         expect(sent.map((item) => (item.event.type === 'connection-changed' ? 'handshake' : 'sessionId' in item.event ? item.event.sessionId : null))).toEqual(['handshake', 's2', 's3'])
+    })
+
+    it('catches up again when the page is back before the drain holding its first catch-up is done', async () => {
+        const tracker = new VisibilityTracker()
+        const manager = new SSEManager(0, tracker)
+        const sent: Sent[] = []
+        let gate: Promise<void> = Promise.resolve()
+        subscribe(manager, 'p', {
+            hold: true,
+            send: async (event, eventId) => {
+                await gate
+                sent.push({ event, eventId })
+            }
+        })
+
+        report(manager, tracker, 'p', 'hidden')
+        manager.broadcast(update('s2'))
+        let open: () => void = () => {}
+        gate = new Promise<void>((resolve) => { open = resolve })
+        // Back: the catch-up is queued and stuck on its first write.
+        report(manager, tracker, 'p', 'visible')
+        // It hides again, misses s3, and is back before one byte of the catch-up has gone out.
+        report(manager, tracker, 'p', 'hidden')
+        manager.broadcast(update('s3'))
+        report(manager, tracker, 'p', 'visible')
+        open()
+        await flush()
+
+        // The first catch-up, then — with no further word from the page — the second.
+        expect(sent.map((item) => nameOf(item.event))).toEqual(['resumed', 'session-updated:s2', 'resumed', 'session-updated:s3'])
+
+        // Live again, straight to the page.
+        manager.broadcast(update('s4'))
+        await flush()
+        expect(sent.slice(4).map((item) => nameOf(item.event))).toEqual(['session-updated:s4'])
+    })
+
+    it('sends no heartbeat over a catch-up, and heartbeats again once it is through', async () => {
+        const tracker = new VisibilityTracker()
+        const manager = new SSEManager(5, tracker, { holdMaxMs: 60_000 })
+        let heartbeats = 0
+        let gate: Promise<void> = Promise.resolve()
+        subscribe(manager, 'p', {
+            hold: true,
+            sendHeartbeat: () => { heartbeats++ },
+            send: async (event) => { await gate }
+        })
+
+        report(manager, tracker, 'p', 'hidden')
+        manager.broadcast(update('s2'))
+        let open: () => void = () => {}
+        gate = new Promise<void>((resolve) => { open = resolve })
+        report(manager, tracker, 'p', 'visible')
+        // The page is visible and its catch-up is stuck on a write: a heartbeat would cut into it.
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        expect(manager.hasSubscription('p')).toBe(true)
+        expect(heartbeats).toBe(0)
+
+        open()
+        await flush()
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        expect(heartbeats).toBeGreaterThan(0)
+        manager.stop()
     })
 
     it('drops a holding connection whose page cannot be written to any more', async () => {
@@ -1200,6 +1302,61 @@ describe('SSEManager hold while hidden', () => {
         expect(closed).toBe(1)
         open()
         manager.stop()
+    })
+
+    it('keeps what arrives after the page is back behind its catch-up, with a backlog still going out', async () => {
+        const tracker = new VisibilityTracker()
+        const manager = new SSEManager(0, tracker)
+        const { calls, releaseAll } = slowConnection(manager, 'p')
+        // A backlog the page had accepted before it hid: 64 snapshots asked for, two and an update queued.
+        for (let n = 1; n <= 66; n++) {
+            manager.broadcast(snapshot(n))
+        }
+        manager.broadcast(update('u1'))
+        report(manager, tracker, 'p', 'hidden')
+        manager.broadcast(update('held'))
+
+        report(manager, tracker, 'p', 'visible')
+        // Live again, while that backlog is still going out.
+        manager.broadcast(update('late'))
+        await releaseAll()
+
+        const names = calls.map((call) => call.name)
+        expect(names.slice(0, 64).every((name) => name.startsWith('snapshot:'))).toBe(true)
+        // What the page had accepted, then what it missed while hidden, then what came after it was back. Each once.
+        expect(names.slice(64)).toEqual(['snapshot:snap-stream-66', 'session-updated:u1', 'resumed', 'session-updated:held', 'session-updated:late'])
+    })
+
+    it('keeps a catch-up ahead of live traffic while writes from before the page hid are still going out', async () => {
+        const tracker = new VisibilityTracker()
+        const manager = new SSEManager(0, tracker)
+        const { calls, releaseAll } = slowConnection(manager, 'p')
+        manager.broadcast(update('a1'))
+        manager.broadcast(update('a2'))
+        manager.broadcast(update('a3'))
+        report(manager, tracker, 'p', 'hidden')
+        manager.broadcast(update('held1'))
+        manager.broadcast(update('held2'))
+
+        // Back before the three writes above have gone through.
+        report(manager, tracker, 'p', 'visible')
+        manager.broadcast(update('live1'))
+        manager.broadcast(update('live2'))
+        await releaseAll()
+
+        // Older than the hide, the catch-up, then live traffic: nothing slips in beside the replay.
+        expect(calls.map((call) => call.name)).toEqual([
+            'session-updated:a1',
+            'session-updated:a2',
+            'session-updated:a3',
+            'resumed',
+            'session-updated:held1',
+            'session-updated:held2',
+            'session-updated:live1',
+            'session-updated:live2'
+        ])
+        manager.broadcast(update('after'))
+        expect(calls.slice(-1).map((call) => call.name)).toEqual(['session-updated:after'])
     })
 
     it('leaves a connection that did not ask to be held alone', async () => {

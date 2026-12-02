@@ -240,11 +240,12 @@ Native rule: report `visible` on foreground and `hidden` on background, every ti
 
 ### Hold while hidden
 
-`GET /api/events?…&hold=true`. A page that reports `hidden` is written to nothing from that report on — no events, no heartbeats — until it reports `visible` again, when everything it missed is replayed to it on the **same connection**, after a `connection-changed` handshake with `status: "resumed"`.
+`GET /api/events?…&hold=true`. From the moment a page reports `hidden` nothing new is written to it — no events, no heartbeats — until it reports `visible` again, when everything it missed is replayed to it on the **same connection**, after a `connection-changed` handshake with `status: "resumed"`.
 
 Why it exists: a phone that has put its browser away stops acknowledging what is sent to it. Whatever the hub keeps sending then waits in the socket, and the page's first request on waking queues behind it until that socket gives up — tens of seconds to minutes. A holding connection leaves nothing waiting. The cost: a page that is hidden misses its events until it is back, so a client that uses `hold` must act on the `resumed` handshake exactly like the subscribe one (a `gap` verdict is a full refetch).
 
-- While hidden, a holding connection receives nothing at all. There is no heartbeat to watch: do not judge such a connection stale because of silence while it is hidden.
+- While hidden, a holding connection is sent nothing new. What was already on its way when the page reported `hidden` — a replay it was still connecting with, events queued behind a slow write — still arrives, in order, and nothing follows it until the page is back. There is no heartbeat to watch meanwhile: do not judge such a connection stale because of silence while it is hidden.
+- The catch-up keeps its place in the page's stream: it goes after anything the page had already accepted and before anything that arrives once the page is back. Every event reaches the page once, in the order it was broadcast.
 - A page that was hidden for no event is not written to when it returns.
 - A holding connection whose page stays hidden for more than 6 hours is ended by the hub; the client reconnects as after any drop.
 - A proxy between the two may not let a response stay silent that long: Cloudflare's proxy, for one, ends a response whose origin sends nothing for its read timeout (125 s). Behind such a proxy a holding stream is cut while its page is hidden, and the page reconnects on return as it would without `hold`. The point of `hold` is for clients that reach the hub directly.
