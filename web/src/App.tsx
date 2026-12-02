@@ -23,7 +23,7 @@ import { useSyncingState } from '@/hooks/useSyncingState'
 import { pushNotificationsDisabled, usePushNotifications } from '@/hooks/usePushNotifications'
 import { useViewportHeight } from '@/hooks/useViewportHeight'
 import { useVisibilityReporter } from '@/hooks/useVisibilityReporter'
-import { getAppSseResyncQueryKeys } from '@/lib/sseResync'
+import { APP_SSE_STALE_ONLY_PREFIXES, getAppSseResyncQueryKeys } from '@/lib/sseResync'
 import { refreshAllAgyCatalogs } from '@/lib/agyCatalogAnnouncement'
 import { AppContextProvider } from '@/lib/app-context'
 import { activateMessageWindow, clearMessageWindow, recoverWindowAfterGapResume, rewindMessageWindow, syncTailMessages, windowNeedsReconcile } from '@/lib/message-window-store'
@@ -219,6 +219,10 @@ function AppInner() {
         || matchRoute({ to: '/sessions/$sessionId/files' })
         || matchRoute({ to: '/sessions/$sessionId/file' })
     const selectedSessionId = sessionMatch && sessionMatch.sessionId !== 'new' ? sessionMatch.sessionId : null
+    // The terminal sub-route mounts `useSession` without opening a session message stream.
+    const terminalMatch = matchRoute({ to: '/sessions/$sessionId/terminal' })
+    const detailSessionId = selectedSessionId
+        ?? (terminalMatch && terminalMatch.sessionId !== 'new' ? terminalMatch.sessionId : null)
     const { isSyncing, startSync, endSync } = useSyncingState()
     const {
         isReconnecting: sseDisconnected,
@@ -353,7 +357,8 @@ function AppInner() {
         reportSseConnected()
 
         const isFirstConnect = isFirstConnectRef.current
-        const invalidationKeys = getAppSseResyncQueryKeys(info, isFirstConnect)
+        // The open conversation's own detail and task list are read again; the rest is marked out of date below.
+        const invalidationKeys = getAppSseResyncQueryKeys(info, isFirstConnect, detailSessionId)
 
         // The hub replayed every event missed during the gap, so the caches
         // are already consistent - the full refetch below would only re-download
@@ -376,6 +381,9 @@ function AppInner() {
             startSync()
         }
         const invalidations = [
+            // Every other conversation's cached detail and task list is only marked out of date: it is read
+            // again when something next uses it, not now, on a line that has just come back.
+            ...APP_SSE_STALE_ONLY_PREFIXES.map((queryKey) => queryClient.invalidateQueries({ queryKey, refetchType: 'none' })),
             ...invalidationKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
             refreshAllAgyCatalogs(queryClient)
         ]
@@ -392,7 +400,7 @@ function AppInner() {
                     endSync()
                 }
             })
-    }, [api, queryClient, selectedSessionId, startSync, endSync, reportSseConnect])
+    }, [api, queryClient, selectedSessionId, detailSessionId, startSync, endSync, reportSseConnect])
 
     const handleSseDisconnect = useCallback((reason: string) => {
         reportSseDisconnected()
