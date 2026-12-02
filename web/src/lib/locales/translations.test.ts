@@ -331,6 +331,24 @@ describe('a request that did not get done', () => {
     })
 })
 
+describe('what is said of a resume that did not happen', () => {
+    const english: Record<string, string> = en
+    const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
+    const keys = [
+        'resume.failed.unavailable', 'resume.failed.unavailableBody', 'resume.failed.noMachine', 'resume.failed.noMachineBody',
+        'chat.sendError.resumeUnavailable', 'chat.sendError.resumeNoMachine', 'chat.sendError.resumeUnreachable', 'chat.sendError.resumeFailed',
+    ]
+
+    it.each(keys)('says %s in every shipped locale, in that language and without the HTTP status line', (key) => {
+        expect(english[key], 'en should define the key').toBeTruthy()
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+        }
+        expect(english[key]).not.toMatch(/HTTP|\b4\d\d\b/)
+    })
+})
+
 describe('archive and restore copy', () => {
     const english: Record<string, string> = en
     const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]

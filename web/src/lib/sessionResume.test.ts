@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
+import { ApiError, ApiTimeoutError } from '@/api/client'
 import type { Session } from '@/types/api'
 import {
     inactiveSessionCanResume,
     inactiveSessionBannerKey,
     resolveAgentSessionIdFromMetadata,
     resolveCursorReopenGate,
+    resumeFailure,
 } from './sessionResume'
 
 function makeSession(overrides: Partial<Session> = {}): Session {
@@ -495,5 +497,58 @@ describe('sessionResume — regression for all other flavor ids', () => {
         expect(resolveAgentSessionIdFromMetadata({
             path: '/p', host: 'h', flavor: 'mystery', claudeSessionId: 'cl-1',
         })).toBe('cl-1')
+    })
+})
+
+describe('what is said of a resume that did not happen', () => {
+    const t = (key: string, params?: Record<string, string | number>) => (params ? `${key}:${JSON.stringify(params)}` : key)
+
+    it('says the session cannot be resumed right now when the hub answers resume_unavailable, not the HTTP line and not that it is archived', () => {
+        const body = JSON.stringify({ error: 'Session metadata missing path', code: 'resume_unavailable' })
+        const words = resumeFailure(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'resume_unavailable', body), t)
+        expect(words).toEqual({
+            title: 'resume.failed.unavailable',
+            body: 'resume.failed.unavailableBody',
+            message: 'chat.sendError.resumeUnavailable',
+            code: 'resume_unavailable',
+        })
+        expect(words.title).not.toContain('HTTP')
+        expect(words.message).not.toBe('chat.sendError.sessionInactive')
+    })
+
+    it('says the machine is offline when the hub has no machine online for the session', () => {
+        const body = JSON.stringify({ error: 'No machine online', code: 'no_machine_online' })
+        expect(resumeFailure(new ApiError(`HTTP 503: ${body}`, 503, 'no_machine_online', body), t)).toMatchObject({
+            title: 'resume.failed.noMachine',
+            message: 'chat.sendError.resumeNoMachine',
+            code: 'no_machine_online',
+        })
+    })
+
+    it('says the server could not be reached when the line failed, in the page\'s words', () => {
+        expect(resumeFailure(new TypeError('Failed to fetch'), t)).toEqual({
+            title: 'resume.failed.title',
+            body: 'request.unreachable',
+            message: 'chat.sendError.resumeUnreachable',
+            code: 'unreachable',
+        })
+    })
+
+    it('says how long it waited when the page gave up on the answer', () => {
+        expect(resumeFailure(new ApiTimeoutError('POST', 30_000), t)).toMatchObject({
+            body: 'request.noAnswer:{"seconds":30}',
+            message: 'chat.sendError.resumeFailed',
+            code: 'no_answer',
+        })
+    })
+
+    it('keeps the hub\'s own sentence when it refused for another reason', () => {
+        const body = JSON.stringify({ error: 'Archived fork is pending', code: 'resume_failed' })
+        expect(resumeFailure(new ApiError(`HTTP 500: ${body}`, 500, 'resume_failed', body), t)).toMatchObject({
+            title: 'resume.failed.title',
+            body: 'Archived fork is pending',
+            message: 'chat.sendError.resumeFailed',
+            code: 'resume_failed',
+        })
     })
 })

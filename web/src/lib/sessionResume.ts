@@ -1,5 +1,77 @@
 import { isKnownFlavor } from '@hapi/protocol'
+import { ApiError, apiErrorMessage, type ApiTimeoutError } from '@/api/client'
 import type { Session } from '@/types/api'
+
+type Translate = (key: string, params?: Record<string, string | number>) => string
+
+/** What is said of a resume (or a reopen) that did not happen. */
+export type ResumeFailure = {
+    /** Of the notice. */
+    title: string
+    body: string
+    /** What stands in place of the message that was to be sent once the session was back. */
+    message: string
+    /** What kept it from happening: the hub's own code when it refused. */
+    code: 'resume_unavailable' | 'no_machine_online' | 'resume_failed' | 'unreachable' | 'no_answer'
+}
+
+/**
+ * A session that was offline was to be resumed — by "resume and send", or by a message sent to it — and
+ * was not. What is said of it is in the page's words and says what kept it from happening: the session
+ * cannot be resumed as it is, its machine is offline, the server could not be reached, or the hub refused
+ * for a reason of its own (its sentence then). Not the HTTP status line, and not that the session is
+ * archived: an archived session is the case where nothing was asked of the hub at all.
+ */
+export function resumeFailure(error: unknown, t: Translate): ResumeFailure {
+    if (error instanceof ApiError) {
+        if (error.code === 'resume_unavailable') {
+            return {
+                title: t('resume.failed.unavailable'),
+                body: t('resume.failed.unavailableBody'),
+                message: t('chat.sendError.resumeUnavailable'),
+                code: 'resume_unavailable',
+            }
+        }
+        if (error.code === 'no_machine_online') {
+            return {
+                title: t('resume.failed.noMachine'),
+                body: t('resume.failed.noMachineBody'),
+                message: t('chat.sendError.resumeNoMachine'),
+                code: 'no_machine_online',
+            }
+        }
+        // The hub refused and said why: its own sentence, without the envelope.
+        return {
+            title: t('resume.failed.title'),
+            body: apiErrorMessage(error, t('dialog.error.default')),
+            message: t('chat.sendError.resumeFailed'),
+            code: 'resume_failed',
+        }
+    }
+    if (error instanceof Error && error.name === 'ApiTimeoutError') {
+        const timeout = error as ApiTimeoutError
+        return {
+            title: t('resume.failed.title'),
+            body: t('request.noAnswer', { seconds: Math.round(timeout.timeoutMs / 1000) }),
+            message: t('chat.sendError.resumeFailed'),
+            code: 'no_answer',
+        }
+    }
+    if (error instanceof TypeError) {
+        return {
+            title: t('resume.failed.title'),
+            body: t('request.unreachable'),
+            message: t('chat.sendError.resumeUnreachable'),
+            code: 'unreachable',
+        }
+    }
+    return {
+        title: t('resume.failed.title'),
+        body: error instanceof Error && error.message.trim() ? error.message : t('dialog.error.default'),
+        message: t('chat.sendError.resumeFailed'),
+        code: 'resume_failed',
+    }
+}
 
 /** Transport liveness alone cannot tell whether the agent process has stopped. */
 export function inactiveSessionBannerKey(session: Pick<Session, 'active' | 'metadata'>, checking: boolean, resumable: boolean) {

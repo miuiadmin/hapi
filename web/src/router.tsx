@@ -62,7 +62,7 @@ import { clearDraftsAfterSend } from '@/lib/clearDraftsAfterSend'
 import { transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
 import { getDraftAttachments } from '@/lib/composer-attachment-drafts'
 import { refreshSessionDetailPreservingActive } from '@/lib/session-detail-optimistic'
-import { inactiveSessionCanResume, resolveCursorReopenGate } from '@/lib/sessionResume'
+import { inactiveSessionCanResume, resolveCursorReopenGate, resumeFailure } from '@/lib/sessionResume'
 import { isOnSessionPage, resolveVoiceSession } from '@/lib/dictationSend'
 import { configureSessionReadState, getSessionLastSeenAt, observeSessionReadStates } from '@/lib/sessionLastSeen'
 import { recordSessionEntry } from '@/chat/sessionVisitTelemetry'
@@ -684,10 +684,11 @@ function SessionPage() {
                     )
                 }
             } catch (err) {
-                const message = err instanceof Error ? err.message : t('dialog.error.default')
+                // What kept it from happening, in the page's words — not the HTTP status line.
+                const words = resumeFailure(err, t)
                 addToast({
-                    title: t('resume.failed.title'),
-                    body: message,
+                    title: words.title,
+                    body: words.body,
                     sessionId: errorSessionId,
                     url: ''
                 })
@@ -772,18 +773,16 @@ function SessionPage() {
             if (resolvedSessionRef.current?.source === currentSessionId) {
                 resolvedSessionRef.current = null
             }
-            const message = error instanceof Error ? error.message : t('dialog.error.default')
+            const words = resumeFailure(error, t)
             addToast({
-                title: t('resume.failed.title'),
-                body: message,
+                title: words.title,
+                body: words.body,
                 sessionId: currentSessionId,
                 url: ''
             })
-            throw new ApiError(
-                t('chat.sendError.sessionInactive'),
-                409,
-                'session_inactive',
-            )
+            // Not `session_inactive`: the session is not archived, its resume is what did not happen.
+            // The composer says that, and keeps the message; the Reopen affordance is for an archived session.
+            throw new ApiError(words.message, error instanceof ApiError ? error.status : 0, words.code)
         }
     }, [api, session, messages.length, cursorChatStoreStatus?.onDisk, t, addToast, queryClient])
 
@@ -840,8 +839,14 @@ function SessionPage() {
 
     const resolveVoiceSessionId = useCallback(async (currentSessionId: string) => {
         if (!api) throw new Error('API unavailable')
-        return resolveVoiceSession(api, currentSessionId)
-    }, [api])
+        try {
+            return await resolveVoiceSession(api, currentSessionId)
+        } catch (error) {
+            // The dictation shows the error under its own button: what kept the resume from happening, in the page's words.
+            const words = resumeFailure(error, t)
+            throw new ApiError(words.message, error instanceof ApiError ? error.status : 0, words.code)
+        }
+    }, [api, t])
 
     // Voice dictation direct-sends finish asynchronously after transcription
     // and may complete long after the operator navigated away (stopAndSend is
