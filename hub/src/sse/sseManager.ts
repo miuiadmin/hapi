@@ -40,11 +40,16 @@ type SSEConnection = SSESubscription & {
     hold: boolean
     /** Seq of the last event that reached the page before it went hidden; null while live. */
     heldFromSeq: number | null
-    /** A replay is being written to the page; live traffic waits in `pending`. */
+    /**
+     * A replay is being written to the page — the one the caller writes
+     * after `subscribe`, or a catch-up — or the events queued behind it are
+     * still going out. Live traffic waits in `pending`, and a page that
+     * reports itself visible meanwhile is not caught up until it is done.
+     */
     catchingUp: boolean
-    /** `drainPending` is running for this connection; a second call must not race it for the queue. */
-    draining: boolean
-    /** When the page last went hidden (set by `startHolding`). */
+    /** Resolves when the `drainPending` already running for this connection is done. */
+    drained: Promise<void> | null
+    /** When the page last went hidden, by its report or by the first event held for it. */
     hiddenSince: number
 }
 
@@ -213,7 +218,7 @@ export class SSEManager {
             hold: Boolean(options.hold),
             heldFromSeq: null,
             catchingUp: false,
-            draining: false,
+            drained: null,
             hiddenSince: 0
         }
         if (subscription.hold && !subscription.visible) {
@@ -223,8 +228,11 @@ export class SSEManager {
         const { resume, replay } = this.resolveResume(subscription, options.resumeFrom ?? null)
         if (replay.length > 0) {
             // Live broadcasts must not overtake the replay the caller is about
-            // to write; queue them until drainPending.
+            // to write; queue them until drainPending. A page that is hidden
+            // stays in this state until that drain too: back before it, and
+            // its catch-up would overtake the replay.
             subscription.pending = []
+            subscription.catchingUp = true
         }
 
         this.connections.set(subscription.id, subscription)
@@ -251,13 +259,23 @@ export class SSEManager {
      * direct delivery. Must be awaited after the replay has been written; a
      * no-op for connections that never queued. Each batch folds superseded
      * same-stream snapshots before it goes on the wire.
+     *
+     * Called while a drain is already running, it returns once that one is
+     * done: the running drain takes whatever is queued in the meantime.
      */
     async drainPending(id: string): Promise<void> {
         const connection = this.connections.get(id)
-        if (!connection || connection.draining) {
+        if (!connection) {
             return
         }
-        connection.draining = true
+        if (connection.drained) {
+            await connection.drained
+            return
+        }
+        let release!: () => void
+        connection.drained = new Promise<void>((resolve) => {
+            release = resolve
+        })
         try {
             while (connection.pending) {
                 const batch = foldSnapshotBatch(connection.pending.splice(0))
@@ -277,8 +295,12 @@ export class SSEManager {
                     }
                 }
             }
+            if (connection.catchingUp) {
+                this.replaySettled(connection)
+            }
         } finally {
-            connection.draining = false
+            connection.drained = null
+            release()
         }
     }
 
@@ -443,15 +465,12 @@ export class SSEManager {
         if (connection.pending) {
             // Events accepted before the page hid are still going out. They
             // are not in the replay to come (they were recorded before it
-            // starts), so the replay must wait for them.
+            // starts), so the replay waits for them: the end of that drain
+            // catches the page up. Never poll for it here — a drain that is
+            // waiting on a slow write only finishes on a later turn of the
+            // event loop, and a loop of promises never yields one.
             connection.catchingUp = true
-            void this.drainPending(connection.id).then(() => {
-                if (this.connections.get(connection.id) !== connection) {
-                    return
-                }
-                connection.catchingUp = false
-                this.noteVisibility(connection.id, 'visible')
-            })
+            void this.drainPending(connection.id)
             return
         }
         this.catchUp(connection)
@@ -495,23 +514,29 @@ export class SSEManager {
             connection.close?.()
             return
         }
+        // Live traffic queued behind the replay goes next; the end of that drain settles the connection.
         await this.drainPending(connection.id)
+    }
+
+    /**
+     * The replay being written to the page is done and its queue is drained
+     * (`drainPending`, once it has emptied the queue). A page that is hidden
+     * is held from here on; one that hid and came back meanwhile is caught up
+     * on what was held for it.
+     */
+    private replaySettled(connection: SSEConnection): void {
         if (this.connections.get(connection.id) !== connection) {
             return
         }
-        // No await between here and the end: no broadcast can land in a
-        // closed queue, or slip in before the page is found hidden again.
+        // No await from here on: nothing can land between the check and what follows.
         connection.catchingUp = false
         if (!this.refreshVisibility(connection)) {
-            // The page hid while the replay was being written. What was
-            // accepted before that has just gone out; the rest is held.
             if (connection.heldFromSeq === null) {
                 this.startHolding(connection)
             }
             return
         }
         if (connection.heldFromSeq !== null) {
-            // Hidden and back before the replay was done: catch up on the rest.
             this.catchUp(connection)
         }
     }
@@ -732,16 +757,20 @@ export class SSEManager {
             const now = Date.now()
             for (const connection of this.connections.values()) {
                 if (connection.hold) {
+                    const visible = this.refreshVisibility(connection)
+                    if (!visible && now - connection.hiddenSince >= this.holdMaxMs) {
+                        // The page went hidden too long ago to still be coming back.
+                        this.unsubscribe(connection.id)
+                        connection.close?.()
+                        continue
+                    }
                     if (connection.catchingUp) {
                         continue
                     }
-                    if (!this.refreshVisibility(connection)) {
-                        // Held: no heartbeat. A page that never came back is let go of.
+                    if (!visible) {
+                        // Held: no heartbeat.
                         if (connection.heldFromSeq === null) {
                             this.startHolding(connection)
-                        } else if (now - connection.hiddenSince >= this.holdMaxMs) {
-                            this.unsubscribe(connection.id)
-                            connection.close?.()
                         }
                         continue
                     }

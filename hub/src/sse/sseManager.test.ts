@@ -801,6 +801,29 @@ describe('SSEManager hold while hidden', () => {
 
     const update = (sessionId: string): SyncEvent => ({ type: 'session-updated', sessionId, namespace: 'alpha' }) as SyncEvent
     const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
+    /** A live snapshot of one stream: every one of them is a strict subset of the next. */
+    const snapshot = (n: number): SyncEvent => ({
+        type: 'message-received',
+        sessionId: 's1',
+        namespace: 'alpha',
+        message: {
+            id: `snap-stream-${n}`,
+            seq: n,
+            localId: null,
+            content: {
+                role: 'agent',
+                content: { type: 'codex', data: { type: 'message', message: `t${n}`, id: 'stream', streamSnapshot: true, live: true } }
+            },
+            createdAt: 1_700_000_000_000 + n
+        }
+    } as unknown as SyncEvent)
+    /** What a connection was written: handshakes, and the session of every other event. */
+    const nameOf = (event: SyncEvent): string => {
+        if (event.type === 'connection-changed') {
+            return (event.data as { status?: string } | undefined)?.status ?? 'connection-changed'
+        }
+        return 'sessionId' in event ? `${event.type}:${event.sessionId}` : event.type
+    }
 
     it('writes nothing to a page that is hidden, and replays what it missed when it is back', async () => {
         const tracker = new VisibilityTracker()
@@ -999,21 +1022,6 @@ describe('SSEManager hold while hidden', () => {
         const written: string[] = []
         const waiting: Array<() => void> = []
         let block = true
-        const snapshot = (n: number): SyncEvent => ({
-            type: 'message-received',
-            sessionId: 's1',
-            namespace: 'alpha',
-            message: {
-                id: `snap-stream-${n}`,
-                seq: n,
-                localId: null,
-                content: {
-                    role: 'agent',
-                    content: { type: 'codex', data: { type: 'message', message: `t${n}`, id: 'stream', streamSnapshot: true, live: true } }
-                },
-                createdAt: 1_700_000_000_000 + n
-            }
-        } as unknown as SyncEvent)
         subscribe(manager, 'p', {
             hold: true,
             send: async (event) => {
@@ -1049,6 +1057,100 @@ describe('SSEManager hold while hidden', () => {
         expect(names.slice(-4)).toEqual(['snapshot', 'session-updated:u1:', 'handshake', 'session-updated:u2:'])
     })
 
+    it('waits for a drain already running when the page is back mid-drain', async () => {
+        const tracker = new VisibilityTracker()
+        const manager = new SSEManager(0, tracker)
+        const written: string[] = []
+        const waiting: Array<() => void> = []
+        let block = true
+        subscribe(manager, 'p', {
+            hold: true,
+            send: async (event) => {
+                if (block) {
+                    await new Promise<void>((resolve) => { waiting.push(resolve) })
+                }
+                written.push(nameOf(event))
+            }
+        })
+        for (let n = 1; n <= 66; n++) {
+            manager.broadcast(snapshot(n))
+        }
+        manager.broadcast(update('u1'))
+        report(manager, tracker, 'p', 'hidden')
+        manager.broadcast(update('held'))
+
+        // The in-flight writes settle, the queue starts draining, and that drain is slow too.
+        block = true
+        for (const release of waiting.splice(0)) {
+            release()
+        }
+        await flush()
+
+        // The page is back while that drain is still waiting on a write.
+        let drains = 0
+        const drain = manager.drainPending.bind(manager)
+        manager.drainPending = (id: string) => {
+            drains += 1
+            if (drains > 20) {
+                throw new Error('drainPending is being called in a loop')
+            }
+            return drain(id)
+        }
+        report(manager, tracker, 'p', 'visible')
+        expect(written).toHaveLength(64)
+
+        block = false
+        for (const release of waiting.splice(0)) {
+            release()
+        }
+        await flush()
+
+        // What was accepted before the page hid, then the catch-up; each written once.
+        expect(written.slice(64)).toEqual(['message-received:s1', 'session-updated:u1', 'resumed', 'session-updated:held'])
+        expect(drains).toBeLessThan(5)
+    })
+
+    it('catches up only after the replay a hidden page is connecting with', async () => {
+        const tracker = new VisibilityTracker()
+        const manager = new SSEManager(0, tracker)
+        const sibling = subscribe(manager, 'w')
+        manager.broadcast(update('s1'))
+        manager.broadcast(update('s2'))
+        const cursor = sibling[1]!.eventId
+        manager.broadcast(update('s3'))
+
+        const sent: Sent[] = []
+        let gate: Promise<void> = Promise.resolve()
+        const send = async (event: SyncEvent, eventId?: string) => {
+            await gate
+            sent.push({ event, eventId })
+        }
+        const { replay } = manager.subscribe({
+            id: 'p', namespace: 'alpha', all: true, hold: true, visibility: 'hidden', resumeFrom: cursor,
+            send, sendHeartbeat: () => {}
+        })
+        expect(replay.map((item) => nameOf(item.event))).toEqual(['session-updated:s3'])
+
+        // What the route does: handshake, the replay, then the drain. Stuck on its first write.
+        let open: () => void = () => {}
+        gate = new Promise<void>((resolve) => { open = resolve })
+        const route = (async () => {
+            await send({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'p', resume: 'ok' } } as SyncEvent)
+            for (const item of replay) {
+                await send(item.event, item.eventId)
+            }
+            await manager.drainPending('p')
+        })()
+        manager.broadcast(update('s4'))
+        report(manager, tracker, 'p', 'visible')
+        open()
+        await route
+        await flush()
+
+        // The replay first, the catch-up after it: never the other way round.
+        expect(sent.map((item) => nameOf(item.event))).toEqual(['connected', 'session-updated:s3', 'resumed', 'session-updated:s4'])
+    })
+
     it('lets go of a page that never came back', async () => {
         const tracker = new VisibilityTracker()
         const manager = new SSEManager(5, tracker, { holdMaxMs: 40 })
@@ -1070,6 +1172,33 @@ describe('SSEManager hold while hidden', () => {
         expect(awakeHeartbeats).toBeGreaterThan(0)
         expect(manager.hasSubscription('plain')).toBe(true)
         expect(plainHiddenHeartbeats).toBeGreaterThan(0)
+        manager.stop()
+    })
+
+    it('lets go of a page that hid in the middle of its catch-up and never came back', async () => {
+        const tracker = new VisibilityTracker()
+        const manager = new SSEManager(5, tracker, { holdMaxMs: 40 })
+        let closed = 0
+        let gate: Promise<void> = Promise.resolve()
+        subscribe(manager, 'p', {
+            hold: true,
+            close: () => { closed++ },
+            send: async () => {
+                await gate
+            }
+        })
+        report(manager, tracker, 'p', 'hidden')
+        manager.broadcast(update('s2'))
+        // Back: the catch-up starts and sticks on its first write.
+        let open: () => void = () => {}
+        gate = new Promise<void>((resolve) => { open = resolve })
+        report(manager, tracker, 'p', 'visible')
+        report(manager, tracker, 'p', 'hidden')
+
+        await new Promise((resolve) => setTimeout(resolve, 160))
+        expect(manager.hasSubscription('p')).toBe(false)
+        expect(closed).toBe(1)
+        open()
         manager.stop()
     })
 
