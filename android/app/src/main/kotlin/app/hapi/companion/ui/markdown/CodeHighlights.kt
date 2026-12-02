@@ -128,13 +128,17 @@ internal object CodeHighlighter {
 
     fun highlight(code: String, language: String?, colors: CodeColors): List<CodeHighlight> {
         if (code.isBlank() || !knows(language)) return emptyList()
+        // Nothing in here is waited on, so an error is as safe to keep to itself as an exception
+        // is: a scanner that fails to initialise, or one that runs out of stack on a pathological
+        // line, leaves the code plain. (2026-12-03: a pattern the JVM took and Android did not
+        // brought the app down, here, on every shell block that was opened.)
         return try {
             when (val name = resolve(language)) {
                 "shellscript" -> Shell.highlight(code, colors)
                 "json" -> Json.highlight(code, colors)
                 else -> cLike(code, name!!, colors)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             emptyList()
         }
     }
@@ -281,9 +285,11 @@ internal object CodeHighlighter {
             "cd", "fg", "bg", "fc",
         )
 
+        // A `}` that closes nothing is a syntax error on Android, whose regex engine is ICU's
+        // and not the JVM's the unit tests run on: `${…}` needs it written `\}` (2026-12-03).
         private val ASSIGNMENT = Regex("([A-Za-z_][A-Za-z0-9_]*)(=)(.*)", RegexOption.DOT_MATCHES_ALL)
         private val INTEGER = Regex("[0-9]+")
-        private val VARIABLE = Regex("""\$\{[^}\n]*}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@#?*!-]""")
+        private val VARIABLE = Regex("""\$\{[^}\n]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@#?*!-]""")
 
         fun highlight(code: String, c: CodeColors): List<ColorHighlight> {
             val out = mutableListOf<ColorHighlight>()
