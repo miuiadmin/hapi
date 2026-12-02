@@ -4752,4 +4752,266 @@ class ChatViewModelInteractionTest {
         assertTrue(rowsOf(harness).none { it.localId == "local-1" }, "its row goes as it does for a cancel")
         assertEquals(listOf("first", "second"), posted(harness), "and it holds nobody: the next went out at once")
     }
+
+
+    // ------------------------------------------------------ a send that gets no answer --
+    // The web's `useSendMessage.test.tsx`, "send watchdog" — and what its row offers once the
+    // watchdog has spoken, read off the web itself (`pending-shoot.cjs … stalled`).
+
+    /** The conversation's row of a send as the window holds it: where a failed one is seen, no longer a waiting row. */
+    private suspend fun messageRow(harness: InteractionHarness, localId: String) =
+        rowsOf(harness).first { it.localId == localId }
+
+    /** Every row the conversation shows as on its way or waiting, the thread's first (none once the row failed). */
+    private fun waitingRows(harness: InteractionHarness): List<QueuedRowUi> =
+        harness.viewModel.waiting.value.let { listOfNotNull(it.inThread?.row) + it.inPanel }
+
+    @Test
+    fun `with no answer for ten seconds a send says it was not sent - and nothing after those words - and a late answer overwrites it`() = runTest {
+        val harness = wireHarness()
+        val first = sendOnItsWire(harness, "wedged send")
+        assertEquals("local-1", first.localId)
+
+        pass(9_999)
+        assertEquals(MessageStatus.Sending, messageRow(harness, "local-1").status, "a moment sooner it is still on its way")
+        assertEquals(listOf("wedged send"), waitingRows(harness).map { it.text })
+
+        pass(2)
+        assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status, "ten seconds, to the tick")
+        assertTrue(waitingRows(harness).isEmpty(), "a failed row is a message in the thread, not one on its way")
+        assertTrue(harness.viewModel.sendFailures.value.isEmpty(), "nothing is said of why: the request is still out")
+        assertEquals(listOf("wedged send"), posted(harness), "and it is not sent again")
+
+        // Said once; the row keeps waiting for the answer as long as there is one to wait for.
+        pass(60_000)
+        assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
+        assertEquals(listOf("wedged send"), posted(harness))
+
+        // The answer comes late: it overwrites.
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
+    }
+
+    @Test
+    fun `a failure after the watchdog spoke says why`() = runTest {
+        val harness = wireHarness()
+        sendOnItsWire(harness, "wedged send")
+        pass(10_001)
+        assertTrue(harness.viewModel.sendFailures.value.isEmpty())
+
+        harness.api.sendFailures.addLast(RuntimeException("the line went down"))
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+
+        assertEquals("the line went down", harness.viewModel.sendFailures.value["local-1"])
+        assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
+    }
+
+    @Test
+    fun `retry once the watchdog has spoken - the row is on its way again at once, and waits for the request still out`() = runTest {
+        val harness = wireHarness()
+        sendOnItsWire(harness, "wedged send")
+        pass(10_001)
+
+        harness.viewModel.retryFailedMessage("local-1")
+        settle()
+
+        assertEquals(MessageStatus.Sending, messageRow(harness, "local-1").status, "on its way again")
+        assertEquals(listOf("wedged send"), waitingRows(harness).map { it.text })
+        assertEquals(listOf("wedged send"), posted(harness), "the retry waits for the wire")
+
+        // The first request is answered at last: the row says the hub has it…
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
+        assertEquals(listOf("wedged send"), posted(harness), "…and the one said again waits for the agent to take it")
+        // …then goes out behind it (the hub knows a message by its local id: there is the one row).
+        pass(2_000)
+        assertEquals(listOf("wedged send", "wedged send"), posted(harness))
+        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
+    }
+
+    @Test
+    fun `retry once the watchdog has spoken, and then the first request fails - the row says why for a moment, and the retry's answer stands`() = runTest {
+        val harness = wireHarness()
+        sendOnItsWire(harness, "wedged send")
+        pass(10_001)
+        harness.viewModel.retryFailedMessage("local-1")
+        settle()
+
+        harness.api.sendFailures.addLast(RuntimeException("the line went down"))
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+
+        // The first request failed after all; nothing is on the wire, and a failed send holds nobody back.
+        assertEquals("the line went down", harness.viewModel.sendFailures.value["local-1"])
+        assertEquals(listOf("wedged send", "wedged send"), posted(harness), "the retry went out at once")
+        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status, "and was answered")
+    }
+
+    @Test
+    fun `x on a send the watchdog gave up on - the row goes, the request still out is stopped here, and the hub is told`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        sendOnItsWire(harness, "wedged send")
+        pass(10_001)
+
+        harness.viewModel.dropFailedMessage("local-1")
+        settle()
+
+        assertTrue(rowsOf(harness).none { it.localId == "local-1" }, "the row goes at once")
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value, "its request is aborted, not left to land")
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value, "and the hub is told at once, by local id")
+        assertEquals(listOf("local-1"), harness.stopped().list(IX_SESSION).map { it.localId }, "remembered until the hub has answered")
+        assertTrue(heard.isEmpty(), "nothing more is said on the spot")
+
+        pass(60_000)
+        assertTrue(rowsOf(harness).none { it.localId == "local-1" }, "and nothing of it comes back")
+    }
+
+    @Test
+    fun `edit on a send the watchdog gave up on hands its text back at once`() = runTest {
+        val harness = wireHarness()
+        sendOnItsWire(harness, "wedged send")
+        pass(10_001)
+
+        harness.viewModel.editFailedMessage("local-1")
+        settle()
+
+        assertEquals("wedged send", harness.viewModel.composer.value.text)
+        assertTrue(rowsOf(harness).none { it.localId == "local-1" })
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value, "the request still out is stopped")
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value)
+    }
+
+    @Test
+    fun `stopped on its wire before the watchdog fires, the watchdog finds no row to speak of`() = runTest {
+        val harness = wireHarness()
+        val row = sendOnItsWire(harness, "stop this one")
+        harness.viewModel.cancelQueuedMessage(row.id)
+        settle()
+
+        pass(60_000)
+
+        assertTrue(rowsOf(harness).none { it.localId == "local-1" })
+    }
+
+    @Test
+    fun `the hub's row of it turns up while its request is out, and the answer is then lost - the row is the hub's, not a send that was not sent`() = runTest {
+        val harness = wireHarness()
+        val row = sendOnItsWire(harness, "landed after all")
+        // The request reached the hub before its answer was lost on the way back: its row arrives by the events.
+        harness.window().ingestSseMessages(listOf(waitingRow("srv-9", row.localId!!, "landed after all")))
+        settle()
+        assertEquals("srv-9", messageRow(harness, row.localId!!).id)
+
+        // The request is out ten seconds all the same: the watchdog speaks of the row as it finds it…
+        pass(10_001)
+        assertEquals(MessageStatus.Failed, messageRow(harness, row.localId!!).status)
+
+        // …until the request is over with. It failed, but the hub has the message.
+        harness.api.sendFailures.addLast(RuntimeException("answer lost"))
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+
+        val after = messageRow(harness, row.localId!!)
+        assertEquals("srv-9", after.id)
+        assertEquals(MessageStatus.Sent, after.status, "marked failed, the row would offer a retry while the agent answered")
+        assertTrue(harness.viewModel.sendFailures.value.isEmpty())
+    }
+
+    @Test
+    fun `a message typed behind one that gets no answer waits as ever, and goes out when that one is answered`() = runTest {
+        val harness = wireHarness()
+        sendOnItsWire(harness, "wedged send")
+        typeBehind(harness, "typed behind")
+        pass(10_001)
+
+        assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
+        assertEquals(listOf("typed behind"), waitingRows(harness).map { it.text })
+        assertTrue(waitingRows(harness).single().canStopSend, "still this device's to stop")
+        assertEquals(listOf("wedged send"), posted(harness))
+
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+        pass(2_000)
+
+        assertEquals(listOf("wedged send", "typed behind"), posted(harness))
+        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
+    }
+
+    @Test
+    fun `a send said again that gets no answer is given up on in its turn, with nothing left of why it failed before`() = runTest {
+        val harness = wireHarness()
+        harness.api.sendFailures.addLast(RuntimeException("boom"))
+        harness.viewModel.setComposerText("say it again")
+        harness.viewModel.sendMessage()
+        settle()
+        assertEquals("boom", harness.viewModel.sendFailures.value["local-1"])
+
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.retryFailedMessage("local-1")
+        settle()
+        pass(9_999)
+        assertEquals(MessageStatus.Sending, messageRow(harness, "local-1").status)
+
+        pass(2)
+        assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
+        assertTrue(harness.viewModel.sendFailures.value.isEmpty(), "why it failed before is not why it has no answer now")
+    }
+
+    @Test
+    fun `the watchdog counts from the request, not from the resume before it`() = runTest {
+        val offline = InteractionHarness(this, detail(active = false))
+        offline.api.sendFailures += ApiError(409, code = "session_inactive")
+        offline.api.resumeResult = ResumeSessionResponse(sessionId = IX_SESSION)
+        offline.api.resumeGate = CompletableDeferred()
+        offline.viewModel.start()
+        offline.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        offline.viewModel.setComposerText("wake up")
+        offline.viewModel.sendMessage()
+        // The first request came back at once; the session is being resumed, and no request is out.
+        offline.api.resumeCalls.first { it.isNotEmpty() }
+        offline.api.sendGate = CompletableDeferred()
+        settle()
+        pass(30_000)
+        assertEquals(MessageStatus.Sending, rowsOf(offline).first { it.localId == "local-1" }.status, "a resume is not a request: nothing is said of it")
+
+        // The resumed session takes the request: from there the ten seconds count.
+        offline.api.resumeGate!!.complete(Unit)
+        settle()
+        assertEquals(2, offline.api.sendCalls.value.size)
+        pass(9_999)
+        assertEquals(MessageStatus.Sending, rowsOf(offline).first { it.localId == "local-1" }.status)
+        pass(2)
+        assertEquals(MessageStatus.Failed, rowsOf(offline).first { it.localId == "local-1" }.status)
+
+        offline.api.sendGate!!.complete(Unit)
+        settle()
+        assertEquals(MessageStatus.Sent, rowsOf(offline).first { it.localId == "local-1" }.status)
+    }
+
+    @Test
+    fun `the screen gone for good - nothing is left to say of a row that it was not sent`() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val harness = InteractionHarness(this, ownScope = scope)
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.start()
+        harness.window()
+        settle()
+        harness.viewModel.setComposerText("out it goes")
+        harness.viewModel.sendMessage()
+        settle()
+
+        harness.viewModel.stop()
+        scope.cancel()
+        advanceUntilIdle()
+        pass(60_000)
+        assertEquals(MessageStatus.Sending, rowsOf(harness).first { it.localId == "local-1" }.status, "no watchdog without a screen")
+
+        harness.api.sendGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(MessageStatus.Sent, rowsOf(harness).first { it.localId == "local-1" }.status)
+    }
 }

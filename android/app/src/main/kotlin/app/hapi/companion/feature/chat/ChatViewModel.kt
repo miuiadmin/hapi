@@ -134,6 +134,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -909,6 +910,29 @@ class ChatViewModel(
 
         /** Whether the hub took the message, once that is known: what [sendScratchlistEntryToQueue] waits for. */
         val settled = CompletableDeferred<Boolean>()
+
+        /** Held while what became of its request is put on its row, and by the watchdog that may say it first. */
+        private val answering = Mutex()
+
+        /** What became of its request has been put on its row: there is nothing left for the watchdog to say. */
+        private var answered = false
+
+        /** Puts what became of the request on its row; from here the watchdog is over with it (web: the timer cleared in `onSuccess` / `onError`). */
+        suspend fun <T> answer(block: suspend () -> T): T = answering.withLock {
+            answered = true
+            block()
+        }
+
+        /**
+         * The watchdog (web `SEND_WATCHDOG_MS`): its request has been out that long with no
+         * answer, so the row says "Not sent" — with nothing after those words — and offers
+         * Retry, as a failed one does. Only how it looks: the request goes on, and what it
+         * settles to overwrites it. Said once at most; an answer being put on the row already,
+         * or a row the user took away, is left alone.
+         */
+        suspend fun sayItIsNotSent(store: MessageWindowStore) = answering.withLock {
+            if (!answered && !stopped) store.updateStatus(localId, MessageStatus.Failed)
+        }
     }
 
     /** What became of the send [stopSend] was asked to stop (web `stopSend`). */
@@ -2491,6 +2515,24 @@ class ChatViewModel(
         sendFailuresState.value = sendFailuresState.value - localId
     }
 
+    /**
+     * The request failed. False once its row says so — "Not sent" with why.
+     * True when that would be a lie: the hub echoed the row, or the agent
+     * already took it, so the message is the hub's whatever became of the
+     * answer. Marked failed, the row would offer a retry while the agent
+     * answered (web `onError`). A row the watchdog had already given up on is
+     * put back to what the hub has.
+     */
+    private suspend fun failedSend(store: MessageWindowStore, localId: String, error: Exception?): Boolean {
+        val row = store.state.value.messages.firstOrNull { it.localId == localId }
+        if (row != null && (row.invokedAtOrNull != null || row.id != localId)) {
+            if (row.invokedAtOrNull == null) store.updateStatus(localId, successStatus())
+            return true
+        }
+        failSend(store, localId, error)
+        return false
+    }
+
     /** ✕ on a failed send (web `dismiss` of a failed row): its row is nowhere but here, and goes. */
     fun dropFailedMessage(localId: String) {
         scope.launch {
@@ -2684,51 +2726,71 @@ class ChatViewModel(
         // abort the request itself.)
         val localId = next.localId
         try {
-            val taken = putOnTheWire(sessionId, next.request, next)
-            when {
-                // Stopped while its request was out: its row is gone and the ledger of stopped sends has it.
-                next.stopped -> false
-                // The hub took nothing in: it had been told of a cancel for a message of this id before
-                // this request arrived. The row goes as it does for a cancel, and nothing is left to carry.
-                !taken -> {
-                    store.removeMessage(localId)
-                    false
-                }
-                else -> {
-                    store.updateStatus(localId, successStatus())
-                    // A copy kept for an edit, now sent under its own id: nothing is left to keep.
-                    if (next.repeated && abortedSends?.ledger?.keptOf(localId) != null) {
-                        abortedSends?.ledger?.letGoOfKept(sessionId, localId)
+            val taken = putOnTheWire(store, sessionId, next.request, next)
+            next.answer {
+                when {
+                    // Stopped while its request was out: its row is gone and the ledger of stopped sends has it.
+                    next.stopped -> false
+                    // The hub took nothing in: it had been told of a cancel for a message of this id before
+                    // this request arrived. The row goes as it does for a cancel, and nothing is left to carry.
+                    !taken -> {
+                        store.removeMessage(localId)
+                        false
                     }
-                    true
+                    else -> {
+                        store.updateStatus(localId, successStatus())
+                        // A copy kept for an edit, now sent under its own id: nothing is left to keep.
+                        if (next.repeated && abortedSends?.ledger?.keptOf(localId) != null) {
+                            abortedSends?.ledger?.letGoOfKept(sessionId, localId)
+                        }
+                        true
+                    }
                 }
             }
         } catch (cancellation: CancellationException) {
             // The request was aborted — a stop; the pipeline itself is not cancelled in here.
-            false
+            next.answer { false }
         } catch (error: Exception) {
-            if (next.stopped) false
+            if (next.stopped) next.answer { false }
             else if (error.isSessionInactive() && !leaving) resumeAndRetry(store, next)
-            else {
-                failSend(store, localId, error)
-                false
-            }
+            else next.answer { failedSend(store, localId, error) }
+        }
+    }
+
+    /**
+     * Web `SEND_WATCHDOG_MS`: a POST that never settles would leave its row
+     * spinning for ever. Ten seconds after its request went out with no
+     * answer, the row is told it was not sent ([SendAttempt.sayItIsNotSent]) —
+     * a way to say it again, instead of an endless spinner. Nothing when there
+     * is no screen left whose row it could turn: what waits then goes out
+     * unseen ([finishWhatIsLeft]).
+     */
+    private fun watchForAStall(store: MessageWindowStore, next: SendAttempt): Job? {
+        if (!scope.isActive) return null
+        return scope.launch {
+            delay(SEND_WATCHDOG_MS)
+            next.sayItIsNotSent(store)
         }
     }
 
     /**
      * One request, out for good once it has started (web `fetch(…, { keepalive: true })`):
-     * it is this screen's no longer than it takes, and ✎ and ✎ abort it while it is this device's to stop.
+     * it is this screen's no longer than it takes, and ✎ and ✕ abort it while it is this device's to stop.
+     * Its row is watched while it is out ([watchForAStall]).
      */
-    private suspend fun putOnTheWire(target: String, request: SendMessageRequest, next: SendAttempt): Boolean {
+    private suspend fun putOnTheWire(store: MessageWindowStore, target: String, request: SendMessageRequest, next: SendAttempt): Boolean {
         val call = wireScope.async { api.postMessage(target, request) }
         next.call = call
         // Stopped in the ticks between its request starting and its handle being noted.
         if (next.stopped) call.cancel()
+        val watchdog = watchForAStall(store, next)
         return try {
             call.await()
         } finally {
             next.call = null
+            // Answered, or over with: what becomes of it now is put on its row (web: the timer is
+            // cleared first thing in `onSuccess` and `onError`).
+            watchdog?.cancel()
         }
     }
 
@@ -2806,7 +2868,7 @@ class ChatViewModel(
                 cursorChatOnDisk = (cursorChatStoreProbe.value as? CursorChatStoreProbe.Loaded)?.onDisk,
             )
         ) {
-            if (!stoppedNow()) failSend(store, localId, null)
+            if (!stoppedNow()) next.answer { failSend(store, localId, null) }
             _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
             return false
         }
@@ -2816,7 +2878,7 @@ class ChatViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            if (!stoppedNow()) failSend(store, localId, error)
+            if (!stoppedNow()) next.answer { failSend(store, localId, error) }
             // Snackbar detail + the persistent reopen card (web surfaces both:
             // the inline error and its session-inactive action).
             sendReopenFailure.value = true
@@ -2846,16 +2908,18 @@ class ChatViewModel(
         try {
             // Stopped by the user while the session was coming back: it does not go out. The session
             // it was to go to is the hub's to say of, whatever became of the message.
-            if (!stoppedNow()) taken = putOnTheWire(targetSessionId, request, next)
+            if (!stoppedNow()) taken = putOnTheWire(targetStore, targetSessionId, request, next)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            if (!stoppedNow()) failSend(targetStore, localId, error)
+            if (!stoppedNow()) taken = next.answer { failedSend(targetStore, localId, error) }
         }
         var accepted = false
         if (taken && !next.stopped) {
-            targetStore.updateStatus(localId, successStatus())
-            accepted = true
+            next.answer {
+                targetStore.updateStatus(localId, successStatus())
+                accepted = true
+            }
         }
         if (targetSessionId != sessionId) {
             _events.tryEmit(ChatEvent.SessionSuperseded(targetSessionId))
@@ -4950,6 +5014,13 @@ class ChatViewModel(
          * exists only on this device is one closed screen from gone.
          */
         const val SEND_ORDERING_GRACE_MS: Long = 2_000
+
+        /**
+         * How long a request may be out with no answer before its row says it was not sent and
+         * offers Retry (web `SEND_WATCHDOG_MS`). Only how the row looks: the request goes on,
+         * and what it settles to overwrites it.
+         */
+        const val SEND_WATCHDOG_MS: Long = 10_000
 
         /** How long an edit of a send on its wire waits for the hub's word before its copy is kept as not sent (web `EDIT_CONFIRM_WAIT_MS`). */
         const val EDIT_CONFIRM_WAIT_MS: Long = 8_000

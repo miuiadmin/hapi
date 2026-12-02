@@ -838,8 +838,11 @@ a 16px line 4px under the text, 11px words in the bubble's text colour at 60%,
 and at its end what can still be done — 32px buttons for a finger that
 overhang the line by 8 above and below, so the bubble gains one line only. A
 spinner (12px) while the message is on its way, the clock (14px) once it waits
-or is parked, the failure's mark in red. The words give way first when the line
-is narrow; the buttons keep their room.
+or is parked, the failure's mark in red — the web's own SVGs, generated into
+`HapiIcons.SendSpinner` and `HapiIcons.SendFailed`: the spinner is a ring at
+30% with a quarter of it whole, turning once a second (Tailwind's
+`animate-spin`), and every size in it is 14/16 of the SVG's, as on the web. The
+words give way first when the line is narrow; the buttons keep their room.
 
 `UserSendLine` lays itself out (`Layout`, no weights: what can be done is
 measured first, the words last) and reports only what it needs when it is asked
@@ -950,12 +953,33 @@ its message is sent; one request is on the wire at a time, in the order typed
   message of that id before the request arrived (`cancelledBeforeArrival`) —
   leaves no row and holds nobody back.
 
-Not as on the web yet: after ten seconds without an answer the web turns the
-row to "Not sent" with its Retry while the request goes on
-(`SEND_WATCHDOG_MS`), and what was typed behind a send is kept in an outbox
-and sent again after a reload. Here the row says "Sending…" until the request
-is answered, and a message that never left this device is not kept across the
-app being killed.
+Not as on the web yet: what is typed behind a send is kept in an outbox there
+and sent again after a reload; here a message that never left this device is
+not kept across the app being killed.
+
+### A send that gets no answer
+
+A POST that never settles would leave its row spinning for ever. Ten seconds
+after its request went out with no answer, the row says "Not sent" — with
+nothing after those words, for nothing is known of why — and offers what a
+failed row does: Retry, ✎ and ✕ (web `SEND_WATCHDOG_MS` in
+`useSendMessage.ts`; `ChatViewModel.watchForAStall`). Only how it looks: the
+request goes on, and what it settles to overwrites it — the hub's answer puts
+the row back as sent or queued, a failure says why.
+
+- **Retry** puts the row on its way again at once, behind the request still
+  out; once that is answered the retry follows (the hub knows a message by its
+  local id, so there is the one row).
+- **✕** takes the row away and stops the request here — aborted, as ✕ on a
+  send on its wire does — and tells the hub at once; **✎** hands the text back
+  and does the same. (The web lets the request go on there, and relies on the
+  hub remembering the cancel.)
+- The hub's own row of the message may turn up before the answer does. If the
+  answer is then lost, the send is not said to have failed: the hub has the
+  message, and the row goes back to what the hub has (web `onError`).
+- The ten seconds are counted per request: one retried into a resumed session
+  gets its own. Nothing is said of it once the screen is gone for good, nor of
+  a row stopped on its wire meanwhile, and it is said once.
 
 ### Stopping a session
 

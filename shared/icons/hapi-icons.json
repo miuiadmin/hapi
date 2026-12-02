@@ -1543,6 +1543,63 @@
         }
       ]
     },
+    "send-failed": {
+      "$source": "components/AssistantChat/messages/UserSendState.tsx UserSendStatus",
+      "viewBox": [
+        0,
+        0,
+        16,
+        16
+      ],
+      "fill": false,
+      "strokeWidth": null,
+      "strokeLinecap": "butt",
+      "strokeLinejoin": "miter",
+      "shapes": [
+        {
+          "d": "M1.75 8a6.25 6.25 0 1 0 12.5 0a6.25 6.25 0 1 0 -12.5 0z",
+          "stroke": true,
+          "strokeWidth": 1.5
+        },
+        {
+          "d": "M8 4.75v4",
+          "stroke": true,
+          "strokeWidth": 1.5,
+          "strokeLinecap": "round"
+        },
+        {
+          "d": "M7.2 11.25a0.8 0.8 0 1 0 1.6 0a0.8 0.8 0 1 0 -1.6 0z",
+          "fill": true
+        }
+      ]
+    },
+    "send-spinner": {
+      "$source": "components/AssistantChat/messages/UserSendState.tsx UserSendStatus",
+      "viewBox": [
+        0,
+        0,
+        16,
+        16
+      ],
+      "fill": false,
+      "strokeWidth": null,
+      "strokeLinecap": "butt",
+      "strokeLinejoin": "miter",
+      "shapes": [
+        {
+          "d": "M2 8a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z",
+          "stroke": true,
+          "strokeWidth": 1.5,
+          "opacity": 0.3
+        },
+        {
+          "d": "M14 8a6 6 0 0 0-6-6",
+          "stroke": true,
+          "strokeWidth": 1.5,
+          "strokeLinecap": "round"
+        }
+      ]
+    },
     "pin": {
       "$source": "components/SessionActionMenu.tsx PinIcon",
       "viewBox": [

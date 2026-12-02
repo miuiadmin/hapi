@@ -1,6 +1,5 @@
 package app.hapi.companion.feature.chat
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,18 +11,21 @@ import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -148,16 +150,13 @@ internal fun UserSendLine(
     // The parts, in the order the web's flex row holds them.
     val mark: @Composable () -> Unit = {
         when (phase) {
-            // The web's failure mark.
-            SendPhase.Failed -> FailedGlyph(Modifier.size(14.dp).testTag("send-status-icon"), colour)
-            // A spinner while the message is on its way: a ring at 30%, a quarter of it whole.
-            SendPhase.Sending -> CircularProgressIndicator(
-                modifier = Modifier.size(12.dp).testTag("send-spinner"),
-                color = colour,
-                strokeWidth = 1.5.dp,
-                trackColor = colour.copy(alpha = 0.3f),
-                strokeCap = StrokeCap.Round,
+            // The web's failure mark: its own svg.
+            SendPhase.Failed -> Icon(
+                HapiIcons.SendFailed, contentDescription = null, tint = colour,
+                modifier = Modifier.size(14.dp).testTag("send-status-icon"),
             )
+            // Its spinner while the message is on its way: a ring at 30% and a quarter of it whole, turning.
+            SendPhase.Sending -> SendingSpinner(Modifier.size(12.dp).testTag("send-spinner"), colour)
             // The clock once it waits for the agent or is parked.
             SendPhase.Waiting, SendPhase.Parked -> Icon(
                 HapiIcons.QueueClock, contentDescription = null, tint = colour,
@@ -237,16 +236,20 @@ internal fun UserSendLine(
     }
 }
 
-/** The web's failure mark: a ring, a stroke and a dot, in the failure's colour. */
+/**
+ * The web's spinner (`UserSendStatus.tsx`): a ring at 30% and a quarter of it
+ * whole — its svg as it is, in a 16-box shown at 12 — turning once a second,
+ * in a straight line (Tailwind's `animate-spin`).
+ */
 @Composable
-private fun FailedGlyph(modifier: Modifier, colour: Color) {
-    Canvas(modifier) {
-        val x = center.x
-        val stroke = 1.5.dp.toPx()
-        drawCircle(colour, 6.25.dp.toPx(), center, style = Stroke(stroke))
-        drawLine(colour, Offset(x, 4.75.dp.toPx()), Offset(x, 8.75.dp.toPx()), strokeWidth = stroke, cap = StrokeCap.Round)
-        drawCircle(colour, 0.8.dp.toPx(), Offset(x, 11.25.dp.toPx()))
-    }
+private fun SendingSpinner(modifier: Modifier, tint: Color) {
+    val turn by rememberInfiniteTransition(label = "send-spinner").animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
+        label = "send-spinner-turn",
+    )
+    Icon(imageVector = HapiIcons.SendSpinner, contentDescription = null, tint = tint, modifier = modifier.rotate(turn))
 }
 
 /**

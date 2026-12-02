@@ -158,6 +158,9 @@ export const ICONS: readonly IconSource[] = [
     { id: 'queue-steer', file: 'components/AssistantChat/queuedRowParts.tsx', component: 'SteerIcon' },
     { id: 'queue-cross', file: 'components/AssistantChat/queuedRowParts.tsx', component: 'CrossIcon' },
     { id: 'queue-edit', file: 'components/AssistantChat/queuedRowParts.tsx', component: 'EditIcon' },
+    // What the line under a prompt says of a send: its failure's mark, and its spinner while it is on its way.
+    { id: 'send-failed', file: 'components/AssistantChat/messages/UserSendState.tsx', component: 'UserSendStatus', nth: 0 },
+    { id: 'send-spinner', file: 'components/AssistantChat/messages/UserSendState.tsx', component: 'UserSendStatus', nth: 1 },
     // The session list's actions.
     { id: 'pin', file: 'components/SessionActionMenu.tsx', component: 'PinIcon', fill: false },
     { id: 'pin-filled', file: 'components/SessionActionMenu.tsx', component: 'PinIcon', fill: true },

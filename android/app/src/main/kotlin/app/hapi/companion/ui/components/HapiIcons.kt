@@ -85,6 +85,8 @@ object HapiIcons {
     val QueueSteer: ImageVector by lazy { webIcon(Specs.QueueSteer) }
     val QueueCross: ImageVector by lazy { webIcon(Specs.QueueCross) }
     val QueueEdit: ImageVector by lazy { webIcon(Specs.QueueEdit) }
+    val SendFailed: ImageVector by lazy { webIcon(Specs.SendFailed) }
+    val SendSpinner: ImageVector by lazy { webIcon(Specs.SendSpinner) }
     val Pin: ImageVector by lazy { webIcon(Specs.Pin) }
     val PinFilled: ImageVector by lazy { webIcon(Specs.PinFilled) }
     val Trash: ImageVector by lazy { webIcon(Specs.Trash) }
@@ -188,6 +190,8 @@ object HapiIcons {
         "queue-steer" to Specs.QueueSteer,
         "queue-cross" to Specs.QueueCross,
         "queue-edit" to Specs.QueueEdit,
+        "send-failed" to Specs.SendFailed,
+        "send-spinner" to Specs.SendSpinner,
         "pin" to Specs.Pin,
         "pin-filled" to Specs.PinFilled,
         "trash" to Specs.Trash,
@@ -736,6 +740,25 @@ object HapiIcons {
 
         /** `EditIcon` — `components/AssistantChat/queuedRowParts.tsx`. */
         val QueueEdit = spec("QueueEdit", viewport = 16f, shapes = arrayOf(shape("M11.5 2.5a1.414 1.414 0 0 1 2 2L5 13H3v-2L11.5 2.5Z", stroke = true, strokeWidth = 1.4f, cap = StrokeCap.Round, join = StrokeJoin.Round)))
+
+        /** `UserSendStatus` — `components/AssistantChat/messages/UserSendState.tsx`. */
+        val SendFailed = spec(
+            "SendFailed", viewport = 16f,
+            shapes = arrayOf(
+                shape("M1.75 8a6.25 6.25 0 1 0 12.5 0a6.25 6.25 0 1 0 -12.5 0z", stroke = true, strokeWidth = 1.5f),
+                shape("M8 4.75v4", stroke = true, strokeWidth = 1.5f, cap = StrokeCap.Round),
+                shape("M7.2 11.25a0.8 0.8 0 1 0 1.6 0a0.8 0.8 0 1 0 -1.6 0z", fill = true),
+            ),
+        )
+
+        /** `UserSendStatus` — `components/AssistantChat/messages/UserSendState.tsx`. */
+        val SendSpinner = spec(
+            "SendSpinner", viewport = 16f,
+            shapes = arrayOf(
+                shape("M2 8a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z", stroke = true, strokeWidth = 1.5f, alpha = 0.3f),
+                shape("M14 8a6 6 0 0 0-6-6", stroke = true, strokeWidth = 1.5f, cap = StrokeCap.Round),
+            ),
+        )
 
         /** `PinIcon` — `components/SessionActionMenu.tsx`. */
         val Pin = spec(

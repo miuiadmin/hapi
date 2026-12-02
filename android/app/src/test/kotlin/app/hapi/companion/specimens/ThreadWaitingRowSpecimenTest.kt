@@ -36,6 +36,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsEnabled
 import kotlin.test.assertEquals
@@ -46,8 +47,10 @@ import kotlin.test.assertTrue
  * `PendingUserMessage`, `UserSendState.tsx`), against the web's measurements.
  * References shot on a phone 412 wide with the row where it stood:
  * `pending-sending` (a message on its way to a free agent), `pending-idle-tab`
- * (one parked, in a session that is offline) and `pending-failed` (a send
- * that failed). Fake data, no hub; the words are the web's, in English as on it.
+ * (one parked, in a session that is offline), `pending-failed` (a send
+ * that failed) and `pending-stalled` (a send with no answer for ten
+ * seconds: said to be not sent while its request is still out). Fake data,
+ * no hub; the words are the web's, in English as on it.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -59,6 +62,7 @@ class ThreadWaitingRowSpecimenTest {
     private val sendingTop = 249.dp
     private val parkedTop = 345.dp
     private val failedTop = 297.dp
+    private val stalledTop = 680.5.dp
 
     private fun waitingRow(parked: Boolean = false) = QueuedRowUi(
         id = "srv-1", localId = "l-1", text = TEXT, attachmentNames = emptyList(), scheduledAt = null,
@@ -79,6 +83,8 @@ class ThreadWaitingRowSpecimenTest {
     @Test fun parkedDark() = captureWaiting("thread-waiting-parked", SpecimenTheme.Dark, parked = true)
     @Test fun failedLight() = captureFailed("thread-send-failed", SpecimenTheme.Light)
     @Test fun failedDark() = captureFailed("thread-send-failed", SpecimenTheme.Dark)
+    @Test fun stalledLight() = captureStalled("thread-send-stalled", SpecimenTheme.Light)
+    @Test fun stalledDark() = captureStalled("thread-send-stalled", SpecimenTheme.Dark)
 
     /** On its way: a spinner and "Sending…" at the start of the line, ✎ and ✕ at its end, overhanging it above and below. */
     @Test
@@ -196,6 +202,52 @@ class ThreadWaitingRowSpecimenTest {
         compose.captureSpecimen(name, theme)
     }
 
+    private fun captureStalled(name: String, theme: SpecimenTheme) {
+        mountFailed(theme, reason = null, top = stalledTop)
+        compose.captureSpecimen(name, theme)
+    }
+
+    /**
+     * A send with no answer for ten seconds (web `SEND_WATCHDOG_MS`; reference `pending-stalled`): the failed
+     * row as ever, saying only that it was not sent — the request is still out — with the way to say it again.
+     */
+    @Test
+    fun `a send with no answer yet says only that it was not sent, and offers to say it again`() {
+        mountFailed(SpecimenTheme.Light, reason = null, top = stalledTop)
+
+        // No wider than its text this time: what is said of it is short, and fits inside with room to spare
+        // (the web's: its words end at 269, Retry at 303.7, and the buttons only at 314). The web's row stands
+        // at 680.5, half a pixel off a 3x grid: where this one lands is within a third of a dp of that.
+        val bubble = box("chat-user-bubble")
+        assertEquals(400.dp, bubble.right)
+        assertTrue(kotlin.math.abs(bubble.top.value - 680.5f) < 0.34f, "bubble top ${bubble.top}")
+        assertEquals(68.dp, bubble.bottom - bubble.top)
+        val line = box("user-send-line")
+        assertEquals(bubble.left + 16.dp, line.left)
+        assertEquals(384.dp, line.right)
+        assertEquals(bubble.top + 42.dp, line.top)
+        // The mark is 14, the gap 6: the words start 20 in, and there is nothing after them.
+        assertEquals(line.left, box("send-status-icon").left)
+        assertEquals(bubble.top + 43.dp, box("send-status-icon").top)
+        assertEquals(line.left + 20.dp, text("Not sent").left)
+        assertEquals(line.top, text("Not sent").top)
+        compose.onAllNodesWithText(" · ", substring = true, useUnmergedTree = true).assertCountEquals(0)
+        // 6 on from where the words end (where they end is the font's), a gap of 8 at least before what can be
+        // done, and that at the line's end.
+        assertEquals(box("user-send-words").right + 6.dp, box("send-retry").left)
+        assertEquals(line.top, box("send-retry").top)
+        assertTrue(box("send-retry").right <= 314.dp - 8.dp, "Retry ends ${box("send-retry").right}")
+        assertEquals(314.dp, box("pending-row-edit").left)
+        assertEquals(line.top - 8.dp, box("pending-row-edit").top)
+        assertEquals(352.dp, box("pending-row-cancel").left)
+        assertEquals(line.top - 8.dp, box("pending-row-cancel").top)
+        compose.onNodeWithTag("send-retry", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true)
+            .assertIsEnabled()
+            .assertContentDescriptionEquals("Remove this message")
+    }
+
     private fun mountWaiting(theme: SpecimenTheme, parked: Boolean) {
         val row = waitingRow(parked)
         val phase = if (parked) SendPhase.Parked else SendPhase.Sending
@@ -207,15 +259,15 @@ class ThreadWaitingRowSpecimenTest {
         compose.waitForIdle()
     }
 
-    private fun mountFailed(theme: SpecimenTheme) {
-        // As the web reference had it: the request never reached the hub.
+    /** A failed row as the web references have them: `pending-failed` (the request never reached the hub, which said why) or `pending-stalled` ([reason] null: no answer yet, so nothing is said of why). */
+    private fun mountFailed(theme: SpecimenTheme, reason: String? = "Failed to fetch", top: Dp = failedTop) {
         val interactions = ChatInteractions(
             flavor = "claude", permissionOverrides = emptyMap(), resolvePermission = { _, _ -> }, retryFailedMessage = {},
-            sendFailures = kotlinx.coroutines.flow.MutableStateFlow(mapOf("l-1" to "Failed to fetch")),
+            sendFailures = kotlinx.coroutines.flow.MutableStateFlow(reason?.let { mapOf("l-1" to it) } ?: emptyMap()),
         )
         compose.setContent {
             CompositionLocalProvider(LocalChatInteractions provides interactions) {
-                Page(theme, failedTop) {
+                Page(theme, top) {
                     UserTextBlockView(block(status = "failed"), modifier = Modifier.fillMaxWidth().testTag("chat-waiting-row"))
                 }
             }
