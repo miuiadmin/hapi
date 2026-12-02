@@ -488,6 +488,76 @@ describe('getDeliverableMessagesAfter: CLI backfill excludes future-scheduled ro
     })
 })
 
+describe('getDeliverableMessagesAfter: the backfill carries only the prompts still waiting', () => {
+    const userPrompt = (text: string) => ({ role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'webapp' } })
+    /** An agent event that carries a durable local id and has no ack path (an OpenCode compaction status). */
+    const localAgentEvent = (n: number) => ({
+        role: 'agent',
+        content: { type: 'event', data: { type: 'status', action: 'compaction', n } },
+        meta: { sentFrom: 'cli' }
+    })
+
+    it('leaves out prompts a CLI already acknowledged, agent output, and rows without a local id', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'backfill-waiting-only')
+        const now = Date.now()
+
+        store.messages.addMessage(session.id, userPrompt('already run'), 'lid-acknowledged')
+        expect(store.messages.markMessagesInvoked(session.id, ['lid-acknowledged'], now)).toBe(1)
+        const agentOutput = store.messages.addMessage(session.id, { role: 'agent', content: { type: 'text', text: 'answer' } })
+        const localHistory = store.messages.addMessage(session.id, {
+            role: 'user', content: { type: 'text', text: 'typed in the local agent' }, meta: { sentFrom: 'cli' }
+        })
+        const waiting = store.messages.addMessage(session.id, userPrompt('still waiting'), 'lid-waiting')
+
+        expect(agentOutput.invokedAt).not.toBeNull()
+        expect(localHistory.invokedAt).not.toBeNull()
+        expect(waiting.invokedAt).toBeNull()
+
+        const delivered = store.messages.getDeliverableMessagesAfter(session.id, 0, now)
+        expect(delivered.map((message) => message.localId)).toEqual(['lid-waiting'])
+    })
+
+    it('keeps giving the prompts past a run of unacknowledged agent events, in seq order, within one page', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'backfill-past-agent-events')
+        const now = Date.now()
+
+        // More than a page of agent events that no ack ever settles.
+        for (let n = 0; n < 260; n++) store.messages.addMessage(session.id, localAgentEvent(n), `agent-event-${n}`)
+        const late = store.messages.addMessage(session.id, userPrompt('queued behind them'), 'lid-late')
+        store.messages.addMessage(session.id, userPrompt('the latest'), 'lid-latest')
+
+        const page = store.messages.getDeliverableMessagesAfter(session.id, 0, now, 200)
+        // The agent events take no place in the page: both prompts are in it.
+        expect(page.map((message) => message.localId)).toEqual(['lid-late', 'lid-latest'])
+
+        const afterLate = store.messages.getDeliverableMessagesAfter(session.id, late.seq, now, 200)
+        expect(afterLate.map((message) => message.localId)).toEqual(['lid-latest'])
+    })
+
+    it('reads through the uninvoked partial index rather than walking the whole session', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'backfill-index-shape')
+        const db = (store as unknown as { db: Database }).db
+
+        const plan = db.query(`
+            EXPLAIN QUERY PLAN
+            SELECT * FROM messages
+            WHERE session_id = ?
+              AND seq > ?
+              AND invoked_at IS NULL
+              AND local_id IS NOT NULL
+              AND (scheduled_at IS NULL OR scheduled_at <= ?)
+              AND delivery_state = 'queued'
+            ORDER BY seq ASC
+            LIMIT ?
+        `).get(session.id, 0, Date.now(), 200)
+
+        expect(JSON.stringify(plan)).toContain('idx_messages_uninvoked_local')
+    })
+})
+
 describe('countFutureScheduledLocalMessages', () => {
     it('counts only future scheduled uninvoked local messages', () => {
         const store = makeStore()
