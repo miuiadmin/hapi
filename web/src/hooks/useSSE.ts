@@ -25,6 +25,7 @@ import type {
 } from '@/types/api'
 import { observeSessionDetail } from '@/lib/sessionDetailRead'
 import { queryKeys } from '@/lib/query-keys'
+import { appGapResyncQueue } from '@/lib/sseResync'
 import { queueBotLedgerInvalidation, queueBotSummariesInvalidation } from '@/hooks/queries/useBots'
 import { applyAgyCatalogAnnouncement } from '@/lib/agyCatalogAnnouncement'
 import { markSubscriptionTornDown, reviveSubscription } from '@/lib/sseSubscriptionLiveness'
@@ -645,9 +646,11 @@ export function useSSE(options: {
                 // A gap verdict means the hub could not replay machine
                 // events either, and App's resync (sessions / details / agy)
                 // does not cover the machines query — keep that one REST
-                // freshness floor.
+                // freshness floor, in its turn on the line.
                 try {
-                    void queryClient.invalidateQueries({ queryKey: queryKeys.machines })
+                    void appGapResyncQueue.enqueue({
+                        run: () => queryClient.invalidateQueries({ queryKey: queryKeys.machines })
+                    }).catch(() => { /* a refresh nothing waits for */ })
                 } catch { /* mock/test environments */ }
             }
         }
@@ -910,8 +913,8 @@ export function useSSE(options: {
                 setSubscriptionVisibility(connectVisibility)
                 // The wake reconnect's handshake landed: cancel the REST
                 // fallback. Only a non-replayed gap still needs a (machines
-                // only) invalidation — sessions/details are App's job.
-                disarmWakeRestFallback(!resumed)
+                // only) invalidation — sessions/details are App's job, and
+                // App's onConnect queues those first, so this follows them.
                 episode.noteConnect(handshakeSubscriptionId, Boolean(resumed))
                 // The handshake is this connection's own: it says which session
                 // its stream is scoped to and whether this is the
@@ -921,6 +924,7 @@ export function useSSE(options: {
                     initial: initialConnect,
                     sessionId: subscription.sessionId ?? null
                 })
+                disarmWakeRestFallback(!resumed)
             }
 
             if (event.type === 'message-received') {

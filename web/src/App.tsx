@@ -23,7 +23,7 @@ import { useSyncingState } from '@/hooks/useSyncingState'
 import { pushNotificationsDisabled, usePushNotifications } from '@/hooks/usePushNotifications'
 import { useViewportHeight } from '@/hooks/useViewportHeight'
 import { useVisibilityReporter } from '@/hooks/useVisibilityReporter'
-import { APP_SSE_STALE_ONLY_PREFIXES, getAppSseResyncQueryKeys } from '@/lib/sseResync'
+import { APP_SSE_STALE_ONLY_PREFIXES, appGapResyncQueue, getAppSseResyncRefreshes } from '@/lib/sseResync'
 import { refreshAllAgyCatalogs } from '@/lib/agyCatalogAnnouncement'
 import { AppContextProvider } from '@/lib/app-context'
 import { activateMessageWindow, clearMessageWindow, recoverWindowAfterGapResume, rewindMessageWindow, syncTailMessages, windowNeedsReconcile } from '@/lib/message-window-store'
@@ -239,6 +239,11 @@ function AppInner() {
         reportDisconnect: reportSessionStreamDisconnect
     } = useReconnectingState()
     const syncTokenRef = useRef(0)
+    /** The open conversation's own stream counts its handshakes separately: they share the resync queue with the global stream's. */
+    const sessionSyncTokenRef = useRef(0)
+    // Read by a resync step when its turn comes, which can be after the app has moved to another conversation.
+    const selectedSessionIdRef = useRef<string | null>(selectedSessionId)
+    selectedSessionIdRef.current = selectedSessionId
     const isFirstConnectRef = useRef(true)
     const baseUrlRef = useRef(baseUrl)
     const pushPromptedRef = useRef(false)
@@ -264,9 +269,17 @@ function AppInner() {
         }
         baseUrlRef.current = baseUrl
         isFirstConnectRef.current = true
-        syncTokenRef.current = 0
+        syncTokenRef.current += 1
+        sessionSyncTokenRef.current += 1
+        // What a resync still had waiting is for the hub just left.
+        appGapResyncQueue.pruneCancelled()
         queryClient.clear()
     }, [baseUrl, queryClient])
+
+    useEffect(() => {
+        sessionSyncTokenRef.current += 1
+        appGapResyncQueue.pruneCancelled()
+    }, [selectedSessionId])
 
     // Cold-start consolidator: one GET /api/bootstrap seeds the three
     // first-paint query caches (sessions slim list, machines, features) so
@@ -358,18 +371,22 @@ function AppInner() {
 
         const isFirstConnect = isFirstConnectRef.current
         // The open conversation's own detail and task list are read again; the rest is marked out of date below.
-        const invalidationKeys = getAppSseResyncQueryKeys(info, isFirstConnect, detailSessionId)
+        const refreshes = getAppSseResyncRefreshes(info, isFirstConnect, detailSessionId)
 
         // The hub replayed every event missed during the gap, so the caches
         // are already consistent - the full refetch below would only re-download
         // what the replay just delivered. First connects and long gaps arrive
         // with resumed=false and take the resync path.
-        if (invalidationKeys.length === 0) {
+        if (refreshes.length === 0) {
             return
         }
 
-        // Increment token to track this specific connection
+        // Increment token to track this specific connection. What the resync before it still had
+        // waiting is let go: this one asks for the same things again.
         const token = ++syncTokenRef.current
+        appGapResyncQueue.pruneCancelled()
+        const isCancelled = () => syncTokenRef.current !== token
+        const openSessionId = selectedSessionId
 
         // Only force show banner on first connect (page load)
         // Subsequent connects (session switches) use non-forced mode
@@ -380,19 +397,43 @@ function AppInner() {
         } else {
             startSync()
         }
-        const invalidations = [
-            // Every other conversation's cached detail and task list is only marked out of date: it is read
-            // again when something next uses it, not now, on a line that has just come back.
-            ...APP_SSE_STALE_ONLY_PREFIXES.map((queryKey) => queryClient.invalidateQueries({ queryKey, refetchType: 'none' })),
-            ...invalidationKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
-            refreshAllAgyCatalogs(queryClient)
-        ]
-        const refreshMessages = (selectedSessionId && api)
-            ? recoverWindowAfterGapResume(api, selectedSessionId)
-            : Promise.resolve()
-        Promise.all([...invalidations, refreshMessages])
-            .catch((error) => {
-                console.error('Failed to invalidate queries on SSE connect:', error)
+
+        // Every other conversation's cached detail and task list is only marked out of date: it is read
+        // again when something next uses it, not now, on a line that has just come back.
+        for (const queryKey of APP_SSE_STALE_ONLY_PREFIXES) {
+            void queryClient.invalidateQueries({ queryKey, refetchType: 'none' })
+        }
+
+        // Three at a time at most, the open conversation and the session list first.
+        const steps: Promise<void>[] = []
+        if (openSessionId && api) {
+            steps.push(appGapResyncQueue.enqueue({
+                key: `messages:${openSessionId}`,
+                priority: 'high',
+                isCancelled: () => isCancelled() || selectedSessionIdRef.current !== openSessionId,
+                run: () => recoverWindowAfterGapResume(api, openSessionId)
+            }))
+        }
+        for (const refresh of refreshes) {
+            steps.push(appGapResyncQueue.enqueue({
+                priority: refresh.priority,
+                isCancelled,
+                run: () => queryClient.invalidateQueries({ queryKey: refresh.queryKey })
+            }))
+        }
+        steps.push(appGapResyncQueue.enqueue({
+            priority: 'normal',
+            isCancelled,
+            run: () => refreshAllAgyCatalogs(queryClient)
+        }))
+
+        Promise.allSettled(steps)
+            .then((results) => {
+                for (const result of results) {
+                    if (result.status === 'rejected') {
+                        console.error('Failed to invalidate queries on SSE connect:', result.reason)
+                    }
+                }
             })
             .finally(() => {
                 // Only end sync if this is still the latest connection
@@ -446,20 +487,45 @@ function AppInner() {
         if (action === 'ignore' || action === 'nothing') {
             return
         }
+        const sessionId = selectedSessionId
+        // This stream's steps share the queue with the global stream's resync: two handshakes of one gap
+        // are one load on the line. They are counted against this stream's handshakes, not the global
+        // stream's: which of the two lands first is a matter of milliseconds, and a global resync that
+        // lands second must not let go of this stream's queued-state check. Nor the other way round.
+        const sessionToken = ++sessionSyncTokenRef.current
+        appGapResyncQueue.pruneCancelled()
+        const isCancelled = () => sessionSyncTokenRef.current !== sessionToken
+            || selectedSessionIdRef.current !== sessionId
+
         if (action === 'queued-state') {
             // The stream's first connection, the open having reconciled by
             // itself (or doing so): only the queued-state snapshot is still
             // this connection's to check, and it needs no tail sync first.
-            void reconcileQueuedStateAfterConnect(api, selectedSessionId, { sync: false }).catch((error) => {
+            void appGapResyncQueue.enqueue({
+                isCancelled,
+                run: () => reconcileQueuedStateAfterConnect(api, sessionId, { sync: false })
+            }).catch((error) => {
                 console.error('Failed to reconcile queued state after SSE connect:', error)
             })
             return
         }
-        recoverWindowAfterGapResume(api, selectedSessionId).catch((error) => {
+        const recover = appGapResyncQueue.enqueue({
+            key: `messages:${sessionId}`,
+            priority: 'high',
+            isCancelled,
+            run: () => recoverWindowAfterGapResume(api, sessionId)
+        }).catch((error) => {
             console.error('Failed to recover the message window after an SSE gap:', error)
         })
-        void reconcileQueuedStateAfterConnect(api, selectedSessionId).catch((error) => {
-            console.error('Failed to reconcile queued state after SSE connect:', error)
+        // Check queued-state once the message recovery finishes rather than holding a second slot waiting on it.
+        void recover.finally(() => {
+            if (isCancelled()) return
+            void appGapResyncQueue.enqueue({
+                isCancelled,
+                run: () => reconcileQueuedStateAfterConnect(api, sessionId, { sync: false })
+            }).catch((error) => {
+                console.error('Failed to reconcile queued state after SSE connect:', error)
+            })
         })
     }, [api, selectedSessionId, reportSessionStreamConnect])
 
