@@ -8,6 +8,7 @@ import { PRESERVE_SESSION_SIDEBAR_SCROLL } from '@/lib/sessionNavigation'
 import { AssistantRuntimeProvider, useAui, useAuiState } from '@assistant-ui/react'
 import { DragDropZone } from '@/components/AssistantChat/DragDropZone'
 import { ApiError, type ApiClient } from '@/api/client'
+import { requestFailureMessage } from '@/lib/requestFailure'
 import type {
     AgyModelSummary,
     AttachmentMetadata,
@@ -2152,6 +2153,28 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         [reconciled.blocks]
     )
 
+    /**
+     * Says of a setting that the hub did not confirm its change: the hub's reason when it gave one, and
+     * otherwise what the page says of a request it stopped waiting for or that could not be sent — with a
+     * way to ask again. The session is asked for as well: a change whose answer was lost may have been made,
+     * and the picker is to show the model and the effort the session has.
+     */
+    const reportChangeNotConfirmed = useCallback((error: unknown, tryAgain: () => Promise<unknown>) => {
+        addToast?.({
+            title: t('session.configChange.unconfirmed'),
+            body: requestFailureMessage(error, t('dialog.error.default'), t),
+            action: {
+                label: t('button.retry'),
+                onClick: () => {
+                    void tryAgain().catch((againError: unknown) => reportChangeNotConfirmed(againError, tryAgain))
+                },
+            },
+            sessionId: props.session.id,
+            url: `/sessions/${props.session.id}`,
+        })
+        props.onRefresh()
+    }, [addToast, props.onRefresh, props.session.id, t])
+
     // Permission mode change handler
     const handlePermissionModeChange = useCallback(async (mode: PermissionMode) => {
         try {
@@ -2161,8 +2184,9 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set permission mode:', e)
+            reportChangeNotConfirmed(e, () => setPermissionMode(mode).then(() => props.onRefresh()))
         }
-    }, [setPermissionMode, props.onRefresh, haptic])
+    }, [setPermissionMode, props.onRefresh, haptic, reportChangeNotConfirmed])
 
     const handleCollaborationModeChange = useCallback(async (mode: CodexCollaborationMode) => {
         try {
@@ -2172,8 +2196,9 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set collaboration mode:', e)
+            reportChangeNotConfirmed(e, () => setCollaborationMode(mode).then(() => props.onRefresh()))
         }
-    }, [setCollaborationMode, props.onRefresh, haptic])
+    }, [setCollaborationMode, props.onRefresh, haptic, reportChangeNotConfirmed])
 
     const handleCopilotAgentModeChange = useCallback(async (mode: CopilotAgentMode) => {
         try {
@@ -2183,11 +2208,12 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set Copilot agent mode:', e)
+            reportChangeNotConfirmed(e, () => setCopilotAgentMode(mode).then(() => props.onRefresh()))
         }
-    }, [setCopilotAgentMode, props.onRefresh, haptic])
+    }, [setCopilotAgentMode, props.onRefresh, haptic, reportChangeNotConfirmed])
 
     // Model mode change handler
-    const handleModelChange = useCallback(async (model: SessionModelSelection) => {
+    const applyModelChange = useCallback(async (model: SessionModelSelection) => {
         const previousModelReasoningEffort = props.session.modelReasoningEffort
         const shouldClearReasoningEffort = shouldClearReasoningEffortForModelChange({
             agentFlavor,
@@ -2223,6 +2249,7 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set model:', e)
+            reportChangeNotConfirmed(e, () => applyModelChange(model))
         }
     }, [
         agentFlavor,
@@ -2235,8 +2262,10 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         setModelReasoningEffort,
         setModel,
         props.onRefresh,
-        haptic
+        haptic,
+        reportChangeNotConfirmed
     ])
+    const handleModelChange = useCallback((model: SessionModelSelection) => applyModelChange(model), [applyModelChange])
 
     const handleCursorBaseModelChange = useCallback(async (baseKey: string | null) => {
         if (!cursorPicker) {
@@ -2287,8 +2316,9 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set model reasoning effort:', e)
+            reportChangeNotConfirmed(e, () => setModelReasoningEffort(modelReasoningEffort).then(() => props.onRefresh()))
         }
-    }, [setModelReasoningEffort, props.onRefresh, haptic])
+    }, [setModelReasoningEffort, props.onRefresh, haptic, reportChangeNotConfirmed])
 
     const handleEffortChange = useCallback(async (effort: string | null) => {
         try {
@@ -2302,8 +2332,11 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set effort:', e)
+            reportChangeNotConfirmed(e, () => (
+                agentFlavor === 'agy' ? setModel(agyCurrentModel, { effort }) : setEffort(effort)
+            ).then(() => props.onRefresh()))
         }
-    }, [agentFlavor, agyCurrentModel, setModel, setEffort, props.onRefresh, haptic])
+    }, [agentFlavor, agyCurrentModel, setModel, setEffort, props.onRefresh, haptic, reportChangeNotConfirmed])
 
     const handleServiceTierChange = useCallback(async (serviceTier: string | null) => {
         try {
@@ -2313,8 +2346,9 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set service tier:', e)
+            reportChangeNotConfirmed(e, () => setServiceTier(serviceTier).then(() => props.onRefresh()))
         }
-    }, [setServiceTier, props.onRefresh, haptic])
+    }, [setServiceTier, props.onRefresh, haptic, reportChangeNotConfirmed])
 
     // Abort handler. The stop is its own to run (useStopSession): the notice is up at once, and
     // what follows the stop is not this handler's to await.
