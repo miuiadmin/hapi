@@ -152,6 +152,56 @@ describe('session open trace', () => {
         expect(getSessionOpenTrace('s1')).toMatchObject({ firstRowMs: 245, settledMs: 255, done: true, left: false })
     })
 
+    it('closes an open that is still running when its page is hidden, so no time in the background is counted as the open\'s', () => {
+        // The first page is on the wire when the reader switches away; it lands a minute later, in the background.
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+        beginSessionOpenTrace('s7', false)
+        serveLegs(leg('/api/sessions/s7/messages?limit=20', 10, 60_500))
+        vi.advanceTimersByTime(500)
+        visibility.mockReturnValue('hidden')
+        document.dispatchEvent(new Event('visibilitychange'))
+
+        expect(getSessionOpenTrace('s7')).toMatchObject({ done: true, left: true, settledMs: null })
+
+        // Back on the page: the open's tail becomes current and would settle — the timeline is already closed.
+        vi.advanceTimersByTime(500)
+        visibility.mockReturnValue('visible')
+        document.dispatchEvent(new Event('visibilitychange'))
+        vi.advanceTimersByTime(500)
+        noteSessionOpenPage('s7', 'latest', 200)
+        noteSessionOpenSync('s7', true, 200)
+        vi.advanceTimersByTime(SESSION_OPEN_TRACE_SETTLE_GRACE_MS)
+
+        expect(traces()).toHaveLength(1)
+        expect(traces()[0]).toMatchObject({ outcome: 'left', rowCount: 0 })
+        expect(traces()[0]).not.toHaveProperty('settledMs')
+    })
+
+    it('closes an open that was waiting out its grace window when its page is hidden as settled: its tail was current already', () => {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+        beginSessionOpenTrace('s8', false)
+        vi.advanceTimersByTime(200)
+        noteSessionOpenSync('s8', true, 40)
+        vi.advanceTimersByTime(200)
+        visibility.mockReturnValue('hidden')
+        document.dispatchEvent(new Event('visibilitychange'))
+
+        expect(traces()).toHaveLength(1)
+        expect(traces()[0]).toMatchObject({ outcome: 'settled', settledMs: 200, rowCount: 40 })
+    })
+
+    it('closes an open that began in a hidden page as left when the page is shown', () => {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+        beginSessionOpenTrace('s9', false)
+        vi.advanceTimersByTime(30_000)
+        noteSessionOpenSync('s9', true, 12)
+        visibility.mockReturnValue('visible')
+        document.dispatchEvent(new Event('visibilitychange'))
+
+        expect(traces()).toHaveLength(1)
+        expect(traces()[0]).toMatchObject({ outcome: 'left' })
+        expect(traces()[0]).not.toHaveProperty('settledMs')
+    })
     it('names each leg by what it fetched and pairs pages with their rows', () => {
         const messages = '/api/sessions/s2/messages'
         beginSessionOpenTrace('s2', true)

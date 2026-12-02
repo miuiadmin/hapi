@@ -199,10 +199,35 @@ export function endSessionOpenTrace(rowCount?: number): void {
     finalizeSessionOpenTrace(true)
 }
 
+/**
+ * The page was hidden, or shown, while an open was running. A hidden page
+ * runs its timers late and holds what it is loading until it is back; counted
+ * on, that time read as an open that took minutes (63 s and 4,337 s were
+ * recorded). The open is closed where it stands, as one the reader left does:
+ * one whose tail was already current, waiting out its grace window, closes as
+ * settled. A page shown again with an open still running is one that began
+ * hidden, and nothing of it was seen: it closes as left.
+ */
+function onVisibilityChange(): void {
+    if (!active) return
+    if (document.visibilityState === 'hidden') {
+        endSessionOpenTrace()
+        return
+    }
+    finalizeSessionOpenTrace(true)
+}
+
+let listeningForVisibility = false
+
 /** The window is being opened right now: start the clock at the tap. */
 export function beginSessionOpenTrace(sessionId: string, fromCache: boolean): void {
     if (!enabled()) return
     endSessionOpenTrace()
+
+    if (!listeningForVisibility && typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange)
+        listeningForVisibility = true
+    }
 
     const intent = peekSessionEntry(sessionId)
     // The tap that selected the session was recorded by the router; the page
