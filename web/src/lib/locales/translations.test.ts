@@ -71,6 +71,24 @@ describe('local-session import copy', () => {
     })
 })
 
+describe('conversation load copy', () => {
+    const english: Record<string, string> = en
+    const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
+
+    // A conversation that failed to load must not read as an empty one: the words are the app's, in the
+    // reader's language, and a missing key would fall back to English silently.
+    it.each(['message.loadFailed', 'message.loadFailedHint', 'message.loadFailedLatest', 'message.retrying'])(
+        'localizes %s in every shipped locale',
+        (key) => {
+            expect(english[key], 'en should define the key').toBeTruthy()
+            for (const [locale, dict] of dictionaries) {
+                expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+            }
+        }
+    )
+})
+
 type Dict = Record<string, string>
 
 function translate(dict: Dict) {

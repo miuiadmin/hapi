@@ -61,6 +61,13 @@ export type MessageWindowState = {
     preferLatestOnActivation: boolean
     isLoadingMore: boolean
     warning: string | null
+    /**
+     * The last tail sync failed: nothing has been read into the window, or
+     * the rows on screen are the cache's and may be behind. It stays set while
+     * the next sync runs and is cleared by one that lands. Not the warning of
+     * an older-page or a search load, which is about that page alone.
+     */
+    loadFailed: boolean
     viewMode: MessageViewMode
     // A history window may be intentionally retained while its latest-tail
     // cursor is invalid. Consumers must treat that window as provisional
@@ -101,6 +108,25 @@ const INITIAL_CONTEXT_WAIT_MS = 500
 // rows through the message-context endpoint (newest first). Live calls are a
 // handful; the bound keeps a pathological window from fanning out requests.
 const GAP_ROW_REFRESH_LIMIT = 20
+/**
+ * How long one request of a tail sync may take before the sync gives up on
+ * it. A page that never comes — a connection that stays open and says
+ * nothing, a route that drops packets — kept the sync waiting for as long as
+ * the browser did, which for a live connection is for ever: the first page's
+ * skeleton went on pulsing with nothing else on screen (held 15 s on a
+ * test line, and still pulsing at 14.96 s). Twenty seconds leaves room for a
+ * slow first byte and bounds the wait.
+ */
+export const TAIL_SYNC_PAGE_TIMEOUT_MS = 20_000
+export const TAIL_SYNC_PAGE_TIMEOUT_MESSAGE = 'Message page request timed out'
+/**
+ * A tail sync that failed while the session was open is tried again on its
+ * own: this long after, doubling with each failure in a row, up to the
+ * maximum. The cadence used to be the tail ticker's, a tick every 10 s
+ * (measured: the first retry at 10.02 s), with nothing on screen to press.
+ */
+export const TAIL_SYNC_RETRY_BASE_MS = 2_000
+export const TAIL_SYNC_RETRY_MAX_MS = 30_000
 
 type MessagePosition = {
     at: number
@@ -700,6 +726,7 @@ function evictExcessInactiveWindows(protectedSessionId?: string): void {
         )
         states.delete(candidateId)
         tailSyncControllers.delete(candidateId)
+        clearTailSyncRetry(candidateId)
         appliedRewindLocalIds.delete(candidateId)
         pendingNotifySessionIds.delete(candidateId)
         sessionAccessOrder.delete(candidateId)
@@ -753,6 +780,7 @@ function createState(sessionId: string): InternalState {
         isSyncingTail: false,
         isLoadingMore: false,
         warning: null,
+        loadFailed: false,
         viewMode: 'tail',
         messagesVersion: 0,
         historyVersion: 0,
@@ -937,6 +965,7 @@ function buildState(
         | 'isSyncingTail'
         | 'isLoadingMore'
         | 'warning'
+        | 'loadFailed'
         | 'viewMode'
         | 'oldestPositionAt'
         | 'oldestPositionSeq'
@@ -1443,10 +1472,15 @@ function finishTailSync(sessionId: string, generation: number, warning: string |
         }
         applied = true
         warningWasNull = previous.warning === null
-        return buildState(previous, { isSyncingTail: false, warning })
+        return buildState(previous, { isSyncingTail: false, warning, loadFailed: warning !== null })
     })
     if (!applied) {
         return
+    }
+    if (warning !== null) {
+        scheduleTailSyncRetry(sessionId)
+    } else {
+        clearTailSyncRetry(sessionId)
     }
     // Open timeline (developer mode): this sync is done. The open settles only
     // when the sync left the window tail-current.
@@ -1479,6 +1513,84 @@ function finishTailSync(sessionId: string, generation: number, warning: string |
         }
     } catch {
         // fail-silent: telemetry must never break the store
+    }
+}
+
+type TailSyncRetry = {
+    timer: ReturnType<typeof setTimeout> | null
+    /** Syncs failed in a row, this one included. */
+    failures: number
+}
+const tailSyncRetries = new Map<string, TailSyncRetry>()
+
+function clearTailSyncRetry(sessionId: string): void {
+    const retry = tailSyncRetries.get(sessionId)
+    if (!retry) return
+    if (retry.timer !== null) clearTimeout(retry.timer)
+    tailSyncRetries.delete(sessionId)
+}
+
+/**
+ * A tail sync failed while the session's page was open (`useMessages`
+ * subscribes to the window): sync again on its own, after
+ * `TAIL_SYNC_RETRY_BASE_MS` doubled for each of these retries in a row that
+ * failed too. A sync that lands clears it. The tail ticker and the resync on
+ * coming back to the page or regaining the network go on as before; this only
+ * closes the first seconds, when the reader is looking at a conversation that
+ * did not load.
+ *
+ * A sync something else asked for — the event stream's handshake connecting
+ * while the page is open — and that fails does not push a waiting retry back:
+ * each of those used to count, and three of them in a second took the next
+ * attempt from two seconds out to eight (measured: the retry at 9.26 s).
+ *
+ * A window nobody is watching is not retried: there is no one waiting, and a
+ * sync of a session the reader left would only use the line. Nor is one whose
+ * page is hidden — that page's own resync when it is shown is the retry.
+ */
+function scheduleTailSyncRetry(sessionId: string): void {
+    const controller = tailSyncControllers.get(sessionId)
+    if (!controller || messageWindowTargetLocks.has(sessionId)) return
+    if ((listeners.get(sessionId)?.size ?? 0) === 0) {
+        clearTailSyncRetry(sessionId)
+        return
+    }
+    const waiting = tailSyncRetries.get(sessionId)
+    if (waiting?.timer) return
+    const failures = (waiting?.failures ?? 0) + 1
+    clearTailSyncRetry(sessionId)
+    const retry: TailSyncRetry = { timer: null, failures }
+    tailSyncRetries.set(sessionId, retry)
+    retry.timer = setTimeout(() => {
+        // The count outlives the timer: the sync it starts may fail too, and that failure is the next in a row.
+        retry.timer = null
+        const state = states.get(sessionId)
+        if (!state || !state.loadFailed || state.isSyncingTail) return
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        void syncTailMessages(controller.api, sessionId)
+    }, Math.min(TAIL_SYNC_RETRY_BASE_MS * 2 ** (failures - 1), TAIL_SYNC_RETRY_MAX_MS))
+}
+
+/**
+ * One request of a tail sync, given up on when it takes longer than
+ * `TAIL_SYNC_PAGE_TIMEOUT_MS`. The request is aborted and the sync fails like
+ * one whose request was refused. A page that was prefetched on the tap cannot
+ * be aborted from here; it is only stopped being waited for.
+ */
+async function requestTailSyncPage<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+            const error = new Error(TAIL_SYNC_PAGE_TIMEOUT_MESSAGE)
+            controller.abort(error)
+            reject(error)
+        }, TAIL_SYNC_PAGE_TIMEOUT_MS)
+    })
+    try {
+        return await Promise.race([run(controller.signal), timeout])
+    } finally {
+        clearTimeout(timer)
     }
 }
 
@@ -1517,10 +1629,10 @@ function isToolOnlyPage(messages: DecryptedMessage[]): boolean {
 // A cold tail page made only of tool activity renders as one collapsed card.
 // Fetch one older page before first paint so the preceding conversation is
 // visible. The request is gated on the tool-only tail (so it only fires when
-// the context is actually needed) and awaited without a fixed timeout — a
-// budget under the cross-border RTT would fire the request anyway and then
-// discard a response that lands moments later. A failure or epoch change falls
-// back to the tail page, same as the primary latest fetch.
+// the context is actually needed) and waits for the sync's deadline like every
+// other page: past it the tail page shows as it is, rather than nothing at all
+// for as long as the request is out. A failure or epoch change falls back to
+// the tail page, same as the primary latest fetch.
 async function fetchInitialContextPage(
     api: ApiClient,
     sessionId: string,
@@ -1530,11 +1642,13 @@ async function fetchInitialContextPage(
     if (!latest.page.hasMore || !before || !isToolOnlyPage(latest.messages)) {
         return null
     }
-    const context = await api.getMessages(sessionId, {
+    // The request is cut at the same deadline as every page of the sync: a
+    // context page that never comes must not hold the tail page back with it.
+    const context = await requestTailSyncPage((signal) => api.getMessages(sessionId, {
         beforeAt: before.at,
         beforeSeq: before.seq,
         limit: PAGE_SIZE
-    }).catch(() => null)
+    }, signal)).catch(() => null)
     if (context) noteSessionOpenPage(sessionId, 'context', context.messages.length)
     return context && context.page.epoch === latest.page.epoch ? context : null
 }
@@ -1586,7 +1700,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             // The hub widens a short latest page whose rows are all tool
             // activity to the full page (see ApiClient.getMessages), so the
             // tool-only guard below usually needs no second, serial request.
-            const response = await api.getMessages(sessionId, { limit: latestPageSize })
+            const response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: latestPageSize }, signal))
             if (!isCurrentTailSync(sessionId, generation)) return
             noteSessionOpenPage(sessionId, 'latest', response.messages.length)
             // The tool-only guard runs for every first-paint shape: a cached
@@ -1738,14 +1852,14 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     && comparePosition(openReconcile.cursor, initialCursor) === 0))
         while (!skipCatchUp) {
             const requestBaseline = new Map(getState(sessionId).messages.map((message) => [message.id, message]))
-            const response = await api.getMessages(sessionId, {
+            const response = await requestTailSyncPage((signal) => api.getMessages(sessionId, {
                 afterAt: after.at,
                 afterSeq: after.seq,
                 untilAt: until?.at ?? null,
                 untilSeq: until?.seq ?? null,
                 epoch: initial.epoch,
                 limit: PAGE_SIZE
-            })
+            }, signal))
             noteSessionOpenPage(sessionId, 'catch-up', response.messages.length)
             if (!isCurrentTailSync(sessionId, generation)) return
 
@@ -1823,7 +1937,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             // between the old tail and the first page — and the reconcile the
             // open armed has nothing left to check.
             const requestBaseline = new Map(getState(sessionId).messages.map((message) => [message.id, message]))
-            const response = await api.getMessages(sessionId, { limit: PAGE_SIZE })
+            const response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
             if (!isCurrentTailSync(sessionId, generation)) return
             noteSessionOpenPage(sessionId, 'latest', response.messages.length)
             updateState(sessionId, (previous) => {
@@ -1929,7 +2043,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     })
                     return wantsPage
                 }
-                let response = await api.getMessages(sessionId, { limit: PAGE_SIZE })
+                let response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
                 if (!isCurrentTailSync(sessionId, generation)) return
                 noteSessionOpenPage(sessionId, 'latest', response.messages.length)
                 // The open found the epoch moved, so the catch-up was skipped:
@@ -1952,7 +2066,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     if (response.page.rowHashes !== undefined) {
                         // The list names the page's rows and carries only the
                         // ones that differ: the page itself is wanted.
-                        response = await api.getMessages(sessionId, { limit: PAGE_SIZE })
+                        response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
                         if (!isCurrentTailSync(sessionId, generation)) return
                         noteSessionOpenPage(sessionId, 'latest', response.messages.length)
                     }
@@ -1965,7 +2079,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                         return buildState(next, { preferLatestOnActivation: false })
                     })
                 } else if (applyReconcilePage(response)) {
-                    response = await api.getMessages(sessionId, { limit: PAGE_SIZE })
+                    response = await requestTailSyncPage((signal) => api.getMessages(sessionId, { limit: PAGE_SIZE }, signal))
                     if (!isCurrentTailSync(sessionId, generation)) return
                     noteSessionOpenPage(sessionId, 'latest', response.messages.length)
                     applyReconcilePage(response)
@@ -1998,7 +2112,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                         // surfaces the usual warning; the row stays as is and
                         // the recovery stays pending, so the next sync —
                         // ordinary or recovery — retries the whole sweep.
-                        const context = await api.getMessageContext(sessionId, candidate.id)
+                        const context = await requestTailSyncPage((signal) => api.getMessageContext(sessionId, candidate.id, { signal }))
                         if (!isCurrentTailSync(sessionId, generation)) return
                         const refreshed = context?.messages.find((message) => message.id === candidate.id)
                         if (!refreshed) {
@@ -2112,6 +2226,57 @@ function enterTailMode(previous: InternalState): InternalState {
         contextNewestSeq: null,
         hasMoreNewer: false
     })
+}
+
+/**
+ * What the load of a window's messages looks like to the reader. Three things
+ * the thread used to draw alike — a conversation still loading, one that
+ * failed to load, and one that is empty — are told apart here:
+ *
+ *   loading      nothing has been read into the window yet and its first page
+ *                is out, or about to be asked for
+ *   retrying     the last sync failed and another is running
+ *   reconciling  rows are on screen and the open's reconcile, or the recovery
+ *                after a gap, is reading the rest
+ *   failed       the last sync failed: nothing was read, or the rows on
+ *                screen are the cache's and may be behind
+ *   empty        the hub answered and the conversation has no messages
+ *   ready
+ *
+ * A sync the tail ticker asked for while the window is current is no load of
+ * the reader's: it reads `ready`.
+ */
+export type MessageWindowLoadStatus =
+    | 'loading'
+    | 'retrying'
+    | 'reconciling'
+    | 'failed'
+    | 'empty'
+    | 'ready'
+
+export function getMessageWindowLoadStatus(state: MessageWindowState): MessageWindowLoadStatus {
+    if (state.loadFailed) return state.isSyncingTail ? 'retrying' : 'failed'
+    if (state.isSyncingTail) {
+        // Nothing to draw and nothing read: the first page is what is waited for. Nothing to draw
+        // and a page read: the conversation is empty, whatever else the sync is still reading.
+        if (state.messages.length === 0) return state.epoch === null ? 'loading' : 'empty'
+        return state.pendingGapRecovery || state.preferLatestOnActivation ? 'reconciling' : 'ready'
+    }
+    // Nothing was ever read and nothing failed: the first sync has not started yet.
+    if (state.epoch === null && state.messages.length === 0) return 'loading'
+    if (state.epoch !== null && state.messages.length === 0) return 'empty'
+    return 'ready'
+}
+
+/**
+ * The reader asked for the conversation to be loaded again (the Retry of a
+ * failed load). The sync starts at once — one still running is joined by a
+ * sync right after it — and the retries that follow a failure of this one
+ * start their count over.
+ */
+export function retryTailSyncMessages(api: ApiClient, sessionId: string): Promise<void> {
+    clearTailSyncRetry(sessionId)
+    return syncTailMessages(api, sessionId, { ensureAfterCurrent: true })
 }
 
 /**
@@ -2349,10 +2514,12 @@ export function cancelTailSync(sessionId: string): void {
         return
     }
     tailSyncControllers.delete(sessionId)
+    clearTailSyncRetry(sessionId)
     updateState(sessionId, (previous) => buildState(previous, {
         syncGeneration: previous.syncGeneration + 1,
         isSyncingTail: false,
-        warning: null
+        warning: null,
+        loadFailed: false
     }), true)
 }
 
@@ -2952,6 +3119,7 @@ export function subscribeMessageWindow(sessionId: string, listener: () => void):
 export function clearMessageWindow(sessionId: string): void {
     messageWindowTargetLocks.delete(sessionId)
     tailSyncControllers.delete(sessionId)
+    clearTailSyncRetry(sessionId)
     const previous = states.get(sessionId)
     if (!previous) {
         clearPersistedState(sessionId)
@@ -2973,6 +3141,7 @@ function markMessageWindowForLatestReset(sessionId: string, messages: DecryptedM
     // historical search target previously paused background tail sync.
     messageWindowTargetLocks.delete(sessionId)
     tailSyncControllers.delete(sessionId)
+    clearTailSyncRetry(sessionId)
     clearPersistedState(sessionId)
     setState(sessionId, buildState(previous, {
         messages,

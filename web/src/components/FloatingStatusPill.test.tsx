@@ -1,8 +1,8 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
 import { FloatingStatusPill } from './FloatingStatusPill'
 
@@ -43,6 +43,17 @@ describe('FloatingStatusPill', () => {
         expect(pill.querySelector('.animate-spin')).toBeNull()
         expect(pill.querySelector('[data-testid="arrow"]')).not.toBeNull()
         expect(pill.textContent).toBe('Release to load')
+    })
+
+    it('can carry the one thing the reader can do about it, as a button that takes pointer events where the pill takes none', () => {
+        const onClick = vi.fn()
+        show(<FloatingStatusPill testId="pill" spinner={false} action={{ label: 'Retry', onClick }}>Could not be loaded</FloatingStatusPill>)
+        const pill = screen.getByTestId('pill')
+        const button = within(pill).getByRole('button', { name: 'Retry' })
+        expect(classesOf(button)).toContain('pointer-events-auto')
+        expect(pill.querySelector('.animate-spin')).toBeNull()
+        fireEvent.click(button)
+        expect(onClick).toHaveBeenCalledTimes(1)
     })
 
     // The point of the component: every floating status pill (the list loading, the thread pulling the

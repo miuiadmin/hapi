@@ -57,7 +57,7 @@ import type { MessageDeliveryMode } from '@hapi/protocol'
 import { queryKeys } from '@/lib/query-keys'
 import { useAddToast, useToast } from '@/lib/toast-context'
 import { useTranslation } from '@/lib/use-translation'
-import { seedMessageWindowFromSession, syncTailMessages } from '@/lib/message-window-store'
+import { seedMessageWindowFromSession, syncTailMessages, type MessageWindowLoadStatus } from '@/lib/message-window-store'
 import { clearDraftsAfterSend } from '@/lib/clearDraftsAfterSend'
 import { transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
 import { getDraftAttachments } from '@/lib/composer-attachment-drafts'
@@ -570,6 +570,8 @@ function SessionPage() {
         loadNewer: loadNewerMessages,
         cancelLoadMore: cancelLoadMoreMessages,
         refetch: refetchMessages,
+        loadStatus: messagesLoadStatus,
+        retryLoad: retryLoadMessages,
         loadMessageContext: loadMessageContextForSession,
         viewMode: messagesViewMode,
         messagesVersion,
@@ -1139,6 +1141,8 @@ function SessionPage() {
             reopenHint={cursorReopenUnverifiedHint}
             messages={messages}
             messagesWarning={messagesWarning}
+            messagesLoadStatus={messagesLoadStatus}
+            onRetryLoad={retryLoadMessages}
             hasMoreMessages={messagesHasMore}
             hasMoreNewerMessages={messagesHasMoreNewer}
             isSyncingTail={messagesSyncingTail}

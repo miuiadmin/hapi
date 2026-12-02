@@ -6,14 +6,17 @@ import {
     cancelOlderMessageLoad,
     fetchNewerMessages,
     fetchOlderMessages,
+    getMessageWindowLoadStatus,
     getMessageWindowState,
     loadMessageContext,
     setMessageWindowTargetLock,
+    retryTailSyncMessages,
     setMessageViewMode,
     subscribeMessageWindow,
     syncTailMessages,
     willPreferLatestOnActivation,
     type MessageViewMode,
+    type MessageWindowLoadStatus,
     type MessageWindowState,
     type NewerLoadOutcome,
     type OlderLoadOutcome,
@@ -42,6 +45,7 @@ export const EMPTY_STATE: MessageWindowState = {
     preferLatestOnActivation: false,
     isLoadingMore: false,
     warning: null,
+    loadFailed: false,
     pendingGapRecovery: false,
     viewMode: 'tail',
     requiresLatestReset: false,
@@ -83,6 +87,13 @@ export function useMessages(
     loadMessageContext: (messageId: string) => Promise<boolean>
     cancelLoadMore: () => void
     refetch: () => Promise<void>
+    /**
+     * What the load of the window's messages looks like to the reader (see
+     * `getMessageWindowLoadStatus`): still loading, failed, empty, current.
+     */
+    loadStatus: MessageWindowLoadStatus
+    /** Load the window again after a failed load; the next automatic retries start their count over. */
+    retryLoad: () => Promise<void>
     setViewMode: (mode: MessageViewMode) => void
     jumpToTail: () => void
 } {
@@ -296,6 +307,11 @@ export function useMessages(
         await syncTailMessages(api, sessionId, { ensureAfterCurrent: true })
     }, [api, sessionId])
 
+    const retryLoad = useCallback(async () => {
+        if (!api || !sessionId) return
+        await retryTailSyncMessages(api, sessionId)
+    }, [api, sessionId])
+
     const setViewMode = useCallback((mode: MessageViewMode) => {
         if (!sessionId) return
         const previous = getMessageWindowState(sessionId)
@@ -343,6 +359,10 @@ export function useMessages(
         loadMessageContext: loadMessageContextForSession,
         cancelLoadMore,
         refetch,
+        // A search-target open loads its page by itself and has no first page to wait for; nor is
+        // anything loaded without an api.
+        loadStatus: !api || options.skipInitialTailSync ? 'ready' : getMessageWindowLoadStatus(state),
+        retryLoad,
         setViewMode,
         jumpToTail,
     }

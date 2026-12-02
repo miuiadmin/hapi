@@ -325,6 +325,8 @@ type PrefetchedPage = {
     query: string
     at: number
     response: Promise<MessagesResponse>
+    /** Cuts the request. */
+    abort: (reason: unknown) => void
 }
 
 /** A page answered as its fingerprint list (`page.rowHashes`). */
@@ -806,16 +808,22 @@ export class ApiClient {
         return `/api/sessions/${encodeURIComponent(sessionId)}/messages${query ? `?${query}` : ''}`
     }
 
-    private async fetchMessagesPage(sessionId: string, query: string, fingerprinted: boolean): Promise<MessagesResponse> {
+    private async fetchMessagesPage(
+        sessionId: string,
+        query: string,
+        fingerprinted: boolean,
+        signal?: AbortSignal
+    ): Promise<MessagesResponse> {
         // Tail rows carry the fingerprint of what was served, so that a later
         // reconcile can tell the rows that changed from the ones the window
         // already holds. Older hubs ignore the flag.
         const full = fingerprinted ? `${query}${query ? '&' : ''}withRowHashes=1` : query
         const prefetched = this.takePrefetchedPage(sessionId, full)
         if (prefetched) {
-            return await prefetched
+            this.cutPrefetchedWith(prefetched, signal)
+            return await prefetched.response
         }
-        return await this.request<MessagesResponse>(this.messagesUrl(sessionId, full))
+        return await this.request<MessagesResponse>(this.messagesUrl(sessionId, full), { signal })
     }
 
     private dropExpiredPrefetchedPages(now: number = Date.now()): void {
@@ -827,25 +835,30 @@ export class ApiClient {
     }
 
     /** The page prefetched for `sessionId` when it is exactly the one now asked for. */
-    private takePrefetchedPage(sessionId: string, query: string): Promise<MessagesResponse> | null {
+    private takePrefetchedPage(sessionId: string, query: string): PrefetchedPage | null {
         this.dropExpiredPrefetchedPages()
         const key = ApiClient.prefetchedKey(sessionId, query)
         const entry = this.prefetchedPages.get(key)
         if (!entry) return null
         // Taken once: the next request of this shape is a new request.
         this.prefetchedPages.delete(key)
-        return entry.response
+        return entry
     }
 
-    async getMessages(sessionId: string, options: MessagesPageOptions): Promise<MessagesResponse> {
+    /**
+     * The page's query is `options`, and is what the pagination fixtures record
+     * (three platforms replay them); `signal` is the transport's own, and cuts
+     * the request when it aborts.
+     */
+    async getMessages(sessionId: string, options: MessagesPageOptions, signal?: AbortSignal): Promise<MessagesResponse> {
         const { query, latestPage, catchUp } = this.messagesQuery(options)
         if (isFullLatestPage(options.limit ?? null, latestPage)) {
             const mark = takeReconcilePageMark(sessionId)
             if (mark) {
-                return await this.getReconcilePage(sessionId, mark)
+                return await this.getReconcilePage(sessionId, mark, signal)
             }
         }
-        return await this.fetchMessagesPage(sessionId, query, (latestPage && options.limit != null) || catchUp)
+        return await this.fetchMessagesPage(sessionId, query, (latestPage && options.limit != null) || catchUp, signal)
     }
 
     /**
@@ -890,10 +903,34 @@ export class ApiClient {
     }
 
     private stashPrefetchedPage(sessionId: string, query: string): void {
-        const response = this.request<MessagesResponse>(this.messagesUrl(sessionId, query))
+        const controller = new AbortController()
+        const response = this.request<MessagesResponse>(this.messagesUrl(sessionId, query), { signal: controller.signal })
         void response.catch(() => {})
         this.dropExpiredPrefetchedPages()
-        this.prefetchedPages.set(ApiClient.prefetchedKey(sessionId, query), { sessionId, query, at: Date.now(), response })
+        this.prefetchedPages.set(ApiClient.prefetchedKey(sessionId, query), {
+            sessionId,
+            query,
+            at: Date.now(),
+            response,
+            abort: (reason: unknown) => controller.abort(reason)
+        })
+    }
+
+    /**
+     * A prefetched page was started on the tap, before anything could hand it
+     * a signal. While it is out the browser holds the page's address: Chrome
+     * lets one request for an address through at a time and keeps the next one
+     * waiting behind it (measured: with the first page held on the wire, every
+     * later ask for it waited too, 20 s each, and none reached the hub). So
+     * the consumer that gives up waiting cuts the request itself.
+     */
+    private cutPrefetchedWith(page: PrefetchedPage, signal: AbortSignal | undefined): void {
+        if (!signal) return
+        if (signal.aborted) {
+            page.abort(signal.reason)
+            return
+        }
+        signal.addEventListener('abort', () => page.abort(signal.reason), { once: true })
     }
 
     /**
@@ -901,7 +938,7 @@ export class ApiClient {
      * answered with, if nobody took it yet: the latest one when the session
      * was tapped twice.
      */
-    private takePrefetchedManifest(sessionId: string): Promise<MessagesResponse> | null {
+    private takePrefetchedManifest(sessionId: string): PrefetchedPage | null {
         this.dropExpiredPrefetchedPages()
         let newestKey: string | null = null
         let newest: PrefetchedPage | null = null
@@ -914,7 +951,7 @@ export class ApiClient {
         }
         if (newestKey === null || !newest) return null
         this.prefetchedPages.delete(newestKey)
-        return newest.response
+        return newest
     }
 
     /**
@@ -925,24 +962,25 @@ export class ApiClient {
      * epoch than the window's rows were, it is the page's range as the hub
      * holds it now, and the window store checks its rows against it.
      */
-    private async getReconcilePage(sessionId: string, mark: ReconcileMark): Promise<MessagesResponse> {
+    private async getReconcilePage(sessionId: string, mark: ReconcileMark, signal?: AbortSignal): Promise<MessagesResponse> {
         const wholePage = `limit=${MESSAGES_PAGE_MAX}`
-        const fetchWholePage = () => this.fetchMessagesPage(sessionId, wholePage, true)
+        const fetchWholePage = () => this.fetchMessagesPage(sessionId, wholePage, true, signal)
         // A cold open, or a window saved before the hub labelled pages, differs
         // in most of the page: the page itself is the cheaper request.
         if (labelledRowCount(mark) < RECONCILE_MIN_LABELLED_ROWS) {
             return await fetchWholePage()
         }
-        const fetchList = () => this.request<MessagesResponse>(this.messagesUrl(sessionId, reconcileManifestQuery(mark.epoch)))
+        const fetchList = () => this.request<MessagesResponse>(this.messagesUrl(sessionId, reconcileManifestQuery(mark.epoch)), { signal })
         const isList = (response: MessagesResponse): response is ListResponse => response.page.rowHashes !== undefined
         let list: MessagesResponse
         const prefetched = this.takePrefetchedManifest(sessionId)
         if (!prefetched) {
             list = await fetchList()
         } else {
+            this.cutPrefetchedWith(prefetched, signal)
             let taken: MessagesResponse | null = null
             try {
-                taken = await prefetched
+                taken = await prefetched.response
             } catch {
                 // A prefetch nobody owed anything to: ask again.
             }
@@ -984,7 +1022,8 @@ export class ApiClient {
                 this.messagesUrl(
                     sessionId,
                     `limit=${MESSAGES_PAGE_MAX}&knownEpoch=${list.page.epoch}&withRowHashes=1&ids=${changed.map(encodeURIComponent).join(',')}`
-                )
+                ),
+                { signal }
             )
             if (rows.page.epoch !== list.page.epoch) {
                 return rows
@@ -994,9 +1033,14 @@ export class ApiClient {
         return { messages, page: list.page }
     }
 
-    async getMessageContext(sessionId: string, messageId: string): Promise<MessageContextResponse | null> {
+    async getMessageContext(
+        sessionId: string,
+        messageId: string,
+        options: { signal?: AbortSignal } = {}
+    ): Promise<MessageContextResponse | null> {
         return await this.request<MessageContextResponse | null>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/context`
+            `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/context`,
+            { signal: options.signal }
         )
     }
 

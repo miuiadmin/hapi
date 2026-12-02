@@ -31,7 +31,7 @@ import { ShareTurnDialog } from '@/components/AssistantChat/ShareTurnDialog'
 import { getSessionModelLabel } from '@/lib/sessionModelLabel'
 import { getSessionTitle } from '@/lib/sessionTitle'
 import { isFastServiceTier } from '@/components/AssistantChat/codexFastMode'
-import type { OlderLoadOutcome } from '@/lib/message-window-store'
+import type { MessageWindowLoadStatus, OlderLoadOutcome } from '@/lib/message-window-store'
 import { useSessionHeaderMetadata } from '@/hooks/useSessionHeaderMetadata'
 import { useMachines } from '@/hooks/queries/useMachines'
 import { useMachineLabels } from '@/hooks/useMachineLabels'
@@ -582,6 +582,37 @@ function MessageSkeleton() {
     )
 }
 
+/**
+ * The window's messages could not be loaded and there is no row to show: not
+ * an empty conversation, which is what the empty thread used to look like,
+ * with a line of the error's own words at the top of the list. The words are
+ * the app's; the error itself stays in the window's `warning` for the
+ * developer readouts and the telemetry.
+ */
+function MessageLoadFailure(props: { retrying: boolean; onRetry?: () => void }) {
+    const { t } = useTranslation()
+    return (
+        <div
+            data-testid="messages-load-failed"
+            role="alert"
+            className="flex flex-col items-center justify-center gap-3 px-4 py-16 text-center"
+        >
+            <div className="text-sm font-medium text-[var(--app-fg)]">{t('message.loadFailed')}</div>
+            <div className="max-w-md text-xs text-[var(--app-hint)]">{t('message.loadFailedHint')}</div>
+            {props.onRetry ? (
+                <button
+                    type="button"
+                    onClick={props.onRetry}
+                    disabled={props.retrying}
+                    className="rounded-md bg-[var(--app-button)] px-3 py-1.5 text-sm text-[var(--app-button-text)] disabled:cursor-default disabled:opacity-60"
+                >
+                    {props.retrying ? t('message.retrying') : t('button.retry')}
+                </button>
+            ) : null}
+        </div>
+    )
+}
+
 const THREAD_MESSAGE_COMPONENTS = {
     UserMessage: HappyUserMessage,
     AssistantMessage: HappyAssistantMessage,
@@ -778,6 +809,16 @@ export const HappyThread = memo(function HappyThread(props: {
      */
     cachedTailFirstFrame?: boolean
     messagesWarning: string | null
+    /**
+     * What the load of the messages looks like to the reader (see
+     * `getMessageWindowLoadStatus`): which of a conversation still loading,
+     * one that failed to load, and one that is empty is on screen. Without
+     * it the first page is awaited whenever the tail sync is running and
+     * nothing is drawn.
+     */
+    loadStatus?: MessageWindowLoadStatus
+    /** Load the messages again (the Retry of a load that failed). */
+    onRetryLoad?: () => void
     hasMoreMessages: boolean
     /** A context window still has messages between it and the session head. */
     hasMoreNewerMessages?: boolean
@@ -3038,7 +3079,13 @@ export const HappyThread = memo(function HappyThread(props: {
         })
     }, [scrollToBottomInstant, hasBlockingScrollRestore])
 
-    const showSkeleton = props.isSyncingTail && props.rawMessagesCount === 0
+    // The skeleton is the first page's alone: once a page has landed the thread is
+    // drawn, an empty conversation included. A load that failed keeps its notice
+    // while the next attempt runs, rather than trading it for the skeleton and back.
+    const loadStatus = props.loadStatus
+        ?? (props.isSyncingTail && props.rawMessagesCount === 0 ? 'loading' : 'ready')
+    const showSkeleton = loadStatus === 'loading'
+    const loadFailed = loadStatus === 'failed' || loadStatus === 'retrying'
     const handleShareTurn = useCallback((
         messageTarget: HTMLElement | string | null,
         clientY?: number,
@@ -3213,6 +3260,18 @@ export const HappyThread = memo(function HappyThread(props: {
                     <FloatingStatusPill testId="session-restoring-banner" top={statusPillTop}>
                         {t('session.restoring')}
                     </FloatingStatusPill>
+                ) : loadStatus === 'failed' && props.rawMessagesCount > 0 ? (
+                    // Rows are on screen — the cache's, maybe behind — so the failure is not
+                    // an empty thread to stand out on its own: it is said over the rows, where
+                    // it stays whatever the list is scrolled to, with the way to try again.
+                    <FloatingStatusPill
+                        testId="messages-load-failed"
+                        top={statusPillTop}
+                        spinner={false}
+                        action={props.onRetryLoad ? { label: t('button.retry'), onClick: props.onRetryLoad } : undefined}
+                    >
+                        {t('message.loadFailedLatest')}
+                    </FloatingStatusPill>
                 ) : isLocatingSearchTarget ? (
                     <FloatingStatusPill testId="search-target-status" top={statusPillTop}>
                         {t('misc.locatingMessage')}
@@ -3250,9 +3309,11 @@ export const HappyThread = memo(function HappyThread(props: {
                             <div ref={topSentinelRef} className="h-px w-full" aria-hidden="true" />
                             {showSkeleton ? (
                                 <MessageSkeleton />
+                            ) : loadFailed && props.rawMessagesCount === 0 ? (
+                                <MessageLoadFailure retrying={loadStatus === 'retrying'} onRetry={props.onRetryLoad} />
                             ) : (
                                 <>
-                                    {props.messagesWarning ? (
+                                    {props.messagesWarning && !loadFailed ? (
                                         <div className="mb-3 rounded-md bg-amber-500/10 p-2 text-xs">
                                             {props.messagesWarning}
                                         </div>

@@ -84,7 +84,7 @@ import { hasActiveSteeringTurn, usesModelReasoningEffort } from '@hapi/protocol'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
 import { getClaudeCatalogOptions } from '@/components/AssistantChat/modelOptions'
 import { createAttachmentAdapter } from '@/lib/attachmentAdapter'
-import { rewindMessageWindow, type OlderLoadOutcome } from '@/lib/message-window-store'
+import { rewindMessageWindow, type MessageWindowLoadStatus, type OlderLoadOutcome } from '@/lib/message-window-store'
 import { ShareSeedConsumer } from '@/components/ShareSeedConsumer'
 import {
     createScratchlistAttachmentAdapter,
@@ -708,6 +708,10 @@ type SessionChatProps = {
     reopenHint?: string
     messages: DecryptedMessage[]
     messagesWarning: string | null
+    /** What the load of the messages looks like to the reader: loading, failed, empty, current. */
+    messagesLoadStatus?: MessageWindowLoadStatus
+    /** Load the messages again after a failed load. */
+    onRetryLoad?: () => void
     hasMoreMessages: boolean
     hasMoreNewerMessages?: boolean
     isSyncingTail: boolean
@@ -2778,6 +2782,8 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                         isCatchingUpFromCache={props.isCatchingUpFromCache}
                         cachedTailFirstFrame={props.cachedTailFirstFrame}
                         messagesWarning={props.messagesWarning}
+                        loadStatus={props.messagesLoadStatus}
+                        onRetryLoad={props.onRetryLoad}
                         hasMoreMessages={props.hasMoreMessages}
                         hasMoreNewerMessages={props.hasMoreNewerMessages}
                         isLoadingMoreMessages={props.isLoadingMoreMessages}

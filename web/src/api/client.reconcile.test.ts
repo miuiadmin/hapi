@@ -632,3 +632,49 @@ describe('reconcile list queries', () => {
         expect(isReconcileManifestQuery('limit=200&knownEpoch=12&withRowHashes=1')).toBe(false)
     })
 })
+
+describe('ApiClient pages prefetched on the tap', () => {
+    let originalFetch: typeof globalThis.fetch
+    /** fetch that never answers, and is cut by its signal. */
+    const signals: AbortSignal[] = []
+    beforeEach(() => {
+        originalFetch = globalThis.fetch
+        signals.length = 0
+        globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+            signals.push(init!.signal!)
+            return new Promise<Response>((_resolve, reject) => {
+                init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason))
+            })
+        }) as unknown as typeof globalThis.fetch
+        resetReconcilePageForTests()
+    })
+
+    afterEach(() => {
+        globalThis.fetch = originalFetch
+        resetReconcilePageForTests()
+    })
+
+    // Chrome lets one request for an address through at a time and keeps the next one waiting behind it. A first
+    // page prefetched on the tap that never comes would hold every later ask for that page, so a sync that gives
+    // up waiting cuts the request itself.
+    it('cuts the prefetched request when the sync that took the page gives up on it', async () => {
+        const api = new ApiClient('test-token')
+        api.prefetchMessages('session-1', { limit: 20 })
+        const sync = new AbortController()
+        const taken = api.getMessages('session-1', { limit: 20 }, sync.signal)
+
+        // One request on the wire: the page asked for is the one prefetched.
+        expect(signals).toHaveLength(1)
+        sync.abort(new Error('gave up'))
+        await expect(taken).rejects.toThrow('gave up')
+        expect(signals[0]!.aborted).toBe(true)
+    })
+
+    it('leaves the prefetched request alone for a sync that goes on waiting', async () => {
+        globalThis.fetch = (() => Promise.resolve(json(body([row('a', 'a')])))) as unknown as typeof globalThis.fetch
+        const api = new ApiClient('test-token')
+        api.prefetchMessages('session-1', { limit: 20 })
+        const response = await api.getMessages('session-1', { limit: 20 }, new AbortController().signal)
+        expect(response.messages.map((message) => message.id)).toEqual(['a'])
+    })
+})

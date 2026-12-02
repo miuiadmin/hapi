@@ -40,6 +40,7 @@ function windowState(overrides: Partial<MessageWindowState> = {}): MessageWindow
         preferLatestOnActivation: false,
         isLoadingMore: false,
         warning: null,
+        loadFailed: false,
         viewMode: 'tail',
         requiresLatestReset: false,
         pendingGapRecovery: false,

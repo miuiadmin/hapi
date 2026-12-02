@@ -17,6 +17,11 @@ export function FloatingStatusPill(props: {
     icon?: ReactNode
     /** Where it sits in its area, as a vertical position class. */
     top?: string
+    /**
+     * What the reader can do about it, as a button in the pill. The pill
+     * itself takes no pointer events; the button does.
+     */
+    action?: { label: string; onClick: () => void }
     children: ReactNode
 }) {
     const top = props.top ?? 'top-3'
@@ -29,6 +34,15 @@ export function FloatingStatusPill(props: {
         >
             {props.icon ?? (props.spinner === false ? null : <Spinner size="sm" label={null} className="text-current" />)}
             <span>{props.children}</span>
+            {props.action ? (
+                <button
+                    type="button"
+                    onClick={props.action.onClick}
+                    className="pointer-events-auto rounded-full px-1.5 py-0.5 font-medium text-[var(--app-link)] hover:bg-[var(--app-secondary-bg)]"
+                >
+                    {props.action.label}
+                </button>
+            ) : null}
         </div>
     )
 }
