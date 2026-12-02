@@ -12,6 +12,7 @@ import { resolveSessionPeerToolsDisabled } from '@/modules/common/peerTools'
 import { AsyncLock } from '@/utils/lock'
 import type { RawJSONLines } from '@/claude/types'
 import { configuration } from '@/configuration'
+import { sessionSocketReconnectOptions } from './socketReconnect'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from "@hapi/protocol"
 import type { SessionEndReason } from '@hapi/protocol'
 import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
@@ -342,12 +343,9 @@ export class ApiSessionClient extends EventEmitter {
                 sessionId: this.sessionId
             },
             path: '/socket.io/',
-            reconnection: true,
-            reconnectionAttempts: Infinity,
-            reconnectionDelay: 1000,
-            reconnectionDelayMax: 5000,
             transports: ['websocket'],
             autoConnect: false,
+            ...sessionSocketReconnectOptions(),
             ...buildSocketIoExtraHeaderOptions()
         })
 
@@ -626,7 +624,10 @@ if (isReconnect) {
      * when the hub signals 'session-wake': messages are queued for this
      * session but its socket is not connected. No-op when already connected
      * or when a wake arrived very recently — a forced attempt is already in
-     * flight, and the regular 1-5s backoff covers the gap.
+     * flight, and the regular backoff (a second or two at the foot of the
+     * ladder, widening to half a minute; see `socketReconnect`) covers the gap.
+     * A forced attempt is not made to wait: it goes out at once, whatever rung
+     * the automatic ladder had reached.
      */
     wake(): void {
         if (this.state !== 'active' || this.socket.connected) {

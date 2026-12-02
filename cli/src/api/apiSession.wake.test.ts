@@ -117,4 +117,22 @@ describe('ApiSessionClient.wake', () => {
             vi.useRealTimers()
         }
     })
+
+    it('configures session sockets with a 30s reconnect ceiling, explicit 0.5 jitter, and staggered initial delays', () => {
+        const delays: number[] = []
+        for (let i = 0; i < 24; i += 1) {
+            makeClient(false)
+            const opts = ioMock.mock.calls.at(-1)?.[1] as Record<string, unknown>
+            expect(opts.reconnection).toBe(true)
+            expect(opts.reconnectionAttempts).toBe(Infinity)
+            expect(opts.reconnectionDelayMax).toBe(30_000)
+            expect(opts.randomizationFactor).toBe(0.5)
+            expect(typeof opts.reconnectionDelay).toBe('number')
+            expect(opts.reconnectionDelay as number).toBeGreaterThanOrEqual(1_000)
+            expect(opts.reconnectionDelay as number).toBeLessThanOrEqual(2_000)
+            delays.push(opts.reconnectionDelay as number)
+        }
+        // Multiple session sockets on the same runner must not all pick the exact same initial delay.
+        expect(new Set(delays).size).toBeGreaterThan(1)
+    })
 })
