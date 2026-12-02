@@ -247,6 +247,7 @@ Why it exists: a phone that has put its browser away stops acknowledging what is
 - While hidden, a holding connection receives nothing at all. There is no heartbeat to watch: do not judge such a connection stale because of silence while it is hidden.
 - A page that was hidden for no event is not written to when it returns.
 - A holding connection whose page stays hidden for more than 6 hours is ended by the hub; the client reconnects as after any drop.
+- A proxy between the two may not let a response stay silent that long: Cloudflare's proxy, for one, ends a response whose origin sends nothing for its read timeout (125 s). Behind such a proxy a holding stream is cut while its page is hidden, and the page reconnects on return as it would without `hold`. The point of `hold` is for clients that reach the hub directly.
 - Replays fold live-stream snapshots and report a `gap` when the ring no longer reaches back to the moment the page went hidden, exactly as on reconnect.
 
 ---
