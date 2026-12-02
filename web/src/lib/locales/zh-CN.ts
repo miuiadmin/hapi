@@ -1209,6 +1209,7 @@ export default {
   'queuedMessages.cancelSending': '取消发送',
   'queuedMessages.dismissFailed': '删掉这条消息',
   'queuedMessages.cancelled': '已取消发送',
+  'queuedMessages.cancelledUnconfirmed': '已从排队中移除，但没连上代理。代理若已收到这条消息，仍可能执行。',
   'queuedMessages.cancelPending': '服务器还没收到这条消息，稍后再核对一次有没有取消掉',
   'queuedMessages.cancelNotReached': '没连上服务器，取消会再试',
   'queuedMessages.cancelFailed': '没取消成，消息还在',

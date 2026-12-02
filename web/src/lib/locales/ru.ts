@@ -1059,6 +1059,7 @@ export default {
   'queuedMessages.cancelSending': 'Отменить отправку',
   'queuedMessages.dismissFailed': 'Удалить это сообщение',
   'queuedMessages.cancelled': 'Отправка отменена',
+  'queuedMessages.cancelledUnconfirmed': 'Удалено из очереди, но агент недоступен. Если сообщение уже дошло до него, оно может быть выполнено.',
   'queuedMessages.cancelPending': 'Сервер ещё ничего не получил от этого сообщения; будет проверено ещё раз, отменено ли оно',
   'queuedMessages.cancelNotReached': 'Не удалось связаться с сервером для отмены — попытка будет повторена',
   'queuedMessages.cancelFailed': 'Не удалось отменить — сообщение на месте',

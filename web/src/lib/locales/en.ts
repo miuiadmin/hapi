@@ -1211,6 +1211,7 @@ export default {
   'queuedMessages.cancelSending': 'Cancel sending',
   'queuedMessages.dismissFailed': 'Remove this message',
   'queuedMessages.cancelled': 'Cancelled',
+  'queuedMessages.cancelledUnconfirmed': 'Removed from the queue, but the agent could not be reached. If it already has the message, it may still run.',
   'queuedMessages.cancelPending': 'The server has nothing of this message yet; whether it was cancelled is checked again',
   'queuedMessages.cancelNotReached': 'Could not reach the server to cancel — it is tried again',
   'queuedMessages.cancelFailed': 'Could not cancel — the message is still there',

@@ -4,7 +4,8 @@ import type { DecryptedMessage } from '@/types/api'
 import { forgetSendAborted, isSendAborted, listAbortedSends, noteAbortedSendWord, subscribeAbortedSends, takeExpiredAbortedSends } from '@/lib/abortedSends'
 import type { AbortedSend, AbortedSendWord } from '@/lib/abortedSends'
 import { getMessageWindowState, removeOptimisticMessage, subscribeMessageWindow } from '@/lib/message-window-store'
-import { useCancelQueuedMessage } from '@/hooks/mutations/useCancelQueuedMessage'
+import type { CancelMessageResponse } from '@hapi/protocol/schemas'
+import { cancelWasUnconfirmed, useCancelQueuedMessage } from '@/hooks/mutations/useCancelQueuedMessage'
 import { dropKeptCopiesOf } from '@/hooks/mutations/useSendMessage'
 import { useToast } from '@/lib/toast-context'
 import { useTranslation } from '@/lib/use-translation'
@@ -27,6 +28,7 @@ export const ABORTED_SEND_PROBE_AGAIN_MS: readonly number[] = [4_000, 10_000, 30
 
 type Notice =
     | 'queuedMessages.cancelled'
+    | 'queuedMessages.cancelledUnconfirmed'
     | 'queuedMessages.cancelPending'
     | 'queuedMessages.cancelTooLate'
     | 'queuedMessages.cancelFailed'
@@ -160,7 +162,10 @@ export function useAbortedSendReconciler(
                 return
             }
             if (word === 'taken') dropKeptCopiesOf(sessionId, localId)
-            if (word !== entry?.word) say(word === 'taken' ? 'queuedMessages.cancelTooLate' : 'queuedMessages.cancelled', localId)
+            // The hub dropped its row with no agent side to ask: not said as a cancel that stands (see cancelWasUnconfirmed).
+            const unconfirmed = word === 'cancelled' && cancelWasUnconfirmed(result as CancelMessageResponse)
+            if (word !== entry?.word && !unconfirmed) say(word === 'taken' ? 'queuedMessages.cancelTooLate' : 'queuedMessages.cancelled', localId)
+            if (unconfirmed && entry?.word !== 'cancelled') say('queuedMessages.cancelledUnconfirmed', localId)
             if (entry?.again) noteAbortedSendWord(sessionId, localId, word)
             else forgetSendAborted(sessionId, localId)
         }

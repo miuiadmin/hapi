@@ -386,6 +386,18 @@ describe('PendingUserMessages', () => {
         expect(statusOf('take this')).toHaveTextContent('queuedMessages.steerOutcomeUnknown')
     })
 
+    it('says the cancel is unconfirmed, rather than that the message is cancelled, when the hub dropped its row with no agent side to ask', async () => {
+        // The agent's socket was down (HTTP 200 `cancelled` with `unconfirmed: true`): the hub has no row of it any more,
+        // but a wrapper that is alive may still hold the prompt and give it to the agent.
+        mocks.cancelMessage.mockResolvedValue({ status: 'cancelled', localId: 'local-1', unconfirmed: true })
+        ingestIncomingMessages(sid, [serverRow()])
+        mount()
+        fireEvent.click(row('take this').getByRole('button', { name: 'queuedMessages.cancel' }))
+        await waitFor(() => expect(mocks.addToast).toHaveBeenCalledWith(expect.objectContaining({ title: 'queuedMessages.cancelledUnconfirmed', sessionId: sid })))
+        expect(mocks.addToast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'queuedMessages.cancelled' }))
+        await waitFor(() => expect(waitingRows()).toHaveLength(0))
+    })
+
     it('does not say it could not confirm a cancel of a row that already was one whose outcome is unknown: the row is let go, as asked', async () => {
         // The second cancel of such a row drops it from the list, as it always did (#1839); nothing is left to resolve.
         mocks.cancelMessage.mockResolvedValue({ status: 'busy', localId: 'local-1' })

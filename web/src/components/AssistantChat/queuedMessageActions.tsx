@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import { appendOptimisticMessage, removeOptimisticMessage } from '@/lib/message-window-store'
-import { holdRowAsIndeterminate, useCancelQueuedMessage } from '@/hooks/mutations/useCancelQueuedMessage'
+import { cancelWasUnconfirmed, holdRowAsIndeterminate, useCancelQueuedMessage } from '@/hooks/mutations/useCancelQueuedMessage'
 import { keepSendAsFailed, keepStoppedSend, letGoOfKeptSend, sendIsAwaitingCancel } from '@/hooks/mutations/useSendMessage'
 import { forgetSendAborted, getAbortedSendWordsVersion, markSendAborted, noteAbortedSendWord, subscribeAbortedSendWords } from '@/lib/abortedSends'
 import { clearSendFailure } from '@/lib/sendFailures'
@@ -307,6 +307,10 @@ function useQueuedMessageActions(input: {
                 // as one whose outcome is the user's to resolve — it looked, for a moment, dropped. (A row
                 // that already was such a one is let go instead, as asked: nothing is left to resolve.)
                 addToastNow({ title: tNow('queuedMessages.cancelBusy'), body: '', sessionId, url: window.location.href })
+            } else if (cancelWasUnconfirmed(result) && options.announceCancelled) {
+                // The hub has no row of it any more, but no agent side was there to say it dropped the prompt:
+                // one that is alive with its socket down may still give it to the agent. Not a cancel that stands.
+                addToastNow({ title: tNow('queuedMessages.cancelledUnconfirmed'), body: '', sessionId, url: window.location.href })
             } else if (result.status === 'cancelled' && options.announceCancelled) {
                 addToastNow({ title: tNow('queuedMessages.cancelled'), body: '', sessionId, url: window.location.href })
             }

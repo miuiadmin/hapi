@@ -1142,6 +1142,7 @@ export default {
   'queuedMessages.cancelSending': '送信をキャンセル',
   'queuedMessages.dismissFailed': 'このメッセージを削除',
   'queuedMessages.cancelled': '送信をキャンセルしました',
+  'queuedMessages.cancelledUnconfirmed': 'キューから削除しましたが、エージェントに接続できません。すでに受け取っている場合は実行されることがあります。',
   'queuedMessages.cancelPending': 'サーバーにはまだこのメッセージが届いていません。キャンセルできたかどうか、後でもう一度確認します',
   'queuedMessages.cancelNotReached': 'キャンセルをサーバーに届けられませんでした。もう一度試します',
   'queuedMessages.cancelFailed': 'キャンセルできませんでした。メッセージは残っています',
