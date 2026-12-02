@@ -201,8 +201,122 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         expect(onDisconnect).toHaveBeenCalledWith('connect-timeout')
         expect(FakeEventSource.instances[0]?.readyState).toBe(FakeEventSource.CLOSED)
 
-        act(() => { vi.advanceTimersByTime(600) })
+        // The next try is not at once: two seconds at least go by first, so that a line which swallows
+        // every connection is not knocked on ten times a minute.
+        act(() => { vi.advanceTimersByTime(1_999) })
+        expect(FakeEventSource.instances).toHaveLength(1)
+        act(() => { vi.advanceTimersByTime(501) })
         expect(FakeEventSource.instances).toHaveLength(2)
+
+        unmount()
+    })
+
+    it('keeps two seconds between tries on a line that swallows every connection, without climbing the ladder', () => {
+        const { unmount } = renderUseSSE()
+
+        for (let round = 0; round < 3; round++) {
+            const before = FakeEventSource.instances.length
+            // Ten seconds of silence: the attempt is given up on.
+            act(() => { vi.advanceTimersByTime(10_100) })
+            expect(FakeEventSource.instances[before - 1]?.readyState).toBe(FakeEventSource.CLOSED)
+            act(() => { vi.advanceTimersByTime(1_899) })
+            expect(FakeEventSource.instances).toHaveLength(before)
+            // A hub that is slow to accept is not a hub that is down: the wait is the same two seconds
+            // every time, not the ladder's 1, 2, 4...
+            act(() => { vi.advanceTimersByTime(601) })
+            expect(FakeEventSource.instances).toHaveLength(before + 1)
+        }
+
+        unmount()
+    })
+
+    it('makes a retry that is waiting for its turn at once when the browser says the network is back', () => {
+        const { unmount } = renderUseSSE()
+
+        // Two drops: the next try has a turn four seconds off.
+        act(() => { FakeEventSource.instances[0]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(600) })
+        act(() => { FakeEventSource.instances[1]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(1_600) })
+        act(() => { FakeEventSource.instances[2]?.onerror?.({}) })
+        expect(FakeEventSource.instances).toHaveLength(3)
+
+        // The line is back and the browser says so; the turn is still seconds away.
+        act(() => { vi.advanceTimersByTime(500) })
+        act(() => { window.dispatchEvent(new Event('online')) })
+        expect(FakeEventSource.instances).toHaveLength(4)
+
+        unmount()
+    })
+
+    it('makes a retry that is waiting for its turn at once when the page is visible again', () => {
+        const { unmount } = renderUseSSE()
+
+        // Three drops: the next try has a turn eight seconds off, and it was given while the page was visible.
+        act(() => { FakeEventSource.instances[0]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(600) })
+        act(() => { FakeEventSource.instances[1]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(1_600) })
+        act(() => { FakeEventSource.instances[2]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(2_600) })
+        act(() => { FakeEventSource.instances[3]?.onerror?.({}) })
+        expect(FakeEventSource.instances).toHaveLength(4)
+
+        // Away and back within the turn. Someone is looking again: the try is made now.
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+        expect(FakeEventSource.instances).toHaveLength(4)
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+        expect(FakeEventSource.instances).toHaveLength(5)
+
+        unmount()
+    })
+
+    it('leaves a retry that is waiting for its turn to the page that is hidden', () => {
+        const { unmount } = renderUseSSE()
+
+        act(() => { FakeEventSource.instances[0]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(600) })
+        act(() => { FakeEventSource.instances[1]?.onerror?.({}) })
+        act(() => { vi.advanceTimersByTime(1_600) })
+        act(() => { FakeEventSource.instances[2]?.onerror?.({}) })
+        expect(FakeEventSource.instances).toHaveLength(3)
+
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+
+        // The turn comes, and the network is said to be back. Nobody is looking: the stream is not reopened.
+        act(() => { window.dispatchEvent(new Event('online')) })
+        act(() => { vi.advanceTimersByTime(10_000) })
+        expect(FakeEventSource.instances).toHaveLength(3)
+
+        // Back: it is the first thing.
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+        expect(FakeEventSource.instances).toHaveLength(4)
+
+        unmount()
+    })
+
+    it('waits a minute at most between tries once the fast retries have failed', () => {
+        const { unmount } = renderUseSSE()
+
+        // Eight drops: the turns are 0, 1, 2, 4, 8, 16, 30 and 30 seconds (each with up to half a second more).
+        const turns = [600, 1_600, 2_600, 4_600, 8_600, 16_600, 30_600, 30_600]
+        act(() => { FakeEventSource.instances[0]?.onerror?.({}) })
+        for (const [index, turn] of turns.entries()) {
+            act(() => { vi.advanceTimersByTime(turn) })
+            expect(FakeEventSource.instances).toHaveLength(index + 2)
+            act(() => { FakeEventSource.instances[index + 1]?.onerror?.({}) })
+        }
+        expect(FakeEventSource.instances).toHaveLength(9)
+
+        // The ninth drop is off the fast retries. The wait was five minutes; it is a minute.
+        act(() => { vi.advanceTimersByTime(59_999) })
+        expect(FakeEventSource.instances).toHaveLength(9)
+        act(() => { vi.advanceTimersByTime(501) })
+        expect(FakeEventSource.instances).toHaveLength(10)
 
         unmount()
     })
