@@ -8,6 +8,7 @@ import { getPermissionReplyStyle } from '@hapi/protocol'
 import { getInputStringAny } from '@/lib/toolInputUtils'
 import { useTranslation } from '@/lib/use-translation'
 import { isAsyncRequestUserInput } from '@/components/ToolCard/requestUserInput'
+import { permissionReplyFailed } from '@/components/ToolCard/permissionReply'
 
 function isToolAllowedForSession(toolName: string, toolInput: unknown, allowedTools: string[] | undefined): boolean {
     if (!allowedTools || allowedTools.length === 0) return false
@@ -148,7 +149,7 @@ export function PermissionFooter(props: {
             props.onDone()
         } catch (e) {
             haptic.notification('error')
-            setError(e instanceof Error ? e.message : t('tool.requestFailed'))
+            setError(permissionReplyFailed(e, props, t))
         }
     }
 
