@@ -291,6 +291,7 @@ export default {
   'session.modelChange.pending': 'Изменение…',
   'session.modelChange.cursorAutoRestart': 'Авто (для переключения обратно нужен перезапуск)',
   'session.modelChange.pendingTooltip': 'Модель изменится, когда текущая задача завершится.',
+  'session.configChange.unconfirmed': 'Изменение не подтверждено',
   'session.item.worktree': 'рабочее дерево',
   'session.item.pending': 'ожидание',
   'session.item.thinking': 'размышление',
@@ -503,6 +504,8 @@ export default {
   'dialog.delete.waitingForArchive': 'Ожидание завершения архивации…',
   'dialog.delete.waitingForArchiveDescription': 'Архивирование ещё продолжается. Дождитесь его завершения, затем подтвердите удаление.',
   'dialog.error.default': 'Операция не удалась. Попробуйте ещё раз.',
+  'request.noAnswer': 'Сервер не ответил за {seconds} с. Проверьте подключение и повторите попытку.',
+  'request.unreachable': 'Не удалось связаться с сервером. Проверьте подключение и повторите попытку.',
 
   // Экспорт сессии
   'session.export.title': 'Экспорт диалога',
@@ -810,6 +813,7 @@ export default {
   'tool.aborted': 'Прервано',
   'tool.approvedAllowAllEdits': 'Одобрено: разрешить все правки',
   'tool.requestFailed': 'Запрос не удался',
+  'tool.requestGone': 'Агент больше не ждёт этого ответа.',
   'tool.askUserQuestion.fallback': 'Данные AskUserQuestion не в ожидаемом формате. Введите ответ:',
   'tool.askUserQuestion.placeholder': 'Введите ответ…',
   'tool.askUserQuestion.otherPlaceholder': 'Или введите свой ответ…',

@@ -10,8 +10,8 @@ import { useSyncExternalStore } from 'react'
  * (archived out of the Active filter, moved out of the pinned section).
  */
 export type SessionActionFailure =
-    | { kind: 'archive'; sessionId: string; message: string | null }
-    | { kind: 'reopen'; sessionId: string; message: string | null }
+    | { kind: 'archive'; sessionId: string; message: string | null; error?: unknown }
+    | { kind: 'reopen'; sessionId: string; message: string | null; error?: unknown }
 
 let queue: SessionActionFailure[] = []
 const listeners = new Set<() => void>()

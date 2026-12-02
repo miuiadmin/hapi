@@ -369,6 +369,7 @@ export default {
   'session.item.machine': '机器',
   'session.modelChange.pending': '更改中…',
   'session.modelChange.pendingTooltip': '当前任务完成后将更改模型。',
+  'session.configChange.unconfirmed': '更改尚未确认',
   'session.item.worktree': '工作树',
   'session.item.pending': '待处理',
   'session.item.prChip': 'PR #{number}',
@@ -637,6 +638,8 @@ export default {
   'dialog.delete.waitingForArchiveDescription': '归档尚未完成，暂时无法删除。请等待归档完成后再确认删除。',
 
   'dialog.error.default': '操作失败，请重试。',
+  'request.noAnswer': '等了 {seconds} 秒，服务器没有答复。请检查网络后重试。',
+  'request.unreachable': '连不上服务器，请检查网络后重试。',
 
   // Session export
   'session.export.title': '导出对话',
@@ -955,6 +958,7 @@ export default {
   'tool.aborted': '已中止',
   'tool.approvedAllowAllEdits': '已批准：允许所有编辑',
   'tool.requestFailed': '请求失败',
+  'tool.requestGone': '代理已经不在等这个答复了。',
   'tool.askUserQuestion.fallback': 'AskUserQuestion 格式不正确。请输入您的答案：',
   'tool.askUserQuestion.placeholder': '输入您的答案…',
   'tool.askUserQuestion.otherPlaceholder': '或输入您自己的答案…',

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { ApiError } from '@/api/client'
-import { formatReopenError } from './reopenError'
+import { ApiError, ApiTimeoutError } from '@/api/client'
+import { formatArchiveError, formatReopenError } from './reopenError'
 
 describe('formatReopenError', () => {
     it('renders error + missing fields from a 422 ApiError body', () => {
@@ -49,5 +49,26 @@ describe('formatReopenError', () => {
     it('falls back to the raw message when JSON cannot be parsed', () => {
         const error = new Error('HTTP 500: not actually json {bad}')
         expect(formatReopenError(error)).toBe('HTTP 500: not actually json {bad}')
+    })
+})
+
+describe('a request the hub never answered', () => {
+    // Of it there is nothing of the hub's to read: what is said of it is the page's own words, so the
+    // caller is given nothing here and the error itself (SessionActionErrorDialog).
+    it.each([
+        ['the page stopped waiting', new ApiTimeoutError('POST', 120_000)],
+        ['the line failed', new TypeError('Failed to fetch')],
+    ])('formatArchiveError says nothing of it when %s', (_case, error) => {
+        expect(formatArchiveError(error)).toBeNull()
+    })
+
+    it('formatReopenError says nothing of it when the line failed', () => {
+        expect(formatReopenError(new TypeError('Failed to fetch'))).toBeNull()
+    })
+
+    it('keeps what a hub refusal says', () => {
+        const body = JSON.stringify({ error: 'Session did not acknowledge the archive within 30s; it may be unresponsive.' })
+        expect(formatArchiveError(new ApiError(`HTTP 503 Service Unavailable: ${body}`, 503, undefined, body)))
+            .toBe('Session did not acknowledge the archive within 30s; it may be unresponsive.')
     })
 })

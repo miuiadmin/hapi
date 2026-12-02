@@ -16,6 +16,7 @@ import { useToast } from '@/lib/toast-context'
 import { isRowParked } from '@/lib/parked-messages'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
 import { isSessionTaskMessageLocalId } from '@hapi/protocol'
+import { requestFailureMessage } from '@/lib/requestFailure'
 import {
     beginQueuedOperation,
     clearQueuedEditRecovery,
@@ -314,7 +315,7 @@ function useQueuedMessageActions(input: {
             // useCancelQueuedMessage put the row back; say why it is still there.
             addToastNow({
                 title: tNow('queuedMessages.cancelFailed'),
-                body: error instanceof Error ? error.message : '',
+                body: requestFailureMessage(error, '', tNow),
                 sessionId,
                 url: window.location.href,
             })

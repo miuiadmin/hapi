@@ -369,6 +369,7 @@ export default {
   'session.item.machine': 'machine',
   'session.modelChange.pending': 'Changing…',
   'session.modelChange.pendingTooltip': 'The model will change when the current task finishes.',
+  'session.configChange.unconfirmed': 'Change not confirmed',
   'session.item.worktree': 'worktree',
   'session.item.pending': 'pending',
   'session.item.prChip': 'PR #{number}',
@@ -633,6 +634,8 @@ export default {
   'dialog.delete.waitingForArchive': 'Waiting for archive to finish…',
   'dialog.delete.waitingForArchiveDescription': 'Archiving is still in progress. Wait for it to finish, then confirm deletion.',
   'dialog.error.default': 'Operation failed. Please try again.',
+  'request.noAnswer': 'The server did not answer within {seconds} seconds. Check the connection and try again.',
+  'request.unreachable': 'Could not reach the server. Check the connection and try again.',
 
   // Session export
   'session.export.title': 'Export conversation',
@@ -957,6 +960,7 @@ export default {
   'tool.aborted': 'Aborted',
   'tool.approvedAllowAllEdits': 'Approved: Allow All Edits',
   'tool.requestFailed': 'Request failed',
+  'tool.requestGone': 'The agent is no longer waiting for this answer.',
   'tool.askUserQuestion.fallback': 'AskUserQuestion payload is not in the expected format. Type your answer:',
   'tool.askUserQuestion.placeholder': 'Type your answer…',
   'tool.askUserQuestion.otherPlaceholder': 'Or type your own answer…',

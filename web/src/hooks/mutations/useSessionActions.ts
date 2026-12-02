@@ -239,6 +239,7 @@ export function useSessionActions(
                     kind: 'archive',
                     sessionId,
                     message: formatArchiveError(error),
+                    error,
                 })
             }
             void invalidateSession()
@@ -274,7 +275,7 @@ export function useSessionActions(
         // not be mounted by the time the hub answers.
         onError: (error) => {
             if (sessionId) {
-                reportSessionActionFailure({ kind: 'reopen', sessionId, message: formatReopenError(error) })
+                reportSessionActionFailure({ kind: 'reopen', sessionId, message: formatReopenError(error), error })
             }
             void invalidateSession()
         },

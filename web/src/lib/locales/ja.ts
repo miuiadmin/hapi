@@ -343,6 +343,7 @@ export default {
   'session.item.machine': 'マシン',
   'session.modelChange.pending': '変更中…',
   'session.modelChange.pendingTooltip': '現在のタスクが完了するとモデルが変更されます。',
+  'session.configChange.unconfirmed': '変更を確認できませんでした',
   'session.item.worktree': 'worktree',
   'session.item.pending': '保留中',
   'session.item.thinking': '思考中',
@@ -573,6 +574,8 @@ export default {
   'dialog.delete.waitingForArchive': 'アーカイブの完了を待っています…',
   'dialog.delete.waitingForArchiveDescription': 'アーカイブがまだ進行中です。完了するまで待ってから、削除を確認してください。',
   'dialog.error.default': '操作に失敗しました。もう一度お試しください。',
+  'request.noAnswer': '{seconds} 秒待ってもサーバーから応答がありませんでした。通信状況を確認してもう一度お試しください。',
+  'request.unreachable': 'サーバーに接続できませんでした。通信状況を確認してもう一度お試しください。',
 
   // セッションのエクスポート
   'session.export.title': '会話をエクスポート',
@@ -890,6 +893,7 @@ export default {
   'tool.aborted': '中止しました',
   'tool.approvedAllowAllEdits': '承認済み：すべての編集を許可',
   'tool.requestFailed': 'リクエストに失敗しました',
+  'tool.requestGone': 'エージェントはこの回答を待っていません。',
   'tool.askUserQuestion.fallback': 'AskUserQuestion のペイロードが想定された形式ではありません。回答を入力してください：',
   'tool.askUserQuestion.placeholder': '回答を入力…',
   'tool.askUserQuestion.otherPlaceholder': 'または自分で回答を入力…',
