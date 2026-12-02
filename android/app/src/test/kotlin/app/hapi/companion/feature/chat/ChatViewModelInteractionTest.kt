@@ -102,6 +102,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -265,6 +269,14 @@ private class RecordingChatApi : ChatSessionApi {
     var pageCancelGate: CompletableDeferred<Unit>? = null
     var pageCancelFailure: Exception? = null
     var pageCancelResult: CancelMessageResponse = CancelMessageResponse(status = "cancelled")
+
+    /** Local ids the hub turns away: it had been told of a cancel for them before their request arrived. */
+    val turnedAway = MutableStateFlow<Set<String>>(emptySet())
+
+    override suspend fun postMessage(sessionId: String, message: SendMessageRequest): Boolean {
+        val taken = super.postMessage(sessionId, message)
+        return taken && (message.localId ?: "") !in turnedAway.value
+    }
 
     override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse {
         pageCancels.value = pageCancels.value + messageId
@@ -657,9 +669,11 @@ private class InteractionHarness(
     /** With the ledger of sends stopped on their wire (web `lib/abortedSends`), or that very one. */
     withStoppedSends: Boolean = false,
     stoppedSends: AbortedSends? = null,
+    /** The model's own scope; by default the test's background scope. A test that ends the screen for good cancels one of its own. */
+    ownScope: CoroutineScope? = null,
 ) {
     val api = RecordingChatApi()
-    val scope = testScope.backgroundScope
+    val scope = ownScope ?: testScope.backgroundScope
     val sessionStore = InteractionSessionStore().apply {
         detailToLoad = detail
         setDetail(detail)
@@ -694,6 +708,7 @@ private class InteractionHarness(
         scratchlistPickPreparer = pickPreparer,
         pipelineDispatcher = StandardTestDispatcher(testScope.testScheduler),
         uiDispatcher = StandardTestDispatcher(testScope.testScheduler),
+        wireDispatcher = StandardTestDispatcher(testScope.testScheduler),
         draftSaveDebounceMs = 10,
         now = clock,
         localIdGenerator = { "local-${++localIdCounter}" },
@@ -4455,5 +4470,286 @@ class ChatViewModelInteractionTest {
         assertEquals(1, harness.api.sendCalls.value.size, "it does not go out once the session is back")
         assertTrue(harness.viewModel.sendFailures.value.isEmpty())
         assertTrue(heard.isEmpty(), "the session came back: there is nothing to say of it but the hub's word")
+    }
+
+    // ------------------------------------------ sends typed behind another --
+    // The web's `useSendMessage.test.tsx` (the pipeline) and `PendingUserMessages.test.tsx`.
+
+    /** Every row the conversation draws for messages the agent does not have yet, the thread's first. */
+    private fun allRows(harness: InteractionHarness): List<QueuedRowUi> =
+        harness.viewModel.waiting.value.let { listOfNotNull(it.inThread?.row) + it.inPanel }
+
+    /** What reached the hub's door, in the order posted. */
+    private fun posted(harness: InteractionHarness): List<String> = harness.api.sendCalls.value.map { it.second.text }
+
+    /** Types another message behind what is on its hands. */
+    private suspend fun TestScope.typeBehind(harness: InteractionHarness, text: String): QueuedRowUi {
+        harness.viewModel.setComposerText(text)
+        harness.viewModel.sendMessage()
+        settle()
+        return allRows(harness).first { it.text == text }
+    }
+
+    @Test
+    fun `posts one at a time, in the order typed, while every row goes up at once - and the one behind waits two seconds at most`() = runTest {
+        val harness = wireHarness()
+        sendOnItsWire(harness, "first")
+        val second = typeBehind(harness, "second")
+        val third = typeBehind(harness, "third")
+
+        assertEquals(listOf("first", "second", "third"), allRows(harness).map { it.text })
+        assertEquals(listOf("first"), posted(harness))
+        assertTrue(allRows(harness).all { it.sending }, "each says it is on its way from the moment it is sent")
+        assertTrue(second.canStopSend && third.canStopSend, "what waits here is this device's to stop too")
+        assertFalse(harness.viewModel.composer.value.isSending, "a live session does not lock the composer")
+
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+        assertEquals(listOf("first"), posted(harness), "the second waits for the agent to take the first")
+        pass(2_000)
+        assertEquals(listOf("first", "second"), posted(harness), "two seconds at most, then the hub holds it")
+        pass(2_000)
+        assertEquals(listOf("first", "second", "third"), posted(harness))
+    }
+
+    @Test
+    fun `the one behind goes as soon as the agent has taken the first`() = runTest {
+        val harness = wireHarness()
+        val first = sendOnItsWire(harness, "first")
+        typeBehind(harness, "second")
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+        assertEquals(listOf("first"), posted(harness))
+
+        harness.window().markConsumed(listOf(first.localId!!), 5L)
+        settle()
+
+        assertEquals(listOf("first", "second"), posted(harness))
+    }
+
+    @Test
+    fun `the one behind goes at once when the hub drops the first`() = runTest {
+        val harness = wireHarness()
+        val first = sendOnItsWire(harness, "first")
+        typeBehind(harness, "second")
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+        assertEquals(listOf("first"), posted(harness))
+
+        harness.viewModel.cancelQueuedMessage(first.id)
+        settle()
+
+        assertEquals(listOf("first", "second"), posted(harness))
+    }
+
+    @Test
+    fun `the one behind goes at once when the first did not reach the agent`() = runTest {
+        val harness = wireHarness()
+        harness.api.sendFailures.addLast(RuntimeException("boom"))
+        sendOnItsWire(harness, "first")
+        typeBehind(harness, "second")
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+
+        assertEquals(listOf("first", "second"), posted(harness))
+        assertEquals(MessageStatus.Failed, rowsOf(harness).first { it.localId == "local-1" }.status)
+    }
+
+    @Test
+    fun `a failed message retried behind one still waiting here goes out behind it, and the thread shows it there`() = runTest {
+        // The wall clock moves with each message: where a waiting row stands in the line is by when it was sent.
+        var clock = 1_000L
+        val harness = InteractionHarness(this, withStoppedSends = true, clock = { clock })
+        harness.viewModel.start()
+        harness.window()
+        settle()
+        harness.api.sendFailures.addLast(RuntimeException("boom"))
+        harness.viewModel.setComposerText("said before")
+        harness.viewModel.sendMessage()
+        settle()
+        assertEquals(MessageStatus.Failed, rowsOf(harness).single().status)
+
+        clock += 1_000
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.setComposerText("first")
+        harness.viewModel.sendMessage()
+        settle()
+        clock += 1_000
+        val behind = typeBehind(harness, "behind")
+        clock += 1_000
+        harness.viewModel.retryFailedMessage("local-1")
+        settle()
+        assertEquals(listOf("said before", "first"), posted(harness))
+        assertEquals(listOf("first", "behind", "said before"), allRows(harness).map { it.text }, "the retry takes its place at the end of the line")
+        assertTrue(behind.canStopSend)
+
+        harness.api.sendGate!!.complete(Unit)
+        pass(4_000)
+        assertEquals(listOf("said before", "first", "behind", "said before"), posted(harness))
+    }
+
+    @Test
+    fun `x on a message typed behind another drops it while it is still waiting here - said at once, the hub asked nothing, and nothing of it is posted later`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        sendOnItsWire(harness, "first")
+        val second = typeBehind(harness, "second")
+
+        harness.viewModel.cancelQueuedMessage(second.id)
+        settle()
+
+        assertEquals(listOf("first"), allRows(harness).map { it.text }, "the row goes at once")
+        assertEquals(listOf(ChatNotice.SendCancelled), heard, "nothing of it ever left this device: that is the whole of it")
+        assertTrue(harness.api.pageCancels.value.isEmpty() && harness.api.cancelCalls.value.isEmpty(), "the hub is asked nothing")
+        assertTrue(harness.stopped().abortedOf(IX_SESSION).isEmpty(), "and there is nothing to remember")
+
+        harness.api.sendGate!!.complete(Unit)
+        pass(10_000)
+        assertEquals(listOf("first"), posted(harness))
+    }
+
+    @Test
+    fun `edit on a message typed behind another hands its text back at once`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        sendOnItsWire(harness, "first")
+        val second = typeBehind(harness, "second")
+
+        harness.viewModel.editQueuedMessage(second.id)
+        settle()
+
+        assertEquals("second", harness.viewModel.composer.value.text)
+        assertEquals(listOf("first"), allRows(harness).map { it.text })
+        assertTrue(heard.isEmpty())
+        assertTrue(harness.api.pageCancels.value.isEmpty() && harness.api.cancelCalls.value.isEmpty())
+    }
+
+    @Test
+    fun `x on a retry waiting for the wire is not declared cancelled on the spot - the hub is told at once, and the word is for the reconciler`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        harness.api.sendFailures.addLast(RuntimeException("boom"))
+        harness.viewModel.setComposerText("said before")
+        harness.viewModel.sendMessage()
+        settle()
+
+        sendOnItsWire(harness, "first")
+        harness.viewModel.retryFailedMessage("local-1")
+        settle()
+        val retry = allRows(harness).first { it.text == "said before" }
+        assertTrue(retry.canStopSend)
+        assertEquals(listOf("said before", "first"), posted(harness), "the retry waits for the wire")
+
+        harness.viewModel.cancelQueuedMessage(retry.id)
+        settle()
+
+        assertTrue(heard.isEmpty(), "not declared cancelled on the spot")
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value, "the hub hears of the cancel now, by local id")
+        val entry = harness.stopped().list(IX_SESSION).single()
+        assertEquals("local-1", entry.localId)
+        assertTrue(entry.again, "a message sent before: one more request of it may be on its way")
+        assertEquals(listOf("first"), allRows(harness).map { it.text })
+
+        harness.api.sendGate!!.complete(Unit)
+        pass(10_000)
+        assertEquals(listOf("said before", "first"), posted(harness), "the retry never went out")
+    }
+
+    @Test
+    fun `edit on a failed row the hub echoed, its retry waiting for the wire - the retry is stopped here, the row cancelled at the hub, then the text handed back`() = runTest {
+        val harness = wireHarness()
+        noticesOf(harness)
+        val own = buildOptimisticMessage("local-7", "said before", createdAt = 1)
+        harness.window().appendOptimistic(own.copy(wire = own.wire.copy(id = "srv-7", seq = 2), status = MessageStatus.Failed))
+        settle()
+        sendOnItsWire(harness, "first")
+        harness.viewModel.retryFailedMessage("local-7")
+        settle()
+        assertEquals(listOf("first"), posted(harness), "the retry waits for the wire")
+
+        harness.viewModel.editQueuedMessage("srv-7")
+        settle()
+
+        assertEquals(listOf("srv-7"), harness.api.cancelCalls.value, "cancelled at the hub, as ever")
+        assertEquals("said before", harness.viewModel.composer.value.text)
+        assertTrue(rowsOf(harness).none { it.localId == "local-7" })
+        assertEquals(listOf(AbortedSendWord.CANCELLED), harness.stopped().list(IX_SESSION).map { it.word }, "and it goes on watching")
+
+        harness.api.sendGate!!.complete(Unit)
+        pass(10_000)
+        assertEquals(listOf("first"), posted(harness), "the retry never went out: it would have sent the message twice")
+    }
+
+    @Test
+    fun `the composer is not locked while a request is in flight - and still is for a session that is not live`() = runTest {
+        val harness = wireHarness()
+        sendOnItsWire(harness, "first")
+        assertFalse(harness.viewModel.composer.value.isSending)
+        typeBehind(harness, "second")
+        assertEquals(listOf("first", "second"), allRows(harness).map { it.text })
+
+        val offline = InteractionHarness(this, detail(active = false))
+        offline.api.sendFailures += ApiError(409, code = "session_inactive")
+        offline.api.resumeResult = ResumeSessionResponse(sessionId = IX_SESSION)
+        offline.api.resumeGate = CompletableDeferred()
+        offline.viewModel.start()
+        offline.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        offline.viewModel.setComposerText("wake up")
+        offline.viewModel.sendMessage()
+        offline.api.resumeCalls.first { it.isNotEmpty() }
+        settle()
+        assertTrue(offline.viewModel.composer.value.isSending, "a session that is not live is resumed first: the composer waits")
+
+        offline.viewModel.setComposerText("me too")
+        offline.viewModel.sendMessage()
+        settle()
+        assertEquals(1, offline.api.sendCalls.value.size, "refused while the first is on its hands")
+
+        offline.api.resumeGate!!.complete(Unit)
+        settle()
+        assertFalse(offline.viewModel.composer.value.isSending)
+        assertEquals(2, offline.api.sendCalls.value.size, "the retry after the resume")
+    }
+
+    @Test
+    fun `the screen gone for good - the request out goes on, and what was typed behind goes out too`() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val harness = InteractionHarness(this, ownScope = scope)
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.start()
+        harness.window()
+        settle()
+        harness.viewModel.setComposerText("first")
+        harness.viewModel.sendMessage()
+        harness.viewModel.setComposerText("second")
+        harness.viewModel.sendMessage()
+        settle()
+        assertEquals(listOf("first"), posted(harness))
+
+        // Leaving for good: the screen's scope is torn down.
+        harness.viewModel.stop()
+        scope.cancel()
+        advanceUntilIdle()
+        assertEquals(listOf("first"), posted(harness))
+
+        harness.api.sendGate!!.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("first", "second"), posted(harness), "a request once out is not the screen's to interrupt; the one behind it follows")
+        assertTrue(rowsOf(harness).none { it.status == MessageStatus.Sending || it.status == MessageStatus.Failed })
+    }
+
+    @Test
+    fun `a request the hub turns away - it had been told of a cancel for that message - leaves no row`() = runTest {
+        val harness = wireHarness()
+        harness.api.turnedAway.value = setOf("local-1")
+        sendOnItsWire(harness, "first")
+        typeBehind(harness, "second")
+
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+
+        assertTrue(rowsOf(harness).none { it.localId == "local-1" }, "its row goes as it does for a cancel")
+        assertEquals(listOf("first", "second"), posted(harness), "and it holds nobody: the next went out at once")
     }
 }

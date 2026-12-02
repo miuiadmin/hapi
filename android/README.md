@@ -827,7 +827,8 @@ bubble itself, so it turns about its own centre:
   where they put it.
 
 A send still on its wire can be stopped from its row too — see "A send stopped
-on its wire" below.
+on its wire" below — and messages typed behind one still on its way wait here:
+see "Sends typed behind another".
 
 ### The line under a prompt
 
@@ -903,11 +904,58 @@ this device — ✕ is "Cancel sending" there (web `stopSend`, `cancelRow` and
   echoed tells the hub of the cancel as well — its request may have landed
   after all. A send stopped while its session was being resumed does not go
   out.
+- A message **typed behind another send** and not posted yet is this device's
+  alone: ✕ on its row drops it where it is — the row goes and "Cancelled" is
+  said at once — and ✎ hands its text back at once; the hub is asked nothing
+  and nothing is entered in the ledger, for nothing of the message ever left
+  this device. One of them sent before (a retry) is remembered as a stopped
+  send, as above: an earlier request of it may be on its way. See "Sends
+  typed behind another".
 
-Not as on the web yet: the composer is locked while a send is on its way — the
-web's is free in a live session, and posts the next message once the agent has
-taken the one before it; and these notices are bottom snackbars, not the web's
+Not as on the web yet: these notices are bottom snackbars, not the web's
 toasts.
+
+### Sends typed behind another
+
+In a live conversation the composer is never locked by a send on its way (web
+`isComposerLocked` in `useSendMessage.ts`; `ChatViewModel.sendMessage`), so
+the next message can be typed and sent at once. Every row goes up the moment
+its message is sent; one request is on the wire at a time, in the order typed
+(web `SendPipeline` and `pump`; `ChatViewModel.runTheWire`).
+
+- **Where the rows are.** The thread shows one message on its way at a time,
+  as ever; the ones typed behind it wait in the pending panel like any
+  waiting row — "Queued · waiting for the agent", their ✕ reading "Cancel
+  sending". The row in the thread says "Sending…" from the moment it is sent,
+  and still does once the hub has it: until the agent takes it, "sending" is
+  the honest word (web `getUserSendPhase`).
+- **When the next one goes.** A message typed behind another stays on this
+  device until the agent has taken the one before it — its row is marked
+  invoked, has failed or is gone — or two seconds have passed
+  (`SEND_ORDERING_GRACE_MS`; `holdTheQueueFor`): the CLI hands the agent
+  every prompt waiting in its queue as one turn, so two posted back to back
+  can reach the agent as a single prompt. One that did not reach the hub
+  holds nobody back, nor does one scheduled for later.
+- **Stopping one here.** ✕ drops it at once and ✎ hands its text back, with
+  the hub asked nothing (see "A send stopped on its wire"). A message
+  retried from its failed row takes the same road, and its place at the end
+  of the line (web `putSendBehindTheLine`): it was sent before, so its ✕ is
+  remembered for the reconciler.
+- **A conversation that is not live** still locks the composer while a send
+  is on its way: it is resumed first.
+- **The conversation left for good** with sends waiting: the request out is
+  not the screen's to interrupt, and what was typed behind goes out too, one
+  after the other.
+- **A request the hub turns away** — it had been told of a cancel for a
+  message of that id before the request arrived (`cancelledBeforeArrival`) —
+  leaves no row and holds nobody back.
+
+Not as on the web yet: after ten seconds without an answer the web turns the
+row to "Not sent" with its Retry while the request goes on
+(`SEND_WATCHDOG_MS`), and what was typed behind a send is kept in an outbox
+and sent again after a reload. Here the row says "Sending…" until the request
+is answered, and a message that never left this device is not kept across the
+app being killed.
 
 ### Stopping a session
 

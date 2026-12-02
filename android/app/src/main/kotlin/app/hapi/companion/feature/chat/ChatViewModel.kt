@@ -123,7 +123,11 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -304,7 +308,12 @@ data class ChatUiState(
 /** Composer bar state (M3a). */
 data class ComposerUiState(
     val text: String,
-    /** A send (or its inactive-session resume) is in flight — spinner on the send button. */
+    /**
+     * The composer has to wait before the next send (web `isComposerLocked`):
+     * a request is out for a session that is not live — it is resumed first.
+     * A live session never locks it: the next message can be typed straight
+     * away, and waits on this device until the one before it is taken.
+     */
     val isSending: Boolean,
     /** A turn is active: long-press send offers Steer; an empty draft shows Stop. */
     val canSteer: Boolean,
@@ -710,6 +719,8 @@ class ChatViewModel(
     private val abortedSends: AbortedSends? = null,
     /** Serialized UI event loop; JVM tests inject their UI dispatcher. */
     uiDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    /** What a send's request runs on; it outlives [scope] (tests inject their dispatcher). */
+    private val wireDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
     // executor. Share its lifetime, but serialize all history/lifecycle state
@@ -883,29 +894,86 @@ class ChatViewModel(
         .map { it.text }
         .stateIn(scope, SharingStarted.Eagerly, "")
 
-    private val sendInFlight = MutableStateFlow(false)
 
     /**
-     * A send this device has on its hands and has not finished (web
-     * `SendPipeline.inflight`): what ✎ and ✕ can still stop. One at a time.
+     * A send this device has on its hands (web `SendMessageInput`, and the
+     * pipeline's `inflight`): what ✎ and ✕ can still stop — on the wire, or
+     * typed behind another send and waiting here.
      */
-    private class SendAttempt(val localId: String, val repeated: Boolean) {
-        /** Its request is out: stopping it aborts the request. Before that, it only keeps it from going out. */
-        @Volatile var posting = false
-
+    private class SendAttempt(val localId: String, val request: SendMessageRequest, val createdAt: Long, val repeated: Boolean) {
         /** The user stopped it: it is not to go out, and what comes back of it is not its row's business. */
         @Volatile var stopped = false
-        lateinit var job: Job
+
+        /** Its request, while it is out; what ✕ and ✎ abort. */
+        @Volatile var call: Deferred<Boolean>? = null
+
+        /** Whether the hub took the message, once that is known: what [sendScratchlistEntryToQueue] waits for. */
+        val settled = CompletableDeferred<Boolean>()
     }
 
-    @Volatile
-    private var attempt: SendAttempt? = null
-
     /** What became of the send [stopSend] was asked to stop (web `stopSend`). */
-    private enum class Stopped { ABORTED, ABORTED_AGAIN }
+    private enum class Stopped {
+        /** Its request was on the wire. The row went at once; whether the hub was already holding it is settled afterwards. */
+        ABORTED,
 
-    /** Moved when the set of sends remembered as stopped changes: the rows are read again. */
-    private val stoppedTick: Flow<Long> = abortedSends?.ledger?.version ?: flowOf(0L)
+        /** The same, for a request sent again — a retry: an earlier request of the message may have reached the hub. */
+        ABORTED_AGAIN,
+
+        /** Typed behind another send and dropped before it was posted: nothing of it ever left this device. */
+        DROPPED,
+
+        /** The same, for a message sent before: an earlier request of it may be on its way to the hub. */
+        DROPPED_AGAIN,
+    }
+
+    /** The send whose request is on the wire, if any (web `pipeline.inflight`). */
+    private val wire = MutableStateFlow<SendAttempt?>(null)
+
+    /** Sends typed behind another, not posted yet, in the order typed (web `pipeline.queued`). */
+    private val typedBehind = kotlin.collections.ArrayDeque<SendAttempt>()
+
+    /** What was typed behind another send, for the wire to take in order. */
+    private val sendQueue = Channel<SendAttempt>(Channel.UNLIMITED)
+
+    /** Moved whenever which sends can be stopped from their rows may have changed. */
+    private val queueTick = MutableStateFlow(0L)
+
+    /** The chat is closed: what waits only for the agent to take the one before it goes now (web `releaseFront`). */
+    @Volatile private var frontReleased = false
+    private val frontTick = MutableStateFlow(0L)
+
+    /** Sends handed over and not yet in the queue: the composer of a session that is not live waits for them. */
+    @Volatile private var leaving = 0
+
+    /** A `/clear` or `/new` is out (not a message: it does not go through the queue). */
+    @Volatile private var shortcutOut = false
+
+    /**
+     * Requests out for this conversation. Not tied to the screen, which may
+     * close while one is out: the request goes on, and what comes of it is
+     * read when it does (web: the page's mutation outlives the page, and
+     * `keepalive`).
+     */
+    private val wireScope = CoroutineScope(SupervisorJob() + wireDispatcher)
+
+    /** The one that posts what the conversation has waiting, while there is any. */
+    private var pipeline: Job? = null
+
+    /** Moved when the sends remembered as stopped change, or when the queue does: the rows are read again. */
+    private val queueTicks: Flow<Long> = merge(abortedSends?.ledger?.version ?: flowOf(0L), queueTick)
+
+    /** The conversation has sends on its hands: a request out, or sends typed behind it (web `pipelineIsBusy`). */
+    private fun sendsOnTheirHands() = wire.value != null || shortcutOut || leaving > 0 || synchronized(typedBehind) { typedBehind.isNotEmpty() }
+
+    /** The composer has to wait before the next send (web `isComposerLocked`): a request is out for a session that is not live. A live session never locks it. */
+    private fun composerLocked() = sendsOnTheirHands() && currentSessionState().active != true
+
+    /** Whether the send of this local id is still this device's to stop: on the wire, or typed behind another and waiting here. */
+    private fun stoppable(localId: String?): Boolean {
+        if (localId == null) return false
+        wire.value?.let { if (it.localId == localId) return !it.stopped }
+        return synchronized(typedBehind) { typedBehind.any { it.localId == localId && !it.stopped } }
+    }
 
     private val mutableDraftsRestored = MutableStateFlow(false)
 
@@ -1157,7 +1225,7 @@ class ChatViewModel(
     /** Composer bar state (text is VM-owned so drafts and edit-prefill flow through it). */
     val composer: StateFlow<ComposerUiState> = combine(
         composerDraft,
-        sendInFlight,
+        wire,
         sessionStateFlow(),
         composerFocusRequest,
         scratchlistMode,
@@ -1167,7 +1235,7 @@ class ChatViewModel(
         @Suppress("UNCHECKED_CAST")
         ComposerUiState(
             text = (values[0] as ComposerDraft).text,
-            isSending = values[1] as Boolean,
+            isSending = (values[1] as SendAttempt?) != null && (values[2] as SessionLiveState?)?.active != true,
             canSteer = (values[2] as SessionLiveState?)?.let { it.thinking && it.active } == true,
             focusRequest = values[3] as Long,
             routesToScratchlist = scratchlistSendRouting(values[4] as Boolean, schedulePending = false),
@@ -1189,7 +1257,7 @@ class ChatViewModel(
     internal val waiting: StateFlow<WaitingModel> = windowStore
         .filterNotNull()
         .flatMapLatest { store ->
-            combine(store.state, queuedOpPending, sessionStateFlow(), parkedTick, stoppedTick) { window, opPending, session, _, _ ->
+            combine(store.state, queuedOpPending, sessionStateFlow(), parkedTick, queueTicks) { window, opPending, session, _, _ ->
                 buildWaiting(window, opPending, session)
             }
         }
@@ -1201,7 +1269,7 @@ class ChatViewModel(
      * out, so they offer no Retry and no Edit until it has — or the entry
      * expires.
      */
-    val sendAwaitingCancel: StateFlow<Set<String>> = stoppedTick
+    val sendAwaitingCancel: StateFlow<Set<String>> = queueTicks
         .map { awaitingCopies() }
         .stateIn(scope, SharingStarted.Eagerly, emptySet())
 
@@ -1239,7 +1307,7 @@ class ChatViewModel(
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun parkWhatTheAgentLeaves() {
         windowStore.filterNotNull().flatMapLatest { store ->
-            combine(store.state, queuedOpPending, sessionStateFlow(), stoppedTick) { window, opPending, session, _ ->
+            combine(store.state, queuedOpPending, sessionStateFlow(), queueTicks) { window, opPending, session, _ ->
                 Triple(window, opPending, session)
             }
         }.collect { (window, opPending, session) ->
@@ -1321,9 +1389,9 @@ class ChatViewModel(
 
     /** Plan availability updates independently of the transcript pipeline. */
     val codexPlanActions: StateFlow<CodexPlanActions> = combine(
-        sessionStore.sessionDetail(sessionId), codexPlanOperations, sendInFlight, configOpPending,
-    ) { detail, operations, sending, configuring ->
-        buildCodexPlanActions(detail, operations, sending || configuring)
+        sessionStore.sessionDetail(sessionId), codexPlanOperations, wire, configOpPending,
+    ) { detail, operations, sent, configuring ->
+        buildCodexPlanActions(detail, operations, sent != null || configuring)
     }.stateIn(scope, SharingStarted.Eagerly, CodexPlanActions())
 
     /** Session config sheet model. */
@@ -1497,6 +1565,7 @@ class ChatViewModel(
         val preservingHistory = everStarted && (!readerFollowsTail || windowStore.value?.state?.value?.requiresLatestReset == true)
         started = true
         everStarted = true
+        frontReleased = false
 
         // What is said of this session's stopped sends — and what was said of them while this chat
         // was closed — is said here (web: the toast of the open page).
@@ -1612,6 +1681,10 @@ class ChatViewModel(
         sseEngine.unsubscribe(subscriptionKey)
         sessionStore.releaseDetail(sessionId)
         scratchlist?.release(sessionId)
+        // What was typed behind a send waits no longer for the agent to take the one before it:
+        // nobody is here to see the order of it (web `releaseFront`). What is on its hands goes out.
+        frontReleased = true
+        frontTick.value += 1
         // The ledger of stopped sends goes on watching without this chat; its word is kept for it.
         stopSaying?.invoke()
         stopSaying = null
@@ -1991,14 +2064,22 @@ class ChatViewModel(
                 return false
             }
         }
-        val accepted = performSend(
-            text = text,
-            localId = localIdGenerator(),
+        // Through the queue like any send (web `handlePromoteToQueue`): its row goes up, and its
+        // request goes out when the wire is free and nothing is waited on.
+        val localId = localIdGenerator()
+        val next = SendAttempt(
+            localId = localId,
+            request = SendMessageRequest(
+                text = text,
+                localId = localId,
+                deliveryMode = "queue",
+                attachments = staged,
+            ),
             createdAt = now(),
-            deliveryMode = "queue",
-            attachments = staged,
-            isRetry = false,
+            repeated = false,
         )
+        dispatchSend(awaitWindowStore(), next)
+        val accepted = next.settled.await()
         if (accepted) scratchlistMode.value = false
         return accepted
     }
@@ -2262,7 +2343,7 @@ class ChatViewModel(
      * cleared with the draft once the send consumes it.
      */
     fun sendMessage(steer: Boolean = false) {
-        if (sendInFlight.value || importingShare.value) return
+        if (composerLocked() || importingShare.value) return
         if (attachments.hasUnsettled()) {
             _events.tryEmit(ChatEvent.Notice(ChatNotice.AttachmentsUploading))
             return
@@ -2297,11 +2378,23 @@ class ChatViewModel(
         // IS the restore — so clearing at dispatch loses nothing.
         setPendingSchedule(null)
         draftJob?.cancel()
-        sendInFlight.value = true
-        // Started lazily, so that the attempt is this device's to stop before its work begins.
-        val next = SendAttempt(localIdGenerator(), repeated = false)
-        attempt = next
-        next.job = scope.launch(start = CoroutineStart.LAZY) {
+        // A send leaves this device (web `dispatchSend`): its row goes up at once, and its POST as
+        // soon as it may go — behind another send if one is on its hands. The composer is free meanwhile.
+        val localId = localIdGenerator()
+        val next = SendAttempt(
+            localId = localId,
+            request = SendMessageRequest(
+                text = text,
+                localId = localId,
+                attachments = attachmentMetadata,
+                scheduledAt = scheduledAt,
+                deliveryMode = deliveryMode,
+            ),
+            createdAt = now(),
+            repeated = false,
+        )
+        leaving += 1
+        scope.launch {
             try {
                 drafts?.let { runCatching { it.clear(sessionId) } }
                 // Sent content is not a draft: consume the tray references
@@ -2313,7 +2406,7 @@ class ChatViewModel(
                 if (attachmentMetadata == null && scheduledAt == null &&
                     (text == "/clear" || text == "/new") &&
                     sessionStore.sessionDetail(sessionId).first()?.metadata?.capabilities?.concurrentClients == true) {
-                    sendInFlight.value = true
+                    shortcutOut = true
                     try {
                         val result = api.clearConversation(sessionId)
                         _events.tryEmit(ChatEvent.SessionSuperseded(result.sessionId))
@@ -2322,24 +2415,15 @@ class ChatViewModel(
                     } catch (error: Exception) {
                         replaceComposerTextRaw(text)
                         _events.tryEmit(ChatEvent.Notice(ChatNotice.ReopenFailed(error.message)))
-                    } finally { sendInFlight.value = false }
+                    } finally { shortcutOut = false }
                     return@launch
                 }
-                performSend(
-                    text = text,
-                    localId = next.localId,
-                    createdAt = now(),
-                    deliveryMode = deliveryMode,
-                    attachments = attachmentMetadata,
-                    scheduledAt = scheduledAt,
-                    isRetry = false,
-                )
+                dispatchSend(awaitWindowStore(), next)
             } finally {
-                sendInFlight.value = false
-                if (attempt === next) attempt = null
+                leaving -= 1
+                queueTick.value += 1
             }
         }
-        next.job.start()
     }
 
     /**
@@ -2353,39 +2437,42 @@ class ChatViewModel(
         else attachments.discardAllDetached()
     }
 
-    /** Tap-to-retry on a failed optimistic row: re-fires the send with the same localId. */
+    /**
+     * Tap-to-retry on a failed optimistic row: the send goes out again with
+     * the same localId, behind what is on its hands (web `retryMessage`).
+     */
     fun retryFailedMessage(localId: String) {
-        if (sendInFlight.value) return
+        // A send to a session that is not live is refused while one is on its hands; a live one queues.
+        if (composerLocked()) return
         // A copy kept for an edit, with the original's fate still unknown from the hub: not yet —
         // a retry would send the same prompt twice (web `sendIsAwaitingCancel`).
         if (isAwaitingCancel(localId)) return
         forgetSendFailure(localId)
         retried += localId
-        val next = SendAttempt(localId, repeated = true)
-        attempt = next
-        next.job = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                val store = awaitWindowStore()
-                val row = store.state.value.messages
-                    .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
-                    ?: return@launch
-                val payload = sendPayloadOf(row) ?: return@launch
-                performSend(
-                    text = payload.text,
+        scope.launch {
+            val store = awaitWindowStore()
+            val row = store.state.value.messages
+                .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
+                ?: return@launch
+            val payload = sendPayloadOf(row) ?: return@launch
+            dispatchSend(
+                store,
+                SendAttempt(
                     localId = localId,
-                    createdAt = row.createdAt,
-                    // A retry cannot prove the original turn is still live —
-                    // steer degrades to queue (web `getRetryDeliveryMode`).
-                    deliveryMode = "queue",
-                    attachments = payload.attachments,
-                    scheduledAt = row.wire.scheduledAt,
-                    isRetry = true,
-                )
-            } finally {
-                if (attempt === next) attempt = null
-            }
+                    request = SendMessageRequest(
+                        text = payload.text,
+                        localId = localId,
+                        // A retry cannot prove the original turn is still live —
+                        // steer degrades to queue (web `getRetryDeliveryMode`).
+                        deliveryMode = "queue",
+                        attachments = payload.attachments,
+                        scheduledAt = row.wire.scheduledAt,
+                    ),
+                    createdAt = now(),
+                    repeated = true,
+                ),
+            )
         }
-        next.job.start()
     }
 
     private val sendFailuresState = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -2435,7 +2522,7 @@ class ChatViewModel(
             return
         }
         if (row.localId != null && row.id == row.localId) {
-            ledger.mark(sessionId, localId, again = localId in retried || stopped == Stopped.ABORTED_AGAIN)
+            ledger.mark(sessionId, localId, again = localId in retried || stopped == Stopped.ABORTED_AGAIN || stopped == Stopped.DROPPED_AGAIN)
             tellTheHubOf(localId)
         }
     }
@@ -2503,77 +2590,187 @@ class ChatViewModel(
     }
 
     /**
-     * Optimistic send pipeline. Returns true when the hub accepted the send
-     * (directly or after an inactive-session resume) — the scratchlist
-     * promote-to-queue contract for deleting the entry.
+     * The sends of this conversation, posted one request at a time, in the
+     * order typed (web `SendPipeline`, `pump`, and what follows a send in
+     * `useSendMessage.ts`). Every row goes up the moment it is sent; the
+     * message typed behind another waits here until the agent has taken the
+     * one before it, or [SEND_ORDERING_GRACE_MS] has passed: the CLI hands
+     * the agent every prompt waiting in its queue as one turn, so two posted
+     * back to back can both be in that queue before the turn starts, and
+     * reach the agent as a single prompt.
      */
-    private suspend fun performSend(
-        text: String,
-        localId: String,
-        createdAt: Long,
-        deliveryMode: String,
-        attachments: List<AttachmentMetadata>? = null,
-        scheduledAt: Long? = null,
-        isRetry: Boolean,
-    ): Boolean {
-        // Wire constraint (SendMessageRequestSchema): scheduled sends exclude
-        // attachments (and steer). No Android surface can produce the combo
-        // today — this trips loudly if a scheduled-send UI ever forgets it.
-        check(scheduledAt == null || attachments.isNullOrEmpty()) {
-            "scheduled sends cannot carry attachments"
-        }
-        sendInFlight.value = true
-        val current = attempt?.takeIf { it.localId == localId }
+    private suspend fun runTheWire() {
         try {
-            // A fresh attempt (first send or retry) retires the send-failure
-            // reopen card; a repeat inactive failure re-raises it in
-            // [resumeAndRetry].
-            sendReopenFailure.value = false
-            val store = awaitWindowStore()
-            if (isRetry) {
-                store.updateStatus(localId, MessageStatus.Sending)
-            } else {
-                store.appendOptimistic(
-                    localId = localId,
-                    text = text,
-                    attachments = attachments,
-                    scheduledAt = scheduledAt,
-                    deliveryMode = deliveryMode,
-                    createdAt = createdAt,
-                )
-            }
-            val request = SendMessageRequest(
-                text = text,
-                localId = localId,
-                attachments = attachments,
-                scheduledAt = scheduledAt,
-                deliveryMode = deliveryMode,
-            )
-            return try {
-                // Its request is out: from here ✎ and ✕ stop it by aborting the request.
-                current?.posting = true
-                api.sendMessage(sessionId, request)
-                current?.posting = false
-                store.updateStatus(localId, successStatus())
-                // A copy kept for an edit, now sent under its own id: nothing is left to keep.
-                if (current?.repeated == true && abortedSends?.ledger?.keptOf(localId) != null) {
-                    abortedSends?.ledger?.letGoOfKept(sessionId, localId)
+            for (next in sendQueue) {
+                synchronized(typedBehind) {
+                    typedBehind.remove(next)
+                    if (!next.stopped) wire.value = next
                 }
-                true
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                current?.posting = false
-                if (error.isSessionInactive()) {
-                    resumeAndRetry(store, request, localId)
-                } else {
-                    failSend(store, localId, error)
-                    false
+                queueTick.value += 1
+                if (next.stopped) {
+                    // Dropped while it waited here: whoever waits on its answer is told it did not go.
+                    next.settled.complete(false)
+                    continue
                 }
+                val store = awaitWindowStore()
+                // A fresh attempt (first send or retry) retires the send-failure reopen card; a repeat
+                // inactive failure re-raises it in [resumeAndRetry].
+                sendReopenFailure.value = false
+                var taken = false
+                try {
+                    taken = post(store, next)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Exception) {
+                    // Nothing of a send is left to chance: what went wrong with it is its row's to say.
+                    failSend(store, next.localId, error)
+                } finally {
+                    wire.value = null
+                    queueTick.value += 1
+                    next.settled.complete(taken)
+                }
+                // What follows a send that reached the hub: the next one waits for the agent to take it.
+                // One that did not reach it, or was stopped here, holds nobody.
+                if (taken && !next.stopped && next.request.scheduledAt == null) holdTheQueueFor(store, next)
             }
         } finally {
-            current?.posting = false
-            sendInFlight.value = false
+            // The screen is gone for good, its scope with it. A request out was never the screen's:
+            // it goes on, and what was typed behind goes out too, each after the one before it
+            // (web: the page's mutation outlives the page, and the outbox sends the rest).
+            withContext(NonCancellable) { finishWhatIsLeft() }
+        }
+    }
+
+    /** A send leaves this device (web `dispatchSend`): its row goes up here and now, before anything is asked of the hub. */
+    private suspend fun dispatchSend(store: MessageWindowStore, next: SendAttempt) {
+        // Wire constraint (SendMessageRequestSchema): scheduled sends exclude attachments (and steer).
+        // No Android surface can produce the combo today — this trips loudly if a scheduled-send UI
+        // ever forgets it.
+        check(next.request.scheduledAt == null || next.request.attachments.isNullOrEmpty()) {
+            "scheduled sends cannot carry attachments"
+        }
+        forgetSendFailure(next.localId)
+        if (next.repeated) {
+            // A retry keeps the row it already has, and takes its place at the end of the line — where
+            // the thread shows it too (web `putSendBehindTheLine`): its time is the moment it is sent again.
+            val row = store.state.value.messages.firstOrNull { it.localId == next.localId }
+            if (row == null) store.updateStatus(next.localId, MessageStatus.Sending)
+            else store.appendOptimistic(row.copy(wire = row.wire.copy(createdAt = next.createdAt), status = MessageStatus.Sending))
+        } else {
+            store.appendOptimistic(
+                localId = next.localId,
+                text = next.request.text,
+                attachments = next.request.attachments,
+                scheduledAt = next.request.scheduledAt,
+                deliveryMode = next.request.deliveryMode ?: "queue",
+                createdAt = next.createdAt,
+            )
+        }
+        synchronized(typedBehind) { typedBehind.addLast(next) }
+        queueTick.value += 1
+        sendQueue.trySend(next)
+        if (pipeline?.isActive != true) pipeline = scope.launch { runTheWire() }
+    }
+
+    /**
+     * The send's request goes out. True once the hub has the message; false
+     * when it was stopped here or never reached the hub — its row then says
+     * "Not sent" with why, or is gone. With [leaving] there is no screen left
+     * to resume a session that is no longer live: the row says that instead.
+     */
+    private suspend fun post(store: MessageWindowStore, next: SendAttempt, leaving: Boolean = false): Boolean = withContext(NonCancellable) {
+        // Not this screen's to interrupt: once its request is out, what becomes of it is read and put on
+        // its row — the screen that sent it may close meanwhile. (✎ and ✕ stop it by other means: they
+        // abort the request itself.)
+        val localId = next.localId
+        try {
+            val taken = putOnTheWire(sessionId, next.request, next)
+            when {
+                // Stopped while its request was out: its row is gone and the ledger of stopped sends has it.
+                next.stopped -> false
+                // The hub took nothing in: it had been told of a cancel for a message of this id before
+                // this request arrived. The row goes as it does for a cancel, and nothing is left to carry.
+                !taken -> {
+                    store.removeMessage(localId)
+                    false
+                }
+                else -> {
+                    store.updateStatus(localId, successStatus())
+                    // A copy kept for an edit, now sent under its own id: nothing is left to keep.
+                    if (next.repeated && abortedSends?.ledger?.keptOf(localId) != null) {
+                        abortedSends?.ledger?.letGoOfKept(sessionId, localId)
+                    }
+                    true
+                }
+            }
+        } catch (cancellation: CancellationException) {
+            // The request was aborted — a stop; the pipeline itself is not cancelled in here.
+            false
+        } catch (error: Exception) {
+            if (next.stopped) false
+            else if (error.isSessionInactive() && !leaving) resumeAndRetry(store, next)
+            else {
+                failSend(store, localId, error)
+                false
+            }
+        }
+    }
+
+    /**
+     * One request, out for good once it has started (web `fetch(…, { keepalive: true })`):
+     * it is this screen's no longer than it takes, and ✎ and ✎ abort it while it is this device's to stop.
+     */
+    private suspend fun putOnTheWire(target: String, request: SendMessageRequest, next: SendAttempt): Boolean {
+        val call = wireScope.async { api.postMessage(target, request) }
+        next.call = call
+        // Stopped in the ticks between its request starting and its handle being noted.
+        if (next.stopped) call.cancel()
+        return try {
+            call.await()
+        } finally {
+            next.call = null
+        }
+    }
+
+    /**
+     * A message has reached the hub: the next one typed behind it now waits
+     * until the agent has taken this one (web `holdTheQueueFor`,
+     * `frontIsSettled`). The window says when that happens, and the timer
+     * says when to stop waiting; a chat that closes lets it go at once.
+     */
+    private suspend fun holdTheQueueFor(store: MessageWindowStore, next: SendAttempt) {
+        withTimeoutOrNull(SEND_ORDERING_GRACE_MS) {
+            combine(store.state, frontTick) { _, _ -> frontReleased || theAgentIsDoneWith(store, next) }.first { it }
+        }
+    }
+
+    /** Nothing more waits on the message: the agent took it, it can never be given, or it went without a trace. */
+    private fun theAgentIsDoneWith(store: MessageWindowStore, next: SendAttempt): Boolean {
+        if (next.stopped) return true
+        val row = store.state.value.messages.firstOrNull { it.localId == next.localId } ?: return true
+        return row.invokedAtOrNull != null || row.status == MessageStatus.Failed
+    }
+
+    /**
+     * The screen gone for good with sends still typed behind another: the request out is already
+     * answered for ([post] is not interrupted), and what waits goes out too, one after the other
+     * (web: what was typed behind is the outbox's to send with the page that comes after).
+     */
+    private suspend fun finishWhatIsLeft() {
+        val store = windowStore.value ?: return
+        // The wire may still be busy with the request out: it goes on in its own right, and is awaited.
+        wire.value?.let { out -> runCatching { out.settled.await() } }
+        while (true) {
+            val next = synchronized(typedBehind) { typedBehind.removeFirstOrNull() } ?: break
+            queueTick.value += 1
+            if (next.stopped || next.settled.isCompleted) continue
+            val taken = try {
+                post(store, next, leaving = true)
+            } catch (error: Exception) {
+                failSend(store, next.localId, error)
+                false
+            }
+            next.settled.complete(taken)
         }
     }
 
@@ -2590,11 +2787,13 @@ class ChatViewModel(
      */
     private suspend fun resumeAndRetry(
         store: MessageWindowStore,
-        request: SendMessageRequest,
-        localId: String,
+        next: SendAttempt,
     ): Boolean {
-        // The user stopped this send meanwhile: its row is gone, and nothing of it is kept as a failed one.
-        fun stoppedNow() = attempt?.takeIf { it.localId == localId }?.stopped == true
+        val request = next.request
+        val localId = next.localId
+
+        /** The user stopped this send meanwhile: its row is gone, and nothing of it is kept as a failed one. */
+        fun stoppedNow() = next.stopped
 
         // Web `resolveSessionId` refuses the resume before the POST when the
         // session can't come back (cursor store gone — #1084). Same surface
@@ -2611,6 +2810,7 @@ class ChatViewModel(
             _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
             return false
         }
+
         val targetSessionId = try {
             api.resumeSession(sessionId, currentDetail()?.permissionMode).sessionId
         } catch (cancellation: CancellationException) {
@@ -2642,23 +2842,20 @@ class ChatViewModel(
         sessionStore.updateDetailLocal(sessionId) { it.copy(active = true) }
         sessionStore.scheduleRefresh()
 
-        // Stopped by the user while the session was coming back: it does not go out. The session
-        // it was to go to is the hub's to say of, whatever became of the message.
-        val stopped = stoppedNow()
-        var accepted = false
+        var taken = false
         try {
-            if (!stopped) {
-                attempt?.takeIf { it.localId == localId }?.posting = true
-                api.sendMessage(targetSessionId, request)
-                attempt?.takeIf { it.localId == localId }?.posting = false
-                targetStore.updateStatus(localId, successStatus())
-                accepted = true
-            }
+            // Stopped by the user while the session was coming back: it does not go out. The session
+            // it was to go to is the hub's to say of, whatever became of the message.
+            if (!stoppedNow()) taken = putOnTheWire(targetSessionId, request, next)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            attempt?.takeIf { it.localId == localId }?.posting = false
             if (!stoppedNow()) failSend(targetStore, localId, error)
+        }
+        var accepted = false
+        if (taken && !next.stopped) {
+            targetStore.updateStatus(localId, successStatus())
+            accepted = true
         }
         if (targetSessionId != sessionId) {
             _events.tryEmit(ChatEvent.SessionSuperseded(targetSessionId))
@@ -2964,12 +3161,19 @@ class ChatViewModel(
         val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return
         val localId = row.localId ?: row.id
         val hasServerEcho = row.localId == null || row.id != row.localId
+        // An attempt of this message still on this device is stopped first, whatever the hub holds of it.
         val stopped = stopSend(localId)
         if (!hasServerEcho && stopped != null) {
-            // The hub has not echoed a row yet, so there is no row of it to cancel here. Its request
-            // was on this device: the hub may still be holding it, or about to — it is told at once,
-            // and not waited for. Whether the hub heard is the reconciler's to settle, and to say.
-            tellTheHubOf(localId)
+            when (stopped) {
+                // The hub has not echoed a row yet, so there is no row of it to cancel here. Its request
+                // was on this device — or is, for a message sent before: an earlier request of it may be
+                // on its way. The hub is told at once, and not waited for; whether it heard is the
+                // reconciler's to settle, and to say.
+                Stopped.ABORTED, Stopped.ABORTED_AGAIN, Stopped.DROPPED_AGAIN -> tellTheHubOf(localId)
+                // Typed behind another send and never posted: that is the whole of it, and nothing is
+                // asked of the hub.
+                Stopped.DROPPED -> notice(ChatNotice.SendCancelled)
+            }
             return
         }
         // The hub holds a row of this message, an earlier attempt's or this one's — or is about to:
@@ -2998,7 +3202,24 @@ class ChatViewModel(
      * the hub may still hold. Null when there was no such send to stop.
      */
     private suspend fun stopSend(localId: String): Stopped? {
-        val current = attempt?.takeIf { it.localId == localId && !it.stopped } ?: return null
+        // Typed behind another send and not posted yet (web `pipeline.queued`): nothing of it ever left
+        // this device, and there is nothing for the hub to say of it. The wire skips it when it comes to it.
+        val waitingHere = synchronized(typedBehind) {
+            typedBehind.firstOrNull { it.localId == localId && !it.stopped }?.also {
+                it.stopped = true
+                typedBehind.remove(it)
+            }
+        }
+        if (waitingHere != null) {
+            queueTick.value += 1
+            forgetSendFailure(localId)
+            awaitWindowStore().removeMessage(localId)
+            // Sent before — a retry: an earlier request of the message may be on its way to the hub, or
+            // already there and not yet a row. The cancel is remembered, and is the reconciler's to settle.
+            if (waitingHere.repeated) abortedSends?.ledger?.mark(sessionId, localId, again = true)
+            return if (waitingHere.repeated) Stopped.DROPPED_AGAIN else Stopped.DROPPED
+        }
+        val current = wire.value?.takeIf { it.localId == localId && !it.stopped } ?: return null
         current.stopped = true
         forgetSendFailure(localId)
         val store = awaitWindowStore()
@@ -3006,7 +3227,8 @@ class ChatViewModel(
         // already holding it is settled afterwards, and its echo cancelled if it turns up.
         store.removeMessage(localId)
         abortedSends?.ledger?.mark(sessionId, localId, again = current.repeated)
-        if (current.posting) current.job.cancel()
+        // Its request, if it is out; one that is about to be finds the send stopped, and does not go.
+        current.call?.cancel()
         return if (current.repeated) Stopped.ABORTED_AGAIN else Stopped.ABORTED
     }
 
@@ -3021,11 +3243,12 @@ class ChatViewModel(
         val ledger = abortedSends?.ledger ?: return
         when (stopped) {
             Stopped.ABORTED -> ledger.forget(sessionId, localId)
-            Stopped.ABORTED_AGAIN -> when (status) {
+            Stopped.ABORTED_AGAIN, Stopped.DROPPED_AGAIN -> when (status) {
                 "cancelled" -> ledger.noteWord(sessionId, localId, AbortedSendWord.CANCELLED)
                 "invoked" -> ledger.noteWord(sessionId, localId, AbortedSendWord.TAKEN)
             }
-            null -> Unit
+            // Never left this device, and sent once: nothing was asked of the hub, and nothing is remembered.
+            Stopped.DROPPED, null -> Unit
         }
     }
 
@@ -3131,12 +3354,20 @@ class ChatViewModel(
                 editSendOnItsWire(store, row, revisionAtEdit)
                 return@launch
             }
+            // A retry of this message may be waiting on this device behind another send: it is stopped
+            // first, as ✕ does — left waiting, it would go out once the hub's row is gone, and send the
+            // original again beside the text handed back here (web `handleEdit`).
+            val localId = row.localId ?: row.id
+            val stopped = stopSend(localId)
             val preview = queuedPreview(row)
             val editText = preview.text.ifEmpty { preview.attachmentNames.joinToString(", ") }
             val restoredSchedule = ScheduleSend.computeEditPendingSchedule(row.wire.scheduledAt, now())
             val composerAtEdit = composerDraft.value.text
-            when (cancelQueuedInternal(row, announce = false)) {
+            val status = cancelQueuedInternal(row, announce = false)
+            if (status != null) answeredFor(stopped, localId, status)
+            when (status) {
                 "cancelled" -> {
+                    abortedSends?.ledger?.letGoOfKept(sessionId, localId)
                     if (composerDraft.value.text == composerAtEdit) {
                         setComposerText(editText)
                     } else {
@@ -3167,10 +3398,10 @@ class ChatViewModel(
         }
     }
 
-    /** Web `canStopSend`: its request is still out from this device, and the hub has echoed no row of it. */
+    /** Web `canStopSend`: its request is still this device's to stop — out, or waiting behind another — and the hub has echoed no row of it. */
     private fun canStopSend(row: WindowMessage): Boolean =
         abortedSends != null && row.status == MessageStatus.Sending && !queuedOpPending.value &&
-            attempt?.let { it.localId == row.localId && !it.stopped } == true
+            row.localId != null && row.id == row.localId && stoppable(row.localId)
 
     /**
      * ✎ on a send still on its wire (web `handleEdit` where `canStopSend`).
@@ -3198,6 +3429,13 @@ class ChatViewModel(
         }
         val stopped = stopSend(localId) ?: return
         val preview = queuedPreview(row)
+        if (stopped == Stopped.DROPPED) {
+            // Typed behind another send and never posted: there is nothing to ask of the hub — the text
+            // goes back now (web `handBack`).
+            if (preview.text.isNotEmpty()) setComposerText(preview.text)
+            restoreEditSchedule(ScheduleSend.computeEditPendingSchedule(row.wire.scheduledAt, now()), revisionAtEdit)
+            return
+        }
         val copy = KeptSend(
             id = localIdGenerator(),
             text = preview.text,
@@ -3464,8 +3702,7 @@ class ChatViewModel(
             val hasServerEcho = row.localId == null || row.id != row.localId
             val canAct = hasServerEcho && !opPending
             // Its request is still this device's to stop, and the hub has echoed nothing of it (web `canStopSend`).
-            val canStopSend = !hasServerEcho && row.status == MessageStatus.Sending && !opPending &&
-                attempt?.let { it.localId == row.localId && !it.stopped } == true
+            val canStopSend = !hasServerEcho && row.status == MessageStatus.Sending && !opPending && stoppable(row.localId)
             val failed = row.status == MessageStatus.Failed
             val unsettled = row.status == MessageStatus.Indeterminate
             val canSteer = canAct && session.canSteer && row.wire.scheduledAt == null && !unsettled
@@ -3663,7 +3900,7 @@ class ChatViewModel(
     // Re-read live inputs for callbacks; a combined StateFlow can lag a UI tap.
     private fun currentCodexPlanActions() = buildCodexPlanActions(
         sessionStore.currentDetail(sessionId), codexPlanOperations.value,
-        sendInFlight.value || configOpPending.value,
+        wire.value != null || configOpPending.value,
     )
 
     fun implementCodexPlan(planId: String) {
@@ -4705,6 +4942,14 @@ class ChatViewModel(
     private companion object {
         /** Web-equivalent render batching for the pipeline (the "sample(100ms)"). */
         const val PIPELINE_INTERVAL_MS: Long = 100
+
+        /**
+         * How long a message typed behind another waits for the agent to take that other one before
+         * it is posted anyway (web `SEND_ORDERING_GRACE_MS`): it does not wait for ever — with the
+         * agent busy on an earlier turn the first may not be taken for minutes, and a message that
+         * exists only on this device is one closed screen from gone.
+         */
+        const val SEND_ORDERING_GRACE_MS: Long = 2_000
 
         /** How long an edit of a send on its wire waits for the hub's word before its copy is kept as not sent (web `EDIT_CONFIRM_WAIT_MS`). */
         const val EDIT_CONFIRM_WAIT_MS: Long = 8_000

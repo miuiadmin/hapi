@@ -1,6 +1,7 @@
 package app.hapi.data.send
 
 import app.hapi.data.store.apiFor
+import app.hapi.protocol.wire.SendMessageRequest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlinx.coroutines.test.runTest
@@ -67,6 +68,27 @@ class AbortedSendWireTest {
         val api = apiFor(server)
         try {
             assertEquals(emptyList(), api.getQueuedState("s1", listOf("l-1")).cancelledBeforeArrivalLocalIds)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `a send is read - the hub that took nothing in, having been told of a cancel, says so`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        // A request of a message the hub was already told to cancel: taken nothing in.
+        server.enqueue(MockResponse().setBody("""{"ok":true,"cancelledBeforeArrival":true}"""))
+        // A send the hub took.
+        server.enqueue(MockResponse().setBody("""{"ok":true,"actualSessionId":"s1","createdAt":9}"""))
+        val api = apiFor(server)
+        try {
+            assertEquals(false, api.postMessage("s1", SendMessageRequest(text = "stopped on the wire", localId = "local-1")))
+            assertEquals(true, api.postMessage("s1", SendMessageRequest(text = "taken", localId = "local-2")))
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/sessions/s1/messages", request.path)
+            assertEquals("""{"text":"stopped on the wire","localId":"local-1"}""", request.body.readUtf8())
         } finally {
             server.shutdown()
         }

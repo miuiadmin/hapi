@@ -438,6 +438,13 @@ class HapiApi internal constructor(
     override suspend fun deliverQueuedMessageNow(sessionId: String, messageId: String): DeliverQueuedMessageNowResponse =
         request("POST", url("api", "sessions", sessionId, "messages", messageId, "deliver-now").build(), EMPTY_JSON)
 
+    /** The send, read: the hub's `cancelledBeforeArrival` says it took nothing in (web `cancelledBeforeArrival`). */
+    override suspend fun postMessage(sessionId: String, message: SendMessageRequest): Boolean {
+        val answer: JsonElement = request("POST", url("api", "sessions", sessionId, "messages").build(), message.toJsonBody())
+        val turnedAway = (answer as? JsonObject)?.get("cancelledBeforeArrival") as? JsonPrimitive
+        return turnedAway?.content != "true"
+    }
+
     /** `POST /api/sessions/:id/messages/queued-state` — resync optimistic sends after reconnect. */
     override suspend fun getQueuedState(sessionId: String, localIds: List<String>): QueuedStateResponse =
         request(

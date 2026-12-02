@@ -45,6 +45,14 @@ interface AbortedSendApi {
      * that message still on its way is not taken in when it lands.
      */
     suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse
+
+    /**
+     * `POST /api/sessions/:id/messages`, read: false when the hub took
+     * nothing in — it had been told of a cancel for a message of that id
+     * before the request arrived (web `cancelledBeforeArrival`). An
+     * implementation that cannot tell sends the request and says true.
+     */
+    suspend fun postMessage(sessionId: String, message: SendMessageRequest): Boolean
 }
 
 /**
@@ -81,6 +89,12 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
     /** The page's own cancel; an implementation that cannot tell it from the user's sends the same request. */
     override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse =
         cancelMessage(sessionId, messageId)
+
+    /** The send, read; by default unread: the request goes and the hub is trusted to have taken it. */
+    override suspend fun postMessage(sessionId: String, message: SendMessageRequest): Boolean = run {
+        sendMessage(sessionId, message)
+        true
+    }
 
     /** Shared root creation; only the initiating client navigates. */
     suspend fun clearConversation(sessionId: String): ResumeSessionResponse

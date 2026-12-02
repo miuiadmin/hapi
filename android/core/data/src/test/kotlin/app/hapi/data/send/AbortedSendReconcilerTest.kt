@@ -480,6 +480,8 @@ private class FakeHub : AbortedSendApi, MessagesApi {
         )
     }
 
+    override suspend fun postMessage(sessionId: String, message: app.hapi.protocol.wire.SendMessageRequest): Boolean = true
+
     override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse {
         cancels += messageId
         cancelGate?.await()
