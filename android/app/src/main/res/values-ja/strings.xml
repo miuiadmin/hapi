@@ -467,7 +467,21 @@
     <string name="send_status_failed">送信失敗</string>
     <string name="send_action_retry">再試行</string>
     <string name="send_action_cancel_sending">送信をキャンセル</string>
+    <!-- What a failed row kept for an edit of a stopped send says while the hub has not answered for the original (web `queuedMessages.editAwaitingCancel`). -->
+    <string name="send_awaiting_cancel">未送信 — 元のメッセージのキャンセルが確認されるまで再送信できません</string>
     <string name="send_action_dismiss_failed">このメッセージを削除</string>
+    <!-- What is said of a send the user stopped while it was still on its wire, and of an edit of one (web `queuedMessages.cancel*`, `queuedMessages.edit*`). -->
+    <string name="chat_notice_send_cancelled">送信をキャンセルしました</string>
+    <string name="chat_notice_send_cancel_pending">サーバーにはまだこのメッセージが届いていません。キャンセルできたかどうか、後でもう一度確認します</string>
+    <string name="chat_notice_send_cancel_not_reached">キャンセルをサーバーに届けられませんでした。もう一度試します</string>
+    <string name="chat_notice_send_cancel_too_late">エージェントがすでにこのメッセージを取り込んだため、キャンセルできませんでした。</string>
+    <string name="chat_notice_send_cancel_failed">キャンセルできませんでした。メッセージは残っています</string>
+    <string name="chat_notice_send_cancel_unconfirmed">キャンセルを確認できませんでした。会話を確認してください</string>
+    <string name="chat_notice_send_edit_draft_kept">入力欄に下書きがあるため、このメッセージは元のまま残しました。</string>
+    <string name="chat_notice_send_edit_already_invoked">メッセージはすでに送信されているため編集できません</string>
+    <string name="chat_notice_send_edit_busy_not_restored">配信がまだ確定していないため、下書きを復元しませんでした（まだ送信中の可能性があります）</string>
+    <string name="chat_notice_send_edit_kept_as_unsent">入力欄に下書きがあるため、このメッセージは未送信のまま残しました。そこから編集できます。</string>
+    <string name="chat_notice_send_edit_not_reached_kept">サーバーに接続できず、キャンセルはまだ確認されていません。このメッセージは未送信として残しました。</string>
     <string name="stop_notice_stopping">停止しています</string>
     <string name="stop_notice_stopping_body">通常は1秒以内に止まります。5秒経っても止まらなければ、自動で強制停止します。</string>
     <string name="stop_notice_force">強制停止</string>

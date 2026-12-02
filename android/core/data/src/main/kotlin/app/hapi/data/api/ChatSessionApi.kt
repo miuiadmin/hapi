@@ -18,6 +18,7 @@ import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
 import app.hapi.protocol.wire.PiModelsResponse
 import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.QueuedStateResponse
 import app.hapi.protocol.wire.FileSearchResponse
 import app.hapi.protocol.wire.HubSettingsResponse
 import app.hapi.protocol.wire.ResumeSessionResponse
@@ -27,6 +28,24 @@ import app.hapi.protocol.wire.SlashCommandsResponse
 import app.hapi.protocol.wire.SkillsResponse
 import app.hapi.protocol.wire.SteerQueuedMessageResponse
 import app.hapi.protocol.wire.UploadFileResponse
+
+/**
+ * What settling a send the user stopped on the wire asks of the hub (web
+ * `useAbortedSendReconciler` and the row actions' `tellTheHubOf`).
+ */
+interface AbortedSendApi {
+    /** `POST /api/sessions/:id/messages/queued-state` — the hub's word on messages it may hold, by local id. */
+    suspend fun getQueuedState(sessionId: String, localIds: List<String>): QueuedStateResponse
+
+    /**
+     * `DELETE /api/sessions/:id/messages/:messageId?automatic=1` — the page's
+     * own cancel, by the row's id or its local id, and not the user's hand: the
+     * hub leaves by it a row whose delivery it cannot make out, for the user to
+     * resolve. A cancel that stood is remembered by the hub, so a request of
+     * that message still on its way is not taken in when it lands.
+     */
+    suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse
+}
 
 /**
  * Message-attachment upload seam (B-M3f). Split from [ChatSessionApi] so the
@@ -58,7 +77,11 @@ interface AttachmentUploadApi {
  * Extends [MessagesApi] so one fake covers the window store's transport too,
  * and [AttachmentUploadApi] for the composer attachment flow (B-M3f).
  */
-interface ChatSessionApi : MessagesApi, AttachmentUploadApi {
+interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
+    /** The page's own cancel; an implementation that cannot tell it from the user's sends the same request. */
+    override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse =
+        cancelMessage(sessionId, messageId)
+
     /** Shared root creation; only the initiating client navigates. */
     suspend fun clearConversation(sessionId: String): ResumeSessionResponse
 

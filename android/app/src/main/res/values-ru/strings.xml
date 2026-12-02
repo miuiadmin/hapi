@@ -602,7 +602,21 @@
     <string name="send_status_failed">Не отправлено</string>
     <string name="send_action_retry">Повторить</string>
     <string name="send_action_cancel_sending">Отменить отправку</string>
+    <!-- What a failed row kept for an edit of a stopped send says while the hub has not answered for the original (web `queuedMessages.editAwaitingCancel`). -->
+    <string name="send_awaiting_cancel">Не отправлено — можно отправить снова, только когда подтвердится отмена исходного</string>
     <string name="send_action_dismiss_failed">Удалить это сообщение</string>
+    <!-- What is said of a send the user stopped while it was still on its wire, and of an edit of one (web `queuedMessages.cancel*`, `queuedMessages.edit*`). -->
+    <string name="chat_notice_send_cancelled">Отправка отменена</string>
+    <string name="chat_notice_send_cancel_pending">Сервер ещё ничего не получил от этого сообщения; будет проверено ещё раз, отменено ли оно</string>
+    <string name="chat_notice_send_cancel_not_reached">Не удалось связаться с сервером для отмены — попытка будет повторена</string>
+    <string name="chat_notice_send_cancel_too_late">Агент уже принял это сообщение — отменить не удалось.</string>
+    <string name="chat_notice_send_cancel_failed">Не удалось отменить — сообщение на месте</string>
+    <string name="chat_notice_send_cancel_unconfirmed">Не удалось подтвердить отмену — проверите разговор</string>
+    <string name="chat_notice_send_edit_draft_kept">В поле ввода есть черновик, поэтому сообщение оставлено на месте.</string>
+    <string name="chat_notice_send_edit_already_invoked">Сообщение уже отправлено — его нельзя отредактировать</string>
+    <string name="chat_notice_send_edit_busy_not_restored">Доставка всё ещё не завершена — черновик не восстановлен (может ещё быть в пути)</string>
+    <string name="chat_notice_send_edit_kept_as_unsent">В поле ввода есть черновик, поэтому сообщение сохранено как неотправленное — его можно отредактировать там.</string>
+    <string name="chat_notice_send_edit_not_reached_kept">Не удалось связаться с сервером, отмена пока не подтверждена. Сообщение сохранено как неотправленное.</string>
     <string name="stop_notice_stopping">Останавливаем</string>
     <string name="stop_notice_stopping_body">Обычно останавливается за секунду. Если через 5 секунд не остановится — будет остановлен принудительно.</string>
     <string name="stop_notice_force">Остановить принудительно</string>

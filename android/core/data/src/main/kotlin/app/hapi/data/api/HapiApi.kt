@@ -420,6 +420,13 @@ class HapiApi internal constructor(
     override suspend fun cancelMessage(sessionId: String, messageId: String): CancelMessageResponse =
         request("DELETE", url("api", "sessions", sessionId, "messages", messageId).build())
 
+    /** The same, `?automatic=1`: the page's own and not the user's hand (see [ChatSessionApi]). */
+    override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse =
+        request(
+            "DELETE",
+            url("api", "sessions", sessionId, "messages", messageId).build().newBuilder().setQueryParameter("automatic", "1").build(),
+        )
+
     override suspend fun retryIndeterminateMessage(sessionId: String, messageId: String): RetryIndeterminateMessageResponse =
         request("POST", url("api", "sessions", sessionId, "messages", messageId, "retry").build(), EMPTY_JSON)
 

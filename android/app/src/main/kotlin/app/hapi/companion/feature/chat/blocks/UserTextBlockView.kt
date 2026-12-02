@@ -304,14 +304,18 @@ private fun FailedSendLine(block: UserTextBlock) {
         return
     }
     // Web `keepsItsFiles`: what it carries is in the request that failed, for a retry only.
-    val canEdit = block.attachments.isNullOrEmpty()
-    // Why it failed, after the word for it (web `getSendFailure`).
+    // Web `awaitingCancel`: a copy kept for an edit, of a message that may still go out, offers
+    // neither Retry nor Edit until the hub has said its cancel stands.
+    val awaitingCancel = localId in interactions.sendAwaitingCancel?.collectAsState()?.value.orEmpty()
+    val canEdit = block.attachments.isNullOrEmpty() && !awaitingCancel
+    // Why it failed, after the word for it (web `getSendFailure`) — or why it waits, as a kept copy does.
     val failures = interactions.sendFailures?.collectAsState()?.value.orEmpty()
+    val awaitingWords = stringResource(R.string.send_awaiting_cancel)
     UserSendLine(
         phase = SendPhase.Failed,
         surface = SendLineSurface.Bubble,
-        failure = failures[localId],
-        onRetry = { interactions.retryFailedMessage(localId) },
+        failure = if (awaitingCancel) awaitingWords else failures[localId],
+        onRetry = { interactions.retryFailedMessage(localId) }.takeIf { !awaitingCancel },
     ) {
         SendLineButton(
             stringResource(R.string.pending_action_edit), canEdit, { interactions.editFailedMessage(localId) },

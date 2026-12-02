@@ -305,6 +305,13 @@ data class QueuedStateResponse(
     val queuedLocalIds: List<String>,
     val invokedLocalMessages: List<InvokedLocalMessage>,
     val indeterminateLocalIds: List<String> = emptyList(),
+    /**
+     * Neither a row of the hub nor waiting anywhere: a cancel of it stood
+     * shortly before, and the hub will not take the message in should its
+     * request land after all (web `cancelledBeforeArrivalLocalIds`; sent only
+     * when there is one).
+     */
+    val cancelledBeforeArrivalLocalIds: List<String> = emptyList(),
 )
 
 @Serializable

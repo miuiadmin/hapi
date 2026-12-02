@@ -826,8 +826,8 @@ bubble itself, so it turns about its own centre:
   and the list stays put; a reader who takes the list while it settles is left
   where they put it.
 
-Not as on the web yet: a send still on its wire can be cancelled on the web;
-here ✎ and ✕ wait for the hub's echo.
+A send still on its wire can be stopped from its row too — see "A send stopped
+on its wire" below.
 
 ### The line under a prompt
 
@@ -853,7 +853,61 @@ A **send that failed** stays in the thread as a message with that line in red:
 "Not sent · *why*" (the view model keeps why, `sendFailures`), an underlined
 **Retry**, ✎ — its text back into an empty composer, unless it carries files —
 and ✕, which drops the row (`ChatViewModel.editFailedMessage` /
-`dropFailedMessage`).
+`dropFailedMessage`). One the hub echoed is cancelled there first — see "A
+send stopped on its wire".
+
+### A send stopped on its wire
+
+A message just sent is on its wire until the hub has echoed its row: until then
+there is no row of it at the hub to cancel, so ✎ and ✕ on its row stop it on
+this device — ✕ is "Cancel sending" there (web `stopSend`, `cancelRow` and
+`handleEdit` in `queuedMessageActions.tsx`, `lib/abortedSends.ts`,
+`useAbortedSendReconciler.ts`; `ChatViewModel.stopSend` and the ledger in
+`core/data/…/send/AbortedSends.kt`).
+
+- **✕** aborts the request and the row goes at once. The hub is told at once
+  too, by local id and as the page's own request
+  (`DELETE …/messages/<localId>?automatic=1`): the request may already have
+  landed, or be about to — and a hub that remembers the cancel does not take
+  the message in if it lands later.
+- **✎** does the same and asks the hub whether its cancel stands, by local id,
+  waiting up to 8 seconds. The text goes back to the composer on its word
+  `cancelled`, and only into an empty composer (a draft typed meanwhile is the
+  user's: the message "was kept as not sent"). `invoked` — the agent took it
+  first — puts its row back as sent; `busy` puts it back as one whose outcome
+  is unknown; no answer keeps the message as a failed row, "Not sent", to be
+  edited from there. Until the composer has the text the message needs a home:
+  it is kept with its entry in the ledger (web `keepStoppedSend`), under a new
+  id — the hub was told of a cancel for the old one — and is not retried or
+  edited again until the hub has said the cancel stands.
+- Stopping the request cannot recall what the hub may already hold, so the
+  cancel is remembered until the hub has answered for it. What turns up in the
+  conversation settles it — a row still waiting is cancelled for real, one
+  already taken reads as sent — and the hub is asked by local id after 1.5s,
+  then again after 4, 10, 30 and 60 seconds (the last wait repeats) until it
+  is settled or ten minutes have passed. Each way it went is said once:
+  "Cancelled"; "The server has nothing of this message yet; whether it was
+  cancelled is checked again"; "Could not reach the server to cancel — it is
+  tried again"; "The agent had already taken this message, so it could not be
+  cancelled."; "Could not cancel — the message is still there" (its row comes
+  back); "Could not confirm the message was cancelled — check the
+  conversation". A message sent again (a retry) stays watched after the hub's
+  answer for one row of it.
+- The ledger is one for the hub, lives as long as the app and is kept on disk
+  (`aborted-sends.json` under the hub's snapshot directory): leaving the chat
+  or closing the app does not leave a cancelled send unwatched, and a copy kept
+  for an edit comes back as its failed row. What is said while the chat is
+  closed is said when it opens.
+- ✎ on a failed row the hub echoed cancels it there first, or the text handed
+  back would send the message twice; dropping a failed row the hub never
+  echoed tells the hub of the cancel as well — its request may have landed
+  after all. A send stopped while its session was being resumed does not go
+  out.
+
+Not as on the web yet: the composer is locked while a send is on its way — the
+web's is free in a live session, and posts the next message once the agent has
+taken the one before it; and these notices are bottom snackbars, not the web's
+toasts.
 
 ### Stopping a session
 

@@ -599,7 +599,21 @@
     <string name="send_status_failed">Not sent</string>
     <string name="send_action_retry">Retry</string>
     <string name="send_action_cancel_sending">Cancel sending</string>
+    <!-- What a failed row kept for an edit of a stopped send says while the hub has not answered for the original (web `queuedMessages.editAwaitingCancel`). -->
+    <string name="send_awaiting_cancel">Not sent — waiting to hear whether the original was cancelled before it can be sent again</string>
     <string name="send_action_dismiss_failed">Remove this message</string>
+    <!-- What is said of a send the user stopped while it was still on its wire, and of an edit of one (web `queuedMessages.cancel*`, `queuedMessages.edit*`). -->
+    <string name="chat_notice_send_cancelled">Cancelled</string>
+    <string name="chat_notice_send_cancel_pending">The server has nothing of this message yet; whether it was cancelled is checked again</string>
+    <string name="chat_notice_send_cancel_not_reached">Could not reach the server to cancel — it is tried again</string>
+    <string name="chat_notice_send_cancel_too_late">The agent had already taken this message, so it could not be cancelled.</string>
+    <string name="chat_notice_send_cancel_failed">Could not cancel — the message is still there</string>
+    <string name="chat_notice_send_cancel_unconfirmed">Could not confirm the message was cancelled — check the conversation</string>
+    <string name="chat_notice_send_edit_draft_kept">The composer holds a draft, so this message was left in place.</string>
+    <string name="chat_notice_send_edit_already_invoked">Message already sent — it can\'t be edited</string>
+    <string name="chat_notice_send_edit_busy_not_restored">Delivery still unresolved — draft not restored (may still be in flight)</string>
+    <string name="chat_notice_send_edit_kept_as_unsent">The composer holds a draft, so this message was kept as not sent — edit it from there.</string>
+    <string name="chat_notice_send_edit_not_reached_kept">Could not reach the server, so the cancel is not confirmed yet. The message is kept as not sent.</string>
     <!-- The notice of a stop (web `stopNotice.*`), over the top of the conversation at each stage of the stop. -->
     <string name="stop_notice_stopping">Stopping</string>
     <string name="stop_notice_stopping_body">It usually stops within a second. If it has not stopped in 5 seconds, it is stopped for good.</string>

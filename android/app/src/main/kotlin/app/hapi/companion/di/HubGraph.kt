@@ -22,6 +22,8 @@ import app.hapi.data.sse.SyncTargets
 import app.hapi.data.sse.VisibilityReporter
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineStore
+import app.hapi.data.send.AbortedSendStore
+import app.hapi.data.send.AbortedSends
 import app.hapi.data.store.MessageWindowStores
 import app.hapi.data.store.ScratchlistStore
 import app.hapi.data.store.SessionStore
@@ -123,6 +125,18 @@ class HubGraph(
         snapshots = WindowSnapshots(File(snapshotDir, "windows")),
         historyRetentionLimit = app.hapi.protocol.window.OLDER_LOAD_WINDOW_SIZE,
     )
+
+    /**
+     * Sends the user stopped while their request was on the wire, and what
+     * settles them (web `lib/abortedSends` + `AbortedSendReconciler`): one
+     * for every chat of this hub, living as long as the app, and kept on
+     * disk — a cancel followed by closing the app still takes effect.
+     */
+    val abortedSends: AbortedSends = AbortedSends(
+        api = session.api,
+        store = AbortedSendStore.OnDisk(File(snapshotDir, "aborted-sends.json")),
+        scope = scope,
+    ).also { it.start() }
 
     private val mutableToasts = MutableSharedFlow<SyncEvent.Toast>(extraBufferCapacity = 16)
 
@@ -235,6 +249,7 @@ class HubGraph(
     override fun close() {
         networkMonitor.close()
         lastSeenStore.shutdown()
+        abortedSends.stop()
         scope.cancel()
         imageLoader.shutdown()
         session.close()

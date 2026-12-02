@@ -443,6 +443,7 @@ internal fun ChatScreen(
             dropFailedMessage = viewModel::dropFailedMessage,
             editFailedMessage = viewModel::editFailedMessage,
             sendFailures = viewModel.sendFailures,
+            sendAwaitingCancel = viewModel.sendAwaitingCancel,
         )
     }
 
@@ -1322,5 +1323,16 @@ internal fun chatNoticeText(context: Context, notice: ChatNotice): String = when
     is ChatNotice.ForkFailed -> notice.detail ?: context.getString(R.string.chat_notice_fork_failed)
     is ChatNotice.RewindFailed -> notice.detail ?: context.getString(R.string.chat_notice_rewind_failed)
     ChatNotice.RewindDiverged -> context.getString(R.string.chat_notice_rewind_diverged)
+    ChatNotice.SendCancelled -> context.getString(R.string.chat_notice_send_cancelled)
+    ChatNotice.SendCancelPending -> context.getString(R.string.chat_notice_send_cancel_pending)
+    ChatNotice.SendCancelNotReached -> context.getString(R.string.chat_notice_send_cancel_not_reached)
+    ChatNotice.SendCancelTooLate -> context.getString(R.string.chat_notice_send_cancel_too_late)
+    ChatNotice.SendCancelFailed -> context.getString(R.string.chat_notice_send_cancel_failed)
+    ChatNotice.SendCancelUnconfirmed -> context.getString(R.string.chat_notice_send_cancel_unconfirmed)
+    ChatNotice.SendEditDraftKept -> context.getString(R.string.chat_notice_send_edit_draft_kept)
+    ChatNotice.SendEditAlreadyInvoked -> context.getString(R.string.chat_notice_send_edit_already_invoked)
+    ChatNotice.SendEditBusyNotRestored -> context.getString(R.string.chat_notice_send_edit_busy_not_restored)
+    ChatNotice.SendEditKeptAsUnsent -> context.getString(R.string.chat_notice_send_edit_kept_as_unsent)
+    ChatNotice.SendEditNotReachedKept -> context.getString(R.string.chat_notice_send_edit_not_reached_kept)
     is ChatNotice.TranslateInputFailed -> notice.detail ?: context.getString(R.string.chat_notice_config_failed)
 }

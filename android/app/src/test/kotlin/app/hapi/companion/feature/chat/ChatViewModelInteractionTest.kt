@@ -16,6 +16,10 @@ import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.api.MessagesQuery
 import app.hapi.data.api.ScratchlistAttachmentFile
+import app.hapi.data.send.AbortedSendNotice
+import app.hapi.data.send.AbortedSendStore
+import app.hapi.data.send.AbortedSends
+import app.hapi.data.send.AbortedSendWord
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseRawEvent
 import app.hapi.data.sse.SseTransport
@@ -34,6 +38,7 @@ import app.hapi.data.store.SessionScratchlist
 import app.hapi.data.store.StoreSyncTargets
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.window.MessageStatus
+import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.AgentStateRequest
 import app.hapi.protocol.wire.ApprovePermissionRequest
@@ -96,6 +101,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -243,13 +249,44 @@ private class RecordingChatApi : ChatSessionApi {
             ),
         )
 
-    override suspend fun getQueuedState(sessionId: String, localIds: List<String>): QueuedStateResponse =
-        QueuedStateResponse(queuedLocalIds = localIds, invokedLocalMessages = emptyList())
+    /** The hub's word on messages it may hold, by local id; the default is that it holds them all, waiting. */
+    var queuedState: ((List<String>) -> QueuedStateResponse)? = null
+    var queuedStateFailure: Exception? = null
+    val queuedStateAsks = MutableStateFlow<List<List<String>>>(emptyList())
+
+    override suspend fun getQueuedState(sessionId: String, localIds: List<String>): QueuedStateResponse {
+        queuedStateAsks.value = queuedStateAsks.value + listOf(localIds)
+        queuedStateFailure?.let { throw it }
+        return queuedState?.invoke(localIds) ?: QueuedStateResponse(queuedLocalIds = localIds, invokedLocalMessages = emptyList())
+    }
+
+    /** The page's own cancels (`?automatic=1`), each by the id it was for, held while [pageCancelGate] is set. */
+    val pageCancels = MutableStateFlow<List<String>>(emptyList())
+    var pageCancelGate: CompletableDeferred<Unit>? = null
+    var pageCancelFailure: Exception? = null
+    var pageCancelResult: CancelMessageResponse = CancelMessageResponse(status = "cancelled")
+
+    override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse {
+        pageCancels.value = pageCancels.value + messageId
+        pageCancelGate?.await()
+        pageCancelFailure?.let { throw it }
+        return pageCancelResult
+    }
 
     override suspend fun getMessageContext(sessionId: String, messageId: String): MessageContextResponse? = null
 
+    /** When set, a send parks here — on its wire — until it is completed; a send stopped there is recorded by local id. */
+    var sendGate: CompletableDeferred<Unit>? = null
+    val sendsStopped = MutableStateFlow<List<String>>(emptyList())
+
     override suspend fun sendMessage(sessionId: String, message: SendMessageRequest) {
         sendCalls.value = sendCalls.value + (sessionId to message)
+        try {
+            sendGate?.await()
+        } catch (stopped: CancellationException) {
+            sendsStopped.value = sendsStopped.value + (message.localId ?: "?")
+            throw stopped
+        }
         sendFailures.removeFirstOrNull()?.let { throw it }
     }
 
@@ -319,8 +356,12 @@ private class RecordingChatApi : ChatSessionApi {
         planFailures.removeFirstOrNull()?.let { throw it }
     }
 
+    /** When set, a resume parks here until completed (a send stopped while its session comes back). */
+    var resumeGate: CompletableDeferred<Unit>? = null
+
     override suspend fun resumeSession(sessionId: String, permissionMode: String?): ResumeSessionResponse {
         resumeCalls.value = resumeCalls.value + (sessionId to permissionMode)
+        resumeGate?.await()
         return resumeResult ?: throw RuntimeException("resume not scripted")
     }
 
@@ -613,6 +654,9 @@ private class InteractionHarness(
     pickPreparer: ScratchlistPromoter.PickPreparer? = null,
     /** The wall clock the model reads; a test that parks a row moves it. */
     clock: () -> Long = { 1_000L },
+    /** With the ledger of sends stopped on their wire (web `lib/abortedSends`), or that very one. */
+    withStoppedSends: Boolean = false,
+    stoppedSends: AbortedSends? = null,
 ) {
     val api = RecordingChatApi()
     val scope = testScope.backgroundScope
@@ -628,6 +672,10 @@ private class InteractionHarness(
         tokenProvider = { "jwt" },
         scope = scope,
     )
+    /** Watched stopped sends: the hub is asked after a second, and again after two and five. */
+    val stopped = stoppedSends ?: if (withStoppedSends) AbortedSends(
+        api = api, store = AbortedSendStore.InMemory(), scope = scope, probeDelayMs = 1_000, probeAgainMs = listOf(2_000, 5_000),
+    ).also { it.start() } else null
     var localIdCounter = 0
     val viewModel = ChatViewModel(
         sessionId = IX_SESSION,
@@ -649,6 +697,7 @@ private class InteractionHarness(
         draftSaveDebounceMs = 10,
         now = clock,
         localIdGenerator = { "local-${++localIdCounter}" },
+        abortedSends = stopped,
     )
 
     suspend fun window() = messageWindows.open(IX_SESSION)
@@ -3927,5 +3976,484 @@ class ChatViewModelInteractionTest {
         assertTrue(scratch.created.isEmpty(), "the entry is never written on a failed migration")
         assertEquals("do not lose me", vm.composer.value.text)
         vm.attachments.items.first { chips -> chips.size == 1 && chips[0].status == ComposerAttachmentStatus.Ready }
+    }
+
+    // ------------------------------------------- a send stopped on its wire --
+    // The web's `PendingUserMessages.test.tsx` and `UserMessage.failed.test.tsx`, where a send's
+    // request is still out from this device.
+
+    /** A conversation whose stopped sends are watched, started, with nothing said yet. */
+    private suspend fun TestScope.wireHarness(): InteractionHarness {
+        val harness = InteractionHarness(this, withStoppedSends = true)
+        harness.viewModel.start()
+        harness.window()
+        settle()
+        return harness
+    }
+
+    /** Sends [text] and holds its request on the wire; the row the conversation shows for it. */
+    private suspend fun TestScope.sendOnItsWire(harness: InteractionHarness, text: String = "stop this one"): QueuedRowUi {
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.setComposerText(text)
+        harness.viewModel.sendMessage()
+        val row = harness.viewModel.waiting.first { it.inThread != null || it.inPanel.isNotEmpty() }
+            .let { listOfNotNull(it.inThread?.row) + it.inPanel }.first()
+        settle()
+        return row
+    }
+
+    /** What the chat is told from now on. */
+    private fun TestScope.noticesOf(harness: InteractionHarness): List<ChatNotice> {
+        val heard = ArrayList<ChatNotice>()
+        backgroundScope.launch {
+            harness.viewModel.events.collect { (it as? ChatEvent.Notice)?.let { heard += it.notice } }
+        }
+        return heard
+    }
+
+    private fun InteractionHarness.stopped() = stopped!!.ledger
+
+    private suspend fun rowsOf(harness: InteractionHarness) = harness.window().state.value.messages
+
+    @Test
+    fun `while its request is on the wire a send offers edit and cancel, and stops being this device's to stop once the hub has it`() = runTest {
+        val harness = wireHarness()
+        val row = sendOnItsWire(harness)
+
+        assertTrue(row.canStopSend)
+        assertFalse(row.canAct, "the hub has echoed nothing of it yet")
+        assertTrue(row.sending)
+
+        // The hub took the request; nothing of it is left on this device to stop.
+        harness.api.sendGate!!.complete(Unit)
+        harness.viewModel.composer.first { !it.isSending }
+        settle()
+        val after = harness.viewModel.waiting.value.let { listOfNotNull(it.inThread?.row) + it.inPanel }.first()
+        assertFalse(after.canStopSend)
+        assertTrue(harness.api.sendsStopped.value.isEmpty())
+        assertTrue(harness.api.pageCancels.value.isEmpty())
+    }
+
+    @Test
+    fun `x stops on the device a send whose request is still on the wire, and tells the hub at once, by local id`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        val row = sendOnItsWire(harness)
+
+        harness.viewModel.cancelQueuedMessage(row.id)
+        settle()
+
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value, "its request is aborted here")
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value, "the hub hears of the cancel now, as the page's own request")
+        assertTrue(harness.api.cancelCalls.value.isEmpty(), "not waited for, and not the user's own request")
+        assertTrue(harness.stopped().isAborted(IX_SESSION, "local-1"), "remembered until the hub has answered for it")
+        assertTrue(rowsOf(harness).isEmpty(), "the row goes at once")
+        assertTrue(heard.isEmpty(), "nothing is said here: whether the hub heard is the reconciler's to settle, and to say")
+    }
+
+    @Test
+    fun `and how the cancel went is said once the hub has answered for it`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        val row = sendOnItsWire(harness)
+        harness.api.queuedState = { ids -> QueuedStateResponse(queuedLocalIds = emptyList(), invokedLocalMessages = emptyList(), cancelledBeforeArrivalLocalIds = ids) }
+
+        harness.viewModel.cancelQueuedMessage(row.id)
+        settle()
+        assertTrue(heard.isEmpty())
+        assertTrue(harness.api.queuedStateAsks.value.isEmpty(), "asked after a pause, not at once")
+
+        pass(1_000)
+
+        assertEquals(listOf(ChatNotice.SendCancelled), heard)
+        assertFalse(harness.stopped().isAborted(IX_SESSION, "local-1"))
+        val asks = harness.api.queuedStateAsks.value.size
+        pass(30_000)
+        assertEquals(asks, harness.api.queuedStateAsks.value.size, "nothing left to ask about")
+    }
+
+    @Test
+    fun `tells the hub of a cancel on the wire even when the hub cannot answer, and says nothing of it`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        harness.api.pageCancelFailure = IllegalStateException("down")
+        val row = sendOnItsWire(harness)
+
+        harness.viewModel.cancelQueuedMessage(row.id)
+        settle()
+
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value)
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value)
+        assertTrue(heard.isEmpty())
+        assertTrue(harness.stopped().isAborted(IX_SESSION, "local-1"))
+    }
+
+    @Test
+    fun `asks the hub when the request settled in the breath between the tap and the stop`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        // The device's own copy of a row whose request is settled and gone from this device's hands.
+        harness.window().appendOptimistic(buildOptimisticMessage("local-9", "just landed", createdAt = 1))
+        settle()
+
+        harness.viewModel.cancelQueuedMessage("local-9")
+        settle()
+
+        assertEquals(listOf("local-9"), harness.api.cancelCalls.value, "the user's own cancel, by local id: the hub knows a row by it too")
+        assertEquals(listOf(ChatNotice.SendCancelled), heard)
+        assertTrue(rowsOf(harness).isEmpty())
+        assertTrue(harness.stopped().abortedOf(IX_SESSION).isEmpty())
+    }
+
+    @Test
+    fun `a send the hub already has, its request still out here, is cancelled on the hub - the request stopped here first`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        val row = sendOnItsWire(harness)
+        // The hub's echo lands while the request is still out.
+        val own = rowsOf(harness).single()
+        harness.window().ingestSseMessages(listOf(own.copy(wire = own.wire.copy(id = "srv-1", seq = 3))))
+        settle()
+
+        harness.viewModel.cancelQueuedMessage("srv-1")
+        settle()
+
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value)
+        assertEquals(listOf("srv-1"), harness.api.cancelCalls.value)
+        assertEquals(listOf(ChatNotice.SendCancelled), heard)
+        assertTrue(rowsOf(harness).isEmpty())
+        assertFalse(harness.stopped().isAborted(IX_SESSION, "local-1"), "over, for a request sent once")
+    }
+
+    @Test
+    fun `edit stops a send that is on the wire, and takes the text back once the hub has answered for the cancel`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        harness.api.pageCancelGate = CompletableDeferred()
+        val row = sendOnItsWire(harness, "said too soon")
+
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value)
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value, "asked of the hub at once, as the page's own request")
+        assertEquals("", harness.viewModel.composer.value.text, "not before the hub's word")
+        assertTrue(rowsOf(harness).isEmpty())
+        assertEquals("said too soon", harness.stopped().keptCopiesOf(IX_SESSION, "local-1").single().text, "meanwhile the message is carried")
+
+        harness.api.pageCancelGate!!.complete(Unit)
+        settle()
+
+        assertEquals("said too soon", harness.viewModel.composer.value.text)
+        assertTrue(harness.stopped().keptCopiesOf(IX_SESSION, "local-1").isEmpty(), "nothing left to carry")
+        assertTrue(heard.isEmpty())
+    }
+
+    @Test
+    fun `the text goes back only into an empty composer - a draft there is the user's, and the message is left on its way`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        val row = sendOnItsWire(harness)
+        harness.viewModel.setComposerText("the next message")
+
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+
+        assertEquals(listOf(ChatNotice.SendEditDraftKept), heard)
+        assertTrue(harness.api.sendsStopped.value.isEmpty())
+        assertTrue(harness.api.pageCancels.value.isEmpty())
+        assertEquals("the next message", harness.viewModel.composer.value.text)
+        assertEquals("local-1", harness.viewModel.waiting.value.inThread?.row?.id)
+    }
+
+    @Test
+    fun `nor when the hub does not answer - the message is kept as not sent, and is not to be sent again meanwhile`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        harness.api.pageCancelFailure = IllegalStateException("offline")
+        val row = sendOnItsWire(harness, "said too soon")
+
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+
+        assertEquals(listOf(ChatNotice.SendEditNotReachedKept), heard)
+        assertEquals("", harness.viewModel.composer.value.text, "the original request may still reach the agent")
+        val copy = harness.stopped().failedCopiesOf(IX_SESSION).single()
+        assertEquals("said too soon", copy.text)
+        val keptRow = rowsOf(harness).single()
+        assertEquals(copy.id, keptRow.id, "in the thread as a failed row, to be edited from there")
+        assertEquals(MessageStatus.Failed, keptRow.status)
+        assertTrue(harness.stopped().isAborted(IX_SESSION, "local-1"), "the abort is remembered: the reconciler has the send")
+        assertEquals(setOf(copy.id), harness.viewModel.sendAwaitingCancel.value)
+    }
+
+    @Test
+    fun `nor when the hub could not cancel it - the row is put back as one whose outcome is unknown, the user's to resolve`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        harness.api.pageCancelResult = CancelMessageResponse("busy", localId = "local-1")
+        val row = sendOnItsWire(harness, "said too soon")
+
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+
+        assertEquals(ChatNotice.SendEditBusyNotRestored, heard.first())
+        assertEquals("", harness.viewModel.composer.value.text)
+        assertEquals("local-1", rowsOf(harness).single().localId)
+        assertEquals(MessageStatus.Indeterminate, rowsOf(harness).single().status)
+        assertTrue(harness.stopped().keptCopiesOf(IX_SESSION, "local-1").isEmpty())
+    }
+
+    @Test
+    fun `says so when the agent took it before its edit could stop it - a sent message, and not to be edited`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        val taken = buildOptimisticMessage("local-1", "said too soon", createdAt = 1).withInvokedAt(77).wire.let { it.copy(id = "srv-1", seq = 3) }
+        harness.api.pageCancelResult = CancelMessageResponse("invoked", message = taken)
+        val row = sendOnItsWire(harness, "said too soon")
+
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+
+        // Then, as for any stopped send found taken, the ledger says so too (web `useAbortedSendReconciler`).
+        assertEquals(ChatNotice.SendEditAlreadyInvoked, heard.first())
+        assertEquals(ChatNotice.SendCancelTooLate, heard.last())
+        assertEquals("", harness.viewModel.composer.value.text)
+        assertEquals("srv-1", rowsOf(harness).single().id)
+        assertEquals(MessageStatus.Sent, rowsOf(harness).single().status)
+        assertTrue(harness.stopped().keptCopiesOf(IX_SESSION, "local-1").isEmpty())
+    }
+
+    @Test
+    fun `a draft typed while the hub was asked keeps the copy as a failed row`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        harness.api.pageCancelGate = CompletableDeferred()
+        val row = sendOnItsWire(harness, "said too soon")
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+        harness.viewModel.setComposerText("typed meanwhile")
+
+        harness.api.pageCancelGate!!.complete(Unit)
+        settle()
+
+        assertEquals(listOf(ChatNotice.SendEditKeptAsUnsent), heard)
+        assertEquals("typed meanwhile", harness.viewModel.composer.value.text)
+        val copy = harness.stopped().failedCopiesOf(IX_SESSION).single()
+        assertEquals("said too soon", copy.text)
+        assertTrue(rowsOf(harness).any { it.id == copy.id && it.status == MessageStatus.Failed })
+        assertEquals(AbortedSendWord.ACCEPTED, harness.stopped().list(IX_SESSION).single().word)
+    }
+
+    @Test
+    fun `a copy kept as a failed row offers no retry and no edit until the hub says the cancel stands, and both once it has`() = runTest {
+        val harness = wireHarness()
+        noticesOf(harness)
+        harness.api.pageCancelFailure = IllegalStateException("offline")
+        val row = sendOnItsWire(harness, "said too soon")
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+        val copy = harness.stopped().failedCopiesOf(IX_SESSION).single()
+
+        harness.viewModel.retryFailedMessage(copy.id)
+        settle()
+        assertEquals(1, harness.api.sendCalls.value.size, "not sent again meanwhile: the same prompt would go out twice")
+        harness.viewModel.editFailedMessage(copy.id)
+        settle()
+        assertEquals("", harness.viewModel.composer.value.text, "not edited from there either")
+        assertTrue(rowsOf(harness).any { it.id == copy.id })
+
+        // The hub is asked again, and now answers.
+        harness.api.pageCancelFailure = null
+        pass(1_000)
+        assertTrue(harness.viewModel.sendAwaitingCancel.value.isEmpty())
+
+        harness.api.sendGate = null
+        harness.viewModel.retryFailedMessage(copy.id)
+        settle()
+        assertEquals(2, harness.api.sendCalls.value.size)
+        assertEquals(copy.id, harness.api.sendCalls.value.last().second.localId, "under its own id: a retry under the old one would be turned away")
+        assertTrue(rowsOf(harness).none { it.id == copy.id && it.status == MessageStatus.Failed })
+    }
+
+    @Test
+    fun `x on a failed row tells the hub at once and remembers the cancel - the request may have landed after all`() = runTest {
+        val harness = wireHarness()
+        harness.api.sendFailures.addLast(RuntimeException("boom"))
+        harness.viewModel.setComposerText("never left")
+        harness.viewModel.sendMessage()
+        settle()
+        assertEquals(MessageStatus.Failed, rowsOf(harness).single().status)
+
+        harness.viewModel.dropFailedMessage("local-1")
+        settle()
+
+        assertTrue(rowsOf(harness).isEmpty())
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value)
+        assertTrue(harness.stopped().isAborted(IX_SESSION, "local-1"))
+    }
+
+    @Test
+    fun `leaving the chat while the hub is asked keeps the copy as its failed row, and it is there when the chat opens again`() = runTest {
+        val harness = wireHarness()
+        harness.api.pageCancelGate = CompletableDeferred()
+        val row = sendOnItsWire(harness, "said too soon")
+        harness.viewModel.editQueuedMessage(row.id)
+        settle()
+
+        harness.viewModel.stop()
+        harness.api.pageCancelGate!!.complete(Unit)
+        settle()
+
+        val copy = harness.stopped().failedCopiesOf(IX_SESSION).single()
+        assertEquals("said too soon", copy.text)
+        assertEquals("", harness.viewModel.composer.value.text, "nobody is left to hand the text to")
+
+        val again = InteractionHarness(this, stoppedSends = harness.stopped)
+        noticesOf(again)
+        again.viewModel.start()
+        val window = again.window()
+        settle()
+
+        assertEquals(listOf(copy.id), window.state.value.messages.map { it.id })
+        assertEquals(MessageStatus.Failed, window.state.value.messages.single().status)
+    }
+
+    @Test
+    fun `what was said of a stopped send while its chat was closed is said when the chat opens`() = runTest {
+        val harness = wireHarness()
+        val row = sendOnItsWire(harness)
+        harness.viewModel.cancelQueuedMessage(row.id)
+        settle()
+        harness.viewModel.stop()
+
+        // The ledger goes on watching without the chat; the hub answers for the row it holds.
+        pass(1_000)
+        assertTrue(harness.api.pageCancels.value.size >= 1)
+
+        val again = InteractionHarness(this, stoppedSends = harness.stopped)
+        val heard = noticesOf(again)
+        again.viewModel.start()
+        settle()
+
+        assertEquals(listOf(ChatNotice.SendCancelled), heard)
+        assertTrue(again.viewModel.waiting.value.inThread == null)
+    }
+
+    @Test
+    fun `a retry stopped on its wire stays watched after the hub's answer for its row`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        harness.api.sendFailures.addLast(RuntimeException("boom"))
+        harness.viewModel.setComposerText("said twice")
+        harness.viewModel.sendMessage()
+        settle()
+        assertEquals(MessageStatus.Failed, rowsOf(harness).single().status)
+
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.retryFailedMessage("local-1")
+        val sending = harness.viewModel.waiting.first { it.inThread?.row?.canStopSend == true || it.inPanel.any { it.canStopSend } }
+            .let { listOfNotNull(it.inThread?.row) + it.inPanel }.first { it.canStopSend }
+        settle()
+        assertTrue(sending.canStopSend)
+        harness.viewModel.cancelQueuedMessage(sending.id)
+        settle()
+
+        assertEquals(2, harness.api.sendCalls.value.size)
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value)
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value)
+        assertTrue(harness.stopped().list(IX_SESSION).single().again, "a message sent before: one more request of it may be on its way")
+
+        pass(1_000)
+
+        assertEquals(listOf(ChatNotice.SendCancelled), heard)
+        val entry = harness.stopped().list(IX_SESSION).single()
+        assertEquals(AbortedSendWord.CANCELLED, entry.word)
+        assertTrue(harness.stopped().isAborted(IX_SESSION, "local-1"), "the hub's answer for one row of it is not the end")
+    }
+
+    /** A failed row the hub echoed after all: `server-failed` for the local id `local-5`. */
+    private suspend fun TestScope.echoedFailedRow(harness: InteractionHarness) {
+        val own = buildOptimisticMessage("local-5", "did not get through", createdAt = 1)
+        harness.window().appendOptimistic(own.copy(wire = own.wire.copy(id = "server-failed", seq = 2), status = MessageStatus.Failed))
+        settle()
+    }
+
+    @Test
+    fun `edit on a failed row the hub echoed cancels it there first, and hands the text back once the hub says it is cancelled`() = runTest {
+        val harness = wireHarness()
+        echoedFailedRow(harness)
+
+        harness.viewModel.editFailedMessage("local-5")
+        settle()
+
+        assertEquals(listOf("server-failed"), harness.api.cancelCalls.value, "or the edited message would be sent twice")
+        assertEquals("did not get through", harness.viewModel.composer.value.text)
+        assertTrue(rowsOf(harness).isEmpty())
+    }
+
+    @Test
+    fun `and not when the agent had already taken it`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        echoedFailedRow(harness)
+        val taken = buildOptimisticMessage("local-5", "did not get through", createdAt = 1).withInvokedAt(9_000).wire
+            .let { it.copy(id = "server-failed", seq = 2) }
+        harness.api.cancelResult = CancelMessageResponse("invoked", message = taken)
+
+        harness.viewModel.editFailedMessage("local-5")
+        settle()
+
+        assertEquals(listOf(ChatNotice.SendEditAlreadyInvoked), heard)
+        assertEquals("", harness.viewModel.composer.value.text, "the text in the composer would send the message a second time")
+        assertEquals("server-failed", rowsOf(harness).single().id)
+    }
+
+    @Test
+    fun `nor when the hub could not cancel it - the failed row is left as one whose outcome is unknown`() = runTest {
+        val harness = wireHarness()
+        val heard = noticesOf(harness)
+        echoedFailedRow(harness)
+        harness.api.cancelResult = CancelMessageResponse("busy", localId = "local-5")
+
+        harness.viewModel.editFailedMessage("local-5")
+        settle()
+
+        assertEquals(listOf(ChatNotice.SendEditBusyNotRestored), heard)
+        assertEquals("", harness.viewModel.composer.value.text)
+        assertEquals(MessageStatus.Indeterminate, rowsOf(harness).single().status)
+    }
+
+    @Test
+    fun `a send stopped while its session was coming back does not go out, and nothing of it is kept as a failed send`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false), withStoppedSends = true)
+        val heard = noticesOf(harness)
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeResult = ResumeSessionResponse(sessionId = IX_SESSION)
+        harness.api.resumeGate = CompletableDeferred()
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+        harness.api.resumeCalls.first { it.isNotEmpty() }
+        settle()
+        // Its request is not out — the session is being resumed — and it is still this device's to stop.
+        val row = harness.viewModel.waiting.value.let { listOfNotNull(it.inThread?.row) + it.inPanel }.first()
+        assertTrue(row.canStopSend)
+
+        harness.viewModel.cancelQueuedMessage(row.id)
+        settle()
+
+        assertTrue(rowsOf(harness).isEmpty())
+        assertEquals(listOf("local-1"), harness.api.pageCancels.value)
+        assertTrue(harness.api.sendsStopped.value.isEmpty(), "there was no request to abort")
+
+        harness.api.resumeGate!!.complete(Unit)
+        settle()
+
+        assertEquals(1, harness.api.sendCalls.value.size, "it does not go out once the session is back")
+        assertTrue(harness.viewModel.sendFailures.value.isEmpty())
+        assertTrue(heard.isEmpty(), "the session came back: there is nothing to say of it but the hub's word")
     }
 }

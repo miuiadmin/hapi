@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -81,7 +82,7 @@ class ThreadWaitingRowTest {
     }
 
     @Test
-    fun `on its way nothing can be done until the hub has it, and then ✎ and ✕ reach the session`() {
+    fun `on its way with no request of its own on this device nothing can be done until the hub has it`() {
         val session = Session()
         compose.setContent {
             HapiTheme(dynamicColor = false) {
@@ -101,6 +102,89 @@ class ThreadWaitingRowTest {
         compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).performClick()
         compose.waitForIdle()
         assertTrue(session.edited.isEmpty())
+    }
+
+    /** Web `canStopSend`, `cancelLabel`: the request is still out from this device, so it is stopped there — said as "Cancel sending". */
+    @Test
+    fun `a send on its wire offers ✎ and Cancel sending at once, before the hub has echoed it, and both reach the session`() {
+        val session = Session()
+        compose.setContent {
+            HapiTheme(dynamicColor = false) {
+                Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                    WaitingLine(row(parked = false, canAct = false).copy(canStopSend = true), SendPhase.Sending, session)
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("send-spinner", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).assertContentDescriptionEquals("Cancel sending")
+
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).performClick()
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("srv-1"), session.cancelled)
+        assertEquals(listOf("srv-1"), session.edited)
+    }
+
+    /** Web `keepsItsFiles`: what a row carries is in its request, for a retry only — handed back, only its text could follow. */
+    @Test
+    fun `✎ is not offered for a row that carries files, on its wire or echoed`() {
+        val session = Session()
+        compose.setContent {
+            HapiTheme(dynamicColor = false) {
+                Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                    WaitingLine(row(parked = false, canAct = false).copy(canStopSend = true, attachmentNames = listOf("shot.jpg")), SendPhase.Sending, session)
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).assertIsNotEnabled()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).assertIsEnabled()
+    }
+
+    /** Web `awaitingCancel`: a copy kept for an edit, of a message that may still go out, offers neither Retry nor Edit until the hub has said its cancel stands. */
+    @Test
+    fun `a failed row kept for an edit offers neither retry nor edit until the hub has answered for the message it was kept for`() {
+        val session = Session()
+        val awaiting = MutableStateFlow(setOf("l-1"))
+        val interactions = ChatInteractions(
+            flavor = "claude", permissionOverrides = emptyMap(), resolvePermission = { _, _ -> },
+            retryFailedMessage = { session.retried += it },
+            dropFailedMessage = { session.dropped += it },
+            editFailedMessage = { session.edited += it },
+            sendAwaitingCancel = awaiting,
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalChatInteractions provides interactions) {
+                HapiTheme(dynamicColor = false) {
+                    Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                        UserTextBlockView(block(status = "failed"), modifier = Modifier.fillMaxSize().padding(top = 100.dp))
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("send-retry", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).assertIsNotEnabled()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).assertIsEnabled()
+        // And it says why it waits, where a failed row says why it failed.
+        compose.onNodeWithTag("user-send-words", useUnmergedTree = true).assertContentDescriptionEquals(
+            "Not sent · Not sent — waiting to hear whether the original was cancelled before it can be sent again",
+        )
+
+        // The hub said the cancel stands: both come back.
+        awaiting.value = emptySet()
+        compose.waitForIdle()
+        compose.onNodeWithTag("send-retry", useUnmergedTree = true).performClick()
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).performClick()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("l-1"), session.retried)
+        assertEquals(listOf("l-1"), session.edited)
+        assertEquals(listOf("l-1"), session.dropped)
     }
 
     @Test

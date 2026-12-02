@@ -365,10 +365,17 @@ internal fun RowScope.WaitingRowActions(
     }
     // Edit and cancel keep their place while a request for this row is on its
     // way: a control that comes and goes makes the line lurch.
-    SendLineButton(stringResource(R.string.pending_action_edit), row.canAct, { onEdit(row.id) }, "pending-row-edit", ink, overhang) {
+    //
+    // Web `canCancel`: a send still on this device's wire can be stopped
+    // before the hub has echoed it (`canStopSend`); otherwise it takes the
+    // hub's echo. Web `canEdit` takes that too, and not what carries files:
+    // handed back to the composer, only its text could follow.
+    val canCancel = row.canAct || row.canStopSend
+    val canEdit = canCancel && row.attachmentNames.isEmpty()
+    SendLineButton(stringResource(R.string.pending_action_edit), canEdit, { onEdit(row.id) }, "pending-row-edit", ink, overhang) {
         Icon(HapiIcons.QueueEdit, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
     }
-    SendLineButton(cancelLabel(row), row.canAct, { onCancel(row.id) }, "pending-row-cancel", HapiPalette.red500, overhang) {
+    SendLineButton(cancelLabel(row), canCancel, { onCancel(row.id) }, "pending-row-cancel", HapiPalette.red500, overhang) {
         Icon(HapiIcons.QueueCross, contentDescription = null, tint = HapiPalette.red500, modifier = Modifier.size(14.dp))
     }
 }

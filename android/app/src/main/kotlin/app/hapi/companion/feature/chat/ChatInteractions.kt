@@ -37,6 +37,11 @@ data class ChatInteractions(
     val editFailedMessage: (localId: String) -> Unit = {},
     /** Why each failed send failed, by local id: what its row says after the word for it. */
     val sendFailures: StateFlow<Map<String, String>>? = null,
+    /**
+     * Failed rows that are copies kept for an edit of a send the hub has not
+     * answered for yet (web `sendIsAwaitingCancel`): no Retry and no Edit.
+     */
+    val sendAwaitingCancel: StateFlow<Set<String>>? = null,
 )
 
 /** Dynamic local: override churn invalidates readers only, not the whole tree. */

@@ -36,6 +36,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertIsEnabled
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -60,8 +62,9 @@ class ThreadWaitingRowSpecimenTest {
 
     private fun waitingRow(parked: Boolean = false) = QueuedRowUi(
         id = "srv-1", localId = "l-1", text = TEXT, attachmentNames = emptyList(), scheduledAt = null,
-        // On its way, the hub has not echoed it yet: nothing can be done with it for a moment.
-        canAct = parked, canSteer = false, canDeliverNow = parked, indeterminate = false,
+        // On its way, the hub has not echoed it yet: nothing can be done with it at the hub, but
+        // its request is this device's to stop (web `canStopSend`), so ✎ and ✕ are live.
+        canAct = parked, canStopSend = !parked, canSteer = false, canDeliverNow = parked, indeterminate = false,
         parked = parked, resumeToSend = parked, sending = !parked, canBeParked = parked,
     )
 
@@ -112,6 +115,10 @@ class ThreadWaitingRowSpecimenTest {
         assertEquals(352.dp, cancel.left)
         assertEquals(283.dp, cancel.top)
         assertEquals(384.dp, cancel.right)
+        // Live while the send is on its wire, as the web's are: it stops the request there.
+        compose.onNodeWithTag("pending-row-edit", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithTag("pending-row-cancel", useUnmergedTree = true).assertContentDescriptionEquals("Cancel sending")
     }
 
     /** Parked: the bubble grows to its 92% for the line, the clock for the spinner, and "Resume and send" in words before ✎. */
