@@ -51,7 +51,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -309,6 +311,28 @@ private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSe
     val keyboard = LocalSoftwareKeyboardController.current
     val hint = stringResource(R.string.sessions_search_hint)
 
+    // The field keeps its own text and caret, and is handed back exactly what it reported, the
+    // same frame. `query` is the ViewModel's copy, which comes back through a StateFlow some
+    // frames later; given to the field as its `value`, it is still the text before the last
+    // keystroke on the recompositions in between, and the field is reset to it: letters typed
+    // faster than the round trip were dropped or set down before what was there ("expl" came
+    // out as "xple"; 2026-12-03, on the emulator, with a debug build and a letter every half
+    // second). It is adopted only when it is not the echo of a report of ours: the search
+    // closed, the query cleared.
+    var field by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
+    val pendingEmits = remember { ArrayDeque<String>() }
+    LaunchedEffect(query) {
+        val index = pendingEmits.indexOf(query)
+        if (index >= 0) {
+            repeat(index + 1) { pendingEmits.removeFirst() }
+            return@LaunchedEffect
+        }
+        pendingEmits.clear()
+        if (query != field.text) {
+            field = TextFieldValue(query, TextRange(query.length))
+        }
+    }
+
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
         keyboard?.show()
@@ -322,8 +346,15 @@ private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSe
             modifier = Modifier.padding(start = 4.dp, end = 12.dp).size(20.dp),
         )
         BasicTextField(
-            value = query,
-            onValueChange = onQueryChange,
+            value = field,
+            onValueChange = { next ->
+                val changed = next.text != field.text
+                field = next
+                if (changed) {
+                    pendingEmits.addLast(next.text)
+                    onQueryChange(next.text)
+                }
+            },
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -333,7 +364,7 @@ private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSe
                 .semantics { contentDescription = hint }.testTag("home-search-input"),
             decorationBox = { input ->
                 Box(contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
+                    if (field.text.isEmpty()) {
                         Text(
                             hint,
                             style = MaterialTheme.typography.bodyLarge,

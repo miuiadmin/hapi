@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.sessions
 
+import androidx.compose.ui.text.font.FontWeight
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.LastModelError
 import app.hapi.protocol.wire.SessionSummary
@@ -206,5 +207,30 @@ class SessionRowTest {
         assertEquals("feat/rows", SessionListViewModel.worktreeLabel(worktree("/w/rows", "feat/rows")))
         assertEquals("nameless", SessionListViewModel.worktreeLabel(worktree("/w/nameless", " ")), "A blank name falls back to the path's tail")
         assertNull(SessionListViewModel.worktreeLabel(SessionSummary(id = "s", active = true)), "Not in a worktree")
+    }
+
+    // --------------------------------------------------------- title look --
+
+    @Test
+    fun `title strength steps sharply from unread bold to normal read to offline`() {
+        val unreadOnline = sessionTitleLook(active = true, emphasizeUnread = true)
+        val readOnline = sessionTitleLook(active = true, emphasizeUnread = false)
+        val unreadOffline = sessionTitleLook(active = false, emphasizeUnread = true)
+        val readOffline = sessionTitleLook(active = false, emphasizeUnread = false)
+
+        assertEquals(FontWeight.Bold, unreadOnline.fontWeight)
+        assertEquals(1f, unreadOnline.alpha)
+
+        assertEquals(FontWeight.Normal, readOnline.fontWeight)
+        assertEquals(RESTING_ALPHA, readOnline.alpha)
+
+        assertEquals(FontWeight.Bold, unreadOffline.fontWeight)
+        assertEquals(RESTING_ALPHA, unreadOffline.alpha)
+
+        assertEquals(FontWeight.Normal, readOffline.fontWeight)
+        assertEquals(OFFLINE_ALPHA, readOffline.alpha)
+
+        assertTrue(unreadOnline.alpha > readOnline.alpha, "Unread must stand out sharply over read")
+        assertTrue(readOnline.alpha > readOffline.alpha, "Offline must sit visibly lighter than read")
     }
 }

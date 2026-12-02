@@ -1088,7 +1088,7 @@ internal enum class RequestKind { Permission, Input }
  *
  * @property running work the agent is doing: the presence mark is solid and
  * a spinner stands where the unread dot would.
- * @property emphasizeUnread unread and at rest: a semibold title and a time
+ * @property emphasizeUnread unread and at rest: a bold title and a time
  * in the link color, each, with the dot.
  * @property modelError a model error not recovered from: the amber mark.
  * @property requestKind a permission or an answer the row waits for: its mark after the title.
@@ -1275,12 +1275,37 @@ internal fun PresenceBadge(presence: SessionPresence, modifier: Modifier = Modif
 }
 
 /**
+ * How strongly a row's title is written. The web has two strengths — the
+ * foreground, and half of it when the session is not connected — and tells
+ * unread apart by weight alone, which on Android's fonts read and unread
+ * barely differed (2026-12-03, the user's call). Here there are three:
+ *
+ * - unread, at rest: bold in the foreground, the one strength at its fullest;
+ * - read, connected: regular at [RESTING_ALPHA], much lighter than the unread
+ *   title, so the unread rows stand out at a glance;
+ * - not connected: lighter still ([OFFLINE_ALPHA]), and bold at the read
+ *   strength when it is unread (an unconnected session can have been left unread).
+ */
+internal data class SessionTitleLook(val fontWeight: FontWeight, val alpha: Float)
+
+internal fun sessionTitleLook(active: Boolean, emphasizeUnread: Boolean): SessionTitleLook = when {
+    emphasizeUnread && active -> SessionTitleLook(FontWeight.Bold, 1f)
+    emphasizeUnread -> SessionTitleLook(FontWeight.Bold, RESTING_ALPHA)
+    active -> SessionTitleLook(FontWeight.Normal, RESTING_ALPHA)
+    else -> SessionTitleLook(FontWeight.Normal, OFFLINE_ALPHA)
+}
+
+/** A read session's title: this much of the foreground colour (light theme: the secondary text's own grey, `#757982`). */
+internal const val RESTING_ALPHA = 0.58f
+
+/** A session that is not connected: this much of it (the web halves it). */
+internal const val OFFLINE_ALPHA = 0.38f
+
+/**
  * The first line of a row (web `session-row-header`): the title, then 8px
  * on its right the marks — a model error, a request, a scheduled message, a
  * task — then 8px on the cluster at the end: todos, a pending count, the
  * spinner while work runs or else the unread dot, and the time.
- *
- * A session that is not connected shows its title at half strength.
  */
 @Composable
 private fun SessionRowHeaderLine(
@@ -1294,12 +1319,13 @@ private fun SessionRowHeaderLine(
     val tokens = MaterialTheme.hapiTokens
     val hint = MaterialTheme.hapi.hint
     val marks = sessionRowMarks(row, detailedStatus, inRunningSection)
+    val titleLook = sessionTitleLook(summary.active, marks.emphasizeUnread)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = row.title,
             style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (marks.emphasizeUnread) FontWeight.SemiBold else FontWeight.Normal,
-            color = tokens.fg.copy(alpha = if (summary.active) 1f else 0.5f),
+            fontWeight = titleLook.fontWeight,
+            color = tokens.fg.copy(alpha = titleLook.alpha),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).testTag("session-title"),
@@ -1421,7 +1447,7 @@ private fun SessionRowHeaderLine(
             Text(
                 text = sessionTimeLabel(sessionListTime(summary, now, showStoppedTime)),
                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                fontWeight = if (marks.emphasizeUnread) FontWeight.SemiBold else FontWeight.Normal,
+                fontWeight = titleLook.fontWeight,
                 color = if (marks.emphasizeUnread) tokens.link else hint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
