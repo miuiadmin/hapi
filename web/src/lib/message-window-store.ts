@@ -1726,9 +1726,13 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
         // head exactly where the cached window ended: the hub answers a
         // catch-up from there with an empty page, and the page below is read
         // later anyway. Nor when the epoch moved: that page carries every row
-        // the window lacks.
+        // the window lacks. Nor on a cold window, which ended nowhere when
+        // the open began: the first page is all it holds, and the page below
+        // is read right after it — a catch-up from no cursor was a round
+        // trip for an empty page on every cold open.
         const skipCatchUp = openReconcile !== null
             && (openReconcile.epochChanged
+                || openReconcile.cursor === null
                 || (openReconcile.cursor !== null
                     && initialCursor !== null
                     && comparePosition(openReconcile.cursor, initialCursor) === 0))

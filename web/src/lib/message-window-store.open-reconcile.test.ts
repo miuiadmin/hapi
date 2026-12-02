@@ -256,14 +256,16 @@ describe('an open reconciles as soon as its first page has landed', () => {
         expect(getMessageWindowState(id)).toMatchObject({ isSyncingTail: false, pendingGapRecovery: false, warning: null })
     })
 
-    it('a cold open always reconciles: the first page, the catch-up, then the newest page', async () => {
+    it('a cold open always reconciles: the first page, then the newest page, with no catch-up between', async () => {
+        // The window was empty when the open began, so there is no interval between where it ended and
+        // the first page for a catch-up to walk; one from nowhere is a round trip answered with nothing.
         const id = sessionId('cold')
         activateMessageWindow(id, { reconcileAfterFirstPage: true })
         const queries: Query[] = []
         const marks: Array<ReconcileMark | null> = []
         const api = createApi(async (_sessionId, query) => {
             queries.push(query)
-            if (query.afterAt !== undefined) return after([], 1, { nextAfterAt: 200, nextAfterSeq: 20, snapshotHeadAt: 200, snapshotHeadSeq: 20 })
+            if (query.afterAt !== undefined) throw new Error('the catch-up is skipped: a cold window has nothing to catch up from')
             // The mark describes the window; with too few labelled rows the transport asks for the page itself.
             if (query.limit === 200) marks.push(takeReconcilePageMark(id))
             return latest(rows(1, 20), 1, { snapshotHeadAt: 200, snapshotHeadSeq: 20 })
@@ -271,10 +273,7 @@ describe('an open reconciles as soon as its first page has landed', () => {
 
         await openWindow(api, id)
 
-        expect(queries).toHaveLength(3)
-        expect(queries[0]).toEqual({ limit: INITIAL_PAGE_SIZE })
-        expect(queries[1]).toMatchObject({ afterAt: 200, afterSeq: 20, epoch: 1, limit: 200 })
-        expect(queries[2]).toEqual({ limit: 200 })
+        expect(queries).toEqual([{ limit: INITIAL_PAGE_SIZE }, { limit: 200 }])
         expect(marks).toHaveLength(1)
         expect(marks[0]).toMatchObject({ epoch: 1 })
         expect(marks[0]!.rows.size).toBe(20)

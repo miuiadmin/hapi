@@ -229,24 +229,19 @@ describe('useMessages telemetry', () => {
 
     it('session_open_trace on a cold open: when the first row was on screen, when the open\'s reconcile settled, and the legs it took', async () => {
         const first = latestResponse([agentMessage('m1', 1, 1_000), agentMessage('m2', 2, 1_100)])
-        // Nothing is newer than the first page: the reconcile's catch-up comes back empty.
-        const catchUp: MessagesResponse = {
-            messages: [],
-            page: {
-                direction: 'after', limit: 200, epoch: 1, reset: false,
-                nextBeforeAt: null, nextBeforeSeq: null,
-                nextAfterAt: 1_100, nextAfterSeq: 2, snapshotHeadAt: 1_100, snapshotHeadSeq: 2, hasMore: false
-            }
-        }
+        // A cold window ended nowhere when the open began: the reconcile goes straight to the newest page, with no catch-up before it.
         vi.spyOn(performance, 'getEntriesByType').mockReturnValue([
             timing(`/api/sessions/${sessionId}`, 2, 40, { transferSize: 900, encodedBodySize: 800, decodedBodySize: 5_200 }),
             timing(`/api/sessions/${sessionId}/messages?limit=20&minConversation=1`, 10, 100, { transferSize: 12_300, encodedBodySize: 12_000, decodedBodySize: 90_000 }),
-            timing(`/api/sessions/${sessionId}/messages?afterAt=1100&afterSeq=2&epoch=1&limit=200`, 102, 200, { transferSize: 476, encodedBodySize: 400, decodedBodySize: 266 }),
-            timing(`/api/sessions/${sessionId}/messages?limit=200&withRowHashes=1`, 202, 300)
+            timing(`/api/sessions/${sessionId}/messages?limit=200&withRowHashes=1`, 102, 200)
         ] as never)
-        // Every page lands 100ms after it was asked for.
-        const api = makeApi((_sessionId, query) => new Promise((resolve) => {
-            setTimeout(() => resolve(query.afterAt !== undefined ? catchUp : first), 100)
+        // Every page lands 100ms after it was asked for; a catch-up is not part of a cold open.
+        const api = makeApi((_sessionId, query) => new Promise((resolve, reject) => {
+            if (query.afterAt !== undefined) {
+                reject(new Error('a cold open asks for no catch-up'))
+                return
+            }
+            setTimeout(() => resolve(first), 100)
         }))
         const { result } = renderHook(() => useMessages(api, sessionId))
 
@@ -255,13 +250,13 @@ describe('useMessages telemetry', () => {
             await vi.advanceTimersByTimeAsync(100)
         })
         expect(result.current.messages).toHaveLength(2)
-        // The rows are in; the first page armed the open's reconcile (the catch-up, then the newest page), which is under way.
+        // The rows are in; the first page armed the open's reconcile (the newest page), which is under way.
         expect(eventsOf('session_open_trace')).toHaveLength(0)
 
         await act(async () => {
             await vi.advanceTimersByTimeAsync(200)
         })
-        // The reconcile is done at 300; the timeline closes after its grace window.
+        // The reconcile is done at 200; the timeline closes after its grace window.
         expect(eventsOf('session_open_trace')).toHaveLength(0)
         await act(async () => {
             await vi.advanceTimersByTimeAsync(SESSION_OPEN_TRACE_SETTLE_GRACE_MS)
@@ -274,18 +269,17 @@ describe('useMessages telemetry', () => {
             fromCache: false,
             // The page landed and the rows committed at 100; they are on screen after the frame that follows (2 × 16ms).
             firstRowMs: 132,
-            settledMs: 300,
+            settledMs: 200,
             rowCount: 2,
-            requestCount: 4,
-            wireBytes: 14_976,
-            decodedBytes: 104_466
+            requestCount: 3,
+            wireBytes: 14_500,
+            decodedBytes: 104_200
         })
         expect(typeof traces[0]!.openedAt).toBe('number')
         expect(traces[0]!.requests).toEqual([
             { kind: 'detail', startMs: 2, ttfbMs: 19, totalMs: 38, wireBytes: 900, decodedBytes: 5_200, status: 200 },
             { kind: 'latest', startMs: 10, ttfbMs: 45, totalMs: 90, wireBytes: 12_300, decodedBytes: 90_000, status: 200, rows: 2 },
-            { kind: 'catch-up', startMs: 102, ttfbMs: 49, totalMs: 98, wireBytes: 476, decodedBytes: 266, status: 200, rows: 0 },
-            { kind: 'latest', startMs: 202, ttfbMs: 49, totalMs: 98, wireBytes: 1_300, decodedBytes: 9_000, status: 200, rows: 2 }
+            { kind: 'latest', startMs: 102, ttfbMs: 49, totalMs: 98, wireBytes: 1_300, decodedBytes: 9_000, status: 200, rows: 2 }
         ])
         expectSchemaValid('session_open_trace', traces[0])
     })
