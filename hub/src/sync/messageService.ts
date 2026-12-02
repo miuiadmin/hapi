@@ -304,7 +304,7 @@ export class MessageService {
     private readonly scheduledMatureNotifiedLocalIds = new Set<string>()
     private readonly activeIndeterminateRetries = new Set<string>()
     private readonly activeDeliverNow = new Set<string>()
-    /** (session:localId) keys with a cancel probe in flight; deliver-now defers on them. */
+    /** (session:localId) keys with a cancel probe in flight; deliver-now, replay, backfill, and re-sends defer on them. */
     private readonly activeCancels = new Set<string>()
     /** Ack budget for the forced retry emit: must cover the CLI's preparation reuse gate. */
     private static readonly FORCED_RETRY_ACK_TIMEOUT_MS = 5000
@@ -335,6 +335,13 @@ export class MessageService {
         for (const localId of localIds) {
             this.scheduledMatureNotifiedLocalIds.delete(localId)
         }
+    }
+
+    /** True while a deliver-now or cancel probe owns (sessionId, localId) and normal replay must defer. */
+    private isDeliverySuppressed(sessionId: string, localId: string | null): boolean {
+        if (typeof localId !== 'string') return false
+        const key = `${sessionId}:${localId}`
+        return this.activeDeliverNow.has(key) || this.activeCancels.has(key)
     }
 
     private recordConsumedAcknowledgement(
@@ -859,10 +866,10 @@ export class MessageService {
             options.afterSeq,
             options.now,
             options.limit
-        ).filter((message) => !this.activeDeliverNow.has(`${sessionId}:${message.localId}`))
-        // Rows reserved by an in-flight deliver-now are excluded: the forced
-        // copy owns delivery until it settles, and a reconnect backfill would
-        // hand the runner a second copy it has not deduped.
+        ).filter((message) => !this.isDeliverySuppressed(sessionId, message.localId))
+        // Rows reserved by an in-flight deliver-now or cancel probe are excluded:
+        // a reconnect backfill must not hand the runner a copy that is being
+        // force-delivered or cancelled.
         return stored.map((message) => ({
             id: message.id,
             seq: message.seq,
@@ -1822,10 +1829,9 @@ export class MessageService {
         // as future when it has already become past by the time we check.
         const isFutureScheduled = msg.scheduledAt !== null && msg.scheduledAt > Date.now()
         if (shouldEmitToCli && !isFutureScheduled && !this.store.isOpenCodeClearDeliveryGated(actualSessionId)
-            && !this.activeDeliverNow.has(`${actualSessionId}:${msg.localId}`)) {
-            // A deliver-now is mid-flight for this row: the forced copy (and its
-            // admission bookkeeping) owns delivery until it settles; a replay
-            // here would hand the runner a second copy it has not deduped.
+            && !this.isDeliverySuppressed(actualSessionId, msg.localId)) {
+            // A deliver-now or cancel probe is mid-flight for this row: let it
+            // settle rather than handing the runner another copy meanwhile.
             const update = {
                 id: msg.id,
                 seq: msg.seq,
@@ -1870,7 +1876,7 @@ export class MessageService {
     /** Replay durable immediate prompts whenever their CLI session attaches. */
     replayImmediateQueuedMessages(sessionId: string): number {
         const queued = this.store.messages.getImmediateQueuedLocalMessages(sessionId)
-            .filter((msg) => !this.activeDeliverNow.has(`${sessionId}:${msg.localId}`))
+            .filter((msg) => !this.isDeliverySuppressed(sessionId, msg.localId))
         if (queued.length === 0 || this.store.isOpenCodeClearDeliveryGated(sessionId)) return 0
         for (const msg of queued) {
             const update = {
@@ -1899,7 +1905,7 @@ export class MessageService {
         if (this.store.isOpenCodeClearDeliveryGated(sessionId)) return 0
         const queued = this.store.messages.getUninvokedLocalMessages(sessionId, { deliverableOnly: true })
             .filter((msg) => (msg.scheduledAt === null || msg.scheduledAt <= now)
-                && !this.activeDeliverNow.has(`${sessionId}:${msg.localId}`))
+                && !this.isDeliverySuppressed(sessionId, msg.localId))
         for (const msg of queued) {
             const update = {
                 id: msg.id,
@@ -1953,9 +1959,9 @@ export class MessageService {
                 continue
             }
             const localId = msg.localId
-            if (typeof localId === 'string' && this.activeDeliverNow.has(`${msg.sessionId}:${localId}`)) {
-                // Reserved by an in-flight deliver-now; the forced copy owns
-                // delivery until it settles.
+            if (this.isDeliverySuppressed(msg.sessionId, localId)) {
+                // Reserved by an in-flight deliver-now or cancel probe; wait
+                // for it to settle rather than re-emitting meanwhile.
                 continue
             }
             if (typeof localId === 'string' && !this.scheduledMatureNotifiedLocalIds.has(localId)) {
