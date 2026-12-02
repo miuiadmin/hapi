@@ -27,16 +27,6 @@ type CancelQueuedMessageInput = {
 }
 
 /**
- * The hub dropped its row without the agent's side confirming it: no CLI was in the session's room to ask
- * (`unconfirmed: true` on its `cancelled`). A wrapper that is alive with its socket down may still hold the
- * prompt in memory and give it to the agent, so this is not said as a cancel that stands. The field is the
- * hub's own and not in the shared response schema yet, hence read by name.
- */
-export function cancelWasUnconfirmed(result: CancelMessageResponse): boolean {
-    return result.status === 'cancelled' && (result as { unconfirmed?: unknown }).unconfirmed === true
-}
-
-/**
  * The hub could not make out whether a row was delivered: it is put back as one whose outcome is
  * unknown — a held copy, not a row waiting its turn — for the user to resolve. Should the hub say
  * meanwhile that the agent took it, the row says so.

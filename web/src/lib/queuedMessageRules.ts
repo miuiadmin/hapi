@@ -1,6 +1,18 @@
+import type { CancelMessageResponse } from '@hapi/protocol/schemas'
 import type { DecryptedMessage } from '@/types/api'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
 import { normalizeDecryptedMessage } from '@/chat/normalize'
+
+/**
+ * The hub dropped its row without the agent's side confirming it: no CLI was in the session's room to ask
+ * (`unconfirmed: true` on its `cancelled`). A wrapper that is alive with its socket down may still hold the
+ * prompt in memory and give it to the agent, so this is not said as a cancel that stands. The field is the
+ * hub's own and not in the shared response schema yet, hence read by name.
+ */
+export function cancelWasUnconfirmed(result: CancelMessageResponse): boolean {
+    return result.status === 'cancelled' && (result as { unconfirmed?: unknown }).unconfirmed === true
+}
+
 
 /**
  * Determines whether the user can cancel a queued message the hub has echoed.

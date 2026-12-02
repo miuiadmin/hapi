@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import { appendOptimisticMessage, removeOptimisticMessage } from '@/lib/message-window-store'
-import { cancelWasUnconfirmed, holdRowAsIndeterminate, useCancelQueuedMessage } from '@/hooks/mutations/useCancelQueuedMessage'
+import { holdRowAsIndeterminate, useCancelQueuedMessage } from '@/hooks/mutations/useCancelQueuedMessage'
 import { keepSendAsFailed, keepStoppedSend, letGoOfKeptSend, sendIsAwaitingCancel } from '@/hooks/mutations/useSendMessage'
 import { forgetSendAborted, getAbortedSendWordsVersion, markSendAborted, noteAbortedSendWord, subscribeAbortedSendWords } from '@/lib/abortedSends'
 import { clearSendFailure } from '@/lib/sendFailures'
@@ -28,6 +28,7 @@ import {
     subscribeQueuedOperation,
 } from '@/lib/queued-edit-recovery'
 import {
+    cancelWasUnconfirmed,
     computeCanCancel,
     computeEditPendingSchedule,
     getQueuedMessageEditText,
