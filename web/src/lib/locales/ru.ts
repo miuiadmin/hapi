@@ -1609,6 +1609,7 @@ export default {
   'misc.scrollToBottom': 'Прокрутить вниз',
   'misc.loadingMessages': 'Загрузка сообщений…',
   'misc.syncingLatest': 'Получение последних сообщений…',
+  'misc.loadingMore': 'Загрузка остальных сообщений…',
   'misc.pullToLoadOlder': 'Тяните, чтобы загрузить более ранние сообщения',
   'misc.releaseToLoadOlder': 'Отпустите, чтобы загрузить более ранние сообщения',
   'misc.typeMessage': "Введите 'continue', чтобы продолжить...",

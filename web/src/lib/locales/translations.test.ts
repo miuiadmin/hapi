@@ -77,7 +77,7 @@ describe('conversation load copy', () => {
 
     // A conversation that failed to load must not read as an empty one: the words are the app's, in the
     // reader's language, and a missing key would fall back to English silently.
-    it.each(['message.loadFailed', 'message.loadFailedHint', 'message.loadFailedLatest', 'message.retrying'])(
+    it.each(['message.loadFailed', 'message.loadFailedHint', 'message.loadFailedLatest', 'message.retrying', 'misc.loadingMore'])(
         'localizes %s in every shipped locale',
         (key) => {
             expect(english[key], 'en should define the key').toBeTruthy()

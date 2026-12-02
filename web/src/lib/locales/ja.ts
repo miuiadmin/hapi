@@ -1714,6 +1714,7 @@ export default {
   'misc.loadingMessages': 'メッセージを読み込み中…',
   'misc.locatingMessage': 'メッセージを探しています…',
   'misc.syncingLatest': '最新のメッセージを取得中…',
+  'misc.loadingMore': 'さらにメッセージを読み込み中…',
   'misc.searchMatchNavigation': '検索一致のナビゲーション',
   'misc.searchMatches': '{current}/{total}',
   'misc.previousSearchMatch': '前の一致',

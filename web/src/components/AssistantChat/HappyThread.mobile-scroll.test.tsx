@@ -2179,6 +2179,7 @@ describe('cached re-entry tail-sync indicator', () => {
     describe('what the load of the messages looks like', () => {
         const notice = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-testid="messages-load-failed"]')
         const viewport = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-hapi-thread-viewport]')!
+        const restOfPage = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-testid="tail-loading-status"]')
 
         it('waits with the skeleton for the first page alone: an empty conversation is drawn as soon as its page has landed', () => {
             const loading = renderCatchUpThread({ isCatchingUpFromCache: false, rawMessagesCount: 0, isSyncingTail: true, loadStatus: 'loading' })
@@ -2251,6 +2252,21 @@ describe('cached re-entry tail-sync indicator', () => {
             expect(onRetryLoad).toHaveBeenCalledTimes(1)
         })
 
+        it('says so while the rest of the page is read after its first rows are on screen', () => {
+            const { container } = renderCatchUpThread({
+                isCatchingUpFromCache: false, rawMessagesCount: 8, isSyncingTail: true, loadStatus: 'reconciling'
+            })
+            act(() => {
+                vi.advanceTimersByTime(0)
+            })
+
+            const pill = restOfPage(container)!
+            expect(pill).not.toBeNull()
+            expect(pill.getAttribute('role')).toBe('status')
+            expect(pill.textContent).toContain('Loading more messages…')
+            expect(viewport(container)).not.toHaveAttribute('data-hapi-awaiting-tail')
+        })
+
         it('says nothing while a window that is current is synced again', () => {
             const { container } = renderCatchUpThread({
                 isCatchingUpFromCache: false, rawMessagesCount: 8, isSyncingTail: true, loadStatus: 'ready'
@@ -2258,6 +2274,7 @@ describe('cached re-entry tail-sync indicator', () => {
             act(() => {
                 vi.advanceTimersByTime(0)
             })
+            expect(restOfPage(container)).toBeNull()
             expect(notice(container)).toBeNull()
         })
     })

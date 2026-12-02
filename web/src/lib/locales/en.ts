@@ -1825,6 +1825,7 @@ export default {
   'misc.loadingMessages': 'Loading messages…',
   'misc.locatingMessage': 'Locating message…',
   'misc.syncingLatest': 'Fetching latest messages…',
+  'misc.loadingMore': 'Loading more messages…',
   'misc.searchMatchNavigation': 'Search match navigation',
   'misc.searchMatches': '{current}/{total}',
   'misc.previousSearchMatch': 'Previous match',

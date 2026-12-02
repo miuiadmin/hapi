@@ -3280,6 +3280,12 @@ export const HappyThread = memo(function HappyThread(props: {
                     <FloatingStatusPill testId="tail-sync-status" top={statusPillTop}>
                         {t('misc.syncingLatest')}
                     </FloatingStatusPill>
+                ) : loadStatus === 'reconciling' && props.rawMessagesCount > 0 ? (
+                    // The first page is on screen and the rest of the page is being read: rows
+                    // that appear from nowhere a second later are not a conversation at rest.
+                    <FloatingStatusPill testId="tail-loading-status" top={statusPillTop}>
+                        {t('misc.loadingMore')}
+                    </FloatingStatusPill>
                 ) : !props.isSyncingTail && (
                     props.isLoadingMoreMessages || pullToLoadState !== 'idle'
                 ) ? (
