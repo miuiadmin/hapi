@@ -2277,6 +2277,39 @@ describe('cached re-entry tail-sync indicator', () => {
             expect(restOfPage(container)).toBeNull()
             expect(notice(container)).toBeNull()
         })
+
+        // A cached re-entry whose first page failed keeps its ask for the newest page (the retry is
+        // made as that open), so the window still says it prefers the latest. What is on screen
+        // must follow the load: failed is failed, with nothing left spinning (S9c: the pill went
+        // round for ten seconds with nothing on the wire).
+        it('says a failed cached open as failed over its rows, not as still fetching the latest', () => {
+            const onRetryLoad = vi.fn()
+            const { container } = renderCatchUpThread({
+                isCatchingUpFromCache: true, rawMessagesCount: 3, isSyncingTail: false,
+                loadStatus: 'failed', messagesWarning: 'Failed to fetch', onRetryLoad
+            })
+            act(() => {
+                vi.advanceTimersByTime(0)
+            })
+
+            expect(queryIndicator(container)).toBeNull()
+            expect(notice(container)!.textContent).toContain('Latest messages could not be loaded')
+            fireEvent.click(within(notice(container)!).getByRole('button', { name: 'Retry' }))
+            expect(onRetryLoad).toHaveBeenCalledTimes(1)
+        })
+
+        it('says a cached open that is being tried again as fetching the latest, with nothing left to press', () => {
+            const { container } = renderCatchUpThread({
+                isCatchingUpFromCache: true, rawMessagesCount: 3, isSyncingTail: true,
+                loadStatus: 'retrying', messagesWarning: 'Failed to fetch', onRetryLoad: vi.fn()
+            })
+            act(() => {
+                vi.advanceTimersByTime(0)
+            })
+
+            expect(queryIndicator(container)).not.toBeNull()
+            expect(notice(container)).toBeNull()
+        })
     })
 })
 

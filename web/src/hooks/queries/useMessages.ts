@@ -345,7 +345,11 @@ export function useMessages(
             // renderable and searchable.
             || (state.requiresLatestReset && state.viewMode === 'tail')
             || (initialSyncKey !== null && initialSyncReadyKey !== initialSyncKey),
-        isCatchingUpFromCache: state.preferLatestOnActivation,
+        // The store deliberately keeps `preferLatestOnActivation` across a failed
+        // re-entry sync so the next retry still opens on the newest page instead
+        // of walking a stale cursor. Only report that the window is actively
+        // catching up while a sync is in flight.
+        isCatchingUpFromCache: state.preferLatestOnActivation && state.isSyncingTail,
         cachedTailFirstFrame,
         isLoadingMore: state.isLoadingMore,
         hasMore: state.hasMore,

@@ -162,4 +162,58 @@ describe('useMessages load status', () => {
 
         expect(result.current.loadStatus).toBe('ready')
     })
+
+    it('drops isCatchingUpFromCache once a cached re-entry sync fails, while keeping the retry on the cached open path', async () => {
+        const cachedId = 'use-messages-cached-reentry-failure'
+        const cachedMessage = {
+            id: 'cached-reentry-msg',
+            role: 'agent',
+            content: { type: 'text', text: 'cached row' },
+            createdAt: 2_000,
+            seq: 2,
+            invokedAt: 2_000,
+        } as unknown as DecryptedMessage
+        localStorage.setItem(`hapi:message-window:v3:${cachedId}`, JSON.stringify({
+            messages: [cachedMessage],
+            hasMore: true,
+            oldestPositionAt: 2_000,
+            oldestPositionSeq: 2,
+            newestPositionAt: 2_000,
+            newestPositionSeq: 2,
+            epoch: 1,
+            requiresLatestReset: false,
+        }))
+        let resolveRetry: ((value: unknown) => void) | null = null
+        const getMessages = vi.fn()
+            .mockRejectedValueOnce(new Error('Failed to fetch'))
+            .mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve }))
+            .mockResolvedValue(page('fresh'))
+        const api = { getMessages } as unknown as ApiClient
+
+        try {
+            const { result } = renderHook(() => useMessages(api, cachedId))
+            await waitFor(() => expect(result.current.loadStatus).toBe('failed'))
+
+            // Nothing is syncing now: the hook must not keep reporting that it is catching up from cache.
+            expect(result.current.isSyncingTail).toBe(false)
+            expect(result.current.isCatchingUpFromCache).toBe(false)
+
+            // Retry still re-runs the cached open (`limit: 20`) and reports catching up while in flight.
+            act(() => {
+                void result.current.retryLoad()
+            })
+            await waitFor(() => expect(result.current.loadStatus).toBe('retrying'))
+            expect(result.current.isCatchingUpFromCache).toBe(true)
+            expect(getMessages.mock.calls[1]?.[1]).toEqual({ limit: 20 })
+
+            act(() => {
+                resolveRetry?.(page('fresh'))
+            })
+            await waitFor(() => expect(result.current.loadStatus).toBe('ready'))
+            expect(result.current.isCatchingUpFromCache).toBe(false)
+        } finally {
+            clearMessageWindow(cachedId)
+            localStorage.removeItem(`hapi:message-window:v3:${cachedId}`)
+        }
+    })
 })
