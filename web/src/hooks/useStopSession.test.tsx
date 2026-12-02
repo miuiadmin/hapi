@@ -1,8 +1,17 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, type ApiClient } from '@/api/client'
+import { ApiError, ApiTimeoutError, type ApiClient } from '@/api/client'
 import type { ForceStopResponse } from '@hapi/protocol/schemas'
-import { FORCE_STOP_DEADLINE_MS, STOP_FORCE_AFTER_MS, stopLeftRowsWaiting, useStopSession, type UseStopSessionInput } from './useStopSession'
+import { noteStreamHandshake, noteStreamOpened, resetStreamLive } from '@/lib/streamLive'
+import {
+    FORCE_STOP_DEADLINE_MS,
+    STOP_FORCE_AFTER_MS,
+    STOP_RESEND_AFTER_STREAM_MS,
+    STOP_RESEND_DELAYS_MS,
+    stopLeftRowsWaiting,
+    useStopSession,
+    type UseStopSessionInput,
+} from './useStopSession'
 
 type Toast = { key?: string; title: string; body: string; action?: { label: string; onClick: () => void }; durationMs: number | null }
 
@@ -54,6 +63,26 @@ function setup(overrides: Partial<UseStopSessionInput> = {}, apiOverride?: ApiCl
     const pass = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
     return { ...view, api, sendParked, onAborted, rerender, settled, pass }
 }
+
+/** A hub nothing reaches: every request fails at once, as when a proxy refuses the connection. */
+function theLineIsDown() {
+    const fail = () => new Promise<never>((_resolve, reject) => { reject(new TypeError('Failed to fetch')) })
+    return {
+        abortSession: vi.fn(fail),
+        forceStopSession: vi.fn(fail),
+    } as unknown as ApiClient
+}
+
+/** A hub that hears everything and ends the turn when asked. */
+function theLineIsBack() {
+    return {
+        abortSession: vi.fn().mockResolvedValue(undefined),
+        forceStopSession: vi.fn().mockResolvedValue(stopped),
+    } as unknown as ApiClient
+}
+
+/** A stream of the page's connects and the hub's handshake lands on it: the line is back. */
+const streamComesBack = () => act(() => { noteStreamOpened(); noteStreamHandshake({}) })
 
 /** The notice as last put up. */
 const notice = (): Toast | undefined => mocks.addToast.mock.calls.at(-1)?.[0] as Toast | undefined
@@ -341,5 +370,217 @@ describe('useStopSession', () => {
         act(() => { h.result.current.stop() })
         h.unmount()
         expect(mocks.dismissToast).toHaveBeenCalledWith('stop:session-1')
+    })
+})
+
+describe('a stop the line swallowed', () => {
+    beforeEach(() => {
+        mocks.addToast.mockReset()
+        mocks.dismissToast.mockReset()
+        mocks.toasts = []
+        vi.useFakeTimers()
+    })
+    afterEach(() => {
+        vi.useRealTimers()
+        resetStreamLive()
+    })
+
+    it('both requests failing at once is a failed stop, and the notice says it will be tried again once the line is back', async () => {
+        const api = theLineIsDown()
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        expect(h.result.current.phase).toBe('failed')
+        expect(api.forceStopSession).toHaveBeenCalledTimes(1)
+        expect(notice()).toMatchObject({ title: 'stopNotice.failed', body: 'stopNotice.failedLineBody', action: { label: 'stopNotice.retry' } })
+    })
+
+    it('is asked again once a stream of the page is back, and goes on from there', async () => {
+        const api = theLineIsDown()
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        expect(api.abortSession).toHaveBeenCalledTimes(1)
+
+        vi.mocked(api.abortSession).mockResolvedValue(undefined)
+        streamComesBack()
+        // A breath for the events the stream replayed to say whether the turn is still on.
+        await h.pass(STOP_RESEND_AFTER_STREAM_MS - 1)
+        expect(api.abortSession).toHaveBeenCalledTimes(1)
+        await h.pass(1)
+        expect(api.abortSession).toHaveBeenCalledTimes(2)
+        expect(h.result.current.phase).toBe('stopping')
+        expect(notice()).toMatchObject({ title: 'stopNotice.stopping', action: { label: 'stopNotice.force' } })
+        expect(h.onAborted).toHaveBeenCalledTimes(1)
+
+        // The hub says the turn is over.
+        h.rerender({ running: false })
+        expect(h.result.current.phase).toBe('stopped')
+        await h.pass(STOP_RESEND_AFTER_STREAM_MS * 2)
+        expect(api.abortSession).toHaveBeenCalledTimes(2)
+        expect(api.forceStopSession).toHaveBeenCalledTimes(1)
+        h.unmount()
+    })
+
+    it('is asked again on its own after a while with no stream to say the line is back, each time the line fails again, up to four times', async () => {
+        const api = theLineIsDown()
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        let asked = 1
+        for (const delay of STOP_RESEND_DELAYS_MS) {
+            await h.pass(delay - 1)
+            expect(api.abortSession).toHaveBeenCalledTimes(asked)
+            await h.pass(1)
+            asked += 1
+            expect(api.abortSession).toHaveBeenCalledTimes(asked)
+            await h.settled()
+        }
+        expect(asked).toBe(5)
+        // The notice stays as it was all along: one failed stop, not five.
+        expect(h.result.current.phase).toBe('failed')
+        expect(notice()).toMatchObject({ title: 'stopNotice.failed' })
+        // That is all that is asked on its own; a stream coming back is still heard.
+        await h.pass(STOP_RESEND_DELAYS_MS.at(-1)! * 3)
+        expect(api.abortSession).toHaveBeenCalledTimes(5)
+        vi.mocked(api.abortSession).mockResolvedValue(undefined)
+        streamComesBack()
+        await h.pass(STOP_RESEND_AFTER_STREAM_MS)
+        expect(api.abortSession).toHaveBeenCalledTimes(6)
+        expect(h.result.current.phase).toBe('stopping')
+        h.unmount()
+    })
+
+    it('is asked again at once when the browser says the network is back', async () => {
+        const api = theLineIsDown()
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        vi.mocked(api.abortSession).mockResolvedValue(undefined)
+        await act(async () => { window.dispatchEvent(new Event('online')) })
+        await h.settled()
+        expect(api.abortSession).toHaveBeenCalledTimes(2)
+        expect(h.result.current.phase).toBe('stopping')
+        h.unmount()
+    })
+
+    it('is not asked again once its notice is closed: that is the user letting it be', async () => {
+        const api = theLineIsDown()
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        act(() => { h.result.current.dismiss() })
+        await h.pass(STOP_RESEND_DELAYS_MS.reduce((sum, ms) => sum + ms, 0) * 2)
+        streamComesBack()
+        await h.pass(STOP_RESEND_AFTER_STREAM_MS * 2)
+        expect(api.abortSession).toHaveBeenCalledTimes(1)
+        expect(notice()).toMatchObject({ title: 'stopNotice.failed', body: 'stopNotice.failedLineBody' })
+        // The notice was closed: nothing new is put up.
+        mocks.addToast.mockClear()
+        streamComesBack()
+        await h.pass(STOP_RESEND_AFTER_STREAM_MS * 2)
+        expect(mocks.addToast).not.toHaveBeenCalled()
+        h.unmount()
+    })
+
+    it.each([
+        ['the hub refused it', new ApiError('HTTP 500: {"error":"engine gone"}', 500, 'engine_unresponsive')],
+        ['the hub said the session has nothing to stop', new ApiError('HTTP 409', 409, 'session_inactive')],
+    ] as const)('is not asked again when %s: that is not the line', async (_case, error) => {
+        const api = {
+            abortSession: vi.fn().mockRejectedValue(new TypeError('Failed to fetch')),
+            forceStopSession: vi.fn().mockRejectedValue(error),
+        } as unknown as ApiClient
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        expect(h.result.current.phase).toBe('failed')
+        expect(notice()).toMatchObject({ title: 'stopNotice.failed', body: '' })
+        await h.pass(STOP_RESEND_DELAYS_MS.reduce((sum, ms) => sum + ms, 0) * 2)
+        streamComesBack()
+        await h.pass(STOP_RESEND_AFTER_STREAM_MS * 2)
+        expect(api.abortSession).toHaveBeenCalledTimes(1)
+        h.unmount()
+    })
+
+    it('is asked again when the page gave up waiting for the process to end: nothing came back, which is the line too', async () => {
+        const api = {
+            abortSession: vi.fn().mockRejectedValue(new TypeError('Failed to fetch')),
+            forceStopSession: vi.fn(() => new Promise<ForceStopResponse>(() => {})),
+        } as unknown as ApiClient
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.pass(FORCE_STOP_DEADLINE_MS)
+        expect(h.result.current.phase).toBe('failed')
+        expect(notice()).toMatchObject({ title: 'stopNotice.failed', body: 'stopNotice.failedLineBody' })
+        await h.pass(STOP_RESEND_DELAYS_MS[0]!)
+        expect(api.abortSession).toHaveBeenCalledTimes(2)
+        h.unmount()
+    })
+
+    it.each([
+        ['the page stopped waiting for the process to end', new ApiTimeoutError('POST', 30_000)],
+        ['a proxy answered for a hub it cannot reach', new ApiError('HTTP 502 Bad Gateway', 502)],
+    ] as const)('is asked again when %s: the hub was not heard', async (_case, error) => {
+        const api = {
+            abortSession: vi.fn().mockRejectedValue(new TypeError('Failed to fetch')),
+            forceStopSession: vi.fn().mockRejectedValue(error),
+        } as unknown as ApiClient
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        expect(h.result.current.owed).toBe(true)
+        vi.mocked(api.abortSession).mockResolvedValue(undefined)
+        await h.pass(STOP_RESEND_DELAYS_MS[0]!)
+        expect(api.abortSession).toHaveBeenCalledTimes(2)
+        expect(h.result.current.phase).toBe('stopping')
+        h.unmount()
+    })
+
+    it('with the session stopping on its own meanwhile is stopped, and nothing is asked again', async () => {
+        const api = theLineIsDown()
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        streamComesBack()
+        h.rerender({ running: false })
+        await h.pass(STOP_RESEND_AFTER_STREAM_MS * 2)
+        await h.pass(STOP_RESEND_DELAYS_MS.reduce((sum, ms) => sum + ms, 0))
+        expect(h.result.current.phase).toBe('stopped')
+        expect(api.abortSession).toHaveBeenCalledTimes(1)
+    })
+
+    it('asked for again by hand, the new attempt is not undone by the answer to the earlier ask', async () => {
+        const api = theLineIsDown()
+        let answer!: () => void
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        // The ask made on its own is out, and hangs.
+        vi.mocked(api.abortSession).mockImplementationOnce(() => new Promise<void>((resolve) => { answer = resolve }))
+        await act(async () => { window.dispatchEvent(new Event('online')) })
+        expect(api.abortSession).toHaveBeenCalledTimes(2)
+        // The user does not wait for it: Retry.
+        vi.mocked(api.forceStopSession).mockResolvedValue({ ok: true, outcome: 'killed', pausedTasks: 0 })
+        act(() => { h.result.current.retry() })
+        await h.settled()
+        expect(h.result.current.phase).toBe('forced')
+        // The hung ask is heard after all: the stop is over, and it does not reopen it.
+        await act(async () => { answer() })
+        expect(h.result.current.phase).toBe('forced')
+        await h.pass(STOP_FORCE_AFTER_MS)
+        expect(api.abortSession).toHaveBeenCalledTimes(2)
+        h.unmount()
+    })
+
+    it('goes with the view: nothing is asked for a session the user left', async () => {
+        const api = theLineIsDown()
+        const h = setup({}, api)
+        act(() => { h.result.current.stop() })
+        await h.settled()
+        h.unmount()
+        await act(async () => { await vi.advanceTimersByTimeAsync(STOP_RESEND_DELAYS_MS.reduce((sum, ms) => sum + ms, 0) * 2) })
+        streamComesBack()
+        expect(api.abortSession).toHaveBeenCalledTimes(1)
     })
 })

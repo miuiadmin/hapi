@@ -1037,6 +1037,7 @@ export default {
   'stopNotice.detached': 'Marked as stopped here',
   'stopNotice.detachedBody': 'The agent\'s machine cannot be reached right now. It will be stopped again once it is back.',
   'stopNotice.failed': 'Could not stop',
+  'stopNotice.failedLineBody': 'The server could not be reached. The stop will be tried again once the line is back.',
   'stopNotice.retry': 'Retry',
   'composer.switchRemote': 'Switch to remote mode',
   'composer.attach': 'Attach file',

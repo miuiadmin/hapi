@@ -889,6 +889,7 @@ export default {
   'stopNotice.detached': 'Остановлено на стороне сервера',
   'stopNotice.detachedBody': 'Машина агента сейчас недоступна. Как только она подключится, остановка будет повторена.',
   'stopNotice.failed': 'Не удалось остановить',
+  'stopNotice.failedLineBody': 'Сервер недоступен. Как только связь вернётся, остановка будет повторена.',
   'stopNotice.retry': 'Повторить',
   'composer.switchRemote': 'Переключиться в удалённый режим',
   'composer.attach': 'Прикрепить файл',

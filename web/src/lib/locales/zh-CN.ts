@@ -1035,6 +1035,7 @@ export default {
   'stopNotice.detached': '已在这边停下',
   'stopNotice.detachedBody': '代理所在的机器现在联系不上，连上后会再停一次。',
   'stopNotice.failed': '停不下来',
+  'stopNotice.failedLineBody': '连不上服务器。线路恢复后会自动再试。',
   'stopNotice.retry': '重试',
   'composer.switchRemote': '切换到远程模式',
   'composer.attach': '添加文件',

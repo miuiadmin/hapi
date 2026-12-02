@@ -970,6 +970,7 @@ export default {
   'stopNotice.detached': 'こちら側で停止しました',
   'stopNotice.detachedBody': 'エージェントのマシンに今は接続できません。接続が戻り次第、もう一度停止します。',
   'stopNotice.failed': '停止できませんでした',
+  'stopNotice.failedLineBody': 'サーバーに接続できません。接続が戻り次第、自動でもう一度試します。',
   'stopNotice.retry': '再試行',
   'composer.switchRemote': 'リモートモードに切り替え',
   'composer.attach': 'ファイルを添付',

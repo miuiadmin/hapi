@@ -51,4 +51,16 @@ describe('the notice of a stop', () => {
         expect(view('forced', 0, 1).body).toBe('stopNotice.forcedBody stopNotice.forcedTasks:{"count":1}')
         expect(view('detached', 0, 1).body).not.toContain('forcedTasks')
     })
+
+    it('of a stop that failed on the line says it will be tried again, and stays up with Retry as ever', () => {
+        const notice = stopNoticeFor({ phase: 'failed', parkedCount: 0, pausedTasks: 0, owed: true }, actions, t)
+        expect(notice).toEqual({
+            title: 'stopNotice.failed',
+            body: 'stopNotice.failedLineBody',
+            action: { label: 'stopNotice.retry', onClick: actions.retry },
+            durationMs: null,
+        })
+        // One the hub refused is not said that of: nothing asks for it again on its own.
+        expect(view('failed').body).toBe('')
+    })
 })

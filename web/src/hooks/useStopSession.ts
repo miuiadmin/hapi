@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, type ApiClient } from '@/api/client'
+import { ApiError, ApiTimeoutError, type ApiClient } from '@/api/client'
 import type { ForceStopOutcome } from '@hapi/protocol/schemas'
 import { stopNoticeFor } from '@/components/StopNotice'
+import { useStreamsLive } from '@/lib/streamLive'
 import { useOptionalToast } from '@/lib/toast-context'
 import { useTranslation } from '@/lib/use-translation'
 
@@ -12,6 +13,29 @@ import { useTranslation } from '@/lib/use-translation'
 export const STOP_FORCE_AFTER_MS = 5_000
 /** Past this a stop the hub has not answered is reported as failed: the hub ends a process within about half a minute. */
 export const FORCE_STOP_DEADLINE_MS = 35_000
+/**
+ * A stop whose requests the line swallowed — a proxy refusing the connection, a route that drops packets — is
+ * asked of the hub again on its own: this long after, and again each time the line fails, each wait longer
+ * than the one before, this many times at most. Past them the stop stays as one the user can ask for again.
+ */
+export const STOP_RESEND_DELAYS_MS: readonly number[] = [3_000, 6_000, 12_000, 30_000]
+/**
+ * A stream of the page is back with its handshake: the stop is asked again after this breath, in which the
+ * events the stream replayed say whether the turn is still on.
+ */
+export const STOP_RESEND_AFTER_STREAM_MS = 500
+
+/**
+ * Whether a request failed because the line took it and nothing came back, as against the hub refusing it:
+ * its answer is the hub's own and is final for the stop. Fetch's word for it is a TypeError; a request the
+ * page gave up waiting for never had its answer; a proxy in front of the hub answers for it when the hub
+ * cannot be reached, with a status and no code of the hub's.
+ */
+export function theLineFailed(error: unknown): boolean {
+    if (error instanceof TypeError || error instanceof ApiTimeoutError) return true
+    return error instanceof ApiError && error.code === undefined
+        && (error.status === 502 || error.status === 503 || error.status === 504)
+}
 
 /**
  * - `stopping`: the abort is out; the agent has not stopped yet.
@@ -67,6 +91,11 @@ export type StopSessionState = {
     busy: boolean
     /** The last stop left rows in the queue: they are parked at once. */
     parkedAtOnce: boolean
+    /**
+     * The last stop failed because the line took its requests, and the hub has not been heard since: it is
+     * asked again on its own once the line is back, unless the notice is closed.
+     */
+    owed: boolean
     /** Starts a stop. The notice is up at once, before anything is asked of the hub. */
     stop: () => void
     /** Ends the session's process now, without waiting. */
@@ -87,9 +116,11 @@ type Progress = {
      * for the rows: the turn it was about is back. Its notice stays its time.
      */
     over: boolean
+    /** The stop failed on the line and is to be asked again (see `owed` of what the hook returns). */
+    owed: boolean
 }
 
-const NO_PROGRESS: Progress = { phase: null, pausedTasks: 0, over: false }
+const NO_PROGRESS: Progress = { phase: null, pausedTasks: 0, over: false, owed: false }
 
 /**
  * Stop the session, and say what is becoming of it in a floating notice.
@@ -110,6 +141,7 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
     const phase = askedFor === sessionId ? progress.phase : null
     const pausedTasks = askedFor === sessionId ? progress.pausedTasks : 0
     const over = askedFor === sessionId ? progress.over : false
+    const owed = askedFor === sessionId && progress.phase === 'failed' && progress.owed
 
     const attemptRef = useRef(0)
     const phaseRef = useRef<StopPhase | null>(null)
@@ -126,11 +158,32 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
 
     const noticeKey = `stop:${sessionId}`
 
-    const publish = useCallback((next: StopPhase | null, pausedTasksNow = 0) => {
+    /** Whether the hub has not heard the stop for the line, and it is to be asked again. */
+    const owedRef = useRef(false)
+    /** Asks made on the stop's own so far (see `STOP_RESEND_DELAYS_MS`). */
+    const resendsRef = useRef(0)
+    const resendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    /** An ask made on the stop's own is out. */
+    const resendingRef = useRef(false)
+    /** Set below, once it is defined: what a stop that failed on the line is given. */
+    const askAgainLaterRef = useRef<() => void>(() => {})
+
+    const clearResendTimer = useCallback(() => {
+        if (resendTimerRef.current !== null) {
+            clearTimeout(resendTimerRef.current)
+            resendTimerRef.current = null
+        }
+    }, [])
+
+    const publish = useCallback((next: StopPhase | null, pausedTasksNow = 0, failedOnTheLine = false) => {
         phaseRef.current = next
+        // Only a failed stop can be owed; anything else is the stop heard, given up, or over.
+        const nextOwed = next === 'failed' && failedOnTheLine
+        owedRef.current = nextOwed
+        if (!nextOwed) clearResendTimer()
         setAskedFor(sessionId)
-        setProgress({ phase: next, pausedTasks: pausedTasksNow, over: false })
-    }, [sessionId])
+        setProgress({ phase: next, pausedTasks: pausedTasksNow, over: false, owed: nextOwed })
+    }, [sessionId, clearResendTimer])
 
     /** Have the hub end the session's process. The request's answer ends the stop, one way or the other. */
     const beginForce = useCallback((attempt: number) => {
@@ -146,11 +199,13 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
         const noAnswer = new Promise<null>((resolve) => {
             timer = setTimeout(() => resolve(null), FORCE_STOP_DEADLINE_MS)
         })
-        const settle = (stop: StopPhase | null, pausedTasksNow = 0) => {
+        const settle = (stop: StopPhase | null, pausedTasksNow = 0, error?: unknown) => {
             clearTimeout(timer)
             if (attempt !== attemptRef.current) return
             forcingRef.current = false
-            publish(stop, pausedTasksNow)
+            // With no outcome the hub was not heard from, which is the line as much as a request refused.
+            publish(stop, pausedTasksNow, stop === 'failed' && (error === undefined || theLineFailed(error)))
+            if (owedRef.current) askAgainLaterRef.current()
         }
         Promise.race([hub.forceStopSession(sessionId, { kill: latest.current.canKill }), noAnswer]).then(
             (result) => {
@@ -161,7 +216,7 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
                     typeof paused === 'number' && Number.isFinite(paused) ? paused : 0,
                 )
             },
-            () => settle('failed'),
+            (error: unknown) => settle('failed', 0, error),
         )
     }, [publish, sessionId])
 
@@ -170,6 +225,8 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
         const attempt = ++attemptRef.current
         forcingRef.current = false
         dismissedRef.current = false
+        resendsRef.current = 0
+        resendingRef.current = false
         publish('stopping')
         const hub = latest.current.api
         if (!hub) {
@@ -205,8 +262,58 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
 
     const dismiss = useCallback(() => {
         dismissedRef.current = true
+        // Closed: the user lets the session be, and nothing is asked of the hub on the stop's own any more.
+        owedRef.current = false
+        clearResendTimer()
         toastRef.current?.dismissToast(noticeKey)
-    }, [noticeKey])
+    }, [noticeKey, clearResendTimer])
+
+    /**
+     * Asks the hub for the stop again, quietly: the notice is left as it is until the hub hears. It does —
+     * the stop is under way as if pressed now, with its five seconds. The line fails again — it is owed
+     * still, and asked again later. The hub refuses — that is its word, and ends the process as ever.
+     */
+    const askAgain = useCallback(() => {
+        clearResendTimer()
+        if (!owedRef.current || phaseRef.current !== 'failed' || dismissedRef.current || resendingRef.current) return
+        const hub = latest.current.api
+        if (!hub) return
+        const attempt = attemptRef.current
+        resendingRef.current = true
+        hub.abortSession(sessionId).then(
+            () => {
+                resendingRef.current = false
+                // Asked for again by hand meanwhile: that attempt is the stop's now.
+                if (attempt !== attemptRef.current || phaseRef.current !== 'failed') return
+                publish('stopping')
+                latest.current.onAborted?.()
+            },
+            (error: unknown) => {
+                resendingRef.current = false
+                if (attempt !== attemptRef.current || phaseRef.current !== 'failed') return
+                if (theLineFailed(error)) {
+                    askAgainLaterRef.current()
+                    return
+                }
+                if (error instanceof ApiError && error.code === 'session_inactive') {
+                    publish('stopped')
+                    return
+                }
+                beginForce(attempt)
+            },
+        )
+    }, [publish, sessionId, beginForce, clearResendTimer])
+
+    /** Has the stop asked again on its own, once for each of its waits. */
+    const askAgainLater = useCallback(() => {
+        clearResendTimer()
+        if (!owedRef.current || dismissedRef.current) return
+        if (resendsRef.current >= STOP_RESEND_DELAYS_MS.length) return
+        const delay = STOP_RESEND_DELAYS_MS[resendsRef.current]
+        resendsRef.current += 1
+        resendTimerRef.current = setTimeout(askAgain, delay)
+    }, [askAgain, clearResendTimer])
+    askAgainLaterRef.current = askAgainLater
 
     const send = useCallback(() => {
         dismiss()
@@ -265,7 +372,7 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
             toastRef.current?.dismissToast(noticeUpForRef.current)
         }
         noticeUpForRef.current = noticeKey
-        const view = stopNoticeFor({ phase, parkedCount, pausedTasks }, { force, retry: force, send }, noticeT.current)
+        const view = stopNoticeFor({ phase, parkedCount, pausedTasks, owed }, { force, retry: force, send }, noticeT.current)
         addToastRef.current({
             key: noticeKey,
             title: view.title,
@@ -275,7 +382,7 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
             action: view.action,
             durationMs: view.durationMs,
         })
-    }, [phase, parkedCount, pausedTasks, noticeKey, force, send])
+    }, [phase, parkedCount, pausedTasks, owed, noticeKey, force, send])
     // Up, and then not: closed from the toast itself, or its time up. That is the notice
     // dismissed, like from anything of its own. Known as the list is read, so that the notice
     // is not put straight back up in the same round that it went down.
@@ -287,9 +394,26 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
     }
     wasUpRef.current = noticeIsUp
 
+    // The line is back, as a stream of the page says it is: the stop is asked again, unless the session stopped
+    // meanwhile (the events the stream replayed say so, and what the hub says of the session is gone by above).
+    const streamsLive = useStreamsLive()
+    useEffect(() => {
+        if (!streamsLive) return
+        const timer = setTimeout(askAgain, STOP_RESEND_AFTER_STREAM_MS)
+        return () => clearTimeout(timer)
+    }, [streamsLive, askAgain])
+
+    // Or as the browser says it is.
+    useEffect(() => {
+        const onOnline = () => { askAgain() }
+        window.addEventListener('online', onOnline)
+        return () => window.removeEventListener('online', onOnline)
+    }, [askAgain])
+
     // Gone with the view of the session: the stop itself goes on in the hub, and its result is the session's state.
     useEffect(() => () => {
         attemptRef.current += 1
+        if (resendTimerRef.current !== null) clearTimeout(resendTimerRef.current)
         toastRef.current?.dismissToast(noticeKeyRef.current)
     }, [])
 
@@ -297,6 +421,7 @@ export function useStopSession(input: UseStopSessionInput): StopSessionState {
         phase,
         busy: stopIsUnderWay(phase),
         parkedAtOnce: stopLeftRowsWaiting(phase) && !over,
+        owed,
         stop,
         force,
         // The same ask: the abort had its chance.

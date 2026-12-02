@@ -8,6 +8,11 @@ export type StopNoticeFacts = {
     parkedCount: number
     /** Scheduled tasks paused because their prompt was waiting. */
     pausedTasks: number
+    /**
+     * The stop failed because the line took its requests: it will be asked again on its own once the line
+     * is back, which is worth saying, since the notice is to stay up meanwhile.
+     */
+    owed?: boolean
 }
 
 /** What the user can do from the notice. */
@@ -88,7 +93,7 @@ export function stopNoticeFor(facts: StopNoticeFacts, actions: StopNoticeActions
         case 'failed':
             return {
                 title: t('stopNotice.failed'),
-                body: '',
+                body: facts.owed === true ? t('stopNotice.failedLineBody') : '',
                 action: { label: t('stopNotice.retry'), onClick: actions.retry },
                 durationMs: null,
             }
