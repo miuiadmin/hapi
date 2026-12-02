@@ -4,7 +4,7 @@ import type { MessageContextResponse, MessagesResponse } from '@hapi/protocol/ap
 import { Store } from '../../store'
 import { EventPublisher } from '../../sync/eventPublisher'
 import { countConversationRows, isConversationRow } from '../../sync/conversationRows'
-import { MessageService } from '../../sync/messageService'
+import { FIRST_PAINT_WIDEN_LIMIT, MessageService } from '../../sync/messageService'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { createMessagesRoutes } from './messages'
@@ -108,7 +108,7 @@ describe('GET /api/sessions/:id/messages?minConversation', () => {
         return store.sessions.getOrCreateSession(tag, { path: '/p', machineId: 'm', flavor: 'claude' }, null, 'default').id
     }
 
-    it('answers a tool-only tail with the full page instead of the short one', async () => {
+    it('answers a tool-only tail with a widened page instead of the short one', async () => {
         const store = new Store(':memory:')
         const sessionId = newSession(store, 'open-fast')
         // The newest 20 rows are pure tool activity; the one before is the prompt.
@@ -126,11 +126,33 @@ describe('GET /api/sessions/:id/messages?minConversation', () => {
         const response = await app.request(`/api/sessions/${sessionId}/messages?limit=20&minConversation=1`)
         expect(response.status).toBe(200)
         const page = await response.json() as MessagesResponse
-        expect(page.page.limit).toBe(200)
+        expect(page.page.limit).toBe(FIRST_PAINT_WIDEN_LIMIT)
         expect(page.page.direction).toBe('latest')
         expect(page.messages).toHaveLength(22)
         expect(countConversationRows(page.messages)).toBe(1)
         expect(page.page.hasMore).toBe(false)
+    })
+
+    it('caps minConversation widening at FIRST_PAINT_WIDEN_LIMIT (60) rows instead of 200', async () => {
+        const store = new Store(':memory:')
+        const sessionId = newSession(store, 'open-long-tools')
+        seed(store, sessionId, userPrompt('q0'), 1000)
+        for (let i = 1; i <= 100; i++) {
+            seed(store, sessionId, i % 2 === 0 ? toolUse(`t${i}`) : toolResult(`t${i - 1}`), 1000 + i)
+        }
+        const app = createApp(store)
+
+        const widened = await (await app.request(`/api/sessions/${sessionId}/messages?limit=20&minConversation=1`)).json() as MessagesResponse
+        expect(FIRST_PAINT_WIDEN_LIMIT).toBe(60)
+        expect(widened.page.limit).toBe(FIRST_PAINT_WIDEN_LIMIT)
+        expect(widened.messages).toHaveLength(60)
+        expect(widened.page.hasMore).toBe(true)
+
+        // A request already wider than the cap is never shrunk.
+        const wider = await (await app.request(`/api/sessions/${sessionId}/messages?limit=80&minConversation=1`)).json() as MessagesResponse
+        expect(wider.page.limit).toBe(80)
+        expect(wider.messages).toHaveLength(80)
+        expect(wider.page.hasMore).toBe(true)
     })
 
     it('leaves a tail that already carries conversation at the requested size', async () => {

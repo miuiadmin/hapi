@@ -38,6 +38,14 @@ export type CliCancelAckResult = 'removed' | 'in-flight' | 'indeterminate' | 'co
 export const CANCEL_PROBE_DEFAULT_MS = 2_000
 
 /**
+ * How far a short latest page is widened when it holds less conversation than
+ * the caller asked for (`minConversation`): far enough to reach the turn's
+ * first words past a run of tool activity, short enough to stay a first-paint
+ * request on a slow line. Never more than `MESSAGES_PAGE_MAX`.
+ */
+export const FIRST_PAINT_WIDEN_LIMIT = Math.min(60, MESSAGES_PAGE_MAX)
+
+/**
  * A device cancels a send while a request of it is on the wire, and may be gone by the time that
  * request lands here (the page was closed, reloaded, or put behind other apps): the cancel came
  * for a row that did not exist yet — or for one that a later attempt of the message will follow
@@ -641,13 +649,15 @@ export class MessageService {
             && before === null
             && !page.page.reset
             && page.page.hasMore
-            && options.limit < MESSAGES_PAGE_MAX
+            && options.limit < FIRST_PAINT_WIDEN_LIMIT
             && countConversationRows(page.messages) < options.minConversation
         ) {
             // The newest rows are pure tool activity, which the web folds into
-            // one collapsed card: answer with the full page so the client does
-            // not need a second, serial request for the context before first paint.
-            return this.getLatestOrBeforeMessagesPage(sessionId, MESSAGES_PAGE_MAX, null, epoch, false, label)
+            // one collapsed card: answer with a wider page so the client does
+            // not need a second, serial request for the context before first
+            // paint. No wider than FIRST_PAINT_WIDEN_LIMIT: on a slow line a
+            // 200-row first page is seconds of download for a screenful.
+            return this.getLatestOrBeforeMessagesPage(sessionId, FIRST_PAINT_WIDEN_LIMIT, null, epoch, false, label)
         }
         return page
     }
