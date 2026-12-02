@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { TELEMETRY_KINDS } from '@hapi/protocol/telemetry'
 import { resetSendPipelines, useSendMessage } from './useSendMessage'
-import { resetSendOutbox } from '@/lib/sendOutbox'
+import { listSends, resetSendOutbox } from '@/lib/sendOutbox'
 import type { ApiClient } from '@/api/client'
 import { resetTurnLatencyForTests } from '@/chat/turnLatency'
 
@@ -77,6 +77,96 @@ beforeEach(() => {
 
 afterEach(() => {
     vi.useRealTimers()
+})
+
+describe('a request the watchdog stopped', () => {
+    type Row = { id: string; localId: string; createdAt: number; invokedAt: number | null; status: string; originalText?: string }
+    /** What the tests let the hook see of its message window, and who is watching it. */
+    async function windowOfTheHook() {
+        const { getMessageWindowState, subscribeMessageWindow } = await import('@/lib/message-window-store')
+        const rows: Row[] = []
+        const listeners = new Set<() => void>()
+        vi.mocked(getMessageWindowState).mockImplementation(() => ({ messages: rows }) as never)
+        vi.mocked(subscribeMessageWindow).mockImplementation((_sessionId: string, listener: () => void) => {
+            listeners.add(listener)
+            return () => { listeners.delete(listener) }
+        })
+        return {
+            rows,
+            /** The window tells its readers that a row changed, as it does when the hub's echo reaches the page. */
+            changed: () => { for (const listener of [...listeners]) listener() },
+        }
+    }
+
+    /** An api whose POST is never answered: it goes on until its request is stopped here, and fails then as a stopped fetch does. */
+    function stalledApi() {
+        const requests: AbortSignal[] = []
+        const sendMessage = vi.fn((_sessionId: string, _text: string, _localId: string, _a: unknown, _scheduledAt: unknown, _deliveryMode: unknown, options?: { signal?: AbortSignal }) =>
+            new Promise<void>((_resolve, reject) => {
+                const signal = options!.signal!
+                requests.push(signal)
+                signal.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError')), { once: true })
+            }))
+        return { requests, api: { sendMessage } as unknown as ApiClient }
+    }
+
+    afterEach(async () => {
+        const { getMessageWindowState, subscribeMessageWindow } = await import('@/lib/message-window-store')
+        vi.mocked(getMessageWindowState).mockImplementation(() => ({ messages: [] }) as never)
+        vi.mocked(subscribeMessageWindow).mockImplementation(() => () => {})
+    })
+
+    it('is reported as a late error: the request ended without an answer, and the row is left as not sent', async () => {
+        vi.useFakeTimers()
+        const window = await windowOfTheHook()
+        const { requests, api } = stalledApi()
+        const { result } = renderHook(() => useSendMessage(api, 'session-A', { isActive: true }), { wrapper: createWrapper() })
+
+        await act(async () => { await result.current.sendMessage('wedged send') })
+        window.rows.push({ id: 'local-id-1', localId: 'local-id-1', createdAt: 1, invokedAt: null, status: 'sending', originalText: 'wedged send' })
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_100); await vi.advanceTimersByTimeAsync(0) })
+
+        expect(requests[0]!.aborted).toBe(true)
+        expect(stallEvents().map((event) => event.outcome)).toEqual(['timeout-marked', 'late-error'])
+        expectSchemaValid(stallEvents()[1])
+        // The row is the user's to retry, and is brought back as not sent by a reload.
+        expect(listSends('session-A')).toEqual([expect.objectContaining({ failed: '', input: expect.objectContaining({ localId: 'local-id-1' }) })])
+    })
+
+    it('and as a late success once the hub echoes its row: the request had landed after all', async () => {
+        vi.useFakeTimers()
+        const window = await windowOfTheHook()
+        const { api } = stalledApi()
+        const { result } = renderHook(() => useSendMessage(api, 'session-A', { isActive: true }), { wrapper: createWrapper() })
+
+        await act(async () => { await result.current.sendMessage('wedged send') })
+        window.rows.push({ id: 'local-id-1', localId: 'local-id-1', createdAt: 1, invokedAt: null, status: 'sending', originalText: 'wedged send' })
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_100); await vi.advanceTimersByTimeAsync(0) })
+        expect(stallEvents().map((event) => event.outcome)).toEqual(['timeout-marked', 'late-error'])
+
+        // The hub did have the request: its echo of the row turns up now, with the page's failed mark on it.
+        window.rows[0] = { ...window.rows[0]!, id: 'server-1', status: 'failed' }
+        act(() => { window.changed() })
+
+        expect(stallEvents().map((event) => event.outcome)).toEqual(['timeout-marked', 'late-error', 'late-success'])
+        expectSchemaValid(stallEvents()[2])
+        // Nothing is left to retry: the message is the hub's.
+        expect(listSends('session-A')).toEqual([])
+    })
+
+    it('while a row that failed for the network\'s own reasons, and is echoed after all, is no stall', async () => {
+        const window = await windowOfTheHook()
+        const api = { sendMessage: vi.fn(async () => { throw new Error('Failed to fetch') }) } as unknown as ApiClient
+        const { result } = renderHook(() => useSendMessage(api, 'session-A', { isActive: true }), { wrapper: createWrapper() })
+
+        await act(async () => { await result.current.sendMessage('lost answer') })
+        window.rows.push({ id: 'local-id-1', localId: 'local-id-1', createdAt: 1, invokedAt: null, status: 'failed', originalText: 'lost answer' })
+        window.rows[0] = { ...window.rows[0]!, id: 'server-1' }
+        act(() => { window.changed() })
+
+        expect(listSends('session-A')).toEqual([])
+        expect(stallEvents()).toHaveLength(0)
+    })
 })
 
 describe('useSendMessage send_stall telemetry', () => {

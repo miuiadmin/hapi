@@ -388,14 +388,19 @@ function useQueuedMessageActions(input: {
         // holding is remembered so that its echo is cancelled when it turns up.
         const canDismiss = failed && !fromTask && !operationPending
         const removeFailedRow = () => {
-            clearSendFailure(sessionId, localId)
-            removeOptimisticMessage(sessionId, localId)
             // A failed row is the user's only copy of its message, and is brought back by a reload
             // for as long as it is in the outbox (lib/sendOutbox): dropped here, it is out of it.
             // Retried before? Another request of it may be on its way, as for one sent again
             // (the outbox holds the send as it left the composer: a retry or a replay carries no text).
             const again = listSends(sessionId).some((send) => send.input.localId === localId
                 && send.input.draftWrites.some((write) => write.text === null))
+            // Whatever is still on this device for the message is stopped first, as Cancel stops a send on
+            // the wire: a request of it still out, a retry fetching back its files' previews, or one
+            // waiting for the wire. A request left out would put the row back when it failed later, as a
+            // message the user had not dropped; a retry left waiting would send it after all.
+            inputRef.current.onCancelSending?.(localId)
+            clearSendFailure(sessionId, localId)
+            removeOptimisticMessage(sessionId, localId)
             forgetSend(sessionId, localId)
             if (!hasServerEcho) {
                 markSendAborted(sessionId, localId, again ? { again: true } : {})

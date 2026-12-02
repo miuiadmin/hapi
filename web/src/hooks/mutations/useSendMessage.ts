@@ -37,10 +37,15 @@ export type SendMessageInput = {
     draftWrites: DraftWrites[]
 }
 
-/** A POST that never settles would leave the optimistic row spinning
- * forever (wedged proxy, dead runner mid-request). Flip the visual state
- * to failed after this long so the retry affordance appears; a late
- * settlement still overwrites via onSuccess/onError as usual. */
+/**
+ * How long a POST may go without an answer before it is given up on here. Its request is stopped,
+ * its row says it was not sent, with a retry, and the wire is free for what was typed behind it.
+ *
+ * What became of the message is not known at that point: the hub may be holding the request still.
+ * So the row is not handed back to the composer, to be sent again as another message — a retry of it
+ * goes out under the same id, which the hub takes as the same message — and should the hub's echo of
+ * the row turn up after all, the row is set right (`rightEchoedFailedRows`).
+ */
 const SEND_WATCHDOG_MS = 10_000
 
 export type SendMessageAcceptance = {
@@ -356,6 +361,13 @@ const HANDED_BACK_KEEP = 8
  * to the page that saw the failure; a failed row brought back by a reload is set right as sent.
  */
 const failedWhileBusy = new Set<string>()
+/**
+ * Sends whose request the watchdog stopped, by session and local id: should the hub's echo of their row
+ * turn up after all, the request had landed, which is said of the stall (`rightRow`). Only the last few
+ * are kept in mind — a stalled send whose echo is coming comes within moments.
+ */
+const stalledSends = new Set<string>()
+const STALLED_KEEP = 32
 
 function pipelineFor(sessionId: string): SendPipeline {
     let pipeline = pipelines.get(sessionId)
@@ -394,6 +406,7 @@ export function resetSendPipelines(): void {
     pipelines.clear()
     handedBack.clear()
     failedWhileBusy.clear()
+    stalledSends.clear()
 }
 
 /**
@@ -661,6 +674,18 @@ function rightRow(sessionId: string, row: DecryptedMessage): void {
     const queued = failedWhileBusy.delete(row.localId!)
     if (row.status === 'failed') updateMessageStatus(sessionId, row.localId!, queued ? 'queued' : 'sent')
     forgetSend(sessionId, row.localId!)
+    // Its request was stopped by the watchdog, and had reached the hub after all: the one outcome of a
+    // stall that the request itself cannot report, since it was ended here.
+    if (stalledSends.delete(`${sessionId}\u0000${row.localId!}`)) {
+        try {
+            telemetryClient.capture('diag', 'send_stall', {
+                pendingMs: SEND_WATCHDOG_MS,
+                outcome: 'late-success'
+            }, { sessionId })
+        } catch {
+            // fail-silent
+        }
+    }
 }
 
 function rightEchoedFailedRows(sessionId: string): void {
@@ -1087,8 +1112,7 @@ export function useSendMessage(
             const watchdogFired = { current: false }
             const watchdog = setTimeout(() => {
                 // Still pending: surface a retry affordance instead of an
-                // endless spinner. Purely visual — the mutation keeps running,
-                // and any eventual onSuccess/onError transition overwrites
+                // endless spinner. Any eventual onSuccess/onError transition overwrites
                 // this status (or removes the row) as usual.
                 updateMessageStatus(input.sessionId, input.localId, 'failed')
                 watchdogFired.current = true
@@ -1100,6 +1124,11 @@ export function useSendMessage(
                 } catch {
                     // fail-silent
                 }
+                // The request is stopped here and now. Left to end on its own it can be minutes (a wedged
+                // proxy, a dead line), and while it is out nothing else of this session is posted (pump):
+                // every message typed since, and every retry, waited for it. Its onError follows at once.
+                const onTheWire = pipelineFor(input.sessionId).inflight
+                if (onTheWire?.localId === input.localId) onTheWire.controller.abort()
             }, SEND_WATCHDOG_MS)
             return {
                 agentBusyWhenRequested: isSessionThinkingRef.current,
@@ -1182,6 +1211,20 @@ export function useSendMessage(
                     // fail-silent
                 }
             }
+            // The watchdog stopped this request (SEND_WATCHDOG_MS). It is not the user's cancel, though
+            // the browser says the same of both, and what became of the message is not known: the hub may
+            // be holding the request still. The row stays as the failed one the watchdog made of it, and
+            // a retry goes out under the same id. Said as why it failed, the abort's own words would have
+            // the user stopping a request, which did not happen.
+            const stalled = context?.watchdogFired.current === true && error !== null && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError'
+            if (stalled) {
+                stalledSends.add(`${input.sessionId}\u0000${input.localId}`)
+                while (stalledSends.size > STALLED_KEEP) {
+                    const oldest = stalledSends.values().next().value
+                    if (oldest === undefined) break
+                    stalledSends.delete(oldest)
+                }
+            }
             // These stay in the thread as a failed bubble, so the user retries
             // from the row:
             // - sends with attachments: the composer-restore path can only
@@ -1209,15 +1252,15 @@ export function useSendMessage(
             // a live send with others still behind it stays as a failed row
             // too, since they may be refused a moment later and their error
             // take the place of this one's before the composer has taken this
-            // text.
+            // text. So does one the watchdog gave up on (see `stalled`).
             const lastOfItsSends = pipeline.queued.length === 0 && pipeline.posting.size <= 1
             const aPageToTakeIt = pipeline.mounts > 0 || (sentFrom.get(input)?.mounts ?? 0) > 0
             const toTheComposer = aPageToTakeIt && leftAComposer(input)
                 && (!input.live || (isSessionInactiveError(error) && lastOfItsSends))
-            if ((input.attachments && input.attachments.length > 0) || !toTheComposer) {
+            if (stalled || (input.attachments && input.attachments.length > 0) || !toTheComposer) {
                 updateMessageStatus(input.sessionId, input.localId, 'failed')
                 // What the hub said, in its own words, without the envelope.
-                const reason = error instanceof Error ? apiErrorMessage(error, error.message).trim() : ''
+                const reason = stalled ? '' : error instanceof Error ? apiErrorMessage(error, error.message).trim() : ''
                 if (reason) noteSendFailure(input.sessionId, input.localId, reason)
                 // The row is the user's only copy now, and must be back after a reload. It may also
                 // have gone meanwhile — the hub, asked on connecting about the page's rows, did not
@@ -1468,6 +1511,12 @@ export function useSendMessage(
 
         // A new attempt outruns an earlier cancel of this same row.
         pipeline.userAborted.delete(localId)
+        // Asked for again while a retry of it still waits for the wire here — a second tap before the row
+        // said it is on its way. One goes out: two would reach the hub as the same message, and be told
+        // of to the agent twice.
+        for (let index = pipeline.queued.length - 1; index >= 0; index -= 1) {
+            if (pipeline.queued[index]!.localId === localId) pipeline.queued.splice(index, 1)
+        }
         updateMessageStatus(sessionId, localId, 'sending')
         // The row is waiting again, where it was as a failed bubble: in the thread. It takes its
         // place at the end of the line, behind what was typed since: that is where the pipeline posts

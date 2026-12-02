@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
@@ -1198,6 +1198,41 @@ describe('a live session', () => {
         await waitFor(() => expect(posts).toHaveLength(4))
         expect(sendMessage.mock.calls[3]?.[2]).toBe('local-a')
         await act(async () => { posts[3]!.resolve() })
+    })
+
+    it('posts a retry once, though it was asked for twice while it still waited for the wire', async () => {
+        const { posts, api, sendMessage } = holdingApi()
+        const { makeClientSideId } = await import('@/lib/messages')
+        vi.mocked(makeClientSideId).mockReset().mockReturnValueOnce('local-a').mockReturnValueOnce('local-b')
+        const { result } = renderHook(
+            () => useSendMessage(api, 'session-A', { isActive: true }),
+            { wrapper: createWrapper() },
+        )
+        // The first send fails, and its row stays as a failed one.
+        await act(async () => { await result.current.sendMessage('try me again') })
+        window.messages = [{ localId: 'local-a', id: 'local-a', createdAt: 1_000, invokedAt: null, status: 'failed', originalText: 'try me again' }]
+        await act(async () => { posts[0]!.reject(new Error('Failed to fetch')) })
+        // Another is on the wire, so a retry of the first waits for it.
+        await act(async () => { await result.current.sendMessage('second') })
+        expect(posts).toHaveLength(2)
+
+        // Retry is tapped twice, before the row has said that it is on its way again.
+        await act(async () => {
+            expect(result.current.retryMessage('local-a')).toBe(true)
+            expect(result.current.retryMessage('local-a')).toBe(true)
+        })
+        window.messages.push({ localId: 'local-b', id: 'local-b', createdAt: 2_000, invokedAt: null, status: 'queued', originalText: 'second' })
+        await act(async () => { posts[1]!.resolve() })
+        act(() => { takenByAgent('local-b') })
+        await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(3))
+        expect(sendMessage.mock.calls[2]?.[2]).toBe('local-a')
+        await act(async () => { posts[2]!.resolve() })
+        act(() => { takenByAgent('local-a') })
+        // The wire is free and nothing else waits on it: the second asking posted nothing more. The hub
+        // would have taken it as the same message, but told the agent of it once more.
+        await act(async () => { await Promise.resolve(); await Promise.resolve() })
+        expect(sendMessage).toHaveBeenCalledTimes(3)
+        expect(window.listeners.size).toBe(1)
     })
 
     it('posts a message scheduled for later as soon as the wire is free: it is not waiting its turn behind anything', async () => {
@@ -2862,6 +2897,39 @@ describe('a live session', () => {
 })
 
 describe('send watchdog', () => {
+    beforeEach(async () => {
+        vi.clearAllMocks()
+        window.messages = []
+        window.listeners.clear()
+        // A test above may have pinned what the window holds for the rest of the file; here the
+        // window is the one this test filled.
+        const { getMessageWindowState } = await import('@/lib/message-window-store')
+        vi.mocked(getMessageWindowState).mockImplementation(() => ({ messages: window.messages }) as never)
+        const { resetAbortedSends } = await import('@/lib/abortedSends')
+        resetAbortedSends()
+        const { resetSendFailures } = await import('@/lib/sendFailures')
+        resetSendFailures()
+    })
+    afterEach(() => {
+        vi.useRealTimers()
+        // The describes below send under the same local ids, and take the window to be empty.
+        window.messages = []
+        window.listeners.clear()
+    })
+
+    /** An api whose POSTs are never answered: each goes on until its request is stopped here, and fails as a stopped fetch does. */
+    function stalledApi() {
+        const requests: { signal: AbortSignal }[] = []
+        const sendMessage = vi.fn((_sessionId: string, _text: string, _localId: string, _a: unknown, _scheduledAt: unknown, _deliveryMode: unknown, options?: { signal?: AbortSignal }) =>
+            new Promise<void>((_resolve, reject) => {
+                const request = { signal: options!.signal! }
+                requests.push(request)
+                request.signal.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError')), { once: true })
+            }))
+        const getQueuedState = vi.fn(() => Promise.resolve({ queuedLocalIds: [], indeterminateLocalIds: [], invokedLocalMessages: [] }))
+        return { requests, api: { sendMessage, getQueuedState } as unknown as ApiClient, sendMessage }
+    }
+
     it('flips an unsettled send to failed after 10s and a late success overwrites it', async () => {
         vi.useFakeTimers()
         try {
@@ -2892,6 +2960,105 @@ describe('send watchdog', () => {
                 await vi.advanceTimersByTimeAsync(0)
             })
             expect(updateMessageStatus).toHaveBeenLastCalledWith('session-A', 'local-id-1', 'sent')
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    /** A send whose request is never answered: its row in the window, as this device put it up. */
+    async function sendStalled(api: ApiClient, options: { isActive?: boolean; onError?: (info: unknown) => void } = {}) {
+        const { makeClientSideId } = await import('@/lib/messages')
+        vi.mocked(makeClientSideId).mockReset().mockReturnValueOnce('local-a').mockReturnValueOnce('local-b')
+        const { result } = renderHook(
+            () => useSendMessage(api, 'session-A', options),
+            { wrapper: createWrapper() },
+        )
+        await act(async () => { await result.current.sendMessage('stalled') })
+        window.messages.push({ localId: 'local-a', id: 'local-a', createdAt: 1_000, invokedAt: null, status: 'sending', originalText: 'stalled' })
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_050); await vi.advanceTimersByTimeAsync(0) })
+        return result
+    }
+
+    it('stops the request at ten seconds, so that the wire is free for what was typed behind it', async () => {
+        vi.useFakeTimers()
+        try {
+            const { requests, api, sendMessage } = stalledApi()
+            const { result } = renderHook(() => useSendMessage(api, 'session-A', { isActive: true }), { wrapper: createWrapper() })
+            const { makeClientSideId } = await import('@/lib/messages')
+            vi.mocked(makeClientSideId).mockReset().mockReturnValueOnce('local-a').mockReturnValueOnce('local-b')
+            await act(async () => { await result.current.sendMessage('stalled') })
+            // Typed behind the stalled one while its request is out.
+            await act(async () => { await result.current.sendMessage('typed behind it') })
+            expect(sendMessage).toHaveBeenCalledTimes(1)
+
+            await act(async () => { await vi.advanceTimersByTimeAsync(10_050); await vi.advanceTimersByTimeAsync(0) })
+
+            // The stalled request was stopped here.
+            expect(requests[0]!.signal.aborted).toBe(true)
+            // The one typed behind it went out at once: it did not wait for the stalled request to die on its own.
+            expect(sendMessage).toHaveBeenCalledTimes(2)
+            expect(sendMessage.mock.calls[1]?.[2]).toBe('local-b')
+            // And it is the one on the wire now.
+            expect(requests[1]!.signal.aborted).toBe(false)
+            expect(result.current.isSending).toBe(true)
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('keeps the stalled message as a failed row that is retried under the same id, since the hub may have had the first request', async () => {
+        vi.useFakeTimers()
+        try {
+            const { requests, api, sendMessage } = stalledApi()
+            const onError = vi.fn()
+            // A session that is not live: an ordinary failure of its send hands the text back to the composer.
+            const result = await sendStalled(api, { isActive: false, onError })
+
+            expect(requests[0]!.signal.aborted).toBe(true)
+            const { updateMessageStatus } = await import('@/lib/message-window-store')
+            expect(vi.mocked(updateMessageStatus)).toHaveBeenLastCalledWith('session-A', 'local-a', 'failed')
+            // Not the abort's own words: they would say the user stopped the request, which they did not.
+            const { getSendFailure } = await import('@/lib/sendFailures')
+            expect(getSendFailure('session-A', 'local-a')).toBeNull()
+            // The row is the user's only copy, and what became of the request is not known: the text is
+            // not handed back to the composer, to be sent again as another message.
+            expect(onError).not.toHaveBeenCalled()
+            expect(listSends('session-A')).toEqual([expect.objectContaining({ failed: '', input: expect.objectContaining({ localId: 'local-a', text: 'stalled' }) })])
+            // Not a cancel of the user's: nothing is left for the reconciler to ask of the hub.
+            const { isSendAborted } = await import('@/lib/abortedSends')
+            expect(isSendAborted('session-A', 'local-a')).toBe(false)
+
+            // Retried from the row: under the same id, so that the hub takes it as the same message had it
+            // had the first request after all.
+            window.messages = [{ localId: 'local-a', id: 'local-a', createdAt: 1_000, invokedAt: null, status: 'failed', originalText: 'stalled' }]
+            await act(async () => { expect(result.current.retryMessage('local-a')).toBe(true) })
+            expect(sendMessage).toHaveBeenCalledTimes(2)
+            expect(sendMessage.mock.calls[1]?.[2]).toBe('local-a')
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('is no failure of the send once the hub had echoed the row: the request is stopped all the same, and the message is the hub\'s', async () => {
+        vi.useFakeTimers()
+        try {
+            const { requests, api, sendMessage } = stalledApi()
+            const { makeClientSideId } = await import('@/lib/messages')
+            vi.mocked(makeClientSideId).mockReset().mockReturnValueOnce('local-a')
+            const { result } = renderHook(() => useSendMessage(api, 'session-A', { isActive: true }), { wrapper: createWrapper() })
+            await act(async () => { await result.current.sendMessage('did you get it') })
+            // The request reached the hub and its echo reached the page; only the answer is still out.
+            window.messages.push({ localId: 'local-a', id: 'server-1', createdAt: 1_000, invokedAt: null, status: 'sent', originalText: 'did you get it' })
+
+            await act(async () => { await vi.advanceTimersByTimeAsync(10_050); await vi.advanceTimersByTimeAsync(0) })
+
+            expect(requests[0]!.signal.aborted).toBe(true)
+            expect(sendMessage).toHaveBeenCalledTimes(1)
+            expect(result.current.isSending).toBe(false)
+            // The row says what the hub has of it, and nothing is left to retry.
+            const { updateMessageStatus } = await import('@/lib/message-window-store')
+            expect(vi.mocked(updateMessageStatus)).toHaveBeenLastCalledWith('session-A', 'local-a', 'sent')
+            expect(listSends('session-A')).toEqual([])
         } finally {
             vi.useRealTimers()
         }

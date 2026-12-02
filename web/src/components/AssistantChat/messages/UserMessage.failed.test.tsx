@@ -196,6 +196,17 @@ describe('a send that failed, in the thread', () => {
         await waitFor(() => expect(mocks.cancelMessage).toHaveBeenCalledWith(sid, 'server-failed', {}))
     })
 
+    it('stops whatever is still on this device for it before the row goes: a request still out could fail later and bring the row back', () => {
+        const onCancelSending = vi.fn((): false => false)
+        mount({ onCancelSending })
+        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.dismissFailed' }))
+        expect(onCancelSending).toHaveBeenCalledWith(localId)
+        expect(getMessageWindowState(sid).messages.some((message) => message.localId === localId)).toBe(false)
+        // Stopped first, then told of: a request stopped after the hub heard of the cancel could land before it.
+        expect(onCancelSending.mock.invocationCallOrder[0]).toBeLessThan(mocks.cancelMessage.mock.invocationCallOrder[0])
+        expect(isSendAborted(sid, localId)).toBe(true)
+    })
+
     it('hands the text back to an empty composer to be edited, and leaves the message in place when a draft is already there', async () => {
         mocks.composerText = 'a newer draft'
         mount()
