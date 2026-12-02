@@ -23,10 +23,8 @@ export function isTerminalJobStatus(status: AttachedJobStatus): boolean {
 
 /**
  * localId prefix for job-complete wake prompts (`hapi job run --wake-on-terminal`).
- * Must stay exempt from MessageService.sweepImmediateQueuedOnSessionEnd — same
- * reason as `ping-peer-`: session-end must not synthetically confirm a wake the
- * runtime never consumed (otherwise claim is marked delivered and the prompt is
- * neither retried nor replayed).
+ * Only a real CLI `messages-consumed` ACK confirms delivery; rows stay queued
+ * and replayable across `session-end` so an unconsumed wake is never lost.
  */
 export const JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX = 'hapi-job-wake:'
 

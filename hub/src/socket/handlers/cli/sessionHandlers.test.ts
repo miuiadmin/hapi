@@ -143,14 +143,31 @@ describe('cli session handlers', () => {
         const store = new Store(':memory:')
         const session = store.sessions.getOrCreateSession('shared-end', { flavor: 'codex', capabilities: { concurrentClients: true } }, null, 'default')
         store.messages.addMessage(session.id, { text: 'pending' }, 'pending')
-        const socket = new FakeSocket(); const sweep = mock(); const end = mock()
+        const socket = new FakeSocket(); const events: SyncEvent[] = []; const end = mock()
         registerSessionHandlers(socket as unknown as CliSocketWithData, {
             store, resolveSessionAccess: () => ({ ok: true, value: session }), emitAccessError() {},
-            onSweepImmediateQueued: sweep, onSessionEnd: end
+            onWebappEvent: event => events.push(event), onSessionEnd: end
         })
         socket.trigger('session-end', { sid: session.id, time: Date.now(), reason })
-        expect(sweep).not.toHaveBeenCalled(); expect(end).toHaveBeenCalledTimes(1)
+        expect(end).toHaveBeenCalledTimes(1)
+        expect(events.filter(event => event.type === 'messages-consumed')).toHaveLength(0)
         expect(store.messages.getAllMessages(session.id)[0]).toMatchObject({ localId: 'pending', invokedAt: null })
+        store.close()
+    })
+    it.each([undefined, 'terminated', 'error'] as const)('preserves ordinary immediate queued user prompts uninvoked on session-end (%s)', reason => {
+        const store = new Store(':memory:')
+        const session = store.sessions.getOrCreateSession('ordinary-end', { flavor: 'claude' }, null, 'default')
+        store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'never delivered' } }, 'local-unsent')
+        const socket = new FakeSocket(); const events: SyncEvent[] = []; const end = mock()
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {
+            store, resolveSessionAccess: () => ({ ok: true, value: session }), emitAccessError() {},
+            onWebappEvent: event => events.push(event), onSessionEnd: end
+        })
+        socket.trigger('session-end', { sid: session.id, time: Date.now(), reason })
+        expect(end).toHaveBeenCalledTimes(1)
+        expect(events.filter(event => event.type === 'messages-consumed')).toHaveLength(0)
+        expect(store.messages.getAllMessages(session.id)[0]).toMatchObject({ localId: 'local-unsent', invokedAt: null })
+        expect(store.messages.getImmediateQueuedLocalMessages(session.id).map(m => m.localId)).toEqual(['local-unsent'])
         store.close()
     })
     it('mirrors native queued edits/removal without overwriting or deleting a consumed row', () => {
@@ -180,15 +197,18 @@ describe('cli session handlers', () => {
         const session = store.sessions.getOrCreateSession('clear-end', {}, null, 'default')
         store.messages.addMessage(session.id, { text: 'held' }, 'held-local')
         const socket = new FakeSocket()
-        let swept = false
+        const events: SyncEvent[] = []
+        const end = mock()
         registerSessionHandlers(socket as unknown as CliSocketWithData, {
             store,
             resolveSessionAccess: () => ({ ok: true, value: session as StoredSession }),
             emitAccessError: () => {},
-            onSweepImmediateQueued: () => { swept = true }
+            onWebappEvent: event => events.push(event),
+            onSessionEnd: end
         })
         socket.trigger('session-end', { sid: session.id, time: Date.now(), reason: 'cleared' })
-        expect(swept).toBe(false)
+        expect(end).toHaveBeenCalledTimes(1)
+        expect(events.filter(event => event.type === 'messages-consumed')).toHaveLength(0)
         expect(store.messages.getAllMessages(session.id)).toEqual([
             expect.objectContaining({ localId: 'held-local', invokedAt: null })
         ])

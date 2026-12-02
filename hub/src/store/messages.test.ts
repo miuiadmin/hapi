@@ -701,9 +701,9 @@ describe('content codec integration', () => {
             .toEqual(['opencode:ses:compaction:msg_1:started'])
     })
 
-    it('sweeps a large compressed queued user prompt at session end', () => {
+    it('recognizes a large compressed queued user prompt for immediate replay without failing on zstd BLOBs', () => {
         const store = makeStore()
-        const session = makeSession(store, 'sweep-scope-compressed')
+        const session = makeSession(store, 'queued-scope-compressed')
         const text = 'long prompt '.repeat(40) // > COMPRESS_MIN_CHARS, stored as BLOB
         store.messages.addMessage(
             session.id,
@@ -714,10 +714,8 @@ describe('content codec integration', () => {
             .toEqual(['lid-compressed'])
 
         const service = new MessageService(store, noopIo, noopPublisher)
-        const sweepAt = Date.now()
-        const swept = service.sweepImmediateQueuedOnSessionEnd(session.id, sweepAt)
-        expect(swept?.localIds).toEqual(['lid-compressed'])
-        expect(store.messages.getLocalMessageStates(session.id, ['lid-compressed'])[0]?.invokedAt).toBe(sweepAt)
+        expect(service.replayImmediateQueuedMessages(session.id)).toBe(1)
+        expect(store.messages.getLocalMessageStates(session.id, ['lid-compressed'])[0]?.invokedAt).toBeNull()
     })
 })
 

@@ -299,12 +299,6 @@ const FORCE_STOP_STOP_TIMEOUT_MS = 12_000
  */
 const FORCE_STOP_SOCKET_LEAVE_TIMEOUT_MS = 1_500
 const FORCE_STOP_SETTLE_MS = 200
-/**
- * How long the queue of a session is kept from the end-of-session sweep. The
- * sweep is for a CLI that exits on its own: a session the hub ended because
- * the user asked to stop keeps what is queued for its next run.
- */
-const FORCE_STOP_QUEUE_PROTECT_MS = 30_000
 /** When to look once more for an archive the CLI wrote on its way out. */
 const FORCE_STOP_UNARCHIVE_RECHECK_MS = [5_000, 12_000]
 /** How long a stop the hub could only record stays armed: it is sent again when the session reports running. */
@@ -331,8 +325,6 @@ type ForceStopMemory = {
     requests: Map<string, Promise<ForceStopResult>>
     /** A forced stop under way, per session. */
     stopping: Map<string, ForceStopUnderWay>
-    /** Sessions whose queued messages the end-of-session sweep leaves alone, and until when. */
-    queueProtectedUntil: Map<string, number>
     /** A stop the hub could only record, per session: when it was armed. Sent again when the session reports running. */
     pendingAbortArmedAt: Map<string, number>
     pendingAbortTimers: Map<string, ReturnType<typeof setTimeout>>
@@ -505,7 +497,6 @@ export class SyncEngine {
         this.stopMemory ??= {
             requests: new Map(),
             stopping: new Map(),
-            queueProtectedUntil: new Map(),
             pendingAbortArmedAt: new Map(),
             pendingAbortTimers: new Map(),
             abortBeforeReplay: new Map(),
@@ -1240,12 +1231,11 @@ export class SyncEngine {
         // is a new run: what was held for the old one is let go. One that
         // reports idle while no stop is under way is not the turn that was
         // being ended either. A keepalive from a turn still running (the
-        // process the hub could not confirm ended) changes nothing: that
-        // process may still report the end of its session, and archive itself.
+        // process the hub could not confirm ended) changes nothing: the
+        // archive that process may write on its way out is still taken back.
         const stop = this.stops.stopping.get(payload.sid)
         if (stop?.processEnded === true || (!stop && payload.thinking !== true)) {
             if (stop) stop.resumed = true
-            this.stops.queueProtectedUntil.delete(payload.sid)
             this.stops.undoCliArchiveUntil.delete(payload.sid)
         }
         this.releaseOfflineTaskHolds(payload.sid)
@@ -3122,9 +3112,8 @@ export class SyncEngine {
                 ...(job.wakePrompt !== undefined ? { wakePrompt: job.wakePrompt } : {}),
                 ...(job.runId !== undefined ? { runId: job.runId } : {}),
             })
-            // Run-scoped localId so a rare double-send after persist dedupes.
-            // Prefix must stay exempt from session-end synthetic sweep (see
-            // MessageService.sweepImmediateQueuedOnSessionEnd).
+            // Run-scoped localId so a rare double-send after persist dedupes;
+            // unconsumed wakes stay queued across session-end until real CLI ACK.
             await this.sendMessage(targetId, {
                 text,
                 sentFrom: 'hapi-system',
@@ -3691,16 +3680,6 @@ export class SyncEngine {
         return { status: 'failed', error: failure, localId }
     }
 
-    sweepImmediateQueuedOnSessionEnd(sessionId: string, invokedAt: number): void {
-        // The sweep is for a CLI that exited on its own. One the hub is ending
-        // because the user asked to stop leaves its queue for the next run.
-        if (this.stops.queueProtectedUntil.has(sessionId)) {
-            if ((this.stops.queueProtectedUntil.get(sessionId) ?? 0) > Date.now()) return
-            this.stops.queueProtectedUntil.delete(sessionId)
-        }
-        this.messageService.sweepImmediateQueuedOnSessionEnd(sessionId, invokedAt)
-    }
-
     async approvePermission(
         sessionId: string,
         requestId: string,
@@ -3857,9 +3836,7 @@ export class SyncEngine {
 
         const askedAt = Date.now()
         state.askedAt = askedAt
-        // From here on the CLI may report the end of its session: its queue stays.
-        this.stops.queueProtectedUntil.set(sessionId, askedAt + FORCE_STOP_QUEUE_PROTECT_MS)
-        // …and it may archive itself on the way out. That is undone when it shows.
+        // The CLI may archive itself on the way out. That is undone when it shows.
         this.scheduleArchiveUndo(sessionId, askedAt)
         const timeLeft = (): number => Math.max(1_000, askedAt + FORCE_STOP_STOP_TIMEOUT_MS - Date.now())
         let status: Awaited<ReturnType<RpcGateway['stopRunnerSession']>>
@@ -3899,9 +3876,6 @@ export class SyncEngine {
         }
         // A breath for what was in flight on the hub's own side of that socket.
         await this.waitUntil(() => false, Date.now() + this.forceStopWaits.settleMs)
-        // The old socket is gone, so its end-of-session report cannot be late any more.
-        // One still in the room keeps the queue protected until it goes.
-        if (socketLeft) this.stops.queueProtectedUntil.delete(sessionId)
         if (state.resumed) return
         await this.undoCliArchive(sessionId, state.askedAt)
         // The CLI's own report ran the full end of the session already; a process

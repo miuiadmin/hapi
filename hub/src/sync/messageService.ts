@@ -11,7 +11,7 @@ import {
     isRedundantGoalStatusEventContent,
     unwrapRoleWrappedRecordEnvelope
 } from '@hapi/protocol/messages'
-import { AGENT_MESSAGE_PAYLOAD_TYPE, isBotHubMessageLocalId, isObject, SESSION_TASK_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject, SESSION_TASK_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol'
 import type {
     MessageContextResponse,
     MessageDeliveryMode,
@@ -60,9 +60,7 @@ const MESSAGE_CONTEXT_AFTER_LIMIT = 20
 const TOOL_CALL_TARGET_PREFIX = 'tool-call:'
 /**
  * localId prefix for peer submissions (`hapi ping-peer` / MCP `ping_peer`).
- * Excludes peer rows from the session-end synthetic sweep so their invocation
- * timestamps reflect real runtime consumption and unconsumed rows remain
- * replayable. Shared with the CLI sender.
+ * Shared with the CLI sender.
  */
 export const PEER_MESSAGE_LOCAL_ID_PREFIX = 'ping-peer-'
 
@@ -1344,9 +1342,9 @@ export class MessageService {
      *
      * Recovery path for rows stranded by an abort: the hub's session-alive
      * replay of the still-queued row is dropped by the CLI's message-id dedup,
-     * so the row can hang with invoked_at NULL until the end-of-session sweep
-     * discards it unread — a hub-side recovery gap that is independent of how
-     * each flavor manages its in-memory queue around aborts. This mirrors
+     * so the row stays parked with invoked_at NULL — a hub-side recovery gap
+     * that is independent of how each flavor manages its in-memory queue
+     * around aborts. This mirrors
      * retryIndeterminateMessage's CLI round-trip — a cancel-ack to release any
      * stale in-memory copy, then a force 'retry-queued-message' emit that
      * bypasses the dedup — but keeps the row in the 'queued' delivery state
@@ -1857,57 +1855,6 @@ export class MessageService {
         // The echo goes out for a repeat too: it carries the stored row as it is, invoked time
         // included, which is what puts right the sender's own copy of the row.
         return { actualSessionId, createdAt: msg.createdAt, ...(alreadyInvoked ? { alreadyInvoked: true as const } : {}) }
-    }
-
-    /**
-     * Force-invoke all immediate-queued messages for a session at session end.
-     *
-     * Called by sessionHandlers when the CLI sends 'session-end', so that
-     * the floating bar is cleared without leaving queued rows pinned forever.
-     *
-     * **All scheduled rows are intentionally skipped** (mature or future).  The
-     * mature-scan path (releaseMatureScheduledMessages) is the sole emit channel
-     * for scheduled rows and relies on the CLI ack to write invoked_at; if this
-     * sweep stamped a mature scheduled row, a subsequent re-attach would never
-     * see the row in the next mature-scan tick and the user's prompt would be
-     * silently dropped.  See HAPI Bot R4 finding.
-     *
-     * Peer rows (`ping-peer-` localIds) and job-complete wakes (`hapi-job-wake:`)
-     * are also skipped: the sweep's synthetic invokedAt is not a runtime-consumption
-     * ACK, so stamping one would falsely confirm a delivery the recipient runtime
-     * never made. Skipped rows stay pending and replayable on re-attach; only a
-     * real runtime ACK (messages-consumed) confirms them. Job wakes additionally
-     * mark the SQLite claim delivered before the agent may have consumed the
-     * prompt — sweeping them would strand the batch continuation (#1489 / #1424).
-     * Session-task prompts (`hapi-task:`) are skipped for the same reason: the
-     * task scheduler steps a task forward only on that real ACK, and resumes
-     * the session to get one. What the hub posts for a bot (`hapi-receipt:`,
-     * `hapi-item-comment:`, `hapi-worker-request:`, `hapi-bot-kickoff:`) is
-     * skipped for it too: a receipt is delivered once, so a swept one would
-     * be lost for good.
-     *
-     * Returns the list of localIds that were stamped and the invokedAt timestamp,
-     * or null if no messages needed sweeping.
-     */
-    sweepImmediateQueuedOnSessionEnd(
-        sessionId: string,
-        invokedAt: number
-    ): { localIds: string[]; invokedAt: number } | null {
-        const queued = this.store.messages.getImmediateQueuedLocalMessages(sessionId)
-        const localIds = queued
-            .map((m) => m.localId)
-            .filter((id): id is string =>
-                typeof id === 'string'
-                && !id.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
-                && !id.startsWith(JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX)
-                && !id.startsWith(SESSION_TASK_MESSAGE_LOCAL_ID_PREFIX)
-                && !isBotHubMessageLocalId(id)
-            )
-        if (localIds.length === 0) return null
-        this.store.messages.markMessagesInvoked(sessionId, localIds, invokedAt)
-        this.forgetScheduledMatureNotified(localIds)
-        this.publisher.emit({ type: 'messages-consumed', sessionId, localIds, invokedAt })
-        return { localIds, invokedAt }
     }
 
     /** Replay durable immediate prompts whenever their CLI session attaches. */

@@ -2054,7 +2054,7 @@ describe('MessageService.releaseMatureScheduledMessages', () => {
 // HAPI Bot R4: session-end sweep must not stamp mature scheduled rows
 // ---------------------------------------------------------------------------
 
-describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are preserved', () => {
+describe('MessageService queued-message preservation and replay', () => {
     function makeNoopIo(): Server {
         return {
             of: (_ns: string) => ({
@@ -2083,11 +2083,9 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
         return { io, cliEmitted }
     }
 
-    it('mature scheduled row at session-end stays uninvoked and is emitted by the next mature scan', () => {
-        // R4 race scenario A: CLI dies just after scheduled_at <= now but before
-        // the next 5s mature-scan tick — the sweep must NOT touch the scheduled row.
+    it('mature scheduled row stays uninvoked and is emitted by the next mature scan', () => {
         const store = makeStore()
-        const session = makeSession(store, 'r4-mature-sweep')
+        const session = makeSession(store, 'r4-mature-replay')
         const publisher = makePublisher()
         const now = Date.now()
         const past = now - 1000
@@ -2099,32 +2097,27 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
             past
         )
 
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
+        // Scheduled rows are excluded from immediate replay; mature scan owns delivery.
+        const { io: ioImm, cliEmitted: immEmitted } = makeTrackingIo()
+        const serviceImm = new MessageService(store, ioImm, publisher as any)
+        expect(serviceImm.replayImmediateQueuedMessages(session.id)).toBe(0)
+        expect(immEmitted).toHaveLength(0)
 
-        const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
-        expect(result).toBeNull()
-        // No SSE side effect when there is nothing to sweep.
-        expect(publisher.events.filter(e => e.type === 'messages-consumed')).toHaveLength(0)
-
-        // Row is still uninvoked and still mature — the next scan picks it up.
         const stillQueued = store.messages.getUninvokedLocalMessages(session.id)
         expect(stillQueued.find((m) => m.localId === 'local-mature')?.invokedAt).toBeNull()
 
-        // Mature-scan tick after re-attach delivers the row.
         const { io, cliEmitted } = makeTrackingIo()
         const service2 = new MessageService(store, io, publisher as any)
         service2.releaseMatureScheduledMessages(now)
         expect(cliEmitted).toHaveLength(1)
     })
 
-    it('mature scheduled row already emitted but not yet acked stays uninvoked across session-end and is re-emitted', () => {
-        // R4 race scenario B: mature scan emits at T+0, CLI receives but dies
-        // before sending messages-consumed.  Session-end fires while invoked_at
-        // is still NULL.  The sweep must preserve the row (scheduled_at IS NOT
-        // NULL filter) so the next mature-scan tick re-emits it — preserving the
-        // documented "re-emit until ack" contract for scheduled rows.
+    it('mature scheduled row already emitted but not yet acked stays uninvoked and is re-emitted on the next tick', () => {
+        // R4 race scenario B: mature scan emits at T+0, CLI dies before sending
+        // messages-consumed. Only a real CLI ACK writes invoked_at, so the next
+        // mature-scan tick re-emits the row.
         const store = makeStore()
-        const session = makeSession(store, 'r4-emit-noack-sweep')
+        const session = makeSession(store, 'r4-emit-noack-replay')
         const publisher = makePublisher()
         const now = Date.now()
         const past = now - 1000
@@ -2136,166 +2129,55 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
             past
         )
 
-        // First mature-scan emit — does NOT write invoked_at (R3 contract).
         const { io: io1, cliEmitted: emitted1 } = makeTrackingIo()
         const service1 = new MessageService(store, io1, publisher as any)
         service1.releaseMatureScheduledMessages(now)
         expect(emitted1).toHaveLength(1)
-        // Confirm invoked_at is still null (the runner crashed before acking).
         expect(
             store.messages.getUninvokedLocalMessages(session.id)
                 .find(m => m.localId === 'local-noack')?.invokedAt
         ).toBeNull()
 
-        // Session-end fires.  Sweep must leave the row alone.
-        const sweepResult = service1.sweepImmediateQueuedOnSessionEnd(session.id, now)
-        expect(sweepResult).toBeNull()
-        expect(publisher.events.filter(e => e.type === 'messages-consumed')).toHaveLength(0)
-        expect(
-            store.messages.getUninvokedLocalMessages(session.id)
-                .find(m => m.localId === 'local-noack')?.invokedAt
-        ).toBeNull()
-
-        // Re-attach: next mature-scan tick re-emits the same row.
         const { io: io2, cliEmitted: emitted2 } = makeTrackingIo()
         const service2 = new MessageService(store, io2, publisher as any)
         service2.releaseMatureScheduledMessages(now + 5000)
         expect(emitted2).toHaveLength(1)
     })
 
-    it('immediate-queued (no scheduled_at) IS swept and stamped invoked at session-end', () => {
-        // Confirms the sweep still does its primary job for true immediate rows.
+    it('ordinary, peer, bot, job-wake, and session-task immediate rows all stay uninvoked until real ACK and replay on re-attach', () => {
         const store = makeStore()
-        const session = makeSession(store, 'r4-immediate-sweep')
+        const session = makeSession(store, 'all-immediate-replay')
         const publisher = makePublisher()
         const now = Date.now()
-
-        store.messages.addMessage(
-            session.id,
-            { role: 'user', content: { type: 'text', text: 'immediate' } },
-            'local-imm'
-        )
-
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
-        const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
-        expect(result).not.toBeNull()
-        expect(result?.localIds).toEqual(['local-imm'])
-
-        // SSE side effect carries the swept localIds for the floating bar.
-        const consumed = publisher.events.find(e => e.type === 'messages-consumed') as
-            | { type: 'messages-consumed'; sessionId: string; localIds: string[]; invokedAt: number }
-            | undefined
-        expect(consumed).toBeDefined()
-        expect(consumed?.localIds).toEqual(['local-imm'])
-
-        // Row is now stamped — bar can clear.
-        const stillQueued = store.messages.getUninvokedLocalMessages(session.id)
-        expect(stillQueued.find((m) => m.localId === 'local-imm')).toBeUndefined()
-    })
-
-    it('peer row (ping-peer- localId) is exempt: session-end cannot confirm an unconsumed peer message, replay preserves pending, real ACK confirms', () => {
-        const store = makeStore()
-        const session = makeSession(store, 'peer-sweep-exempt')
-        const publisher = makePublisher()
-        const now = Date.now()
-
-        store.messages.addMessage(
-            session.id,
-            { role: 'user', content: { type: 'text', text: 'peer nudge' } },
-            'ping-peer-abc123'
-        )
-        store.messages.addMessage(
-            session.id,
-            { role: 'user', content: { type: 'text', text: 'ordinary' } },
-            'local-ordinary'
-        )
-
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
-        const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
-
-        // Ordinary row swept; peer row untouched — no synthetic confirmation.
-        expect(result?.localIds).toEqual(['local-ordinary'])
-        const consumed = publisher.events.filter(e => e.type === 'messages-consumed')
-        expect(consumed).toHaveLength(1)
-        expect((consumed[0] as { localIds: string[] }).localIds).toEqual(['local-ordinary'])
-
-        // Peer row stays pending (refresh/reconnect preserves it).
-        const stillQueued = store.messages.getUninvokedLocalMessages(session.id)
-        expect(stillQueued.find((m) => m.localId === 'ping-peer-abc123')?.invokedAt).toBeNull()
-
-        // Re-attach replay still re-emits the unconsumed peer row.
-        const { io, cliEmitted } = makeTrackingIo()
-        const service2 = new MessageService(store, io, publisher as any)
-        expect(service2.replayImmediateQueuedMessages(session.id)).toBe(1)
-        expect(cliEmitted).toHaveLength(1)
-
-        // A real runtime ACK confirms the peer row.
-        store.messages.markMessagesInvoked(session.id, ['ping-peer-abc123'], now + 1000)
-        expect(
-            store.messages.getUninvokedLocalMessages(session.id)
-                .find((m) => m.localId === 'ping-peer-abc123')
-        ).toBeUndefined()
-    })
-
-    it('what the hub posts for a bot (receipt, comment, worker request, first run) is exempt: each is delivered once and must survive the session ending', () => {
-        const store = makeStore()
-        const session = makeSession(store, 'bot-hub-sweep-exempt')
-        const publisher = makePublisher()
-        const now = Date.now()
-        const hubRows = ['hapi-receipt:r1', 'hapi-item-comment:7', 'hapi-worker-request:w:r', 'hapi-bot-kickoff:b1']
-        for (const localId of [...hubRows, 'local-ordinary']) {
-            store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: localId } }, localId)
+        const localIds = [
+            'local-ordinary',
+            'ping-peer-abc123',
+            'hapi-receipt:r1',
+            'hapi-item-comment:7',
+            'hapi-worker-request:w:r',
+            'hapi-bot-kickoff:b1',
+            'hapi-job-wake:batch:claim-abc',
+            'hapi-task:11111111-1111-1111-1111-111111111111:1'
+        ]
+        for (const localId of localIds) {
+            store.messages.addMessage(
+                session.id,
+                { role: 'user', content: { type: 'text', text: localId }, meta: { sentFrom: 'webapp' } },
+                localId
+            )
         }
 
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
-        expect(service.sweepImmediateQueuedOnSessionEnd(session.id, now)?.localIds).toEqual(['local-ordinary'])
-
-        // All four stay pending and are replayed when the bot's session comes back.
+        // Every unconsumed row stays queued and is replayed when the CLI attaches.
         const { io, cliEmitted } = makeTrackingIo()
-        const service2 = new MessageService(store, io, publisher as any)
-        expect(service2.replayImmediateQueuedMessages(session.id)).toBe(hubRows.length)
-        expect(cliEmitted).toHaveLength(hubRows.length)
-    })
+        const service = new MessageService(store, io, publisher as any)
+        expect(service.replayImmediateQueuedMessages(session.id)).toBe(localIds.length)
+        expect(cliEmitted).toHaveLength(localIds.length)
+        expect(store.messages.getUninvokedLocalMessages(session.id).map((m) => m.localId)).toEqual(localIds)
 
-    it('job-wake row (hapi-job-wake: localId) is exempt: session-end cannot confirm an unconsumed wake, replay preserves pending (#1489)', () => {
-        const store = makeStore()
-        const session = makeSession(store, 'job-wake-sweep-exempt')
-        const publisher = makePublisher()
-        const now = Date.now()
-        const wakeLocalId = 'hapi-job-wake:batch:claim-abc'
-
-        store.messages.addMessage(
-            session.id,
-            { role: 'user', content: { type: 'text', text: '[hapi job] Attached job reached completed' } },
-            wakeLocalId
-        )
-        store.messages.addMessage(
-            session.id,
-            { role: 'user', content: { type: 'text', text: 'ordinary' } },
-            'local-ordinary'
-        )
-
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
-        const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
-
-        expect(result?.localIds).toEqual(['local-ordinary'])
-        const consumed = publisher.events.filter(e => e.type === 'messages-consumed')
-        expect(consumed).toHaveLength(1)
-        expect((consumed[0] as { localIds: string[] }).localIds).toEqual(['local-ordinary'])
-
-        const stillQueued = store.messages.getUninvokedLocalMessages(session.id)
-        expect(stillQueued.find((m) => m.localId === wakeLocalId)?.invokedAt).toBeNull()
-
-        const { io, cliEmitted } = makeTrackingIo()
-        const service2 = new MessageService(store, io, publisher as any)
-        expect(service2.replayImmediateQueuedMessages(session.id)).toBe(1)
-        expect(cliEmitted).toHaveLength(1)
-
-        store.messages.markMessagesInvoked(session.id, [wakeLocalId], now + 1000)
-        expect(
-            store.messages.getUninvokedLocalMessages(session.id)
-                .find((m) => m.localId === wakeLocalId)
-        ).toBeUndefined()
+        // Only a real runtime ACK stamps invoked_at and retires each row from replay.
+        store.messages.markMessagesInvoked(session.id, localIds, now + 1000)
+        expect(store.messages.getUninvokedLocalMessages(session.id)).toHaveLength(0)
+        expect(service.replayImmediateQueuedMessages(session.id)).toBe(0)
     })
 
     it('duplicate ACK on a peer row preserves the original consumption timestamp (first-write-wins)', () => {
@@ -2323,9 +2205,9 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
         ).toBe(now)
     })
 
-    it('future scheduled (scheduled_at > now) is also preserved by the sweep', () => {
+    it('future scheduled (scheduled_at > now) is neither released early nor included in immediate replay', () => {
         const store = makeStore()
-        const session = makeSession(store, 'r4-future-sweep')
+        const session = makeSession(store, 'r4-future-replay')
         const publisher = makePublisher()
         const now = Date.now()
         const future = now + 60_000
@@ -2337,73 +2219,14 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
             future
         )
 
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
-        const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
-        expect(result).toBeNull()
-        expect(publisher.events.filter(e => e.type === 'messages-consumed')).toHaveLength(0)
+        const { io, cliEmitted } = makeTrackingIo()
+        const service = new MessageService(store, io, publisher as any)
+        expect(service.replayImmediateQueuedMessages(session.id)).toBe(0)
+        expect(service.releaseMatureScheduledMessages(now)).toEqual([])
+        expect(cliEmitted).toHaveLength(0)
 
         const stillQueued = store.messages.getUninvokedLocalMessages(session.id)
         expect(stillQueued.find((m) => m.localId === 'local-future')?.invokedAt).toBeNull()
-    })
-
-    it('agent session events with a localId keep invoked_at NULL and their position across the sweep', () => {
-        // Session events (opencode compaction ":started") carry a stable localId but
-        // have no ack path, so they used to match the sweep's "immediate queued"
-        // selection and got force-invoked at every session end. That restamped their
-        // position_at (COALESCE(invoked_at, created_at)) to the reopen time, which
-        // resurfaced days-old events at the bottom of the thread as if new. The
-        // sweep's contract is queued USER prompts; agent event rows must keep their
-        // original invoked_at/position.
-        const store = makeStore()
-        const session = makeSession(store, 'r4-agent-event-sweep')
-        const publisher = makePublisher()
-        const now = Date.now()
-        const oldCreated = now - 2 * 24 * 60 * 60 * 1000
-
-        const localId = 'opencode:ses_x:compaction:msg_1b40439c:started'
-        store.messages.addMessage(
-            session.id,
-            { role: 'agent', content: { id: 'e1', type: 'event', data: { type: 'message', message: '📦 Compaction started' } } },
-            localId,
-            undefined,
-            oldCreated
-        )
-
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
-        const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
-        expect(result).toBeNull()
-        expect(publisher.events.filter(e => e.type === 'messages-consumed')).toHaveLength(0)
-
-        const row = store.messages.getMessages(session.id).find((m) => m.localId === localId)
-        expect(row?.invokedAt).toBeNull()
-        expect(row?.createdAt).toBe(oldCreated)
-    })
-
-    it('session-task prompts stay pending across the sweep next to a swept user prompt', () => {
-        // A task steps forward only on the CLI's real acknowledgement. A synthetic
-        // invokedAt here would tell the scheduler the agent took a prompt it never saw.
-        const store = makeStore()
-        const session = makeSession(store, 'task-prompt-sweep')
-        const publisher = makePublisher()
-        const now = Date.now()
-
-        store.messages.addMessage(
-            session.id,
-            { role: 'user', content: { type: 'text', text: 'from a task' }, meta: { sentFrom: 'webapp' } },
-            'hapi-task:11111111-1111-1111-1111-111111111111:1'
-        )
-        store.messages.addMessage(
-            session.id,
-            { role: 'user', content: { type: 'text', text: 'typed by the user' }, meta: { sentFrom: 'webapp' } },
-            'typed-prompt'
-        )
-
-        const service = new MessageService(store, makeNoopIo(), publisher as any)
-        const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
-
-        expect(result?.localIds).toEqual(['typed-prompt'])
-        const pending = store.messages.getUninvokedLocalMessages(session.id).map((m) => m.localId)
-        expect(pending).toEqual(['hapi-task:11111111-1111-1111-1111-111111111111:1'])
     })
 
     it('releaseMatureScheduledMessages reports the sessions it emitted to', () => {
@@ -2436,47 +2259,46 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
         expect(service.releaseMatureScheduledMessages(now)).toEqual([])
     })
 
-    it('an enveloped user prompt with a lost ack is still swept and replayed', () => {
+    it('an enveloped user prompt with a lost ack is replayed on re-attach and stays uninvoked until real ACK', () => {
         // Role detection must match the sibling delivery logic: some rows carry the
         // role inside an envelope ({message: …}, {data:{message}}, {payload:{message}})
         // rather than at the top level, and unwrapRoleWrappedRecordEnvelope is the
         // one unwrapper both paths should agree on.
         const store = makeStore()
-        const session = makeSession(store, 'r4-enveloped-sweep')
+        const session = makeSession(store, 'r4-enveloped-replay')
         const { io, cliEmitted } = makeTrackingIo()
         const service = new MessageService(store, io, makePublisher() as any)
 
         const enveloped = { message: { role: 'user', content: { type: 'text', text: 'enveloped prompt' } } }
         store.messages.addMessage(session.id, enveloped, 'enveloped-lost-ack')
 
-        // Replay delivers it to the CLI room like any queued prompt.
+        // Replay delivers it to the CLI room like any queued prompt, without stamping invoked_at.
         expect(service.replayImmediateQueuedMessages(session.id)).toBe(1)
         expect(cliEmitted).toHaveLength(1)
-
-        // The session-end sweep force-invokes it once the CLI is gone.
-        const sweepAt = Date.now()
-        const swept = service.sweepImmediateQueuedOnSessionEnd(session.id, sweepAt)
-        expect(swept?.localIds).toEqual(['enveloped-lost-ack'])
-        expect(store.messages.getLocalMessageStates(session.id, ['enveloped-lost-ack'])[0]?.invokedAt).toBe(sweepAt)
+        expect(store.messages.getLocalMessageStates(session.id, ['enveloped-lost-ack'])[0]?.invokedAt).toBeNull()
     })
 
-    it('attach-time replay skips agent session-event rows instead of re-delivering them', () => {
+    it('attach-time replay skips agent session-event rows and preserves their original position', () => {
         const store = makeStore()
         const session = makeSession(store, 'r4-enveloped-replay-excludes-events')
         const { io, cliEmitted } = makeTrackingIo()
         const service = new MessageService(store, io, makePublisher() as any)
+        const oldCreated = Date.now() - 2 * 24 * 60 * 60 * 1000
 
         store.messages.addMessage(
             session.id,
             { role: 'agent', content: { id: 'e1', type: 'event', data: { type: 'message', message: '📦 Compaction started' } } },
-            'opencode:ses_x:compaction:msg_1:started'
+            'opencode:ses_x:compaction:msg_1:started',
+            undefined,
+            oldCreated
         )
 
         expect(service.replayImmediateQueuedMessages(session.id)).toBe(0)
         expect(cliEmitted).toHaveLength(0)
-        // The event row itself is untouched — still stored, still uninvoked.
+        // The event row itself is untouched — still stored, still uninvoked at its original timestamp.
         const row = store.messages.getMessages(session.id).find((m) => m.localId === 'opencode:ses_x:compaction:msg_1:started')
         expect(row?.invokedAt).toBeNull()
+        expect(row?.createdAt).toBe(oldCreated)
     })
 })
 

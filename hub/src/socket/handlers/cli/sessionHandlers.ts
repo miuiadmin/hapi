@@ -137,15 +137,13 @@ export type SessionHandlersDeps = {
     onSessionActivity?: (sessionId: string, updatedAt: number) => void
     /** tiann/hapi#1820: any message is agent progress, either direction. */
     onAgentProgress?: (sessionId: string, at: number) => void
-    /** Delegates session-end immediate-queue sweep to the MessageService layer. */
-    onSweepImmediateQueued?: (sessionId: string, now: number) => void
     /** Drops the queued-thinking grace so synchronous CLI handlers (e.g. slash
      *  commands) don't leave the spinner stuck for the full grace window. */
     onMessagesConsumed?: (sessionId: string) => void
 }
 
 export function registerSessionHandlers(socket: CliSocketWithData, deps: SessionHandlersDeps): void {
-    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed } = deps
+    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onMessagesConsumed } = deps
 
     socket.on('native-queue-message', data => {
         const parsed = z.object({ sid: z.string(), localId: z.string().min(1), text: z.string().nullable() }).safeParse(data)
@@ -605,40 +603,19 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         if (!data || typeof data.sid !== 'string' || typeof data.time !== 'number') {
             return
         }
-        // Fresh resolve: the shared-Codex capability gate below decides
-        // whether the queue ledger is swept, and capabilities can change via
-        // metadata writes. Session end fires once per session — not a hot
-        // path — so read the live row rather than a memo snapshot.
-        const sessionAccess = resolveSessionAccess(data.sid, { fresh: true })
+        // The session must be this socket's to report on.
+        const sessionAccess = resolveSessionAccess(data.sid)
         if (!sessionAccess.ok) {
             emitAccessError('session', data.sid, sessionAccess.reason)
             return
         }
 
-        // Force-invoke only immediate-queued messages (scheduled_at IS NULL) at
-        // session end.  *All* scheduled rows — mature or future — are deliberately
-        // preserved in DB so the mature-scan path (releaseMatureScheduledMessages)
-        // remains the sole emit channel and the CLI ack remains the sole writer of
-        // invoked_at.  See HAPI Bot R4: stamping a mature scheduled row here would
-        // make the next mature-scan tick skip it (filter on invoked_at IS NULL) and
-        // silently drop the user's prompt.
-        //
-        // Without this sweep for immediate rows, the floating bar would pin queued
-        // rows after the CLI exits — there is no longer an ack path, so they would
-        // stay queued forever.  The 5-second tick in syncEngine.expireInactive
-        // emits scheduled rows when they mature, regardless of session end.
-        // Shared Codex execution exit is suspension, not consumption. Its native
-        // queue ledger proves which messages can be replayed on ordinary resume.
-        // Never stamp pending/uncertain input as executed, including on archive.
-        const sharedCodex = (sessionAccess.value.metadata as Metadata | null)?.capabilities?.concurrentClients
-        if (data.reason !== 'cleared' && !sharedCodex) {
-            try {
-                onSweepImmediateQueued?.(data.sid, Date.now())
-            } catch (err) {
-                console.error('session-end sweep failed', err)
-            }
-        }
-
+        // What is queued stays queued. A prompt no runtime acknowledged is not
+        // said to be consumed because its session ended: the agent never saw
+        // it. The row keeps `invoked_at` NULL and is shown as not sent, and the
+        // session's next run is handed it (MessageService.replayImmediateQueuedMessages).
+        // No kind of row is stamped here: a plain user prompt used to be, which
+        // reported messages the agent never received as sent.
         onSessionEnd?.(data)
     })
 }

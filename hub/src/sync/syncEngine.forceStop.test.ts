@@ -103,9 +103,8 @@ describe('SyncEngine.forceStopSession', () => {
             }, stored.metadataVersion, NAMESPACE, { touchUpdatedAt: false })
             ;(engine as unknown as { sessionCache: { refreshSession: (id: string) => void } }).sessionCache.refreshSession(id)
         }
-        /** What the `session-end` handler does: the sweep, then the end of the session. */
+        /** What the `session-end` handler does: end the session without stamping unconsumed rows. */
         const cliReportsEnd = (id: string) => {
-            engine.sweepImmediateQueuedOnSessionEnd(id, Date.now())
             engine.handleSessionEnd({ sid: id, time: Date.now(), reason: 'terminated' })
         }
         const queue = (id: string, localId: string) =>
@@ -135,7 +134,6 @@ describe('SyncEngine.forceStopSession', () => {
     type Harness = ReturnType<typeof harness>
     type StopMemory = {
         pendingAbortArmedAt: Map<string, number>
-        queueProtectedUntil: Map<string, number>
         stopping: Map<string, { processEnded: boolean }>
     }
 
@@ -248,9 +246,9 @@ describe('SyncEngine.forceStopSession', () => {
         expect(h.queued(target.id)).toEqual(['parked-1', 'parked-2'])
         // The end of the session was published like any other
         expect(h.events.filter((event) => event.type === 'session-ended')).toHaveLength(1)
-        // Once the old socket is gone the queue is no longer protected: the next end of the session sweeps as usual
-        h.engine.sweepImmediateQueuedOnSessionEnd(target.id, Date.now())
-        expect(h.queued(target.id)).toEqual([])
+        // A late session-end report leaves unconsumed queued rows uninvoked too
+        h.cliReportsEnd(target.id)
+        expect(h.queued(target.id)).toEqual(['parked-1', 'parked-2'])
         h.engine.stop()
     })
 
@@ -471,13 +469,13 @@ describe('SyncEngine.forceStopSession', () => {
         // The socket outlives the process (a connection that went quiet): it never leaves the room here.
         await h.engine.forceStopSession(target.id, { kill: true })
         expect(h.session(target.id)).toMatchObject({ active: false, thinking: false })
-        // …so what it may still report does not sweep the queue
+        // …so what it may still report does not stamp the queue as invoked
         h.cliReportsEnd(target.id)
         expect(h.queued(target.id)).toEqual(['parked-1'])
-        // A new run of the session: the old protection is not its
+        // A new run ending before consuming the row still leaves it uninvoked
         h.engine.handleSessionAlive({ sid: target.id, time: Date.now(), thinking: false })
-        h.engine.sweepImmediateQueuedOnSessionEnd(target.id, Date.now())
-        expect(h.queued(target.id)).toEqual([])
+        h.cliReportsEnd(target.id)
+        expect(h.queued(target.id)).toEqual(['parked-1'])
         h.engine.stop()
     })
 
@@ -501,7 +499,7 @@ describe('SyncEngine.forceStopSession', () => {
         h.engine.stop()
     })
 
-    it('a queue protection outlived by its time lets the sweep through again', async () => {
+    it('keeps unconsumed queued rows across a runner-timeout forced stop and later session-end, then replays on resume', async () => {
         const h = harness()
         const target = h.running('expiry')
         h.queue(target.id, 'parked-1')
@@ -509,14 +507,12 @@ describe('SyncEngine.forceStopSession', () => {
         // Asked, and the runner never answered: the process may still go out on it
         h.setStopAnswer(async () => { throw new Error('operation has timed out') })
         await h.engine.forceStopSession(target.id, { kill: true })
-        const now = Date.now()
-        h.engine.sweepImmediateQueuedOnSessionEnd(target.id, now)
+        h.cliReportsEnd(target.id)
         expect(h.queued(target.id)).toEqual(['parked-1'])
-        const protectedUntil = h.memory()
-        protectedUntil.queueProtectedUntil.set(target.id, now - 1)
-        h.engine.sweepImmediateQueuedOnSessionEnd(target.id, now)
-        expect(h.queued(target.id)).toEqual([])
-        expect(protectedUntil.queueProtectedUntil.has(target.id)).toBe(false)
+        expect(h.events.filter((event) => event.type === 'messages-consumed')).toHaveLength(0)
+        // When the session re-attaches, the unconsumed row is replayed to the CLI.
+        h.engine.handleSessionAlive({ sid: target.id, time: Date.now(), thinking: false })
+        expect(h.replayed(target.id)).toContain('parked-1')
         h.engine.stop()
     })
 

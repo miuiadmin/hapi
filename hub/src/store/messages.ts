@@ -1291,34 +1291,33 @@ export function getMatureScheduledMessages(
 }
 
 /** Returns immediate-queued local messages for a session — i.e. rows that have
- *  no scheduled_at (scheduled_at IS NULL).  Used by the session-end sweep
- *  (sweepImmediateQueuedOnSessionEnd): these are messages the user posted to a
- *  CLI session that ended before the runner consumed them, so they cannot ever
- *  be delivered and must be force-invoked to clear the floating bar.
+ *  no scheduled_at (scheduled_at IS NULL).  These are prompts no runtime has
+ *  acknowledged yet: what the attach-time replay hands a session's CLI
+ *  (replayImmediateQueuedMessages) and what the queued-state reads answer with.
+ *  The end of a session leaves them exactly as they are — never stamped as
+ *  consumed on the hub's own — so a prompt the agent never saw is shown as
+ *  not sent and is delivered by the session's next run.
  *
  *  Scoped to role='user' on purpose. Some agent session events (the opencode
  *  compaction ":started" status) also carry a durable localId but have no ack
  *  path — nothing ever flips their invoked_at — so without this scope they
- *  matched "queued prompt" selections forever: the session-end sweep would
- *  force-invoke them at reopen time, restamping their display position
- *  (COALESCE(invoked_at, created_at)) to "now" and resurfacing days-old events
- *  at the bottom of the thread as if they had just arrived. Session events are
- *  already stored and rendered; they are never deliverable prompts and must
- *  keep their original position. The check unwraps role-wrapped envelopes via
- *  unwrapRoleWrappedRecordEnvelope, the same helper the delivery/export paths
- *  use (isQueuedUserMessage), so both sides agree on what a queued user prompt
- *  is even if a row stores the role inside an envelope. It runs on the decoded
- *  content rather than json_extract in SQL because compressed rows store
- *  content as a zstd BLOB, which SQLite's JSON functions reject ("malformed
- *  JSON").
+ *  matched "queued prompt" selections forever: the attach-time replay would
+ *  hand them to the agent as prompts, and stamping them would move their
+ *  display position (COALESCE(invoked_at, created_at)) to "now" and resurface
+ *  days-old events at the bottom of the thread as if they had just arrived.
+ *  Session events are already stored and rendered; they are never deliverable
+ *  prompts and must keep their original position. The check unwraps role-wrapped
+ *  envelopes via unwrapRoleWrappedRecordEnvelope, the same helper the
+ *  delivery/export paths use (isQueuedUserMessage), so both sides agree on what
+ *  a queued user prompt is even if a row stores the role inside an envelope. It
+ *  runs on the decoded content rather than json_extract in SQL because compressed
+ *  rows store content as a zstd BLOB, which SQLite's JSON functions reject
+ *  ("malformed JSON").
  *
  *  Scheduled rows (scheduled_at IS NOT NULL) are *deliberately excluded*, mature
  *  or not.  The mature-scan path (releaseMatureScheduledMessages) is the sole
  *  emit channel for scheduled rows and it does not write invoked_at — the CLI
- *  ack does.  If the session-end sweep stamped a mature scheduled row as
- *  invoked, a subsequent CLI re-attach would never see the row in the
- *  mature-scan results (it filters on invoked_at IS NULL), and the user's
- *  scheduled prompt would be silently dropped.  See HAPI Bot R4 finding. */
+ *  ack does.  See HAPI Bot R4 finding. */
 export function getImmediateQueuedLocalMessages(
     db: Database,
     sessionId: string
