@@ -738,9 +738,12 @@ export class ApiClient {
     }
 
     async setVisibility(payload: VisibilityPayload): Promise<void> {
+        // `keepalive`: when the tab hides or the phone locks, the report must survive
+        // page suspension so the hub knows to tear down the held SSE connection.
         await this.request('/api/visibility', {
             method: 'POST',
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            keepalive: true
         })
     }
 
