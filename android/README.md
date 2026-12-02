@@ -803,14 +803,31 @@ until it is taken, whatever the agent does in the meantime — the hub reports a
 session as thinking from the moment a prompt is queued on it. While the agent
 works nothing is shown there and everything waits in the panel; the first in
 line rises into the thread when it turns free, arriving with the web's 320ms
-entrance (`WaitingRowEntrance`). What was waiting when the conversation opened
+entrance (`SendEntrance.kt`). What was waiting when the conversation opened
 does not arrive. The panel's count is what is behind the tab only.
 
-Not as on the web yet: where the conversation is long enough to scroll, the web
-moves the whole list back by one row for a frame and glides it up, so the new
-bubble rises out from under the composer; here only the bubble's own settling
-is played. A send still on its wire can be cancelled on the web; here ✎ and ✕
-wait for the hub's echo.
+**How a sent message arrives** (web `playUserBubbleEntrance`,
+`lib/userBubbleEntrance.ts`; `feature/chat/SendEntrance.kt`), played on the
+bubble itself, so it turns about its own centre:
+
+- In a conversation too short to scroll, the bubble rises 20px and fades in,
+  from 97% of its size, over 320ms.
+- In one long enough to scroll, at its bottom, the tail jumps for the row —
+  and the list then stands the row gap (12px) short of its bottom, settling
+  onto it with the same 320ms and easing, while the bubble is there from the
+  first frame at 96% of its size. The web's code moves its whole list down by
+  the row and glides it up, but its scroll container is pinned to the bottom
+  and follows the list down while it is moved by more than the row gap: what
+  is seen on the web is the row's jump less the gap, then the last 12px of the
+  glide (measured frame by frame — the row before the new one stands 12px
+  lower than it ends for about 110ms, then settles by those 12px). That is
+  what is played here.
+- A row that arrives while the reader is up in the history rises where it is,
+  and the list stays put; a reader who takes the list while it settles is left
+  where they put it.
+
+Not as on the web yet: a send still on its wire can be cancelled on the web;
+here ✎ and ✕ wait for the hub's echo.
 
 ### The line under a prompt
 

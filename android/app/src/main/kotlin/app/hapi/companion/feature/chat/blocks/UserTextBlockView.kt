@@ -120,6 +120,12 @@ fun UserTextBlockView(
     block: UserTextBlock,
     modifier: Modifier = Modifier,
     sendLine: (@Composable () -> Unit)? = null,
+    /**
+     * Goes on the bubble itself, the box that wraps the text, and not on the
+     * row: something drawn on it — an entrance that scales it — turns about
+     * the bubble's own centre, as the web's does on `.happy-user-bubble`.
+     */
+    bubbleModifier: Modifier = Modifier,
 ) {
     val translatedFrom = block.translatedFrom
     var showSentText by rememberSaveable(block.id) { mutableStateOf(false) }
@@ -140,7 +146,7 @@ fun UserTextBlockView(
                     contentColor = tokens.chatUserFg,
                     // web: rounded-2xl, px-4 py-2.5.
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.widthIn(max = maxBubbleWidth).testTag("chat-user-bubble"),
+                    modifier = Modifier.widthIn(max = maxBubbleWidth).then(bubbleModifier).testTag("chat-user-bubble"),
                 ) {
                     if (sendLine != null || block.status == "failed") {
                         // A line under the text decides with it how wide the bubble is.
