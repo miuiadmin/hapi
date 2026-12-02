@@ -92,6 +92,8 @@ type Options = {
     open?: boolean
     /** Rejects the task list with this error, every time. */
     listError?: ApiError
+    /** What the hub answers a cancel with. */
+    cancelAnswer?: 'cancelled' | 'busy'
 }
 
 async function mount(options: Options = {}) {
@@ -100,7 +102,13 @@ async function mount(options: Options = {}) {
             if (options.listError) throw options.listError
             return { tasks: options.tasks ?? [] }
         }),
-        cancelMessage: vi.fn(async (_sessionId: string, messageId: string) => ({ status: 'cancelled', localId: messageId.replace('server-', '') })),
+        cancelMessage: vi.fn(async (_sessionId: string, messageId: string) => (
+            options.cancelAnswer === 'busy'
+                ? { status: 'busy', localId: messageId.replace('server-', '') }
+                : { status: 'cancelled', localId: messageId.replace('server-', '') }
+        )),
+        // The hub's answer to what it has of the messages asked about: nothing, until a test says otherwise.
+        getQueuedState: vi.fn(async () => ({ queuedLocalIds: [], indeterminateLocalIds: [], invokedLocalMessages: [] })),
     } as unknown as ApiClient
     ingestIncomingMessages(sid, [...(options.waiting ?? []), ...(options.scheduled ?? [])])
     const onOpenChange = vi.fn()
@@ -203,6 +211,19 @@ describe('the messages waiting for the agent', () => {
         // Gone from the panel, and with it the panel: nothing else waits there.
         await waitFor(() => expect(panel()).toBeNull())
         expect(tab()).toBeNull()
+    })
+
+    it('stays open while the hub is asked to cancel its last row, so that a row the hub could not cancel is shown back in it', async () => {
+        // The hub asked the agent's side and was not answered in time: the row is the user's to resolve, and
+        // must not come back into a panel that closed the moment it left.
+        const view = await mount({ waiting: [waiting('could not be cancelled', 'l-a', 3)], agentBusy: true, open: true, cancelAnswer: 'busy' })
+        await screen.findByRole('dialog', { name: 'Pending' })
+        fireEvent.click(within(panelRows()[0]!).getByRole('button', { name: 'Cancel message' }))
+        await waitFor(() => expect(view.api.cancelMessage).toHaveBeenCalledWith(sid, 'server-l-a', {}))
+        await waitFor(() => expect(panelRows()).toHaveLength(1))
+        expect(panel()).not.toBeNull()
+        expect(panelRows()[0]).toHaveTextContent('Delivery outcome unknown')
+        expect(view.onOpenChange).not.toHaveBeenCalledWith(false)
     })
 
     it('labels a prompt a task sent and offers only to skip it', async () => {

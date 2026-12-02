@@ -1137,6 +1137,7 @@ export default {
   'queuedMessages.cancelPending': 'サーバーにはまだこのメッセージが届いていません。キャンセルできたかどうか、後でもう一度確認します',
   'queuedMessages.cancelNotReached': 'キャンセルをサーバーに届けられませんでした。もう一度試します',
   'queuedMessages.cancelFailed': 'キャンセルできませんでした。メッセージは残っています',
+  'queuedMessages.cancelBusy': 'キャンセルを確認できませんでした。メッセージは残っています。少ししてからもう一度試してください',
   'queuedMessages.cancelUnconfirmed': 'キャンセルを確認できませんでした。会話を確認してください',
   'queuedMessages.edit': 'このメッセージを編集',
   'queuedMessages.cancelTooLate': 'エージェントがすでにこのメッセージを取り込んだため、キャンセルできませんでした。',

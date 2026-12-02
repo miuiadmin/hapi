@@ -1204,6 +1204,7 @@ export default {
   'queuedMessages.cancelPending': '服务器还没收到这条消息，稍后再核对一次有没有取消掉',
   'queuedMessages.cancelNotReached': '没连上服务器，取消会再试',
   'queuedMessages.cancelFailed': '没取消成，消息还在',
+  'queuedMessages.cancelBusy': '没能确认取消，消息还在，稍后再试',
   'queuedMessages.cancelUnconfirmed': '没能确认这条消息是否取消了，请回对话里看一眼',
   'queuedMessages.edit': '编辑这条消息',
   'queuedMessages.cancelTooLate': '代理已经接手这条消息，没能取消。',

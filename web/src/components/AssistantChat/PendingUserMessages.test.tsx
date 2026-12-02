@@ -374,6 +374,29 @@ describe('PendingUserMessages', () => {
         await waitFor(() => expect(row('take this').getByRole('button', { name: 'queuedMessages.cancel' })).toBeEnabled())
     })
 
+    it('says so, and puts the row back as one whose outcome is to be resolved, when the hub could not make out whether it cancelled it', async () => {
+        // The hub asked the agent\'s side and was not answered in time (HTTP 200 `busy`): not a cancel that failed,
+        // and not one that stood either.
+        mocks.cancelMessage.mockResolvedValue({ status: 'busy', localId: 'local-1' })
+        ingestIncomingMessages(sid, [serverRow()])
+        mount()
+        fireEvent.click(row('take this').getByRole('button', { name: 'queuedMessages.cancel' }))
+        await waitFor(() => expect(mocks.addToast).toHaveBeenCalledWith(expect.objectContaining({ title: 'queuedMessages.cancelBusy', sessionId: sid })))
+        await waitFor(() => expect(waitingRows()).toHaveLength(1))
+        expect(statusOf('take this')).toHaveTextContent('queuedMessages.steerOutcomeUnknown')
+    })
+
+    it('does not say it could not confirm a cancel of a row that already was one whose outcome is unknown: the row is let go, as asked', async () => {
+        // The second cancel of such a row drops it from the list, as it always did (#1839); nothing is left to resolve.
+        mocks.cancelMessage.mockResolvedValue({ status: 'busy', localId: 'local-1' })
+        ingestIncomingMessages(sid, [{ ...serverRow(), deliveryState: 'indeterminate' }])
+        mount()
+        fireEvent.click(row('take this').getByRole('button', { name: 'queuedMessages.cancel' }))
+        await waitFor(() => expect(mocks.cancelMessage).toHaveBeenCalledWith(sid, 'server-1', {}))
+        await act(async () => { await Promise.resolve(); await Promise.resolve() })
+        expect(mocks.addToast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'queuedMessages.cancelBusy' }))
+    })
+
     it('asks the hub when the request settled in the breath between the tap and the stop', async () => {
         // Nothing is left to abort, and the hub has not echoed the row yet: it is asked by the local id.
         const onCancelSending = vi.fn((): false => false)

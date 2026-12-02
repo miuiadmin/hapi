@@ -300,6 +300,12 @@ function useQueuedMessageActions(input: {
             if (result.status === 'invoked') {
                 // The agent took the message before the cancel arrived; the mutation put it back as sent.
                 addToastNow({ title: tNow('queuedMessages.cancelTooLate'), body: '', sessionId, url: window.location.href })
+            } else if (result.status === 'busy' && options.announceCancelled && msg.deliveryState !== 'indeterminate') {
+                // The hub asked the agent's side whether it still holds the message, and was not answered in
+                // time: not a cancel that failed, and not one that stands. The mutation puts the row back
+                // as one whose outcome is the user's to resolve — it looked, for a moment, dropped. (A row
+                // that already was such a one is let go instead, as asked: nothing is left to resolve.)
+                addToastNow({ title: tNow('queuedMessages.cancelBusy'), body: '', sessionId, url: window.location.href })
             } else if (result.status === 'cancelled' && options.announceCancelled) {
                 addToastNow({ title: tNow('queuedMessages.cancelled'), body: '', sessionId, url: window.location.href })
             }
@@ -413,6 +419,11 @@ function useQueuedMessageActions(input: {
             if (hasServerEcho) {
                 run(() => requestCancel({ announceCancelled: false }).then((result) => {
                     if (result.status === 'cancelled') forgetSend(sessionId, localId)
+                    else if (result.status === 'busy') {
+                        // The hub could not make out whether it cancelled it: the row is put back, as one whose
+                        // outcome is the user's to resolve. Said, because for a moment it looked dropped.
+                        addToastNow({ title: tNow('queuedMessages.cancelBusy'), body: '', sessionId, url: window.location.href })
+                    }
                 }))
                 return
             }

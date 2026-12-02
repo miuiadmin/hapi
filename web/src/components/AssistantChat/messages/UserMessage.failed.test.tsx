@@ -196,6 +196,17 @@ describe('a send that failed, in the thread', () => {
         await waitFor(() => expect(mocks.cancelMessage).toHaveBeenCalledWith(sid, 'server-failed', {}))
     })
 
+    it('and when the hub could not make out whether it cancelled it, the row is put back and the user is told', async () => {
+        clearMessageWindow(sid)
+        appendOptimisticMessage(sid, failedRow())
+        mocks.cancelMessage.mockResolvedValue({ status: 'busy', localId })
+        mount()
+        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.dismissFailed' }))
+        await waitFor(() => expect(mocks.addToast).toHaveBeenCalledWith(expect.objectContaining({ title: 'queuedMessages.cancelBusy', sessionId: sid })))
+        // The message is still there, as one whose outcome the user is to resolve.
+        await waitFor(() => expect(getMessageWindowState(sid).messages.find((message) => message.localId === localId)).toMatchObject({ deliveryState: 'indeterminate' }))
+    })
+
     it('stops whatever is still on this device for it before the row goes: a request still out could fail later and bring the row back', () => {
         const onCancelSending = vi.fn((): false => false)
         mount({ onCancelSending })

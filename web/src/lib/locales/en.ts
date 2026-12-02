@@ -1206,6 +1206,7 @@ export default {
   'queuedMessages.cancelPending': 'The server has nothing of this message yet; whether it was cancelled is checked again',
   'queuedMessages.cancelNotReached': 'Could not reach the server to cancel — it is tried again',
   'queuedMessages.cancelFailed': 'Could not cancel — the message is still there',
+  'queuedMessages.cancelBusy': 'Could not confirm the cancel — the message is still there; try again in a moment',
   'queuedMessages.cancelUnconfirmed': 'Could not confirm the message was cancelled — check the conversation',
   'queuedMessages.edit': 'Edit message',
   'queuedMessages.cancelTooLate': 'The agent had already taken this message, so it could not be cancelled.',

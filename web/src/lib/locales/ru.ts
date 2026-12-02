@@ -1054,6 +1054,7 @@ export default {
   'queuedMessages.cancelPending': 'Сервер ещё ничего не получил от этого сообщения; будет проверено ещё раз, отменено ли оно',
   'queuedMessages.cancelNotReached': 'Не удалось связаться с сервером для отмены — попытка будет повторена',
   'queuedMessages.cancelFailed': 'Не удалось отменить — сообщение на месте',
+  'queuedMessages.cancelBusy': 'Не удалось подтвердить отмену — сообщение на месте. Попробуйте ещё раз чуть позже',
   'queuedMessages.cancelUnconfirmed': 'Не удалось подтвердить отмену — проверите разговор',
   'queuedMessages.edit': 'Изменить сообщение',
   'queuedMessages.cancelTooLate': 'Агент уже принял это сообщение — отменить не удалось.',

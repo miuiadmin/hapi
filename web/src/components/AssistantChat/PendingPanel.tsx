@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useId, useRef, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useSyncExternalStore, type KeyboardEvent } from 'react'
 import type { ApiClient } from '@/api/client'
 import { useParkedScheduled, useWaitingPlacement } from '@/hooks/useQueuedMessages'
 import { useSessionTasks } from '@/hooks/queries/useSessionTasks'
 import { useMinuteTick } from '@/hooks/useMinuteTick'
 import { formatPendingTabTime, summarizePendingPanel } from '@/lib/pendingPanel'
 import { formatFutureRelativeTime, formatScheduledFireLabel } from '@/lib/scheduledTime'
+import { isQueuedOperationPending, subscribeQueuedOperation } from '@/lib/queued-edit-recovery'
 import { useTranslation } from '@/lib/use-translation'
 import { useOptionalQueuedMessageActions } from '@/components/AssistantChat/queuedMessageActions'
 import { ClockIcon } from '@/components/AssistantChat/queuedRowParts'
@@ -41,7 +42,8 @@ const TAB_CLASS = 'absolute right-0 top-1/2 z-20 flex -translate-y-1/2 flex-col 
  * panel stops short of the left edge, so that there is a strip of scrim to press to close it.
  *
  * The panel closes on its scrim, its ✕, Escape, when the last row is gone, and when the focus
- * leaves it (the user went back to the composer). It starts closed every time a session is opened.
+ * leaves it (the user went back to the composer) — and not while the hub is still being asked
+ * about a row of it (see `operationOut`). It starts closed every time a session is opened.
  */
 export function PendingPanelHost(props: {
     api: ApiClient | null
@@ -78,10 +80,22 @@ export function PendingPanelHost(props: {
         props.onOpenChange(false)
     }, [props.onOpenChange])
 
+    /**
+     * A cancel, an edit or a "send now" asked of the hub for one of these rows is still out. While one
+     * is, nothing is closed: the row is gone from the window for the moment (useCancelQueuedMessage
+     * removes it before asking), and a hub that could not cancel it puts it back with its answer — into
+     * a panel that would otherwise have closed on being empty.
+     */
+    const operationOut = useSyncExternalStore(
+        useCallback((listener) => subscribeQueuedOperation(props.sessionId, listener), [props.sessionId]),
+        useCallback(() => isQueuedOperationPending(props.sessionId), [props.sessionId]),
+        () => false,
+    )
+
     // Nothing left to show: the panel goes with it.
     useEffect(() => {
-        if (props.open && !summary.visible) props.onOpenChange(false)
-    }, [props.open, summary.visible, props.onOpenChange])
+        if (props.open && !summary.visible && !operationOut) props.onOpenChange(false)
+    }, [props.open, summary.visible, operationOut, props.onOpenChange])
 
     // Open, the panel takes the focus itself. That does two things: the composer lets go of it (on a
     // phone the keyboard goes with it), and Escape reaches the panel after a click, which does not
