@@ -259,6 +259,22 @@ export type DeliverQueuedMessageNowResult =
     | { status: 'invoked'; message: DecryptedMessage }
     | { status: 'not-found' }
 
+/**
+ * What came of a prompt handed to `MessageService.sendMessage`.
+ *
+ * `cancelledBeforeArrival`: the message was one the user cancelled while it was on its way, and was not
+ * taken in.
+ *
+ * `alreadyInvoked`: the message repeats a row of that local id that the agent took already. Nothing
+ * was queued or delivered for it, and no turn is to be started on its account.
+ */
+export type MessageServiceSendResult = {
+    actualSessionId: string
+    createdAt: number
+    cancelledBeforeArrival?: true
+    alreadyInvoked?: true
+}
+
 function contentForDeferredDelivery(content: unknown): unknown {
     if (!isObject(content) || content.role !== 'user' || !isObject(content.meta)) {
         return content
@@ -1647,7 +1663,7 @@ export class MessageService {
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
         }
-    ): Promise<{ actualSessionId: string; createdAt: number; cancelledBeforeArrival?: true }> {
+    ): Promise<MessageServiceSendResult> {
         // Cancelled while a request of it was on the wire, and the cancel got here first: not this
         // hub's to translate, to queue or to deliver.
         if (payload.localId && this.cancelledBeforeArrivalOf(sessionId, payload.localId)) {
@@ -1717,8 +1733,7 @@ export class MessageService {
             deliveryMode?: MessageDeliveryMode
         },
         translation?: { translatedFrom: string } | { translationFailed: true }
-            /** `cancelledBeforeArrival`: the message was one the user cancelled while it was on its way, and was not taken in. */
-    ): Promise<{ actualSessionId: string; createdAt: number; cancelledBeforeArrival?: true }> {
+    ): Promise<MessageServiceSendResult> {
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
         // internal callers).  Attachment paths live under the CLI session's
         // upload directory which `cleanupUploadDir` purges on session end; a
@@ -1780,8 +1795,13 @@ export class MessageService {
         const cliContent = inserted.inserted
             ? msg.content
             : contentForDeferredDelivery(msg.content)
-        const shouldEmitToCli = msg.deliveryState !== 'indeterminate'
-        this.onSessionActivity?.(actualSessionId, msg.createdAt)
+        // A repeat of a row the agent took already is no new turn: the CLI dropped the item when it
+        // took it, and its record of the ids it was handed does not survive a restart — given the row
+        // again, the agent would run the prompt a second time. A row still waiting is delivered
+        // again, as the reconnect replay delivers it.
+        const alreadyInvoked = msg.invokedAt !== null
+        const shouldEmitToCli = msg.deliveryState !== 'indeterminate' && !alreadyInvoked
+        if (!alreadyInvoked) this.onSessionActivity?.(actualSessionId, msg.createdAt)
 
         // Only emit to CLI if the message is not scheduled for the future.
         // Mature or non-scheduled messages go through immediately; future scheduled
@@ -1831,7 +1851,9 @@ export class MessageService {
                 ...(msg.deliveryPending ? { deliveryPending: true as const } : {})
             }
         })
-        return { actualSessionId, createdAt: msg.createdAt }
+        // The echo goes out for a repeat too: it carries the stored row as it is, invoked time
+        // included, which is what puts right the sender's own copy of the row.
+        return { actualSessionId, createdAt: msg.createdAt, ...(alreadyInvoked ? { alreadyInvoked: true as const } : {}) }
     }
 
     /**

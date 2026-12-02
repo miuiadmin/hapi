@@ -3562,11 +3562,17 @@ export class SyncEngine {
         }
         // A message the user cancelled while it was on its way is not taken in: no turn starts for it.
         if (payload.localId && this.messageService.wasCancelledBeforeArrival(sessionId, payload.localId)) return { cancelledBeforeArrival: true }
-        if (!this.sessionCache.getSession(sessionId)?.thinking) {
+        // A repeat of a row the agent took already starts no turn either.
+        const duplicateOfInvoked = Boolean(
+            payload.localId
+            && this.store.messages.lookupQueuedMessage(this.store.messageTargetSessionId(sessionId), payload.localId).status === 'invoked'
+        )
+        if (!duplicateOfInvoked && !this.sessionCache.getSession(sessionId)?.thinking) {
             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
         }
-        const { actualSessionId, createdAt: activeTurnStartedAt, cancelledBeforeArrival } = await this.messageService.sendMessage(sessionId, payload)
+        const { actualSessionId, createdAt: activeTurnStartedAt, cancelledBeforeArrival, alreadyInvoked } = await this.messageService.sendMessage(sessionId, payload)
         if (cancelledBeforeArrival) return { cancelledBeforeArrival: true }
+        if (alreadyInvoked) return
         const current = this.store.sessions.getSession(actualSessionId)
         const metadata = current?.metadata as Record<string, unknown> | null | undefined
         if (current && typeof metadata?.codexImportedAt === 'number') {
