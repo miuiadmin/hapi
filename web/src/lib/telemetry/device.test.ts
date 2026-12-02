@@ -79,9 +79,12 @@ describe('resolveOriginKind', () => {
         expect(resolveOriginKind('http://127.0.0.1:3006')).toBe('local')
     })
 
-    it('classifies known CF orange-cloud domains', () => {
+    it('classifies the hub entries that sit behind Cloudflare as cf-orange, by their exact host', () => {
         expect(resolveOriginKind('https://hapi.supertoken.lol')).toBe('cf-orange')
-        expect(resolveOriginKind('https://x.y.supertoken.lol')).toBe('cf-orange')
+        // Another host of the same zone is DNS-only: the browser connects to the origin itself.
+        expect(resolveOriginKind('https://agent.supertoken.lol')).toBe('direct')
+        expect(resolveOriginKind('https://x.y.supertoken.lol')).toBe('direct')
+        expect(resolveOriginKind('http://hapi.supertoken.lol.example')).toBe('direct')
     })
 
     it('classifies direct-origin hubs (nip.io 直连)', () => {

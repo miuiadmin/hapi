@@ -19,8 +19,12 @@ declare global {
     }
 }
 
-/** CF orange-cloud entry domains (hapi.supertoken.lol …). Keep in sync with 部署拓扑. */
-const CF_ORANGE_DOMAINS: readonly string[] = ['supertoken.lol']
+/**
+ * The hub entries that sit behind Cloudflare's orange cloud (hapi.supertoken.lol). By exact
+ * host: another host of the same zone (agent.supertoken.lol) is DNS-only, and the browser
+ * connects to the origin itself. Keep in sync with 部署拓扑.
+ */
+const CF_ORANGE_HOSTS: readonly string[] = ['hapi.supertoken.lol']
 
 /** Keep in sync with hooks/useServerUrl.ts (HUB_URL_KEY) — the SDK re-resolves
  *  the live hub on every send so a settings-side hub switch needs no reinstall. */
@@ -60,7 +64,7 @@ export function resolveOriginKind(baseUrl: string): TelemetryOriginKind {
         const url = new URL(baseUrl)
         const host = url.hostname
         if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1') return 'local'
-        if (CF_ORANGE_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) return 'cf-orange'
+        if (CF_ORANGE_HOSTS.includes(host)) return 'cf-orange'
         return 'direct'
     } catch {
         return 'direct'
