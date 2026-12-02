@@ -1,6 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AuthProxyRedirectError } from './authProxy'
-import { ApiClient, ApiError, apiErrorMessage } from './client'
+import { ApiClient, ApiError, ApiTimeoutError, WRITE_REQUEST_TIMEOUT_MS, apiErrorMessage } from './client'
+
+/**
+ * A fetch that answers only once its signal aborts, with that abort's reason: a request the line holds.
+ * As fetch does, a signal aborted before the request is made rejects it at once.
+ */
+function hangingFetch(): ReturnType<typeof vi.fn> {
+    const rejectOnAbort = (init: RequestInit, reject: (reason?: unknown) => void) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+    }
+    return vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        if (init.signal?.aborted) {
+            reject(init.signal.reason)
+            return
+        }
+        rejectOnAbort(init, reject)
+    }))
+}
+
+/** What became of a promise, once it settles, without the test failing on the rejection itself. */
+function settled<T>(promise: Promise<T>): Promise<{ status: 'fulfilled' | 'rejected' | 'pending'; value?: T; reason?: unknown }> {
+    return promise.then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        (reason: unknown) => ({ status: 'rejected' as const, reason }),
+    )
+}
 
 describe('ApiClient error mapping', () => {
     let originalFetch: typeof globalThis.fetch
@@ -79,13 +104,143 @@ describe('ApiClient error mapping', () => {
         const request = api.sendMessage('session-1', 'never mind', 'local-1', undefined, null, 'queue', { signal: controller.signal })
         const rejected = expect(request).rejects.toMatchObject({ name: 'AbortError' })
         expect(String(fetchMock.mock.calls[0][0])).toBe('/api/sessions/session-1/messages')
-        expect(fetchMock.mock.calls[0][1].signal).toBe(controller.signal)
+        const sentWith = fetchMock.mock.calls[0][1].signal as AbortSignal
+        expect(sentWith.aborted).toBe(false)
         controller.abort()
         await rejected
+        // The request went out with a signal of its own as well (its wait for an answer, see below),
+        // and the caller's cancel reaches it all the same.
+        expect(sentWith.aborted).toBe(true)
+    })
 
-        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
-        await api.sendMessage('session-1', 'goes through', 'local-2')
-        expect(fetchMock.mock.calls[1][1].signal).toBeUndefined()
+    it('times out a request that changes something when the hub does not answer, and says that it gave up waiting', async () => {
+        vi.useFakeTimers()
+        try {
+            const line = hangingFetch()
+            globalThis.fetch = line as unknown as typeof globalThis.fetch
+            const api = new ApiClient('test-token')
+            const outcome = settled(api.cancelMessage('session-1', 'message-1'))
+            await vi.advanceTimersByTimeAsync(WRITE_REQUEST_TIMEOUT_MS - 1)
+            expect(await Promise.race([outcome, Promise.resolve({ status: 'pending' as const })])).toEqual({ status: 'pending' })
+            expect((line.mock.calls[0][1].signal as AbortSignal).aborted).toBe(false)
+
+            await vi.advanceTimersByTimeAsync(1)
+            expect(await outcome).toMatchObject({
+                status: 'rejected',
+                reason: { name: 'ApiTimeoutError', timedOut: true, method: 'DELETE', timeoutMs: WRITE_REQUEST_TIMEOUT_MS },
+            })
+            expect((line.mock.calls[0][1].signal as AbortSignal).aborted).toBe(true)
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('keeps the caller\'s cancel a cancel on a request that changes something, and stops the wait once it does', async () => {
+        vi.useFakeTimers()
+        try {
+            const line = hangingFetch()
+            globalThis.fetch = line as unknown as typeof globalThis.fetch
+            const controller = new AbortController()
+            const api = new ApiClient('test-token')
+            const outcome = settled(api.sendMessage('session-1', 'never mind', 'local-1', undefined, null, 'queue', { signal: controller.signal }))
+
+            controller.abort()
+            expect(await outcome).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+            // The wait is over with the request: it does not go on to call the cancel a timeout.
+            await vi.advanceTimersByTimeAsync(WRITE_REQUEST_TIMEOUT_MS * 2)
+            expect((line.mock.calls[0][1].signal as AbortSignal).reason).toHaveProperty('name', 'AbortError')
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('does not send a request whose caller had already cancelled it', async () => {
+        const controller = new AbortController()
+        controller.abort()
+        const line = hangingFetch()
+        globalThis.fetch = line as unknown as typeof globalThis.fetch
+        const api = new ApiClient('test-token')
+        // The signal is aborted before the request is made, and no `abort` event follows for it.
+        await expect(api.sendMessage('session-1', 'never mind', 'local-1', undefined, null, 'queue', { signal: controller.signal }))
+            .rejects.toMatchObject({ name: 'AbortError' })
+    })
+
+    it('does not time out a read', async () => {
+        vi.useFakeTimers()
+        try {
+            const line = hangingFetch()
+            globalThis.fetch = line as unknown as typeof globalThis.fetch
+            const api = new ApiClient('test-token')
+            const outcome = settled(api.getSession('session-1'))
+
+            await vi.advanceTimersByTimeAsync(WRITE_REQUEST_TIMEOUT_MS * 2)
+            expect(await Promise.race([outcome, Promise.resolve({ status: 'pending' as const })])).toEqual({ status: 'pending' })
+            // A read goes out with no signal of its own.
+            expect(line.mock.calls[0][1].signal).toBeUndefined()
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('waits for as long as it takes for what the caller says may take longer', async () => {
+        vi.useFakeTimers()
+        try {
+            const line = hangingFetch()
+            globalThis.fetch = line as unknown as typeof globalThis.fetch
+            const api = new ApiClient('test-token')
+            const chunk = new Uint8Array([1, 2, 3])
+            const upload = settled(api.uploadFileChunk('session-1', 'upload-1', 0, chunk))
+            const stop = settled(api.forceStopSession('session-1', { kill: true }))
+
+            await vi.advanceTimersByTimeAsync(WRITE_REQUEST_TIMEOUT_MS * 2)
+            expect(await Promise.race([upload, Promise.resolve({ status: 'pending' as const })])).toEqual({ status: 'pending' })
+            expect(await Promise.race([stop, Promise.resolve({ status: 'pending' as const })])).toEqual({ status: 'pending' })
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('times out a request whose headers came and whose body did not', async () => {
+        vi.useFakeTimers()
+        try {
+            const controller = new AbortController()
+            const body = new ReadableStream({
+                start(stream) {
+                    controller.signal.addEventListener('abort', () => stream.error(controller.signal.reason), { once: true })
+                },
+            })
+            const line = vi.fn((_url: string, init: RequestInit) => {
+                init.signal?.addEventListener('abort', () => controller.abort(), { once: true })
+                return Promise.resolve(new Response(body, { status: 200 }))
+            })
+            globalThis.fetch = line as unknown as typeof globalThis.fetch
+            const api = new ApiClient('test-token')
+            const outcome = settled(api.renameSession('session-1', 'Renamed'))
+
+            await vi.advanceTimersByTimeAsync(WRITE_REQUEST_TIMEOUT_MS + 1)
+            expect(await outcome).toMatchObject({ status: 'rejected', reason: { name: 'ApiTimeoutError', method: 'PATCH' } })
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('ends the wait once the answer came, so a later moment is not a timeout', async () => {
+        vi.useFakeTimers()
+        try {
+            const line = hangingFetch()
+            line.mockImplementationOnce((_url: string, init: RequestInit) => {
+                init.signal?.addEventListener('abort', () => { throw new Error('the request was aborted after it was answered') }, { once: true })
+                return Promise.resolve(new Response(JSON.stringify({ status: 'cancelled' }), { status: 200 }))
+            })
+            globalThis.fetch = line as unknown as typeof globalThis.fetch
+            const api = new ApiClient('test-token')
+            await expect(api.cancelMessage('session-1', 'message-1')).resolves.toEqual({ status: 'cancelled' })
+
+            await vi.advanceTimersByTimeAsync(WRITE_REQUEST_TIMEOUT_MS * 2)
+            expect((line.mock.calls[0][1].signal as AbortSignal).aborted).toBe(false)
+        } finally {
+            vi.useRealTimers()
+        }
     })
 
     it('returns the hub\'s answer to a send, which says when the message was not taken in', async () => {

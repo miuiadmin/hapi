@@ -141,6 +141,35 @@ describe('failure paths', () => {
         expect(row.pathTpl).toBe('/api/sessions')
     })
 
+    it('a request the page gave up waiting for → status 0 + phase network + code timeout', async () => {
+        useCustomFetch((_url, init) => new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        }))
+        const controller = new AbortController()
+        const request = fetchThroughAuthProxy('https://hub.example/api/sessions/s-1/messages/m-1', {
+            method: 'DELETE',
+            headers: { authorization: 'Bearer t' },
+            signal: controller.signal
+        })
+        const rejected = expect(request).rejects.toMatchObject({ name: 'TimeoutError' })
+        controller.abort(new DOMException('No answer in time', 'TimeoutError'))
+        await rejected
+        await settle()
+        const row = httpEvents()[0]!
+        expect(row.status).toBe(0)
+        expect(row.phase).toBe('network')
+        expect(row.code).toBe('timeout')
+    })
+
+    it('a line that fails is not written down as a timeout', async () => {
+        useCustomFetch(() => {
+            throw new TypeError('Failed to fetch')
+        })
+        await expect(fetchThroughAuthProxy('https://hub.example/api/sessions', { method: 'POST' })).rejects.toThrow('Failed to fetch')
+        await settle()
+        expect(httpEvents()[0]!.code).toBeUndefined()
+    })
+
     it('non-2xx → phase http + machine code from the error body (never the body itself)', async () => {
         useCustomFetch(() => new Response(JSON.stringify({ error: 'boom', code: 'not_found' }), { status: 404 }))
         const res = await fetchThroughAuthProxy('/api/sessions/abc')

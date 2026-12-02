@@ -71,6 +71,10 @@ export async function observeFetchThrough(
     try {
         res = await doFetch(observedInit, countingFetchOne)
     } catch (error) {
+        // A request the page gave up waiting for is told apart from a line that failed: the client aborts it with a
+        // TimeoutError (ApiClient.request), where a line that failed throws by itself.
+        const gaveUpWaiting = observedInit.signal?.aborted === true
+            && (observedInit.signal.reason as { name?: unknown } | undefined)?.name === 'TimeoutError'
         try {
             const failedAt = roundMs(performance.now() - t0)
             captureEvent('perf', 'http', {
@@ -79,6 +83,7 @@ export async function observeFetchThrough(
                 status: 0,
                 ttfbMs: failedAt,
                 totalMs: failedAt,
+                ...(gaveUpWaiting ? { code: 'timeout' } : {}),
                 ...(reqBytes !== undefined ? { reqBytes } : {}),
                 traceId,
                 ...(trigger !== null ? { trigger: trigger.slice(0, 32) } : {}),
