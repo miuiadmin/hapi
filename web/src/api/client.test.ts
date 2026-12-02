@@ -243,6 +243,30 @@ describe('ApiClient error mapping', () => {
         }
     })
 
+    it('stops the first attempt\'s wait before refreshing credentials after a 401, so the retry keeps its own error', async () => {
+        vi.useFakeTimers()
+        try {
+            fetchMock
+                .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+                    setTimeout(() => resolve(new Response('Unauthorized', { status: 401 })), WRITE_REQUEST_TIMEOUT_MS - 5_000)
+                }))
+                .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+                    setTimeout(() => resolve(new Response(JSON.stringify({ error: 'Not found' }), { status: 404 })), 6_000)
+                }))
+            const api = new ApiClient('stale-token', {
+                onUnauthorized: () => new Promise<string>((resolve) => setTimeout(() => resolve('fresh-token'), 2_000)),
+            })
+            const outcome = settled(api.cancelMessage('session-1', 'message-1'))
+            await vi.advanceTimersByTimeAsync(WRITE_REQUEST_TIMEOUT_MS + 5_000)
+            expect(await outcome).toMatchObject({
+                status: 'rejected',
+                reason: expect.objectContaining({ name: 'ApiError', status: 404 }),
+            })
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
     it('returns the hub\'s answer to a send, which says when the message was not taken in', async () => {
         const api = new ApiClient('test-token')
         fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, cancelledBeforeArrival: true }), { status: 200 }))

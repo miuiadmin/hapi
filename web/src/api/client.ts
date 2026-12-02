@@ -478,6 +478,7 @@ export class ApiClient {
             })
 
             if (res.status === 401) {
+                wait.stopWaiting()
                 if (attempt === 0 && this.onUnauthorized) {
                     const refreshed = await this.onUnauthorized()
                     if (refreshed) {
