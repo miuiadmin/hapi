@@ -14,6 +14,8 @@ import {
     type WaitingPlacement,
 } from '@/lib/pending-messages'
 import { judgeParked, markParkedDue, parkedDueAt, useParked } from '@/lib/parked-messages'
+import { useStreamsTrusted } from '@/lib/streamLive'
+import { useOptionalQueuedMessageActions } from '@/components/AssistantChat/queuedMessageActions'
 
 type RowSelector = (messages: readonly DecryptedMessage[], now: number, sessionId: string) => DecryptedMessage[]
 
@@ -71,6 +73,15 @@ export function useWaitingPlacement(sessionId: string, agentBusy: boolean): Wait
     // Read for its change: it makes this component read the rows and their actions again, and
     // has the next row whose wait is up looked for.
     const parked = useParked(sessionId)
+    // Whether the agent's being free is worth judging by. It is the hub's word as of now while a stream of
+    // the page is up; while none is and the session is online it is a word from before, and the REST tail
+    // sync still brings rows without the events that say what became of them — an agent shown answering a
+    // row the page had just called "stopped, not sent" (so the row's Send could have sent it twice).
+    // A session that is offline needs no stream to know its agent is not taking anything, and a stop the
+    // hub answered for is its own word.
+    const offline = useOptionalQueuedMessageActions()?.sessionOffline === true
+    const streamsTrusted = useStreamsTrusted()
+    const judgeTheAgent = agentBusy || offline || parked.stopped || streamsTrusted
     const { placement, waiting } = useMemo(() => {
         const waiting = selectWaiting(window.messages, window.now, sessionId)
         const placement = placeWaitingMessages(waiting, agentBusy, sessionId)
@@ -84,16 +95,18 @@ export function useWaitingPlacement(sessionId: string, agentBusy: boolean): Wait
         })
         return { placement, waiting }
     }, [window, agentBusy, sessionId])
-    // After the rows are placed, since judging them tells whoever reads them.
+    // After the rows are placed, since judging them tells whoever reads them. Not while the agent's being
+    // free is not the hub's word as of now: what was parked stays as it was, and nothing new is.
     useLayoutEffect(() => {
-        judgeParked(sessionId, waiting, agentBusy)
-    }, [sessionId, waiting, agentBusy])
+        if (judgeTheAgent) judgeParked(sessionId, waiting, agentBusy)
+    }, [sessionId, waiting, agentBusy, judgeTheAgent])
     // A row seen waiting with the agent free is parked once its time is up.
     useEffect(() => {
+        if (!judgeTheAgent) return
         const dueAt = parkedDueAt(sessionId)
         if (dueAt === null) return
         const timer = setTimeout(() => markParkedDue(sessionId), Math.max(0, dueAt - Date.now()))
         return () => clearTimeout(timer)
-    }, [sessionId, waiting, agentBusy, parked])
+    }, [sessionId, waiting, agentBusy, parked, judgeTheAgent])
     return placement
 }

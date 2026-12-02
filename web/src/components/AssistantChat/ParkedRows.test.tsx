@@ -6,6 +6,7 @@ import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import { PARKED_AFTER_MS, noteStopped, resetParkedMessages } from '@/lib/parked-messages'
 import { resetWaitingPlacement } from '@/lib/pending-messages'
+import { noteStreamEnded, noteStreamHandshake, noteStreamOpened, resetStreamLive } from '@/lib/streamLive'
 import { PendingPanelHost } from './PendingPanel'
 import { PendingUserMessages } from './PendingUserMessages'
 import { QueuedMessageActionsProvider, useOptionalQueuedMessageActions, type QueuedMessageActions } from './queuedMessageActions'
@@ -88,9 +89,11 @@ describe('a parked row', () => {
     beforeEach(() => {
         resetWaitingPlacement()
         resetParkedMessages()
+        resetStreamLive()
     })
     afterEach(() => {
         vi.useRealTimers()
+        resetStreamLive()
     })
 
     it('is "sending" with the arrow while it may still be on its way', () => {
@@ -134,6 +137,36 @@ describe('a parked row', () => {
         act(() => { vi.advanceTimersByTime(PARKED_AFTER_MS) })
         expect(within(threadRow()).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.parked')
         expect(within(threadRow()).getByTestId('user-send-parked-send')).toHaveTextContent('queuedMessages.sendParked')
+    })
+
+    it('is not parked while the page has no stream up, though the agent is said to be free: that may be a word from before', () => {
+        // The line dropped: the session as the page holds it says the agent is free, and the REST tail sync brings rows
+        // without the events that say what became of them. The agent may be working on this very row.
+        vi.useFakeTimers()
+        vi.setSystemTime(1_000_000)
+        noteStreamOpened()
+        const stream = {}
+        noteStreamHandshake(stream)
+        noteStreamEnded(stream)
+        setup([row('a')])
+        act(() => { vi.setSystemTime(1_000_000 + PARKED_AFTER_MS) })
+        act(() => { vi.advanceTimersByTime(PARKED_AFTER_MS * 2) })
+        expect(within(threadRow()).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.sending')
+        expect(within(threadRow()).queryByTestId('user-send-parked-send')).toBeNull()
+
+        // A stream's handshake lands: the agent's being free is the hub's word as of now, and the row is judged.
+        act(() => { noteStreamHandshake(stream) })
+        act(() => { vi.advanceTimersByTime(PARKED_AFTER_MS) })
+        expect(within(threadRow()).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.parked')
+    })
+
+    it('of a session that is offline is parked with no stream up as ever: nothing there is taking messages', () => {
+        vi.useFakeTimers()
+        noteStreamOpened()
+        setup([row('a')], { sessionOffline: true })
+        act(() => { vi.advanceTimersByTime(PARKED_AFTER_MS) })
+        expect(within(threadRow()).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.parked')
+        expect(within(threadRow()).getByTestId('user-send-parked-send')).toHaveTextContent('queuedMessages.resumeAndSend')
     })
 
     it('of a session that is offline is sent by resuming the session', async () => {

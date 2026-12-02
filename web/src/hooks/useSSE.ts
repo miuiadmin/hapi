@@ -28,6 +28,7 @@ import { queryKeys } from '@/lib/query-keys'
 import { queueBotLedgerInvalidation, queueBotSummariesInvalidation } from '@/hooks/queries/useBots'
 import { applyAgyCatalogAnnouncement } from '@/lib/agyCatalogAnnouncement'
 import { markSubscriptionTornDown, reviveSubscription } from '@/lib/sseSubscriptionLiveness'
+import { noteStreamEnded, noteStreamHandshake, noteStreamOpened } from '@/lib/streamLive'
 import { clearMessageWindow, getMessageWindowState, ingestIncomingMessages, markMessagesConsumed, markMessagesIndeterminate, markMessagesDispatching, markMessagesRequeued, removeOptimisticMessage, updateMessageStatus } from '@/lib/message-window-store'
 import {
     armSessionStall,
@@ -410,7 +411,10 @@ export function useSSE(options: {
 
     useEffect(() => {
         if (!options.enabled) {
-            eventSourceRef.current?.close()
+            if (eventSourceRef.current) {
+                eventSourceRef.current.close()
+                noteStreamEnded(eventSourceRef.current)
+            }
             eventSourceRef.current = null
             if (invalidationTimerRef.current) {
                 clearTimeout(invalidationTimerRef.current)
@@ -455,6 +459,7 @@ export function useSSE(options: {
             sessionId: subscription.sessionId ?? undefined
         }, connectVisibility, resumeCursor)
         const eventSource = new EventSource(url)
+        noteStreamOpened()
         let disconnectNotified = false
         let reconnectRequested = false
         // Set when this connection is torn down: a frame the browser still had
@@ -533,6 +538,7 @@ export function useSSE(options: {
             notifyDisconnect(reason)
             episode.end(reason)
             eventSource.close()
+            noteStreamEnded(eventSource)
             if (eventSourceRef.current === eventSource) {
                 eventSourceRef.current = null
             }
@@ -882,6 +888,8 @@ export function useSSE(options: {
             // message-received feeds the stall tracker (pipe is alive) and
             // the turn_latency first-agent clock for its session.
             if (event.type === 'connection-changed') {
+                // From here on this stream's events are the hub's word as of now (lib/streamLive).
+                noteStreamHandshake(eventSource)
                 const data = event.data
                 let handshakeSubscriptionId: string | null = null
                 if (data && typeof data === 'object' && 'subscriptionId' in data) {
@@ -1298,6 +1306,7 @@ export function useSSE(options: {
             markSubscriptionTornDown(subscriptionIdRef.current)
             subscriptionIdRef.current = null
             eventSource.close()
+            noteStreamEnded(eventSource)
             if (eventSourceRef.current === eventSource) {
                 eventSourceRef.current = null
             }

@@ -110,6 +110,11 @@ export type QueuedMessageActions = {
     row: (msg: DecryptedMessage) => QueuedRowActions
     /** "Send now" for each of these rows, one after the other in the order given: what sends what a stop left in the queue. */
     deliverRows: (messages: readonly DecryptedMessage[]) => Promise<void>
+    /**
+     * The session is offline: nothing of it is taking messages, which needs no stream to know
+     * (see useWaitingPlacement).
+     */
+    sessionOffline: boolean
 }
 
 const QueuedMessageActionsContext = createContext<QueuedMessageActions | null>(null)
@@ -807,7 +812,8 @@ function useQueuedMessageActions(input: {
 
     // The functions themselves are the same objects from mount to unmount; they change only when
     // a queued operation starts or ends, which is what the flags depend on.
-    return useMemo<QueuedMessageActions>(() => ({ row, deliverRows }), [row, deliverRows])
+    const sessionOffline = input.sessionOffline === true
+    return useMemo<QueuedMessageActions>(() => ({ row, deliverRows, sessionOffline }), [row, deliverRows, sessionOffline])
 }
 
 export function QueuedMessageActionsProvider(props: {

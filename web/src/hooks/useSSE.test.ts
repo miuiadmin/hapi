@@ -8,6 +8,7 @@ import { readSessionWithLiveUpdates } from '@/lib/sessionDetailRead'
 import { queryKeys } from '@/lib/query-keys'
 import { BOT_INVALIDATION_DELAY_MS } from '@/hooks/queries/useBots'
 import { isSubscriptionTornDown, resetSubscriptionLivenessForTests } from '@/lib/sseSubscriptionLiveness'
+import { resetStreamLive, streamsAreLive, streamsTrusted } from '@/lib/streamLive'
 import {
     applySessionDetailPatch,
     isGlobalScopedMessageStreamEvent,
@@ -209,6 +210,33 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         expect(FakeEventSource.instances).toHaveLength(2)
 
         unmount()
+    })
+
+    it('says of its stream in lib/streamLive: live once the hub\'s handshake lands, and not from the line dropping to the next handshake', () => {
+        resetStreamLive()
+        const { unmount } = renderUseSSE()
+        // Opened, not yet handshaken: the page holds no word of the hub as of now.
+        expect(streamsTrusted()).toBe(false)
+        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+        // Open is not the handshake: only the hub's first word says the gap was replayed.
+        expect(streamsAreLive()).toBe(false)
+        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-1', resume: 'ok' } }) })
+        expect(streamsAreLive()).toBe(true)
+        expect(streamsTrusted()).toBe(true)
+
+        // The line drops.
+        FakeEventSource.instances[0]!.readyState = FakeEventSource.CLOSED
+        act(() => { FakeEventSource.instances[0]?.onerror?.(new Event('error')) })
+        expect(streamsAreLive()).toBe(false)
+        expect(streamsTrusted()).toBe(false)
+        // Back, and handshaken: live again.
+        act(() => { vi.advanceTimersByTime(600) })
+        act(() => { FakeEventSource.instances[1]?.simulateOpen() })
+        act(() => { FakeEventSource.instances[1]?.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-2', resume: 'gap' } }) })
+        expect(streamsAreLive()).toBe(true)
+        unmount()
+        expect(streamsAreLive()).toBe(false)
+        resetStreamLive()
     })
 
     it('keeps two seconds between tries on a line that swallows every connection, without climbing the ladder', () => {
