@@ -34,6 +34,7 @@ import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.companion.feature.sessions.dialogRefusal
 import app.hapi.companion.feature.sessions.runOnScope
 import app.hapi.companion.feature.sessions.formatReopenError
+import app.hapi.companion.feature.sessions.hubNeverAnswered
 import app.hapi.companion.feature.newsession.CursorModels
 import app.hapi.companion.feature.sessions.inactiveSessionCanResume
 import app.hapi.companion.feature.sessions.isCursorChatStoreProbeApplicable
@@ -468,25 +469,40 @@ sealed interface ChatEvent {
  * present, is shown verbatim (matching the previous `message ?: fallback`
  * behavior).
  */
+/**
+ * What the conversation says of something that happened, in the web's terms
+ * (the page says each of these with a toast, or not at all):
+ *
+ * - a toast is a [ChatEvent.Notice] that `chatNoticeToast` has words for;
+ * - a reopen the hub refused is the app's failure dialog instead
+ *   ([ReopenRefused]);
+ * - what the web keeps silent is not a notice: a draft parked or not (the
+ *   composer keeps it, `HappyComposer.tsx`), a read state it could not save
+ *   (`sessionLastSeen.ts` asks again), a schedule an edit of a queued message
+ *   could not put back, a send or a park the composer's own disabled buttons
+ *   already keep from happening.
+ */
 sealed interface ChatNotice {
-    data object DraftParked : ChatNotice
-    data object ScratchlistFull : ChatNotice
-    data object ScratchlistParkFailed : ChatNotice
-
-    /** Promote-to-queue could not stage the entry's attachments (fetch/upload). */
-    data object ScratchlistPromoteStagingFailed : ChatNotice
-
-    /** Promote-to-composer rehydrated only part of the entry's attachments. */
-    data object ScratchlistRehydratePartial : ChatNotice
-    data object AttachmentsUploading : ChatNotice
+    /** Resume failed (web `resume.failed.title` and its body). */
     data object ResumeFailed : ChatNotice
+
+    /** An edit of a queued message: the composer holds a draft (web `queuedMessages.editDraftKept`). */
     data object QueuedEditKeptDraft : ChatNotice
-    data object QueuedEditScheduleDropped : ChatNotice
-    data object ScheduleAttachmentConflict : ChatNotice
+
+    /** An edit of a message the agent had already taken (web `queuedMessages.editAlreadyInvoked`). */
     data object QueuedAlreadyDelivered : ChatNotice
+
+    /** The permission card was answered after the agent had stopped waiting; a toast here yet (the web says it inside the card). */
     data object PermissionAlreadyHandled : ChatNotice
 
-    data class ReopenFailed(val detail: String?) : ChatNotice
+    /**
+     * The hub refused to reopen the session from its header's menu: the app's
+     * failure dialog says it (web `useSessionActions` →
+     * `reportSessionActionFailure`), not a toast. [message] is the hub's
+     * sentence when it gave one ([formatReopenError]); [neverAnswered] when
+     * the request did not get through.
+     */
+    data class ReopenRefused(val message: String?, val neverAnswered: Boolean) : ChatNotice
     data class CancelQueuedFailed(val detail: String?) : ChatNotice
     data class SteerFailed(val detail: String?) : ChatNotice
 
@@ -494,12 +510,23 @@ sealed interface ChatNotice {
     data object DeliverNowUnavailable : ChatNotice
     data class DeliverNowFailed(val detail: String?) : ChatNotice
     data class PermissionRequestFailed(val detail: String?) : ChatNotice
-    data class ModelsLoadFailed(val detail: String?) : ChatNotice
-    data class ReadStateFailed(val detail: String?) : ChatNotice
-    data class ConfigUpdateFailed(val detail: String?) : ChatNotice
 
-    /** Rewind 500 `hydrateFailed` — the session's history diverged; outcome unknown. */
-    data object RewindDiverged : ChatNotice
+    /**
+     * A setting the hub did not confirm the change of (web
+     * `reportChangeNotConfirmed`): said once, with the hub's reason, and a way
+     * to ask again — [retry] makes the same change once more.
+     */
+    data class ChangeNotConfirmed(val refusal: DialogRefusal, val retry: () -> Unit) : ChatNotice
+
+    /**
+     * The models of a Codex session could not be listed (the web says it
+     * over the composer: `session.codexModelsLoadFailed`; here a toast as
+     * yet). Of other flavors nothing is said, as on the web.
+     */
+    data class CodexModelsLoadFailed(val detail: String?) : ChatNotice
+
+    /** `/clear` or `/new` did not clear the conversation; the text is back in the composer. */
+    data class ClearConversationFailed(val detail: String?) : ChatNotice
 
     // What is said of a send the user stopped while it was on the wire, and of an edit of one
     // (web `queuedMessages.cancel*`, `queuedMessages.edit*`); each thing is said once.
@@ -852,7 +879,9 @@ class ChatViewModel(
         scope.launch {
             try { lastSeenStore.markSeen(sessionId, revision, serverState) }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { _events.tryEmit(ChatEvent.Notice(ChatNotice.ReadStateFailed(error.message))) }
+            catch (_: Exception) {
+                // The web says nothing of a read state it could not save, and asks again later (`sessionLastSeen.ts`).
+            }
         }
     }
 
@@ -2096,10 +2125,7 @@ class ChatViewModel(
                 fetcher,
                 queueStagingUploader,
                 queueStagingDeleter,
-            ) ?: run {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.ScratchlistPromoteStagingFailed))
-                return false
-            }
+            ) ?: return false  // the web says nothing of it either (`handlePromoteToQueue`)
         }
         // Through the queue like any send (web `handlePromoteToQueue`): its row goes up, and its
         // request goes out when the wire is free and nothing is waited on.
@@ -2139,9 +2165,6 @@ class ChatViewModel(
         scope.launch {
             val picks = ScratchlistPromoter.rehydrateToComposer(sessionId, entry.attachments, fetcher, preparer)
             picks.forEach { attachments.add(it) }
-            if (picks.size < entry.attachments.size) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.ScratchlistRehydratePartial))
-            }
         }
     }
 
@@ -2157,7 +2180,7 @@ class ChatViewModel(
         val store = scratchlist ?: return
         if (!parkPending.compareAndSet(false, true)) return
         if (attachments.hasUnsettled()) {
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.AttachmentsUploading))
+            // The composer's own button is disabled until every chip is ready (web `attachmentsReady`).
             parkPending.set(false)
             return
         }
@@ -2186,7 +2209,7 @@ class ChatViewModel(
                 }
                 if (migrationFailed) {
                     freeMigratedBlobs(store, migrated)
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.ScratchlistParkFailed))
+                    // The draft stays in the composer, to be parked again; the web says nothing of it.
                     return@launch
                 }
                 // 2. Persist the entry (text + migrated attachments).
@@ -2196,15 +2219,12 @@ class ChatViewModel(
                         // (the operator may have kept typing while the POSTs ran).
                         if (composerText.value == text) setComposerText("")
                         attachments.removeParked(chips.map { it.id }.toSet())
-                        _events.tryEmit(ChatEvent.Notice(ChatNotice.DraftParked))
                     }
                     ScratchlistCreateResult.AtCap -> {
                         freeMigratedBlobs(store, migrated)
-                        _events.tryEmit(ChatEvent.Notice(ChatNotice.ScratchlistFull))
                     }
                     is ScratchlistCreateResult.Failed -> {
                         freeMigratedBlobs(store, migrated)
-                        _events.tryEmit(ChatEvent.Notice(ChatNotice.ScratchlistParkFailed))
                     }
                 }
             } finally {
@@ -2381,10 +2401,7 @@ class ChatViewModel(
      */
     fun sendMessage(steer: Boolean = false) {
         if (composerLocked() || importingShare.value) return
-        if (attachments.hasUnsettled()) {
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.AttachmentsUploading))
-            return
-        }
+        if (attachments.hasUnsettled()) return
         // Web `shouldRouteToScratchlist` park interception: in scratchlist
         // mode Send parks the draft (both tap and steer long-press — the web
         // interceptor runs before any intent handling). A pending schedule
@@ -2400,10 +2417,8 @@ class ChatViewModel(
         // and the pre-consume order keeps both recoverable — the chips stay
         // in the tray and the draft survives. (Sending with an unsettled
         // upload would throw on its invariant before a recoverable row exists.)
-        if (scheduledAt != null && attachments.items.value.isNotEmpty()) {
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.ScheduleAttachmentConflict))
-            return
-        }
+        // (The clock is disabled while the tray has chips, as the web's is; this is the ViewModel's own guard.)
+        if (scheduledAt != null && attachments.items.value.isNotEmpty()) return
         val attachmentMetadata = attachments.consume()
         if (text.isEmpty() && attachmentMetadata == null) return
         val deliveryMode = if (steer && scheduledAt == null) "steer" else "queue"
@@ -2451,7 +2466,7 @@ class ChatViewModel(
                         throw cancellation
                     } catch (error: Exception) {
                         replaceComposerTextRaw(text)
-                        _events.tryEmit(ChatEvent.Notice(ChatNotice.ReopenFailed(error.message)))
+                        _events.tryEmit(ChatEvent.Notice(ChatNotice.ClearConversationFailed(error.message)))
                     } finally { shortcutOut = false }
                     return@launch
                 }
@@ -3066,7 +3081,7 @@ class ChatViewModel(
      * [ChatEvent.SessionSuperseded]. 422 (metadata incomplete) surfaces via
      * [formatReopenError].
      */
-    fun reopenSession() {
+    fun reopenSession(fromSendFailure: Boolean = false) {
         if (!sessionOpPending.compareAndSet(expect = false, update = true)) return
         reopenPendingState.value = true
         scope.launch {
@@ -3084,7 +3099,12 @@ class ChatViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.ReopenFailed(formatReopenError(error))))
+                if (fromSendFailure) {
+                    // The card over a send that could not resume the session: the page's "Resume failed" (web `router.tsx`).
+                    notice(ChatNotice.ResumeFailed)
+                } else {
+                    notice(ChatNotice.ReopenRefused(formatReopenError(error), hubNeverAnswered(error)))
+                }
             } finally {
                 sessionOpPending.value = false
                 reopenPendingState.value = false
@@ -3209,9 +3229,10 @@ class ChatViewModel(
      * hub truncates server-side and also emits `messages-invalidated` over
      * SSE; the forced resync covers a racing/dropped event — web `onRefresh`)
      * and jump to the tail. 409 `ambiguous_native_boundary_fork_safe` opens
-     * the "fork here" fallback dialog; a 500 `hydrateFailed` marks the
-     * session diverged and surfaces a distinct notice; any other refusal is
-     * said in the dialog, which stays open.
+     * the "fork here" fallback dialog; any other refusal — a rewind after
+     * which the hub could not reconcile the history included; the web never
+     * reads `hydrateFailed` — is said in the dialog, which stays open (the
+     * hub's own flag then hides the fork / rewind actions, as on the web).
      */
     private suspend fun runHistoryRewind(messageLocalId: String) {
         try {
@@ -3232,10 +3253,6 @@ class ChatViewModel(
                 error is ApiError && error.code == REWIND_FALLBACK_CODE -> {
                     historyDialog.value = null
                     rewindFallbackLocalId.value = messageLocalId
-                }
-                rewindHydrateFailed(error) -> {
-                    historyDialog.value = null
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.RewindDiverged))
                 }
                 else -> historyRefused(error, fromFallback = false)
             }
@@ -3501,9 +3518,8 @@ class ChatViewModel(
     private suspend fun restoreEditSchedule(restoredSchedule: PendingSchedule?, revisionAtEdit: Long) {
         scheduleMutex.withLock {
             if (pendingScheduleRevision.get() != revisionAtEdit) return@withLock
-            if (restoredSchedule != null && attachments.items.value.isNotEmpty()) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.QueuedEditScheduleDropped))
-            } else {
+            // A schedule the tray's chips now rule out is not put back, and nothing is said (web `computeEditPendingSchedule`).
+            if (!(restoredSchedule != null && attachments.items.value.isNotEmpty())) {
                 applyPendingScheduleLocked(restoredSchedule)
             }
         }
@@ -4166,14 +4182,14 @@ class ChatViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.ModelsLoadFailed(error.message)))
+            notice(ChatNotice.CodexModelsLoadFailed(error.message))
             return ConfigCatalogs()
         }
         val models = response.models
         return if (response.success && models != null) {
             ConfigCatalogs(loadedFlavor = "codex", codexModels = models)
         } else {
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.ModelsLoadFailed(response.error)))
+            notice(ChatNotice.CodexModelsLoadFailed(response.error))
             ConfigCatalogs()
         }
     }
@@ -4343,9 +4359,11 @@ class ChatViewModel(
                 throw cancellation
             } catch (error: Exception) {
                 // Roll back by rolling forward to server truth (an SSE patch
-                // may have moved other fields since the optimistic write).
+                // may have moved other fields since the optimistic write) — the
+                // web asks for the session again too — and say it was not
+                // confirmed, with a way to ask again (web `reportChangeNotConfirmed`).
                 runCatching { sessionStore.loadSessionDetail(sessionId) }
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.ConfigUpdateFailed(error.message)))
+                notice(ChatNotice.ChangeNotConfirmed(dialogRefusal(error)) { runConfigChange(optimistic, call) })
             } finally {
                 configOpPending.value = false
             }

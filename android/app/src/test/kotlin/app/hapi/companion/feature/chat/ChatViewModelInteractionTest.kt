@@ -12,6 +12,7 @@ import app.hapi.companion.feature.chat.attachments.PrepareResult
 import app.hapi.companion.feature.share.PendingShare
 import app.hapi.companion.feature.share.SharedFile
 import app.hapi.companion.feature.share.SharedFileStatus
+import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.api.MessagesQuery
@@ -1214,21 +1215,20 @@ class ChatViewModelInteractionTest {
         harness.api.uploadGate = CompletableDeferred()
         harness.viewModel.start()
 
-        var notice: ChatNotice? = null
+        val notices = mutableListOf<ChatNotice>()
         val collector = launch(start = CoroutineStart.UNDISPATCHED) {
-            notice = harness.viewModel.events
-                .filterIsInstance<ChatEvent.Notice>()
-                .first()
-                .notice
+            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().collect { notices += it.notice }
         }
 
         harness.viewModel.attachments.add(preparedShot())
         harness.api.uploadCalls.first { it.isNotEmpty() } // parked on the gate
         harness.viewModel.setComposerText("hold on")
         harness.viewModel.sendMessage()
-        collector.join()
+        testScheduler.runCurrent()
+        collector.cancel()
 
-        assertEquals(ChatNotice.AttachmentsUploading, notice)
+        // Nothing is said: the web's send is simply disabled until every chip is ready (`attachmentsReady`).
+        assertTrue(notices.isEmpty())
         assertTrue(harness.api.sendCalls.value.isEmpty())
         // The draft text and the chip both survive the refused send.
         assertEquals("hold on", harness.viewModel.composer.first { it.text.isNotEmpty() }.text)
@@ -1746,14 +1746,16 @@ class ChatViewModelInteractionTest {
         // wire invariant.
         harness.viewModel.attachments.add(preparedShot())
 
-        // Subscribe before the edit so the zero-replay event flow keeps it.
-        val notice = async {
-            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
-        }
+        // Subscribe before the edit so the zero-replay event flow keeps it: nothing is said of the
+        // schedule that was not put back (web `computeEditPendingSchedule`).
+        val notices = mutableListOf<ChatNotice>()
+        val collector = launch { harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().collect { notices += it.notice } }
         harness.viewModel.editQueuedMessage("srv-6")
         harness.viewModel.composer.first { it.text == "with tray" }
         assertNull(harness.viewModel.pendingSchedule.value)
-        assertEquals(ChatNotice.QueuedEditScheduleDropped, notice.await())
+        testScheduler.runCurrent()
+        collector.cancel()
+        assertTrue(notices.isEmpty())
     }
 
     @Test
@@ -1850,7 +1852,8 @@ class ChatViewModelInteractionTest {
         testScheduler.runCurrent()
         collector.cancel()
 
-        assertEquals<List<ChatNotice>>(listOf(ChatNotice.ScheduleAttachmentConflict), notices)
+        // The clock is disabled with chips on the tray, as the web's is; the guard behind it says nothing either.
+        assertTrue(notices.isEmpty())
         assertEquals("with chips", harness.viewModel.composer.value.text)
         assertEquals(PendingSchedule.Preset("+5m"), harness.viewModel.pendingSchedule.value)
         assertTrue(harness.api.sendCalls.value.isEmpty())
@@ -2111,11 +2114,57 @@ class ChatViewModelInteractionTest {
         assertEquals("acceptEdits", harness.sessionStore.currentDetail(IX_SESSION)?.permissionMode)
 
         collector.join()
-        assertIs<ChatNotice.ConfigUpdateFailed>(notice)
+        // Said once, with what there is to say of the refusal (the hub's sentence, else its code), and a
+        // way to ask again (web `reportChangeNotConfirmed`).
+        val said = assertIs<ChatNotice.ChangeNotConfirmed>(notice)
+        assertEquals(DialogRefusal.Said("apply_failed"), said.refusal)
         // Rollback = reload server truth (scripted detail carries "default").
         assertEquals("default", harness.sessionStore.currentDetail(IX_SESSION)?.permissionMode)
         assertTrue(harness.sessionStore.calls.value.count { it == "loadDetail:$IX_SESSION" } >= 2)
         assertEquals(listOf("mode:acceptEdits"), harness.api.configCalls.value)
+
+        // Asking again makes the same change once more.
+        harness.api.configFailure = null
+        said.retry()
+        harness.api.configCalls.first { it.size == 2 }
+        assertEquals(listOf("mode:acceptEdits", "mode:acceptEdits"), harness.api.configCalls.value)
+    }
+
+    @Test
+    fun `a setting the hub refused without a sentence of its own says the page's operation failed`() = runTest {
+        val harness = InteractionHarness(this, detail(permissionMode = "default"))
+        harness.api.configFailure = ApiError(500, body = "not json")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        var notice: ChatNotice? = null
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        }
+        harness.viewModel.setPermissionMode(PermissionMode.AcceptEdits)
+        collector.join()
+
+        val said = assertIs<ChatNotice.ChangeNotConfirmed>(notice)
+        // Nothing of the hub's to read in "not json": the page then says the operation failed.
+        assertEquals(DialogRefusal.Said(""), said.refusal)
+    }
+
+    @Test
+    fun `a setting whose request never got through says the server could not be reached`() = runTest {
+        val harness = InteractionHarness(this, detail(permissionMode = "default"))
+        harness.api.configFailure = java.io.IOException("offline")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        var notice: ChatNotice? = null
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        }
+        harness.viewModel.setPermissionMode(PermissionMode.AcceptEdits)
+        collector.join()
+
+        val said = assertIs<ChatNotice.ChangeNotConfirmed>(notice)
+        assertEquals(DialogRefusal.HubUnreachable, said.refusal)
     }
 
     @Test
@@ -3094,7 +3143,7 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
-    fun `reopen 422 surfaces the missing-metadata notice`() = runTest {
+    fun `reopen 422 carries the missing-metadata sentence for the failure dialog`() = runTest {
         val harness = InteractionHarness(this, detail(active = false))
         harness.sessionStore.reopenFailure = ApiError(
             422,
@@ -3111,7 +3160,40 @@ class ChatViewModelInteractionTest {
         harness.viewModel.reopenSession()
         collector.join()
 
-        assertEquals(ChatNotice.ReopenFailed("Cannot reopen (missing: cursorSessionId)"), notice)
+        // For the app's failure dialog, not a toast (web `reportSessionActionFailure`).
+        assertEquals(ChatNotice.ReopenRefused("Cannot reopen (missing: cursorSessionId)", neverAnswered = false), notice)
+    }
+
+    @Test
+    fun `a reopen whose request never got through is known to be that`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.sessionStore.reopenFailure = java.io.IOException("reset")
+        harness.viewModel.start()
+
+        var notice: ChatNotice? = null
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        }
+        harness.viewModel.reopenSession()
+        collector.join()
+
+        assertEquals(ChatNotice.ReopenRefused(null, neverAnswered = true), notice)
+    }
+
+    @Test
+    fun `the Reopen of the card over a failed send says Resume failed, as the web's card does`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.sessionStore.reopenFailure = ApiError(500, code = "boom")
+        harness.viewModel.start()
+
+        var notice: ChatNotice? = null
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        }
+        harness.viewModel.reopenSession(fromSendFailure = true)
+        collector.join()
+
+        assertEquals(ChatNotice.ResumeFailed, notice)
     }
 
     @Test
@@ -3562,19 +3644,23 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
-    fun `park at the cap keeps the draft and notifies`() = runTest {
+    fun `park at the cap keeps the draft and says nothing`() = runTest {
         val scratch = FakeScratchlist().apply { createResult = { ScratchlistCreateResult.AtCap } }
         val harness = InteractionHarness(this, scratchlist = scratch)
-        val notice = backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
-            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first()
+        val notices = mutableListOf<ChatNotice>()
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().collect { notices += it.notice }
         }
 
         harness.viewModel.setComposerText("do not lose me")
         harness.viewModel.composer.first { it.text.isNotEmpty() }
         harness.viewModel.parkComposerDraft()
+        testScheduler.runCurrent()
 
-        assertEquals(ChatNotice.ScratchlistFull, notice.await().notice)
         assertEquals("do not lose me", harness.viewModel.composer.value.text)
+        // The web leaves the draft to be parked again and says nothing of it (`HappyComposer.tsx`).
+        assertTrue(notices.isEmpty())
+        collector.cancel()
     }
 
     @Test
@@ -3843,10 +3929,6 @@ class ChatViewModelInteractionTest {
         )
         harness.viewModel.start()
         val vm = harness.viewModel
-        val notice = backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
-            vm.events.filterIsInstance<ChatEvent.Notice>()
-                .first { it.notice == ChatNotice.ScratchlistPromoteStagingFailed }
-        }
         val entry = ScratchlistEntry(
             "e1", "half staged", 1, 1,
             attachments = listOf(
@@ -3861,7 +3943,6 @@ class ChatViewModelInteractionTest {
         assertTrue(harness.api.sendCalls.value.isEmpty(), "a failed stage never reaches sendMessage")
         assertEquals(listOf("good.png"), harness.api.uploadCalls.value)
         assertEquals(listOf("/uploads/ok"), harness.api.deleteUploadCalls.value, "the staged upload is rolled back")
-        assertEquals(ChatNotice.ScratchlistPromoteStagingFailed, notice.await().notice)
     }
 
     @Test
@@ -3937,10 +4018,6 @@ class ChatViewModelInteractionTest {
             },
         )
         val vm = harness.viewModel
-        val notice = backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
-            vm.events.filterIsInstance<ChatEvent.Notice>()
-                .first { it.notice == ChatNotice.ScratchlistRehydratePartial }
-        }
 
         vm.promoteScratchlistEntryToComposer(
             ScratchlistEntry(
@@ -3952,7 +4029,6 @@ class ChatViewModelInteractionTest {
             )
         )
 
-        assertEquals(ChatNotice.ScratchlistRehydratePartial, notice.await().notice)
         vm.attachments.items.first { chips -> chips.any { it.id == "pick-a1" } }
     }
 
@@ -3991,9 +4067,6 @@ class ChatViewModelInteractionTest {
         }
         val harness = InteractionHarness(this, scratchlist = scratch)
         val vm = harness.viewModel
-        val notice = backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
-            vm.events.filterIsInstance<ChatEvent.Notice>().first { it.notice == ChatNotice.ScratchlistParkFailed }
-        }
 
         vm.attachments.add(preparedShot())
         vm.attachments.items.first { chips -> chips.size == 1 && chips[0].status == ComposerAttachmentStatus.Ready }
@@ -4002,7 +4075,6 @@ class ChatViewModelInteractionTest {
 
         vm.parkComposerDraft()
 
-        assertEquals(ChatNotice.ScratchlistParkFailed, notice.await().notice)
         assertTrue(scratch.created.isEmpty(), "the entry is never written on a failed migration")
         assertEquals("do not lose me", vm.composer.value.text)
         vm.attachments.items.first { chips -> chips.size == 1 && chips[0].status == ComposerAttachmentStatus.Ready }

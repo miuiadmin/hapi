@@ -398,7 +398,6 @@
     <string name="files_download_failed">ダウンロードに失敗しました</string>
     <string name="files_download_failed_default">ファイルをダウンロードできませんでした。</string>
     <string name="sessions_error_delete_active">セッションはまだアクティブです。先にアーカイブしてください</string>
-    <string name="sessions_reopen_failed_fallback">セッションの再開に失敗しました</string>
     <string name="sessions_rename_title">セッション名を変更</string>
     <string name="sessions_rename_placeholder">セッション名</string>
     <string name="sessions_rename_suggest_error">タイトルを生成できませんでした。もう一度お試しください。</string>
@@ -457,23 +456,14 @@
     <string name="chat_notice_camera_permission">写真を撮影するにはカメラの権限が必要です</string>
     <string name="chat_notice_attachment_too_large">%1$s はアップロード上限の 50 MB を超えています</string>
     <string name="chat_notice_attachment_unreadable">%1$s を読み取れませんでした</string>
-    <string name="chat_notice_draft_parked">下書きをスクラッチリストに退避しました</string>
-    <string name="chat_notice_scratchlist_full">スクラッチリストがいっぱいです（200 件）</string>
-    <string name="chat_notice_park_failed">下書きを退避できませんでした。Hub との接続を確認してください</string>
-    <string name="chat_notice_attachments_uploading">添付ファイルをアップロード中です。完了までお待ちいただくか、失敗したものを再試行または削除してください</string>
     <string name="chat_notice_resume_failed">再開に失敗しました</string>
     <string name="chat_notice_cancel_failed">キャンセルできませんでした。メッセージは残っています</string>
     <string name="chat_notice_edit_kept_draft">入力欄に下書きがあるため、このメッセージは元のまま残しました。</string>
-    <string name="chat_notice_edit_schedule_dropped">予約を解除しました。添付ファイルは予約送信できません</string>
-    <string name="chat_notice_schedule_attachment_conflict">予約送信には添付ファイルを付けられません。添付を削除するか、予約を解除してください</string>
-    <string name="chat_notice_already_delivered">すでにエージェントに配信されています</string>
     <string name="chat_notice_steer_failed">ステアに失敗しました — メッセージはキューに残ります</string>
     <string name="chat_notice_deliver_now_unavailable">ランナーに接続できません — メッセージはキューに残ります</string>
     <string name="chat_notice_deliver_now_failed">今すぐ送信に失敗しました — メッセージはキューに残ります</string>
     <string name="chat_notice_request_already_handled">リクエストはすでに処理されています</string>
     <string name="chat_notice_request_failed">リクエストに失敗しました</string>
-    <string name="chat_notice_models_failed">モデルの読み込みに失敗しました</string>
-    <string name="chat_notice_config_failed">セッションの更新に失敗しました</string>
 
     <!-- Composer (B-M3a/ce/f) -->
     <string name="chat_composer_placeholder">エージェントにメッセージを送信…</string>
@@ -535,6 +525,8 @@
     <string name="chat_notice_send_edit_busy_not_restored">配信がまだ確定していないため、下書きを復元しませんでした（まだ送信中の可能性があります）</string>
     <string name="chat_notice_send_edit_kept_as_unsent">入力欄に下書きがあるため、このメッセージは未送信のまま残しました。そこから編集できます。</string>
     <string name="chat_notice_send_edit_not_reached_kept">サーバーに接続できず、キャンセルはまだ確認されていません。このメッセージは未送信として残しました。</string>
+    <string name="session_config_unconfirmed">変更を確認できませんでした</string>
+    <string name="session_codex_models_load_failed">Codex モデルを読み込めませんでした</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">会話をエクスポートしました</string>
@@ -979,7 +971,6 @@
     <string name="share_error_title">共有を利用できません</string>
     <string name="share_ok">OK</string>
     <string name="share_pair_first">共有コンテンツの送信先セッションを選ぶには、Hub をペアリングしてください。</string>
-    <string name="chat_notice_read_state_failed">既読状態を保存できませんでした</string>
 
     <!-- Global connection + runner version-skew banners (Home chrome). -->
     <string name="connection_reconnecting">再接続中…</string>

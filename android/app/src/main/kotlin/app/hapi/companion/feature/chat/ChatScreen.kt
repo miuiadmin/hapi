@@ -95,6 +95,7 @@ import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
 import app.hapi.companion.feature.sessions.DeleteSessionDialog
+import app.hapi.companion.feature.sessions.words
 import app.hapi.companion.feature.sessions.CursorReopenGateReason
 import app.hapi.companion.feature.sessions.RenameSessionDialog
 import app.hapi.companion.feature.sessions.SessionExportDialog
@@ -582,7 +583,7 @@ internal fun ChatScreen(
                         // would not resume (the notice for a stopped session
                         // itself sits under the header, as on the web).
                         if (!state.header.active && !state.isInitialLoading && !state.loadFailed && reopenCard.visible) {
-                            SendFailureReopenCard(card = reopenCard, onReopen = viewModel::reopenSession)
+                            SendFailureReopenCard(card = reopenCard, onReopen = { viewModel.reopenSession(fromSendFailure = true) })
                         }
                         // The line above the composer carries the context meter,
                         // the effort and the permission mode (web `StatusBar`); the
@@ -1311,42 +1312,51 @@ internal const val STOP_NOTICE_TOAST = "stop-notice"
 internal fun HapiToastHostState.showNotice(title: String) = show(HapiToastWords(title = title))
 
 /**
- * What the toast of a [ChatNotice] says. As the web's toasts do (`addToast`):
- * a title, and under it what went wrong when there is something to say of
- * that (B-M5a). Server/exception detail text is shown verbatim, as on the
- * web — so hub-side wording is never mistranslated. What has no detail to
- * show says its one line and nothing under it.
+ * What a notice of the conversation says in the app's strip of toasts — the
+ * web's words, where the web says it with a toast (`addToast`): a title, and
+ * under it what went wrong when there is something to say of that. Server /
+ * exception detail text is shown verbatim, as on the web — so hub-side
+ * wording is never mistranslated.
  *
- * The words of the send's notices are the web's; the rest are the app's own
- * as yet, under titles that stand for what the web's say.
+ * Null for the notice that is not a toast: a reopen the hub refused, which is
+ * the app's failure dialog (`ChatHost`).
+ *
+ * Still the app's own words, under a title that stands for what the web says
+ * inside the permission card: [ChatNotice.PermissionAlreadyHandled] and
+ * [ChatNotice.PermissionRequestFailed].
  */
-internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWords {
+internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWords? {
     fun says(res: Int) = HapiToastWords(title = context.getString(res))
     fun failed(titleRes: Int, detail: String?) = HapiToastWords(title = context.getString(titleRes), body = detail.orEmpty())
+    // Web: `error instanceof Error ? error.message : t('dialog.error.default')`.
+    fun failedOrThat(titleRes: Int, detail: String?) =
+        HapiToastWords(title = context.getString(titleRes), body = detail ?: context.getString(R.string.dialog_error_default))
     return when (notice) {
-        ChatNotice.DraftParked -> says(R.string.chat_notice_draft_parked)
-        ChatNotice.ScratchlistFull -> says(R.string.chat_notice_scratchlist_full)
-        ChatNotice.ScratchlistParkFailed -> says(R.string.chat_notice_park_failed)
-        ChatNotice.ScratchlistPromoteStagingFailed -> says(R.string.chat_notice_scratchlist_stage_failed)
-        ChatNotice.ScratchlistRehydratePartial -> says(R.string.chat_notice_scratchlist_rehydrate_failed)
-        ChatNotice.AttachmentsUploading -> says(R.string.chat_notice_attachments_uploading)
-        // Web: the title, and under it what went wrong — or that much when there is nothing more to say.
         ChatNotice.ResumeFailed -> failed(R.string.chat_notice_resume_failed, context.getString(R.string.chat_notice_failed_body))
         ChatNotice.QueuedEditKeptDraft -> says(R.string.chat_notice_edit_kept_draft)
-        ChatNotice.QueuedEditScheduleDropped -> says(R.string.chat_notice_edit_schedule_dropped)
-        ChatNotice.ScheduleAttachmentConflict -> says(R.string.chat_notice_schedule_attachment_conflict)
-        ChatNotice.QueuedAlreadyDelivered -> says(R.string.chat_notice_already_delivered)
+        ChatNotice.QueuedAlreadyDelivered -> says(R.string.chat_notice_send_edit_already_invoked)
         ChatNotice.PermissionAlreadyHandled -> says(R.string.chat_notice_request_already_handled)
-        is ChatNotice.ReopenFailed -> failed(R.string.sessions_reopen_failed_fallback, notice.detail)
+        // The app's failure dialog says it (web `reportSessionActionFailure`).
+        is ChatNotice.ReopenRefused -> null
         is ChatNotice.CancelQueuedFailed -> failed(R.string.chat_notice_cancel_failed, notice.detail)
+        // Web `queuedMessages.steerFailed`, `deliverNowFailed`: the title, and the hub's reason under it.
         is ChatNotice.SteerFailed -> failed(R.string.chat_notice_steer_failed, notice.detail)
         ChatNotice.DeliverNowUnavailable -> says(R.string.chat_notice_deliver_now_unavailable)
         is ChatNotice.DeliverNowFailed -> failed(R.string.chat_notice_deliver_now_failed, notice.detail)
         is ChatNotice.PermissionRequestFailed -> failed(R.string.chat_notice_request_failed, notice.detail)
-        is ChatNotice.ModelsLoadFailed -> failed(R.string.chat_notice_models_failed, notice.detail)
-        is ChatNotice.ReadStateFailed -> failed(R.string.chat_notice_read_state_failed, notice.detail)
-        is ChatNotice.ConfigUpdateFailed -> failed(R.string.chat_notice_config_failed, notice.detail)
-        ChatNotice.RewindDiverged -> says(R.string.chat_notice_rewind_diverged)
+        // Web `reportChangeNotConfirmed`: the hub's reason (or that the server could not be reached), and a way to ask again.
+        is ChatNotice.ChangeNotConfirmed -> HapiToastWords(
+            title = context.getString(R.string.session_config_unconfirmed),
+            body = notice.refusal.words(context),
+            action = HapiToastAction(context.getString(R.string.chat_retry)) { notice.retry() },
+        )
+        is ChatNotice.CodexModelsLoadFailed -> HapiToastWords(
+            title = context.getString(R.string.session_codex_models_load_failed),
+            body = notice.detail.orEmpty(),
+        )
+        // Web `dialog.error.default` as the title, the reason under it (`handleToggleTranslateInput`); and the shortcut that did not clear.
+        is ChatNotice.TranslateInputFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
+        is ChatNotice.ClearConversationFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
         ChatNotice.SendCancelled -> says(R.string.chat_notice_send_cancelled)
         ChatNotice.SendCancelPending -> says(R.string.chat_notice_send_cancel_pending)
         ChatNotice.SendCancelNotReached -> says(R.string.chat_notice_send_cancel_not_reached)
@@ -1358,6 +1368,5 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         ChatNotice.SendEditBusyNotRestored -> says(R.string.chat_notice_send_edit_busy_not_restored)
         ChatNotice.SendEditKeptAsUnsent -> says(R.string.chat_notice_send_edit_kept_as_unsent)
         ChatNotice.SendEditNotReachedKept -> says(R.string.chat_notice_send_edit_not_reached_kept)
-        is ChatNotice.TranslateInputFailed -> failed(R.string.chat_notice_config_failed, notice.detail)
-        }
     }
+}

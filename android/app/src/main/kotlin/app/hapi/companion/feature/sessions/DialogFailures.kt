@@ -1,7 +1,8 @@
 package app.hapi.companion.feature.sessions
 
+import android.content.Context
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 import app.hapi.companion.R
 import app.hapi.data.api.ApiError
 import app.hapi.protocol.wire.objOrNull
@@ -83,10 +84,13 @@ fun deleteRefusal(error: Exception): DialogRefusal {
 
 /** The refusal in the page's words. */
 @Composable
-fun DialogRefusal.words(): String = when (this) {
-    DialogRefusal.SessionActive -> stringResource(R.string.sessions_error_delete_active)
-    is DialogRefusal.LiveJob -> stringResource(R.string.sessions_delete_live_meter, jobLabel)
-    DialogRefusal.AttachedJobConflict -> stringResource(R.string.sessions_delete_conflict)
-    DialogRefusal.HubUnreachable -> stringResource(R.string.request_unreachable)
-    is DialogRefusal.Said -> message.ifEmpty { stringResource(R.string.dialog_error_default) }
+fun DialogRefusal.words(): String = words(LocalContext.current)
+
+/** The refusal in the page's words, for what is not composed (the body of a toast). */
+fun DialogRefusal.words(context: Context): String = when (this) {
+    DialogRefusal.SessionActive -> context.getString(R.string.sessions_error_delete_active)
+    is DialogRefusal.LiveJob -> context.getString(R.string.sessions_delete_live_meter, jobLabel)
+    DialogRefusal.AttachedJobConflict -> context.getString(R.string.sessions_delete_conflict)
+    DialogRefusal.HubUnreachable -> context.getString(R.string.request_unreachable)
+    is DialogRefusal.Said -> message.ifEmpty { context.getString(R.string.dialog_error_default) }
 }

@@ -1065,9 +1065,42 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
   - The conversation's rename dialog has "Generate" when the hub suggests
     titles (capability `titleSuggestion`; web `SessionHeader`).
 
-The words are the web's for the send's notices, for the hub's toasts, for the
-session list's and for the dialogs above; the other notices of the
-conversation keep the app's own as yet, as titles.
+- **The other notices of the conversation, each where the web puts it**
+  (batch 35; read site by site in `web/src`):
+  - A toast with the hub's reason under the web's title: a steer that failed
+    (`queuedMessages.steerFailed`), "Send now" that failed
+    (`deliverNowFailed`), a translation toggle that failed (the title is
+    `dialog.error.default`), an edit of a message the agent had already
+    taken (`editAlreadyInvoked`). `chatNoticeToast` has the words;
+    `ChatNoticeToastTest` pins them.
+  - A toast with **Retry**: a setting the hub did not confirm the change of
+    (model, permission mode, effort…; web `reportChangeNotConfirmed`) —
+    "Change not confirmed", the hub's reason (or that the server could not be
+    reached), and a way to make the same change once more. The session is
+    asked for again, as the web asks.
+  - The app's failure dialog, not a toast: a reopen the hub refused from the
+    conversation's menu (web `reportSessionActionFailure`). The queue of
+    those failures is the app's one, mounted once at the root
+    (`LocalSessionActionFailures` in `AppToasts`), so the list and a
+    conversation report to the same dialog. The Reopen of the card over a
+    send that could not resume the session stays "Resume failed", as the
+    web's card's does.
+  - In the dialog that asked: a rewind after which the hub could not
+    reconcile the history — the web never reads `hydrateFailed`; the
+    refusal is said like any other and the hub's own flag then hides the
+    fork / rewind actions.
+  - Nothing said, as on the web: a draft parked into the scratchpad, parked
+    or not (the composer keeps what was not parked); a read state that could
+    not be saved (it is asked for again); a schedule an edit of a queued
+    message could not put back; a send or a park while an attachment is
+    still uploading (the composer's buttons are disabled until then, as the
+    web's); a model list that could not be loaded outside a Codex session
+    (the picker is not offered).
+  - Still the app's own words, to be moved where the web says them: the
+    permission card's answers — "already handled" and "could not send" are
+    toasts here, and the web says both inside the card (`PermissionFooter`);
+    a Codex session's models that could not be loaded are a toast here, and
+    the web says it over the composer.
 
 ### Stopping a session
 

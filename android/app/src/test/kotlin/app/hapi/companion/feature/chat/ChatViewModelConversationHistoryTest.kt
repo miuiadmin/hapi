@@ -389,7 +389,7 @@ class ChatViewModelConversationHistoryTest {
     }
 
     @Test
-    fun `hydrate failure after rewind surfaces the diverged notice`() = runTest {
+    fun `a rewind after which the hub could not reconcile the history is said in the dialog like any other refusal`() = runTest {
         val api = HistoryApi()
         api.rewindFailure = ApiError(
             status = 500,
@@ -403,14 +403,13 @@ class ChatViewModelConversationHistoryTest {
         h.viewModel.requestRewind("u-local-1")
         h.viewModel.conversationHistory.first { it.dialog != null }
         h.viewModel.confirmHistoryAction()
-        val settled = h.viewModel.conversationHistory.first { it.dialog == null && !it.opPending }
+        val settled = h.viewModel.conversationHistory.first { it.refusal != null && !it.opPending }
 
-        assertNull(settled.dialog)
-        assertNull(settled.rewindFallbackLocalId)
-        assertEquals(
-            ChatNotice.RewindDiverged,
-            events.filterIsInstance<ChatEvent.Notice>().singleOrNull()?.notice,
-        )
+        // The web never reads `hydrateFailed`: the dialog stays and says the hub's sentence (its own flag then
+        // hides the fork / rewind actions).
+        assertEquals(PendingHistoryAction.Rewind("u-local-1"), settled.dialog)
+        assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("Rewind outcome is unknown"), settled.refusal)
+        assertTrue(events.filterIsInstance<ChatEvent.Notice>().isEmpty(), "never a toast")
         h.viewModel.stop()
     }
 

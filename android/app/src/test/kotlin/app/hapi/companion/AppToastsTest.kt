@@ -17,6 +17,9 @@ import androidx.compose.ui.test.performClick
 import androidx.navigation.compose.rememberNavController
 import app.hapi.companion.ui.components.HapiToastWords
 import app.hapi.companion.ui.components.LocalHapiToasts
+import app.hapi.companion.feature.sessions.LocalSessionActionFailures
+import app.hapi.companion.feature.sessions.SessionActionFailure
+import app.hapi.companion.feature.sessions.SessionActionFailures
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiTheme
 import org.junit.Rule
@@ -65,5 +68,37 @@ class AppToastsTest {
         compose.onNodeWithText("HTTP 500").assertIsDisplayed()
         // The page is still there, under the strip.
         compose.onNodeWithText("The list").assertIsDisplayed()
+    }
+
+    /** Web `SessionActionErrorDialog`: mounted once at the app's root, over whatever page reported the failure. */
+    @Test
+    fun `a session action that failed is said by the failure dialog over the page`() {
+        val failures = SessionActionFailures()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                AppToasts(rememberNavController(), hubGraph = null, failures = failures) {
+                    val toasts = LocalSessionActionFailures.current
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        Box(
+                            Modifier.fillMaxSize().clickable {
+                                toasts.report(SessionActionFailure.Reopen("s1", "The hub said no", neverAnswered = false))
+                            },
+                        ) {
+                            Text("The page", Modifier.align(Alignment.Center))
+                        }
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Could not reopen session").assertDoesNotExist()
+
+        compose.onNodeWithText("The page").performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Could not reopen session").assertIsDisplayed()
+        compose.onNodeWithText("The hub said no").assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+        compose.onNodeWithText("Could not reopen session").assertDoesNotExist()
     }
 }

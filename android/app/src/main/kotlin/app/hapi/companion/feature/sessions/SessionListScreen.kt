@@ -211,9 +211,9 @@ fun SessionListScreen(
     val state by viewModel.uiState.collectAsState()
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
     // Said into the app's toasts, as the web's are (web `addToast`); what the web reports to its
-    // failure dialog — an archive or a reopen that failed — is queued here for that dialog.
+    // failure dialog — an archive or a reopen that failed — goes to the app's one queue of those.
     val toasts = LocalHapiToasts.current
-    val failures = remember { SessionActionFailures() }
+    val failures = LocalSessionActionFailures.current
     /** The row whose action menu is open, and the point it was long-pressed at (window pixels). */
     var sheetRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var menuAt by remember { mutableStateOf<Offset?>(null) }
@@ -343,10 +343,6 @@ fun SessionListScreen(
                 }
             }
         }
-    }
-
-    failures.current?.let { failure ->
-        SessionActionFailureDialog(failure, onClose = { failures.dismiss(failure) })
     }
 
     sheetRow?.let { row ->

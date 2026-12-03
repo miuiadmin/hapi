@@ -1,9 +1,5 @@
 package app.hapi.companion.feature.chat
 
-import app.hapi.data.api.ApiError
-import app.hapi.protocol.wire.boolOrNull
-import app.hapi.protocol.wire.objOrNull
-import kotlinx.serialization.json.Json
 
 /**
  * Pure menu state machine for the conversation-history actions (fork
@@ -95,20 +91,3 @@ fun messageHistoryActions(
  * known-safe — web offers a "Fork here" fallback dialog for it.
  */
 const val REWIND_FALLBACK_CODE = "ambiguous_native_boundary_fork_safe"
-
-/**
- * Whether a rewind failure carries `hydrateFailed: true` — the hub could
- * not reconcile native history after truncation and marked the session
- * diverged; the rewind's outcome is unknown. Surfaced as a distinct notice
- * (web `markConversationHistoryDiverged`, HTTP 500).
- */
-fun rewindHydrateFailed(error: Exception): Boolean {
-    if (error !is ApiError || error.status != 500) return false
-    val body = error.body ?: return false
-    val parsed = try {
-        Json.parseToJsonElement(body).objOrNull
-    } catch (_: Exception) {
-        null
-    } ?: return false
-    return parsed["hydrateFailed"].boolOrNull == true
-}

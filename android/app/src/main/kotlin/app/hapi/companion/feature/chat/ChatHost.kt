@@ -37,6 +37,8 @@ import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.ui.components.LocalHapiToasts
+import app.hapi.companion.feature.sessions.LocalSessionActionFailures
+import app.hapi.companion.feature.sessions.SessionActionFailure
 import app.hapi.companion.feature.chat.blocks.*
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.share.ShareSeedConsumer
@@ -87,6 +89,7 @@ internal fun ChatHost(
     // Said into the app's toasts (web `ToastProvider`: the strip is the app's, drawn once over
     // every page — `AppToasts`), so what is said here is up wherever the user goes next, for its time.
     val toasts = LocalHapiToasts.current
+    val failures = LocalSessionActionFailures.current
 
     // Keep session events alive while any inspector is covering the conversation.
     LaunchedEffect(viewModel, context) {
@@ -94,7 +97,15 @@ internal fun ChatHost(
             when (event) {
                 is ChatEvent.SessionSuperseded -> latestNavigate(event.sessionId)
                 ChatEvent.SessionDeleted -> latestBack()
-                is ChatEvent.Notice -> toasts.show(chatNoticeToast(context, event.notice))
+                is ChatEvent.Notice -> {
+                    val notice = event.notice
+                    // A reopen the hub refused is the app's failure dialog (web `reportSessionActionFailure`), wherever the user is by then.
+                    if (notice is ChatNotice.ReopenRefused) {
+                        failures.report(SessionActionFailure.Reopen(viewModel.sessionId, notice.message, notice.neverAnswered))
+                    } else {
+                        chatNoticeToast(context, notice)?.let { toasts.show(it) }
+                    }
+                }
             }
         }
     }

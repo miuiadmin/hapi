@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocal
+import androidx.compose.runtime.ProvidableCompositionLocal
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.Modifier
@@ -35,6 +38,12 @@ internal sealed interface SessionActionFailure {
     data class Archive(override val sessionId: String, override val message: String?, override val neverAnswered: Boolean = false) : SessionActionFailure
     data class Reopen(override val sessionId: String, override val message: String?, override val neverAnswered: Boolean = false) : SessionActionFailure
 }
+
+/**
+ * The app's one queue of them (web `lib/sessionActionFailures.ts`: one store
+ * for the whole app, reported to from the list and from a conversation alike).
+ */
+internal val LocalSessionActionFailures: ProvidableCompositionLocal<SessionActionFailures> = compositionLocalOf { SessionActionFailures() }
 
 /** The failures still to be shown, one after the other, oldest first (web's queue). */
 @Stable

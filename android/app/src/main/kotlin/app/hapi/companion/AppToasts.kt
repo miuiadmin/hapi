@@ -10,6 +10,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import app.hapi.companion.feature.sessions.LocalSessionActionFailures
+import app.hapi.companion.feature.sessions.SessionActionFailures
+import app.hapi.companion.feature.sessions.SessionActionFailureDialog
 import androidx.navigation.NavHostController
 import app.hapi.companion.di.HubGraph
 import app.hapi.companion.feature.toasts.HubToasts
@@ -32,10 +35,12 @@ import app.hapi.companion.ui.components.LocalHapiToasts
  * conversation it is about, as the web's does.
  */
 @Composable
-fun AppToasts(
+internal fun AppToasts(
     navController: NavHostController,
     /** The hub the app is on; null (not paired yet) means there is no stream to hear toasts on. */
     hubGraph: HubGraph?,
+    /** The app's queue of failed session actions (web `SessionActionErrorDialog`, mounted once at the root). */
+    failures: SessionActionFailures = remember { SessionActionFailures() },
     content: @Composable () -> Unit,
 ) {
     val toasts = remember { HapiToastHostState() }
@@ -58,11 +63,15 @@ fun AppToasts(
             )
         }
     }
-    CompositionLocalProvider(LocalHapiToasts provides toasts) {
+    CompositionLocalProvider(LocalHapiToasts provides toasts, LocalSessionActionFailures provides failures) {
         Box(Modifier.fillMaxSize()) {
             content()
             // Over everything, as the web's toasts are (`fixed … z-50`): under the status bar's inset and 16px, centred.
             HapiToastHost(toasts, Modifier.align(Alignment.TopCenter))
+            // The one modal that says a session action failed, over whatever page is up (web `SessionActionErrorDialog`).
+            failures.current?.let { failure ->
+                SessionActionFailureDialog(failure, onClose = { failures.dismiss(failure) })
+            }
         }
     }
 }

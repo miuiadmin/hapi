@@ -459,7 +459,6 @@
     <!-- web `toast.task.failed` -->
     <string name="toast_task_failed">Задача не удалась</string>
     <string name="sessions_error_delete_active">Сессия ещё активна — сначала архивируйте её</string>
-    <string name="sessions_reopen_failed_fallback">Не удалось открыть сессию заново</string>
     <string name="sessions_rename_title">Переименовать сессию</string>
     <string name="sessions_action_rename_save">Сохранить</string>
     <string name="sessions_action_copy_reference">Копировать ссылку</string>
@@ -550,26 +549,14 @@
     <string name="chat_notice_camera_permission">Для фото нужен доступ к камере</string>
     <string name="chat_notice_attachment_too_large">%1$s превышает лимит загрузки 50 МБ</string>
     <string name="chat_notice_attachment_unreadable">Не удалось прочитать %1$s</string>
-    <string name="chat_notice_draft_parked">Черновик отложен в заметки</string>
-    <string name="chat_notice_scratchlist_full">Заметки заполнены (200 записей)</string>
-    <string name="chat_notice_park_failed">Не удалось отложить черновик — проверьте подключение к хабу</string>
-    <string name="chat_notice_scratchlist_stage_failed">Не удалось подготовить вложения заметки — проверьте подключение к хабу</string>
-    <string name="chat_notice_scratchlist_rehydrate_failed">Не удалось вернуть часть вложений в поле ввода</string>
-    <string name="chat_notice_attachments_uploading">Вложения ещё загружаются — подождите либо повторите или удалите неудачные</string>
     <string name="chat_notice_resume_failed">Не удалось возобновить</string>
     <string name="chat_notice_cancel_failed">Не удалось отменить — сообщение на месте</string>
     <string name="chat_notice_edit_kept_draft">В поле ввода есть черновик, поэтому сообщение оставлено на месте.</string>
-    <string name="chat_notice_edit_schedule_dropped">Расписание убрано — вложения нельзя отправить по расписанию</string>
-    <string name="chat_notice_schedule_attachment_conflict">Отложенную отправку нельзя сочетать с вложениями — уберите вложения или расписание</string>
-    <string name="chat_notice_already_delivered">Уже доставлено агенту</string>
     <string name="chat_notice_steer_failed">Не удалось направить — сообщение остаётся в очереди</string>
     <string name="chat_notice_deliver_now_unavailable">Раннер недоступен — сообщение остаётся в очереди</string>
     <string name="chat_notice_deliver_now_failed">Не удалось отправить — сообщение остаётся в очереди</string>
     <string name="chat_notice_request_already_handled">Запрос уже обработан</string>
     <string name="chat_notice_request_failed">Запрос не выполнен</string>
-    <string name="chat_notice_models_failed">Не удалось загрузить модели</string>
-    <string name="chat_notice_config_failed">Не удалось обновить сессию</string>
-    <string name="chat_notice_rewind_diverged">Результат отката неизвестен — история этой сессии требует выверки</string>
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->
     <string name="chat_history_fork">Форк</string>
@@ -648,6 +635,8 @@
     <string name="chat_notice_send_edit_busy_not_restored">Доставка всё ещё не завершена — черновик не восстановлен (может ещё быть в пути)</string>
     <string name="chat_notice_send_edit_kept_as_unsent">В поле ввода есть черновик, поэтому сообщение сохранено как неотправленное — его можно отредактировать там.</string>
     <string name="chat_notice_send_edit_not_reached_kept">Не удалось связаться с сервером, отмена пока не подтверждена. Сообщение сохранено как неотправленное.</string>
+    <string name="session_config_unconfirmed">Изменение не подтверждено</string>
+    <string name="session_codex_models_load_failed">Не удалось загрузить модели Codex</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">Диалог экспортирован</string>
@@ -1286,7 +1275,6 @@
     <string name="share_error_title">Не удалось поделиться</string>
     <string name="share_ok">ОК</string>
     <string name="share_pair_first">Подключите хаб, чтобы выбрать сессию для отправки.</string>
-    <string name="chat_notice_read_state_failed">Не удалось сохранить статус прочтения</string>
 
     <!-- Global connection + runner version-skew banners (Home chrome). -->
     <string name="connection_reconnecting">Переподключение…</string>

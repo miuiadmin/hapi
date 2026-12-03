@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 /**
  * [messageHistoryActions] — the per-row fork/rewind gating port of the web
  * `UserMessage.tsx` / `AssistantMessage.tsx` formulas — plus the rewind
- * error-code helpers ([REWIND_FALLBACK_CODE] detection, `hydrateFailed`,
+ * error-code helpers ([REWIND_FALLBACK_CODE] detection).
  * error formatting).
  */
 class ConversationHistoryActionsTest {
@@ -129,23 +129,4 @@ class ConversationHistoryActionsTest {
         assertFalse(ApiError(status = 409, code = "Session is busy").code == REWIND_FALLBACK_CODE)
     }
 
-    @Test
-    fun `hydrate failed marker is detected on a 500`() {
-        val error = ApiError(
-            status = 500,
-            body = """{"error":"Rewind outcome unknown","hydrateFailed":true}""",
-        )
-        assertTrue(rewindHydrateFailed(error))
-    }
-
-    @Test
-    fun `hydrate failed marker ignores other statuses and bodies`() {
-        assertFalse(
-            rewindHydrateFailed(
-                ApiError(status = 409, body = """{"error":"busy","hydrateFailed":true}""")
-            ),
-        )
-        assertFalse(rewindHydrateFailed(ApiError(status = 500, body = """{"error":"other"}""")))
-        assertFalse(rewindHydrateFailed(IllegalStateException("offline")))
-    }
 }

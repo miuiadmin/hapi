@@ -465,7 +465,6 @@
     <!-- web `toast.task.failed` -->
     <string name="toast_task_failed">任务失败</string>
     <string name="sessions_error_delete_active">会话仍在运行 — 请先归档</string>
-    <string name="sessions_reopen_failed_fallback">无法重新打开会话</string>
     <string name="sessions_rename_title">重命名会话</string>
     <string name="sessions_action_rename_save">保存</string>
     <string name="sessions_action_copy_reference">复制引用</string>
@@ -553,26 +552,14 @@
     <string name="chat_notice_camera_permission">拍照需要相机权限</string>
     <string name="chat_notice_attachment_too_large">%1$s 超过 50 MB 上传上限</string>
     <string name="chat_notice_attachment_unreadable">无法读取 %1$s</string>
-    <string name="chat_notice_draft_parked">草稿已存入草稿夹</string>
-    <string name="chat_notice_scratchlist_full">草稿夹已满（200 条）</string>
-    <string name="chat_notice_park_failed">无法暂存草稿 — 请检查 hub 连接</string>
-    <string name="chat_notice_scratchlist_stage_failed">无法准备笔记的附件 — 请检查 hub 连接</string>
-    <string name="chat_notice_scratchlist_rehydrate_failed">部分附件无法恢复到输入框</string>
-    <string name="chat_notice_attachments_uploading">附件仍在上传 — 请稍候，或重试/移除失败的附件</string>
     <string name="chat_notice_resume_failed">恢复会话失败</string>
     <string name="chat_notice_cancel_failed">没取消成，消息还在</string>
     <string name="chat_notice_edit_kept_draft">输入框里还有没发的内容，这条消息留在原处。</string>
-    <string name="chat_notice_edit_schedule_dropped">定时已取消 — 附件不支持定时发送</string>
-    <string name="chat_notice_schedule_attachment_conflict">定时发送不能携带附件 — 请移除附件或取消定时</string>
-    <string name="chat_notice_already_delivered">已发送给智能体</string>
     <string name="chat_notice_steer_failed">插入失败，消息仍在队列中</string>
     <string name="chat_notice_deliver_now_unavailable">客户端未连接或暂时无法接收，消息仍在队列中</string>
     <string name="chat_notice_deliver_now_failed">立即发送失败，消息仍在队列中</string>
     <string name="chat_notice_request_already_handled">该请求已被处理</string>
     <string name="chat_notice_request_failed">请求失败</string>
-    <string name="chat_notice_models_failed">加载模型失败</string>
-    <string name="chat_notice_config_failed">更新会话失败</string>
-    <string name="chat_notice_rewind_diverged">回退结果未知 — 此会话的历史需要核对</string>
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->
     <string name="chat_history_fork">分叉</string>
@@ -651,6 +638,8 @@
     <string name="chat_notice_send_edit_busy_not_restored">发送结果仍未确认，未恢复草稿（消息可能仍在发送中）</string>
     <string name="chat_notice_send_edit_kept_as_unsent">输入框里还有没发的内容，这条消息留成了没发出去的一条，可以从那里再编辑。</string>
     <string name="chat_notice_send_edit_not_reached_kept">没连上服务器，还没确认取消。这条消息留着没发出去。</string>
+    <string name="session_config_unconfirmed">更改尚未确认</string>
+    <string name="session_codex_models_load_failed">加载 Codex 模型失败</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">对话已导出</string>
@@ -1268,7 +1257,6 @@
     <string name="share_error_title">分享暂不可用</string>
     <string name="share_ok">确定</string>
     <string name="share_pair_first">请先配对 Hub，再选择接收分享内容的会话。</string>
-    <string name="chat_notice_read_state_failed">无法保存已读状态</string>
 
     <!-- Global connection + runner version-skew banners (Home chrome). -->
     <string name="connection_reconnecting">正在重新连接…</string>
