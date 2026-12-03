@@ -88,10 +88,10 @@ class HomeFilterWindowTest {
     private fun visible(text: String) = nodes(text).any { it.isVisibleToUser }
 
 
-    /** Taps the middle of the node whose whole text is [text], as a finger would. */
+    /** Taps the middle of the node whose whole text is [text], as a finger would: once it has stopped moving. */
     private fun tapText(text: String) {
         await("find $text to tap") { node(text) != null }
-        tap(bounds(text))
+        tap(boundsAtRest(text))
     }
 
     /** Taps the middle of [rect], as a finger would, and lets the screen settle. */
@@ -116,6 +116,31 @@ class HomeFilterWindowTest {
         android.icu.text.DateFormat.getInstanceForSkeleton("yMMMM", context.resources.configuration.locales[0]).format(java.util.Date(month.withDayOfMonth(15).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()))
 
     private fun bounds(text: String): Rect = box(checkNotNull(node(text)) { "no node with the text \"$text\"" })
+
+    /** A node's box as it is now, asked of the app itself: the automation otherwise keeps what it last heard. */
+    private fun boxNow(node: AccessibilityNodeInfo): Rect? = if (node.refresh()) box(node) else null
+
+    /**
+     * Where [read] has come to rest. The menu and its date picker come up with
+     * a short scale (the iOS-style popups), and a node's box follows it — and
+     * what the automation keeps is from whenever it last heard of the node,
+     * which was the date row 4.6dp high and a pixel narrow, as the menu still
+     * grew. So each read is the app's own, and the box is read until five in a
+     * row are the same.
+     */
+    private fun boxAtRest(what: String, read: () -> Rect?): Rect {
+        var stillReads = 0
+        var last: Rect? = null
+        await("$what has come to rest") {
+            val now = read()
+            stillReads = if (now != null && now == last) stillReads + 1 else 0
+            last = now
+            stillReads >= 5
+        }
+        return checkNotNull(last) { "$what is not on the screen" }
+    }
+
+    private fun boundsAtRest(text: String): Rect = boxAtRest("\"$text\"") { node(text)?.let(::boxNow) }
 
     private fun box(node: AccessibilityNodeInfo): Rect = Rect().also { node.getBoundsInScreen(it) }
 
@@ -172,7 +197,9 @@ class HomeFilterWindowTest {
             // window is still the active one: the picker's own is after that. What is measured is the row's
             // button, the clickable around its label: its box is its touch target, 48dp tall, centered on the
             // 36dp row — steadier than the label's own box, which moves by a pixel or two with the text.
-            val rowBox = Rect().also { box -> checkNotNull(node(dateRow)?.parent) { "no date row" }.getBoundsInScreen(box) }
+            //
+            // Both come up with a short scale, and are measured where they come to rest (see [boxAtRest]).
+            val rowBox = boxAtRest("the menu") { node(dateRow)?.parent?.let(::boxNow) }
             click(dateRow)
             await("the picker's footer asks for a start") { visible(pickStart) }
             // The picker's window is the active one. It is 288dp wide, centered on the screen, and 8dp under
@@ -181,10 +208,11 @@ class HomeFilterWindowTest {
             // scroll container inside the picker's hairline and padding, 13dp in on every side — and the
             // picker's box is that, 13dp larger all round.
             // (It is the scroll container the footer is in: the menu has one of its own.)
-            val footer = box(checkNotNull(node(pickStart)) { "the picker's footer is not on the screen" })
-            val inside = checkNotNull(
-                descendants().filter { it.className == "android.widget.ScrollView" }.map(::box).firstOrNull { it.contains(footer.left, footer.top) },
-            ) { "no calendar on the screen" }
+            val inside = boxAtRest("the picker") {
+                val footerNow = node(pickStart)?.let(::boxNow) ?: return@boxAtRest null
+                descendants().filter { it.className == "android.widget.ScrollView" }.mapNotNull(::boxNow).firstOrNull { it.contains(footerNow.left, footerNow.top) }
+            }
+            val footer = boxNow(checkNotNull(node(pickStart)) { "the picker's footer is not on the screen" })!!
             val frame = Rect(inside.left - px(13f), inside.top - px(13f), inside.right + px(13f), inside.bottom + px(13f))
             assertEquals("centered on the screen", 62f, dp(frame.left), 1.5f)
             assertEquals("`w-72`", 288f, dp(frame.width()), 1f)
@@ -202,7 +230,7 @@ class HomeFilterWindowTest {
                 val described = checkNotNull(descendants().firstOrNull { it.contentDescription?.toString() == description }) { "nothing described \"$description\" on the screen" }
                 val button = checkNotNull(described.parent) { "no button around \"$description\"" }
                 assertTrue("the node around the description is the button", button.isClickable)
-                tap(box(button))
+                tap(boxAtRest("the \"$description\" button") { boxNow(button) })
             }
             tapDescribed(previousMonth)
             await("a month back") { node(monthTitle(today.minusMonths(1))) != null }

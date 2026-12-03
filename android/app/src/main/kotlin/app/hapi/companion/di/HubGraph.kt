@@ -141,9 +141,9 @@ class HubGraph(
     private val mutableToasts = MutableSharedFlow<SyncEvent.Toast>(extraBufferCapacity = 16)
 
     /**
-     * Hub-pushed in-app banners (never replayed, no id); collected by
-     * `HapiNavigation` into the foreground toast snackbar (web
-     * `ToastContainer` twin).
+     * Hub-pushed in-app toasts (never replayed, no id); collected by
+     * `AppToasts` into the app's strip of toasts, and touched they open the
+     * session they are about (web `handleToast` + `ToastContainer`).
      */
     val toasts: SharedFlow<SyncEvent.Toast> = mutableToasts.asSharedFlow()
 

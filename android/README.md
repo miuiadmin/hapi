@@ -982,15 +982,19 @@ the row back as sent or queued, a failure says why.
 
 ### Toasts
 
-What the conversation has to say of what became of what the user did is said
-as the web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
+What the app has to say of what became of what the user did is said as the
+web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
 `components/ToastContainer.tsx`, `components/ui/Toast.tsx`;
 `ui/components/HapiToast.kt`).
 
-- **The strip**: across the whole width under the status bar's inset and 16px,
-  centred; each toast as wide as the screen less its 12px margins and at most
-  384px; several stand one under another, 8 between them, the first shown on
-  top; over everything else, sheets included.
+- **The strip**: one for the whole app (web `ToastProvider`, once at the
+  root): `AppToasts` composes the pages under `LocalHapiToasts` and draws
+  the strip over them, wherever the user is — a toast said in the list is
+  still up when a conversation is opened within its six seconds. It is across
+  the whole width under the status bar's inset and 16px, centred; each toast
+  as wide as the screen less its 12px margins and at most 384px; several
+  stand one under another, 8 between them, the first shown on top; over
+  everything else, sheets included.
 - **The card**: the web's toast — a 1px border, 12px of padding, a 14/20
   semibold title, a 12/16 body in the hint's colour when there is one, a word
   to press when there is one, and a literal "x". The shadow is Tailwind's
@@ -1007,13 +1011,32 @@ as the web says it: a toast over the top of the page (web `lib/toast-context.tsx
   a steer, a send now, a resume that failed), what the chat screen says of an
   attachment, the microphone, the camera and an export — and the notice of a
   stop, which is a toast on the web too: under its own name, up until it is
-  closed, its word leaving it in place for what follows the stop to say.
-  Leaving the conversation takes its toasts down with it.
+  closed, its word leaving it in place for what follows the stop to say. On
+  the session list: a pin that could not be updated, a session archived (its
+  name under the title, and a word that reopens it), an export saved. In the
+  files: a download that failed. The scratchlist's notices. Nothing is said
+  in a Material snackbar any more. Leaving a conversation takes the notice of
+  its stop down with it; the rest stays up for its time, as the web's do.
+- **A toast the hub pushes** (web `handleToast`: a permission request, an
+  agent waiting for input, a task that finished, a scheduled message that
+  could not be sent…) is put into the user's words by
+  `feature/toasts/IncomingToast.kt` (web `lib/incoming-toast.ts`: the hub
+  writes English and is told apart by its title; an agent's, a session's or a
+  message's name is read out of its sentence) and touched it opens the
+  session it is about (`HubToasts.routeFor`).
+- **What is not a toast**: an archive or a reopen that failed is the web's
+  failure dialog (`components/SessionActionErrorDialog.tsx`;
+  `feature/sessions/SessionActionFailures.kt`): its title, what the hub said
+  — or, of a request that never got through, that the server could not be
+  reached — and the one word "Close", laid out as the web's `ConfirmDialog`
+  (`SessionActionFailuresTest`). Failures wait their turn, the oldest first.
+  A rename, a title or a delete that failed is still a toast here; the web
+  keeps those in the dialog that asked. Of a mark-read or a machines refresh
+  that failed nothing is said, as on the web.
 
-The words are the web's for the send's notices and for a cancel, a steer and a
-resume that failed; the other notices keep the app's own as yet, as titles.
-The other pages — the session list, files, the scratchlist — still say things
-in Material snackbars at the bottom.
+The words are the web's for the send's notices, for the hub's toasts and for
+the session list's; the other notices of the conversation keep the app's own
+as yet, as titles.
 
 ### Stopping a session
 
@@ -1045,8 +1068,8 @@ conversation says what is becoming of it (web `useStopSession.ts`,
   12px of padding, a 14/20 semibold title, a 12/16 body in the hint's colour,
   the word to press at the top right and a literal "x". The word's own box is
   24px high as on the web; what takes a finger is the notice's whole height
-  beside the words. It stands in the conversation's strip of toasts with
-  everything else it says (see "Toasts").
+  beside the words. It stands in the app's strip of toasts, over the
+  conversation, with everything else it says (see "Toasts").
 
 ### The edges of the window
 

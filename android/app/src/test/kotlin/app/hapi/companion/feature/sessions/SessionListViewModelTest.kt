@@ -72,7 +72,11 @@ private class FakeSessionStore : SessionListStore {
         if (mode == "global") throw RuntimeException("pin exploded")
     }
 
-    override suspend fun archiveSession(sessionId: String) = record("archive:$sessionId")
+    var archiveFailure: Exception? = null
+    override suspend fun archiveSession(sessionId: String) {
+        record("archive:$sessionId")
+        archiveFailure?.let { throw it }
+    }
 
     var renameFailure: Exception? = null
     override suspend fun renameSession(sessionId: String, name: String) {
@@ -709,6 +713,63 @@ class SessionListViewModelTest {
         val error = seen
         assertTrue(error is SessionListError.ReopenFailed)
         assertEquals("Cannot reopen (missing: cursorSessionId)", error.message)
+    }
+
+    // ----------------------------------------------------- said as the web says -
+
+    @Test
+    fun `an archived session is announced under the name its row showed`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1", name = "Release check"))
+
+        var archived: ArchivedSession? = null
+        val collector = launch { archived = viewModel.archived.first() }
+        viewModel.archiveSession("s1")
+        sessions.calls.first { "archive:s1" in it }
+        collector.join()
+
+        assertEquals(ArchivedSession("s1", "Release check"), archived)
+    }
+
+    @Test
+    fun `a failed archive carries the hub's own sentence, not the status line`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+        sessions.archiveFailure = app.hapi.data.api.ApiError(500, body = """{"error":"archive cleanup failed"}""")
+
+        var seen: SessionListError? = null
+        val collector = launch { seen = viewModel.errors.first() }
+        viewModel.archiveSession("s1")
+        collector.join()
+
+        val error = seen
+        assertTrue(error is SessionListError.ArchiveFailed)
+        assertEquals("s1", error.sessionId)
+        assertEquals("archive cleanup failed", error.message)
+        assertFalse(error.neverAnswered)
+    }
+
+    @Test
+    fun `a request the hub never answered has nothing of the hub's to read`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+        val lineFailed = java.io.IOException("Failed to connect to localhost/127.0.0.1:3983")
+
+        var seen: SessionListError? = null
+        val collector = launch { seen = viewModel.errors.first() }
+        sessions.archiveFailure = lineFailed
+        viewModel.archiveSession("s1")
+        collector.join()
+        val archive = seen
+        assertTrue(archive is SessionListError.ArchiveFailed && archive.message == null && archive.neverAnswered)
+
+        var seenReopen: SessionListError? = null
+        val reopenCollector = launch { seenReopen = viewModel.errors.first() }
+        sessions.reopenFailure = lineFailed
+        viewModel.reopenSession("s1")
+        reopenCollector.join()
+        val reopen = seenReopen
+        assertTrue(reopen is SessionListError.ReopenFailed && reopen.message == null && reopen.neverAnswered)
     }
 
     // --------------------------------------------- search / dedup / stubs --

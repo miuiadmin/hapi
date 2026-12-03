@@ -387,7 +387,6 @@
     <string name="sessions_item_scheduled_many">%1$d scheduled messages pending</string>
     <string name="sessions_item_tasks_one">1 task</string>
     <string name="sessions_item_tasks_many">%1$d tasks</string>
-    <string name="sessions_error_mark_read">Couldn’t mark as read</string>
     <string name="sessions_search_hint">Search sessions</string>
     <string name="sessions_search_open">Search sessions</string>
     <string name="sessions_search_close">Close search</string>
@@ -420,13 +419,47 @@
     <string name="sessions_action_reopen">Reopen</string>
     <string name="sessions_action_archive">Archive</string>
     <string name="sessions_action_delete">Delete</string>
-    <string name="sessions_error_pin">Pin failed</string>
-    <string name="sessions_error_archive">Archive failed</string>
+    <!-- web `session.action.pinFailed` -->
+    <string name="sessions_pin_failed">Could not update pin</string>
+    <!-- web `session.archived.title` -->
+    <string name="sessions_archived_title">Session archived</string>
+    <!-- web `dialog.archive.error` -->
+    <string name="dialog_archive_error">Archive could not be confirmed</string>
+    <!-- web `dialog.reopen.errorTitle` -->
+    <string name="dialog_reopen_error_title">Could not reopen session</string>
+    <!-- web `dialog.error.default` -->
+    <string name="dialog_error_default">Operation failed. Please try again.</string>
+    <!-- web `request.unreachable` -->
+    <string name="request_unreachable">Could not reach the server. Check the connection and try again.</string>
+    <!-- web `toast.ready.title` -->
+    <string name="toast_ready_title">Ready for input</string>
+    <!-- web `toast.ready.body` -->
+    <string name="toast_ready_body">%1$s is waiting in %2$s</string>
+    <!-- web `toast.scheduledNotSent.title` -->
+    <string name="toast_scheduled_not_sent_title">Scheduled message not sent</string>
+    <!-- web `toast.scheduledNotSent.body` -->
+    <string name="toast_scheduled_not_sent_body">%1$s is waiting in %2$s: the session could not be resumed. The hub keeps retrying.</string>
+    <!-- web `toast.scheduledNotSent.unnamed` -->
+    <string name="toast_scheduled_not_sent_unnamed">A scheduled message</string>
+    <!-- web `toast.deletedTaskPromptTaken.title` -->
+    <string name="toast_deleted_task_prompt_taken_title">A prompt of a deleted task reached the agent</string>
+    <!-- web `toast.deletedTaskPromptTaken.body` -->
+    <string name="toast_deleted_task_prompt_taken_body">When you deleted the task, the agent\'s process still held one of its prompts, and the agent has taken it after all. Check the session.</string>
+    <!-- web `toast.pausedTaskPromptTaken.title` -->
+    <string name="toast_paused_task_prompt_taken_title">A prompt of a paused task reached the agent</string>
+    <!-- web `toast.pausedTaskPromptTaken.body` -->
+    <string name="toast_paused_task_prompt_taken_body">When you paused the task, the agent\'s process still held the prompt that was pulled back, and the agent has taken it after all. The task does not send it again.</string>
+    <!-- web `toast.permission.title` -->
+    <string name="toast_permission_title">Permission Request</string>
+    <!-- web `toast.input.title` -->
+    <string name="toast_input_title">%1$s needs your input</string>
+    <!-- web `toast.task.completed` -->
+    <string name="toast_task_completed">Task completed</string>
+    <!-- web `toast.task.failed` -->
+    <string name="toast_task_failed">Task failed</string>
     <string name="sessions_error_summary">Couldn\'t save the generated title</string>
     <string name="sessions_error_rename">Rename failed</string>
     <string name="sessions_error_delete">Delete failed</string>
-    <string name="sessions_error_reopen">Reopen failed</string>
-    <string name="sessions_error_machines">Could not load machines</string>
     <string name="sessions_error_delete_active">Session is still active — archive it first</string>
     <string name="sessions_reopen_failed_fallback">Failed to reopen session</string>
     <string name="sessions_rename_title">Rename session</string>
@@ -615,7 +648,7 @@
     <string name="chat_notice_send_edit_kept_as_unsent">The composer holds a draft, so this message was kept as not sent — edit it from there.</string>
     <string name="chat_notice_send_edit_not_reached_kept">Could not reach the server, so the cancel is not confirmed yet. The message is kept as not sent.</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
-    <string name="chat_notice_failed_body">Operation failed. Please try again.</string>
+    <string name="chat_notice_failed_body" translatable="false">@string/dialog_error_default</string>
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">Conversation exported</string>
     <string name="chat_export_toast_body">Downloaded %1$s</string>
@@ -1105,7 +1138,6 @@
     <string name="session_export_error_too_large">This export is too large to safely prepare (%1$s messages, %2$s; maximum %3$s).</string>
     <string name="session_export_error_default">Failed to export conversation</string>
     <string name="session_export_error_write">Could not write the export file.</string>
-    <string name="session_export_saved">Saved %1$s</string>
     <string name="privacy_policy">Privacy Policy</string>
     <string name="privacy_open_failed">No app can open this link.</string>
     <string name="toast_open">Open</string>

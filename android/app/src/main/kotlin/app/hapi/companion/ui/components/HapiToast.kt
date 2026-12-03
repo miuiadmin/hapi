@@ -20,10 +20,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +47,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/**
+ * The app's toasts (web `ToastProvider`, once at the root of the app): every page shows into
+ * this one strip, and [AppToasts] draws it over whatever page is up — a toast said in the list
+ * is still up when a conversation is opened within its six seconds, as on the web.
+ * Composed without a provider, it is one state of its own, so a page or a test still has a strip to show into.
+ */
+val LocalHapiToasts: ProvidableCompositionLocal<HapiToastHostState> = staticCompositionLocalOf { HapiToastHostState() }
 
 /** How long a toast stays up unless the one showing it says otherwise (web `TOAST_DURATION_MS`). */
 const val HAPI_TOAST_DURATION_MS: Long = 6_000
@@ -161,7 +171,7 @@ class HapiToastHostState(private val timer: HapiToastTimer = HapiToastTimer.Main
     /** Takes down the toast shown under this name, if it is up (web `dismissToast(key)`). */
     fun dismiss(key: String) = dismissId("named:$key")
 
-    /** Takes them all down (leaving the conversation they were said in). */
+    /** Takes them all down. */
     fun dismissAll() {
         synchronized(lock) {
             timers.values.forEach { it.cancel() }

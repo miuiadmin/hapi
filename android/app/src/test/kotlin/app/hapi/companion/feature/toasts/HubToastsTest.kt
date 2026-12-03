@@ -7,9 +7,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 /**
- * Toast presentation mapping (web `ToastContainer` click semantics): session
- * id wins over url; the only mappable web url is `/sessions/<id>`; everything
- * else is display-only. Message joins title + body, dropping blank lines.
+ * Where a touch on a toast the hub pushed goes (web `ToastContainer` click
+ * semantics): session id wins over url; the only mappable web url is
+ * `/sessions/<id>`; everything else is display-only.
  */
 class HubToastsTest {
 
@@ -45,18 +45,5 @@ class HubToastsTest {
         assertNull(HubToasts.routeFor(toast(url = "https://example.com/sessions/s-9"))) // not a SPA path
         assertNull(HubToasts.routeFor(toast(url = "/sessions/"))) // session id slot empty
         assertNull(HubToasts.routeFor(toast(url = "/sessions"))) // not the sessions route
-    }
-
-    @Test
-    fun `message joins title and body and drops blank lines`() {
-        assertEquals("Title\nBody", HubToasts.message(toast(title = "Title", body = "Body")))
-        assertEquals("Title", HubToasts.message(toast(title = "Title", body = "")))
-        assertEquals("Body", HubToasts.message(toast(title = "  ", body = "Body")))
-        assertEquals("", HubToasts.message(toast(title = "", body = "")))
-    }
-
-    @Test
-    fun `duration matches the web toast constant`() {
-        assertEquals(6_000L, HubToasts.DURATION_MS)
     }
 }

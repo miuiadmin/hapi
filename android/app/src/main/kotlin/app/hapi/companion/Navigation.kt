@@ -343,6 +343,9 @@ fun HapiNavigation() {
         )
     }
 
+    // The pages, composed under the app's toasts: every page shows into the one strip, drawn over them (web
+    // `ToastProvider` + `ToastContainer`), and a toast the hub pushes is heard here, wherever the user is.
+    AppToasts(navController, activeHubGraph) {
     NavHost(
         navController = navController,
         startDestination = startDestination,
@@ -857,6 +860,7 @@ fun HapiNavigation() {
                 )
             }
         }
+    }
     }
 }
 

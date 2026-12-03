@@ -45,7 +45,7 @@ data class ScratchlistEditorState(
 )
 
 sealed interface ScratchlistEvent {
-    /** Transient failure/notice for a snackbar (resolved to a string at the UI layer). */
+    /** Transient failure/notice for a toast (resolved to a string at the UI layer). */
     data class Notice(val notice: ScratchlistNotice) : ScratchlistEvent
 }
 

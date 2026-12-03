@@ -36,8 +36,7 @@ import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
-import app.hapi.companion.ui.components.HapiToastHost
-import app.hapi.companion.ui.components.HapiToastHostState
+import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.feature.chat.blocks.*
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.share.ShareSeedConsumer
@@ -85,10 +84,9 @@ internal fun ChatHost(
     val latestNavigate by rememberUpdatedState(onNavigateToSession)
     val latestOpenSession by rememberUpdatedState(onOpenSession)
     val context = LocalContext.current
-    // The toasts said in this conversation, drawn over the top of it as the web's are
-    // (`ToastContainer.tsx`): the conversation draws them, or — while an inspector covers
-    // it — this host does, in the same place.
-    val toasts = remember { HapiToastHostState() }
+    // Said into the app's toasts (web `ToastProvider`: the strip is the app's, drawn once over
+    // every page — `AppToasts`), so what is said here is up wherever the user goes next, for its time.
+    val toasts = LocalHapiToasts.current
 
     // Keep session events alive while any inspector is covering the conversation.
     LaunchedEffect(viewModel, context) {
@@ -133,10 +131,11 @@ internal fun ChatHost(
     }
     DisposableEffect(viewModel) {
         viewModel.start()
-        // Leaving the conversation takes its toasts down with it: they were said of it.
+        // The notice of a stop is this conversation's, and up until it is closed: leaving takes it
+        // down. The rest of what was said here stays up for its time, as the web's toasts do.
         onDispose {
             viewModel.setTranscriptVisible(false)
-            toasts.dismissAll()
+            toasts.dismiss(STOP_NOTICE_TOAST)
         }
     }
     LaunchedEffect(entry?.destination?.route) {
@@ -210,11 +209,6 @@ internal fun ChatHost(
                             }
                         }
                     }
-                }
-                // An inspector covers the conversation: what is said meanwhile is toasted over it, where the
-                // conversation's own toasts are.
-                if (entry?.destination?.route != "thread") {
-                    HapiToastHost(toasts, Modifier.align(Alignment.TopCenter))
                 }
             }
         }

@@ -38,9 +38,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import app.hapi.companion.feature.chat.showNotice
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -77,6 +76,7 @@ import app.hapi.companion.ui.components.HapiNoteGlyph
 import app.hapi.companion.ui.components.HapiPaperclipGlyph
 import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
+import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
@@ -138,7 +138,8 @@ fun ScratchlistScreen(
     val state by viewModel.uiState.collectAsState()
     val editorState by viewModel.editor.collectAsState()
     val busyPromoteEntryId by viewModel.busyPromoteEntryId.collectAsState()
-    val snackbarHostState = remember { SnackbarHostState() }
+    // Said into the app's toasts, wherever the user has gone by then.
+    val toasts = LocalHapiToasts.current
     var viewerAttachment by remember { mutableStateOf<ScratchlistAttachment?>(null) }
 
     // Web `useCopiedFeedback`: single per-list copied entry, latest wins,
@@ -171,7 +172,7 @@ fun ScratchlistScreen(
         viewModel.events.collect { event ->
             when (event) {
                 is ScratchlistEvent.Notice ->
-                    snackbarHostState.showSnackbar(scratchlistNoticeText(context, event.notice))
+                    toasts.showNotice(scratchlistNoticeText(context, event.notice))
             }
         }
     }
@@ -202,7 +203,6 @@ fun ScratchlistScreen(
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
             FloatingActionButton(onClick = { viewModel.openEditor(null) }) {
                 Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.scratchlist_new_note))

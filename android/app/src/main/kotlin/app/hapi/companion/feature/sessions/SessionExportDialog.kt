@@ -84,7 +84,7 @@ fun SessionExportDialog(
     sessionId: String,
     support: SessionExportSupport,
     onDismiss: () -> Unit,
-    /** Snackbar feedback after a successful SAF save ("Saved {filename}"). */
+    /** Feedback after a successful SAF save: the caller toasts it (web `session.export.toast.success.*`). */
     onSaved: (filename: String) -> Unit = {},
 ) {
     val context = LocalContext.current

@@ -352,13 +352,23 @@ class SessionListViewModel(
 
     private val _errors = MutableSharedFlow<SessionListError>(extraBufferCapacity = 8)
 
-    /** Transient action failures (pin/archive/rename/delete/reopen) for a snackbar. */
+    /** Transient action failures (pin/archive/rename/summary/delete/reopen), said as the web says them (see `SessionListScreen`). */
     val errors: SharedFlow<SessionListError> = _errors.asSharedFlow()
 
     private val _reopened = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
     /** Reopen succeeded — navigate into this (possibly superseding) session id. */
     val reopened: SharedFlow<String> = _reopened.asSharedFlow()
+
+    private val _archived = MutableSharedFlow<ArchivedSession>(extraBufferCapacity = 4)
+
+    /**
+     * A session whose archive the hub confirmed, for the toast the web shows
+     * of it (`session.archived.title`, with the session's name and a word
+     * that reopens it). Its name is taken before the archive, while the row
+     * still shows it.
+     */
+    val archived: SharedFlow<ArchivedSession> = _archived.asSharedFlow()
 
     /** Hub capability `titleSuggestion` (drives the rename dialog's Suggest button). */
     private val _titleSuggestionAvailable = MutableStateFlow(false)
@@ -863,15 +873,17 @@ class SessionListViewModel(
         }
     }
 
-    /** `POST /sessions/:id/archive` with optimistic removal; failures surface on [errors]. */
+    /** `POST /sessions/:id/archive` with optimistic removal; failures surface on [errors] (web `formatArchiveError`). */
     fun archiveSession(sessionId: String) {
+        val title = sessionStore.sessions.value.firstOrNull { it.id == sessionId }?.let(::sessionTitle)
         scope.launch {
             try {
                 sessionStore.archiveSession(sessionId)
+                _archived.tryEmit(ArchivedSession(sessionId, title ?: sessionId))
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                _errors.tryEmit(SessionListError.ArchiveFailed(sessionId, error.message))
+                _errors.tryEmit(SessionListError.ArchiveFailed(sessionId, formatArchiveError(error), hubNeverAnswered(error)))
             }
         }
     }
@@ -945,7 +957,7 @@ class SessionListViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                _errors.tryEmit(SessionListError.ReopenFailed(sessionId, formatReopenError(error)))
+                _errors.tryEmit(SessionListError.ReopenFailed(sessionId, formatReopenError(error), hubNeverAnswered(error)))
             }
         }
     }
@@ -1397,12 +1409,17 @@ enum class PinMode(val wire: String) {
     Global("global"),
 }
 
+/** A session the hub archived, and what its row was called (web `getSessionTitle` at the time). */
+data class ArchivedSession(val id: String, val title: String)
+
 sealed interface SessionListError {
     val sessionId: String
     val message: String?
 
     data class PinFailed(override val sessionId: String, override val message: String?) : SessionListError
-    data class ArchiveFailed(override val sessionId: String, override val message: String?) : SessionListError
+
+    /** [message] is the hub's sentence when it gave one (web `formatArchiveError`); [neverAnswered] when the request did not get through at all. */
+    data class ArchiveFailed(override val sessionId: String, override val message: String?, val neverAnswered: Boolean = false) : SessionListError
     data class RenameFailed(override val sessionId: String, override val message: String?) : SessionListError
     data class SummaryFailed(override val sessionId: String, override val message: String?) : SessionListError
     data class DeleteFailed(
@@ -1411,7 +1428,8 @@ sealed interface SessionListError {
         /** `DELETE` answered 409 — session still active; UI shows the archive-first wording. */
         val stillActive: Boolean = false,
     ) : SessionListError
-    data class ReopenFailed(override val sessionId: String, override val message: String?) : SessionListError
+    /** [message] is the hub's sentence when it gave one ([formatReopenError]); [neverAnswered] when the request did not get through at all. */
+    data class ReopenFailed(override val sessionId: String, override val message: String?, val neverAnswered: Boolean = false) : SessionListError
 
     data class MarkReadFailed(override val sessionId: String, override val message: String?) : SessionListError
 

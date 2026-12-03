@@ -394,7 +394,6 @@
     <string name="sessions_item_scheduled_many">%1$d 条定时消息待发送</string>
     <string name="sessions_item_tasks_one">1 个任务</string>
     <string name="sessions_item_tasks_many">%1$d 个任务</string>
-    <string name="sessions_error_mark_read">标记已读失败</string>
     <string name="sessions_search_hint">搜索会话</string>
     <string name="sessions_search_open">搜索会话</string>
     <string name="sessions_search_close">关闭搜索</string>
@@ -427,13 +426,47 @@
     <string name="sessions_action_reopen">重新打开</string>
     <string name="sessions_action_archive">归档</string>
     <string name="sessions_action_delete">删除</string>
-    <string name="sessions_error_pin">置顶操作失败</string>
-    <string name="sessions_error_archive">归档失败</string>
+    <!-- web `session.action.pinFailed` -->
+    <string name="sessions_pin_failed">无法更新置顶状态</string>
+    <!-- web `session.archived.title` -->
+    <string name="sessions_archived_title">会话已归档</string>
+    <!-- web `dialog.archive.error` -->
+    <string name="dialog_archive_error">归档尚未确认完成</string>
+    <!-- web `dialog.reopen.errorTitle` -->
+    <string name="dialog_reopen_error_title">无法重新打开会话</string>
+    <!-- web `dialog.error.default` -->
+    <string name="dialog_error_default">操作失败，请重试。</string>
+    <!-- web `request.unreachable` -->
+    <string name="request_unreachable">连不上服务器，请检查网络后重试。</string>
+    <!-- web `toast.ready.title` -->
+    <string name="toast_ready_title">等待输入</string>
+    <!-- web `toast.ready.body` -->
+    <string name="toast_ready_body">%1$s 正在 %2$s 等待你的输入</string>
+    <!-- web `toast.scheduledNotSent.title` -->
+    <string name="toast_scheduled_not_sent_title">定时消息没有发出</string>
+    <!-- web `toast.scheduledNotSent.body` -->
+    <string name="toast_scheduled_not_sent_body">%1$s 正在 %2$s 等待：会话无法恢复。Hub 会继续重试。</string>
+    <!-- web `toast.scheduledNotSent.unnamed` -->
+    <string name="toast_scheduled_not_sent_unnamed">一条定时消息</string>
+    <!-- web `toast.deletedTaskPromptTaken.title` -->
+    <string name="toast_deleted_task_prompt_taken_title">已删除任务的一条消息还是发给了代理</string>
+    <!-- web `toast.deletedTaskPromptTaken.body` -->
+    <string name="toast_deleted_task_prompt_taken_body">你删除任务时，代理的进程里还留着它的一条消息，后来还是被接走了。请查看这个会话。</string>
+    <!-- web `toast.pausedTaskPromptTaken.title` -->
+    <string name="toast_paused_task_prompt_taken_title">已暂停任务的一条消息还是发给了代理</string>
+    <!-- web `toast.pausedTaskPromptTaken.body` -->
+    <string name="toast_paused_task_prompt_taken_body">你暂停任务时，代理的进程里还留着那条已撤回的消息，后来还是被接走了。任务不会再发这一条。</string>
+    <!-- web `toast.permission.title` -->
+    <string name="toast_permission_title">权限请求</string>
+    <!-- web `toast.input.title` -->
+    <string name="toast_input_title">%1$s 需要你回答</string>
+    <!-- web `toast.task.completed` -->
+    <string name="toast_task_completed">任务完成</string>
+    <!-- web `toast.task.failed` -->
+    <string name="toast_task_failed">任务失败</string>
     <string name="sessions_error_summary">保存生成的标题失败</string>
     <string name="sessions_error_rename">重命名失败</string>
     <string name="sessions_error_delete">删除失败</string>
-    <string name="sessions_error_reopen">重新打开失败</string>
-    <string name="sessions_error_machines">无法加载机器列表</string>
     <string name="sessions_error_delete_active">会话仍在运行 — 请先归档</string>
     <string name="sessions_reopen_failed_fallback">无法重新打开会话</string>
     <string name="sessions_rename_title">重命名会话</string>
@@ -621,7 +654,6 @@
     <string name="chat_notice_send_edit_kept_as_unsent">输入框里还有没发的内容，这条消息留成了没发出去的一条，可以从那里再编辑。</string>
     <string name="chat_notice_send_edit_not_reached_kept">没连上服务器，还没确认取消。这条消息留着没发出去。</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
-    <string name="chat_notice_failed_body">操作失败，请重试。</string>
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">对话已导出</string>
     <string name="chat_export_toast_body">已下载 %1$s</string>
@@ -1102,7 +1134,6 @@
     <string name="session_export_error_too_large">导出内容过大，无法安全准备（%1$s 条消息，%2$s；上限 %3$s）。</string>
     <string name="session_export_error_default">导出对话失败</string>
     <string name="session_export_error_write">无法写入导出文件。</string>
-    <string name="session_export_saved">已保存 %1$s</string>
     <string name="privacy_policy">隐私政策</string>
     <string name="privacy_open_failed">没有可打开此链接的应用。</string>
     <string name="toast_open">打开</string>

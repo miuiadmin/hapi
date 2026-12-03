@@ -105,8 +105,8 @@ import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiToastAction
-import app.hapi.companion.ui.components.HapiToastHost
 import app.hapi.companion.ui.components.HapiToastHostState
+import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.components.HapiToastWords
 
 import app.hapi.companion.ui.components.AgentFlavorIcon
@@ -157,8 +157,11 @@ internal fun ChatScreen(
     media: ChatMedia,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    /** The toasts shown over the top of this conversation (web `ToastContainer`): ChatHost's, so that what is said while an inspector covers the thread lands in the same strip. */
-    toasts: HapiToastHostState = remember { HapiToastHostState() },
+    /**
+     * Where what is said in this conversation is shown: the app's toasts (web `ToastProvider`, one strip
+     * `AppToasts` draws over every page) unless the caller has its own, as tests do.
+     */
+    toasts: HapiToastHostState = LocalHapiToasts.current,
     /** null ⇒ mic button hidden (tests / previews without a controller). */
     dictation: DictationController? = null,
     /** Top-bar folder icon → session files browser (B-M4c). */
@@ -746,9 +749,6 @@ internal fun ChatScreen(
         composerHeight = with(density) { composerStripHeight.toDp() },
         modifier = Modifier.fillMaxSize().padding(top = with(density) { (headerHeight + noticesHeight).toDp() }),
     )
-    // Over everything, as the web's toasts are (`fixed … z-50`): under the status bar's inset and 16px,
-    // centred, 12px from the sides at most as wide as 384, one under another.
-    HapiToastHost(toasts, Modifier.align(Alignment.TopCenter))
     }
 
     if (attachmentSheetOpen) {
@@ -1300,7 +1300,7 @@ private fun EmptyChat() {
 // ------------------------------------------------------------- notices --
 
 /** The name the notice of a stop is shown under (web `noticeKey`). */
-private const val STOP_NOTICE_TOAST = "stop-notice"
+internal const val STOP_NOTICE_TOAST = "stop-notice"
 
 /** Puts up a toast that says just this, for as long as a toast stays (as the web's toasts that have nothing under their title). */
 internal fun HapiToastHostState.showNotice(title: String) = show(HapiToastWords(title = title))

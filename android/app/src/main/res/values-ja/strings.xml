@@ -335,7 +335,6 @@
     <string name="sessions_item_scheduled_many">予約メッセージ %1$d 件あり</string>
     <string name="sessions_item_tasks_one">タスク 1 件</string>
     <string name="sessions_item_tasks_many">タスク %1$d 件</string>
-    <string name="sessions_error_mark_read">既読にできませんでした</string>
     <string name="sessions_search_hint">セッションを検索</string>
     <string name="sessions_search_open">セッションを検索</string>
     <string name="sessions_search_close">検索を閉じる</string>
@@ -357,12 +356,49 @@
     <string name="sessions_action_reopen">再開</string>
     <string name="sessions_action_archive">アーカイブ</string>
     <string name="sessions_action_delete">削除</string>
-    <string name="sessions_error_pin">ピン留めに失敗しました</string>
-    <string name="sessions_error_archive">アーカイブに失敗しました</string>
+    <!-- web `session.action.pinFailed` -->
+    <string name="sessions_pin_failed">ピン留めを更新できませんでした</string>
+    <!-- web `session.archived.title` -->
+    <string name="sessions_archived_title">セッションをアーカイブしました</string>
+    <!-- web `dialog.archive.error` -->
+    <string name="dialog_archive_error">アーカイブを確認できませんでした</string>
+    <!-- web `dialog.reopen.errorTitle` -->
+    <string name="dialog_reopen_error_title">セッションを再開できませんでした</string>
+    <!-- web `dialog.error.default` -->
+    <string name="dialog_error_default">操作に失敗しました。もう一度お試しください。</string>
+    <!-- web `request.unreachable` -->
+    <string name="request_unreachable">サーバーに接続できませんでした。通信状況を確認してもう一度お試しください。</string>
+    <!-- web `toast.ready.title` -->
+    <string name="toast_ready_title">入力待ちです</string>
+    <!-- web `toast.ready.body` -->
+    <string name="toast_ready_body">%1$s が %2$s で待機中です</string>
+    <!-- web `toast.scheduledNotSent.title` -->
+    <string name="toast_scheduled_not_sent_title">予約メッセージは送信されていません</string>
+    <!-- web `toast.scheduledNotSent.body` -->
+    <string name="toast_scheduled_not_sent_body">%1$s が %2$s で待機しています。セッションを再開できませんでした。Hub は再試行を続けます。</string>
+    <!-- web `toast.scheduledNotSent.unnamed` -->
+    <string name="toast_scheduled_not_sent_unnamed">予約メッセージ</string>
+    <!-- web `toast.deletedTaskPromptTaken.title` -->
+    <string name="toast_deleted_task_prompt_taken_title">削除したタスクのプロンプトがエージェントに届きました</string>
+    <!-- web `toast.deletedTaskPromptTaken.body` -->
+    <string name="toast_deleted_task_prompt_taken_body">タスクを削除したとき、エージェントのプロセスにはまだそのプロンプトが残っていて、その後取り込まれました。セッションを確認してください。</string>
+    <!-- web `toast.pausedTaskPromptTaken.title` -->
+    <string name="toast_paused_task_prompt_taken_title">一時停止したタスクのプロンプトがエージェントに届きました</string>
+    <!-- web `toast.pausedTaskPromptTaken.body` -->
+    <string name="toast_paused_task_prompt_taken_body">タスクを一時停止したとき、エージェントのプロセスには取り下げたはずのプロンプトが残っていて、その後取り込まれました。タスクはこれを再送しません。</string>
+    <!-- web `toast.permission.title` -->
+    <string name="toast_permission_title">権限リクエスト</string>
+    <!-- web `toast.input.title` -->
+    <string name="toast_input_title">%1$s が入力を求めています</string>
+    <!-- web `toast.task.completed` -->
+    <string name="toast_task_completed">タスクが完了しました</string>
+    <!-- web `toast.task.failed` -->
+    <string name="toast_task_failed">タスクが失敗しました</string>
+    <!-- web `files.directories.download.error.*` (were missing in Japanese) -->
+    <string name="files_download_failed">ダウンロードに失敗しました</string>
+    <string name="files_download_failed_default">ファイルをダウンロードできませんでした。</string>
     <string name="sessions_error_rename">名前の変更に失敗しました</string>
     <string name="sessions_error_delete">削除に失敗しました</string>
-    <string name="sessions_error_reopen">再開に失敗しました</string>
-    <string name="sessions_error_machines">マシンを読み込めませんでした</string>
     <string name="sessions_error_delete_active">セッションはまだアクティブです。先にアーカイブしてください</string>
     <string name="sessions_reopen_failed_fallback">セッションの再開に失敗しました</string>
     <string name="sessions_rename_title">セッション名を変更</string>
@@ -483,7 +519,6 @@
     <string name="chat_notice_send_edit_kept_as_unsent">入力欄に下書きがあるため、このメッセージは未送信のまま残しました。そこから編集できます。</string>
     <string name="chat_notice_send_edit_not_reached_kept">サーバーに接続できず、キャンセルはまだ確認されていません。このメッセージは未送信として残しました。</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
-    <string name="chat_notice_failed_body">操作に失敗しました。もう一度お試しください。</string>
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">会話をエクスポートしました</string>
     <string name="chat_export_toast_body">%1$s をダウンロードしました</string>

@@ -388,7 +388,6 @@
     <string name="sessions_item_scheduled_many">Ожидает отложенных сообщений: %1$d</string>
     <string name="sessions_item_tasks_one">1 задача</string>
     <string name="sessions_item_tasks_many">Задач: %1$d</string>
-    <string name="sessions_error_mark_read">Не удалось отметить как прочитанное</string>
     <string name="sessions_search_hint">Поиск сессий</string>
     <string name="sessions_search_open">Поиск сессий</string>
     <string name="sessions_search_close">Закрыть поиск</string>
@@ -421,13 +420,47 @@
     <string name="sessions_action_reopen">Открыть заново</string>
     <string name="sessions_action_archive">Архивировать</string>
     <string name="sessions_action_delete">Удалить</string>
-    <string name="sessions_error_pin">Не удалось закрепить</string>
-    <string name="sessions_error_archive">Не удалось архивировать</string>
+    <!-- web `session.action.pinFailed` -->
+    <string name="sessions_pin_failed">Не удалось изменить закрепление</string>
+    <!-- web `session.archived.title` -->
+    <string name="sessions_archived_title">Сессия архивирована</string>
+    <!-- web `dialog.archive.error` -->
+    <string name="dialog_archive_error">Не удалось подтвердить архивирование</string>
+    <!-- web `dialog.reopen.errorTitle` -->
+    <string name="dialog_reopen_error_title">Не удалось открыть сессию заново</string>
+    <!-- web `dialog.error.default` -->
+    <string name="dialog_error_default">Операция не удалась. Попробуйте ещё раз.</string>
+    <!-- web `request.unreachable` -->
+    <string name="request_unreachable">Не удалось связаться с сервером. Проверьте подключение и повторите попытку.</string>
+    <!-- web `toast.ready.title` -->
+    <string name="toast_ready_title">Готово к вводу</string>
+    <!-- web `toast.ready.body` -->
+    <string name="toast_ready_body">%1$s ожидает в %2$s</string>
+    <!-- web `toast.scheduledNotSent.title` -->
+    <string name="toast_scheduled_not_sent_title">Запланированное сообщение не отправлено</string>
+    <!-- web `toast.scheduledNotSent.body` -->
+    <string name="toast_scheduled_not_sent_body">%1$s ожидает в %2$s: не удалось возобновить сессию. Hub продолжает попытки.</string>
+    <!-- web `toast.scheduledNotSent.unnamed` -->
+    <string name="toast_scheduled_not_sent_unnamed">Запланированное сообщение</string>
+    <!-- web `toast.deletedTaskPromptTaken.title` -->
+    <string name="toast_deleted_task_prompt_taken_title">Промпт удалённой задачи всё же дошёл до агента</string>
+    <!-- web `toast.deletedTaskPromptTaken.body` -->
+    <string name="toast_deleted_task_prompt_taken_body">Когда вы удалили задачу, в процессе агента ещё оставался один её промпт, и агент его принял. Проверьте сеанс.</string>
+    <!-- web `toast.pausedTaskPromptTaken.title` -->
+    <string name="toast_paused_task_prompt_taken_title">Промпт приостановленной задачи всё же дошёл до агента</string>
+    <!-- web `toast.pausedTaskPromptTaken.body` -->
+    <string name="toast_paused_task_prompt_taken_body">Когда вы приостановили задачу, в процессе агента ещё оставался отозванный промпт, и агент его принял. Задача не отправит его повторно.</string>
+    <!-- web `toast.permission.title` -->
+    <string name="toast_permission_title">Запрос разрешения</string>
+    <!-- web `toast.input.title` -->
+    <string name="toast_input_title">%1$s нужен ваш ввод</string>
+    <!-- web `toast.task.completed` -->
+    <string name="toast_task_completed">Задача завершена</string>
+    <!-- web `toast.task.failed` -->
+    <string name="toast_task_failed">Задача не удалась</string>
     <string name="sessions_error_summary">Не удалось сохранить сгенерированное имя</string>
     <string name="sessions_error_rename">Не удалось переименовать</string>
     <string name="sessions_error_delete">Не удалось удалить</string>
-    <string name="sessions_error_reopen">Не удалось открыть заново</string>
-    <string name="sessions_error_machines">Не удалось загрузить машины</string>
     <string name="sessions_error_delete_active">Сессия ещё активна — сначала архивируйте её</string>
     <string name="sessions_reopen_failed_fallback">Не удалось открыть сессию заново</string>
     <string name="sessions_rename_title">Переименовать сессию</string>
@@ -618,7 +651,6 @@
     <string name="chat_notice_send_edit_kept_as_unsent">В поле ввода есть черновик, поэтому сообщение сохранено как неотправленное — его можно отредактировать там.</string>
     <string name="chat_notice_send_edit_not_reached_kept">Не удалось связаться с сервером, отмена пока не подтверждена. Сообщение сохранено как неотправленное.</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
-    <string name="chat_notice_failed_body">Операция не удалась. Попробуйте ещё раз.</string>
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">Диалог экспортирован</string>
     <string name="chat_export_toast_body">Скачан %1$s</string>
@@ -1120,7 +1152,6 @@
     <string name="session_export_error_too_large">Этот экспорт слишком велик для безопасной подготовки (%1$s сообщений, %2$s; максимум %3$s).</string>
     <string name="session_export_error_default">Не удалось экспортировать диалог</string>
     <string name="session_export_error_write">Не удалось записать файл экспорта.</string>
-    <string name="session_export_saved">Сохранён %1$s</string>
     <string name="privacy_policy">Политика конфиденциальности</string>
     <string name="privacy_open_failed">Нет приложения, способного открыть эту ссылку.</string>
     <string name="toast_open">Открыть</string>

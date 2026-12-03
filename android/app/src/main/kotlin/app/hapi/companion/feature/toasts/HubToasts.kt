@@ -4,16 +4,13 @@ import app.hapi.companion.Routes
 import app.hapi.protocol.wire.SyncEvent
 
 /**
- * Hub-pushed toast presentation — the web twin is `ToastContainer` +
- * `toast-context` (6 s auto-dismiss, tap navigates to the session). The SSE
- * payload (`SyncEvent.Toast`) has no explicit action field: the jump target
- * is `sessionId`, falling back to a web `url` path; everything else is
- * display-only.
+ * What a touch on a toast the hub pushed does (web `ToastContainer`'s
+ * `onClick`, then `navigate`): the web's toast names a session, and failing
+ * that a url of the web app; the app opens the conversation of the first, or
+ * of the session the one url shape it can read names. Everything else is
+ * shown only. The SSE payload (`SyncEvent.Toast`) has no action field.
  */
-object HubToasts {
-
-    /** Web `TOAST_DURATION_MS` (`toast-context.tsx`): fixed 6 s auto-dismiss. */
-    const val DURATION_MS = 6_000L
+internal object HubToasts {
 
     /**
      * The one web-SPA url shape the app can map: `/sessions/<id>` (TanStack
@@ -21,23 +18,11 @@ object HubToasts {
      * opening the session's chat is the closest Android affordance for any
      * session-targeted url.
      */
-    private val WEB_SESSION_PATH = Regex("^/sessions/([^/?#]+)")
+    private val WEB_SESSION_PATH = Regex("""^/sessions/([^/?#]+)""")
 
     /**
-     * Snackbar text: title + body on two lines (the web card renders both);
-     * blank lines are dropped so a body-less toast does not trail an empty
-     * line (minor android-side adaptation).
-     */
-    fun message(toast: SyncEvent.Toast): String =
-        listOf(toast.data.title, toast.data.body)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
-
-    /**
-     * Tap target, web click semantics: a session id wins; otherwise a known
-     * web url path maps to its Android route; null = display-only (no action
-     * label, plain 6 s banner).
+     * Where a touch on [toast] goes: a session id wins; otherwise a known
+     * web url path maps to its Android route; null = shown only.
      */
     fun routeFor(toast: SyncEvent.Toast): String? {
         if (toast.data.sessionId.isNotEmpty()) return Routes.chat(toast.data.sessionId)

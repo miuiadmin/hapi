@@ -23,8 +23,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -50,6 +48,8 @@ import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.DiffView
 import app.hapi.companion.ui.components.DownloadGlyph
+import app.hapi.companion.ui.components.HapiToastWords
+import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
@@ -97,7 +97,8 @@ fun FileViewerScreen(
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val snackbarHostState = remember { SnackbarHostState() }
+    // Said into the app's toasts, as the web's download failure is (web `DirectoryTree`'s `addToast`).
+    val toasts = LocalHapiToasts.current
     val downloadFailedTitle = stringResource(R.string.files_download_failed)
     val downloadFailedDefault = stringResource(R.string.files_download_failed_default)
     val downloadPicker = rememberLauncherForActivityResult(CreateDocumentNamed()) { uri ->
@@ -105,7 +106,7 @@ fun FileViewerScreen(
         if (uri != null && pending != null) {
             scope.launch {
                 if (!FileDownloads.writeTo(context, uri, pending.bytes)) {
-                    snackbarHostState.showSnackbar("$downloadFailedTitle: $downloadFailedDefault")
+                    toasts.show(HapiToastWords(title = downloadFailedTitle, body = downloadFailedDefault))
                 }
             }
         }
@@ -117,14 +118,13 @@ fun FileViewerScreen(
     }
     LaunchedEffect(download.error) {
         download.error?.let { detail ->
-            snackbarHostState.showSnackbar("$downloadFailedTitle: $detail")
+            toasts.show(HapiToastWords(title = downloadFailedTitle, body = detail))
             viewModel.clearDownloadError()
         }
     }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 navigationIcon = {

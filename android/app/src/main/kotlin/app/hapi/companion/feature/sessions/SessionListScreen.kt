@@ -48,8 +48,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
@@ -66,7 +64,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -128,6 +125,9 @@ import app.hapi.companion.ui.components.HapiActionMenuHeading
 import app.hapi.companion.ui.components.HapiActionMenuItem
 import app.hapi.companion.ui.components.HapiBottomSheet
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiToastAction
+import app.hapi.companion.ui.components.HapiToastWords
+import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.components.HapiMenuAnchor
 import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.companion.ui.theme.HapiPalette
@@ -187,8 +187,12 @@ import kotlinx.coroutines.launch
  *   (watermark parked behind the activity), pin (none/project/global),
  *   rename (dialog), export (stack feature),
  *   reopen (inactive rows; navigates into the possibly-superseding id),
- *   archive, delete (confirm; 409 while active) — optimistic store updates;
- *   failures land in a snackbar (B-M2b + B-M3ce).
+ *   archive, delete (confirm; 409 while active) — optimistic store updates.
+ * - what comes of them, as on the web: a pin that failed, a session archived
+ *   and an export saved are toasts (the app's strip); an archive or a reopen
+ *   that failed is the failure dialog ([SessionActionFailureDialog]); rename,
+ *   summary and delete failures are toasts still, to be moved into their
+ *   dialogs; of a mark-read or a machines refresh that failed nothing is said.
  *
  * The host (`HomeScreen` via Navigation) constructs the ViewModel from the
  * active `HubGraph` and routes [onOpenSession] to the chat screen. This
@@ -206,8 +210,10 @@ fun SessionListScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
+    // Said into the app's toasts, as the web's are (web `addToast`); what the web reports to its
+    // failure dialog — an archive or a reopen that failed — is queued here for that dialog.
+    val toasts = LocalHapiToasts.current
+    val failures = remember { SessionActionFailures() }
     /** The row whose action menu is open, and the point it was long-pressed at (window pixels). */
     var sheetRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var menuAt by remember { mutableStateOf<Offset?>(null) }
@@ -239,27 +245,44 @@ fun SessionListScreen(
     }
 
     LaunchedEffect(viewModel, context) {
+        // A failure's words: what went wrong when there is something to say of it, else that the
+        // operation did (web `error instanceof Error ? error.message : t('dialog.error.default')`).
+        fun failed(titleRes: Int, message: String?): HapiToastWords =
+            HapiToastWords(title = context.getString(titleRes), body = message?.takeIf { it.isNotBlank() } ?: context.getString(R.string.dialog_error_default))
         viewModel.errors.collect { error ->
-            val label = context.getString(
-                when (error) {
-                    is SessionListError.PinFailed -> R.string.sessions_error_pin
-                    is SessionListError.ArchiveFailed -> R.string.sessions_error_archive
-                    is SessionListError.RenameFailed -> R.string.sessions_error_rename
-                    is SessionListError.SummaryFailed -> R.string.sessions_error_summary
-                    is SessionListError.DeleteFailed -> R.string.sessions_error_delete
-                    is SessionListError.ReopenFailed -> R.string.sessions_error_reopen
-                    is SessionListError.MachinesRefreshFailed -> R.string.sessions_error_machines
-                    is SessionListError.MarkReadFailed -> R.string.sessions_error_mark_read
-                },
-            )
-            // The 409-on-delete conflict gets explicit wording; other messages
-            // are hub/server text appended verbatim.
-            val message = when {
-                error is SessionListError.DeleteFailed && error.stillActive ->
-                    context.getString(R.string.sessions_error_delete_active)
-                else -> error.message
+            when (error) {
+                // A toast, with the session under its title (web `handleSetPinMode`).
+                is SessionListError.PinFailed -> toasts.show(failed(R.string.sessions_pin_failed, error.message))
+                // Reported for the failure dialog rather than a toast: the row that started it may be gone by now.
+                is SessionListError.ArchiveFailed ->
+                    failures.report(SessionActionFailure.Archive(error.sessionId, error.message, error.neverAnswered))
+                is SessionListError.ReopenFailed ->
+                    failures.report(SessionActionFailure.Reopen(error.sessionId, error.message, error.neverAnswered))
+                // The web keeps these in the dialog that asked (rename, delete); they are still to be moved there.
+                is SessionListError.RenameFailed -> toasts.show(failed(R.string.sessions_error_rename, error.message))
+                is SessionListError.SummaryFailed -> toasts.show(failed(R.string.sessions_error_summary, error.message))
+                is SessionListError.DeleteFailed -> toasts.show(
+                    failed(
+                        R.string.sessions_error_delete,
+                        if (error.stillActive) context.getString(R.string.sessions_error_delete_active) else error.message,
+                    ),
+                )
+                // The web says nothing of these: the next refresh, or the row's own dot, tells.
+                is SessionListError.MarkReadFailed, is SessionListError.MachinesRefreshFailed -> Unit
             }
-            snackbarHostState.showSnackbar(message?.let { "$label: $it" } ?: label)
+        }
+    }
+
+    // Archived: the web's toast names the session and offers to reopen it (`handleQuickArchive`).
+    LaunchedEffect(viewModel, context) {
+        viewModel.archived.collect { archived ->
+            toasts.show(
+                HapiToastWords(
+                    title = context.getString(R.string.sessions_archived_title),
+                    body = archived.title,
+                    action = HapiToastAction(context.getString(R.string.sessions_action_reopen)) { viewModel.reopenSession(archived.id) },
+                ),
+            )
         }
     }
 
@@ -329,10 +352,10 @@ fun SessionListScreen(
                 }
             }
         }
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
+    }
+
+    failures.current?.let { failure ->
+        SessionActionFailureDialog(failure, onClose = { failures.dismiss(failure) })
     }
 
     sheetRow?.let { row ->
@@ -502,11 +525,13 @@ fun SessionListScreen(
             support = sessionExport,
             onDismiss = { exportRow = null },
             onSaved = { filename ->
-                scope.launch {
-                    snackbarHostState.showSnackbar(
-                        context.getString(R.string.session_export_saved, filename),
-                    )
-                }
+                // Web `session.export.toast.success.*`.
+                toasts.show(
+                    HapiToastWords(
+                        title = context.getString(R.string.chat_export_toast_title),
+                        body = context.getString(R.string.chat_export_toast_body, filename),
+                    ),
+                )
             },
         )
     }
