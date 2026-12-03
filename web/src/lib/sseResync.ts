@@ -93,6 +93,13 @@ export type GapResyncTask = {
 export type GapResyncQueue = {
     /** Queues the task and returns a promise settled when the task is over: done, failed, let go or timed out. */
     enqueue: (task: GapResyncTask) => Promise<void>
+    /**
+     * Queues a whole resync and returns its promises in the order given. The tasks are all in line before
+     * any place is given, so the priority is kept over the whole resync: asked for one by one, each is
+     * let through as it arrives while a place is free, and a later request of lower priority leaves before
+     * an earlier one of higher priority (`enqueue` starts what it can at once, and keeps doing so).
+     */
+    enqueueBatch: (tasks: GapResyncTask[]) => Promise<void>[]
     stats: () => { inFlight: number; queued: number }
     /** Lets go of every waiting task whose `isCancelled` says so; returns how many. What is running goes on. */
     pruneCancelled: () => number
@@ -172,18 +179,29 @@ export function createGapResyncQueue(
         }
     }
 
+    /** Puts one task in line; returns its promise, or that of the same work already in flight. Starts nothing. */
+    const lineUp = (task: GapResyncTask): Promise<void> => {
+        if (task.key) {
+            const running = inFlightByKey.get(task.key)
+            if (running) return running
+        }
+        let resolve!: () => void
+        let reject!: (error: unknown) => void
+        const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej })
+        waiting.push({ task, promise, resolve, reject })
+        return promise
+    }
+
     return {
         enqueue: (task) => {
-            if (task.key) {
-                const running = inFlightByKey.get(task.key)
-                if (running) return running
-            }
-            let resolve!: () => void
-            let reject!: (error: unknown) => void
-            const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej })
-            waiting.push({ task, promise, resolve, reject })
+            const promise = lineUp(task)
             pump()
             return promise
+        },
+        enqueueBatch: (tasks) => {
+            const promises = tasks.map(lineUp)
+            pump()
+            return promises
         },
         stats: () => ({ inFlight, queued: waiting.length }),
         pruneCancelled: () => {

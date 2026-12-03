@@ -7,7 +7,7 @@ import {
     GAP_RESYNC_STEP_TIMEOUT_MS,
     createGapResyncQueue,
     getAppSseResyncRefreshes,
-    type GapResyncPriority
+    type GapResyncPriority, type GapResyncTask
 } from './sseResync'
 
 /** Mirrors tanstack-query's default prefix match, without standing up a client. */
@@ -320,5 +320,64 @@ describe('createGapResyncQueue', () => {
         finishMessages()
         await Promise.all([fromSession, fromGlobal, detail, list])
         expect(queue.stats()).toEqual({ inFlight: 0, queued: 0 })
+    })
+})
+
+describe('createGapResyncQueue.enqueueBatch', () => {
+    /** A queue whose tasks finish only when told to; records the order they were started in. */
+    function deferred(priorities: GapResyncPriority[]) {
+        const queue = createGapResyncQueue()
+        const started: number[] = []
+        const finish = new Map<number, () => void>()
+        let inFlight = 0
+        let peak = 0
+        const tasks: GapResyncTask[] = priorities.map((priority, index) => ({
+            priority,
+            run: () => new Promise<void>((resolve) => {
+                started.push(index)
+                inFlight += 1
+                peak = Math.max(peak, inFlight)
+                finish.set(index, () => { inFlight -= 1; resolve() })
+            })
+        }))
+        return { queue, started, tasks, peak: () => peak, finish: (index: number) => { finish.get(index)?.(); finish.delete(index) } }
+    }
+
+    /** Lets the settled task's `then` run and the queue pump once. */
+    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+    it('keeps the priority over a whole resync: a high task asked for later than a normal one still leaves first', async () => {
+        // Asked for one by one, each is let through as it arrives while a place is free: the third, a
+        // normal one, takes the last place and the high one behind it has to wait for it.
+        const one = deferred(['high', 'high', 'normal', 'high', 'normal'])
+        const byOne = one.tasks.map((task) => one.queue.enqueue(task))
+        expect(one.started).toEqual([0, 1, 2])
+        one.finish(0)
+        await settle()
+        expect(one.started).toEqual([0, 1, 2, 3])
+
+        // Asked for as one resync, all are in line before a place is given: of the two behind, the high
+        // one goes first, ahead of the normal one that arrived before it.
+        const two = deferred(['high', 'high', 'normal', 'high', 'normal'])
+        const batched = two.queue.enqueueBatch(two.tasks)
+        expect(two.started).toEqual([0, 1, 3])
+        expect(two.peak()).toBe(3)
+        two.finish(0)
+        two.finish(1)
+        two.finish(3)
+        await settle()
+        expect(two.started).toEqual([0, 1, 3, 2, 4])
+        two.finish(2)
+        two.finish(4)
+        await Promise.all(batched)
+        one.finish(1)
+        one.finish(2)
+        one.finish(3)
+        await settle()
+        expect(one.started).toEqual([0, 1, 2, 3, 4])
+        one.finish(4)
+        await Promise.all(byOne)
+        expect(one.queue.stats()).toEqual({ inFlight: 0, queued: 0 })
+        expect(two.queue.stats()).toEqual({ inFlight: 0, queued: 0 })
     })
 })
