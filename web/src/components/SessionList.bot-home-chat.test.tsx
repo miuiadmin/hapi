@@ -207,3 +207,44 @@ describe('session row: a bot lives in its home chat', () => {
         expect(api.deleteBot).not.toHaveBeenCalled()
     })
 })
+
+describe('project group: Archive all', () => {
+    const inProject = (id: string, name: string) => makeSession({ id, metadata: { path: '/bots/proj', name } })
+
+    it('leaves a live bot’s conversation out: of the count in the window and of the requests', async () => {
+        const api = hubWith([bot({ homeChatSessionId: 'home-1' })])
+        const client = renderList([inProject('home-1', 'Release manager'), inProject('plain', 'Plain chat')], api)
+        await botsKnown(client)
+
+        fireEvent.contextMenu(screen.getByTitle('/bots/proj'))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Archive all' }))
+        expect(screen.getByText('Archive 1 sessions in "bots/proj"?')).toBeInTheDocument()
+        fireEvent.click(screen.getByRole('button', { name: 'Archive' }))
+
+        await waitFor(() => expect(api.archiveSession).toHaveBeenCalledOnce())
+        expect(api.archiveSession).toHaveBeenCalledWith('plain')
+    })
+
+    it('offers nothing when the live bot’s conversation is all the project has', async () => {
+        const api = hubWith([bot()])
+        const client = renderList([inProject('home-1', 'Release manager')], api)
+        await botsKnown(client)
+
+        fireEvent.contextMenu(screen.getByTitle('/bots/proj'))
+        expect(screen.getByRole('menuitem', { name: 'Copy path' })).toBeInTheDocument()
+        expect(screen.queryByRole('menuitem', { name: 'Archive all' })).toBeNull()
+    })
+
+    it('still archives what was a failed bot’s conversation', async () => {
+        const api = hubWith([bot({ state: 'failed', homeChatSessionId: 'home-1' })])
+        const client = renderList([inProject('home-1', 'Release manager'), inProject('plain', 'Plain chat')], api)
+        await botsKnown(client)
+
+        fireEvent.contextMenu(screen.getByTitle('/bots/proj'))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Archive all' }))
+        expect(screen.getByText('Archive 2 sessions in "bots/proj"?')).toBeInTheDocument()
+        fireEvent.click(screen.getByRole('button', { name: 'Archive' }))
+
+        await waitFor(() => expect(api.archiveSession).toHaveBeenCalledTimes(2))
+    })
+})

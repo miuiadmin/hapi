@@ -10,8 +10,10 @@ import { usePlatform } from '@/hooks/usePlatform'
 import { useLongPress } from '@/hooks/useLongPress'
 import { useAnchoredMenu } from '@/hooks/useAnchoredMenu'
 import { markSessionArchivedInCache, sessionArchiveMutationKey } from '@/hooks/mutations/useSessionActions'
+import { useBots } from '@/hooks/queries/useBots'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { reportSessionActionFailure } from '@/lib/sessionActionFailures'
+import { botOwningSession } from '@/lib/bots'
 import { ArchiveIcon, CopyIcon, PlusIcon } from '@/components/icons'
 
 // Same liveness the hub archive route accepts.
@@ -45,7 +47,10 @@ export function ProjectGroupRow(props: {
     const queryClient = useQueryClient()
     const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null)
     const [confirmOpen, setConfirmOpen] = useState(false)
-    const liveSessions = props.sessions.filter(isArchivable)
+    const { bots } = useBots(api)
+    // A live bot's home chat is archived with its bot, from the bots list and with its own confirmation:
+    // "Archive all" must not take a bot down as a side effect.
+    const liveSessions = props.sessions.filter(isArchivable).filter((session) => botOwningSession(bots, session.id) === undefined)
 
     const closeMenu = () => setMenuPoint(null)
     const { menuRef, menuStyle } = useAnchoredMenu({
