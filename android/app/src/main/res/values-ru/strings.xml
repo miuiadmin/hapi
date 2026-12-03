@@ -432,6 +432,18 @@
     <string name="dialog_error_default">Операция не удалась. Попробуйте ещё раз.</string>
     <!-- web `request.unreachable` -->
     <string name="request_unreachable">Не удалось связаться с сервером. Проверьте подключение и повторите попытку.</string>
+    <!-- web `resume.failed.*`, `chat.sendError.resume*`, `request.noAnswer`, `chat.sendError.fallback` (what is said of a resume that did not happen) -->
+    <string name="resume_failed_unavailable" formatted="false">Этот сеанс сейчас нельзя возобновить</string>
+    <string name="resume_failed_unavailable_body" formatted="false">Серверу не хватает данных для возобновления этого сеанса, или сначала нужно завершить другое действие. Повторите попытку позже.</string>
+    <string name="resume_failed_no_machine" formatted="false">Не удалось возобновить сеанс: машина не в сети</string>
+    <string name="resume_failed_no_machine_body" formatted="false">Повторите попытку, когда она снова будет в сети.</string>
+    <string name="resume_failed_title" formatted="false">Не удалось возобновить</string>
+    <string name="chat_send_error_resume_unavailable" formatted="false">Этот сеанс сейчас нельзя возобновить, поэтому сообщение не отправлено. Повторите попытку позже.</string>
+    <string name="chat_send_error_resume_no_machine" formatted="false">Сеанс не удалось возобновить: машина не в сети, поэтому сообщение не отправлено.</string>
+    <string name="chat_send_error_resume_failed" formatted="false">Сеанс не удалось возобновить, поэтому сообщение не отправлено.</string>
+    <string name="chat_send_error_resume_unreachable" formatted="false">Сервер недоступен: сеанс не возобновлён, сообщение не отправлено.</string>
+    <string name="request_no_answer">Сервер не ответил за %1$d с. Проверьте подключение и повторите попытку.</string>
+    <string name="chat_send_error_fallback" formatted="false">Не удалось отправить сообщение. Отредактируйте и попробуйте ещё раз.</string>
     <!-- web `toast.ready.title` -->
     <string name="toast_ready_title">Готово к вводу</string>
     <!-- web `toast.ready.body` -->
@@ -549,7 +561,6 @@
     <string name="chat_notice_camera_permission">Для фото нужен доступ к камере</string>
     <string name="chat_notice_attachment_too_large">%1$s превышает лимит загрузки 50 МБ</string>
     <string name="chat_notice_attachment_unreadable">Не удалось прочитать %1$s</string>
-    <string name="chat_notice_resume_failed">Не удалось возобновить</string>
     <string name="chat_notice_cancel_failed">Не удалось отменить — сообщение на месте</string>
     <string name="chat_notice_edit_kept_draft">В поле ввода есть черновик, поэтому сообщение оставлено на месте.</string>
     <string name="chat_notice_steer_failed">Не удалось направить — сообщение остаётся в очереди</string>

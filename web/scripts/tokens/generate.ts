@@ -222,6 +222,8 @@ export const PALETTE_ENTRIES = {
     'amber-700': "ToolGroupCard.tsx: a group's \"pending\" badges",
     'red-50': 'ConfirmDialog.tsx, RenameSessionDialog.tsx: the background of what a dialog says of a confirm that failed, in a light theme',
     'red-900': 'ConfirmDialog.tsx, RenameSessionDialog.tsx: the background of what a dialog says of a confirm that failed, in a dark theme, at a fifth',
+    'red-300': 'HappyComposer.tsx: the border of the action on the composer\'s line about a send it could not make',
+    'red-700': 'HappyComposer.tsx: that action\'s label',
 } as const
 
 /** The palette of the Tailwind the web package has installed. */

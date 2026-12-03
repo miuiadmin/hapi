@@ -214,6 +214,9 @@ private class RecordingChatApi : ChatSessionApi {
     val sendFailures = ArrayDeque<Exception?>()
 
     var resumeResult: ResumeSessionResponse? = null
+
+    /** When set, `resumeSession` throws it (a resume the hub refused or the line failed). */
+    var resumeFailure: Exception? = null
     val resumeCalls = MutableStateFlow<List<Pair<String, String?>>>(emptyList())
 
     var cancelResult: CancelMessageResponse = CancelMessageResponse(status = "cancelled")
@@ -381,6 +384,7 @@ private class RecordingChatApi : ChatSessionApi {
     override suspend fun resumeSession(sessionId: String, permissionMode: String?): ResumeSessionResponse {
         resumeCalls.value = resumeCalls.value + (sessionId to permissionMode)
         resumeGate?.await()
+        resumeFailure?.let { throw it }
         return resumeResult ?: throw RuntimeException("resume not scripted")
     }
 
@@ -1000,6 +1004,68 @@ class ChatViewModelInteractionTest {
         }
         val card = harness.viewModel.reopenCard.first { it.visible }
         assertFalse(card.reopenPending)
+        // The resume threw a plain error: as any refusal the page does not know, "Resume failed" + the error's own message
+        // (web `resumeFailure`'s last branch), and the line says the page's sentence for it — with no action: a resume that
+        // failed is not the hub's `session_inactive` refusal of the send.
+        val line = assertNotNull(harness.viewModel.composerSendError.value)
+        assertEquals(SendErrorWords.Resume(ResumeFailure.Refused("resume not scripted")), line.words)
+        assertFalse(line.reopen)
+        assertEquals(ResumeFailure.Refused("resume not scripted"), harness.viewModel.sendResumeFailures.value["local-1"])
+    }
+
+    @Test
+    fun `what is said of a resume that did not happen is the web's ways`() = runTest {
+        // Web `resumeFailure` (`lib/sessionResume.ts`), each against the error the hub or the line gave.
+        val unavailable = ApiError(409, code = "resume_unavailable", body = """{"error":"Session metadata missing path","code":"resume_unavailable"}""")
+        val noMachine = ApiError(503, code = "no_machine_online", body = """{"error":"No machine online","code":"no_machine_online"}""")
+        val refused = ApiError(500, code = "resume_failed", body = """{"error":"Archived fork is pending","code":"resume_failed"}""")
+        val cases = listOf(
+            Triple("resume_unavailable", unavailable, ResumeFailure.Unavailable as ResumeFailure),
+            Triple("no_machine_online", noMachine, ResumeFailure.NoMachine),
+            Triple("resume_failed", refused, ResumeFailure.Refused("Archived fork is pending")),
+            Triple("unreachable", java.io.IOException("reset"), ResumeFailure.Unreachable),
+        )
+        for ((name, error, expected) in cases) {
+            val harness = InteractionHarness(this, detail(active = false))
+            harness.api.sendFailures += ApiError(409, code = "session_inactive")
+            harness.api.resumeFailure = error
+            harness.viewModel.start()
+            harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+            var notice: ChatNotice? = null
+            val collector = backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
+                notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+            }
+            harness.viewModel.setComposerText("wake up")
+            harness.viewModel.sendMessage()
+            collector.join()
+            harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+
+            assertEquals(ChatNotice.ResumeFailed(expected), notice, name)
+            assertEquals(expected, harness.viewModel.sendResumeFailures.value["local-1"], name)
+            val line = assertNotNull(harness.viewModel.composerSendError.value, name)
+            assertEquals(SendErrorWords.Resume(expected), line.words, name)
+            assertFalse(line.reopen, "$name: no action on a resume that failed")
+        }
+    }
+
+    @Test
+    fun `a send that goes clears the composer's line about the one that did not`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeFailure = ApiError(503, code = "no_machine_online", body = """{"error":"No machine online","code":"no_machine_online"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+        harness.viewModel.composerSendError.first { it != null }
+
+        // The session comes back on its own; the next send goes through, and the line goes with it (web `onSuccess`).
+        harness.sessionStore.setDetail(detail(active = true))
+        harness.api.sendFailures.clear()
+        harness.viewModel.setComposerText("second try")
+        harness.viewModel.sendMessage()
+        assertNull(harness.viewModel.composerSendError.first { it == null })
     }
 
     @Test
@@ -3452,7 +3518,7 @@ class ChatViewModelInteractionTest {
         harness.viewModel.reopenSession(fromSendFailure = true)
         collector.join()
 
-        assertEquals(ChatNotice.ResumeFailed, notice)
+        assertEquals(ChatNotice.ResumeFailed(ResumeFailure.Refused("boom")), notice)
     }
 
     @Test
@@ -4071,21 +4137,28 @@ class ChatViewModelInteractionTest {
         // point, not the request count, is the ported semantics.
         harness.api.sendFailures += ApiError(409, code = "session_inactive")
 
-        var notice: ChatNotice? = null
-        val collector = backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
-            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        val notices = mutableListOf<ChatNotice>()
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().collect { notices += it.notice }
         }
         harness.viewModel.setComposerText("wake up")
         harness.viewModel.sendMessage()
-        collector.join()
+        harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+        collector.cancel()
+        testScheduler.runCurrent()
 
-        // Pre-check refuses before POST /resume: the row fails and the
-        // notice surfaces, but the hub is never asked.
-        assertEquals(ChatNotice.ResumeFailed, notice)
+        // Pre-check refuses before POST /resume: the row fails, but the hub is never asked.
         assertTrue(harness.api.resumeCalls.value.isEmpty())
         assertEquals(1, harness.api.sendCalls.value.size)
         val row = harness.window().state.value.messages.first { it.localId == "local-1" }
         assertEquals(MessageStatus.Failed, row.status)
+        // As where the web refuses before any request (`resolveSessionId`'s own `session_inactive`): nothing is
+        // said by a toast — the line over the composer says it, with Reopen — and the row says the page's sentence.
+        assertTrue(notices.isEmpty(), "no toast: $notices")
+        val line = assertNotNull(harness.viewModel.composerSendError.value)
+        assertEquals(ResumeFailure.SessionInactive, (line.words as SendErrorWords.Resume).failure)
+        assertTrue(line.reopen)
+        assertEquals(ResumeFailure.SessionInactive, harness.viewModel.sendResumeFailures.value["local-1"])
     }
 
     // ------------------------------------- composer scratchlist mode (B18b) --

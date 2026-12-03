@@ -38,6 +38,11 @@ data class ChatInteractions(
     /** Why each failed send failed, by local id: what its row says after the word for it. */
     val sendFailures: StateFlow<Map<String, String>>? = null,
     /**
+     * Of the sends whose session could not come back, what kept it, by local
+     * id (web `resumeFailure`): the row then says the page's own sentence for it.
+     */
+    val sendResumeFailures: StateFlow<Map<String, ResumeFailure>>? = null,
+    /**
      * Failed rows that are copies kept for an edit of a send the hub has not
      * answered for yet (web `sendIsAwaitingCancel`): no Retry and no Edit.
      */

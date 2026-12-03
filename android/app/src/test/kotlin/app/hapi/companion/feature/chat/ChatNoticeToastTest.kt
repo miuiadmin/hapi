@@ -77,6 +77,26 @@ class ChatNoticeToastTest {
     }
 
     @Test
+    fun `a resume that did not happen says what kept it, in the web's words`() {
+        // Web `resumeFailure` + `addToast`: each case its own title, and what kept the session from coming back under it.
+        val unavailable = assertNotNull(chatNoticeToast(context, ChatNotice.ResumeFailed(ResumeFailure.Unavailable)))
+        assertEquals("This session cannot be resumed right now", unavailable.title)
+        assertEquals("The server lacks what it needs to resume this session, or something else has to finish first. Try again later.", unavailable.body)
+        val noMachine = assertNotNull(chatNoticeToast(context, ChatNotice.ResumeFailed(ResumeFailure.NoMachine)))
+        assertEquals("The session could not be resumed: its machine is offline", noMachine.title)
+        assertEquals("Try again once it is back.", noMachine.body)
+        val refused = assertNotNull(chatNoticeToast(context, ChatNotice.ResumeFailed(ResumeFailure.Refused("Archived fork is pending"))))
+        assertEquals("Resume failed", refused.title)
+        assertEquals("Archived fork is pending", refused.body)
+        val unreachable = assertNotNull(chatNoticeToast(context, ChatNotice.ResumeFailed(ResumeFailure.Unreachable)))
+        assertEquals("Resume failed", unreachable.title)
+        assertEquals("Could not reach the server. Check the connection and try again.", unreachable.body)
+        val noAnswer = assertNotNull(chatNoticeToast(context, ChatNotice.ResumeFailed(ResumeFailure.NoAnswer(30))))
+        assertEquals("Resume failed", noAnswer.title)
+        assertEquals("The server did not answer within 30 seconds. Check the connection and try again.", noAnswer.body)
+    }
+
+    @Test
     fun `a reopen the hub refused is not a toast`() {
         assertNull(chatNoticeToast(context, ChatNotice.ReopenRefused("Cannot reopen", neverAnswered = false)))
     }
@@ -85,7 +105,7 @@ class ChatNoticeToastTest {
     fun `every notice has its words`() {
         // One of each kind that is a toast: none may be left without a branch.
         val all = listOf(
-            ChatNotice.ResumeFailed, ChatNotice.QueuedEditKeptDraft, ChatNotice.QueuedAlreadyDelivered,
+            ChatNotice.ResumeFailed(ResumeFailure.Refused("x")), ChatNotice.QueuedEditKeptDraft, ChatNotice.QueuedAlreadyDelivered,
             ChatNotice.CancelQueuedFailed("x"), ChatNotice.SteerFailed("x"), ChatNotice.DeliverNowUnavailable, ChatNotice.DeliverNowFailed("x"),
             ChatNotice.ChangeNotConfirmed(DialogRefusal.Said("")) {},
             ChatNotice.TranslateInputFailed("x"), ChatNotice.ClearConversationFailed("x"),

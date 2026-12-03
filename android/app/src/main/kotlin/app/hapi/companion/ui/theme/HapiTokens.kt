@@ -277,4 +277,10 @@ internal object HapiPalette {
 
     /** The web's `red-900`: ConfirmDialog.tsx, RenameSessionDialog.tsx: the background of what a dialog says of a confirm that failed, in a dark theme, at a fifth. */
     val red900 = Color(0xFF82181A)
+
+    /** The web's `red-300`: HappyComposer.tsx: the border of the action on the composer's line about a send it could not make. */
+    val red300 = Color(0xFFFFA2A2)
+
+    /** The web's `red-700`: HappyComposer.tsx: that action's label. */
+    val red700 = Color(0xFFC10007)
 }

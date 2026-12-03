@@ -102,6 +102,8 @@ describe('design tokens generated from the web theme', () => {
             'amber-700': '#bb4d00',
             'red-50': '#fef2f2',
             'red-900': '#82181a',
+            'red-300': '#ffa2a2',
+            'red-700': '#c10007',
         }
         const indexCss = readFileSync(stylesheetPath(), 'utf8')
         const themeCss = readFileSync(tailwindThemePath(), 'utf8')

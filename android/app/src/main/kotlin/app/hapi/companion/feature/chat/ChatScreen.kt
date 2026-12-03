@@ -41,6 +41,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -482,6 +483,7 @@ internal fun ChatScreen(
             dropFailedMessage = viewModel::dropFailedMessage,
             editFailedMessage = viewModel::editFailedMessage,
             sendFailures = viewModel.sendFailures,
+            sendResumeFailures = viewModel.sendResumeFailures,
             sendAwaitingCancel = viewModel.sendAwaitingCancel,
         )
     }
@@ -586,8 +588,18 @@ internal fun ChatScreen(
                         // A send that failed because the session was stopped and
                         // would not resume (the notice for a stopped session
                         // itself sits under the header, as on the web).
-                        if (!state.header.active && !state.isInitialLoading && !state.loadFailed && reopenCard.visible) {
-                            SendFailureReopenCard(card = reopenCard, onReopen = { viewModel.reopenSession(fromSendFailure = true) })
+                        // The composer's line about a send it could not make (web `composer-send-error`): what
+                        // kept the message in the page's words, and its Reopen while the hub refused the
+                        // send as `session_inactive` and the session can come back.
+                        val sendError = viewModel.composerSendError.collectAsState().value
+                        if (sendError != null && !state.isInitialLoading && !state.loadFailed) {
+                            val canReopen = state.header.active || state.inactiveCanResume
+                            ComposerSendErrorLine(
+                                error = sendError,
+                                reopenPending = reopenCard.reopenPending,
+                                onReopen = { viewModel.reopenSession(fromSendFailure = true) }
+                                    .takeIf { sendError.reopen && canReopen && !reopenCard.reopenPending },
+                            )
                         }
                         // The line above the composer carries the context meter,
                         // the effort and the permission mode (web `StatusBar`); the
@@ -598,6 +610,9 @@ internal fun ChatScreen(
                         // (web `session.codexModelsLoadFailed`); of other flavors nothing is said.
                         val codexModelsError by viewModel.codexModelsError.collectAsState()
                         if (codexModelsError != null) CodexModelsErrorLine(codexModelsError.orEmpty())
+                        CompositionLocalProvider(
+                            LocalComposerSendError provides (sendError != null && !state.isInitialLoading && !state.loadFailed),
+                        ) {
                         ChatComposer(
                             state = composerState,
                             connected = !reconnecting,
@@ -655,6 +670,7 @@ internal fun ChatScreen(
                                 null
                             },
                         )
+                        }
                     }
                 }
             }
@@ -1017,44 +1033,6 @@ private fun SessionOverflowMenu(
 }
 
 /**
- * Send-failure error card (slice 6d): a send failed because the session was
- * inactive and the auto-resume failed — error-styled like the web's inline
- * `chat.sendError.sessionInactive` card, offering Reopen (disabled + spinner
- * while a reopen is in flight). It rides above the composer only while that
- * failure stands; the stopped session's own notice is [InactiveSessionBanner].
- */
-@Composable
-private fun SendFailureReopenCard(card: SendFailureReopenCard, onReopen: () -> Unit) {
-    Surface(
-        color = MaterialTheme.colorScheme.errorContainer,
-        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = stringResource(R.string.chat_send_error_session_inactive),
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 16.dp, top = 6.dp, bottom = 6.dp),
-            )
-            TextButton(onClick = onReopen, enabled = !card.reopenPending) {
-                if (card.reopenPending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                    )
-                    Spacer(modifier = Modifier.size(8.dp))
-                }
-                Text(stringResource(R.string.sessions_action_reopen))
-            }
-        }
-    }
-}
-
-/**
  * The conversation's header (web `SessionHeader` on a phone): 64 tall, a 20px
  * back glyph in a 32px button, the title block, then the action buttons.
  * On its own so a specimen can draw the page — header, notices, thread — the
@@ -1316,6 +1294,9 @@ private fun EmptyChat() {
 /** The name the notice of a stop is shown under (web `noticeKey`). */
 internal const val STOP_NOTICE_TOAST = "stop-notice"
 
+/** Whether the composer's card is under a line about a send it could not make (web `sendError ? 'ring-1 ring-red-500' : ''`). */
+internal val LocalComposerSendError = staticCompositionLocalOf { false }
+
 /** Puts up a toast that says just this, for as long as a toast stays (as the web's toasts that have nothing under their title). */
 internal fun HapiToastHostState.showNotice(title: String) = show(HapiToastWords(title = title))
 
@@ -1339,7 +1320,6 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
     fun failedOrThat(titleRes: Int, detail: String?) =
         HapiToastWords(title = context.getString(titleRes), body = detail ?: context.getString(R.string.dialog_error_default))
     return when (notice) {
-        ChatNotice.ResumeFailed -> failed(R.string.chat_notice_resume_failed, context.getString(R.string.chat_notice_failed_body))
         ChatNotice.QueuedEditKeptDraft -> says(R.string.chat_notice_edit_kept_draft)
         ChatNotice.QueuedAlreadyDelivered -> says(R.string.chat_notice_send_edit_already_invoked)
         // The app's failure dialog says it (web `reportSessionActionFailure`).
@@ -1355,6 +1335,9 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
             body = notice.refusal.words(context),
             action = HapiToastAction(context.getString(R.string.chat_retry)) { notice.retry() },
         )
+        // Web `resumeFailure` + `addToast`: the title, and what kept the session from coming back —
+        // the page's sentence, the hub's own, or how long the page waited.
+        is ChatNotice.ResumeFailed -> HapiToastWords(title = context.getString(notice.failure.title), body = notice.failure.body(context))
         // Web `dialog.error.default` as the title, the reason under it (`handleToggleTranslateInput`); and the shortcut that did not clear.
         is ChatNotice.TranslateInputFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
         is ChatNotice.ClearConversationFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)

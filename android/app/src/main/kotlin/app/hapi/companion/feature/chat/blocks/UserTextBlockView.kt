@@ -310,11 +310,14 @@ private fun FailedSendLine(block: UserTextBlock) {
     val canEdit = block.attachments.isNullOrEmpty() && !awaitingCancel
     // Why it failed, after the word for it (web `getSendFailure`) — or why it waits, as a kept copy does.
     val failures = interactions.sendFailures?.collectAsState()?.value.orEmpty()
+    // A send whose session could not come back says the page's sentence for that (web `resumeFailure.message`), not the line's message.
+    val resumeFailure = interactions.sendResumeFailures?.collectAsState()?.value?.get(localId)
     val awaitingWords = stringResource(R.string.send_awaiting_cancel)
+    val resumeWords = resumeFailure?.let { stringResource(it.message) }
     UserSendLine(
         phase = SendPhase.Failed,
         surface = SendLineSurface.Bubble,
-        failure = if (awaitingCancel) awaitingWords else failures[localId],
+        failure = if (awaitingCancel) awaitingWords else resumeWords ?: failures[localId],
         onRetry = { interactions.retryFailedMessage(localId) }.takeIf { !awaitingCancel },
     ) {
         SendLineButton(

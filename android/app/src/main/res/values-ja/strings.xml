@@ -368,6 +368,20 @@
     <string name="dialog_error_default">操作に失敗しました。もう一度お試しください。</string>
     <!-- web `request.unreachable` -->
     <string name="request_unreachable">サーバーに接続できませんでした。通信状況を確認してもう一度お試しください。</string>
+    <!-- web `resume.failed.*`, `chat.sendError.resume*`, `request.noAnswer`, `chat.sendError.fallback` (what is said of a resume that did not happen) -->
+    <string name="resume_failed_unavailable" formatted="false">このセッションは現在再開できません</string>
+    <string name="resume_failed_unavailable_body" formatted="false">サーバーがこのセッションを再開するのに必要な情報を持っていないか、先に済ませる必要のある操作があります。少し待ってからもう一度お試しください。</string>
+    <string name="resume_failed_no_machine" formatted="false">マシンがオフラインのため、このセッションを再開できませんでした</string>
+    <string name="resume_failed_no_machine_body" formatted="false">マシンがオンラインに戻ってからもう一度お試しください。</string>
+    <string name="resume_failed_title" formatted="false">再開に失敗しました</string>
+    <string name="chat_send_error_resume_unavailable" formatted="false">このセッションは現在再開できないため、メッセージは送信されていません。少し待ってからもう一度お試しください。</string>
+    <string name="chat_send_error_resume_no_machine" formatted="false">マシンがオフラインのためセッションを再開できず、メッセージは送信されていません。</string>
+    <string name="chat_send_error_resume_failed" formatted="false">セッションを再開できなかったため、メッセージは送信されていません。</string>
+    <string name="chat_send_error_resume_unreachable" formatted="false">サーバーに接続できず、セッションを再開できなかったため、メッセージは送信されていません。</string>
+    <string name="request_no_answer">%1$d 秒待ってもサーバーから応答がありませんでした。通信状況を確認してもう一度お試しください。</string>
+    <string name="chat_send_error_fallback" formatted="false">メッセージを送信できませんでした。編集してもう一度お試しください。</string>
+    <!-- web `chat.sendError.sessionInactive` -->
+    <string name="chat_send_error_session_inactive">このセッションはアーカイブされています。メッセージを送信するには再開してください。</string>
     <!-- web `toast.ready.title` -->
     <string name="toast_ready_title">入力待ちです</string>
     <!-- web `toast.ready.body` -->
@@ -456,7 +470,6 @@
     <string name="chat_notice_camera_permission">写真を撮影するにはカメラの権限が必要です</string>
     <string name="chat_notice_attachment_too_large">%1$s はアップロード上限の 50 MB を超えています</string>
     <string name="chat_notice_attachment_unreadable">%1$s を読み取れませんでした</string>
-    <string name="chat_notice_resume_failed">再開に失敗しました</string>
     <string name="chat_notice_cancel_failed">キャンセルできませんでした。メッセージは残っています</string>
     <string name="chat_notice_edit_kept_draft">入力欄に下書きがあるため、このメッセージは元のまま残しました。</string>
     <string name="chat_notice_steer_failed">ステアに失敗しました — メッセージはキューに残ります</string>

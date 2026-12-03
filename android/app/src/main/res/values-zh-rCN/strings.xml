@@ -438,6 +438,18 @@
     <string name="dialog_error_default">操作失败，请重试。</string>
     <!-- web `request.unreachable` -->
     <string name="request_unreachable">连不上服务器，请检查网络后重试。</string>
+    <!-- web `resume.failed.*`, `chat.sendError.resume*`, `request.noAnswer`, `chat.sendError.fallback` (what is said of a resume that did not happen) -->
+    <string name="resume_failed_unavailable" formatted="false">这个会话现在无法恢复</string>
+    <string name="resume_failed_unavailable_body" formatted="false">服务器缺少恢复这个会话所需的信息，或还有别的操作没完成。稍后再试。</string>
+    <string name="resume_failed_no_machine" formatted="false">设备不在线，没能恢复这个会话</string>
+    <string name="resume_failed_no_machine_body" formatted="false">等设备上线后再试。</string>
+    <string name="resume_failed_title" formatted="false">恢复会话失败</string>
+    <string name="chat_send_error_resume_unavailable" formatted="false">这个会话现在无法恢复，消息还没发出。稍后再试。</string>
+    <string name="chat_send_error_resume_no_machine" formatted="false">设备不在线，没能恢复这个会话，消息还没发出。</string>
+    <string name="chat_send_error_resume_failed" formatted="false">没能恢复这个会话，消息还没发出。</string>
+    <string name="chat_send_error_resume_unreachable" formatted="false">连不上服务器，没能恢复这个会话，消息还没发出。</string>
+    <string name="request_no_answer">等了 %1$d 秒，服务器没有答复。请检查网络后重试。</string>
+    <string name="chat_send_error_fallback" formatted="false">消息未能发送。请修改后重试。</string>
     <!-- web `toast.ready.title` -->
     <string name="toast_ready_title">等待输入</string>
     <!-- web `toast.ready.body` -->
@@ -552,7 +564,6 @@
     <string name="chat_notice_camera_permission">拍照需要相机权限</string>
     <string name="chat_notice_attachment_too_large">%1$s 超过 50 MB 上传上限</string>
     <string name="chat_notice_attachment_unreadable">无法读取 %1$s</string>
-    <string name="chat_notice_resume_failed">恢复会话失败</string>
     <string name="chat_notice_cancel_failed">没取消成，消息还在</string>
     <string name="chat_notice_edit_kept_draft">输入框里还有没发的内容，这条消息留在原处。</string>
     <string name="chat_notice_steer_failed">插入失败，消息仍在队列中</string>

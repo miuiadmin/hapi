@@ -1083,9 +1083,30 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
     conversation's menu (web `reportSessionActionFailure`). The queue of
     those failures is the app's one, mounted once at the root
     (`LocalSessionActionFailures` in `AppToasts`), so the list and a
-    conversation report to the same dialog. The Reopen of the card over a
-    send that could not resume the session stays "Resume failed", as the
-    web's card's does.
+    conversation report to the same dialog.
+  - A resume that did not happen, said the web's ways (batch 40; web
+    `lib/sessionResume.ts`'s `resumeFailure`, `feature/chat/ResumeFailures.kt`):
+    a toast whose title and body say what kept the session from coming back —
+    the hub's `resume_unavailable` ("This session cannot be resumed right
+    now" + its sentence), `no_machine_online` ("…: its machine is offline" +
+    its), any other refusal ("Resume failed" + the hub's own sentence, not
+    the envelope), a line that failed ("Resume failed" + "Could not reach the
+    server…"), a wait that ran out ("Resume failed" + how long it waited) —
+    and the same Reopen of the card over a send that could not resume it.
+  - The composer's line about a send it could not make (batch 40; web
+    `HappyComposer.tsx`'s `composer-send-error`, `feature/chat/SendErrorLine.kt`):
+    8 above the composer's card, `subtle-bg` with 6dp corners and 12 × 8 of
+    padding, one 14/20 line in `red-600` — the page's sentence of what kept
+    the message (`chat.sendError.resume*`; when the hub refused the send
+    itself as `session_inactive`, `chat.sendError.sessionInactive` with the
+    line's **Reopen** action, as the web's), else the error's own message.
+    While it shows, the composer's card has a 1px `red-500` ring. A send that
+    goes clears it (web `onSuccess`). A failed row of a send whose session
+    could not come back says the same page's sentence after "Not sent"
+    (`sendResumeFailures`), not the line's message.
+    The old strip of its own (`SendFailureReopenCard` as drawn) is gone; its
+    state (`reopenCard`: visible while the last send failed inactive and the
+    session is still inactive, `reopenPending`) still gates the Reopen.
   - In the dialog that asked: a rewind after which the hub could not
     reconcile the history — the web never reads `hydrateFailed`; the
     refusal is said like any other and the hub's own flag then hides the

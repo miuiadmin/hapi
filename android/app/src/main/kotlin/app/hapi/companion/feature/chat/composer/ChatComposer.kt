@@ -10,6 +10,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -101,6 +102,7 @@ import app.hapi.companion.ui.components.HapiActionMenuHeading
 import app.hapi.companion.ui.components.HapiActionMenuItem
 import app.hapi.companion.ui.components.HapiActionMenuRow
 import app.hapi.companion.ui.components.softShadow
+import app.hapi.companion.feature.chat.LocalComposerSendError
 import app.hapi.companion.feature.chat.ComposerUiState
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
@@ -306,10 +308,18 @@ fun ChatComposer(
             )
             // The web composer card: `rounded-[20px] bg-[var(--app-secondary-bg)]`,
             // flat — no border, no shadow.
+            // web `sendError ? 'ring-1 ring-red-500' : ''`: while a line about a send it could not
+            // make stands over it, the card has a 1px red ring just outside its edge (`Modifier.border`
+            // takes no layout; the ring is drawn in the card's own box, 1dp in from its edge).
             Surface(
                 color = composerSurface,
                 shape = ComposerCardShape,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (LocalComposerSendError.current) Modifier.border(1.dp, HapiPalette.red500, ComposerCardShape)
+                        else Modifier,
+                    ),
             ) {
                 Column(Modifier.animateContentSize()) {
                     if (state.isImportingShare) {

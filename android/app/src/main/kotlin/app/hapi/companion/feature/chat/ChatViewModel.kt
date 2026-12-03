@@ -510,8 +510,11 @@ sealed interface ChatEvent {
  *   list, over the composer ([codexModelsError]).
  */
 sealed interface ChatNotice {
-    /** Resume failed (web `resume.failed.title` and its body). */
-    data object ResumeFailed : ChatNotice
+    /**
+     * A resume (or a reopen off the card over a send) did not happen: said as
+     * the web's toast (`resumeFailure`) — its title, and what kept it from happening.
+     */
+    data class ResumeFailed(val failure: ResumeFailure) : ChatNotice
 
     /** An edit of a queued message: the composer holds a draft (web `queuedMessages.editDraftKept`). */
     data object QueuedEditKeptDraft : ChatNotice
@@ -2593,18 +2596,60 @@ class ChatViewModel(
 
     private val sendFailuresState = MutableStateFlow<Map<String, String>>(emptyMap())
 
+    private val sendResumeFailuresState = MutableStateFlow<Map<String, ResumeFailure>>(emptyMap())
+    private val composerSendErrorState = MutableStateFlow<ComposerSendError?>(null)
+
     /** Why each failed send failed, by local id (web `sendFailures`): what its row says after the word for it. */
     val sendFailures: StateFlow<Map<String, String>> = sendFailuresState.asStateFlow()
+
+    /**
+     * Of the sends that could not make their session come back, what kept it (web `resumeFailure`'s `code`),
+     * by local id: the row then says the page's own sentence for it (`ResumeFailure.message`) after "Not sent".
+     */
+    val sendResumeFailures: StateFlow<Map<String, ResumeFailure>> = sendResumeFailuresState.asStateFlow()
+
+    /**
+     * The line over the composer about a send it could not make (web
+     * `ComposerSendError`, `data-testid="composer-send-error"`): null when the
+     * last send went or none was made. `words` is what it says — the page's
+     * sentence of the send's [ResumeFailure], else the error's own message
+     * (web `classifySendError`) — and [ComposerSendError.reopen] is offered
+     * while what kept the message was the hub's `session_inactive` refusal
+     * and the session can come back (web: the line's action).
+     */
+    val composerSendError: StateFlow<ComposerSendError?> = composerSendErrorState.asStateFlow()
 
     /** Marks the row failed, and keeps why for its row to say (web `keepSendFailure`). */
     private suspend fun failSend(store: MessageWindowStore, localId: String, error: Exception?) {
         val reason = error?.message?.takeIf { it.isNotBlank() }
         sendFailuresState.value = if (reason != null) sendFailuresState.value + (localId to reason) else sendFailuresState.value - localId
+        // And the composer's line over it (web `onError` → `classifySendError`): the error's own message, else
+        // the page's fallback — unless this send's resume is what did not happen, whose words are its own ([sayResumeFailed]).
+        if (localId !in sendResumeFailuresState.value) {
+            composerSendErrorState.value = ComposerSendError(SendErrorWords.Own(reason), reopen = false)
+        }
         store.updateStatus(localId, MessageStatus.Failed)
     }
 
     private fun forgetSendFailure(localId: String) {
         sendFailuresState.value = sendFailuresState.value - localId
+        sendResumeFailuresState.value = sendResumeFailuresState.value - localId
+    }
+
+    /**
+     * A resume that was to precede a send did not happen (web `resolveSessionId`'s
+     * catch): the toast says what kept it from happening, and the send's row says
+     * the page's sentence for it — not the line's message (web: the composer's error
+     * line reads `words.message`). A send that resumes under its own power again
+     * clears both (web `onSuccess` clears the send error).
+     */
+    private fun sayResumeFailed(failure: ResumeFailure, localId: String) {
+        notice(ChatNotice.ResumeFailed(failure))
+        sendResumeFailuresState.value = sendResumeFailuresState.value + (localId to failure)
+        composerSendErrorState.value = ComposerSendError(
+            words = SendErrorWords.Resume(failure),
+            reopen = false,
+        )
     }
 
     /**
@@ -2831,6 +2876,8 @@ class ChatViewModel(
                     }
                     else -> {
                         store.updateStatus(localId, successStatus())
+                        // A send that went clears the composer's line about the last one (web `onSuccess`).
+                        composerSendErrorState.value = null
                         // A copy kept for an edit, now sent under its own id: nothing is left to keep.
                         if (next.repeated && abortedSends?.ledger?.keptOf(localId) != null) {
                             abortedSends?.ledger?.letGoOfKept(sessionId, localId)
@@ -2961,7 +3008,14 @@ class ChatViewModel(
             )
         ) {
             if (!stoppedNow()) next.answer { failSend(store, localId, null) }
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
+            // Web `resolveSessionId` throws its own `session_inactive` here, before any request: the line
+            // says so with its Reopen, and nothing is asked of the hub — so there is no toast (web: the
+            // refusal is not a resume that failed; `useSendMessage`'s catch reports it to the composer only).
+            sendResumeFailuresState.value = sendResumeFailuresState.value + (localId to ResumeFailure.SessionInactive)
+            composerSendErrorState.value = ComposerSendError(
+                words = SendErrorWords.Resume(ResumeFailure.SessionInactive),
+                reopen = true,
+            )
             return false
         }
 
@@ -2971,10 +3025,9 @@ class ChatViewModel(
             throw cancellation
         } catch (error: Exception) {
             if (!stoppedNow()) next.answer { failSend(store, localId, error) }
-            // Snackbar detail + the persistent reopen card (web surfaces both:
-            // the inline error and its session-inactive action).
+            // The persistent reopen card (web: the inline error's action; the toast says the rest).
             sendReopenFailure.value = true
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
+            sayResumeFailed(resumeFailure(error), localId)
             return false
         }
 
@@ -3164,8 +3217,8 @@ class ChatViewModel(
                 throw cancellation
             } catch (error: Exception) {
                 if (fromSendFailure) {
-                    // The card over a send that could not resume the session: the page's "Resume failed" (web `router.tsx`).
-                    notice(ChatNotice.ResumeFailed)
+                    // The card over a send that could not resume the session (web `reopenFromErrorAffordance`).
+                    notice(ChatNotice.ResumeFailed(resumeFailure(error)))
                 } else {
                     notice(ChatNotice.ReopenRefused(formatReopenError(error), hubNeverAnswered(error)))
                 }

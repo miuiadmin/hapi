@@ -431,6 +431,19 @@
     <string name="dialog_error_default">Operation failed. Please try again.</string>
     <!-- web `request.unreachable` -->
     <string name="request_unreachable">Could not reach the server. Check the connection and try again.</string>
+    <!-- web `resume.failed.*`, `chat.sendError.resume*`, `request.noAnswer`, `chat.sendError.fallback` (what is said of a resume that did not happen) -->
+    <string name="resume_failed_unavailable" formatted="false">This session cannot be resumed right now</string>
+    <string name="resume_failed_unavailable_body" formatted="false">The server lacks what it needs to resume this session, or something else has to finish first. Try again later.</string>
+    <string name="resume_failed_no_machine" formatted="false">The session could not be resumed: its machine is offline</string>
+    <string name="resume_failed_no_machine_body" formatted="false">Try again once it is back.</string>
+    <string name="resume_failed_title" formatted="false">Resume failed</string>
+    <string name="chat_send_error_resume_unavailable" formatted="false">This session cannot be resumed right now, so the message was not sent. Try again later.</string>
+    <string name="chat_send_error_resume_no_machine" formatted="false">The session could not be resumed because its machine is offline, so the message was not sent.</string>
+    <string name="chat_send_error_resume_failed" formatted="false">The session could not be resumed, so the message was not sent.</string>
+    <string name="chat_send_error_resume_unreachable" formatted="false">The server could not be reached, so the session was not resumed and the message was not sent.</string>
+    <!-- The web's one sentence for every count (`request.noAnswer`): a plain string, as on the web. -->
+    <string name="request_no_answer" tools:ignore="PluralsCandidate">The server did not answer within %1$d seconds. Check the connection and try again.</string>
+    <string name="chat_send_error_fallback" formatted="false">Couldn\'t send your message. Edit and try again.</string>
     <!-- web `toast.ready.title` -->
     <string name="toast_ready_title">Ready for input</string>
     <!-- web `toast.ready.body` -->
@@ -546,7 +559,6 @@
     <string name="chat_notice_camera_permission">Camera permission is needed to take a photo</string>
     <string name="chat_notice_attachment_too_large">%1$s is over the 50 MB upload limit</string>
     <string name="chat_notice_attachment_unreadable">Couldn’t read %1$s</string>
-    <string name="chat_notice_resume_failed">Resume failed</string>
     <string name="chat_notice_cancel_failed">Could not cancel — the message is still there</string>
     <string name="chat_notice_edit_kept_draft">The composer holds a draft, so this message was left in place.</string>
     <string name="chat_notice_steer_failed">Steer failed — message stays queued</string>
@@ -645,7 +657,6 @@
     <string name="chat_notice_request_failed">Request failed</string>
     <string name="tool_request_gone">The agent is no longer waiting for this answer.</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
-    <string name="chat_notice_failed_body" translatable="false">@string/dialog_error_default</string>
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">Conversation exported</string>
     <string name="chat_export_toast_body">Downloaded %1$s</string>
