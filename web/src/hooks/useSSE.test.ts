@@ -197,7 +197,7 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
 
         expect(FakeEventSource.instances).toHaveLength(1)
         // never opens (e.g. request hung on a dead pooled socket)
-        act(() => { vi.advanceTimersByTime(10_100) })
+        act(() => { vi.advanceTimersByTime(10_000) })
 
         expect(onDisconnect).toHaveBeenCalledWith('connect-timeout')
         expect(FakeEventSource.instances[0]?.readyState).toBe(FakeEventSource.CLOSED)
@@ -240,22 +240,27 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
     })
 
     it('keeps two seconds between tries on a line that swallows every connection, without climbing the ladder', () => {
+        // Pin jitter to 0 so successive rounds stay aligned to the exact 10 s + 2 s boundaries
+        // instead of accumulating overshoot across loop iterations.
+        const random = vi.spyOn(Math, 'random').mockReturnValue(0)
         const { unmount } = renderUseSSE()
-
-        for (let round = 0; round < 3; round++) {
-            const before = FakeEventSource.instances.length
-            // Ten seconds of silence: the attempt is given up on.
-            act(() => { vi.advanceTimersByTime(10_100) })
-            expect(FakeEventSource.instances[before - 1]?.readyState).toBe(FakeEventSource.CLOSED)
-            act(() => { vi.advanceTimersByTime(1_899) })
-            expect(FakeEventSource.instances).toHaveLength(before)
-            // A hub that is slow to accept is not a hub that is down: the wait is the same two seconds
-            // every time, not the ladder's 1, 2, 4...
-            act(() => { vi.advanceTimersByTime(601) })
-            expect(FakeEventSource.instances).toHaveLength(before + 1)
+        try {
+            for (let round = 0; round < 3; round++) {
+                const before = FakeEventSource.instances.length
+                // Ten seconds of silence: the attempt is given up on.
+                act(() => { vi.advanceTimersByTime(10_000) })
+                expect(FakeEventSource.instances[before - 1]?.readyState).toBe(FakeEventSource.CLOSED)
+                act(() => { vi.advanceTimersByTime(1_999) })
+                expect(FakeEventSource.instances).toHaveLength(before)
+                // A hub that is slow to accept is not a hub that is down: the wait is the same two seconds
+                // every time, not the ladder's 1, 2, 4...
+                act(() => { vi.advanceTimersByTime(1) })
+                expect(FakeEventSource.instances).toHaveLength(before + 1)
+            }
+        } finally {
+            unmount()
+            random.mockRestore()
         }
-
-        unmount()
     })
 
     it('makes a retry that is waiting for its turn at once when the browser says the network is back', () => {
