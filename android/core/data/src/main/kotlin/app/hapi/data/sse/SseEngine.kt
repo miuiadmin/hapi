@@ -83,13 +83,16 @@ sealed interface EngineEvent {
  *   (at-least-once; per the contract, handlers must be idempotent);
  * - 90 s staleness watchdog ticking every 10 s (any frame counts, heartbeats
  *   included; checks skipped while backgrounded);
- * - exponential backoff 1 s → 30 s (300 s after 8 attempts) + jitter, first
- *   retry immediate, attempt counter reset on every successful handshake;
+ * - exponential backoff 1 s → 30 s (60 s after 8 attempts) + jitter, first
+ *   retry immediate, attempt counter reset on every successful handshake; a
+ *   connect-timeout resets the ladder and waits at least 2 s;
  * - one silent token refresh per cycle on 401, costing no backoff attempt;
- * - [setLifecycleForeground]: backgrounding defers retries but keeps a live
- *   connection open (OS-imposed teardown grace is the caller's concern);
- *   foregrounding releases deferred retries immediately and force-reconnects
- *   a connection whose last activity is older than 45 s.
+ * - connects with `hold=true` so the hub closes hidden connections after ~10 s
+ *   instead of queuing frames behind a suspended mobile socket;
+ * - [setLifecycleForeground]: backgrounding defers retries (including after
+ *   the hub closes a held connection); foregrounding releases deferred retries
+ *   immediately with a fresh banner grace and force-reconnects a surviving
+ *   connection whose last activity is older than 45 s.
  *
  * All waiting uses `kotlinx.coroutines` [delay] on the provided [scope], so
  * `runTest` virtual time drives the whole state machine ([nowMs] must then be
@@ -164,7 +167,20 @@ class SseEngine(
     fun networkChanged(route: NetworkRoute) {
         synchronized(lock) {
             val previous = networkRoute.value
-            if (previous == route) return
+            if (previous == route) {
+                // Same route re-announced: leave healthy streams alone, but if
+                // a network is present wake any pipe sitting in backoff so it
+                // retries right away instead of waiting out the ladder.
+                if (route.networkId != null) {
+                    subscriptions.values
+                        .filter { it.job?.isActive == true && it.phase == ConnectionState.Phase.Backoff }
+                        .forEach { sub ->
+                            publishState(sub, ConnectionState.Phase.Backoff)
+                            sub.reconnectRevision.value += 1
+                        }
+                }
+                return
+            }
             networkRoute.value = route
             // The first callback establishes the baseline, not a route change.
             if (previous == null) return
@@ -209,16 +225,23 @@ class SseEngine(
     /**
      * Lifecycle input. Background: in-flight retries and new failures wait
      * (no retry is scheduled at all — mirroring web's hidden-tab deferral),
-     * but an already-live connection stays open. Foreground: deferred retries
-     * run immediately, and a live-but-stale connection (no activity for 45 s)
-     * is torn down and rebuilt — an OS suspend can kill the socket without
-     * any error surfacing.
+     * including the end of a `hold` connection the hub closed while hidden;
+     * a live non-hold connection stays open. Foreground: deferred retries run
+     * immediately, and a live-but-stale connection (no activity for 45 s) is
+     * torn down and rebuilt — an OS suspend can kill the socket without any
+     * error surfacing. The banner grace restarts from the return, so a stream
+     * the hub ended while hidden does not flash the banner on wake.
      */
     fun setLifecycleForeground(foreground: Boolean) {
         synchronized(lock) {
             val resuming = foreground && !this.foreground.value
             this.foreground.value = foreground
             subscriptions.values.forEach {
+                if (resuming) {
+                    // The outage clock restarts with the page: what accumulated
+                    // while hidden must not show at once.
+                    it.state.value = it.state.value.copy(outageStartedAtMs = null)
+                }
                 publishState(it, it.phase)
                 if (resuming && it.phase == ConnectionState.Phase.Backoff && it.job?.isActive == true) {
                     it.reconnectRevision.value++
@@ -230,6 +253,8 @@ class SseEngine(
     private fun publishState(sub: Subscription, phase: ConnectionState.Phase) = synchronized(lock) {
         sub.phase = phase
         val visiblePhase = if (!foreground.value && phase != ConnectionState.Phase.Idle) ConnectionState.Phase.Suspended else phase
+        // A suspended pipe keeps no outage start: the grace is counted only
+        // while visible and starts over when the page is back.
         val start = when (visiblePhase) {
             ConnectionState.Phase.Backoff -> sub.state.value.outageStartedAtMs ?: nowMs()
             ConnectionState.Phase.Connecting -> sub.state.value.outageStartedAtMs
@@ -285,6 +310,14 @@ class SseEngine(
                 awaitForeground()
                 continue
             }
+            if (outcome.endReason == DisconnectReason.ConnectTimeout) {
+                // A connect-timeout is not put on the backoff ladder (a slow or
+                // wedged pooled socket is not a down hub), and waits at least
+                // 2 s so a blackholed line is not knocked on continuously.
+                attempt = 0
+                backoffThenAwaitForeground(attempt = 0, minDelayMs = ReconnectPolicy.CONNECT_TIMEOUT_RETRY_DELAY_MS)
+                continue
+            }
             attempt = backoffThenAwaitForeground(attempt)
         }
     }
@@ -295,13 +328,13 @@ class SseEngine(
      * retry immediately then — a retry that fell due while backgrounded costs
      * no attempt, exactly like the web reference's hidden-tab deferral.
      */
-    private suspend fun backoffThenAwaitForeground(attempt: Int): Int {
+    private suspend fun backoffThenAwaitForeground(attempt: Int, minDelayMs: Long = 0L): Int {
         if (!foreground.value) {
             awaitForeground()
             return attempt
         }
         val next = attempt + 1
-        delay(ReconnectPolicy.delayForAttempt(attempt, random))
+        delay(ReconnectPolicy.delayForAttempt(attempt, random, minDelayMs = minDelayMs))
         awaitForeground()
         return next
     }

@@ -74,9 +74,11 @@ sealed interface SseSubscriptionKey {
 }
 
 /**
- * Builds `GET {base}/api/events?token=…&visibility=…&all=true|sessionId=…[&lastEventId=…]`
+ * Builds `GET {base}/api/events?token=…&visibility=…&all=true|sessionId=…[&lastEventId=…][&hold=true]`
  * (`docs/api/client-contract/sse.md#endpoint`). `visibility` must be the
- * literal `visible` to count as visible; anything else is hidden.
+ * literal `visible` to count as visible; anything else is hidden. When [hold]
+ * is true, the hub ends the connection once the client has been hidden for
+ * ~10 s so nothing queues behind a suspended mobile socket.
  */
 fun buildEventsUrl(
     baseUrl: String,
@@ -84,6 +86,7 @@ fun buildEventsUrl(
     subscription: SseSubscriptionKey,
     visibility: String,
     lastEventId: String?,
+    hold: Boolean = true,
 ): String {
     val params = buildList {
         add("token" to token)
@@ -94,6 +97,9 @@ fun buildEventsUrl(
         }
         if (lastEventId != null) {
             add("lastEventId" to lastEventId)
+        }
+        if (hold) {
+            add("hold" to "true")
         }
     }
     val query = params.joinToString("&") { (name, value) ->

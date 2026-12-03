@@ -14,7 +14,7 @@ class SseConnectionTest {
             visibility = "visible",
             lastEventId = null,
         )
-        assertEquals("https://hub.test/api/events?token=tok+en%2Bx&visibility=visible&all=true", url)
+        assertEquals("https://hub.test/api/events?token=tok+en%2Bx&visibility=visible&all=true&hold=true", url)
     }
 
     @Test
@@ -27,9 +27,22 @@ class SseConnectionTest {
             lastEventId = "018f3c2a:412:9b1f00aa",
         )
         assertEquals(
-            "https://hub.test/api/events?token=t&visibility=hidden&sessionId=s-1&lastEventId=018f3c2a%3A412%3A9b1f00aa",
+            "https://hub.test/api/events?token=t&visibility=hidden&sessionId=s-1&lastEventId=018f3c2a%3A412%3A9b1f00aa&hold=true",
             url,
         )
+    }
+
+    @Test
+    fun `omits hold query parameter when hold is explicitly disabled`() {
+        val url = buildEventsUrl(
+            baseUrl = "https://hub.test",
+            token = "t",
+            subscription = SseSubscriptionKey.Global,
+            visibility = "visible",
+            lastEventId = null,
+            hold = false,
+        )
+        assertEquals("https://hub.test/api/events?token=t&visibility=visible&all=true", url)
     }
 
     @Test

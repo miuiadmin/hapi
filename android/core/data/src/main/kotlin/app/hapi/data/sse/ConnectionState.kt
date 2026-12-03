@@ -59,10 +59,10 @@ data class NetworkRoute(
 @OptIn(ExperimentalCoroutinesApi::class)
 fun Flow<ConnectionState>.reconnectNotice(nowMs: () -> Long): Flow<Boolean> = transformLatest { state ->
     val start = state.outageStartedAtMs
-    if (start == null) {
+    if (start == null || state.phase == ConnectionState.Phase.Suspended) {
         emit(false)
     } else {
-        val remaining = start + 4_000 - nowMs()
+        val remaining = start + ReconnectPolicy.RECONNECTING_BANNER_DELAY_MS - nowMs()
         if (remaining > 0) {
             emit(false)
             delay(remaining)
@@ -82,10 +82,12 @@ data class OutageNotice(val failure: ConnectionFailure?)
 
 /**
  * The [reconnectNotice] grace applied to outage visibility: null until the
- * outage has spanned the 4 s grace (or once recovered), then an
+ * outage has spanned the 2 s visible grace (or once recovered), then an
  * [OutageNotice] wrapping the current [ConnectionState.lastFailure] so a
  * banner can label the reason when one is known. A suspended (backgrounded)
- * pipe is always hidden — its banner host is invisible.
+ * pipe is always hidden — its banner host is invisible, and returning to the
+ * foreground starts the grace fresh from wake so a held stream ended by the
+ * hub while hidden never flashes the banner on wake.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 fun Flow<ConnectionState>.reconnectOutageNotice(nowMs: () -> Long): Flow<OutageNotice?> =
@@ -94,7 +96,7 @@ fun Flow<ConnectionState>.reconnectOutageNotice(nowMs: () -> Long): Flow<OutageN
         if (start == null || state.phase == ConnectionState.Phase.Suspended) {
             emit(null)
         } else {
-            val remaining = start + 4_000 - nowMs()
+            val remaining = start + ReconnectPolicy.RECONNECTING_BANNER_DELAY_MS - nowMs()
             if (remaining > 0) {
                 emit(null)
                 delay(remaining)

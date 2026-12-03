@@ -127,6 +127,7 @@ class SseEngineTest {
             assertContains(conn.url, "token=jwt-1")
             assertContains(conn.url, "visibility=visible")
             assertContains(conn.url, "all=true")
+            assertContains(conn.url, "hold=true")
             assertFalse(conn.url.contains("lastEventId"), "first connection carries no cursor")
             assertNull(conn.lastEventId)
 
@@ -291,23 +292,28 @@ class SseEngineTest {
     }
 
     @Test
-    fun `connect timeout counts as a backoff failure`() = runTest {
+    fun `connect timeout waits two seconds without climbing the backoff ladder`() = runTest {
         val h = harness()
         h.engine.subscribe(SseSubscriptionKey.Global)
         val conn1 = h.awaitOpen() // never reaches the handshake
         assertEquals(0L, testScheduler.currentTime)
 
-        val conn2 = h.awaitOpen() // 10s connect deadline + attempt-0 delay (0)
-        assertEquals(10_000L, testScheduler.currentTime)
+        // 10s connect deadline + 2s minimum gap (not immediate, not climbing 1/2/4...)
+        val conn2 = h.awaitOpen()
+        assertEquals(12_000L, testScheduler.currentTime)
         assertTrue(conn1.closed)
 
-        h.awaitOpen() // second deadline + attempt-1 delay (1s)
-        assertEquals(21_000L, testScheduler.currentTime)
+        val conn3 = h.awaitOpen()
+        assertEquals(24_000L, testScheduler.currentTime)
         assertTrue(conn2.closed)
+
+        h.awaitOpen()
+        assertEquals(36_000L, testScheduler.currentTime)
+        assertTrue(conn3.closed)
     }
 
     @Test
-    fun `backoff schedule follows the normative curve including the widened ceiling`() = runTest {
+    fun `backoff schedule follows the normative curve including the 60s slow ceiling`() = runTest {
         val h = harness()
         h.engine.subscribe(SseSubscriptionKey.Global)
         val openTimes = mutableListOf<Long>()
@@ -320,7 +326,7 @@ class SseEngineTest {
         assertEquals(
             listOf(
                 0L, 1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L,
-                128_000L, 256_000L, 300_000L, 300_000L,
+                60_000L, 60_000L, 60_000L, 60_000L,
             ),
             deltas,
         )
@@ -588,7 +594,7 @@ class SseEngineTest {
             assertNull(awaitItem())
             h.engine.subscribe(key)
             runCurrent()
-            advanceTimeBy(3_999)
+            advanceTimeBy(1_999)
             expectNoEvents()
             advanceTimeBy(1)
             runCurrent()
@@ -611,7 +617,7 @@ class SseEngineTest {
             assertNull(awaitItem())
             h.engine.subscribe(key)
             runCurrent()
-            advanceTimeBy(4_000)
+            advanceTimeBy(2_000)
             runCurrent()
             assertEquals(OutageNotice(null), awaitItem())
 
@@ -625,12 +631,99 @@ class SseEngineTest {
             // still-ongoing outage re-shows, re-graced from the return.
             h.engine.setLifecycleForeground(true)
             runCurrent()
-            advanceTimeBy(3_999)
+            advanceTimeBy(1_999)
             expectNoEvents()
             advanceTimeBy(1)
             runCurrent()
             assertEquals(OutageNotice(null), awaitItem())
         }
+    }
+
+    @Test
+    fun `hold stream closed by hub while backgrounded stays quiet and wakes without flashing banner`() = runTest {
+        val h = harness()
+        val key = SseSubscriptionKey.Global
+        h.engine.connectionOutageNotice(key).test {
+            assertNull(awaitItem())
+            h.engine.subscribe(key)
+            val conn1 = h.awaitOpen()
+            assertContains(conn1.url, "hold=true")
+            assertContains(conn1.url, "visibility=visible")
+            conn1.handshake()
+            conn1.event("evt-hold-1", SESSION_REMOVED)
+            runCurrent()
+
+            // Background the app; 15 s later the hub closes the held stream cleanly.
+            h.engine.setLifecycleForeground(false)
+            runCurrent()
+            advanceTimeBy(15_000)
+            conn1.finish()
+            runCurrent()
+
+            // Stay hidden for 5 minutes: no reconnect attempts and no outage notice.
+            advanceTimeBy(300_000)
+            runCurrent()
+            h.assertNoOpen()
+            expectNoEvents()
+
+            // Return to foreground: immediate reconnect with cursor, NO banner on first frame.
+            val wakeTime = testScheduler.currentTime
+            h.engine.setLifecycleForeground(true)
+            runCurrent()
+            expectNoEvents()
+            val conn2 = h.awaitOpen()
+            assertEquals(wakeTime, testScheduler.currentTime)
+            assertEquals("evt-hold-1", conn2.lastEventId)
+            assertContains(conn2.url, "visibility=visible")
+            assertContains(conn2.url, "hold=true")
+
+            // Handshake lands within 100 ms: outage notice never flashed.
+            advanceTimeBy(100)
+            conn2.handshake()
+            runCurrent()
+            advanceTimeBy(5_000)
+            runCurrent()
+            expectNoEvents()
+        }
+    }
+
+    @Test
+    fun `network recovery wakes a subscription waiting in long backoff immediately`() = runTest {
+        val h = harness()
+        val key = SseSubscriptionKey.Global
+        val wifi = NetworkRoute(1, "wlan0", addresses = setOf("10.0.0.2/24"))
+        h.engine.networkChanged(wifi)
+        h.engine.subscribe(key)
+
+        // Climb into the 30 s / 60 s backoff range.
+        repeat(8) { h.awaitOpen().fail(null) }
+        runCurrent()
+        val failedAt = testScheduler.currentTime
+        advanceTimeBy(5_000)
+        runCurrent()
+        h.assertNoOpen() // still waiting on a 60 s backoff
+
+        // Network recovers (offline -> online or same route re-announced): wakes immediately.
+        h.engine.networkChanged(NetworkRoute(null))
+        runCurrent()
+        h.engine.networkChanged(wifi)
+        runCurrent()
+        val recovered = h.awaitOpen()
+        assertEquals(failedAt + 5_000L, testScheduler.currentTime)
+        recovered.handshake()
+        runCurrent()
+
+        // Same route re-announced while waiting in backoff also wakes without waiting 60 s.
+        repeat(8) { h.awaitOpen().fail(null) }
+        runCurrent()
+        val failedAgainAt = testScheduler.currentTime
+        advanceTimeBy(2_000)
+        runCurrent()
+        h.assertNoOpen()
+        h.engine.networkChanged(wifi)
+        runCurrent()
+        h.awaitOpen()
+        assertEquals(failedAgainAt + 2_000L, testScheduler.currentTime)
     }
 
     @Test

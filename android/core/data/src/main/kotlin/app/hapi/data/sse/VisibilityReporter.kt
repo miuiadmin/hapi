@@ -26,11 +26,19 @@ class VisibilityReporter(
     private val subscriptionIds = mutableMapOf<String, String>()
     @Volatile private var foreground = true
 
-    /** Handshake hook (`SyncTargets.onHandshake`): remember [subscriptionId] per pipe. */
+    /**
+     * Handshake hook (`SyncTargets.onHandshake`): remember [subscriptionId] per
+     * pipe. If the app already went to background while this connection was
+     * opening (its URL carried `visibility=visible`), report `hidden` right
+     * away so the hub's `hold` countdown starts for it too.
+     */
     fun onHandshake(key: SseSubscriptionKey, subscriptionId: String?) {
         if (subscriptionId == null) return
         scope.launch {
             mutex.withLock { subscriptionIds[key.key] = subscriptionId }
+            if (!foreground) {
+                reportOne(key.key, subscriptionId, "hidden")
+            }
         }
     }
 
@@ -42,21 +50,25 @@ class VisibilityReporter(
         scope.launch {
             val snapshot = mutex.withLock { subscriptionIds.toMap() }
             for ((key, subscriptionId) in snapshot) {
-                try {
-                    setVisibility(subscriptionId, visibility)
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (error: ApiError) {
-                    if (error.status == 404) {
-                        mutex.withLock {
-                            if (subscriptionIds[key] == subscriptionId) subscriptionIds.remove(key)
-                        }
-                    }
-                    // Other statuses: transient — the next flip retries.
-                } catch (_: Exception) {
-                    // Offline: nothing to do, the reconnect handshake re-syncs.
+                reportOne(key, subscriptionId, visibility)
+            }
+        }
+    }
+
+    private suspend fun reportOne(key: String, subscriptionId: String, visibility: String) {
+        try {
+            setVisibility(subscriptionId, visibility)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: ApiError) {
+            if (error.status == 404) {
+                mutex.withLock {
+                    if (subscriptionIds[key] == subscriptionId) subscriptionIds.remove(key)
                 }
             }
+            // Other statuses: transient — the next flip retries.
+        } catch (_: Exception) {
+            // Offline: nothing to do, the reconnect handshake re-syncs.
         }
     }
 }
