@@ -1154,10 +1154,25 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
   `ChatScreen.kt`'s `CodexModelsErrorLine`): the strip's 12 at either side
   and 8 under, a block of the subtle ground with 6dp corners and 12 of
   padding, 14/20 in red-600 — "Failed to load Codex models: {error}". Of
-  other flavors nothing is said, as on the web. The app asks for the models
-  when the settings sheet opens (`loadModelOptions`); the web asks as soon
-  as a Codex session is open — so the line shows here from the sheet's first
-  opening on.
+  other flavors nothing is said, as on the web.
+  - The models are asked for as the web's `useCodexModels` asks (batch 37;
+    `ChatViewModel.askForTheCodexModelsWhenTheSessionMayListThem` and
+    `loadCodexCatalogs`): as soon as a running Codex session is shown and it
+    is not driven from the user's own terminal — not only when the settings
+    sheet opens, whose opening still asks when nothing has been loaded — and
+    once each time the session comes to be such a session, unless asked less
+    than 30 seconds before (the web's `staleTime`); a failed listing is not
+    asked for again on every word the hub says of it.
+  - Which way it is asked is the web's too: a session shared by several
+    clients (`capabilities.concurrentClients`) has its own app server and
+    lists from it, from the machine's runner only when that target is
+    missing; any other session uses the machine's catalog, from the session
+    only when the machine says it has no such target. "That target is
+    missing" is an answer whose code is `rpc_target_missing`; a failure for
+    any other reason is not asked another way.
+  - What the line says is the web's reading: the hub's `error` of an answer
+    that says `success: false` (else "Failed to load Codex models"), or the
+    request's own message.
 
 ### Stopping a session
 

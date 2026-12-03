@@ -235,6 +235,12 @@ private class RecordingChatApi : ChatSessionApi {
     var configFailure: Exception? = null
 
     var codexModelsResult: CodexModelsResponse = CodexModelsResponse(success = false, error = "not scripted")
+    var sessionCodexFailure: Exception? = null
+    var machineCodexModelsResult: CodexModelsResponse = CodexModelsResponse(success = false, error = "not scripted")
+    var machineCodexFailure: Exception? = null
+
+    /** What was asked for the models, in order: `machine:<id>` or `session:<id>`. */
+    val codexModelCalls = MutableStateFlow<List<String>>(emptyList())
 
     override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse =
         MessagesResponse(
@@ -432,7 +438,17 @@ private class RecordingChatApi : ChatSessionApi {
         configFailure?.let { throw it }
     }
 
-    override suspend fun getSessionCodexModels(sessionId: String): CodexModelsResponse = codexModelsResult
+    override suspend fun getSessionCodexModels(sessionId: String): CodexModelsResponse {
+        codexModelCalls.value = codexModelCalls.value + "session:$sessionId"
+        sessionCodexFailure?.let { throw it }
+        return codexModelsResult
+    }
+
+    override suspend fun getMachineCodexModels(machineId: String): CodexModelsResponse {
+        codexModelCalls.value = codexModelCalls.value + "machine:$machineId"
+        machineCodexFailure?.let { throw it }
+        return machineCodexModelsResult
+    }
 
     var opencodeEffortsResult: OpencodeReasoningEffortResponse =
         OpencodeReasoningEffortResponse(success = false, error = "not scripted")
@@ -563,6 +579,9 @@ private fun detail(
     model: String? = null,
     effort: String? = null,
     agentState: AgentState? = null,
+    machineId: String? = null,
+    /** A session several clients may drive at once: it lists Codex models from its own app server. */
+    sharedBySeveralClients: Boolean = false,
 ): Session = Session(
     id = id,
     namespace = "default",
@@ -570,7 +589,10 @@ private fun detail(
     createdAt = 1,
     updatedAt = 1,
     active = active,
-    metadata = SessionMetadata(path = "/repo/app", host = "devbox", flavor = flavor),
+    metadata = SessionMetadata(
+        path = "/repo/app", host = "devbox", flavor = flavor, machineId = machineId,
+        capabilities = if (sharedBySeveralClients) SessionCapabilities(concurrentClients = true) else null,
+    ),
     metadataVersion = 1,
     agentState = agentState,
     agentStateVersion = 1,
@@ -2345,6 +2367,172 @@ class ChatViewModelInteractionTest {
         val config = harness.viewModel.config.first { it.modelOptions?.isNotEmpty() == true }
         assertEquals("gpt-5.3-codex", config.modelOptions?.single()?.value)
         assertEquals(listOf(null, "low", "medium", "high"), config.effortOptions?.map { it.value })
+    }
+
+    private fun codexModel(serviceTiers: List<String> = listOf("standard", "fast")) = app.hapi.protocol.wire.CodexModelSummary(
+        id = "gpt-5.3-codex",
+        displayName = "GPT-5.3 Codex",
+        isDefault = true,
+        supportedReasoningEfforts = listOf("low", "medium", "high"),
+        serviceTiers = serviceTiers,
+    )
+
+    /** Web `useCodexModels`: the query runs as soon as a running Codex session is shown, not when the sheet opens. */
+    @Test
+    fun `a Codex session asks for its models as soon as it is shown`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "codex", model = "gpt-5.3-codex"))
+        harness.api.codexModelsResult = CodexModelsResponse(success = true, models = listOf(codexModel()))
+        harness.viewModel.start()
+
+        harness.api.codexModelCalls.first { it.isNotEmpty() }
+        val config = harness.viewModel.config.first { it.modelOptions?.isNotEmpty() == true }
+        assertEquals("gpt-5.3-codex", config.modelOptions?.single()?.value)
+        // A session whose machine is not known lists from itself.
+        assertEquals(listOf("session:$IX_SESSION"), harness.api.codexModelCalls.value)
+        // What the hub says of the session afterwards does not ask again.
+        harness.sessionStore.setDetail(detail(flavor = "codex", model = "gpt-5.3-codex", thinking = true))
+        testScheduler.runCurrent()
+        assertEquals(1, harness.api.codexModelCalls.value.size)
+        assertNull(harness.viewModel.codexModelsError.value)
+    }
+
+    @Test
+    fun `a session that is not shared lists the machine's catalog`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "codex", machineId = "m1"))
+        harness.api.machineCodexModelsResult = CodexModelsResponse(success = true, models = listOf(codexModel()))
+        harness.viewModel.start()
+
+        harness.api.codexModelCalls.first { it.isNotEmpty() }
+        harness.viewModel.config.first { it.modelOptions?.isNotEmpty() == true }
+        assertEquals(listOf("machine:m1"), harness.api.codexModelCalls.value)
+    }
+
+    @Test
+    fun `a session that is not shared asks itself once the machine says it has no such target`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "codex", machineId = "m1"))
+        harness.api.machineCodexFailure = ApiError(503, code = "rpc_target_missing")
+        harness.api.codexModelsResult = CodexModelsResponse(success = true, models = listOf(codexModel()))
+        harness.viewModel.start()
+
+        harness.api.codexModelCalls.first { it.size == 2 }
+        harness.viewModel.config.first { it.modelOptions?.isNotEmpty() == true }
+        assertEquals(listOf("machine:m1", "session:$IX_SESSION"), harness.api.codexModelCalls.value)
+    }
+
+    @Test
+    fun `a session shared by several clients lists from itself, and from the machine only when its own target is missing`() = runTest {
+        val own = InteractionHarness(this, detail(flavor = "codex", machineId = "m1", sharedBySeveralClients = true))
+        own.api.codexModelsResult = CodexModelsResponse(success = true, models = listOf(codexModel()))
+        own.api.machineCodexModelsResult = CodexModelsResponse(success = true, models = emptyList())
+        own.viewModel.start()
+        own.api.codexModelCalls.first { it.isNotEmpty() }
+        own.viewModel.config.first { it.modelOptions?.isNotEmpty() == true }
+        assertEquals(listOf("session:$IX_SESSION"), own.api.codexModelCalls.value)
+
+        val missing = InteractionHarness(this, detail(flavor = "codex", machineId = "m1", sharedBySeveralClients = true))
+        missing.api.sessionCodexFailure = ApiError(503, code = "rpc_target_missing")
+        missing.api.machineCodexModelsResult = CodexModelsResponse(success = true, models = listOf(codexModel()))
+        missing.viewModel.start()
+        missing.api.codexModelCalls.first { it.size == 2 }
+        missing.viewModel.config.first { it.modelOptions?.isNotEmpty() == true }
+        assertEquals(listOf("session:$IX_SESSION", "machine:m1"), missing.api.codexModelCalls.value)
+    }
+
+    @Test
+    fun `a listing that failed for another reason is not asked another way`() = runTest {
+        val machine = InteractionHarness(this, detail(flavor = "codex", machineId = "m1"))
+        machine.api.machineCodexFailure = ApiError(500, code = "boom", body = """{"error":"Codex app server unreachable"}""")
+        machine.viewModel.start()
+        machine.viewModel.codexModelsError.first { it != null }
+        testScheduler.runCurrent()
+        assertEquals(listOf("machine:m1"), machine.api.codexModelCalls.value)
+        assertEquals(machine.api.machineCodexFailure!!.message, machine.viewModel.codexModelsError.value)
+
+        val shared = InteractionHarness(this, detail(flavor = "codex", machineId = "m1", sharedBySeveralClients = true))
+        shared.api.sessionCodexFailure = ApiError(503, code = "engine_unresponsive", body = """{"error":"timed out"}""")
+        shared.viewModel.start()
+        shared.viewModel.codexModelsError.first { it != null }
+        testScheduler.runCurrent()
+        assertEquals(listOf("session:$IX_SESSION"), shared.api.codexModelCalls.value)
+    }
+
+    /** Web `useCodexModels`: `query.data.error ?? 'Failed to load Codex models'` of an answer that says `success: false`. */
+    @Test
+    fun `what is said of a listing the hub answered but did not do is its own error`() = runTest {
+        val said = InteractionHarness(this, detail(flavor = "codex"))
+        said.api.codexModelsResult = CodexModelsResponse(success = false, error = "Codex app server unreachable")
+        said.viewModel.start()
+        said.viewModel.codexModelsError.first { it == "Codex app server unreachable" }
+
+        val unsaid = InteractionHarness(this, detail(flavor = "codex"))
+        unsaid.api.codexModelsResult = CodexModelsResponse(success = false)
+        unsaid.viewModel.start()
+        unsaid.viewModel.codexModelsError.first { it == "Failed to load Codex models" }
+
+        val listed = InteractionHarness(this, detail(flavor = "codex"))
+        listed.api.codexModelsResult = CodexModelsResponse(success = true, models = listOf(codexModel()))
+        listed.viewModel.start()
+        listed.viewModel.config.first { it.modelOptions?.isNotEmpty() == true }
+        assertNull(listed.viewModel.codexModelsError.value)
+    }
+
+    @Test
+    fun `the models are not asked for while the session is not running, is driven from the user's terminal, or is not Codex`() = runTest {
+        val stopped = InteractionHarness(this, detail(flavor = "codex", active = false))
+        stopped.viewModel.start()
+        stopped.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        testScheduler.runCurrent()
+        assertTrue(stopped.api.codexModelCalls.value.isEmpty())
+
+        val terminal = InteractionHarness(this, detail(flavor = "codex", agentState = AgentState(controlledByUser = true)))
+        terminal.viewModel.start()
+        terminal.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        testScheduler.runCurrent()
+        assertTrue(terminal.api.codexModelCalls.value.isEmpty())
+
+        val claude = InteractionHarness(this, detail(flavor = "claude"))
+        claude.viewModel.start()
+        claude.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        testScheduler.runCurrent()
+        assertTrue(claude.api.codexModelCalls.value.isEmpty())
+
+        // Running again: asked now, once.
+        stopped.sessionStore.setDetail(detail(flavor = "codex", active = true))
+        stopped.api.codexModelCalls.first { it.isNotEmpty() }
+        assertEquals(listOf("session:$IX_SESSION"), stopped.api.codexModelCalls.value)
+    }
+
+    /** Web `useCodexModels`: `staleTime` 30 s, no retry — a failed listing is asked for again by the session's running again after that, or by the sheet. */
+    @Test
+    fun `a listing that failed is asked again when the session runs again after 30 seconds, and by the sheet, and by nothing else`() = runTest {
+        var clock = 1_000L
+        val harness = InteractionHarness(this, detail(flavor = "codex"), clock = { clock })
+        harness.api.codexModelsResult = CodexModelsResponse(success = false, error = "not scripted")
+        harness.viewModel.start()
+        harness.api.codexModelCalls.first { it.isNotEmpty() }
+        harness.viewModel.codexModelsError.first { it == "not scripted" }
+
+        harness.sessionStore.setDetail(detail(flavor = "codex", thinking = true))
+        testScheduler.runCurrent()
+        assertEquals(1, harness.api.codexModelCalls.value.size, "every word of the session would ask again")
+
+        // Running again inside 30 seconds: not asked again.
+        harness.sessionStore.setDetail(detail(flavor = "codex", active = false))
+        // The stop is seen before the new start (two words back to back would be read as one).
+        testScheduler.runCurrent()
+        harness.sessionStore.setDetail(detail(flavor = "codex", active = true))
+        testScheduler.runCurrent()
+        assertEquals(1, harness.api.codexModelCalls.value.size, "the last listing is not 30 seconds old")
+
+        // Running again once it is: asked again.
+        clock += 30_000
+        harness.sessionStore.setDetail(detail(flavor = "codex", active = false))
+        testScheduler.runCurrent()
+        harness.sessionStore.setDetail(detail(flavor = "codex", active = true))
+        harness.api.codexModelCalls.first { it.size == 2 }
+
+        harness.viewModel.loadModelOptions()
+        harness.api.codexModelCalls.first { it.size == 3 }
     }
 
     @Test

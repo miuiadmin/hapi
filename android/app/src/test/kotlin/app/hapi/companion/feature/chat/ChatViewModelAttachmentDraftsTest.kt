@@ -179,6 +179,9 @@ private class LeanApi : ChatSessionApi {
     override suspend fun getSessionCodexModels(sessionId: String): CodexModelsResponse =
         CodexModelsResponse(success = false)
 
+    override suspend fun getMachineCodexModels(machineId: String): CodexModelsResponse =
+        CodexModelsResponse(success = false)
+
     override suspend fun getSlashCommands(sessionId: String): SlashCommandsResponse =
         SlashCommandsResponse(success = false)
 

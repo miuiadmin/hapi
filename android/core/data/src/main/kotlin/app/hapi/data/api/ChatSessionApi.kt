@@ -199,6 +199,13 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
     /** `GET /api/sessions/:id/codex-models` (RPC-wrapped: check `success`). */
     suspend fun getSessionCodexModels(sessionId: String): CodexModelsResponse
 
+    /**
+     * `GET /api/machines/:id/codex-models` (RPC-wrapped: check `success`) —
+     * the machine's catalog, which a session not shared by several clients
+     * uses (web `useCodexModels`).
+     */
+    suspend fun getMachineCodexModels(machineId: String): CodexModelsResponse
+
     /** `GET /api/sessions/:id/opencode-reasoning-effort-options` (RPC-wrapped). */
     suspend fun getSessionOpencodeReasoningEffortOptions(sessionId: String): OpencodeReasoningEffortResponse
 

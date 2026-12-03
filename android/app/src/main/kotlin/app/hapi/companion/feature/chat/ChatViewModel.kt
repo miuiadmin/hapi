@@ -149,6 +149,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
@@ -1175,8 +1176,9 @@ class ChatViewModel(
      * The models of a Codex session could not be listed, and the web would
      * say so over the composer (`session.codexModelsLoadFailed`: when the
      * session is not driven by the user's own terminal, as Codex's
-     * collaboration settings are then offered): the reason; null when there
-     * is nothing to say. Of other flavors the web says nothing.
+     * collaboration settings are then offered): the reason, as the web reads
+     * it (`useCodexModels`); null when there is nothing to say. Of other
+     * flavors the web says nothing.
      */
     val codexModelsError: StateFlow<String?> = combine(mutableCodexModelsError, sessionStore.sessionDetail(sessionId)) { reason, session ->
         reason.takeIf { session != null && session.metadata?.flavor == "codex" && !terminalControlled(session) }
@@ -1386,6 +1388,41 @@ class ChatViewModel(
 
     init {
         scope.launch { parkWhatTheAgentLeaves() }
+        scope.launch { askForTheCodexModelsWhenTheSessionMayListThem() }
+    }
+
+    /**
+     * Whether the session may list the models of Codex: it is a Codex session
+     * that is running, and not from the user's own terminal alone (web
+     * `useCodexModels`'s `enabled`, `SessionChat.tsx`).
+     */
+    private fun mayListCodexModels(detail: Session): Boolean =
+        detail.metadata?.flavor == "codex" && detail.active && !terminalControlled(detail)
+
+    /** When the models were last asked for, on the clock [now] reads; before time was, so that the first time asks. */
+    private var codexModelsAskedAt = Long.MIN_VALUE / 2
+
+    /**
+     * The models of a Codex session are asked for as soon as the session may
+     * list them, not when the settings sheet opens (web `useCodexModels`: the
+     * query runs while `enabled`, which is as soon as a running Codex session
+     * is shown): so a failure is said over the composer from the start. Once
+     * each time the session comes to may, unless asked less than 30 seconds
+     * before (the web's `staleTime`); a failed listing is not asked for again
+     * on every word the hub says of the session (the sheet's opening still
+     * asks); one that succeeded is kept.
+     */
+    private suspend fun askForTheCodexModelsWhenTheSessionMayListThem() {
+        sessionStore.sessionDetail(sessionId)
+            .map { it?.takeIf(::mayListCodexModels) }
+            .distinctUntilChangedBy { it != null }
+            .collect { session ->
+                val at = now()
+                if (session != null && at - codexModelsAskedAt >= CODEX_MODELS_STALE_MS) {
+                    codexModelsAskedAt = at
+                    loadModelOptions()
+                }
+            }
     }
 
     /**
@@ -4208,7 +4245,7 @@ class ChatViewModel(
         catalogs.value = ConfigCatalogs(loading = true)
         scope.launch {
             catalogs.value = when (flavor) {
-                "codex" -> loadCodexCatalogs()
+                "codex" -> loadCodexCatalogs(currentDetail())
                 "opencode" -> loadOpencodeCatalogs()
                 "grok" -> loadGrokCatalogs()
                 "pi" -> loadPiCatalogs()
@@ -4221,13 +4258,41 @@ class ChatViewModel(
         }
     }
 
-    private suspend fun loadCodexCatalogs(): ConfigCatalogs {
+    /**
+     * The models of a Codex session, asked for as the web's `useCodexModels`
+     * asks. A session shared by several clients (`concurrentClients`) has its
+     * own app server and lists from it — from the machine's runner only when
+     * that target is missing; any other session uses the machine's catalog —
+     * from the session only when the machine says it has no such target. A
+     * failure for any other reason is not asked another way, as on the web.
+     * What is said of a failure is the web's too: the hub's `error` of an
+     * answer that says `success: false`, else the request's own message.
+     */
+    private suspend fun loadCodexCatalogs(session: Session?): ConfigCatalogs {
+        val machineId = session?.metadata?.machineId
+        val sharedBySeveralClients = session?.metadata?.capabilities?.concurrentClients == true
         val response = try {
-            api.getSessionCodexModels(sessionId)
+            if (sharedBySeveralClients) {
+                try {
+                    api.getSessionCodexModels(sessionId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Exception) {
+                    if (machineId != null && namesNoRpcTarget(error)) api.getMachineCodexModels(machineId) else throw error
+                }
+            } else {
+                try {
+                    if (machineId != null) api.getMachineCodexModels(machineId) else api.getSessionCodexModels(sessionId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Exception) {
+                    if (machineId != null && namesNoRpcTarget(error)) api.getSessionCodexModels(sessionId) else throw error
+                }
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            mutableCodexModelsError.value = error.message
+            mutableCodexModelsError.value = error.message ?: CODEX_MODELS_FAILED
             return ConfigCatalogs()
         }
         val models = response.models
@@ -4235,10 +4300,13 @@ class ChatViewModel(
             mutableCodexModelsError.value = null
             ConfigCatalogs(loadedFlavor = "codex", codexModels = models)
         } else {
-            mutableCodexModelsError.value = response.error
+            mutableCodexModelsError.value = response.error ?: CODEX_MODELS_FAILED
             ConfigCatalogs()
         }
     }
+
+    /** Web `RPC_TARGET_MISSING_ERROR_CODE`: nobody is registered to take the request that way. */
+    private fun namesNoRpcTarget(error: Exception): Boolean = error is ApiError && error.code == RPC_TARGET_MISSING
 
     /** Silent-hide on failure — the opencode section simply stays absent (web parity). */
     private suspend fun loadOpencodeCatalogs(): ConfigCatalogs {
@@ -5117,6 +5185,15 @@ class ChatViewModel(
     private companion object {
         /** Web-equivalent render batching for the pipeline (the "sample(100ms)"). */
         const val PIPELINE_INTERVAL_MS: Long = 100
+
+        /** Web `RPC_TARGET_MISSING_ERROR_CODE`: nobody is registered to take the request that way. */
+        const val RPC_TARGET_MISSING = "rpc_target_missing"
+
+        /** What the web writes of a Codex listing that failed without a word (`useCodexModels`). */
+        const val CODEX_MODELS_FAILED = "Failed to load Codex models"
+
+        /** Web `useCodexModels`'s `staleTime`: a listing younger than this is not asked for again. */
+        const val CODEX_MODELS_STALE_MS: Long = 30_000
 
         /**
          * How long a message typed behind another waits for the agent to take that other one before

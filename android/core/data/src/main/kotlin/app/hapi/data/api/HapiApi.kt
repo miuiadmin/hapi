@@ -827,7 +827,7 @@ class HapiApi internal constructor(
      * 503 with code `rpc_target_missing` → [ApiError]; callers hide the picker
      * (web ref: `useCodexModels`). Added in B-M3d.
      */
-    suspend fun getMachineCodexModels(machineId: String): CodexModelsResponse =
+    override suspend fun getMachineCodexModels(machineId: String): CodexModelsResponse =
         request("GET", url("api", "machines", machineId, "codex-models").build())
 
     /**
