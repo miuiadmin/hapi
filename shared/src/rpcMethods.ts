@@ -90,7 +90,9 @@ export const RPC_METHODS = {
     ImplementCodexPlan: 'implement-codex-plan',
     BridgeModelError: 'bridge-model-error',
     /** Machine-level: create a bot's home folder and seed its rules file. */
-    PrepareBotHome: 'prepare-bot-home'
+    PrepareBotHome: 'prepare-bot-home',
+    /** Machine-level: apply hub-centralized non-secret model config to local agent files. */
+    ApplyAgentModelConfig: 'apply-agent-model-config'
 } as const
 
 export const RPC_TARGET_MISSING_ERROR_CODE = 'rpc_target_missing' as const

@@ -24,6 +24,7 @@ const PROBE_TIMEOUT_MS = 15_000
 const PROBE_REQUEST_ID = 'hapi-claude-models-probe'
 const cache = new Map<string, CacheEntry>()
 const inflight = new Map<string, Promise<ListClaudeModelsResponse>>()
+let cacheGeneration = 0
 
 /**
  * Machine-level discovery of the models the `claude` CLI offers, read from the
@@ -221,10 +222,19 @@ function runClaudeModelsProbe(executable: string): Promise<ListClaudeModelsRespo
     })
 }
 
-/** Clear the module-level probe cache and in-flight map between tests. */
-export function _resetClaudeModelsCacheForTests(): void {
+/**
+ * Drop cached Claude model catalogs after `~/.claude/settings.json` changes so
+ * the next discovery request probes the updated model configuration immediately.
+ */
+export function invalidateClaudeModelsCache(): void {
+    cacheGeneration += 1
     cache.clear()
     inflight.clear()
+}
+
+/** Clear the module-level probe cache and in-flight map between tests. */
+export function _resetClaudeModelsCacheForTests(): void {
+    invalidateClaudeModelsCache()
 }
 
 /** Throws on failure; the RPC handler turns that into an error response. */
@@ -243,16 +253,21 @@ export async function listClaudeModels(): Promise<ListClaudeModelsResponse> {
         return existing
     }
 
+    const generationAtStart = cacheGeneration
     const pending = runClaudeModelsProbe(executable)
         .then((response) => {
-            cache.set(executable, { expiresAt: Date.now() + CACHE_TTL_MS, response })
+            if (cacheGeneration === generationAtStart) {
+                cache.set(executable, { expiresAt: Date.now() + CACHE_TTL_MS, response })
+            }
             return response
         })
         .catch((error) => {
             throw new Error(getErrorMessage(error, 'Failed to list Claude models'))
         })
         .finally(() => {
-            inflight.delete(executable)
+            if (inflight.get(executable) === pending) {
+                inflight.delete(executable)
+            }
         })
     inflight.set(executable, pending)
     return pending

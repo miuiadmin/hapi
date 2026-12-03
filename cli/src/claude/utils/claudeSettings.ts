@@ -18,7 +18,7 @@ export interface ClaudeSettings {
 /**
  * Get the path to Claude's settings.json file
  */
-function getClaudeSettingsPath(env: NodeJS.ProcessEnv = process.env): string {
+export function getClaudeSettingsPath(env: NodeJS.ProcessEnv = process.env): string {
   const claudeConfigDir = env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
   return join(claudeConfigDir, 'settings.json');
 }

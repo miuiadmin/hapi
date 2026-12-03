@@ -99,6 +99,8 @@ import {
     UsageQueryAgentRequestSchema
 } from '@hapi/protocol/usageQuery'
 import { UsageQueryService } from '@/usageQuery/service'
+import { AgentModelConfigService } from '@/agentModelConfig/service'
+import type { MachineAgentModelConfigReport } from '@hapi/protocol/agentModelConfig'
 import { getAgentQuotasResponse } from '@/agent/agentQuotas'
 
 export { normalizeWindowsDriveRoot } from './machinePathPolicy'
@@ -193,6 +195,8 @@ export class ApiMachineClient {
     private primaryEntryRetryTimer: ReturnType<typeof setTimeout> | null = null
     private rpcHandlerManager: RpcHandlerManager
     private readonly usageQueryService: UsageQueryService
+    private readonly agentModelConfigService: AgentModelConfigService
+    private modelConfigReportRefresh: Promise<void> | null = null
 
     private readonly pathPolicy: MachinePathPolicy
 
@@ -201,7 +205,8 @@ export class ApiMachineClient {
         private readonly machine: Machine,
         private readonly workspaceRoots?: string[],
         private readonly getAliveSessionIds?: () => string[],
-        private readonly onSessionWake?: (sessionId: string) => void
+        private readonly onSessionWake?: (sessionId: string) => void,
+        deps: { agentModelConfigService?: AgentModelConfigService } = {}
     ) {
         this.pathPolicy = new MachinePathPolicy({
             workspaceRoots,
@@ -213,6 +218,10 @@ export class ApiMachineClient {
         })
         this.usageQueryService = new UsageQueryService({
             settingsFile: join(configuration.happyHomeDir, 'usage-query.json')
+        })
+        // Tests pass their own so nothing resolves a real file path.
+        this.agentModelConfigService = deps.agentModelConfigService ?? new AgentModelConfigService({
+            baseDir: join(configuration.happyHomeDir, 'agent-model-config')
         })
 
         registerCommonHandlers(this.rpcHandlerManager, getInvokedCwd())
@@ -235,6 +244,13 @@ export class ApiMachineClient {
         this.rpcHandlerManager.registerHandler<unknown, AgentAvailabilityResponse>(
             RPC_METHODS.AgentAvailability,
             async () => getAgentAvailabilityResponse()
+        )
+
+        this.rpcHandlerManager.registerHandler(
+            RPC_METHODS.ApplyAgentModelConfig,
+            async (params) => {
+                return await this.agentModelConfigService.apply(params)
+            }
         )
 
         this.rpcHandlerManager.registerHandler(
@@ -668,6 +684,13 @@ export class ApiMachineClient {
                 }
             }
 
+            // A new Claude session reads ~/.claude/settings.json at start, so
+            // this is when a drift that happened since the last heartbeat
+            // starts to matter. Never blocks the spawn.
+            if (agent === 'claude' || agent === 'dsh') {
+                this.refreshAgentModelConfigReport()
+            }
+
             const result = await spawnSession({
                 directory,
                 sessionId,
@@ -961,35 +984,82 @@ export class ApiMachineClient {
         })
     }
 
+    /**
+     * One `machine-alive` heartbeat. It is sent synchronously with the report
+     * already in memory, exactly as before the report existed, so heartbeat
+     * timing does not depend on a file read.
+     */
+    private emitKeepAliveNow(): void {
+        if (!this.socket) return
+        const payload: {
+            machineId: string
+            time: number
+            health?: unknown
+            aliveSessions?: string[]
+            agentModelConfig?: MachineAgentModelConfigReport
+        } = {
+            machineId: this.machine.id,
+            time: Date.now(),
+            health: collectMachineHealth()
+        }
+        // The runner daemon supervises the agent processes, so its heartbeat is
+        // the channel that can vouch for sessions whose own socket is down.
+        // Omitted entirely when no provider is wired (non-runner machine clients).
+        const aliveSessions = this.getAliveSessionIds?.()
+        if (aliveSessions) {
+            payload.aliveSessions = aliveSessions
+        }
+        // Absent until this runner has applied a hub model configuration.
+        const modelConfigReport = this.agentModelConfigService.currentReport()
+        if (modelConfigReport) {
+            payload.agentModelConfig = modelConfigReport
+        }
+        this.socket.emit('machine-alive', payload)
+        const installedCliMtimeMs = getInstalledCliMtimeMs()
+        if (
+            typeof installedCliMtimeMs === 'number'
+            && this.machine.metadata
+            && this.machine.metadata.installedCliMtimeMs !== installedCliMtimeMs
+        ) {
+            void this.updateMachineMetadata((current) => ({
+                ...(current ?? this.machine.metadata!),
+                installedCliMtimeMs,
+            })).catch((error) => {
+                logger.debug('[API MACHINE] Failed to refresh installedCliMtimeMs', error)
+            })
+        }
+        this.refreshAgentModelConfigReport()
+    }
+
+    /**
+     * Looks for drift in the files hapi applied. When the answer differs from
+     * what the last heartbeat said, a fresh heartbeat goes out at once instead
+     * of waiting for the next tick.
+     */
+    private refreshAgentModelConfigReport(): void {
+        if (this.modelConfigReportRefresh) return
+        const sent = this.agentModelConfigService.currentReport()
+        const refresh = this.agentModelConfigService.refreshReport()
+            .then((fresh) => {
+                if (this.socket && JSON.stringify(fresh) !== JSON.stringify(sent)) {
+                    this.emitKeepAliveNow()
+                }
+            })
+            .catch((error) => {
+                logger.debug('[API MACHINE] Failed to check applied model configuration', error)
+            })
+            .finally(() => {
+                if (this.modelConfigReportRefresh === refresh) {
+                    this.modelConfigReportRefresh = null
+                }
+            })
+        this.modelConfigReportRefresh = refresh
+    }
+
     private startKeepAlive(): void {
         this.stopKeepAlive()
         const emitAlive = () => {
-            const payload: { machineId: string; time: number; health?: unknown; aliveSessions?: string[] } = {
-                machineId: this.machine.id,
-                time: Date.now(),
-                health: collectMachineHealth()
-            }
-            // The runner daemon supervises the agent processes, so its heartbeat is
-            // the channel that can vouch for sessions whose own socket is down.
-            // Omitted entirely when no provider is wired (non-runner machine clients).
-            const aliveSessions = this.getAliveSessionIds?.()
-            if (aliveSessions) {
-                payload.aliveSessions = aliveSessions
-            }
-            this.socket.emit('machine-alive', payload)
-            const installedCliMtimeMs = getInstalledCliMtimeMs()
-            if (
-                typeof installedCliMtimeMs === 'number'
-                && this.machine.metadata
-                && this.machine.metadata.installedCliMtimeMs !== installedCliMtimeMs
-            ) {
-                void this.updateMachineMetadata((current) => ({
-                    ...(current ?? this.machine.metadata!),
-                    installedCliMtimeMs,
-                })).catch((error) => {
-                    logger.debug('[API MACHINE] Failed to refresh installedCliMtimeMs', error)
-                })
-            }
+            this.emitKeepAliveNow()
         }
         // Prime CPU sampling so the first heartbeat already includes CPU %.
         collectMachineHealth()

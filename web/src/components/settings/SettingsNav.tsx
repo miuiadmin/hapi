@@ -7,7 +7,7 @@ import { useAppContext } from '@/lib/app-context'
 import { settingsCategories } from '@/routes/settings/categories'
 import { ChevronRightIcon } from './SettingsPrimitives'
 
-const OWNER_ONLY_CATEGORIES = new Set(['storage', 'usage'])
+const OWNER_ONLY_CATEGORIES = new Set(['models', 'storage', 'usage'])
 
 export function getNamespaceFromToken(token: string): string | null {
     try {
@@ -35,6 +35,7 @@ export function SettingsNav(props: { activeId?: string; mobile?: boolean }) {
         chat: t(`settings.chat.enterBehavior.${composerEnterBehavior}`),
         voice: t('settings.hub.voice.summary'),
         machines: t('settings.hub.machines.summary'),
+        models: t('settings.models.summary'),
         storage: t('settings.storage.summary'),
         usage: t('settings.usage.summary'),
         about: `v${__APP_VERSION__}`,

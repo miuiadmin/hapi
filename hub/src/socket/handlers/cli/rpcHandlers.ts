@@ -10,13 +10,18 @@ const rpcUnregisterSchema = z.object({
     method: z.string().min(1)
 })
 
-export function registerRpcHandlers(socket: CliSocketWithData, rpcRegistry: RpcRegistry): void {
+export function registerRpcHandlers(
+    socket: CliSocketWithData,
+    rpcRegistry: RpcRegistry,
+    options?: { onRpcRegister?: (method: string) => void }
+): void {
     socket.on('rpc-register', (data: unknown) => {
         const parsed = rpcRegisterSchema.safeParse(data)
         if (!parsed.success) {
             return
         }
         rpcRegistry.register(socket, parsed.data.method)
+        options?.onRpcRegister?.(parsed.data.method)
     })
 
     socket.on('rpc-unregister', (data: unknown) => {

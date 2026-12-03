@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -54,6 +54,7 @@ import { ApiMachineClient, normalizeWindowsDriveRoot } from './apiMachine'
 import { registerLocalSessionSource } from '../modules/common/localSessions/registry'
 import { codexLocalSessionSource } from '../modules/common/localSessions/sources/codex'
 import type { Machine } from './types'
+import { AgentModelConfigService } from '@/agentModelConfig/service'
 
 function makeMachine(id: string): Machine {
     return {
@@ -959,6 +960,99 @@ describe('ApiMachineClient keepAlive lifecycle', () => {
         expect(payload).toBeTruthy()
         expect('aliveSessions' in payload).toBe(false)
         client.shutdown()
+    })
+
+    describe('applied model configuration report', () => {
+        let dir: string
+        let settingsPath: string
+        let service: AgentModelConfigService
+        const dirs: string[] = []
+
+        beforeEach(async () => {
+            dir = mkdtempSync(join(tmpdir(), 'hapi-machine-model-report-'))
+            dirs.push(dir)
+            settingsPath = join(dir, 'settings.json')
+            writeFileSync(settingsPath, JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: 'fake-test-token' } }, null, 2) + '\n')
+            service = new AgentModelConfigService({
+                baseDir: join(dir, 'agent-model-config'),
+                claudeSettingsPath: settingsPath,
+                runnerEnv: {},
+            })
+            await service.apply({ revision: 1, profile: { claude: { baseUrl: 'https://llm.example.com' } } })
+        })
+
+        afterEach(() => {
+            vi.useRealTimers()
+            while (dirs.length > 0) {
+                rmSync(dirs.pop()!, { recursive: true, force: true })
+            }
+        })
+
+        function wire() {
+            const client = new ApiMachineClient('cli-token', makeMachine(`machine-model-${dirs.length}`), undefined, undefined, undefined, {
+                agentModelConfigService: service
+            })
+            const emit = vi.fn()
+            ;(client as unknown as { socket: { emit: typeof emit; close: () => void } }).socket = {
+                emit,
+                close: vi.fn(),
+            } as never
+            ;(client as unknown as { startKeepAlive: () => void }).startKeepAlive()
+            return { client, emit }
+        }
+        const heartbeats = (emit: { mock: { calls: unknown[][] } }) => emit.mock.calls.filter(([event]) => event === 'machine-alive')
+
+        it('leaves the heartbeat unchanged while the runner has nothing applied', () => {
+            const fresh = new AgentModelConfigService({ baseDir: join(dir, 'none'), claudeSettingsPath: settingsPath, runnerEnv: {} })
+            const client = new ApiMachineClient('cli-token', makeMachine('machine-model-none'), undefined, undefined, undefined, {
+                agentModelConfigService: fresh
+            })
+            const emit = vi.fn()
+            ;(client as unknown as { socket: { emit: typeof emit; close: () => void } }).socket = { emit, close: vi.fn() } as never
+            ;(client as unknown as { startKeepAlive: () => void }).startKeepAlive()
+
+            vi.advanceTimersByTime(50)
+            expect(heartbeats(emit)).toHaveLength(1)
+            expect('agentModelConfig' in (heartbeats(emit)[0]![1] as Record<string, unknown>)).toBe(false)
+            client.shutdown()
+        })
+
+        it('attaches the applied revision to every heartbeat', () => {
+            const { client, emit } = wire()
+
+            vi.advanceTimersByTime(20_050)
+
+            expect(heartbeats(emit)).toHaveLength(2)
+            for (const [, payload] of heartbeats(emit) as Array<[string, Record<string, unknown>]>) {
+                expect(payload.agentModelConfig).toMatchObject({ revision: 1, flavors: { claude: { state: 'synced' } } })
+                expect(JSON.stringify(payload)).not.toContain('fake-test-token')
+            }
+            client.shutdown()
+        })
+
+        it('sends one extra heartbeat as soon as the applied file drifts, then stays quiet', async () => {
+            const { client, emit } = wire()
+            vi.advanceTimersByTime(50)
+            expect(heartbeats(emit)).toHaveLength(1)
+
+            const drifted = JSON.parse(readFileSync(settingsPath, 'utf8'))
+            drifted.env.ANTHROPIC_BASE_URL = 'https://changed-elsewhere.example.com'
+            writeFileSync(settingsPath, JSON.stringify(drifted, null, 2) + '\n')
+
+            // The next tick still says what is in memory, then the re-check follows at once.
+            vi.advanceTimersByTime(20_000)
+            await vi.waitFor(() => {
+                expect(heartbeats(emit)).toHaveLength(3)
+            })
+            const last = heartbeats(emit).at(-1)![1] as { agentModelConfig: { flavors: { claude: { state: string; driftedKeys?: string[] } } } }
+            expect(last.agentModelConfig.flavors.claude).toMatchObject({ state: 'drifted', driftedKeys: ['ANTHROPIC_BASE_URL'] })
+
+            // Nothing further is sent until the next tick: drift is reported, not pushed again.
+            vi.advanceTimersByTime(1_000)
+            await Promise.resolve()
+            expect(heartbeats(emit)).toHaveLength(3)
+            client.shutdown()
+        })
     })
 })
 

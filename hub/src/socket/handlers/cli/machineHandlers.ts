@@ -1,4 +1,8 @@
 import type { ClientToServerEvents } from '@hapi/protocol'
+import {
+    MachineAgentModelConfigReportSchema,
+    type MachineAgentModelConfigReport,
+} from '@hapi/protocol/agentModelConfig'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { Store, StoredMachine } from '../../../store'
@@ -6,11 +10,12 @@ import type { SyncEvent } from '../../../sync/syncEngine'
 import type { CliSocketWithData } from '../../socketTypes'
 import type { AccessErrorReason, AccessResult } from './types'
 
-type MachineAlivePayload = {
+export type MachineAlivePayload = {
     machineId: string
     time: number
     health?: unknown
     aliveSessions?: string[]
+    agentModelConfig?: MachineAgentModelConfigReport
 }
 
 /** Upper bounds so a buggy runner can't flood the declaration cache. */
@@ -29,6 +34,12 @@ function sanitizeAliveSessions(value: unknown): string[] | undefined {
         if (ids.length >= MAX_ALIVE_SESSIONS) break
     }
     return ids
+}
+
+function sanitizeAgentModelConfig(value: unknown): MachineAgentModelConfigReport | undefined {
+    if (value === undefined || value === null) return undefined
+    const parsed = MachineAgentModelConfigReportSchema.safeParse(value)
+    return parsed.success ? parsed.data : undefined
 }
 
 type ResolveMachineAccess = (machineId: string) => AccessResult<StoredMachine>
@@ -89,14 +100,14 @@ export function registerMachineHandlers(socket: CliSocketWithData, deps: Machine
             return
         }
         const aliveSessions = sanitizeAliveSessions(data.aliveSessions)
-        if (aliveSessions === undefined) {
-            // Absent or malformed: strip the key so downstream consumers never
-            // see a non-array value where the protocol promises a list.
-            const { aliveSessions: _malformed, ...rest } = data
-            onMachineAlive?.(rest)
-        } else {
-            onMachineAlive?.({ ...data, aliveSessions })
+        const agentModelConfig = sanitizeAgentModelConfig(data.agentModelConfig)
+        const { aliveSessions: _rawSessions, agentModelConfig: _rawModelConfig, ...rest } = data
+        const sanitized: MachineAlivePayload = {
+            ...rest,
+            ...(aliveSessions !== undefined ? { aliveSessions } : {}),
+            ...(agentModelConfig !== undefined ? { agentModelConfig } : {}),
         }
+        onMachineAlive?.(sanitized)
     })
 
     const handleMachineMetadataUpdate: MachineUpdateMetadataHandler = (data, cb) => {

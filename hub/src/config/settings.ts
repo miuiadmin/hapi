@@ -95,6 +95,11 @@ export interface Settings {
     telemetryLevel?: 0 | 1 | 2 | 3
     /** Internal: when telemetryLevel last changed (L3 auto-fallback clock). */
     telemetryLevelChangedAt?: number
+    /**
+     * Hub-centralized non-secret model configuration pushed to connected runners
+     * (Claude Code, DSH). Absent until first save; inert when unset.
+     */
+    agentModelConfig?: import('@hapi/protocol/agentModelConfig').HubAgentModelConfig
 }
 
 export function getSettingsFile(dataDir: string): string {

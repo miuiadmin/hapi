@@ -2,6 +2,11 @@ import type { AgentFlavor, CodexCollaborationMode, CopilotAgentMode, PermissionM
 import { PrepareBotHomeResponseSchema, type PrepareBotHomeRequest, type PrepareBotHomeResponse } from '@hapi/protocol'
 import { DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import {
+    ApplyAgentModelConfigResponseSchema,
+    type ApplyAgentModelConfigRequest,
+    type ApplyAgentModelConfigResponse,
+} from '@hapi/protocol/agentModelConfig'
+import {
     UsageQueryResultSchema,
     UsageQuerySettingsResponseSchema,
     type UsageQueryAgent,
@@ -589,6 +594,14 @@ export class RpcGateway {
 
     async stopRunner(machineId: string): Promise<void> {
         await this.machineRpc(machineId, RPC_METHODS.StopRunner, {})
+    }
+
+    async applyAgentModelConfig(
+        machineId: string,
+        request: ApplyAgentModelConfigRequest
+    ): Promise<ApplyAgentModelConfigResponse> {
+        const result = await this.machineRpc(machineId, RPC_METHODS.ApplyAgentModelConfig, request)
+        return ApplyAgentModelConfigResponseSchema.parse(result)
     }
 
     async getGitStatus(sessionId: string, cwd?: string): Promise<RpcCommandResponse> {

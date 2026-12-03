@@ -23,6 +23,16 @@ import type { CopilotReasoningEffortResponse, ImplementCodexPlanResult, KimiReas
 import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SyncEvent } from '@hapi/protocol/types'
 import { hasConversationMessageContent, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
 import { readAutoTitlePerTurnEnabled } from '../config/autoTitlePerTurn'
+import { readAgentModelConfig, writeAgentModelConfig } from '../config/agentModelConfig'
+import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
+import type {
+    AgentModelConfigMachineStatus,
+    AgentModelConfigStatusResponse,
+    ApplyAgentModelConfigResponse,
+    MachineAgentModelConfigReport,
+    UpdateAgentModelConfigRequest,
+} from '@hapi/protocol/agentModelConfig'
+import type { RpcRegisterEvent } from '../socket/handlers/cli'
 import { getConfiguration } from '../configuration'
 import type { Server } from 'socket.io'
 import { createHash, randomUUID } from 'node:crypto'
@@ -514,6 +524,19 @@ export class SyncEngine {
     private readonly eventPublisher: EventPublisher
     private readonly sessionCache: SessionCache
     private readonly machineCache: MachineCache
+    private agentModelConfigCoordinator: AgentModelConfigCoordinator | null = null
+    private get agentModelConfig(): AgentModelConfigCoordinator {
+        this.agentModelConfigCoordinator ??= new AgentModelConfigCoordinator({
+            readConfig: async () => {
+                const dataDir = this.resolveSettingsDataDir()
+                return dataDir ? await readAgentModelConfig(dataDir) : null
+            },
+            listMachines: () => this.machineCache.getMachinesByNamespace('default'),
+            getMachine: (machineId) => this.machineCache.getMachine(machineId),
+            applyToMachine: (machineId, request) => this.rpcGateway.applyAgentModelConfig(machineId, request),
+        })
+        return this.agentModelConfigCoordinator
+    }
     private readonly messageService: MessageService
     private readonly titleSuggestionService: TitleSuggestionService
     private readonly inputTranslationService: InputTranslationService
@@ -3267,10 +3290,39 @@ export class SyncEngine {
         return { buffer: read.buffer, mimeType: 'application/octet-stream', filename: 'attachment' }
     }
 
-    handleMachineAlive(payload: { machineId: string; time: number; health?: unknown; aliveSessions?: string[] }): void {
+    handleRpcRegister(event: RpcRegisterEvent): void {
+        this.agentModelConfig.handleRpcRegister(event)
+    }
+
+    async getAgentModelConfigStatus(): Promise<AgentModelConfigStatusResponse> {
+        return await this.agentModelConfig.getStatus()
+    }
+
+    async saveAgentModelConfig(
+        dataDir: string,
+        input: UpdateAgentModelConfigRequest
+    ): Promise<AgentModelConfigStatusResponse> {
+        return await this.agentModelConfig.saveAndFanOut(() => writeAgentModelConfig(dataDir, input))
+    }
+
+    async reapplyAgentModelConfig(machineId: string): Promise<{
+        machine: AgentModelConfigMachineStatus
+        applyResult: ApplyAgentModelConfigResponse
+    }> {
+        return await this.agentModelConfig.reapplyMachine(machineId)
+    }
+
+    handleMachineAlive(payload: {
+        machineId: string
+        time: number
+        health?: unknown
+        aliveSessions?: string[]
+        agentModelConfig?: MachineAgentModelConfigReport
+    }): void {
         const wasActive = this.machineCache.getMachine(payload.machineId)?.active === true
         this.machineCache.handleMachineAlive(payload)
-        const nowActive = this.machineCache.getMachine(payload.machineId)?.active === true
+        const machine = this.machineCache.getMachine(payload.machineId)
+        const nowActive = machine?.active === true
         if (!wasActive && nowActive) {
             // Runner recovery: requeue wakes whose rapid-retry budget expired.
             this.requeuePendingJobTerminalWakes()
@@ -3285,6 +3337,13 @@ export class SyncEngine {
         // on the very next heartbeat.
         if (Array.isArray(payload.aliveSessions)) {
             this.sessionCache.noteRunnerDeclaredSessions(payload.machineId, payload.aliveSessions)
+        }
+        if (machine) {
+            this.agentModelConfig.handleMachineAlive(
+                payload.machineId,
+                machine.namespace,
+                payload.agentModelConfig
+            )
         }
     }
 

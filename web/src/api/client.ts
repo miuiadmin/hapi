@@ -21,6 +21,11 @@ import type {
     UpdateBotRequest,
     UpdateSessionTaskRequest
 } from '@hapi/protocol'
+import type {
+    AgentModelConfigStatusResponse,
+    ReapplyAgentModelConfigResponse,
+    UpdateAgentModelConfigRequest,
+} from '@hapi/protocol/agentModelConfig'
 import type { BranchConversationRequest, BranchConversationResponse } from '@hapi/protocol/apiTypes'
 import { MESSAGES_PAGE_MAX } from '@hapi/protocol/apiTypes'
 import {
@@ -1950,6 +1955,26 @@ export class ApiClient {
             method: 'PUT',
             body: JSON.stringify(settings)
         })
+    }
+
+    async getAgentModelConfig(): Promise<AgentModelConfigStatusResponse> {
+        return await this.request<AgentModelConfigStatusResponse>('/api/agent-model-config')
+    }
+
+    async updateAgentModelConfig(
+        payload: UpdateAgentModelConfigRequest
+    ): Promise<AgentModelConfigStatusResponse> {
+        return await this.request<AgentModelConfigStatusResponse>('/api/agent-model-config', {
+            method: 'PUT',
+            body: JSON.stringify(payload)
+        })
+    }
+
+    async reapplyAgentModelConfig(machineId: string): Promise<ReapplyAgentModelConfigResponse> {
+        return await this.request<ReapplyAgentModelConfigResponse>(
+            `/api/agent-model-config/machines/${encodeURIComponent(machineId)}/reapply`,
+            { method: 'POST' }
+        )
     }
 
     async getUsageSummary(

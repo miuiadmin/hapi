@@ -6,7 +6,8 @@ import type { Store } from '../store'
 import { getConfiguration } from '../configuration'
 import { constantTimeEquals } from '../utils/crypto'
 import { parseAccessToken } from '../utils/accessToken'
-import { registerCliHandlers } from './handlers/cli'
+import { registerCliHandlers, type RpcRegisterEvent } from './handlers/cli'
+import type { MachineAlivePayload } from './handlers/cli/machineHandlers'
 import { registerTerminalHandlers } from './handlers/terminal'
 import { RpcRegistry } from './rpcRegistry'
 import { SOCKET_MAX_HTTP_BUFFER_SIZE } from './socketLimits'
@@ -42,7 +43,8 @@ export type SocketServerDeps = {
     onSessionAlive?: (payload: { sid: string; time: number; thinking?: boolean; mode?: 'local' | 'remote' }) => void
     onSessionReady?: (payload: { sid: string; time: number }) => void
     onSessionEnd?: (payload: { sid: string; time: number }) => void
-    onMachineAlive?: (payload: { machineId: string; time: number; health?: unknown; aliveSessions?: string[] }) => void
+    onMachineAlive?: (payload: MachineAlivePayload) => void
+    onRpcRegister?: (payload: RpcRegisterEvent) => void
     onSessionChildExited?: (payload: { machineId: string; sid: string; pid: number; processStartMarker?: string; time: number; namespace: string }) => void
     onBackgroundTasks?: (sessionId: string, tasks: BackgroundTask[]) => void
     onSessionActivity?: (sessionId: string, updatedAt: number) => void
@@ -131,6 +133,7 @@ export function createSocketServer(deps: SocketServerDeps): {
         onSessionReady: deps.onSessionReady,
         onSessionEnd: deps.onSessionEnd,
         onMachineAlive: deps.onMachineAlive,
+        onRpcRegister: deps.onRpcRegister,
         onSessionChildExited: deps.onSessionChildExited,
         onWebappEvent: deps.onWebappEvent,
         onBackgroundTasks: deps.onBackgroundTasks,

@@ -5,7 +5,8 @@ import type { SyncEvent } from '../../../sync/syncEngine'
 import type { TerminalRegistry } from '../../terminalRegistry'
 import type { CliSocketWithData, SocketServer } from '../../socketTypes'
 import type { AccessErrorReason, AccessResult } from './types'
-import { registerMachineHandlers, type SessionChildExitedPayload } from './machineHandlers'
+import type { MachineAlivePayload, SessionChildExitedPayload } from './machineHandlers'
+import { registerMachineHandlers } from './machineHandlers'
 import { registerRpcHandlers } from './rpcHandlers'
 import { registerSessionHandlers } from './sessionHandlers'
 import { cleanupTerminalHandlers, registerTerminalHandlers } from './terminalHandlers'
@@ -33,9 +34,10 @@ type SessionReadyPayload = {
     time: number
 }
 
-type MachineAlivePayload = {
+export type RpcRegisterEvent = {
     machineId: string
-    time: number
+    method: string
+    namespace: string
 }
 
 export type CliHandlersDeps = {
@@ -47,6 +49,7 @@ export type CliHandlersDeps = {
     onSessionReady?: (payload: SessionReadyPayload) => void
     onSessionEnd?: (payload: SessionEndPayload) => void
     onMachineAlive?: (payload: MachineAlivePayload) => void
+    onRpcRegister?: (payload: RpcRegisterEvent) => void
     onSessionChildExited?: (payload: SessionChildExitedPayload & { namespace: string }) => void
     onWebappEvent?: (event: SyncEvent) => void
     onBackgroundTasks?: (sessionId: string, tasks: BackgroundTask[]) => void
@@ -84,7 +87,7 @@ const SESSION_ACCESS_CACHE_TTL_MS = 1_000
 const SESSION_ACCESS_CACHE_MAX_SESSIONS = 64
 
 export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlersDeps): void {
-    const { io, store, rpcRegistry, terminalRegistry, onSessionAlive, onSessionReady, onSessionEnd, onMachineAlive, onSessionChildExited, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onMessagesConsumed } = deps
+    const { io, store, rpcRegistry, terminalRegistry, onSessionAlive, onSessionReady, onSessionEnd, onMachineAlive, onRpcRegister, onSessionChildExited, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onMessagesConsumed } = deps
     const terminalNamespace = io.of('/terminal')
     const namespace = typeof socket.data.namespace === 'string' ? socket.data.namespace : null
 
@@ -169,7 +172,22 @@ export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlers
         socket.emit('error', { message, code: reason, scope, id })
     }
 
-    registerRpcHandlers(socket, rpcRegistry)
+    registerRpcHandlers(socket, rpcRegistry, onRpcRegister
+        ? {
+            onRpcRegister: (fullMethod: string) => {
+                if (!machineId || !namespace) return
+                const prefix = `${machineId}:`
+                if (!fullMethod.startsWith(prefix)) return
+                if (!resolveMachineAccess(machineId).ok) return
+                onRpcRegister({
+                    machineId,
+                    method: fullMethod.slice(prefix.length),
+                    namespace,
+                })
+            }
+        }
+        : undefined
+    )
     registerSessionHandlers(socket, {
         store,
         resolveSessionAccess,
