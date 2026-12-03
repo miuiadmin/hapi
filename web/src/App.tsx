@@ -23,7 +23,7 @@ import { useSyncingState } from '@/hooks/useSyncingState'
 import { pushNotificationsDisabled, usePushNotifications } from '@/hooks/usePushNotifications'
 import { useViewportHeight } from '@/hooks/useViewportHeight'
 import { useVisibilityReporter } from '@/hooks/useVisibilityReporter'
-import { APP_SSE_STALE_ONLY_PREFIXES, appGapResyncQueue, getAppSseResyncRefreshes } from '@/lib/sseResync'
+import { APP_SSE_STALE_ONLY_PREFIXES, appGapResyncQueue, getAppSseResyncRefreshes, type GapResyncTask } from '@/lib/sseResync'
 import { refreshAllAgyCatalogs } from '@/lib/agyCatalogAnnouncement'
 import { AppContextProvider } from '@/lib/app-context'
 import { activateMessageWindow, clearMessageWindow, recoverWindowAfterGapResume, rewindMessageWindow, syncTailMessages, windowNeedsReconcile } from '@/lib/message-window-store'
@@ -404,30 +404,32 @@ function AppInner() {
             void queryClient.invalidateQueries({ queryKey, refetchType: 'none' })
         }
 
-        // Three at a time at most, the open conversation and the session list first.
-        const steps: Promise<void>[] = []
+        // Three at a time at most, the open conversation and the session list first. The whole resync is in
+        // line before a place is given: asked for one by one, each request is let through as it arrives.
+        const tasks: GapResyncTask[] = []
         if (openSessionId && api) {
-            steps.push(appGapResyncQueue.enqueue({
+            tasks.push({
                 key: `messages:${openSessionId}`,
                 priority: 'high',
+                // Asked for a conversation left meanwhile: not this resync's to read.
                 isCancelled: () => isCancelled() || selectedSessionIdRef.current !== openSessionId,
                 run: () => recoverWindowAfterGapResume(api, openSessionId)
-            }))
+            })
         }
         for (const refresh of refreshes) {
-            steps.push(appGapResyncQueue.enqueue({
+            tasks.push({
                 priority: refresh.priority,
                 isCancelled,
                 run: () => queryClient.invalidateQueries({ queryKey: refresh.queryKey })
-            }))
+            })
         }
-        steps.push(appGapResyncQueue.enqueue({
+        tasks.push({
             priority: 'normal',
             isCancelled,
             run: () => refreshAllAgyCatalogs(queryClient)
-        }))
+        })
 
-        Promise.allSettled(steps)
+        Promise.allSettled(appGapResyncQueue.enqueueBatch(tasks))
             .then((results) => {
                 for (const result of results) {
                     if (result.status === 'rejected') {
@@ -596,11 +598,16 @@ function AppInner() {
         (!streamConnected && (Boolean(connectionError) || sseDisconnected || !isOnline))
         || sessionStreamDown
     )
-    const showAuthRefreshBanner = streamConnected && !isSyncing && isOnline && Boolean(connectionError)
+    const showAuthRefreshBanner = streamConnected && !showReconnectingBanner && !isSyncing && isOnline && Boolean(connectionError)
     // The streams' own state has waited its two seconds after the drop (useReconnectingState): the banner
     // is shown as it is. The other transient states wait before showing; quick reconnects never flash.
     const revealReconnecting = showReconnectingBanner
     const revealAuthRefresh = useDelayedFlag(showAuthRefreshBanner, CONNECTION_STATUS_DELAY_MS)
+    // One banner owns `connectionBannerHeight` at a time: two instances sharing `setConnectionBannerHeight`
+    // would overwrite each other's height with 0 whenever one unmounted while the other stayed visible.
+    const activeConnectionBanner = revealReconnecting
+        ? 'reconnecting'
+        : (revealAuthRefresh && streamConnected ? 'auth-refresh' : null)
     const [connectionBannerHeight, setConnectionBannerHeight] = useState(0)
     const revealSyncing = useDelayedFlag(isSyncing, CONNECTION_STATUS_DELAY_MS)
 
@@ -754,17 +761,16 @@ function AppInner() {
             <VoiceProvider>
                 <SyncingBanner isSyncing={revealSyncing} />
                 <ReconnectingBanner
-                    isReconnecting={revealReconnecting && (!streamConnected || sessionStreamDown)}
-                    reason={!isOnline
-                        ? authConnectionMessage({}, false)
-                        : streamConnected ? sessionStreamDisconnectReason : connectionMessage ?? sseDisconnectReason}
+                    isReconnecting={activeConnectionBanner !== null}
+                    message={activeConnectionBanner === 'auth-refresh'
+                        ? 'Sign-in refresh failed. Chat updates may be delayed; retrying automatically.'
+                        : undefined}
+                    reason={activeConnectionBanner === 'auth-refresh'
+                        ? (connectionError?.diagnostic ?? (connectionError?.status ? `HTTP ${connectionError.status}` : null))
+                        : (!isOnline
+                            ? authConnectionMessage({}, false)
+                            : streamConnected ? sessionStreamDisconnectReason : connectionMessage ?? sseDisconnectReason)}
                     onHeightChange={setConnectionBannerHeight}
-                />
-                <ReconnectingBanner
-                    isReconnecting={revealAuthRefresh && streamConnected}
-                    message="Sign-in refresh failed. Chat updates may be delayed; retrying automatically."
-                    onHeightChange={setConnectionBannerHeight}
-                    reason={connectionError?.diagnostic ?? (connectionError?.status ? `HTTP ${connectionError.status}` : null)}
                 />
                 <VoiceErrorBanner />
                 <OfflineBanner
@@ -777,7 +783,7 @@ function AppInner() {
                 } as CSSProperties}>
                     <PwaUpdateBannerWithStatusOffset
                         isSyncing={revealSyncing}
-                        isReconnecting={(revealReconnecting && (!streamConnected || sessionStreamDown)) || revealAuthRefresh}
+                        isReconnecting={activeConnectionBanner !== null}
                         inStatusStack={connectionBannerHeight > 0}
                     />
                     <RunnerVersionSkewBanner inStatusStack={connectionBannerHeight > 0} />
