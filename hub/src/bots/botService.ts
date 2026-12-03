@@ -318,6 +318,11 @@ export class BotService {
     /**
      * Hub start: a creation that never finished is marked failed, so it does
      * not sit at "creating" forever, and its name can be used again.
+     *
+     * And a row an earlier hub wrote: a bot failed because its home chat was
+     * removed still named that chat. The link goes, as it now does when the
+     * chat is removed: with it, the sidebar opened a conversation that no
+     * longer existed and offered no way to archive the bot.
      */
     sweep(): void {
         const now = this.now()
@@ -327,6 +332,11 @@ export class BotService {
             now
         )
         for (const bot of stale) this.emitBotChanged(bot)
+        for (const bot of this.store.bots.listLive()) {
+            if (bot.state !== 'failed' || bot.homeChatSessionId === null || bot.lastError !== BOT_HOME_CHAT_GONE_MESSAGE) continue
+            const detached = this.store.bots.update(bot.id, { homeChatSessionId: null }, now)
+            if (detached) this.emitBotChanged(detached)
+        }
     }
 
     async create(namespace: string, request: CreateBotRequest) {
@@ -431,11 +441,18 @@ export class BotService {
             if (failed) this.emitBotChanged(failed)
             throw new BotError(502, 'home_chat_spawn_failed', `Could not open the bot's conversation: ${spawned.error}`)
         }
-        const active = this.store.bots.update(bot.id, { state: 'active', lastError: null }, this.now())
-        if (active) this.emitBotChanged(active)
-        // The machine has just been asked to start this session: the first run waits for it, it does not start it.
-        void this.deps.queueMessage(spawned.sessionId, botKickoffMessage(bot.name, bot.purpose), buildBotKickoffMessageLocalId(bot.id))
-            .catch((error) => this.deps.log?.('[bots] first run could not be sent', { botId: bot.id, error: describe(error) }))
+        // The home chat may have been removed, or the bot archived, while the
+        // machine was starting it. Neither is undone by the machine's answer:
+        // only a bot still being created comes up, and gets its first run.
+        const active = this.store.bots.get(bot.id)?.state === 'creating'
+            ? this.store.bots.update(bot.id, { state: 'active', lastError: null }, this.now())
+            : null
+        if (active) {
+            this.emitBotChanged(active)
+            // The machine has just been asked to start this session: the first run waits for it, it does not start it.
+            void this.deps.queueMessage(spawned.sessionId, botKickoffMessage(bot.name, bot.purpose), buildBotKickoffMessageLocalId(bot.id))
+                .catch((error) => this.deps.log?.('[bots] first run could not be sent', { botId: bot.id, error: describe(error) }))
+        }
         return this.summary(this.requireBot(namespace, bot.id))
     }
 
@@ -558,11 +575,23 @@ export class BotService {
         if (home) this.deps.releaseReceipts(home)
     }
 
-    /** The home chat of a bot was deleted: the bot cannot run any more. */
+    /**
+     * The home chat of a bot was deleted or archived: the bot cannot run any
+     * more, and it has no home chat any more. The link goes with it. A record
+     * that still names a conversation which is gone is a row the sidebar tries
+     * to open (an error page) and gives no way to archive (2026-12-03).
+     *
+     * A bot that failed for another reason is settled the same way when its
+     * conversation goes: what is left for the owner to do is the same.
+     */
     onHomeChatGone(sessionId: string): void {
         const bot = this.store.bots.getByHomeChat(sessionId)
-        if (!bot || bot.state === 'archived' || bot.state === 'failed') return
-        const failed = this.store.bots.update(bot.id, { state: 'failed', lastError: BOT_HOME_CHAT_GONE_MESSAGE, pausedTasks: [] }, this.now())
+        if (!bot || bot.state === 'archived') return
+        const failed = this.store.bots.update(
+            bot.id,
+            { state: 'failed', lastError: BOT_HOME_CHAT_GONE_MESSAGE, pausedTasks: [], homeChatSessionId: null },
+            this.now()
+        )
         if (failed) this.emitBotChanged(failed)
     }
 

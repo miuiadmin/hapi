@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import type { AgentStateRequest } from '@hapi/protocol'
 import { buildBotItemCommentMessageLocalId, buildBotKickoffMessageLocalId, buildBotRequestNoticeMessageLocalId } from '@hapi/protocol'
 import { Store } from '../store'
-import { BOT_CREATION_STALE_MS, BotError, BotService, type BotEvent, type BotSessionView } from './botService'
+import { BOT_CREATION_STALE_MS, BOT_HOME_CHAT_GONE_MESSAGE, BotError, BotService, type BotEvent, type BotSessionView } from './botService'
 
 type FakeTask = { id: string; state: string; nextRunAt: number | null; pendingLocalId: string | null; fingerprint: string }
 
@@ -322,6 +322,41 @@ describe('BotService.create', () => {
         expect(bot.state).toBe('active')
         expect(h.store.bots.get(bot.id)?.state).toBe('active')
     })
+
+    it('a home chat removed while the machine was still opening it: the bot does not come up, and gets no first run', async () => {
+        const h = makeHarness()
+        machine(h, 'mac')
+        h.spawnResult = (input) => {
+            session(h, input.sessionId)
+            // The conversation is archived before the machine's answer arrives.
+            h.service.onHomeChatGone(input.sessionId)
+            return { sessionId: input.sessionId }
+        }
+        const bot = await h.service.create('default', { name: 'Ops', machineId: 'mac' })
+        await settle()
+        expect(h.store.bots.get(bot.id)).toMatchObject({
+            state: 'failed',
+            lastError: expect.stringContaining('home chat was deleted'),
+            homeChatSessionId: null
+        })
+        expect(h.queued).toEqual([])
+    })
+
+    it('a bot archived while its home chat was being opened is not brought back, and gets no first run', async () => {
+        const h = makeHarness()
+        machine(h, 'mac')
+        h.spawnResult = (input) => {
+            session(h, input.sessionId)
+            const creating = h.store.bots.list('default').find((bot) => bot.state === 'creating') as { id: string }
+            h.service.archive('default', creating.id)
+            return { sessionId: input.sessionId }
+        }
+        await expect(h.service.create('default', { name: 'Ops', machineId: 'mac' })).rejects.toMatchObject({ status: 404, code: 'bot_not_found' })
+        await settle()
+        expect(h.store.bots.list('default')).toEqual([])
+        expect(h.store.bots.getByHomeChat(h.homeChatIds[0][1])).toBeNull()
+        expect(h.queued).toEqual([])
+    })
 })
 
 describe('BotService.sweep', () => {
@@ -351,6 +386,34 @@ describe('BotService.sweep', () => {
         expect(h.events).toEqual([])
         h.spawnResult = (input) => { session(h, input.sessionId); return { sessionId: input.sessionId } }
         await expect(h.service.create('default', { name: 'stale', machineId: 'mac' })).resolves.toMatchObject({ state: 'active' })
+    })
+
+    it('a bot an earlier hub failed for a lost home chat, still naming it, loses the link; nothing else is touched', async () => {
+        const h = makeHarness()
+        machine(h, 'mac')
+        h.spawnResult = (input) => { session(h, input.sessionId); return { sessionId: input.sessionId } }
+        await h.service.create('default', { name: 'Kept', machineId: 'mac' })
+        machine(h, 'mac')
+        h.spawnResult = () => ({ error: 'claude not installed' })
+        await h.service.create('default', { name: 'Spawnless', machineId: 'mac' }).catch(() => undefined)
+        const byName = (name: string) => h.store.bots.list('default').find((bot) => bot.name === name) as { id: string; state: string; homeChatSessionId: string | null }
+        const kept = byName('Kept')
+        const spawnless = byName('Spawnless')
+        expect(kept.state).toBe('active')
+        // What an earlier hub wrote when the chat was archived: failed, and the chat still named.
+        h.store.bots.update(kept.id, { state: 'failed', lastError: BOT_HOME_CHAT_GONE_MESSAGE }, h.now)
+        h.events.length = 0
+
+        h.service.sweep()
+        expect(h.store.bots.get(kept.id)).toMatchObject({ state: 'failed', homeChatSessionId: null, lastError: BOT_HOME_CHAT_GONE_MESSAGE })
+        expect(h.events).toEqual([{ type: 'bots-changed', namespace: 'default', botId: kept.id }])
+        // A bot that failed for another reason keeps the conversation it names.
+        expect(h.store.bots.get(spawnless.id)?.homeChatSessionId).toBe(spawnless.homeChatSessionId)
+
+        // Said once.
+        h.events.length = 0
+        h.service.sweep()
+        expect(h.events).toEqual([])
     })
 })
 
@@ -625,11 +688,35 @@ describe('BotService.update and archive', () => {
         const bot = h.store.bots.get(id)
         expect(bot?.state).toBe('failed')
         expect(bot?.lastError).toContain('home chat was deleted')
+        // It has no home chat any more: nothing for the sidebar to open, and the row offers to archive it.
+        expect(bot?.homeChatSessionId).toBeNull()
+        expect(h.service.get('default', id)).toMatchObject({ state: 'failed', homeChatSessionId: null, homeChatActive: false })
+        expect(h.service.homeChatBot(home)).toBeNull()
         expect(h.events).toEqual([{ type: 'bots-changed', namespace: 'default', botId: id }])
         // Already settled: nothing more to say.
         h.events.length = 0
         h.service.onHomeChatGone(home)
         expect(h.events).toEqual([])
+    })
+
+    it('a bot that failed for another reason is settled the same way when its conversation goes', async () => {
+        const h = makeHarness()
+        machine(h, 'mac')
+        h.spawnResult = () => ({ error: 'claude not installed' })
+        await h.service.create('default', { name: 'Ops', machineId: 'mac' }).catch(() => undefined)
+        const [failed] = h.store.bots.list('default')
+        // The conversation may have been started after all: it is named until it goes.
+        const home = failed.homeChatSessionId as string
+        expect(home).toBe(h.homeChatIds[0][1])
+        h.events.length = 0
+
+        h.service.onHomeChatGone(home)
+        expect(h.store.bots.get(failed.id)).toMatchObject({
+            state: 'failed',
+            lastError: expect.stringContaining('home chat was deleted'),
+            homeChatSessionId: null
+        })
+        expect(h.events).toEqual([{ type: 'bots-changed', namespace: 'default', botId: failed.id }])
     })
 
     it('is scoped to the namespace', async () => {
@@ -666,8 +753,8 @@ describe('BotService.update and archive', () => {
         expect(h.store.bots.get(id)?.state).toBe('failed')
         expect(h.service.botIdForHomeChat(home)).toBeUndefined()
         expect(h.service.peerToolsDisabledFor(home, true, true)).toBe(true)
-        // The record keeps the link, for the history.
-        expect(h.service.homeChatBot(home)?.id).toBe(id)
+        // Nothing links the conversation to the bot any more.
+        expect(h.service.homeChatBot(home)).toBeNull()
 
         h.service.archive('default', id)
         expect(h.service.botIdForHomeChat(home)).toBeUndefined()

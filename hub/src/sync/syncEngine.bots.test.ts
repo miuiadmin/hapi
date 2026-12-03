@@ -721,6 +721,10 @@ describe('SyncEngine: sessions that move or disappear', () => {
         // From then on that conversation is nobody's home chat: no bot tools on its next start.
         expect(h.engine.botService.botIdForHomeChat(home)).toBeUndefined()
         expect(h.engine.botService.peerToolsDisabledFor(home, true, true)).toBe(true)
+        // What the sidebar reads: no conversation left to open for this bot.
+        expect(h.engine.botService.list('default')).toEqual([
+            expect.objectContaining({ id: botId, state: 'failed', homeChatSessionId: null, homeChatActive: false })
+        ])
         expect(h.store.sessionReceipts.listUnsettled()).toEqual([])
         // The worker finishing now posts nothing anywhere.
         workerTakes(h.store, 'worker', 'task-1', ['Too late.'])
