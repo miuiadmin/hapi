@@ -31,6 +31,7 @@ import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.chat.ToolPermission
 import app.hapi.protocol.chat.ToolState
+import app.hapi.protocol.wire.AgentStatePermissionOption
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -68,6 +69,17 @@ class PermissionCardSpecimenTest {
     private val webCodexReason = "HTTP 500 Internal Server Error: {\"success\":false,\"error\":\"连不上 Codex 的 app server\"}"
     private val webCodexLine = "加载 Codex 模型失败: $webCodexReason"
 
+    private val oneShotOptions = listOf(
+        AgentStatePermissionOption(optionId = "allow_once", name = "Allow edit", kind = "allow_once"),
+        AgentStatePermissionOption(optionId = "deny", name = "Deny", kind = "reject_once"),
+    )
+
+    private val sessionGrantOptions = listOf(
+        AgentStatePermissionOption(optionId = "allow_once", name = "Allow once", kind = "allow_once"),
+        AgentStatePermissionOption(optionId = "allow_session", name = "Allow for session", kind = "allow_always"),
+        AgentStatePermissionOption(optionId = "deny", name = "Deny", kind = "reject_once"),
+    )
+
     @Test fun cardLight() = show("perm-card", SpecimenTheme.Light, override = null)
     @Test fun cardDark() = show("perm-card", SpecimenTheme.Dark, override = null)
     @Test fun refusedLight() = show("perm-card-refused", SpecimenTheme.Light, override = PermissionRowOverride.Failed(DialogRefusal.Said(refused)))
@@ -78,6 +90,8 @@ class PermissionCardSpecimenTest {
     @Test fun answeringDark() = show("perm-card-answering", SpecimenTheme.Dark, override = PermissionRowOverride.Resolving(PermissionAction.Allow))
     @Test fun codexLight() = show("perm-card-codex", SpecimenTheme.Light, override = null, flavor = "codex", tool = "CodexBash")
     @Test fun editsLight() = show("perm-card-edits", SpecimenTheme.Light, override = null, flavor = "claude", tool = "Edit")
+    @Test fun oneShotLight() = show("perm-card-oneshot", SpecimenTheme.Light, override = null, flavor = "hermes", tool = "Approve edit: /repo/src/config.ts", options = oneShotOptions)
+    @Test fun allowAlwaysLight() = show("perm-card-allow-always", SpecimenTheme.Light, override = null, flavor = "hermes", tool = "Deploy script: ./scripts/release.sh", options = sessionGrantOptions)
     @Test fun refusedEnvelopeLight() = show("perm-card-refused-envelope", SpecimenTheme.Light, override = PermissionRowOverride.Failed(DialogRefusal.Said(envelope)))
     @Test fun refusedEnvelopeDark() = show("perm-card-refused-envelope", SpecimenTheme.Dark, override = PermissionRowOverride.Failed(DialogRefusal.Said(envelope)))
     @Test fun codexLineLight() = codexLine(SpecimenTheme.Light)
@@ -98,14 +112,27 @@ class PermissionCardSpecimenTest {
         }
     }
 
-    private fun show(name: String, theme: SpecimenTheme, override: PermissionRowOverride?, flavor: String = "claude", tool: String = "Bash") {
-        mount(theme, override, flavor, tool)
+    private fun show(
+        name: String,
+        theme: SpecimenTheme,
+        override: PermissionRowOverride?,
+        flavor: String = "claude",
+        tool: String = "Bash",
+        options: List<AgentStatePermissionOption>? = null,
+    ) {
+        mount(theme, override, flavor, tool, options)
         compose.waitForIdle()
         compose.captureSpecimen(name, theme)
     }
 
-    private fun mount(theme: SpecimenTheme, state: PermissionRowOverride?, flavor: String = "claude", tool: String = "Bash") {
-        val call = pending(tool)
+    private fun mount(
+        theme: SpecimenTheme,
+        state: PermissionRowOverride?,
+        flavor: String = "claude",
+        tool: String = "Bash",
+        options: List<AgentStatePermissionOption>? = null,
+    ) {
+        val call = pending(tool, options)
         val overrides: Map<String, PermissionRowOverride> = if (state == null) emptyMap() else mapOf("p1" to state)
         val interactions = ChatInteractions(flavor, overrides, { _, _ -> }, {})
         compose.setContent {
@@ -117,9 +144,14 @@ class PermissionCardSpecimenTest {
         }
     }
 
-    private fun pending(name: String) = previewToolCall(
+    private fun pending(name: String, options: List<AgentStatePermissionOption>? = null) = previewToolCall(
         "p1", name, ToolState.PENDING, mapOf("command" to command),
-        permission = ToolPermission(id = "p1", status = "pending", presence = setOf("id", "status")),
+        permission = ToolPermission(
+            id = "p1",
+            status = "pending",
+            options = options,
+            presence = if (options != null) setOf("id", "status", "options") else setOf("id", "status"),
+        ),
     )
 
     /** The web's box (`perm-card-shoot.cjs`, 412 wide): the card at 28, 356 wide; its words 13 in; three answers of 33.5, 6 apart, 12 under the summary. */
@@ -277,6 +309,43 @@ class PermissionCardSpecimenTest {
         val answers = compose.onAllNodesWithTag("permission-answer", useUnmergedTree = true).fetchSemanticsNodes()
         assertEquals(3, answers.size, "the three answers are all still there while one is on its wire")
         compose.onNodeWithText("允许", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `one-shot offered options hide Allow For Session and keep Allow and Deny`() {
+        mount(
+            SpecimenTheme.Light,
+            state = null,
+            flavor = "hermes",
+            tool = "Approve edit: /repo/src/config.ts",
+            options = oneShotOptions,
+        )
+        compose.waitForIdle()
+        val answers = compose.onAllNodesWithTag("permission-answer", useUnmergedTree = true).fetchSemanticsNodes().map { it.rect() }
+        assertEquals(2, answers.size, "only allow and deny — no session grant")
+        compose.onNodeWithText("允许", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("拒绝", useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithTag("permission-answer", useUnmergedTree = true).assertCountEquals(2)
+        // Two 33.5dp pills separated by 6dp: 13 + 16 + 12 + 73 + 13 = 127dp.
+        assertClose(127f.dp, tag("permission-card").height(), "two-answer card height")
+    }
+
+    @Test
+    fun `offered options with allow_always keep Allow For Session`() {
+        mount(
+            SpecimenTheme.Light,
+            state = null,
+            flavor = "hermes",
+            tool = "Deploy script: ./scripts/release.sh",
+            options = sessionGrantOptions,
+        )
+        compose.waitForIdle()
+        val answers = compose.onAllNodesWithTag("permission-answer", useUnmergedTree = true).fetchSemanticsNodes().map { it.rect() }
+        assertEquals(3, answers.size, "allow, allow for session, deny")
+        compose.onNodeWithText("允许", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("本会话允许", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("拒绝", useUnmergedTree = true).assertIsDisplayed()
+        assertClose(166.5f.dp, tag("permission-card").height(), "three-answer card height")
     }
 
     @Test

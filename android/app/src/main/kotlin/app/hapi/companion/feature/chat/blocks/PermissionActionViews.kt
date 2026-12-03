@@ -42,6 +42,7 @@ import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.companion.feature.sessions.words
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.catalog.Flavors
+import app.hapi.protocol.wire.AgentStatePermissionOption
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiTheme
@@ -75,8 +76,11 @@ import app.hapi.companion.ui.theme.hapiTokens
  *   allow-once/reject-once (one-shot, no durable grants), so the card must
  *   never offer "Allow For Session" / "Allow All Edits" (`isDshSession`);
  * - everyone else: Allow (`{}`) / Allow For Session (claude: `allowTools`)
- *   when the tool allows it / Allow All Edits (`mode: acceptEdits`) for a
- *   claude edit tool / Deny (`{}`).
+ *   when the tool allows it and the card offers a session grant
+ *   (`offersSessionGrant`: when `tool.permission.options` is non-empty, only
+ *   when it carries an `allow_always`-kind option; absent/empty keeps the
+ *   flavor fallback) / Allow All Edits (`mode: acceptEdits`) for a claude
+ *   edit tool / Deny (`{}`).
  *
  * Questions (AskUserQuestion / request_user_input) have their own form,
  * [QuestionAnswerFormView]; the tool card gives it its chrome.
@@ -131,7 +135,7 @@ fun PendingPermissionFooter(
         }
         // The answers, `mt-3 flex flex-col gap-1.5`.
         Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            PermissionAnswers(tool.name, requestId, flavor, override, onAction)
+            PermissionAnswers(tool.name, tool.permission?.options, requestId, flavor, override, onAction)
         }
     }
 }
@@ -149,12 +153,15 @@ private val HIDE_ALLOW_FOR_SESSION = EDIT_TOOLS +
     setOf("exit_plan_mode", "ExitPlanMode", "CursorCreatePlan")
 
 /**
- * UI projection of the existing flavor/tool gates, not a new permission
- * policy (iOS `PermissionActionOptions` twin). The dsh gate mirrors web's
- * `isDshSession`: DSH permissions are strictly one-shot, so no durable
- * "for session"/"all edits" grant may be offered. The explicit `!dsh` on the
- * claude-only all-edits button keeps that invariant local instead of
- * relying on the claude gate.
+ * UI projection of the existing flavor/tool/option gates, not a new permission
+ * policy (web `PermissionFooter.tsx` / iOS `PermissionActionOptions` twin).
+ * Whenever the pending request carries its own option list (`permissionOptions`,
+ * forwarded by the ACP bridge), "Allow For Session" only appears when the agent
+ * offers an `allow_always`-kind option (e.g. hermes edit-approval and
+ * model-confirm cards are allow_once + deny only); absent or empty option lists
+ * keep the flavor gate (`!dsh`, since DSH is strictly one-shot). The explicit
+ * `!dsh` on the claude-only all-edits button keeps that invariant local instead
+ * of relying on the claude gate.
  */
 internal data class PermissionActionOptions(
     val denyAction: PermissionAction,
@@ -162,12 +169,21 @@ internal data class PermissionActionOptions(
     val canAllowAllEdits: Boolean,
 ) {
     companion object {
-        fun from(flavor: String?, toolName: String): PermissionActionOptions {
+        fun from(
+            flavor: String?,
+            toolName: String,
+            permissionOptions: List<AgentStatePermissionOption>? = null,
+        ): PermissionActionOptions {
             val codex = isCodexUx(flavor, toolName)
             val dsh = flavor == "dsh"
+            val offersSessionGrant = if (!permissionOptions.isNullOrEmpty()) {
+                permissionOptions.any { it.kind == "allow_always" }
+            } else {
+                !dsh
+            }
             return PermissionActionOptions(
                 denyAction = if (codex) PermissionAction.Abort else PermissionAction.Deny,
-                canAllowForSession = !dsh && (codex || toolName !in HIDE_ALLOW_FOR_SESSION),
+                canAllowForSession = if (codex) !dsh else offersSessionGrant && toolName !in HIDE_ALLOW_FOR_SESSION,
                 canAllowAllEdits = !dsh && flavor == "claude" && toolName in EDIT_TOOLS,
             )
         }
@@ -178,12 +194,13 @@ internal data class PermissionActionOptions(
 @Composable
 private fun PermissionAnswers(
     toolName: String,
+    permissionOptions: List<AgentStatePermissionOption>?,
     requestId: String,
     flavor: String?,
     override: PermissionRowOverride?,
     onAction: (String, PermissionAction) -> Unit,
 ) {
-    val options = PermissionActionOptions.from(flavor, toolName)
+    val options = PermissionActionOptions.from(flavor, toolName, permissionOptions)
     val decision = options.denyAction == PermissionAction.Abort
     // Web: while any answer is on its wire every button is disabled, and that one shows the spinner.
     val onItsWire = (override as? PermissionRowOverride.Resolving)?.action

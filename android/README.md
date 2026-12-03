@@ -1111,7 +1111,15 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
   in the muted action colour, Deny / Abort in the error colour. Which answers
   a flavor offers is `PermissionActionOptions`: the codex family Yes / Yes
   For Session / Abort; dsh Allow / Deny; everyone else Allow / [Allow For
-  Session] / [Allow All Edits, a Claude edit tool] / Deny.
+  Session] / [Allow All Edits, a Claude edit tool] / Deny. Batch 39 carries
+  `AgentStatePermissionOption` (`options` on `AgentStateRequest` /
+  `AgentStateCompletedRequest` → `ToolPermission.options`, preserved through
+  spread merges) so `PermissionActionOptions` mirrors the web's
+  `offersSessionGrant`: whenever the pending card's own option list is
+  non-empty, "Allow For Session" appears only when the agent offers an
+  `allow_always`-kind option (e.g. Hermes one-shot edit-approval /
+  model-confirm cards hide it); absent or empty option lists keep the `!dsh`
+  flavor fallback.
   - While an answer is on its wire every pill is half opaque
     (`disabled:opacity-50`) and that one shows the web's spinner at its end
     (`HapiIcons.Spinner`, 16dp, a turn a second).

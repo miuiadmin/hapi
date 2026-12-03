@@ -30,9 +30,14 @@ fun getPermissions(agentState: AgentState?): LinkedHashMap<String, PermissionEnt
                     decision = entry.decision,
                     allowedTools = entry.allowTools,
                     answers = entry.answers,
+                    options = entry.options,
                     createdAt = entry.createdAt,
                     completedAt = entry.completedAt,
-                    presence = ToolPermission.COMPLETED_KEYS,
+                    presence = if (entry.options != null) {
+                        ToolPermission.COMPLETED_KEYS + "options"
+                    } else {
+                        ToolPermission.COMPLETED_KEYS
+                    },
                 ),
             )
         }
@@ -48,8 +53,13 @@ fun getPermissions(agentState: AgentState?): LinkedHashMap<String, PermissionEnt
                 permission = ToolPermission(
                     id = id,
                     status = "pending",
+                    options = request.options,
                     createdAt = request.createdAt,
-                    presence = ToolPermission.PENDING_KEYS,
+                    presence = if (request.options != null) {
+                        ToolPermission.PENDING_KEYS + "options"
+                    } else {
+                        ToolPermission.PENDING_KEYS
+                    },
                 ),
             )
         }

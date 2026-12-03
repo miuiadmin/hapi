@@ -387,4 +387,59 @@ class SessionDecodingTest {
             HapiJson.encodeToString(SetSessionTranslateInputRequest.serializer(), SetSessionTranslateInputRequest(false)),
         )
     }
+
+    @Test
+    fun `decodes agent-offered permission options on pending and completed requests`() {
+        val state = HapiJson.decodeFromString(
+            AgentState.serializer(),
+            """
+            {
+              "requests": {
+                "edit-approval-4": {
+                  "tool": "Approve edit: /repo/src/config.ts",
+                  "arguments": {"path": "/repo/src/config.ts"},
+                  "options": [
+                    {"optionId": "allow_once", "name": "Allow edit", "kind": "allow_once", "extraFutureField": 1},
+                    {"optionId": "deny", "kind": "reject_once"}
+                  ]
+                },
+                "legacy-req": {
+                  "tool": "Bash",
+                  "arguments": {"command": "ls"}
+                }
+              },
+              "completedRequests": {
+                "done-1": {
+                  "tool": "Deploy script",
+                  "arguments": {},
+                  "status": "approved",
+                  "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "allow_session", "name": "Allow for session", "kind": "allow_always"}
+                  ]
+                }
+              }
+            }
+            """,
+        )
+
+        val pending = assertNotNull(state.requests?.get("edit-approval-4"))
+        assertEquals(
+            listOf(
+                AgentStatePermissionOption(optionId = "allow_once", name = "Allow edit", kind = "allow_once"),
+                AgentStatePermissionOption(optionId = "deny", name = null, kind = "reject_once"),
+            ),
+            pending.options,
+        )
+        assertNull(state.requests?.get("legacy-req")?.options)
+
+        val completed = assertNotNull(state.completedRequests?.get("done-1"))
+        assertEquals(
+            listOf(
+                AgentStatePermissionOption(optionId = "allow_once", name = "Allow once", kind = "allow_once"),
+                AgentStatePermissionOption(optionId = "allow_session", name = "Allow for session", kind = "allow_always"),
+            ),
+            completed.options,
+        )
+    }
 }

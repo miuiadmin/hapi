@@ -32,6 +32,14 @@ data class AgentState(
     val codexPlanProposalId: String? = null,
 )
 
+/** One agent-side permission option (`AgentStatePermissionOptionSchema`). */
+@Serializable
+data class AgentStatePermissionOption(
+    val optionId: String,
+    val name: String? = null,
+    val kind: String? = null,
+)
+
 /** A pending tool-permission / user-input request (`AgentStateRequestSchema`). */
 @Serializable
 data class AgentStateRequest(
@@ -41,6 +49,12 @@ data class AgentStateRequest(
     val createdAt: Long? = null,
     /** Native correlation only; approve/deny uses the request map key. */
     val toolCallId: String? = null,
+    /**
+     * Agent-offered permission options (id/name/kind), forwarded by the ACP
+     * bridge so clients can gate their footers on what the agent supports
+     * (e.g. no `allow_always` kind → no "Allow for session" button).
+     */
+    val options: List<AgentStatePermissionOption>? = null,
 )
 
 /** A resolved request (`AgentStateCompletedRequestSchema`). */
@@ -59,6 +73,8 @@ data class AgentStateCompletedRequest(
     /** `'approved' | 'approved_for_session' | 'denied' | 'abort'`. */
     val decision: String? = null,
     val allowTools: List<String>? = null,
+    /** Permission options the card offered; carried through completion for resumed viewers. */
+    val options: List<AgentStatePermissionOption>? = null,
     /**
      * Answers to AskUserQuestion / request_user_input. Two wire formats:
      * flat `{question: string[]}` and nested `{question: {answers: string[]}}` —

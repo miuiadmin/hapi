@@ -386,6 +386,8 @@ data class ToolPermission(
     val decision: String? = null,
     /** Verbatim wire answers (flat or nested format). */
     val answers: JsonElement? = null,
+    /** Agent-offered permission options when the agent state entry carries them (ACP bridge). */
+    val options: List<app.hapi.protocol.wire.AgentStatePermissionOption>? = null,
     val date: Double? = null,
     val createdAt: Long? = null,
     val completedAt: Long? = null,
@@ -400,6 +402,7 @@ data class ToolPermission(
         allowedTools = if ("allowedTools" in seed.presence) seed.allowedTools else allowedTools,
         decision = if ("decision" in seed.presence) seed.decision else decision,
         answers = if ("answers" in seed.presence) seed.answers else answers,
+        options = if ("options" in seed.presence) seed.options else options,
         date = if ("date" in seed.presence) seed.date else date,
         createdAt = if ("createdAt" in seed.presence) seed.createdAt else createdAt,
         completedAt = if ("completedAt" in seed.presence) seed.completedAt else completedAt,
