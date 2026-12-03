@@ -61,6 +61,7 @@ struct SSEClientTests {
         #expect(connection.queryItems["token"] == "tok-1")
         #expect(connection.queryItems["visibility"] == "visible")
         #expect(connection.queryItems["all"] == "true")
+        #expect(connection.queryItems["hold"] == "true")
         #expect(connection.queryItems["sessionId"] == nil)
         #expect(connection.queryItems["lastEventId"] == nil)
         #expect(connection.request.value(forHTTPHeaderField: "Accept") == "text/event-stream")
@@ -189,14 +190,29 @@ struct SSEClientTests {
         await h.client.stop()
     }
 
-    @Test func hungConnectAttemptIsAbandonedAfterTimeout() async throws {
+    @Test func hungConnectAttemptIsAbandonedAfterTimeoutAndWaitsTwoSecondsWithoutClimbingLadder() async throws {
         let h = await makeHarness()
         let first = try #require(await h.transport.nextConnection())
         // Never reaches OPEN; the 10 s connect deadline abandons it.
         await advanceOnceSleeperParked(h.clock, byMs: 10_000)
-        _ = try #require(await h.transport.nextConnection())
+        #expect(await waitUntil { first.isTerminated })
         #expect(await waitUntil { h.box.states.contains(.backoff(attempt: 0)) })
-        #expect(first.isTerminated)
+
+        // Must wait at least 2 s before opening the next attempt.
+        await advanceOnceSleeperParked(h.clock, byMs: 1_999)
+        #expect(await h.transport.expectNoConnection())
+        h.clock.advance(byMs: 1)
+        let second = try #require(await h.transport.nextConnection())
+        #expect(h.clock.nowMs() == 12_000)
+
+        // A second consecutive connect timeout also waits 2 s (does not climb 1/2/4...).
+        await advanceOnceSleeperParked(h.clock, byMs: 10_000)
+        #expect(await waitUntil { second.isTerminated })
+        await advanceOnceSleeperParked(h.clock, byMs: 1_999)
+        #expect(await h.transport.expectNoConnection())
+        h.clock.advance(byMs: 1)
+        _ = try #require(await h.transport.nextConnection())
+        #expect(h.clock.nowMs() == 24_000)
         await h.client.stop()
     }
 
@@ -451,5 +467,78 @@ struct SSEClientTests {
         let connection = try #require(await transport.nextConnection())
         #expect(connection.queryItems["lastEventId"] == "018f:99:zz")
         await client.stop()
+    }
+
+    @Test func holdCanBeDisabledInConfiguration() async throws {
+        let transport = FakeTransport()
+        let clock = ManualClock()
+        let configuration = SSEClientConfiguration(
+            baseUrl: URL(string: "https://hub.test")!,
+            tokenProvider: { "tok-1" },
+            scope: .global,
+            hold: false,
+            jitterMs: { 0 }
+        )
+        let client = SSEClient(configuration: configuration, transport: transport, clock: clock)
+        let stream = await client.start()
+        _ = collect(stream)
+        let connection = try #require(await transport.nextConnection())
+        #expect(connection.queryItems["hold"] == nil)
+        await client.stop()
+    }
+
+    @Test func holdStreamClosedWhileSuspendedStaysQuietAndWakesImmediatelyWithCursor() async throws {
+        let h = await makeHarness()
+        let first = try #require(await h.transport.nextConnection())
+        #expect(first.queryItems["hold"] == "true")
+        first.open()
+        first.sendHandshake()
+        first.sendEvent(
+            "{\"type\":\"session-removed\",\"namespace\":\"ns\",\"sessionId\":\"s-1\"}",
+            id: "018f:88:aa"
+        )
+        #expect(await waitUntil { await h.client.lastEventId == "018f:88:aa" })
+
+        await h.client.suspend()
+        // Hub closes the held stream ~15 s into backgrounding.
+        h.clock.advance(byMs: 15_000)
+        first.finish()
+        #expect(await waitUntil { await h.client.state == .suspended })
+
+        // Stay suspended for 5 minutes: zero reconnects.
+        h.clock.advance(byMs: 300_000)
+        #expect(await h.transport.expectNoConnection())
+        #expect(h.transport.totalConnections() == 1)
+
+        // Foreground resume: immediate reconnect with the saved cursor and hold=true.
+        await h.client.resume()
+        let second = try #require(await h.transport.nextConnection())
+        #expect(second.queryItems["lastEventId"] == "018f:88:aa")
+        #expect(second.queryItems["hold"] == "true")
+        await h.client.stop()
+    }
+
+    @Test func networkRecoveryInterruptsBackoffSleepImmediately() async throws {
+        let offline = NetworkPathUpdate(isSatisfied: false, usedInterfaces: [], gateways: [])
+        let observer = FakePathObserver(initialPath: offline)
+        let h = await makeHarness(pathObserver: observer)
+        #expect(await waitUntil { observer.subscriberCount() >= 1 })
+
+        // Fail into a 1 s+ backoff (attempt 0 immediate, attempt 1 = 1 s, attempt 2 = 2 s).
+        let c1 = try #require(await h.transport.nextConnection())
+        c1.fail()
+        let c2 = try #require(await h.transport.nextConnection())
+        c2.fail()
+        #expect(await waitUntil { h.box.states.contains(.backoff(attempt: 1)) })
+        #expect(await waitUntil { h.clock.activeSleeperCount() >= 1 })
+
+        // Network returns while parked in backoff: must wake immediately without advancing the clock.
+        observer.emitChange(Self.wifiPath)
+        let c3 = try #require(await h.transport.nextConnection())
+        #expect(h.clock.nowMs() == 0)
+        c3.open()
+        c3.sendHandshake()
+        #expect(await waitUntil { await h.client.state == .connected })
+        await h.client.stop()
     }
 }

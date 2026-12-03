@@ -32,11 +32,11 @@ struct ReconnectPolicyTests {
             5: 16_000,
             6: 30_000, // 32 s capped at 30 s
             7: 30_000, // 64 s capped at 30 s
-            8: 128_000, // slow ceiling (300 s) active, exponential resumes
-            9: 256_000,
-            10: 300_000, // 512 s capped at the slow ceiling
-            11: 300_000,
-            25: 300_000,
+            8: 60_000, // slow ceiling (60 s) active: 128 s capped at 60 s
+            9: 60_000,
+            10: 60_000,
+            11: 60_000,
+            25: 60_000,
         ]
         for (attempt, delay) in expected {
             #expect(policy.exponentialDelayMs(forAttempt: attempt) == delay, "attempt \(attempt)")
@@ -45,8 +45,8 @@ struct ReconnectPolicyTests {
 
     @Test func hugeAttemptCountsDoNotOverflow() {
         let policy = ReconnectPolicy()
-        #expect(policy.exponentialDelayMs(forAttempt: 100) == 300_000)
-        #expect(policy.exponentialDelayMs(forAttempt: Int(Int32.max)) == 300_000)
+        #expect(policy.exponentialDelayMs(forAttempt: 100) == 60_000)
+        #expect(policy.exponentialDelayMs(forAttempt: Int(Int32.max)) == 60_000)
     }
 
     @Test func negativeAttemptTreatedAsImmediate() {
@@ -83,10 +83,12 @@ struct ReconnectPolicyTests {
         #expect(SSETimings.foregroundResumeStalenessMs == 45_000)
         #expect(SSETimings.watchdogTickMs == 10_000)
         #expect(SSETimings.connectTimeoutMs == 10_000)
+        #expect(SSETimings.connectTimeoutRetryDelayMs == 2_000)
+        #expect(SSETimings.reconnectingBannerDelayMs == 2_000)
         let policy = ReconnectPolicy()
         #expect(policy.baseDelayMs == 1_000)
         #expect(policy.maxDelayMs == 30_000)
-        #expect(policy.slowMaxDelayMs == 300_000)
+        #expect(policy.slowMaxDelayMs == 60_000)
         #expect(policy.slowAfterAttempts == 8)
         #expect(policy.jitterRangeMs == 0...500)
     }

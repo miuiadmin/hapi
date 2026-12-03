@@ -25,9 +25,27 @@ public final class VisibilityReporter {
     /// Handshake hook: remember `subscriptionId` for the pipe identified by
     /// `key` (e.g. `"global"`, `"session:<id>"`). Nil ids (older hubs) are
     /// ignored.
+    ///
+    /// If the app is already in the background when the handshake lands (the
+    /// connection's URL said `visibility=visible`), `hidden` is reported at
+    /// once: a `hold=true` connection only starts its hidden countdown on a
+    /// `hidden` report, so without this it would be kept open indefinitely.
     public func onHandshake(key: String, subscriptionId: String?) {
         guard let subscriptionId else { return }
         subscriptionIds[key] = subscriptionId
+        guard !foreground else { return }
+        let post = setVisibility
+        Task { [weak self] in
+            do {
+                try await post(subscriptionId, .hidden)
+            } catch let error as APIError where error.status == 404 {
+                if let self, self.subscriptionIds[key] == subscriptionId {
+                    self.subscriptionIds.removeValue(forKey: key)
+                }
+            } catch {
+                // Transient/offline — the next flip or reconnect re-syncs.
+            }
+        }
     }
 
     /// Lifecycle input: report the flip to every tracked live subscription.

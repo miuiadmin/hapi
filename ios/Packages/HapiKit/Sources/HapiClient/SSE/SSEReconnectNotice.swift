@@ -1,7 +1,8 @@
 import Observation
 
 /// Keeps a reconnect notice stable across transport retry phases. Like the
-/// web's useReconnectingState, short outages get a four-second grace period;
+/// web's useReconnectingState, short outages get a two-second grace period
+/// counted only while the app is in the foreground (`.suspended` clears it);
 /// only a hub handshake (or lifecycle shutdown) clears an ongoing outage.
 @MainActor @Observable
 public final class SSEReconnectNotice {
@@ -24,7 +25,7 @@ public final class SSEReconnectNotice {
         switch state {
         case .backoff:
             guard pendingTask == nil, !isVisible else { return }
-            let deadline = clock.nowMs() + 4_000
+            let deadline = clock.nowMs() + SSETimings.reconnectingBannerDelayMs
             let clock = clock
             pendingTask = Task { [weak self] in
                 do {

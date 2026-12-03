@@ -29,6 +29,16 @@ public struct SSEClientConfiguration: Sendable {
     /// else reads as hidden hub-side). Later changes go through
     /// `POST /api/visibility` with the handshake's `subscriptionId`.
     public var visibility: String
+    /// Ask the hub to end this connection once the app has been hidden for
+    /// about ten seconds (`sse.md` "Hold while hidden"), instead of keeping
+    /// on writing to a page nobody is looking at: whatever the hub writes to
+    /// a suspended app waits in the socket, and the app's first request on
+    /// waking queues behind it. The client must report visibility on every
+    /// change (`VisibilityReporter`) and must not reconnect while suspended —
+    /// `suspend()` already defers retries, so the end of a held stream simply
+    /// parks the loop until `resume()`. Off by default in the contract; the
+    /// web reference client sets it, and so does this client.
+    public var hold: Bool
     /// When true, sends `Accept-Encoding: identity` so the hub skips gzip.
     ///
     /// TODO(gzip): sse.md requires verifying on-device that URLSession
@@ -47,6 +57,7 @@ public struct SSEClientConfiguration: Sendable {
         tokenProvider: @escaping @Sendable () async -> String?,
         scope: SSEScope,
         visibility: String = "visible",
+        hold: Bool = true,
         acceptEncodingIdentity: Bool = false,
         reconnectPolicy: ReconnectPolicy = ReconnectPolicy(),
         jitterMs: (@Sendable () -> Int)? = nil
@@ -55,6 +66,7 @@ public struct SSEClientConfiguration: Sendable {
         self.tokenProvider = tokenProvider
         self.scope = scope
         self.visibility = visibility
+        self.hold = hold
         self.acceptEncodingIdentity = acceptEncodingIdentity
         self.reconnectPolicy = reconnectPolicy
         let range = reconnectPolicy.jitterRangeMs
@@ -113,11 +125,16 @@ public enum SSEClientEvent: Equatable, Sendable {
 ///   to the consumer's buffer — consumers needing durable handling must
 ///   drain promptly and treat redelivery as idempotent.)
 /// - Watchdog: 10 s ticks; connect attempts that have not opened within
-///   10 s are abandoned; 90 s without any bytes tears the connection down.
+///   10 s are abandoned and wait at least 2 s before the next try (not on
+///   the backoff ladder); 90 s without any bytes tears the connection down.
 ///   Checks are skipped while suspended.
-/// - Backoff per `ReconnectPolicy`; the attempt counter resets on every
-///   successful open, so the first retry after a healthy connection is
-///   immediate.
+/// - Backoff per `ReconnectPolicy` (30 s cap, 60 s after 8 attempts); the
+///   attempt counter resets on every successful open, so the first retry
+///   after a healthy connection is immediate. When the network path returns
+///   while a retry is waiting on the ladder, the retry runs at once.
+/// - Connects with `hold=true`: the hub ends the connection once the app has
+///   reported `hidden` for ~10 s. `suspend()` defers retries, so that end
+///   parks the loop; `resume()` reconnects at once with the cursor.
 /// - `suspend()`/`resume(staleThresholdCheck:)` for app lifecycle: retries
 ///   are deferred while suspended; on resume a surviving connection that
 ///   has been silent ≥ 45 s is torn down and rebuilt immediately.
@@ -130,6 +147,7 @@ public enum SSEClientEvent: Equatable, Sendable {
 public actor SSEClient {
     private enum AttemptExit: Equatable, Sendable {
         case unauthorized
+        case connectTimeout
         case failed
         case stopped
     }
@@ -162,6 +180,7 @@ public actor SSEClient {
     private var suspended = false
     private var connectAttempt = 0
     private var authRetryUsed = false
+    private var timedOutConnecting = false
 
     // Per-attempt bookkeeping, read by the watchdog and lifecycle checks.
     // Internal (not private) so @testable tests can synchronize on them.
@@ -301,6 +320,15 @@ public actor SSEClient {
                 continue
             }
             if suspended { continue } // parks at loop top; retry deferred
+            if exit == .connectTimeout {
+                // A hung connect attempt is not put on the backoff ladder (a
+                // slow-to-accept hub or wedged pooled socket is not a down
+                // hub), and waits at least 2 s before trying again so a
+                // blackholed line is not knocked on continuously.
+                connectAttempt = 0
+                await scheduleBackoff(minDelayMs: SSETimings.connectTimeoutRetryDelayMs)
+                continue
+            }
             await scheduleBackoff()
         }
         setState(.idle)
@@ -328,12 +356,12 @@ public actor SSEClient {
         }
     }
 
-    private func scheduleBackoff() async {
+    private func scheduleBackoff(minDelayMs: Int = 0) async {
         let attempt = connectAttempt
         connectAttempt += 1
         setState(.backoff(attempt: attempt))
-        let delay = configuration.reconnectPolicy.exponentialDelayMs(forAttempt: attempt)
-            + max(0, configuration.jitterMs())
+        let exponential = configuration.reconnectPolicy.exponentialDelayMs(forAttempt: attempt)
+        let delay = max(exponential, minDelayMs) + max(0, configuration.jitterMs())
         await backoffSleep(ms: delay)
     }
 
@@ -353,6 +381,7 @@ public actor SSEClient {
         lastActivityAtMs = connectStartedAtMs
         transportOpen = false
         handshakeSeen = false
+        timedOutConnecting = false
         let attemptTask = Task { await self.readAttempt(request: request) }
         currentAttemptTask = attemptTask
         let watchdogTask = Task { await self.runWatchdog(killing: attemptTask) }
@@ -361,6 +390,9 @@ public actor SSEClient {
         currentAttemptTask = nil
         transportOpen = false
         handshakeSeen = false
+        if exit == .failed, timedOutConnecting, !stopped {
+            return .connectTimeout
+        }
         return exit
     }
 
@@ -456,6 +488,7 @@ public actor SSEClient {
                 // Likely hung on a dead pooled socket; abandon the attempt
                 // and retry on a fresh connection.
                 if now - connectStartedAtMs >= SSETimings.connectTimeoutMs {
+                    timedOutConnecting = true
                     attemptTask.cancel()
                     return
                 }
@@ -474,10 +507,15 @@ public actor SSEClient {
             if Task.isCancelled { return }
             let routeChanged = previous.map { path.requiresReconnect(from: $0) } ?? false
             previous = path
-            // Only a changed route can invalidate the socket. Repeated or
-            // metadata-only notifications leave a healthy stream alone.
-            if routeChanged, !stopped, !suspended, transportOpen {
+            guard routeChanged, !stopped, !suspended else { continue }
+            // A changed route invalidates a live socket; when the network comes
+            // back while waiting on the backoff ladder, wake the retry at once
+            // instead of waiting out the rest of the ladder (sse.md "Network back").
+            // An attempt still connecting is left to succeed or fail on its own.
+            if transportOpen {
                 currentAttemptTask?.cancel()
+            } else if path.isSatisfied {
+                sleepTask?.cancel()
             }
         }
     }
@@ -490,7 +528,7 @@ public actor SSEClient {
         }
         components.path = "/api/events"
         // Query-param auth, exactly like the web reference (buildEventsUrl):
-        // token, visibility, all|sessionId, lastEventId.
+        // token, visibility, all|sessionId, lastEventId, hold.
         var items = [
             URLQueryItem(name: "token", value: token),
             URLQueryItem(name: "visibility", value: configuration.visibility),
@@ -503,6 +541,9 @@ public actor SSEClient {
         }
         if let lastEventId, !lastEventId.isEmpty {
             items.append(URLQueryItem(name: "lastEventId", value: lastEventId))
+        }
+        if configuration.hold {
+            items.append(URLQueryItem(name: "hold", value: "true"))
         }
         components.queryItems = items
         guard let url = components.url else { return nil }

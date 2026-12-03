@@ -18,6 +18,15 @@ public enum SSETimings {
     /// An attempt that has not reached OPEN within 10 s is likely hung on a
     /// dead pooled socket — abandon it and retry on a fresh connection.
     public static let connectTimeoutMs = 10_000
+    /// Minimum wait before the attempt that follows a connect timeout. A hub
+    /// slow to accept is not put on the backoff ladder, and is not retried at
+    /// once either: a line that swallows every connection would otherwise be
+    /// knocked on ten times a minute.
+    public static let connectTimeoutRetryDelayMs = 2_000
+    /// Grace before the reconnecting banner shows after a drop, counted only
+    /// while the app is in the foreground, so a held connection the hub ended
+    /// while backgrounded shows no banner on wake.
+    public static let reconnectingBannerDelayMs = 2_000
 }
 
 /// Pure backoff schedule for SSE reconnects.
@@ -27,9 +36,9 @@ public enum SSETimings {
 /// - attempt 0 → 0 ms (the first retry is immediate; backoff is for
 ///   *repeated* failures, not the initial recovery),
 /// - attempt n ≥ 1 → `min(cap, base × 2^(n-1))`,
-/// - cap is 30 s, widening to 300 s once `n ≥ 8` (a hub that stays
-///   unreachable is usually down for hours, and every retry through a relay
-///   costs a TLS handshake),
+/// - cap is 30 s, widening to 60 s once `n ≥ 8` (no single wait is longer
+///   than a minute, so a line that returns without the OS reporting it is
+///   picked up within one),
 /// - plus uniform jitter of 0–500 ms on every delay, immediate ones included.
 ///
 /// Jitter is injectable: the generic `delayMs(forAttempt:using:)` draws from
@@ -46,7 +55,7 @@ public struct ReconnectPolicy: Equatable, Sendable {
     public init(
         baseDelayMs: Int = 1_000,
         maxDelayMs: Int = 30_000,
-        slowMaxDelayMs: Int = 300_000,
+        slowMaxDelayMs: Int = 60_000,
         slowAfterAttempts: Int = 8,
         jitterRangeMs: ClosedRange<Int> = 0...500
     ) {
