@@ -29,6 +29,7 @@ import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.feature.sessions.apiErrorMessage
 import app.hapi.companion.feature.sessions.CursorReopenGate
 import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.companion.feature.sessions.dialogRefusal
@@ -120,6 +121,8 @@ import app.hapi.protocol.wire.objOrNull
 import app.hapi.protocol.wire.stringOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import app.hapi.companion.feature.chat.attachments.ComposerAttachmentUi
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -950,9 +953,23 @@ class ChatViewModel(
      * pipeline's `inflight`): what ✎ and ✕ can still stop — on the wire, or
      * typed behind another send and waiting here.
      */
-    private class SendAttempt(val localId: String, val request: SendMessageRequest, val createdAt: Long, val repeated: Boolean) {
+    private class SendAttempt(
+        val localId: String,
+        val request: SendMessageRequest,
+        val createdAt: Long,
+        val repeated: Boolean,
+        /** The session was live when it left the composer (web `input.live`). */
+        val live: Boolean = false,
+        /** [composerTouches] when it left: a composer touched since is not the one it left (web `sendRestoreGuardRef`). */
+        val composerTouch: Int = 0,
+        /** The schedule's revision when it left: a pick made or cleared since is the user's (web `userScheduleGeneration`). */
+        val scheduleRevision: Long = 0,
+    ) {
         /** The user stopped it: it is not to go out, and what comes back of it is not its row's business. */
         @Volatile var stopped = false
+
+        /** The watchdog gave it up (web `watchdogFired`): its row has said "Not sent" a while, so its text does not go back to the composer. */
+        @Volatile var gaveUp = false
 
         /** Its request, while it is out; what ✕ and ✎ abort. */
         @Volatile var call: Deferred<Boolean>? = null
@@ -980,7 +997,10 @@ class ChatViewModel(
          * or a row the user took away, is left alone.
          */
         suspend fun sayItIsNotSent(store: MessageWindowStore) = answering.withLock {
-            if (!answered && !stopped) store.updateStatus(localId, MessageStatus.Failed)
+            if (!answered && !stopped) {
+                gaveUp = true
+                store.updateStatus(localId, MessageStatus.Failed)
+            }
         }
     }
 
@@ -1107,6 +1127,14 @@ class ChatViewModel(
      * and renders `attachments.items`; [sendMessage] consumes the Ready set.
      */
     val attachments = ComposerAttachments(api = api, sessionId = sessionId, scope = scope)
+
+    /**
+     * Moved whenever the user touched the composer: typed, or changed its files
+     * (web `userEditGeneration` / `userAttachmentGeneration`, which a send's
+     * restore is measured against). What the app does itself — the clear of a
+     * send, the text ✎ puts back — is no touch.
+     */
+    private val composerTouches = AtomicInteger(0)
     private val queuedOpPending = MutableStateFlow(false)
     private val permissionOverrides = MutableStateFlow<Map<String, PermissionRowOverride>>(emptyMap())
     private val configOpPending = MutableStateFlow(false)
@@ -1392,6 +1420,14 @@ class ChatViewModel(
     init {
         scope.launch { parkWhatTheAgentLeaves() }
         scope.launch { askForTheCodexModelsWhenTheSessionMayListThem() }
+        // A file added, taken away or moved is a touch of the composer.
+        scope.launch {
+            var first = true
+            attachments.items.map { it.map(ComposerAttachmentUi::id) }.distinctUntilChanged().collect {
+                if (!first) composerTouches.incrementAndGet()
+                first = false
+            }
+        }
     }
 
     /**
@@ -2069,6 +2105,8 @@ class ChatViewModel(
      */
     fun onComposerChange(text: String, selectionStart: Int, selectionEnd: Int) {
         if (importingShare.value) return
+        // Typed: a caret that only moved, or the same text once more, is not (web `recordUserEdit`).
+        if (text != composerDraft.value.text) composerTouches.incrementAndGet()
         // Fetch the RPC command list on the transition INTO slash mode (the
         // web refetches when the menu opens) — not on every keystroke, so a
         // wedged CLI cannot be hammered while the user types a command.
@@ -2511,6 +2549,10 @@ class ChatViewModel(
             ),
             createdAt = now(),
             repeated = false,
+            live = currentSessionState().active,
+            // After the send's own clear of the pick above: what moves them from here is the user's.
+            composerTouch = composerTouches.get(),
+            scheduleRevision = pendingScheduleRevision.get(),
         )
         leaving += 1
         scope.launch {
@@ -2589,6 +2631,9 @@ class ChatViewModel(
                     ),
                     createdAt = now(),
                     repeated = true,
+                    live = currentSessionState().active,
+                    composerTouch = composerTouches.get(),
+                    scheduleRevision = pendingScheduleRevision.get(),
                 ),
             )
         }
@@ -2609,25 +2654,26 @@ class ChatViewModel(
     val sendResumeFailures: StateFlow<Map<String, ResumeFailure>> = sendResumeFailuresState.asStateFlow()
 
     /**
-     * The line over the composer about a send it could not make (web
-     * `ComposerSendError`, `data-testid="composer-send-error"`): null when the
-     * last send went or none was made. `words` is what it says — the page's
-     * sentence of the send's [ResumeFailure], else the error's own message
-     * (web `classifySendError`) — and [ComposerSendError.reopen] is offered
-     * while what kept the message was the hub's `session_inactive` refusal
-     * and the session can come back (web: the line's action).
+     * The line over the composer about a send that went back to it (web
+     * `ComposerSendError`, `data-testid="composer-send-error"`): null when no
+     * send is back in the composer — the last one went, none was made, or the
+     * failed one stays in the thread as a row, which says it itself. `words` is
+     * what it says — the page's sentence of the send's [ResumeFailure], else
+     * what the error said (web `classifySendError`) — and
+     * [ComposerSendError.reopen] is offered while the hub refused the send
+     * itself as `session_inactive` and the session can come back (web: the
+     * line's action).
      */
     val composerSendError: StateFlow<ComposerSendError?> = composerSendErrorState.asStateFlow()
 
-    /** Marks the row failed, and keeps why for its row to say (web `keepSendFailure`). */
+    /**
+     * Marks the row failed, and keeps why for its row to say (web `keepSendFailure`):
+     * what the hub said, in its own words, without the envelope (`apiErrorMessage`);
+     * a line failure in the line's own words.
+     */
     private suspend fun failSend(store: MessageWindowStore, localId: String, error: Exception?) {
-        val reason = error?.message?.takeIf { it.isNotBlank() }
+        val reason = error?.let { apiErrorMessage(it, it.message.orEmpty()) }?.takeIf { it.isNotBlank() }
         sendFailuresState.value = if (reason != null) sendFailuresState.value + (localId to reason) else sendFailuresState.value - localId
-        // And the composer's line over it (web `onError` → `classifySendError`): the error's own message, else
-        // the page's fallback — unless this send's resume is what did not happen, whose words are its own ([sayResumeFailed]).
-        if (localId !in sendResumeFailuresState.value) {
-            composerSendErrorState.value = ComposerSendError(SendErrorWords.Own(reason), reopen = false)
-        }
         store.updateStatus(localId, MessageStatus.Failed)
     }
 
@@ -2638,19 +2684,57 @@ class ChatViewModel(
 
     /**
      * A resume that was to precede a send did not happen (web `resolveSessionId`'s
-     * catch): the toast says what kept it from happening, and the send's row says
-     * the page's sentence for it — not the line's message (web: the composer's error
-     * line reads `words.message`). A send that resumes under its own power again
-     * clears both (web `onSuccess` clears the send error).
+     * catch): the toast says what kept it from happening, and the send's row, if it
+     * stays one, says the page's sentence for it — not the line's message.
      */
     private fun sayResumeFailed(failure: ResumeFailure, localId: String) {
         notice(ChatNotice.ResumeFailed(failure))
         sendResumeFailuresState.value = sendResumeFailuresState.value + (localId to failure)
-        composerSendErrorState.value = ComposerSendError(
-            words = SendErrorWords.Resume(failure),
-            reopen = false,
-        )
     }
+
+    /**
+     * Web `onError`'s composer-restore path (`useSendMessage.ts`; the restore in
+     * `HappyComposer.tsx`). A send that left this composer for a session that was
+     * not live, or that the hub just refused as `session_inactive`, and failed,
+     * goes back to the composer when the composer is still the one it left: its row
+     * leaves the thread, its text and its schedule are put back, and the line over
+     * the composer says what kept the message ([words], with Reopen when [reopen]).
+     * Nothing is asked of the hub for the row (as on the web).
+     *
+     * False, and the send stays where it is as a failed row with nothing over the
+     * composer, where the web keeps one: a retry, which left no composer; one the
+     * user stopped meanwhile, whose row is already gone; a send
+     * the watchdog had given up on, whose row has said "Not sent" a while; one
+     * with files, whose preview lives on the row; one to a session that was live
+     * (the composer was free meanwhile and may hold the next message) — unless
+     * the hub refused it as `session_inactive` and nothing was typed behind it;
+     * a screen that is gone for good (there is no composer to hand it back to,
+     * and no draft would be saved: on the web the outbox keeps it until a page
+     * brings it back as its row); and one whose composer was touched since or
+     * holds something: a draft, a file or a pick there is the user's (web
+     * `keepFailedSend`, and its line goes: `onClearSendError`).
+     */
+    private suspend fun handBackToTheComposer(
+        store: MessageWindowStore,
+        next: SendAttempt,
+        words: SendErrorWords,
+        reopen: Boolean,
+        refusedInactive: Boolean,
+        leaving: Boolean = false,
+    ): Boolean {
+        if (leaving || !scope.isActive || next.stopped || next.repeated || next.gaveUp || !next.request.attachments.isNullOrEmpty()) return false
+        if (next.live && !(refusedInactive && synchronized(typedBehind) { typedBehind.isEmpty() })) return false
+        if (next.composerTouch != composerTouches.get() || next.scheduleRevision != pendingScheduleRevision.get() || !composerIsEmpty()) return false
+        store.removeMessage(next.localId)
+        forgetSendFailure(next.localId)
+        setComposerText(next.request.text)
+        next.request.scheduledAt?.let { setPendingSchedule(PendingSchedule.Absolute(it)) }
+        composerSendErrorState.value = ComposerSendError(words = words, reopen = reopen)
+        return true
+    }
+
+    /** What the line over the composer says of a failure that is no resume's (web `classifySendError`): what the error said, else the page's fallback. */
+    private fun ownWords(error: Exception?): SendErrorWords = SendErrorWords.Own(error?.let { apiErrorMessage(it, "") })
 
     /**
      * The request failed. False once its row says so — "Not sent" with why.
@@ -2892,7 +2976,15 @@ class ChatViewModel(
         } catch (error: Exception) {
             if (next.stopped) next.answer { false }
             else if (error.isSessionInactive() && !leaving) resumeAndRetry(store, next)
-            else next.answer { failedSend(store, localId, error) }
+            else next.answer {
+                // True: the hub had it after all, and it is no failure. False: its row says "Not sent" with
+                // why — and, to a session that was not live, the text goes back to the composer as the web's does.
+                val hadItAfterAll = failedSend(store, localId, error)
+                if (!hadItAfterAll) {
+                    handBackToTheComposer(store, next, words = ownWords(error), reopen = false, refusedInactive = false, leaving = leaving)
+                }
+                hadItAfterAll
+            }
         }
     }
 
@@ -3008,13 +3100,16 @@ class ChatViewModel(
             )
         ) {
             if (!stoppedNow()) next.answer { failSend(store, localId, null) }
-            // Web `resolveSessionId` throws its own `session_inactive` here, before any request: the line
-            // says so with its Reopen, and nothing is asked of the hub — so there is no toast (web: the
-            // refusal is not a resume that failed; `useSendMessage`'s catch reports it to the composer only).
+            // Web `resolveSessionId` throws its own `session_inactive` here, before any request: the composer
+            // says so — the text comes back with the page's sentence and no Reopen (the session cannot come
+            // back, as this check just said) — and nothing is asked of the hub, so there is no toast (web:
+            // `useSendMessage`'s catch reports it to the composer only).
             sendResumeFailuresState.value = sendResumeFailuresState.value + (localId to ResumeFailure.SessionInactive)
-            composerSendErrorState.value = ComposerSendError(
+            handBackToTheComposer(
+                store, next,
                 words = SendErrorWords.Resume(ResumeFailure.SessionInactive),
-                reopen = true,
+                reopen = false,
+                refusedInactive = true,
             )
             return false
         }
@@ -3027,7 +3122,19 @@ class ChatViewModel(
             if (!stoppedNow()) next.answer { failSend(store, localId, error) }
             // The persistent reopen card (web: the inline error's action; the toast says the rest).
             sendReopenFailure.value = true
-            sayResumeFailed(resumeFailure(error), localId)
+            val failure = resumeFailure(error)
+            sayResumeFailed(failure, localId)
+            // The web's two cases, by whether the session was live when the send left the composer: it was
+            // not, and this resume is what did not happen — the line says so, with no action; it was, and
+            // the hub refused the send itself as `session_inactive` — the line says that, with Reopen while
+            // the session can come back (web `chat.sendError.sessionInactive` + `canOfferInactiveReopen`).
+            val wasLive = next.live
+            handBackToTheComposer(
+                store, next,
+                words = SendErrorWords.Resume(if (wasLive) ResumeFailure.SessionInactive else failure),
+                reopen = wasLive,
+                refusedInactive = true,
+            )
             return false
         }
 
@@ -3208,6 +3315,8 @@ class ChatViewModel(
                 // derive() anyway; an explicit clear keeps stale flags from
                 // resurfacing the card if the session later goes inactive again.
                 sendReopenFailure.value = false
+                // The composer's line went with its Reopen (web: the send error is cleared once the reopen lands).
+                composerSendErrorState.value = null
                 if (response.sessionId != sessionId) {
                     messageWindows.seed(sessionId, response.sessionId)
                     carryComposerDraftsTo(response.sessionId)

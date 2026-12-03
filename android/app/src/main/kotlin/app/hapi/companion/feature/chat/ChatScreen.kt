@@ -592,15 +592,21 @@ internal fun ChatScreen(
                         // kept the message in the page's words, and its Reopen while the hub refused the
                         // send as `session_inactive` and the session can come back.
                         val sendError = viewModel.composerSendError.collectAsState().value
-                        if (sendError != null && !state.isInitialLoading && !state.loadFailed) {
-                            val canReopen = state.header.active || state.inactiveCanResume
-                            ComposerSendErrorLine(
-                                error = sendError,
-                                reopenPending = reopenCard.reopenPending,
-                                onReopen = { viewModel.reopenSession(fromSendFailure = true) }
-                                    .takeIf { sendError.reopen && canReopen && !reopenCard.reopenPending },
-                            )
-                        }
+                        // Where the web draws it: under the status line and 8 above the card (web `composer-send-error`).
+                        // Reopen is the ViewModel's to offer (web: the line's action for a send the hub refused as
+                        // `session_inactive`, while the session can come back); it turns while the reopen is on its way.
+                        val sendErrorLine: (@Composable () -> Unit)? = sendError
+                            ?.takeIf { !state.isInitialLoading && !state.loadFailed }
+                            ?.let { line ->
+                                {
+                                    ComposerSendErrorLine(
+                                        error = line,
+                                        reopenPending = reopenCard.reopenPending,
+                                        onReopen = { viewModel.reopenSession(fromSendFailure = true) }
+                                            .takeIf { line.reopen && !reopenCard.reopenPending },
+                                    )
+                                }
+                            }
                         // The line above the composer carries the context meter,
                         // the effort and the permission mode (web `StatusBar`); the
                         // first and the last open the config sheet, which hosts
@@ -630,6 +636,7 @@ internal fun ChatScreen(
                             ),
                             onContextClick = { configSheetOpen = true },
                             onPermissionClick = { configSheetOpen = true },
+                            aboveCard = sendErrorLine,
                             // The toolbar's gear opens the same sheet (web `composer.settings`).
                             onOpenSettings = { configSheetOpen = true },
                             onTextChange = viewModel::onComposerChange,

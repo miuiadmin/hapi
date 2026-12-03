@@ -999,18 +999,16 @@ class ChatViewModelInteractionTest {
         harness.viewModel.setComposerText("wake up")
         harness.viewModel.sendMessage()
 
-        harness.window().state.first { state ->
-            state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed }
-        }
         val card = harness.viewModel.reopenCard.first { it.visible }
         assertFalse(card.reopenPending)
         // The resume threw a plain error: as any refusal the page does not know, "Resume failed" + the error's own message
         // (web `resumeFailure`'s last branch), and the line says the page's sentence for it — with no action: a resume that
-        // failed is not the hub's `session_inactive` refusal of the send.
-        val line = assertNotNull(harness.viewModel.composerSendError.value)
+        // failed is not the hub's `session_inactive` refusal of the send. The send went back to the composer (web `onError`'s
+        // composer-restore path): no row is left in the thread, and nothing is left to say on one.
+        val line = harness.viewModel.composerSendError.first { it != null }!!
         assertEquals(SendErrorWords.Resume(ResumeFailure.Refused("resume not scripted")), line.words)
         assertFalse(line.reopen)
-        assertEquals(ResumeFailure.Refused("resume not scripted"), harness.viewModel.sendResumeFailures.value["local-1"])
+        assertTrue(backInTheComposer(harness, "wake up"))
     }
 
     @Test
@@ -1039,14 +1037,277 @@ class ChatViewModelInteractionTest {
             harness.viewModel.setComposerText("wake up")
             harness.viewModel.sendMessage()
             collector.join()
-            harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+            val line = assertNotNull(harness.viewModel.composerSendError.first { it != null }, name)
 
             assertEquals(ChatNotice.ResumeFailed(expected), notice, name)
-            assertEquals(expected, harness.viewModel.sendResumeFailures.value["local-1"], name)
-            val line = assertNotNull(harness.viewModel.composerSendError.value, name)
+            // Said over the composer, whose text is back; no row is left to say it on (web: the composer-restore path).
             assertEquals(SendErrorWords.Resume(expected), line.words, name)
             assertFalse(line.reopen, "$name: no action on a resume that failed")
+            assertTrue(backInTheComposer(harness, "wake up"), name)
         }
+    }
+
+    // ---------------------------------------- a failed send: back to the composer, or a row in the thread --
+    // The web's `useSendMessage.ts` `onError`: which sends go back to the composer and which stay as failed rows.
+
+    /** The send left the thread and its text is in the composer (web `removeOptimisticMessage` + `setText`). */
+    private suspend fun TestScope.backInTheComposer(harness: InteractionHarness, text: String): Boolean {
+        harness.viewModel.composer.first { it.text == text }
+        return rowsOf(harness).none { it.localId == "local-1" }
+    }
+
+    /** Nothing over the composer, the composer empty, and the send still in the thread as a failed row. */
+    private suspend fun TestScope.staysAFailedRow(harness: InteractionHarness, text: String = "wake up") {
+        testScheduler.advanceUntilIdle()
+        assertEquals(null, harness.viewModel.composerSendError.value, "nothing over the composer: the row says it")
+        harness.viewModel.composer.first { it.text.isEmpty() }
+        assertEquals(MessageStatus.Failed, rowsOf(harness).first { it.localId == "local-1" }.status)
+    }
+
+    @Test
+    fun `a send to a stopped session that the hub refused goes back to the composer with what the hub said`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.api.sendFailures += ApiError(500, code = "agent_busy", body = """{"error":"The agent is not taking messages","code":"agent_busy"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        val heard = noticesOf(harness)
+
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+
+        // The text goes back, no row stays, and the line says what the error said — the hub's own sentence.
+        val line = harness.viewModel.composerSendError.first { it != null }!!
+        assertEquals(SendErrorWords.Own("The agent is not taking messages"), line.words)
+        assertFalse(line.reopen)
+        assertTrue(backInTheComposer(harness, "wake up"))
+        settle()
+        assertTrue(heard.isEmpty(), "nothing is said by a toast: $heard")
+        assertTrue(harness.api.resumeCalls.value.isEmpty(), "no resume was tried: the refusal was no `session_inactive`")
+    }
+
+    @Test
+    fun `a line failure is said in the line's own words, and one that says nothing in the page's`() = runTest {
+        // (What a blank one makes of the page's fallback sentence is said where the words are: `ComposerSendErrorSpecimenTest`.)
+        for ((error, said) in listOf(
+            java.io.IOException("connection reset") to "connection reset",
+            java.io.IOException(" ") to "",
+        )) {
+            val harness = InteractionHarness(this, detail(active = false))
+            harness.api.sendFailures += error
+            harness.viewModel.start()
+            harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+            harness.viewModel.setComposerText("wake up")
+            harness.viewModel.sendMessage()
+
+            val line = harness.viewModel.composerSendError.first { it != null }!!
+            assertEquals(SendErrorWords.Own(said), line.words, "$error")
+            assertTrue(backInTheComposer(harness, "wake up"))
+        }
+    }
+
+    @Test
+    fun `a scheduled send that goes back brings its schedule with it`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.api.sendFailures += ApiError(500, body = """{"error":"Not now"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setPendingSchedule(PendingSchedule.Absolute(1_000_000))
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+
+        harness.viewModel.composerSendError.first { it != null }
+        assertTrue(backInTheComposer(harness, "wake up"))
+        assertEquals(PendingSchedule.Absolute(1_000_000), harness.viewModel.pendingSchedule.value)
+    }
+
+    @Test
+    fun `a composer touched since the send keeps its text out - the send stays a failed row, and nothing is said over the composer`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeResult = ResumeSessionResponse(sessionId = IX_SESSION)
+        harness.api.resumeGate = CompletableDeferred()
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+        harness.api.resumeCalls.first { it.isNotEmpty() }
+        settle()
+
+        // Typed behind the send meanwhile — and taken out again: still a touch (web `recordUserEdit`).
+        harness.viewModel.onComposerChange("m", 1, 1)
+        harness.viewModel.onComposerChange("", 0, 0)
+        harness.api.sendFailures += ApiError(500, body = """{"error":"Not now"}""")
+        harness.api.resumeGate!!.complete(Unit)
+        settle()
+
+        // The resumed session takes the request, which fails in its turn.
+        harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+        staysAFailedRow(harness)
+    }
+
+    @Test
+    fun `a send with files stays a failed row - its preview lives on the row`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeFailure = ApiError(503, code = "no_machine_online", body = """{"error":"No machine online","code":"no_machine_online"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.attachments.add(preparedShot())
+        harness.awaitAttachmentsReady()
+        harness.viewModel.setComposerText("see the screenshot")
+        harness.viewModel.sendMessage()
+
+        harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+        staysAFailedRow(harness, "see the screenshot")
+        // The row says the page's sentence for what kept it.
+        assertEquals(ResumeFailure.NoMachine, harness.viewModel.sendResumeFailures.value["local-1"])
+    }
+
+    @Test
+    fun `a send to a live session that fails stays a failed row with nothing over the composer`() = runTest {
+        val harness = InteractionHarness(this, detail(active = true))
+        harness.api.sendFailures += ApiError(500, body = """{"error":"The agent is not taking messages"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+
+        // The composer was free while the request was out — it may hold the next message — so nothing is put back (web).
+        harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+        staysAFailedRow(harness)
+        // What the row says after "Not sent" is what the hub said, in its own words (web `apiErrorMessage`).
+        assertEquals("The agent is not taking messages", harness.viewModel.sendFailures.value["local-1"])
+    }
+
+    @Test
+    fun `a send the hub refuses as session_inactive on a live session goes back to the composer with Reopen`() = runTest {
+        val harness = InteractionHarness(this, detail(active = true))
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeFailure = ApiError(503, code = "no_machine_online", body = """{"error":"No machine online","code":"no_machine_online"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        val heard = noticesOf(harness)
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+
+        // Web: `chat.sendError.sessionInactive` with its Reopen (the session can come back); the resume Android tried is the toast's.
+        val line = harness.viewModel.composerSendError.first { it != null }!!
+        assertEquals(SendErrorWords.Resume(ResumeFailure.SessionInactive), line.words)
+        assertTrue(line.reopen)
+        assertTrue(backInTheComposer(harness, "wake up"))
+        settle()
+        assertEquals(listOf(ChatNotice.ResumeFailed(ResumeFailure.NoMachine)), heard)
+    }
+
+    @Test
+    fun `a retry that fails again stays a failed row - it left no composer`() = runTest {
+        val harness = InteractionHarness(this, detail(active = true))
+        harness.api.sendFailures += ApiError(500, body = """{"error":"Not now"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+        harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+
+        // The session went meanwhile; the retry is refused as `session_inactive` and the resume fails.
+        harness.sessionStore.setDetail(detail(active = false))
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeFailure = java.io.IOException("reset")
+        val heard = noticesOf(harness)
+        harness.viewModel.retryFailedMessage("local-1")
+        harness.viewModel.sendResumeFailures.first { it.containsKey("local-1") }
+        settle()
+
+        staysAFailedRow(harness)
+        assertEquals(listOf(ChatNotice.ResumeFailed(ResumeFailure.Unreachable)), heard)
+    }
+
+    @Test
+    fun `a send the watchdog gave up on stays where it is`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+        settle()
+        pass(10_001)
+        assertEquals(MessageStatus.Failed, rowsOf(harness).first { it.localId == "local-1" }.status, "the watchdog spoke")
+
+        harness.api.sendFailures += ApiError(500, body = """{"error":"Not now"}""")
+        harness.api.sendGate!!.complete(Unit)
+        settle()
+
+        // Its row has said "Not sent" a while: the text is not put behind that (web `stalledSends`); the row now says why.
+        assertEquals(MessageStatus.Failed, rowsOf(harness).first { it.localId == "local-1" }.status)
+        assertEquals("Not now", harness.viewModel.sendFailures.value["local-1"])
+        assertEquals(null, harness.viewModel.composerSendError.value)
+        assertEquals("", harness.viewModel.composer.value.text)
+    }
+
+    @Test
+    fun `the screen gone for good - a send that fails after it is handed back to no one`() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val harness = InteractionHarness(this, detail(active = false), ownScope = scope)
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.start()
+        harness.window()
+        settle()
+        harness.viewModel.setComposerText("out it goes")
+        harness.viewModel.sendMessage()
+        settle()
+
+        harness.viewModel.stop()
+        scope.cancel()
+        advanceUntilIdle()
+        harness.api.sendFailures += ApiError(500, body = """{"error":"Not now"}""")
+        harness.api.sendGate!!.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(MessageStatus.Failed, rowsOf(harness).first { it.localId == "local-1" }.status, "no composer to hand it back to: the row stays")
+        assertEquals("", harness.viewModel.composer.value.text)
+    }
+
+    @Test
+    fun `a send stopped while its session was coming back, and the resume failed - nothing is handed back`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false), withStoppedSends = true)
+        val heard = noticesOf(harness)
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeFailure = java.io.IOException("reset")
+        harness.api.resumeGate = CompletableDeferred()
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+        harness.api.resumeCalls.first { it.isNotEmpty() }
+        settle()
+        val row = harness.viewModel.waiting.value.let { listOfNotNull(it.inThread?.row) + it.inPanel }.first()
+        harness.viewModel.cancelQueuedMessage(row.id)
+        settle()
+
+        harness.api.resumeGate!!.complete(Unit)
+        settle()
+
+        assertTrue(rowsOf(harness).isEmpty())
+        assertEquals("", harness.viewModel.composer.value.text)
+        assertEquals(null, harness.viewModel.composerSendError.value, "the user stopped it: there is nothing to restore or to report")
+    }
+
+    @Test
+    fun `a reopen that works takes the line away`() = runTest {
+        val harness = InteractionHarness(this, detail(active = true))
+        harness.api.sendFailures += ApiError(409, code = "session_inactive")
+        harness.api.resumeFailure = ApiError(503, code = "no_machine_online", body = """{"error":"No machine online","code":"no_machine_online"}""")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        harness.viewModel.setComposerText("wake up")
+        harness.viewModel.sendMessage()
+        harness.viewModel.composerSendError.first { it != null }
+
+        harness.sessionStore.reopenResult = ReopenSessionResponse(sessionId = IX_SESSION, resumed = true)
+        harness.viewModel.reopenSession(fromSendFailure = true)
+        harness.sessionStore.calls.first { "reopen:$IX_SESSION" in it }
+        harness.viewModel.composerSendError.first { it == null }
     }
 
     @Test
@@ -4143,22 +4404,21 @@ class ChatViewModelInteractionTest {
         }
         harness.viewModel.setComposerText("wake up")
         harness.viewModel.sendMessage()
-        harness.window().state.first { state -> state.messages.any { it.localId == "local-1" && it.status == MessageStatus.Failed } }
+        harness.viewModel.composerSendError.first { it != null }
         collector.cancel()
         testScheduler.runCurrent()
 
-        // Pre-check refuses before POST /resume: the row fails, but the hub is never asked.
+        // Pre-check refuses before POST /resume: the hub is never asked.
         assertTrue(harness.api.resumeCalls.value.isEmpty())
         assertEquals(1, harness.api.sendCalls.value.size)
-        val row = harness.window().state.value.messages.first { it.localId == "local-1" }
-        assertEquals(MessageStatus.Failed, row.status)
         // As where the web refuses before any request (`resolveSessionId`'s own `session_inactive`): nothing is
-        // said by a toast — the line over the composer says it, with Reopen — and the row says the page's sentence.
+        // said by a toast; the text is back in the composer under the page's sentence — with no Reopen, since this
+        // check just said the session cannot come back (web `canOfferInactiveReopen`).
         assertTrue(notices.isEmpty(), "no toast: $notices")
-        val line = assertNotNull(harness.viewModel.composerSendError.value)
-        assertEquals(ResumeFailure.SessionInactive, (line.words as SendErrorWords.Resume).failure)
-        assertTrue(line.reopen)
-        assertEquals(ResumeFailure.SessionInactive, harness.viewModel.sendResumeFailures.value["local-1"])
+        val line = harness.viewModel.composerSendError.value!!
+        assertEquals(SendErrorWords.Resume(ResumeFailure.SessionInactive), line.words)
+        assertFalse(line.reopen)
+        assertTrue(backInTheComposer(harness, "wake up"))
     }
 
     // ------------------------------------- composer scratchlist mode (B18b) --

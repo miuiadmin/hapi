@@ -97,6 +97,16 @@ class ChatNoticeToastTest {
     }
 
     @Test
+    fun `the composer's line says what the error said, and the page's own sentence when it said nothing`() {
+        // Web `classifySendError`: an error's message verbatim; the page's fallback when nothing usable is present.
+        assertEquals("connection reset", SendErrorWords.Own("connection reset").words(context))
+        assertEquals("Couldn't send your message. Edit and try again.", SendErrorWords.Own(null).words(context))
+        assertEquals("Couldn't send your message. Edit and try again.", SendErrorWords.Own("  ").words(context))
+        // Of a send whose session could not come back: the page's sentence for that (`resumeFailure.message`).
+        assertEquals("The session could not be resumed, so the message was not sent.", SendErrorWords.Resume(ResumeFailure.Refused("x")).words(context))
+    }
+
+    @Test
     fun `a reopen the hub refused is not a toast`() {
         assertNull(chatNoticeToast(context, ChatNotice.ReopenRefused("Cannot reopen", neverAnswered = false)))
     }

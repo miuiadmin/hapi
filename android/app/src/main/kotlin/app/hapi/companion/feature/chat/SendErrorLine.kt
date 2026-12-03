@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,9 +20,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiPalette
@@ -53,12 +60,19 @@ data class ComposerSendError(
     val reopen: Boolean,
 )
 
-/** The line's words in the page's language. */
-@Composable
-internal fun SendErrorWords.words(): String = when (this) {
-    is SendErrorWords.Resume -> failure.message(LocalContext.current)
-    is SendErrorWords.Own -> message?.trim()?.takeIf { it.isNotEmpty() } ?: stringResource(R.string.chat_send_error_fallback)
+/**
+ * The line's words in the page's language: the page's sentence of the send's
+ * [ResumeFailure], else what the error said — and, when it said nothing, the
+ * page's own (`chat.sendError.fallback`, as the web's `classifySendError`).
+ */
+internal fun SendErrorWords.words(context: Context): String = when (this) {
+    is SendErrorWords.Resume -> failure.message(context)
+    is SendErrorWords.Own -> message?.trim()?.takeIf { it.isNotEmpty() } ?: context.getString(R.string.chat_send_error_fallback)
 }
+
+/** [words] where it is composed. */
+@Composable
+internal fun SendErrorWords.words(): String = words(LocalContext.current)
 
 /**
  * The line over the composer about a send it could not make (web
@@ -113,7 +127,21 @@ private fun ReopenWordButton(pending: Boolean, onClick: () -> Unit) {
     )
 }
 
-/** `ring-1 ring-red-500` round the composer's card while it shows a send it could not make: a 1px line just outside the card's own edge. */
-@Composable
-internal fun Modifier.composerSendErrorRing(show: Boolean): Modifier =
-    if (show) border(1.dp, HapiPalette.red500, RoundedCornerShape(20.dp)) else this
+/**
+ * `ring-1 ring-red-500` round the composer's card while it shows a send it could
+ * not make: a 1dp red line just **outside** the card's own edge ([cornerRadius]
+ * is the card's; the ring's is half the line more). A box-shadow ring takes no
+ * room and is not clipped by the card; neither is this — it is drawn behind the
+ * card, a pixel past its bounds on every side, before the card clips what is its.
+ */
+internal fun Modifier.sendErrorRing(cornerRadius: Dp): Modifier = drawBehind {
+    val line = 1.dp.toPx()
+    val radius = cornerRadius.toPx() + line / 2
+    drawRoundRect(
+        color = HapiPalette.red500,
+        topLeft = Offset(-line / 2, -line / 2),
+        size = Size(size.width + line, size.height + line),
+        cornerRadius = CornerRadius(radius, radius),
+        style = Stroke(width = line),
+    )
+}

@@ -1093,32 +1093,48 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
     the envelope), a line that failed ("Resume failed" + "Could not reach the
     server…"), a wait that ran out ("Resume failed" + how long it waited) —
     and the same Reopen of the card over a send that could not resume it.
-  - The composer's line about a send it could not make (batch 40; web
-    `HappyComposer.tsx`'s `composer-send-error`, `feature/chat/SendErrorLine.kt`):
-    8 above the composer's card, `subtle-bg` with 6dp corners and 12 × 8 of
-    padding, one 14/20 line in `red-600` — the page's sentence of what kept
-    the message (`chat.sendError.resume*`; when the hub refused the send
-    itself as `session_inactive`, `chat.sendError.sessionInactive` with the
-    line's **Reopen** action, as the web's), else the error's own message.
-    While it shows, the composer's card has a 1px `red-500` ring. A send that
-    goes clears it (web `onSuccess`). A failed row of a send whose session
-    could not come back says the same page's sentence after "Not sent"
-    (`sendResumeFailures`), not the line's message.
-    The old strip of its own (`SendFailureReopenCard` as drawn) is gone; its
-    state (`reopenCard`: visible while the last send failed inactive and the
-    session is still inactive, `reopenPending`) still gates the Reopen.
-  - In the dialog that asked: a rewind after which the hub could not
-    reconcile the history — the web never reads `hydrateFailed`; the
-    refusal is said like any other and the hub's own flag then hides the
-    fork / rewind actions.
-  - Nothing said, as on the web: a draft parked into the scratchpad, parked
-    or not (the composer keeps what was not parked); a read state that could
-    not be saved (it is asked for again); a schedule an edit of a queued
-    message could not put back; a send or a park while an attachment is
-    still uploading (the composer's buttons are disabled until then, as
-    the web's); a model list that could not be loaded outside a Codex session
-    (the picker is not offered).
-
+  - A send that failed goes where the web's does (batches 40–41; web
+    `useSendMessage.ts`'s `onError`, `HappyComposer.tsx`'s
+    `composer-send-error`; `feature/chat/SendErrorLine.kt`, and
+    `ChatViewModel.handBackToTheComposer`):
+    - **Back to the composer** — to a session that was not live when it was
+      sent, whatever the hub or the line said, or one the hub refused as
+      `session_inactive` while nothing was typed behind it: the row leaves
+      the thread, the text (and its schedule) are put back, and the line over
+      the composer says what kept the message — the page's sentence of the
+      send's `ResumeFailure` (`chat.sendError.resume*`), else what the error
+      said (the hub's own sentence), else `chat.sendError.fallback`. With
+      **Reopen** only where the hub refused the send itself as
+      `session_inactive` and the session can come back. Nothing is asked of
+      the hub for the row that left.
+    - **A failed row in the thread, and no line** — a send to a live session
+      (the composer was free meanwhile and may hold the next message), one
+      with files, a retry (it left no composer), one the watchdog had given
+      up on, one from a screen that is gone for good. The row says after
+      "Not sent" what the hub said, in its own words (`apiErrorMessage`), or
+      the line's — or, when its session could not come back, the page's
+      sentence for that (`sendResumeFailures`).
+    - **The composer decides**: it must still be the one the send left —
+      nothing typed since (typed and taken out again counts), no file added,
+      no schedule picked or cleared — and empty. Otherwise the send stays a
+      failed row and nothing is said over the composer (web `keepFailedSend`
+      and `onClearSendError`).
+    - **The line**: under the composer's status line and 8 above the card
+      (`ChatComposer`'s `aboveCard` slot), `subtle-bg` with 6dp corners and
+      12 × 8 of padding, 14/20 lines in `red-600` (36 tall for one, 56 for
+      two); its Reopen is `px-2 py-1 text-xs font-medium` in `red-700` on a
+      `red-300` border, 26 tall. While it shows, the card has a 1dp
+      `red-500` ring **outside** its edge (`Modifier.sendErrorRing`: drawn
+      behind the card a pixel past its bounds, as the web's box-shadow ring
+      is — the card keeps its 88). A send that goes, or a Reopen that works,
+      takes the line away (web `onSuccess`, `reopenFromErrorAffordance`).
+    - The strip of its own that used to stand over the composer is gone;
+      `SendFailureReopenCard`'s state (`reopenCard`) still carries the
+      reopen's being on its way.
+  - Where the web shows the raw `HTTP 500 …: {…}` envelope on the composer's
+    line (`classifySendError` reads the error's message), the app shows the
+    hub's sentence — what the same failure's row says on both, and what
+    `apiErrorMessage` is for. A difference kept on purpose.
 - **The permission card** (batch 36; web `ToolCard/PermissionFooter.tsx` and
   `permissionReply.ts`; `feature/chat/blocks/PermissionActionViews.kt`).
   Under a tool that waits for the operator's answer the card is the web's: a

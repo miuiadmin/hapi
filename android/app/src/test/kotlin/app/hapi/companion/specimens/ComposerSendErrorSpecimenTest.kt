@@ -20,11 +20,18 @@ import androidx.compose.ui.unit.dp
 import app.hapi.companion.feature.chat.ChatInteractions
 import app.hapi.companion.feature.chat.ComposerSendError
 import app.hapi.companion.feature.chat.ComposerSendErrorLine
+import app.hapi.companion.feature.chat.ComposerUiState
+import app.hapi.companion.feature.chat.composer.ChatComposer
+import app.hapi.companion.feature.chat.composer.ComposerStatus
+import app.hapi.companion.feature.chat.LocalComposerSendError
 import app.hapi.companion.feature.chat.ResumeFailure
 import app.hapi.companion.feature.chat.SendErrorWords
+import app.hapi.companion.feature.chat.words
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.theme.ReadingColumn
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.math.abs
 import org.junit.Rule
@@ -53,6 +60,10 @@ class ComposerSendErrorSpecimenTest {
     @Test fun lineLight() = show("composer-send-error-line", SpecimenTheme.Light, ComposerSendError(SendErrorWords.Resume(unavailable), reopen = false))
     @Test fun lineDark() = show("composer-send-error-line", SpecimenTheme.Dark, ComposerSendError(SendErrorWords.Resume(unavailable), reopen = false))
     @Test fun lineWithReopenLight() = show("composer-send-error-reopen", SpecimenTheme.Light, ComposerSendError(SendErrorWords.Resume(inactive), reopen = true))
+
+    /** A sentence that takes two lines: the web's line was 56 tall then (`restore-notlive-post.styles.json`: [12, 751, 388, 56]). */
+    private val twoLines = "The session could not be resumed because its machine is offline, so the message was not sent."
+    @Test fun lineTwoLinesLight() = show("composer-send-error-line-two-lines", SpecimenTheme.Light, ComposerSendError(SendErrorWords.Own(twoLines), reopen = false))
 
     private fun show(name: String, theme: SpecimenTheme, error: ComposerSendError) {
         compose.setContent {
@@ -100,6 +111,115 @@ class ComposerSendErrorSpecimenTest {
         assertClose(388.dp, action.right, "at the end of the line's content")
         assertTrue(action.right - action.left in 50.dp..80.dp, "about as wide as its word: ${action.right - action.left}")
         compose.onNodeWithText("重新打开", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    /**
+     * The strip as the screen stacks it (web `restore-notlive-post.png`, 412 wide): the composer's status line
+     * [12, 729, 388, 22], the line under it [12, 751, 388, 56], 8, the card with its red ring [12, 815, 388, 88].
+     */
+    @Test
+    fun stripLight() {
+        mountStrip()
+        compose.waitForIdle()
+        compose.captureSpecimen("composer-send-error-strip", SpecimenTheme.Light)
+
+        val line = tag("composer-send-error")
+        val effort = compose.onNodeWithText("default", useUnmergedTree = true).fetchSemanticsNode().rect()
+        // The status line's own 4 under its words (`pb-1`: the web's row is [12, 729, 388, 22] round 16px words), then the line.
+        assertTrue(abs((line.top - effort.bottom).value - 4f) <= 1.5f, "the status line's 4 under its words, then the line: ${effort.bottom} → ${line.top}")
+        val field = compose.onNodeWithText("wake up", useUnmergedTree = true).fetchSemanticsNode().rect()
+        assertTrue(field.top - line.bottom >= 8.dp, "the card, with its text, is under the line and its 8: ${line.bottom} → ${field.top}")
+    }
+
+    /**
+     * The ring and the gap under the line as the web's are (the same shot, a column through the
+     * line and the card's send button): the line, **7 white, 1 red outside the card's edge**, 88
+     * of card, the ring again. A `Modifier.border` would sit the other side of that edge and
+     * take a pixel of the card.
+     */
+    @Test
+    fun `the card's ring is outside its edge, 8 under the line`() {
+        mountStrip()
+        compose.waitForIdle()
+        val strip = compose.pixelsOf(assertNotNull(stripView), "strip")
+        val column = IntArray(strip.height) { strip.getPixel(360 * 3, it) }  // x = 360dp: in the line past its words, in the card's send button
+        fun kind(argb: Int): String {
+            val r = android.graphics.Color.red(argb); val g = android.graphics.Color.green(argb); val b = android.graphics.Color.blue(argb)
+            return when {
+                r >= 250 && g >= 250 && b >= 250 -> "white"
+                r >= 240 && g <= 75 && b <= 85 -> "red"
+                else -> "card"
+            }
+        }
+        val runs = ArrayList<Pair<String, Int>>()
+        for (argb in column) {
+            val k = kind(argb)
+            val last = runs.lastOrNull()
+            if (last != null && last.first == k) runs[runs.size - 1] = k to last.second + 1 else runs += k to 1
+        }
+        val said = runs.joinToString(" ") { "${it.first}${it.second}" }
+        // From the top: the strip's own padding, the status line's label (the column crosses its words), then the line —
+        // 56dp of `subtle-bg`, which to this eye is the card's grey — and after it what is measured.
+        val lineAt = runs.indexOfFirst { it.first == "card" && it.second in 165..171 }
+        assertTrue(lineAt >= 0, "the line, 56dp tall: $said")
+        val after = runs.drop(lineAt + 1)
+        assertTrue(after.getOrNull(0)?.let { it.first == "white" && it.second in 20..22 } == true, "7dp of white under the line: $said")
+        assertTrue(after.getOrNull(1)?.let { it.first == "red" && it.second in 2..4 } == true, "the 1dp ring, outside the card: $said")
+        // The card runs to its ring again, whatever is drawn in it (the send button stands in this column; drawn into the
+        // test's bitmap it shows a hairline where its two rows meet).
+        val cardRuns = after.drop(2).takeWhile { it.first != "red" }
+        assertTrue(cardRuns.sumOf { it.second } in 262..266, "the card whole, 88dp: $said")
+        val ringBottom = after.drop(2 + cardRuns.size).firstOrNull()
+        assertTrue(ringBottom?.let { it.first == "red" && it.second in 2..4 } == true, "the ring under the card: $said")
+        assertTrue(after.getOrNull(3 + cardRuns.size)?.let { it.first == "white" && it.second >= 9 } == true, "the strip's 12 under the card: $said")
+    }
+
+    private var stripView: android.view.View? = null
+
+    /** The composer strip as the screen stacks it: 12 at either side, the card under a line about a send it could not make. */
+    private fun mountStrip() {
+        compose.setContent {
+            Specimen(SpecimenTheme.Light, margins = 0.dp) {
+                ReadingColumn(horizontal = 12.dp) {
+                    Box(Modifier.testTag("strip")) {
+                        stripView = androidx.compose.ui.platform.LocalView.current
+                        CompositionLocalProvider(LocalComposerSendError provides true) {
+                            ChatComposer(
+                                state = ComposerUiState(text = "wake up", isSending = false, canSteer = false),
+                                onTextChange = { _, _, _ -> },
+                                onSend = {},
+                                onSendSteer = {},
+                                onAbort = {},
+                                // Something at the status line's end, as the screen's has ("default").
+                                status = ComposerStatus(effortLabel = "default"),
+                                aboveCard = { ComposerSendErrorLine(error = ComposerSendError(SendErrorWords.Own(twoLines), reopen = false)) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** The web's two-line line (`restore-notlive-post.png`, 412 wide): [12, 751, 388, 56] — 8 + two 14/20 lines + 8. */
+    @Test
+    fun `a sentence of two lines makes a line of 56`() {
+        mount(SpecimenTheme.Light, ComposerSendError(SendErrorWords.Own(twoLines), reopen = false))
+        compose.waitForIdle()
+        val line = tag("composer-send-error")
+        assertClose(388.dp, line.right - line.left, "388 wide")
+        assertClose(56.dp, line.height(), "8 + 20 + 20 + 8")
+        val words = compose.onNodeWithText(twoLines, useUnmergedTree = true).fetchSemanticsNode().rect()
+        assertClose(40.dp, words.height(), "two whole 20px lines")
+    }
+
+    /** In the app's language here (zh-CN): what the error said, else the page's `chat.sendError.fallback`. */
+    @Test
+    fun `the line's words are the page's`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals("消息未能发送。请修改后重试。", SendErrorWords.Own("").words(context))
+        assertEquals("连接被重置", SendErrorWords.Own(" 连接被重置 ").words(context))
+        assertEquals("这个会话现在无法恢复，消息还没发出。稍后再试。", SendErrorWords.Resume(unavailable).words(context))
     }
 
     private fun mount(theme: SpecimenTheme, error: ComposerSendError) {

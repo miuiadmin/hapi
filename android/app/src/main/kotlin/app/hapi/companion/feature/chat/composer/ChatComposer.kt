@@ -103,6 +103,7 @@ import app.hapi.companion.ui.components.HapiActionMenuItem
 import app.hapi.companion.ui.components.HapiActionMenuRow
 import app.hapi.companion.ui.components.softShadow
 import app.hapi.companion.feature.chat.LocalComposerSendError
+import app.hapi.companion.feature.chat.sendErrorRing
 import app.hapi.companion.feature.chat.ComposerUiState
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
@@ -181,6 +182,12 @@ fun ChatComposer(
     connected: Boolean = true,
     /** The rest of that line: what the session is doing, its context meter and its settings. */
     status: ComposerStatus = ComposerStatus(),
+    /**
+     * Something between that line and the card (web: the composer's line about
+     * a send it could not make stands there, `composer-send-error` under the
+     * `StatusBar` and 8 above the card).
+     */
+    aboveCard: (@Composable () -> Unit)? = null,
     /** Taps on the context meter; null leaves it inert. */
     onContextClick: (() -> Unit)? = null,
     /** Taps on the permission-mode label; null leaves it inert. */
@@ -306,18 +313,19 @@ fun ChatComposer(
                 onContextClick = onContextClick,
                 onPermissionClick = onPermissionClick,
             )
+            aboveCard?.invoke()
             // The web composer card: `rounded-[20px] bg-[var(--app-secondary-bg)]`,
             // flat — no border, no shadow.
-            // web `sendError ? 'ring-1 ring-red-500' : ''`: while a line about a send it could not
-            // make stands over it, the card has a 1px red ring just outside its edge (`Modifier.border`
-            // takes no layout; the ring is drawn in the card's own box, 1dp in from its edge).
+            // web `sendError ? 'ring-1 ring-red-500' : ''`: while the line about a send it could
+            // not make stands over it, the card has a 1px red ring — outside its edge, taking no
+            // room, as a box-shadow ring does.
             Surface(
                 color = composerSurface,
                 shape = ComposerCardShape,
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(
-                        if (LocalComposerSendError.current) Modifier.border(1.dp, HapiPalette.red500, ComposerCardShape)
+                        if (LocalComposerSendError.current) Modifier.sendErrorRing(ComposerCornerRadius)
                         else Modifier,
                     ),
             ) {
