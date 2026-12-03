@@ -491,17 +491,30 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         onSessionReady?.(data)
     })
 
-    socket.on('messages-consumed', (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => {
+    /**
+     * What the hub answers a `messages-consumed` that asked for a receipt (a sender that passes an
+     * acknowledgement callback). `ok: true` once the rows are stamped: nothing further is wanted of
+     * the sender. `ok: false` when the hub could not record it — the payload is malformed, the
+     * session is not this socket's to acknowledge, or the write failed — so a sender that retries
+     * knows not to keep asking. A sender that asks for no receipt is answered nothing, as before.
+     */
+    type ConsumedReceipt = { ok: boolean }
+
+    socket.on('messages-consumed', (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }, receipt?: (result: ConsumedReceipt) => void) => {
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
+            receipt?.({ ok: false })
             return
         }
         const localIds = data.localIds.filter((id): id is string => typeof id === 'string')
         if (localIds.length === 0) {
+            // Nothing named: there is no row to stamp, and nothing for a sender to ask again.
+            receipt?.({ ok: true })
             return
         }
         const sessionAccess = resolveSessionAccess(data.sid)
         if (!sessionAccess.ok) {
             emitAccessError('session', data.sid, sessionAccess.reason)
+            receipt?.({ ok: false })
             return
         }
         const invokedAt = Date.now()
@@ -515,6 +528,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             )
         } catch (err) {
             console.error('recordMessagesConsumed failed', err)
+            receipt?.({ ok: false })
             return
         }
 
@@ -537,6 +551,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // heterogeneous, replayed, or unknown. `steered` is a live-only signal
         // (never persisted) that marks mid-turn delivery for the web badge.
         onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
+        receipt?.({ ok: true })
     })
 
     socket.on('messages-indeterminate', (data: { sid: string; localIds: string[] }) => {
