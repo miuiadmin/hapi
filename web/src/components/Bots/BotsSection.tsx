@@ -2,6 +2,8 @@ import { useId, useMemo, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { BotSummary } from '@hapi/protocol'
 import { apiErrorMessage, type ApiClient } from '@/api/client'
+import { ArchiveIcon } from '@/components/icons'
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { invalidateBotSummaries, useBotMutations, useBots } from '@/hooks/queries/useBots'
 import { botDisplayStatus, listableBots } from '@/lib/bots'
 import { useTranslation } from '@/lib/use-translation'
@@ -36,10 +38,38 @@ function RowArchiveButton({ onArchive, busy }: { onArchive: () => void; busy: bo
     )
 }
 
-function BotRow({ bot, onOpen, onArchive, archiveBusy }: {
+/**
+ * The way to archive a bot that is up, at the end of its row: the one thing
+ * the owner does to a bot from the list. It takes the room it needs whether
+ * it is shown or not, so the row does not move when it appears. Shown on
+ * hover and on keyboard focus, and always where there is no hover to reveal
+ * it (touch).
+ */
+function RowArchiveAction({ onArchive, busy }: { onArchive: () => void; busy: boolean }) {
+    const { t } = useTranslation()
+    const label = t('bots.ledger.archive')
+    return (
+        <button
+            type="button"
+            aria-label={label}
+            title={label}
+            disabled={busy}
+            onClick={onArchive}
+            data-testid="bot-row-archive-action"
+            className="pointer-events-none flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--app-hint)] opacity-0 transition-[opacity,color,background-color] group-hover/bot-row:pointer-events-auto group-hover/bot-row:opacity-100 group-focus-within/bot-row:pointer-events-auto group-focus-within/bot-row:opacity-100 hover:bg-[var(--app-bg)] hover:text-red-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)] disabled:cursor-not-allowed [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100"
+        >
+            <ArchiveIcon className="h-4 w-4" />
+        </button>
+    )
+}
+
+function BotRow({ bot, onOpen, onArchive, onArchiveRequest, archiveBusy }: {
     bot: BotSummary
     onOpen: (sessionId: string) => void
+    /** Archives at once: the two-click button of a bot that has nothing left to open. */
     onArchive: (botId: string) => void
+    /** Asks first: the row action of a bot that is up. */
+    onArchiveRequest: (bot: BotSummary) => void
     archiveBusy: boolean
 }) {
     const { t } = useTranslation()
@@ -64,7 +94,7 @@ function BotRow({ bot, onOpen, onArchive, archiveBusy }: {
         </>
     )
     const title = bot.lastError ?? undefined
-    // A bot whose home chat is not there yet (still creating, or it failed) can be seen but not opened.
+    // A bot with no home chat (still being made, or its conversation is gone) can be seen but not opened.
     if (!bot.homeChatSessionId) {
         return (
             <li>
@@ -76,15 +106,17 @@ function BotRow({ bot, onOpen, onArchive, archiveBusy }: {
         )
     }
     return (
-        <li>
+        <li className="group/bot-row flex min-w-0 items-center rounded-lg transition-colors hover:bg-[var(--app-secondary-bg)]">
             <button
                 type="button"
                 onClick={() => onOpen(bot.homeChatSessionId as string)}
                 title={title}
-                className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--app-secondary-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]"
+                className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]"
             >
                 {body}
             </button>
+            {/* Nothing to archive while the bot is still being made. */}
+            {bot.state !== 'creating' ? <RowArchiveAction onArchive={() => onArchiveRequest(bot)} busy={archiveBusy} /> : null}
         </li>
     )
 }
@@ -107,6 +139,8 @@ export function BotsSection({ api, onSelect }: {
     const { bots, isLoading, error, unsupported } = useBots(api)
     const { archiveBot } = useBotMutations(api)
     const [archiveError, setArchiveError] = useState<string | null>(null)
+    /** The bot whose row action was used, while the confirmation is open. */
+    const [archiveRequest, setArchiveRequest] = useState<BotSummary | null>(null)
     const headingId = useId()
     const listed = useMemo(() => listableBots(bots), [bots])
 
@@ -150,10 +184,37 @@ export function BotsSection({ api, onSelect }: {
             </div>
             <ul aria-labelledby={headingId} className="flex flex-col gap-0.5">
                 {listed.map((bot) => (
-                    <BotRow key={bot.id} bot={bot} onOpen={onSelect} onArchive={(botId) => { void archive(botId) }} archiveBusy={archiveBot.isPending} />
+                    <BotRow
+                        key={bot.id}
+                        bot={bot}
+                        onOpen={onSelect}
+                        onArchive={(botId) => { void archive(botId) }}
+                        onArchiveRequest={setArchiveRequest}
+                        archiveBusy={archiveBot.isPending}
+                    />
                 ))}
             </ul>
             {archiveError ? <p role="alert" className="px-2 py-1 text-xs text-red-500">{archiveError}</p> : null}
+            <ConfirmDialog
+                isOpen={archiveRequest !== null}
+                onClose={() => setArchiveRequest(null)}
+                title={t('bots.row.archiveTitle', { bot: archiveRequest?.name ?? '' })}
+                description={t('bots.ledger.archiveDesc')}
+                confirmLabel={t('bots.ledger.archiveConfirm')}
+                confirmingLabel={t('bots.ledger.archiveConfirm')}
+                onConfirm={async () => {
+                    const target = archiveRequest
+                    if (!target) return
+                    // The window says a refusal itself; the list under it has nothing to add.
+                    try {
+                        await archiveBot.mutateAsync(target.id)
+                    } catch (cause) {
+                        throw new Error(apiErrorMessage(cause, t('bots.ledger.archiveFailed')))
+                    }
+                }}
+                isPending={archiveBot.isPending}
+                destructive
+            />
         </section>
     )
 }

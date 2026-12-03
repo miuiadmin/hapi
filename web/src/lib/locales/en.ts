@@ -2075,6 +2075,7 @@ export default {
   'bots.section.loadFailed': 'The bots list could not be loaded.',
   'bots.row.archive': 'Archive',
   'bots.row.confirmArchive': 'Confirm archive?',
+  'bots.row.archiveTitle': 'Archive “{bot}”?',
   'bots.create.machineOffline': 'This machine is offline. Bring it back or choose another one.',
   'bots.create.machineOptionOffline': '{name} (offline)',
   'bots.create.agentFixed': 'Agent: {name}',

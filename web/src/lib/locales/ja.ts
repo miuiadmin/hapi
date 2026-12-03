@@ -1961,6 +1961,7 @@ export default {
   'bots.section.loadFailed': 'ボット一覧を読み込めませんでした。',
   'bots.row.archive': 'アーカイブ',
   'bots.row.confirmArchive': 'アーカイブしますか？',
+  'bots.row.archiveTitle': '「{bot}」をアーカイブしますか？',
   'bots.create.machineOffline': 'このマシンはオフラインです。戻るのを待つか、別のマシンを選んでください。',
   'bots.create.machineOptionOffline': '{name}（オフライン）',
   'bots.create.agentFixed': 'エージェント：{name}',

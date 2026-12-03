@@ -212,6 +212,73 @@ describe('BotsSection', () => {
         expect(onSelect).not.toHaveBeenCalled()
     })
 
+    it('a bot that is up has the way to archive it at the end of its row: it asks first, and names the bot', async () => {
+        const { onSelect, api } = setup({ bots: [bot()] })
+        const row = await screen.findByRole('listitem')
+        // The row still opens the conversation, and nothing is archived by merely showing the action.
+        fireEvent.click(within(row).getByRole('button', { name: /Release manager/ }))
+        expect(onSelect).toHaveBeenCalledWith('home-1')
+        expect(onSelect).toHaveBeenCalledTimes(1)
+
+        fireEvent.click(within(row).getByTestId('bot-row-archive-action'))
+        const dialog = await screen.findByRole('dialog')
+        expect(within(dialog).getByText('Archive “Release manager”?')).toBeInTheDocument()
+        expect(api.deleteBot).not.toHaveBeenCalled()
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(api.deleteBot).not.toHaveBeenCalled()
+
+        fireEvent.click(within(row).getByTestId('bot-row-archive-action'))
+        const confirm = await screen.findByRole('dialog')
+        fireEvent.click(within(confirm).getByRole('button', { name: 'Archive' }))
+        await waitFor(() => expect(api.deleteBot).toHaveBeenCalledWith('bot-1'))
+        // Opening the conversation is not what the archive action does.
+        expect(onSelect).toHaveBeenCalledTimes(1)
+    })
+
+    it('every bot that is up has it, paused or on a machine that is offline; a bot still being made does not, even once its conversation is named', async () => {
+        setup({
+            bots: [
+                bot({ id: 'p', name: 'Gardener', state: 'paused' }),
+                bot({ id: 'f', name: 'Far', machineOnline: false }),
+                bot({ id: 'c', name: 'Young', state: 'creating', homeChatSessionId: 'home-young' })
+            ]
+        })
+        const section = await screen.findByTestId('bots-section')
+        const rows = await within(section).findAllByRole('listitem')
+        // Same createdAt, so by id: c, f, p.
+        expect(rows.map((row) => [row.textContent?.startsWith('Young'), Boolean(within(row).queryByTestId('bot-row-archive-action'))])).toEqual([
+            [true, false],
+            [false, true],
+            [false, true]
+        ])
+    })
+
+    it('a failed bot that still has its conversation keeps both: the row opens it, and the action archives it', async () => {
+        const { onSelect, api } = setup({ bots: [bot({ state: 'failed', lastError: 'claude not installed' })] })
+        const row = await screen.findByRole('listitem')
+        // Not the two-click button: that one is for a bot with nothing left to open.
+        expect(within(row).queryByTestId('bot-row-archive')).toBeNull()
+        fireEvent.click(within(row).getByRole('button', { name: /Release manager/ }))
+        expect(onSelect).toHaveBeenCalledWith('home-1')
+        fireEvent.click(within(row).getByTestId('bot-row-archive-action'))
+        fireEvent.click(await within(await screen.findByRole('dialog')).getByRole('button', { name: 'Archive' }))
+        await waitFor(() => expect(api.deleteBot).toHaveBeenCalledWith('bot-1'))
+    })
+
+    it('a refused archive from the row is said in the window, which stays open', async () => {
+        const body = '{"error":"cannot archive","code":"bot_not_pausable"}'
+        const { api } = setup({ bots: [bot()] })
+        api.deleteBot.mockRejectedValueOnce(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'bot_not_pausable', body))
+        const row = await screen.findByRole('listitem')
+        fireEvent.click(within(row).getByTestId('bot-row-archive-action'))
+        fireEvent.click(await within(await screen.findByRole('dialog')).getByRole('button', { name: 'Archive' }))
+        const dialog = await screen.findByRole('dialog')
+        expect(await within(dialog).findByText('cannot archive')).toBeInTheDocument()
+        // Nothing was said under the list: the window is where the owner is looking.
+        expect(within(screen.getByTestId('bots-section')).queryByRole('alert')).toBeNull()
+    })
+
     it('a blur on the armed archive button puts it back, and a refused archive is said', async () => {
         const body = '{"error":"cannot archive","code":"bot_not_pausable"}'
         const { api } = setup({ bots: [bot({ state: 'failed', homeChatSessionId: null })] })

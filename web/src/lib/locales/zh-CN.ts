@@ -2073,6 +2073,7 @@ export default {
   'bots.section.loadFailed': '机器人列表没能加载出来。',
   'bots.row.archive': '归档',
   'bots.row.confirmArchive': '确认归档？',
+  'bots.row.archiveTitle': '归档「{bot}」？',
   'bots.create.machineOffline': '这台机器已离线。等它回来，或者换一台。',
   'bots.create.machineOptionOffline': '{name}（已离线）',
   'bots.create.agentFixed': 'agent：{name}',

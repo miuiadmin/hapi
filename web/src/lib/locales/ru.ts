@@ -1907,6 +1907,7 @@ export default {
   'bots.section.loadFailed': 'Не удалось загрузить список ботов.',
   'bots.row.archive': 'Архивировать',
   'bots.row.confirmArchive': 'Архивировать?',
+  'bots.row.archiveTitle': 'Архивировать «{bot}»?',
   'bots.create.machineOffline': 'Эта машина недоступна. Дождитесь, пока она вернётся, или выберите другую.',
   'bots.create.machineOptionOffline': '{name} (недоступна)',
   'bots.create.agentFixed': 'Агент: {name}',
