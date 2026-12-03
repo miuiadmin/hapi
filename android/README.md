@@ -1030,13 +1030,44 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
   — or, of a request that never got through, that the server could not be
   reached — and the one word "Close", laid out as the web's `ConfirmDialog`
   (`SessionActionFailuresTest`). Failures wait their turn, the oldest first.
-  A rename, a title or a delete that failed is still a toast here; the web
-  keeps those in the dialog that asked. Of a mark-read or a machines refresh
-  that failed nothing is said, as on the web.
+  Of a mark-read or a machines refresh that failed nothing is said, as on the
+  web.
+- **Not a toast either: what the dialog that asked keeps** (web
+  `ConfirmDialog.tsx`, `RenameSessionDialog.tsx`, `DeleteSessionDialog.tsx`;
+  `feature/sessions/SessionOpsDialogs.kt`, `DialogFailures.kt`,
+  `feature/chat/ConversationHistoryDialogs.kt`). The rename dialog, the delete
+  dialog and the fork / rewind confirms wait for the hub's answer: the button
+  says the request is on its way ("Saving…", "Deleting…", "Forking…"), Cancel
+  is disabled, and a refusal is said in the red block under what the dialog
+  asked (`HapiDialogError`: `bg-red-50 p-3 text-sm text-red-600`, and in a
+  dark theme `bg-red-900` at a fifth with `text-red-400`) — the dialog stays,
+  and asks again. It closes only once the hub did it. The request itself runs
+  on the view-model's scope (`runOnScope`), so the store's optimistic write is
+  settled by the answer even if the dialog is closed before it.
+  - A rename the hub refused says one sentence, `dialog.rename.error`, whatever
+    the hub said of it; so does a title that would not generate
+    (`dialog.rename.generateError`). Saving the field takes the focus from it
+    (the web's field is disabled while pending), so the keyboard goes. While a
+    save *or* a generation is on its way, Save reads "Saving…" — the web's
+    `isPending` covers the suggestion's request as well.
+  - A delete the hub refused says what the hub said (`apiErrorMessage`); of a
+    job of the session's that is still reporting it names the job
+    (`dialog.delete.liveMeter`); otherwise a job it outlived gets
+    `dialog.delete.attachedJobConflict`; a request that never got through
+    says the server could not be reached.
+  - The close button, back and a touch outside still close the rename and
+    delete dialogs while their request is on its way, as on the web; of a
+    request that fails after that nothing is said, as on the web. The fork /
+    rewind confirm refuses dismissal while confirming (as the web's does).
+  - The words of these dialogs are the web's: the title and the description
+    of the delete dialog, the fork / rewind confirms (`message.fork.*`,
+    `message.rewind.*`), the pending labels.
+  - The conversation's rename dialog has "Generate" when the hub suggests
+    titles (capability `titleSuggestion`; web `SessionHeader`).
 
-The words are the web's for the send's notices, for the hub's toasts and for
-the session list's; the other notices of the conversation keep the app's own
-as yet, as titles.
+The words are the web's for the send's notices, for the hub's toasts, for the
+session list's and for the dialogs above; the other notices of the
+conversation keep the app's own as yet, as titles.
 
 ### Stopping a session
 

@@ -3115,7 +3115,7 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
-    fun `delete emits SessionDeleted on success and a 409 notice while active`() = runTest {
+    fun `delete emits SessionDeleted on success and rethrows a 409 for the dialog`() = runTest {
         val harness = InteractionHarness(this)
         harness.viewModel.start()
 
@@ -3125,37 +3125,52 @@ class ChatViewModelInteractionTest {
         harness.viewModel.deleteSession()
         deleted.join()
 
-        harness.sessionStore.deleteFailure = ApiError(409, code = "session_active")
-        var notice: ChatNotice? = null
+        val conflict = ApiError(409, code = "session_active")
+        harness.sessionStore.deleteFailure = conflict
+        val notices = mutableListOf<ChatNotice>()
         val noticeJob = launch(start = CoroutineStart.UNDISPATCHED) {
-            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().collect { notices += it.notice }
         }
-        harness.viewModel.deleteSession()
-        noticeJob.join()
+        val thrown = runCatching { harness.viewModel.deleteSession() }.exceptionOrNull()
+        noticeJob.cancel()
 
         assertEquals(2, harness.sessionStore.calls.value.count { it == "delete:$IX_SESSION" })
-        assertEquals(ChatNotice.DeleteConflictActive, notice)
+        assertEquals(conflict, thrown)
+        assertTrue(notices.isEmpty(), "a delete refusal stays in the dialog, never a toast")
     }
 
     @Test
-    fun `rename trims, calls the store, and surfaces failure as a notice`() = runTest {
+    fun `rename trims, calls the store, and rethrows failure for the dialog`() = runTest {
         val harness = InteractionHarness(this)
         harness.viewModel.start()
 
         harness.viewModel.renameSession("  New title  ")
-        harness.sessionStore.calls.first { calls -> calls.any { it == "rename:$IX_SESSION:New title" } }
+        assertTrue("rename:$IX_SESSION:New title" in harness.sessionStore.calls.value)
 
         harness.viewModel.renameSession("   ")
-        harness.sessionStore.calls.first { calls -> calls.count { it.startsWith("rename:") } == 1 }
+        assertEquals(1, harness.sessionStore.calls.value.count { it.startsWith("rename:") })
 
-        var notice: ChatNotice? = null
+        val notices = mutableListOf<ChatNotice>()
         val collector = launch(start = CoroutineStart.UNDISPATCHED) {
-            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().collect { notices += it.notice }
         }
         harness.sessionStore.renameFailure = RuntimeException("nope")
-        harness.viewModel.renameSession("Other")
-        collector.join()
-        assertEquals(ChatNotice.RenameFailed("nope"), notice)
+        val thrown = runCatching { harness.viewModel.renameSession("Other") }.exceptionOrNull()
+        collector.cancel()
+        assertEquals("nope", thrown?.message)
+        assertTrue(notices.isEmpty(), "a rename refusal stays in the dialog, never a toast")
+    }
+
+    @Test
+    fun `title suggestion reaches the rename dialog's Generate, and a generated title saves through the summary endpoint`() = runTest {
+        val harness = InteractionHarness(this)
+        harness.viewModel.start()
+
+        assertTrue(harness.viewModel.titleSuggestionAvailable.first { it }, "the hub suggests titles")
+        assertEquals("Suggested title", harness.viewModel.suggestSessionTitle())
+
+        harness.viewModel.updateSessionSummary("  Suggested title ")
+        assertTrue(harness.sessionStore.calls.value.any { it == "summary:$IX_SESSION" })
     }
 
     @Test

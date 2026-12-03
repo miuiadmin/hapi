@@ -464,9 +464,6 @@
     <string name="toast_task_completed">任务完成</string>
     <!-- web `toast.task.failed` -->
     <string name="toast_task_failed">任务失败</string>
-    <string name="sessions_error_summary">保存生成的标题失败</string>
-    <string name="sessions_error_rename">重命名失败</string>
-    <string name="sessions_error_delete">删除失败</string>
     <string name="sessions_error_delete_active">会话仍在运行 — 请先归档</string>
     <string name="sessions_reopen_failed_fallback">无法重新打开会话</string>
     <string name="sessions_rename_title">重命名会话</string>
@@ -476,11 +473,16 @@
     <string name="sessions_rename_suggest">生成</string>
     <string name="sessions_rename_suggesting">生成中…</string>
     <string name="sessions_rename_suggest_error">标题生成失败，请重试。</string>
+    <string name="sessions_rename_error">重命名失败，请重试。</string>
+    <string name="sessions_rename_saving">保存中…</string>
+    <string name="sessions_delete_pending">删除中…</string>
+    <string name="sessions_delete_conflict">未删除：该会话仍有运行中的长时间任务。会话列表刷新后，删除提示中会出现任务警告，再次确认即可连同任务一并删除。</string>
+    <string name="sessions_delete_live_meter">后台任务“%1$s”仍有心跳。请等待任务结束后再删除会话，无需再次归档。</string>
     <string name="sessions_rename_placeholder">会话名称</string>
-    <string name="sessions_delete_title">删除会话？</string>
-    <string name="sessions_delete_message">“%1$s”及其消息历史将从 hub 永久移除。运行中的会话必须先归档。</string>
+    <string name="sessions_delete_title">删除会话</string>
+    <string name="sessions_delete_message">确定要删除 \"%1$s\" 吗？此操作无法撤销。</string>
     <plurals name="sessions_delete_scratchlist_entries">
-        <item quantity="other">这还会一并删除 %1$d 条笔记。</item>
+        <item quantity="other">这也将删除 %d 条草稿清单条目。</item>
     </plurals>
     <string name="sessions_cancel">取消</string>
 
@@ -558,8 +560,6 @@
     <string name="chat_notice_scratchlist_rehydrate_failed">部分附件无法恢复到输入框</string>
     <string name="chat_notice_attachments_uploading">附件仍在上传 — 请稍候，或重试/移除失败的附件</string>
     <string name="chat_notice_resume_failed">恢复会话失败</string>
-    <string name="chat_notice_rename_failed">重命名会话失败</string>
-    <string name="chat_notice_delete_failed">删除会话失败</string>
     <string name="chat_notice_cancel_failed">没取消成，消息还在</string>
     <string name="chat_notice_edit_kept_draft">输入框里还有没发的内容，这条消息留在原处。</string>
     <string name="chat_notice_edit_schedule_dropped">定时已取消 — 附件不支持定时发送</string>
@@ -572,18 +572,16 @@
     <string name="chat_notice_request_failed">请求失败</string>
     <string name="chat_notice_models_failed">加载模型失败</string>
     <string name="chat_notice_config_failed">更新会话失败</string>
-    <string name="chat_notice_fork_failed">分叉对话失败</string>
-    <string name="chat_notice_rewind_failed">回退对话失败</string>
     <string name="chat_notice_rewind_diverged">回退结果未知 — 此会话的历史需要核对</string>
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->
     <string name="chat_history_fork">分叉</string>
     <string name="chat_history_fork_confirm_title">分叉对话</string>
-    <string name="chat_history_fork_confirm_description">从此处创建新会话？\n当前会话不会被修改。</string>
+    <string name="chat_history_fork_confirm_description">从此处创建新会话？当前会话不会被修改。</string>
     <string name="chat_history_fork_pending">分叉中…</string>
     <string name="chat_history_rewind">回退</string>
     <string name="chat_history_rewind_confirm_title">回退对话</string>
-    <string name="chat_history_rewind_confirm_description">将此会话回退到此处？\n之后的对话历史将永久移除。文件不会被修改。</string>
+    <string name="chat_history_rewind_confirm_description">将此会话回退到此处？之后的对话历史将永久移除。文件不会被修改。</string>
     <string name="chat_history_rewind_pending">回退中…</string>
     <string name="chat_history_rewind_fallback_title">暂时无法回退</string>
     <string name="chat_history_rewind_fallback_description">由于 Codex 原生对话边界存在歧义，HAPI 没有修改当前会话。\n是否改为在此处创建新会话？当前会话不会被修改。</string>

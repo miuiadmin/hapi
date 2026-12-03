@@ -190,9 +190,9 @@ import kotlinx.coroutines.launch
  *   archive, delete (confirm; 409 while active) — optimistic store updates.
  * - what comes of them, as on the web: a pin that failed, a session archived
  *   and an export saved are toasts (the app's strip); an archive or a reopen
- *   that failed is the failure dialog ([SessionActionFailureDialog]); rename,
- *   summary and delete failures are toasts still, to be moved into their
- *   dialogs; of a mark-read or a machines refresh that failed nothing is said.
+ *   that failed is the failure dialog ([SessionActionFailureDialog]); a rename
+ *   or a delete that failed is said in the dialog that asked, which waits for
+ *   the answer; of a mark-read or a machines refresh that failed nothing is said.
  *
  * The host (`HomeScreen` via Navigation) constructs the ViewModel from the
  * active `HubGraph` and routes [onOpenSession] to the chat screen. This
@@ -258,15 +258,6 @@ fun SessionListScreen(
                     failures.report(SessionActionFailure.Archive(error.sessionId, error.message, error.neverAnswered))
                 is SessionListError.ReopenFailed ->
                     failures.report(SessionActionFailure.Reopen(error.sessionId, error.message, error.neverAnswered))
-                // The web keeps these in the dialog that asked (rename, delete); they are still to be moved there.
-                is SessionListError.RenameFailed -> toasts.show(failed(R.string.sessions_error_rename, error.message))
-                is SessionListError.SummaryFailed -> toasts.show(failed(R.string.sessions_error_summary, error.message))
-                is SessionListError.DeleteFailed -> toasts.show(
-                    failed(
-                        R.string.sessions_error_delete,
-                        if (error.stillActive) context.getString(R.string.sessions_error_delete_active) else error.message,
-                    ),
-                )
                 // The web says nothing of these: the next refresh, or the row's own dot, tells.
                 is SessionListError.MarkReadFailed, is SessionListError.MachinesRefreshFailed -> Unit
             }
@@ -493,29 +484,20 @@ fun SessionListScreen(
     renameRow?.let { row ->
         RenameSessionDialog(
             initialName = row.summary.metadata?.name ?: row.title,
-            onConfirm = { name ->
-                viewModel.renameSession(row.id, name)
-                renameRow = null
-            },
+            onConfirm = { name -> viewModel.renameSession(row.id, name) },
             onDismiss = { renameRow = null },
             onSuggestTitle = if (state.titleSuggestionAvailable) {
                 { viewModel.suggestSessionTitle(row.id) }
             } else {
                 null
             },
-            onConfirmGenerated = { text ->
-                viewModel.updateSessionSummary(row.id, text)
-                renameRow = null
-            },
+            onConfirmGenerated = { text -> viewModel.updateSessionSummary(row.id, text) },
         )
     }
     deleteRow?.let { row ->
         DeleteSessionDialog(
             sessionTitle = row.title,
-            onConfirm = {
-                viewModel.deleteSession(row.id)
-                deleteRow = null
-            },
+            onConfirm = { viewModel.deleteSession(row.id) },
             onDismiss = { deleteRow = null },
         )
     }

@@ -271,4 +271,10 @@ internal object HapiPalette {
 
     /** The web's `amber-700`: ToolGroupCard.tsx: a group's "pending" badges. */
     val amber700 = Color(0xFFBB4D00)
+
+    /** The web's `red-50`: ConfirmDialog.tsx, RenameSessionDialog.tsx: the background of what a dialog says of a confirm that failed, in a light theme. */
+    val red50 = Color(0xFFFEF2F2)
+
+    /** The web's `red-900`: ConfirmDialog.tsx, RenameSessionDialog.tsx: the background of what a dialog says of a confirm that failed, in a dark theme, at a fifth. */
+    val red900 = Color(0xFF82181A)
 }

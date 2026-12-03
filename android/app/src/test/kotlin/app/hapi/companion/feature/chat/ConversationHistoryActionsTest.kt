@@ -115,22 +115,6 @@ class ConversationHistoryActionsTest {
         assertTrue(messageHistoryActions("system", "lm-1", "agent-event:e1", fullGate).isEmpty)
     }
 
-    // ---------------------------------------------------------- error text --
-
-    @Test
-    fun `hub error string is preferred over the raw exception message`() {
-        val error = ApiError(status = 409, code = "Session is busy", body = """{"error":"Session is busy"}""")
-        assertEquals("Session is busy", formatHistoryActionError(error))
-    }
-
-    @Test
-    fun `unparseable bodies fall back to the exception message`() {
-        val error = ApiError(status = 500, body = "boom")
-        assertEquals("HTTP 500: boom", formatHistoryActionError(error))
-        assertEquals("plain", formatHistoryActionError(IllegalStateException("plain")))
-        assertNull(formatHistoryActionError(IllegalStateException()))
-    }
-
     // ------------------------------------------------ rewind error classes --
 
     @Test

@@ -220,6 +220,8 @@ export const PALETTE_ENTRIES = {
     'sky-500': "ToolGroupCard.tsx: the background of a group's \"running\" badges, at a tenth",
     'sky-600': "ToolGroupCard.tsx: a group's \"running\" badges",
     'amber-700': "ToolGroupCard.tsx: a group's \"pending\" badges",
+    'red-50': 'ConfirmDialog.tsx, RenameSessionDialog.tsx: the background of what a dialog says of a confirm that failed, in a light theme',
+    'red-900': 'ConfirmDialog.tsx, RenameSessionDialog.tsx: the background of what a dialog says of a confirm that failed, in a dark theme, at a fifth',
 } as const
 
 /** The palette of the Tailwind the web package has installed. */

@@ -611,22 +611,19 @@ class SessionListViewModelTest {
     // -------------------------------------------- rename / delete / reopen --
 
     @Test
-    fun `rename trims and routes to the store, surfacing failures`() = runTest {
+    fun `rename trims and routes to the store, rethrowing failures for the dialog`() = runTest {
         val (viewModel, sessions, _) = buildViewModel()
         sessions.set(summary("s1"))
 
         viewModel.renameSession("s1", "  Fresh title ")
-        sessions.calls.first { "rename:s1:Fresh title" in it }
+        assertTrue("rename:s1:Fresh title" in sessions.calls.value)
 
         viewModel.renameSession("s1", "   ") // blank: never sent
         assertEquals(1, sessions.calls.value.count { it.startsWith("rename:") })
 
-        var seen: SessionListError? = null
-        val collector = launch { seen = viewModel.errors.first() }
         sessions.renameFailure = RuntimeException("boom")
-        viewModel.renameSession("s1", "Another")
-        collector.join()
-        assertTrue(seen is SessionListError.RenameFailed)
+        val thrown = runCatching { viewModel.renameSession("s1", "Another") }.exceptionOrNull()
+        assertEquals("boom", thrown?.message)
     }
 
     @Test
@@ -652,31 +649,23 @@ class SessionListViewModelTest {
 
         // The rename dialog's generated path: unedited suggestion → summary.
         viewModel.updateSessionSummary("s1", " AI title ")
-        sessions.calls.first { "summary:s1:AI title" in it }
+        assertTrue("summary:s1:AI title" in sessions.calls.value)
 
-        var seen: SessionListError? = null
-        val collector = launch { seen = viewModel.errors.first() }
         sessions.summaryFailure = RuntimeException("boom")
-        viewModel.updateSessionSummary("s1", "Again")
-        collector.join()
-        assertTrue(seen is SessionListError.SummaryFailed)
+        val thrown = runCatching { viewModel.updateSessionSummary("s1", "Again") }.exceptionOrNull()
+        assertEquals("boom", thrown?.message)
     }
 
     @Test
-    fun `delete failure with 409 gets the active-session wording`() = runTest {
+    fun `delete propagates 409 for the delete dialog to classify`() = runTest {
         val (viewModel, sessions, _) = buildViewModel()
         sessions.set(summary("s1", active = true))
 
-        var seen: SessionListError? = null
-        val collector = launch { seen = viewModel.errors.first() }
-        sessions.deleteFailure = app.hapi.data.api.ApiError(409, code = "session_active")
-        viewModel.deleteSession("s1")
-        collector.join()
+        val refusal = app.hapi.data.api.ApiError(409, code = "session_active")
+        sessions.deleteFailure = refusal
+        val thrown = runCatching { viewModel.deleteSession("s1") }.exceptionOrNull()
 
-        val error = seen
-        assertTrue(error is SessionListError.DeleteFailed)
-        // The UI resolves the localized "archive it first" wording from this flag.
-        assertTrue(error.stillActive)
+        assertEquals(refusal, thrown)
     }
 
     @Test

@@ -222,7 +222,7 @@ class PopupSpecimenTest {
         val dialog = tag("hapi-dialog")
         assertClose(14.dp, dialog.left, "14px from the screen's edge")
         assertClose(398.dp, dialog.right, "as wide as the screen less 14px at either side")
-        val title = box("Delete session?")
+        val title = box("Delete Session")
         assertClose(16.dp, title.top - dialog.top, "the title 16px under the top")
         assertClose(24.dp, title.height(), "a 16/24 title")
         // `min-h-6 px-10 text-center`: centered, 40px kept free at either side.
@@ -248,7 +248,9 @@ class PopupSpecimenTest {
         compose.onNodeWithTag("hapi-dialog-close").performClick()
         compose.onNodeWithText("Cancel").performClick()
         compose.onNodeWithText("Delete").performClick()
-        assertEquals(2, dismissed)
+        compose.waitForIdle()
+        // A delete that succeeds also closes the dialog itself (web `ConfirmDialog`).
+        assertEquals(3, dismissed)
         assertEquals(1, confirmed)
     }
 
@@ -273,6 +275,7 @@ class PopupSpecimenTest {
         assertClose(56.dp + 46.dp + 16.dp + 8.dp, cancel.top - dialog.top, "the buttons 16px under the field")
         compose.onNodeWithTag("rename-session-field-input").performTextReplacement("A new name")
         compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
         assertEquals("A new name", saved)
     }
 

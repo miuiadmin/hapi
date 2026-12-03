@@ -221,7 +221,9 @@ internal fun ChatScreen(
         if (cursorReopenGate.probeUnverified) stringResource(R.string.sessions_reopen_cursor_unverified) else null
     var configSheetOpen by remember { mutableStateOf(false) }
     var renameDialogOpen by remember { mutableStateOf(false) }
-    var deleteDialogOpen by remember { mutableStateOf(false) }
+    // The title the delete dialog was opened with: while its request is on its way the store
+    // has already let the session go, and the dialog must keep saying what it is deleting.
+    var deleteDialogTitle by remember { mutableStateOf<String?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
     // Web terminalVisible (SessionChat state): survives rotation, resets on a
     // fresh app entry like the web's per-mount useState.
@@ -555,7 +557,7 @@ internal fun ChatScreen(
                         } else {
                             null
                         },
-                        onDelete = { deleteDialogOpen = true },
+                        onDelete = { deleteDialogTitle = state.header.title },
                     )
                 }
             }
@@ -788,26 +790,27 @@ internal fun ChatScreen(
         )
     }
     if (renameDialogOpen) {
+        val titleSuggestionAvailable by viewModel.titleSuggestionAvailable.collectAsState()
         RenameSessionDialog(
             initialName = state.header.name ?: state.header.title,
-            onConfirm = { name ->
-                renameDialogOpen = false
-                viewModel.renameSession(name)
-            },
+            onConfirm = { name -> viewModel.renameSession(name) },
             onDismiss = { renameDialogOpen = false },
+            onSuggestTitle = if (titleSuggestionAvailable) {
+                { viewModel.suggestSessionTitle() }
+            } else {
+                null
+            },
+            onConfirmGenerated = { text -> viewModel.updateSessionSummary(text) },
         )
     }
-    if (deleteDialogOpen) {
+    deleteDialogTitle?.let { title ->
         DeleteSessionDialog(
-            sessionTitle = state.header.title,
+            sessionTitle = title,
             // Web SessionHeader: entries present ⇒ "This will also delete N
             // scratchlist entries." appended to the base description.
             scratchlistCount = scratchlistCount,
-            onConfirm = {
-                deleteDialogOpen = false
-                viewModel.deleteSession()
-            },
-            onDismiss = { deleteDialogOpen = false },
+            onConfirm = { viewModel.deleteSession() },
+            onDismiss = { deleteDialogTitle = null },
         )
     }
     if (exportDialogOpen && sessionExport != null) {
@@ -834,6 +837,7 @@ internal fun ChatScreen(
             pending = conversationHistory.opPending,
             onConfirm = viewModel::confirmHistoryAction,
             onDismiss = viewModel::dismissHistoryDialog,
+            refusal = conversationHistory.refusal,
         )
     }
     if (conversationHistory.rewindFallbackLocalId != null) {
@@ -841,6 +845,7 @@ internal fun ChatScreen(
             pending = conversationHistory.opPending,
             onConfirm = viewModel::confirmRewindFallback,
             onDismiss = viewModel::dismissRewindFallback,
+            refusal = conversationHistory.refusal,
         )
     }
     messageInfoBlock?.let { infoBlock ->
@@ -1332,9 +1337,6 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         ChatNotice.ScheduleAttachmentConflict -> says(R.string.chat_notice_schedule_attachment_conflict)
         ChatNotice.QueuedAlreadyDelivered -> says(R.string.chat_notice_already_delivered)
         ChatNotice.PermissionAlreadyHandled -> says(R.string.chat_notice_request_already_handled)
-        ChatNotice.DeleteConflictActive -> says(R.string.sessions_error_delete_active)
-        is ChatNotice.RenameFailed -> failed(R.string.chat_notice_rename_failed, notice.detail)
-        is ChatNotice.DeleteFailed -> failed(R.string.chat_notice_delete_failed, notice.detail)
         is ChatNotice.ReopenFailed -> failed(R.string.sessions_reopen_failed_fallback, notice.detail)
         is ChatNotice.CancelQueuedFailed -> failed(R.string.chat_notice_cancel_failed, notice.detail)
         is ChatNotice.SteerFailed -> failed(R.string.chat_notice_steer_failed, notice.detail)
@@ -1344,8 +1346,6 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         is ChatNotice.ModelsLoadFailed -> failed(R.string.chat_notice_models_failed, notice.detail)
         is ChatNotice.ReadStateFailed -> failed(R.string.chat_notice_read_state_failed, notice.detail)
         is ChatNotice.ConfigUpdateFailed -> failed(R.string.chat_notice_config_failed, notice.detail)
-        is ChatNotice.ForkFailed -> failed(R.string.chat_notice_fork_failed, notice.detail)
-        is ChatNotice.RewindFailed -> failed(R.string.chat_notice_rewind_failed, notice.detail)
         ChatNotice.RewindDiverged -> says(R.string.chat_notice_rewind_diverged)
         ChatNotice.SendCancelled -> says(R.string.chat_notice_send_cancelled)
         ChatNotice.SendCancelPending -> says(R.string.chat_notice_send_cancel_pending)

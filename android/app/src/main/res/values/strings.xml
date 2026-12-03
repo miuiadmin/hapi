@@ -457,24 +457,26 @@
     <string name="toast_task_completed">Task completed</string>
     <!-- web `toast.task.failed` -->
     <string name="toast_task_failed">Task failed</string>
-    <string name="sessions_error_summary">Couldn\'t save the generated title</string>
-    <string name="sessions_error_rename">Rename failed</string>
-    <string name="sessions_error_delete">Delete failed</string>
     <string name="sessions_error_delete_active">Session is still active — archive it first</string>
     <string name="sessions_reopen_failed_fallback">Failed to reopen session</string>
-    <string name="sessions_rename_title">Rename session</string>
+    <string name="sessions_rename_title">Rename Session</string>
     <string name="sessions_action_rename_save">Save</string>
     <string name="sessions_action_copy_reference">Copy reference</string>
     <string name="sessions_reference_copied">Reference copied</string>
     <string name="sessions_rename_suggest">Generate</string>
     <string name="sessions_rename_suggesting">Generating…</string>
     <string name="sessions_rename_suggest_error">Failed to generate a title. Please try again.</string>
+    <string name="sessions_rename_error">Failed to rename. Please try again.</string>
+    <string name="sessions_rename_saving">Saving…</string>
+    <string name="sessions_delete_pending">Deleting…</string>
+    <string name="sessions_delete_conflict">Not deleted: this session still has a running job. Once the session list refreshes, the delete prompt will mention the job — confirm again to clear it along with the session.</string>
+    <string name="sessions_delete_live_meter">“%1$s” is still reporting. Wait for it to finish before deleting the session; no further archive is needed.</string>
     <string name="sessions_rename_placeholder">Session name</string>
-    <string name="sessions_delete_title">Delete session?</string>
-    <string name="sessions_delete_message">“%1$s” and its message history will be removed from the hub permanently. Active sessions must be archived first.</string>
+    <string name="sessions_delete_title">Delete Session</string>
+    <string name="sessions_delete_message">Are you sure you want to delete \"%1$s\"? This action cannot be undone.</string>
     <plurals name="sessions_delete_scratchlist_entries">
-        <item quantity="one">This will also delete %1$d scratchlist entry.</item>
-        <item quantity="other">This will also delete %1$d scratchlist entries.</item>
+        <item quantity="one">This will also delete 1 scratchlist entry.</item>
+        <item quantity="other">This will also delete %d scratchlist entries.</item>
     </plurals>
     <string name="sessions_cancel">Cancel</string>
 
@@ -552,8 +554,6 @@
     <string name="chat_notice_scratchlist_rehydrate_failed">Couldn’t re-add some attachments to the composer</string>
     <string name="chat_notice_attachments_uploading">Attachments are still uploading — wait, or retry/remove the failed ones</string>
     <string name="chat_notice_resume_failed">Resume failed</string>
-    <string name="chat_notice_rename_failed">Failed to rename session</string>
-    <string name="chat_notice_delete_failed">Failed to delete session</string>
     <string name="chat_notice_cancel_failed">Could not cancel — the message is still there</string>
     <string name="chat_notice_edit_kept_draft">The composer holds a draft, so this message was left in place.</string>
     <string name="chat_notice_edit_schedule_dropped">Schedule dropped — attachments cannot be scheduled</string>
@@ -566,18 +566,16 @@
     <string name="chat_notice_request_failed">Request failed</string>
     <string name="chat_notice_models_failed">Failed to load models</string>
     <string name="chat_notice_config_failed">Failed to update session</string>
-    <string name="chat_notice_fork_failed">Failed to fork conversation</string>
-    <string name="chat_notice_rewind_failed">Failed to rewind conversation</string>
     <string name="chat_notice_rewind_diverged">Rewind outcome is unknown — this session’s history needs reconciliation</string>
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->
     <string name="chat_history_fork">Fork</string>
     <string name="chat_history_fork_confirm_title">Fork conversation</string>
-    <string name="chat_history_fork_confirm_description">Create a new session from this point?\nThe current session will not be changed.</string>
+    <string name="chat_history_fork_confirm_description">Create a new session from this point? The current session will not be changed.</string>
     <string name="chat_history_fork_pending">Forking…</string>
     <string name="chat_history_rewind">Rewind</string>
     <string name="chat_history_rewind_confirm_title">Rewind conversation</string>
-    <string name="chat_history_rewind_confirm_description">Rewind this session to this point?\nLater conversation history will be permanently removed. Files will not be changed.</string>
+    <string name="chat_history_rewind_confirm_description">Rewind this session to this point? Later conversation history will be permanently removed. Files will not be changed.</string>
     <string name="chat_history_rewind_pending">Rewinding…</string>
     <string name="chat_history_rewind_fallback_title">Rewind unavailable</string>
     <string name="chat_history_rewind_fallback_description">HAPI did not change this session because its native Codex boundary is ambiguous.\nCreate a new session before this point instead? The current session will not be changed.</string>

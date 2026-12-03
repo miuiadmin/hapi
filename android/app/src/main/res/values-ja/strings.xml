@@ -397,14 +397,33 @@
     <!-- web `files.directories.download.error.*` (were missing in Japanese) -->
     <string name="files_download_failed">ダウンロードに失敗しました</string>
     <string name="files_download_failed_default">ファイルをダウンロードできませんでした。</string>
-    <string name="sessions_error_rename">名前の変更に失敗しました</string>
-    <string name="sessions_error_delete">削除に失敗しました</string>
     <string name="sessions_error_delete_active">セッションはまだアクティブです。先にアーカイブしてください</string>
     <string name="sessions_reopen_failed_fallback">セッションの再開に失敗しました</string>
     <string name="sessions_rename_title">セッション名を変更</string>
     <string name="sessions_rename_placeholder">セッション名</string>
-    <string name="sessions_delete_title">セッションを削除しますか？</string>
-    <string name="sessions_delete_message">「%1$s」とそのメッセージ履歴は Hub から完全に削除されます。アクティブなセッションは先にアーカイブする必要があります。</string>
+    <string name="sessions_rename_suggest_error">タイトルを生成できませんでした。もう一度お試しください。</string>
+    <string name="sessions_rename_error">名前を変更できませんでした。もう一度お試しください。</string>
+    <string name="sessions_rename_saving">保存中…</string>
+    <string name="sessions_delete_pending">削除中…</string>
+    <string name="sessions_delete_conflict">削除できませんでした：このセッションには実行中のジョブが残っています。セッション一覧が更新されると削除確認にジョブの警告が表示されるので、もう一度確認するとジョブごと削除されます。</string>
+    <string name="sessions_delete_live_meter">「%1$s」はまだ進捗を送信しています。終了してからセッションを削除してください。再アーカイブは不要です。</string>
+    <string name="sessions_delete_title">セッションを削除</string>
+    <string name="sessions_delete_message">「%1$s」を削除してもよろしいですか？この操作は元に戻せません。</string>
+    <string name="chat_history_fork">フォーク</string>
+    <string name="chat_history_fork_confirm_title">会話をフォーク</string>
+    <string name="chat_history_fork_confirm_description">この時点から新しいセッションを作成しますか？現在のセッションは変更されません。</string>
+    <string name="chat_history_fork_pending">フォーク中…</string>
+    <string name="chat_history_rewind">巻き戻し</string>
+    <string name="chat_history_rewind_confirm_title">会話を巻き戻し</string>
+    <string name="chat_history_rewind_confirm_description">このセッションをこの時点まで巻き戻しますか？以降の会話履歴は完全に削除されます。ファイルは変更されません。</string>
+    <string name="chat_history_rewind_pending">巻き戻し中…</string>
+    <string name="chat_history_rewind_fallback_title">巻き戻しできません</string>
+    <string name="chat_history_rewind_fallback_description">ネイティブの Codex の境界が不明確なため、HAPI はこのセッションを変更しませんでした。\n代わりに、この時点より前から新しいセッションを作成しますか？現在のセッションは変更されません。</string>
+    <string name="chat_history_rewind_fallback_fork">ここからフォーク</string>
+    <string name="chat_history_rewind_fallback_pending">フォーク中…</string>
+    <plurals name="sessions_delete_scratchlist_entries">
+        <item quantity="other">スクラッチリストの項目 %d 件も削除されます。</item>
+    </plurals>
     <string name="sessions_cancel">キャンセル</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
@@ -443,8 +462,6 @@
     <string name="chat_notice_park_failed">下書きを退避できませんでした。Hub との接続を確認してください</string>
     <string name="chat_notice_attachments_uploading">添付ファイルをアップロード中です。完了までお待ちいただくか、失敗したものを再試行または削除してください</string>
     <string name="chat_notice_resume_failed">再開に失敗しました</string>
-    <string name="chat_notice_rename_failed">セッション名の変更に失敗しました</string>
-    <string name="chat_notice_delete_failed">セッションの削除に失敗しました</string>
     <string name="chat_notice_cancel_failed">キャンセルできませんでした。メッセージは残っています</string>
     <string name="chat_notice_edit_kept_draft">入力欄に下書きがあるため、このメッセージは元のまま残しました。</string>
     <string name="chat_notice_edit_schedule_dropped">予約を解除しました。添付ファイルは予約送信できません</string>

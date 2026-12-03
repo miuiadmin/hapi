@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -25,74 +26,119 @@ import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.ui.components.HapiDialogError
 import app.hapi.companion.ui.components.HapiTextField
-import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
  * Session-op confirmation dialogs (B-M3ce), shared by the session-list sheet
- * and the chat top-bar overflow menu.
+ * and the chat top-bar overflow menu. The rename and delete dialogs wait for
+ * the answer of what they asked (web `RenameSessionDialog`,
+ * `DeleteSessionDialog`): the button says the request is on its way, a
+ * refusal is said inside the dialog, and it closes only when the hub did it.
  */
 
+/** What the rename dialog could not do, and the web's one sentence for it. */
+private enum class RenameFailure(val words: Int) {
+    /** The hub refused the save (`dialog.rename.error`). */
+    Save(R.string.sessions_rename_error),
+
+    /** No title came back (`dialog.rename.generateError`). */
+    Generate(R.string.sessions_rename_suggest_error),
+}
+
 /**
- * Rename prompt: prefilled text field, confirm disabled while blank (hub: 1–255 chars).
+ * Rename prompt (web `RenameSessionDialog`): the name in a field, and a
+ * footer with Cancel at the start of the row and Save at its end — with
+ * "Generate" (outlined) before Save when the hub suggests titles (capability
+ * `titleSuggestion`).
  *
- * When [onSuggestTitle] is present (hub capability `titleSuggestion`) an
- * extra Suggest button appears. It mirrors the web `RenameSessionDialog`
- * save semantics: an **unedited** generated title saves via
- * [onConfirmGenerated] (the hub summary), while anything typed or edited
- * saves via [onConfirm] (a plain rename).
+ * It mirrors the web's save semantics: an **unedited** generated title saves
+ * via [onConfirmGenerated] (the hub summary), while anything typed or edited
+ * saves via [onConfirm] (a plain rename); an untouched name closes without a
+ * request.
+ *
+ * The dialog waits for the hub's answer (web `isPending`): while a save or a
+ * generation is on its way Cancel is disabled, and Save reads "Saving…"
+ * (the web's `isPending` is true for the suggestion's request as well). What
+ * failed is said in the red block under the field — one sentence for a save
+ * the hub refused (`dialog.rename.error`), one for a generation
+ * (`dialog.rename.generateError`) — and the dialog stays, asking again. The
+ * close button, back and a touch outside still close it, as on the web; of a
+ * request that fails after that nothing is said, as on the web.
  */
 @Composable
 fun RenameSessionDialog(
     initialName: String,
-    onConfirm: (String) -> Unit,
+    /** Saves; throws when the hub refused (web `onRename` / `onUpdateSummary`). */
+    onConfirm: suspend (String) -> Unit,
     onDismiss: () -> Unit,
     onSuggestTitle: (suspend () -> String)? = null,
-    onConfirmGenerated: ((String) -> Unit)? = null,
+    onConfirmGenerated: (suspend (String) -> Unit)? = null,
 ) {
     var name by remember { mutableStateOf(initialName) }
     // Web's draftSource: 'manual' | 'generated'. Typing flips generated → manual,
     // so an edited suggestion saves as a rename, an untouched one as the summary.
     var generatedDraft by remember { mutableStateOf(false) }
     var generating by remember { mutableStateOf(false) }
-    var suggestFailed by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<RenameFailure?>(null) }
     val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    val busy = generating || saving
+
+    // The web's field is disabled from the moment the form is asked to work, so it loses the focus
+    // (and the phone its keyboard): the ring and the caret go, and what failed is not behind the keys.
+    fun leaveTheField() = focus.clearFocus()
 
     fun submit() {
         val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() || busy) return
         // Unedited manual no-op: the web closes without a request.
         if (!generatedDraft && trimmed == initialName.trim()) {
             onDismiss()
             return
         }
-        if (generatedDraft && onConfirmGenerated != null) {
-            onConfirmGenerated(trimmed)
-        } else {
-            onConfirm(trimmed)
+        leaveTheField()
+        scope.launch {
+            saving = true
+            failure = null
+            try {
+                if (generatedDraft && onConfirmGenerated != null) {
+                    onConfirmGenerated(trimmed)
+                } else {
+                    onConfirm(trimmed)
+                }
+                // Saved: the dialog goes, once the caller's action has run to its answer.
+                onDismiss()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (refusal: Exception) {
+                // Whatever the hub said of it, the web's is one sentence.
+                failure = RenameFailure.Save
+            } finally {
+                saving = false
+            }
         }
-        // The caller closes the dialog after wiring its action.
-        onDismiss()
     }
 
     HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sessions_rename_title)) },
         text = {
-            // The web's form is `mt-4`: 16px under the title (10px more than the slot's 6).
-            Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // The web's form is `mt-4` — 16px under the title (10px more than the slot's 6) —
+            // and its parts 16px apart (`gap-4`): the field, what failed, then the footer.
+            Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 // The web's form field: 16px of text in a 46px box, a ring in the button color while it has the focus.
                 HapiTextField(
                     value = name,
                     onValueChange = {
                         name = it.take(255)
                         generatedDraft = false
-                        suggestFailed = false
                     },
-                    enabled = !generating,
+                    enabled = !busy,
                     placeholder = stringResource(R.string.sessions_rename_placeholder),
                     label = stringResource(R.string.sessions_rename_title),
                     tag = "rename-session-field",
@@ -102,54 +148,50 @@ fun RenameSessionDialog(
                     maxLength = 255,
                     autoFocus = true,
                 )
-                if (suggestFailed) {
-                    Text(
-                        text = stringResource(R.string.sessions_rename_suggest_error),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = HapiPalette.red500,
-                    )
-                }
+                failure?.let { HapiDialogError(stringResource(it.words)) }
             }
         },
         confirmButton = {},
-        // The web's footer: Cancel at the start of the row; Suggest (outlined) and Save at its end.
+        // The web's footer: Cancel at the start of the row; Generate (outlined) and Save at its end.
         footer = {
             // The start of the row: the button takes what its label needs, inside the free space.
             Box(Modifier.weight(1f)) {
-                HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss, enabled = !generating)
+                HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss, enabled = !busy)
             }
             if (onSuggestTitle != null) {
                 HapiButton(
                     label = stringResource(if (generating) R.string.sessions_rename_suggesting else R.string.sessions_rename_suggest),
                     onClick = {
+                        if (busy) return@HapiButton
+                        leaveTheField()
                         scope.launch {
                             generating = true
-                            suggestFailed = false
+                            failure = null
                             try {
                                 val suggested = onSuggestTitle().trim()
                                 if (suggested.isEmpty()) {
-                                    suggestFailed = true
+                                    failure = RenameFailure.Generate
                                 } else {
                                     name = suggested.take(255)
                                     generatedDraft = true
                                 }
                             } catch (cancellation: CancellationException) {
                                 throw cancellation
-                            } catch (failure: Exception) {
-                                suggestFailed = true
+                            } catch (refusal: Exception) {
+                                failure = RenameFailure.Generate
                             } finally {
                                 generating = false
                             }
                         }
                     },
-                    enabled = !generating,
+                    enabled = !busy,
                     variant = HapiButtonVariant.Outline,
                 )
             }
             HapiDialogConfirmButton(
-                stringResource(if (generating) R.string.sessions_rename_suggesting else R.string.sessions_action_rename_save),
+                stringResource(if (saving) R.string.sessions_rename_saving else R.string.sessions_action_rename_save),
                 onClick = { submit() },
-                enabled = name.isNotBlank() && !generating,
+                enabled = name.isNotBlank() && !busy,
             )
         },
     )
@@ -164,14 +206,27 @@ fun RenameSessionDialog(
  * count too); at [scratchlistCount] 0 (or no wired store) the base copy alone
  * shows, with no scratchlist mention. Only the chat screen (web: the session
  * detail header) passes a count — the list-page delete stays bare, as on web.
+ *
+ * The dialog waits for the hub's answer (web `ConfirmDialog` with
+ * `keepOpenAfterConfirm`): while the request is on its way Delete reads
+ * "Deleting…" and Cancel is disabled; a refusal is said in the red block
+ * under the description — the hub's sentence, or the one sentence for a job
+ * of the session's that is still running — and the dialog stays; it closes
+ * when the hub did it. The close button, back and a touch outside still close
+ * it, as on the web.
  */
 @Composable
 fun DeleteSessionDialog(
     sessionTitle: String,
-    onConfirm: () -> Unit,
+    /** Deletes; throws when the hub refused (web `DeleteSessionDialog`'s `onConfirm`). */
+    onConfirm: suspend () -> Unit,
     onDismiss: () -> Unit,
     scratchlistCount: Int = 0,
 ) {
+    var pending by remember { mutableStateOf(false) }
+    var refusal by remember { mutableStateOf<DialogRefusal?>(null) }
+    val scope = rememberCoroutineScope()
+    val said = refusal
     HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sessions_delete_title)) },
@@ -193,11 +248,41 @@ fun DeleteSessionDialog(
                 )
             }
         },
+        // The web's `mt-3`: what the dialog says of a refusal, 12px under its description
+        // (the slot's own 12; the buttons follow 16px under, as ever).
+        content = if (said == null) {
+            null
+        } else {
+            { HapiDialogError(said.words()) }
+        },
         confirmButton = {
-            HapiDialogConfirmButton(stringResource(R.string.sessions_action_delete), onClick = onConfirm, variant = HapiButtonVariant.Destructive)
+            HapiDialogConfirmButton(
+                // Web: `isPending ? 'dialog.delete.confirming' : 'dialog.delete.confirm'`.
+                stringResource(if (pending) R.string.sessions_delete_pending else R.string.sessions_action_delete),
+                onClick = {
+                    if (pending) return@HapiDialogConfirmButton
+                    scope.launch {
+                        pending = true
+                        refusal = null
+                        try {
+                            onConfirm()
+                            // Deleted: the dialog goes.
+                            onDismiss()
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (error: Exception) {
+                            refusal = deleteRefusal(error)
+                        } finally {
+                            pending = false
+                        }
+                    }
+                },
+                enabled = !pending,
+                variant = HapiButtonVariant.Destructive,
+            )
         },
         dismissButton = {
-            HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss)
+            HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss, enabled = !pending)
         },
     )
 }
@@ -236,6 +321,19 @@ fun MarkAllReadDialog(
 private fun RenameSessionDialogPreview() {
     HapiTheme {
         RenameSessionDialog(initialName = "Fixture sweep", onConfirm = {}, onDismiss = {})
+    }
+}
+
+@Preview
+@Composable
+private fun RenameSessionDialogRefusedPreview() {
+    HapiTheme {
+        RenameSessionDialog(
+            initialName = "Fixture sweep",
+            onConfirm = { throw IllegalStateException("refused") },
+            onDismiss = {},
+            onSuggestTitle = { "A swept fixture" },
+        )
     }
 }
 

@@ -1,5 +1,6 @@
 package app.hapi.companion.ui.components
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import app.hapi.companion.R
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 
@@ -173,6 +175,31 @@ fun HapiAlertDialog(
                 }
             }
         }
+    }
+}
+
+/**
+ * What a dialog says of a confirm that failed, under what it asked (web
+ * `ConfirmDialog` and `RenameSessionDialog`: the dialog stays, and asks
+ * again): 14/20 in the red of a tool that failed, on a pale red block with
+ * 6px corners and 12px inside — `bg-red-50 p-3 text-sm text-red-600`, which
+ * in a dark theme is `bg-red-900` at a fifth with the word in `text-red-400`.
+ */
+@Composable
+fun HapiDialogError(text: String, modifier: Modifier = Modifier) {
+    val dark = MaterialTheme.hapiTokens.isDark
+    Box(
+        modifier
+            .fillMaxWidth()
+            .testTag("hapi-dialog-error")
+            .background(if (dark) HapiPalette.red900.copy(alpha = 0.2f) else HapiPalette.red50, RoundedCornerShape(6.dp))
+            .padding(12.dp),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start),
+            color = if (dark) HapiPalette.red400 else HapiPalette.red600,
+        )
     }
 }
 

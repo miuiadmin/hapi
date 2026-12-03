@@ -1,6 +1,5 @@
 package app.hapi.companion.feature.sessions
 
-import app.hapi.data.api.ApiError
 import app.hapi.data.sse.ConnectionState
 import app.hapi.data.store.LastSeenState
 import app.hapi.data.store.LastSeenStore
@@ -888,34 +887,26 @@ class SessionListViewModel(
         }
     }
 
-    /** `PATCH /sessions/:id` rename with optimistic `metadata.name`; failures surface on [errors]. */
-    fun renameSession(sessionId: String, name: String) {
+    /**
+     * `PATCH /sessions/:id` rename with optimistic `metadata.name` — suspending
+     * so the rename dialog stays open until the hub answers and shows a refusal
+     * inline (web `RenameSessionDialog`). Runs on [scope] so the store settles
+     * even if the dialog leaves composition mid-flight.
+     */
+    suspend fun renameSession(sessionId: String, name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
-        scope.launch {
-            try {
-                sessionStore.renameSession(sessionId, trimmed)
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                _errors.tryEmit(SessionListError.RenameFailed(sessionId, error.message))
-            }
-        }
+        runOnScope(scope) { sessionStore.renameSession(sessionId, trimmed) }
     }
 
-    /** `PATCH /sessions/:id/summary` with optimistic `metadata.summary`; failures surface on [errors]. */
-    fun updateSessionSummary(sessionId: String, text: String) {
+    /**
+     * `PATCH /sessions/:id/summary` with optimistic `metadata.summary` —
+     * suspending for the rename dialog's generated-title save path.
+     */
+    suspend fun updateSessionSummary(sessionId: String, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        scope.launch {
-            try {
-                sessionStore.updateSessionSummary(sessionId, trimmed)
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                _errors.tryEmit(SessionListError.SummaryFailed(sessionId, error.message))
-            }
-        }
+        runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed) }
     }
 
     /**
@@ -925,24 +916,14 @@ class SessionListViewModel(
     suspend fun suggestSessionTitle(sessionId: String): String =
         sessionStore.suggestSessionTitle(sessionId)
 
-    /** `DELETE /sessions/:id` with optimistic removal; 409 while active gets explicit wording (in the UI). */
-    fun deleteSession(sessionId: String) {
-        scope.launch {
-            try {
-                sessionStore.deleteSession(sessionId)
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                val stillActive = error is ApiError && error.status == 409
-                _errors.tryEmit(
-                    SessionListError.DeleteFailed(
-                        sessionId = sessionId,
-                        message = if (stillActive) null else error.message,
-                        stillActive = stillActive,
-                    ),
-                )
-            }
-        }
+    /**
+     * `DELETE /sessions/:id` with optimistic removal — suspending so the delete
+     * dialog stays open until the hub answers and shows a refusal inline (web
+     * `DeleteSessionDialog`). Runs on [scope] so the store settles even if the
+     * dialog leaves composition mid-flight.
+     */
+    suspend fun deleteSession(sessionId: String) {
+        runOnScope(scope) { sessionStore.deleteSession(sessionId) }
     }
 
     /**
@@ -1420,14 +1401,6 @@ sealed interface SessionListError {
 
     /** [message] is the hub's sentence when it gave one (web `formatArchiveError`); [neverAnswered] when the request did not get through at all. */
     data class ArchiveFailed(override val sessionId: String, override val message: String?, val neverAnswered: Boolean = false) : SessionListError
-    data class RenameFailed(override val sessionId: String, override val message: String?) : SessionListError
-    data class SummaryFailed(override val sessionId: String, override val message: String?) : SessionListError
-    data class DeleteFailed(
-        override val sessionId: String,
-        override val message: String?,
-        /** `DELETE` answered 409 — session still active; UI shows the archive-first wording. */
-        val stillActive: Boolean = false,
-    ) : SessionListError
     /** [message] is the hub's sentence when it gave one ([formatReopenError]); [neverAnswered] when the request did not get through at all. */
     data class ReopenFailed(override val sessionId: String, override val message: String?, val neverAnswered: Boolean = false) : SessionListError
 

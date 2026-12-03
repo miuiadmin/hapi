@@ -100,6 +100,8 @@ describe('design tokens generated from the web theme', () => {
             'sky-500': '#00a6f4',
             'sky-600': '#0084d1',
             'amber-700': '#bb4d00',
+            'red-50': '#fef2f2',
+            'red-900': '#82181a',
         }
         const indexCss = readFileSync(stylesheetPath(), 'utf8')
         const themeCss = readFileSync(tailwindThemePath(), 'utf8')

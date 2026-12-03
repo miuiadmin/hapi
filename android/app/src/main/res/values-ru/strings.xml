@@ -458,9 +458,6 @@
     <string name="toast_task_completed">Задача завершена</string>
     <!-- web `toast.task.failed` -->
     <string name="toast_task_failed">Задача не удалась</string>
-    <string name="sessions_error_summary">Не удалось сохранить сгенерированное имя</string>
-    <string name="sessions_error_rename">Не удалось переименовать</string>
-    <string name="sessions_error_delete">Не удалось удалить</string>
     <string name="sessions_error_delete_active">Сессия ещё активна — сначала архивируйте её</string>
     <string name="sessions_reopen_failed_fallback">Не удалось открыть сессию заново</string>
     <string name="sessions_rename_title">Переименовать сессию</string>
@@ -469,15 +466,20 @@
     <string name="sessions_reference_copied">Ссылка скопирована</string>
     <string name="sessions_rename_suggest">Сгенерировать</string>
     <string name="sessions_rename_suggesting">Генерация…</string>
-    <string name="sessions_rename_suggest_error">Не удалось сгенерировать имя. Попробуйте ещё раз.</string>
-    <string name="sessions_rename_placeholder">Имя сессии</string>
-    <string name="sessions_delete_title">Удалить сессию?</string>
-    <string name="sessions_delete_message">«%1$s» и история её сообщений будут навсегда удалены с хаба. Активные сессии сначала нужно архивировать.</string>
+    <string name="sessions_rename_suggest_error">Не удалось сгенерировать название. Попробуйте ещё раз.</string>
+    <string name="sessions_rename_error">Не удалось переименовать. Попробуйте ещё раз.</string>
+    <string name="sessions_rename_saving">Сохранение…</string>
+    <string name="sessions_delete_pending">Удаление…</string>
+    <string name="sessions_delete_conflict">Не удалено: в этой сессии всё ещё есть выполняющаяся задача. После обновления списка сессий в подтверждении удаления появится предупреждение о задаче — подтвердите ещё раз, чтобы удалить её вместе с сессией.</string>
+    <string name="sessions_delete_live_meter">«%1$s» ещё передаёт данные. Дождитесь завершения, затем удалите сессию. Повторная архивация не нужна.</string>
+    <string name="sessions_rename_placeholder">Название сессии</string>
+    <string name="sessions_delete_title">Удалить сессию</string>
+    <string name="sessions_delete_message">Вы уверены, что хотите удалить «%1$s»? Это действие необратимо.</string>
     <plurals name="sessions_delete_scratchlist_entries">
-        <item quantity="one">Будет также удалена %1$d заметка.</item>
-        <item quantity="few">Будут также удалены %1$d заметки.</item>
-        <item quantity="many">Будут также удалены %1$d заметок.</item>
-        <item quantity="other">Будут также удалены %1$d заметки.</item>
+        <item quantity="one">Также будет удалена %d запись блокнота.</item>
+        <item quantity="few">Также будут удалены записи блокнота: %d.</item>
+        <item quantity="many">Также будут удалены записи блокнота: %d.</item>
+        <item quantity="other">Также будут удалены записи блокнота: %d.</item>
     </plurals>
     <string name="sessions_cancel">Отмена</string>
 
@@ -555,8 +557,6 @@
     <string name="chat_notice_scratchlist_rehydrate_failed">Не удалось вернуть часть вложений в поле ввода</string>
     <string name="chat_notice_attachments_uploading">Вложения ещё загружаются — подождите либо повторите или удалите неудачные</string>
     <string name="chat_notice_resume_failed">Не удалось возобновить</string>
-    <string name="chat_notice_rename_failed">Не удалось переименовать сессию</string>
-    <string name="chat_notice_delete_failed">Не удалось удалить сессию</string>
     <string name="chat_notice_cancel_failed">Не удалось отменить — сообщение на месте</string>
     <string name="chat_notice_edit_kept_draft">В поле ввода есть черновик, поэтому сообщение оставлено на месте.</string>
     <string name="chat_notice_edit_schedule_dropped">Расписание убрано — вложения нельзя отправить по расписанию</string>
@@ -569,8 +569,6 @@
     <string name="chat_notice_request_failed">Запрос не выполнен</string>
     <string name="chat_notice_models_failed">Не удалось загрузить модели</string>
     <string name="chat_notice_config_failed">Не удалось обновить сессию</string>
-    <string name="chat_notice_fork_failed">Не удалось создать форк диалога</string>
-    <string name="chat_notice_rewind_failed">Не удалось откатить диалог</string>
     <string name="chat_notice_rewind_diverged">Результат отката неизвестен — история этой сессии требует выверки</string>
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->

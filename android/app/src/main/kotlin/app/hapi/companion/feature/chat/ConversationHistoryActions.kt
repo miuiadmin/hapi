@@ -3,7 +3,6 @@ package app.hapi.companion.feature.chat
 import app.hapi.data.api.ApiError
 import app.hapi.protocol.wire.boolOrNull
 import app.hapi.protocol.wire.objOrNull
-import app.hapi.protocol.wire.stringOrNull
 import kotlinx.serialization.json.Json
 
 /**
@@ -96,22 +95,6 @@ fun messageHistoryActions(
  * known-safe — web offers a "Fork here" fallback dialog for it.
  */
 const val REWIND_FALLBACK_CODE = "ambiguous_native_boundary_fork_safe"
-
-/**
- * Human-readable history-action failure (mirror of `formatReopenError`):
- * prefer the hub's `{error}` string, fall back to the raw exception text.
- * Null lets the UI show its localized fallback.
- */
-fun formatHistoryActionError(error: Exception): String? {
-    val fallback = error.message
-    val body = (error as? ApiError)?.body ?: return fallback
-    val parsed = try {
-        Json.parseToJsonElement(body).objOrNull
-    } catch (_: Exception) {
-        null
-    } ?: return fallback
-    return parsed["error"].stringOrNull ?: fallback
-}
 
 /**
  * Whether a rewind failure carries `hydrateFailed: true` — the hub could

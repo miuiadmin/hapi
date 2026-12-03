@@ -260,7 +260,7 @@ class ChatViewModelConversationHistoryTest {
     }
 
     @Test
-    fun `fork failure closes the dialog surfaces the hub error and releases pending`() = runTest {
+    fun `fork failure keeps the dialog open with the hub error and releases pending`() = runTest {
         val api = HistoryApi()
         api.forkFailure = ApiError(
             status = 409,
@@ -275,19 +275,21 @@ class ChatViewModelConversationHistoryTest {
         h.viewModel.requestForkCurrent()
         h.viewModel.conversationHistory.first { it.dialog != null }
         h.viewModel.confirmHistoryAction()
-        val settled = h.viewModel.conversationHistory.first { it.dialog == null && !it.opPending }
+        val settled = h.viewModel.conversationHistory.first { it.refusal != null && !it.opPending }
 
-        assertNull(settled.dialog)
+        assertEquals(PendingHistoryAction.ForkCurrent, settled.dialog)
+        assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("Session is busy"), settled.refusal)
         withTimeout(1_000) { api.forkCalls.first { it.isNotEmpty() } }
-        val notice = events.filterIsInstance<ChatEvent.Notice>().singleOrNull()?.notice
-        assertEquals(ChatNotice.ForkFailed("Session is busy"), notice)
+        assertTrue(events.filterIsInstance<ChatEvent.Notice>().isEmpty(), "a fork refusal stays in the dialog, never a toast")
 
-        // Pending released — a fresh request opens a dialog again.
+        // Pending released — dismissing closes and clears the refusal, and a fresh request opens cleanly.
+        h.viewModel.dismissHistoryDialog()
+        val closed = h.viewModel.conversationHistory.first { it.dialog == null }
+        assertNull(closed.refusal)
         h.viewModel.requestForkCurrent()
-        assertEquals(
-            PendingHistoryAction.ForkCurrent,
-            h.viewModel.conversationHistory.first { it.dialog != null }.dialog,
-        )
+        val reopened = h.viewModel.conversationHistory.first { it.dialog != null }
+        assertEquals(PendingHistoryAction.ForkCurrent, reopened.dialog)
+        assertNull(reopened.refusal)
         h.viewModel.stop()
     }
 
@@ -413,7 +415,7 @@ class ChatViewModelConversationHistoryTest {
     }
 
     @Test
-    fun `plain rewind failure surfaces the hub error text`() = runTest {
+    fun `plain rewind failure keeps the dialog open with the hub error text`() = runTest {
         val api = HistoryApi()
         api.rewindFailure = ApiError(
             status = 409,
@@ -428,12 +430,44 @@ class ChatViewModelConversationHistoryTest {
         h.viewModel.requestRewind("u-local-1")
         h.viewModel.conversationHistory.first { it.dialog != null }
         h.viewModel.confirmHistoryAction()
-        h.viewModel.conversationHistory.first { it.dialog == null && !it.opPending }
+        val settled = h.viewModel.conversationHistory.first { it.refusal != null && !it.opPending }
 
+        assertEquals(PendingHistoryAction.Rewind("u-local-1"), settled.dialog)
         assertEquals(
-            ChatNotice.RewindFailed("History boundary message not found or not yet invoked"),
-            events.filterIsInstance<ChatEvent.Notice>().singleOrNull()?.notice,
+            app.hapi.companion.feature.sessions.DialogRefusal.Said("History boundary message not found or not yet invoked"),
+            settled.refusal,
         )
+        assertTrue(events.filterIsInstance<ChatEvent.Notice>().isEmpty(), "a rewind refusal stays in the dialog, never a toast")
+
+        // Retrying clears the refusal and succeeds.
+        api.rewindFailure = null
+        api.tailResponses += tailWithOneTurn()
+        h.viewModel.confirmHistoryAction()
+        val done = h.viewModel.conversationHistory.first { it.dialog == null && !it.opPending }
+        assertNull(done.refusal)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `rewind fallback fork failure keeps the fallback dialog open with its refusal`() = runTest {
+        val api = HistoryApi()
+        api.rewindFailure = ApiError(status = 409, code = REWIND_FALLBACK_CODE, body = """{"code":"$REWIND_FALLBACK_CODE"}""")
+        api.forkFailure = ApiError(status = 500, body = """{"error":"runner unreachable"}""")
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+        val events = mutableListOf<ChatEvent>()
+        h.recordEvents(events)
+
+        h.viewModel.requestRewind("u-local-1")
+        h.viewModel.conversationHistory.first { it.dialog != null }
+        h.viewModel.confirmHistoryAction()
+        h.viewModel.conversationHistory.first { it.rewindFallbackLocalId == "u-local-1" && !it.opPending }
+
+        h.viewModel.confirmRewindFallback()
+        val settled = h.viewModel.conversationHistory.first { it.refusal != null && !it.opPending }
+        assertEquals("u-local-1", settled.rewindFallbackLocalId)
+        assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("runner unreachable"), settled.refusal)
+        assertTrue(events.filterIsInstance<ChatEvent.Notice>().isEmpty())
         h.viewModel.stop()
     }
 }

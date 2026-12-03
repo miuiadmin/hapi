@@ -30,6 +30,9 @@ import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.CursorReopenGate
+import app.hapi.companion.feature.sessions.DialogRefusal
+import app.hapi.companion.feature.sessions.dialogRefusal
+import app.hapi.companion.feature.sessions.runOnScope
 import app.hapi.companion.feature.sessions.formatReopenError
 import app.hapi.companion.feature.newsession.CursorModels
 import app.hapi.companion.feature.sessions.inactiveSessionCanResume
@@ -483,11 +486,6 @@ sealed interface ChatNotice {
     data object QueuedAlreadyDelivered : ChatNotice
     data object PermissionAlreadyHandled : ChatNotice
 
-    /** `DELETE` answered 409 — the session is still active (archive first). */
-    data object DeleteConflictActive : ChatNotice
-
-    data class RenameFailed(val detail: String?) : ChatNotice
-    data class DeleteFailed(val detail: String?) : ChatNotice
     data class ReopenFailed(val detail: String?) : ChatNotice
     data class CancelQueuedFailed(val detail: String?) : ChatNotice
     data class SteerFailed(val detail: String?) : ChatNotice
@@ -499,8 +497,6 @@ sealed interface ChatNotice {
     data class ModelsLoadFailed(val detail: String?) : ChatNotice
     data class ReadStateFailed(val detail: String?) : ChatNotice
     data class ConfigUpdateFailed(val detail: String?) : ChatNotice
-    data class ForkFailed(val detail: String?) : ChatNotice
-    data class RewindFailed(val detail: String?) : ChatNotice
 
     /** Rewind 500 `hydrateFailed` — the session's history diverged; outcome unknown. */
     data object RewindDiverged : ChatNotice
@@ -568,6 +564,11 @@ sealed interface PendingHistoryAction {
 data class ConversationHistoryUi(
     val dialog: PendingHistoryAction? = null,
     val opPending: Boolean = false,
+    /**
+     * What the hub said of a fork or a rewind it refused: said in the dialog
+     * that asked (web `ConfirmDialog`), which stays open; null when nothing is.
+     */
+    val refusal: DialogRefusal? = null,
     /**
      * Non-null while the rewind "fork here" fallback dialog is open — the
      * 409 `ambiguous_native_boundary_fork_safe` boundary local id.
@@ -1123,6 +1124,14 @@ class ChatViewModel(
     private val translateTogglePending = AtomicBoolean(false)
     private var featuresRequested = false
     private val mutableInputTranslationAvailable = MutableStateFlow(false)
+    private val mutableTitleSuggestionAvailable = MutableStateFlow(false)
+
+    /**
+     * The hub suggests titles (capability `titleSuggestion`): the rename
+     * dialog then has "Generate" (web `SessionHeader`: `onSuggestTitle` is
+     * passed only when `titleSuggestionAvailable`).
+     */
+    val titleSuggestionAvailable: StateFlow<Boolean> = mutableTitleSuggestionAvailable.asStateFlow()
 
     /**
      * `GET /api/features` `inputTranslation.available` — the hub has a
@@ -1439,18 +1448,22 @@ class ChatViewModel(
     /** Rewind fallback ("fork here") dialog: the boundary local id, or null. */
     private val rewindFallbackLocalId = MutableStateFlow<String?>(null)
 
+    /** What the hub said of a fork or a rewind it refused, for the dialog that asked. */
+    private val historyRefusal = MutableStateFlow<DialogRefusal?>(null)
+
     /**
      * Dialog-state projection for the chat screen: the pending confirm
-     * dialog, its in-flight flag, and the rewind fallback dialog. Deliberately
-     * outside the 100 ms-sampled transcript pipeline — dialog transitions
-     * must be immediate.
+     * dialog, its in-flight flag, the rewind fallback dialog, and what the hub
+     * said of a refusal. Deliberately outside the 100 ms-sampled transcript
+     * pipeline — dialog transitions must be immediate.
      */
     val conversationHistory: StateFlow<ConversationHistoryUi> = combine(
         historyDialog,
         historyActionPending,
         rewindFallbackLocalId,
-    ) { dialog, pending, fallback ->
-        ConversationHistoryUi(dialog = dialog, opPending = pending, rewindFallbackLocalId = fallback)
+        historyRefusal,
+    ) { dialog, pending, fallback, refusal ->
+        ConversationHistoryUi(dialog = dialog, opPending = pending, rewindFallbackLocalId = fallback, refusal = refusal)
     }.stateIn(scope, SharingStarted.Eagerly, ConversationHistoryUi())
 
     /**
@@ -2950,19 +2963,29 @@ class ChatViewModel(
 
     // ---------------------------------------------------------- session ops --
 
-    /** `PATCH /sessions/:id` rename — optimistic name in the store, rolled forward on failure. */
-    fun renameSession(name: String) {
+    /**
+     * `PATCH /sessions/:id` rename — optimistic name in the store, rolled
+     * forward on failure. Suspending: the rename dialog waits for the hub's
+     * answer and says a refusal itself (web `RenameSessionDialog`). The
+     * request runs on the ViewModel's scope, so it outlives the dialog.
+     */
+    suspend fun renameSession(name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
-        scope.launch {
-            try {
-                sessionStore.renameSession(sessionId, trimmed)
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.RenameFailed(error.message)))
-            }
-        }
+        runOnScope(scope) { sessionStore.renameSession(sessionId, trimmed) }
+    }
+
+    /** `POST /sessions/:id/title-suggestion` for the rename dialog's "Generate"; a failure is the dialog's to say. */
+    suspend fun suggestSessionTitle(): String = sessionStore.suggestSessionTitle(sessionId)
+
+    /**
+     * `PATCH /sessions/:id/summary` — the rename dialog's save of a title it
+     * generated (web `onUpdateSummary`). Suspending, like [renameSession].
+     */
+    suspend fun updateSessionSummary(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed) }
     }
 
     /** Explicit hub-owned `metadata.translateInput` wins; absent ⇒ the hub default (web parity). */
@@ -2980,6 +3003,8 @@ class ChatViewModel(
         } catch (_: Exception) {
             // Hidden unless the session already has translation on.
         }
+        // Separate from `/api/features`: an older hub without that route can still report `titleSuggestion` in `/health`.
+        mutableTitleSuggestionAvailable.value = sessionStore.titleSuggestionAvailable()
     }
 
     /**
@@ -3015,22 +3040,20 @@ class ChatViewModel(
         }
     }
 
-    /** `DELETE /sessions/:id` — [ChatEvent.SessionDeleted] on success; 409 while active. */
-    fun deleteSession() {
-        if (!sessionOpPending.compareAndSet(expect = false, update = true)) return
-        scope.launch {
+    /**
+     * `DELETE /sessions/:id` — [ChatEvent.SessionDeleted] on success. A 409
+     * (the session still active, or a job of its still running) and any other
+     * refusal are the delete dialog's to say: it waits for the answer (web
+     * `DeleteSessionDialog`). The request runs on the ViewModel's scope, so
+     * it outlives the dialog, and a deleted session is left however early the
+     * dialog was closed.
+     */
+    suspend fun deleteSession() {
+        runOnScope(scope) {
+            if (!sessionOpPending.compareAndSet(expect = false, update = true)) return@runOnScope
             try {
                 sessionStore.deleteSession(sessionId)
                 _events.tryEmit(ChatEvent.SessionDeleted)
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (error: Exception) {
-                val notice = if (error is ApiError && error.status == 409) {
-                    ChatNotice.DeleteConflictActive
-                } else {
-                    ChatNotice.DeleteFailed(error.message)
-                }
-                _events.tryEmit(ChatEvent.Notice(notice))
             } finally {
                 sessionOpPending.value = false
             }
@@ -3079,61 +3102,76 @@ class ChatViewModel(
     @MainThread
     fun requestForkCurrent() {
         if (!historyRequestsAllowed()) return
-        historyDialog.value = PendingHistoryAction.ForkCurrent
+        openHistoryDialog(PendingHistoryAction.ForkCurrent)
     }
 
     /** Opens the fork-at-message confirm dialog for [messageLocalId]. */
     @MainThread
     fun requestForkAtMessage(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
-        historyDialog.value = PendingHistoryAction.ForkAtMessage(messageLocalId)
+        openHistoryDialog(PendingHistoryAction.ForkAtMessage(messageLocalId))
     }
 
     /** Opens the rewind confirm dialog for [messageLocalId]. */
     @MainThread
     fun requestRewind(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
-        historyDialog.value = PendingHistoryAction.Rewind(messageLocalId)
+        openHistoryDialog(PendingHistoryAction.Rewind(messageLocalId))
     }
 
-    /** Dialog dismiss (back gesture / tap-outside); refused mid-flight. */
+    /** A dialog opens with nothing said in it yet (web `ConfirmDialog` clears its error when it opens). */
+    private fun openHistoryDialog(action: PendingHistoryAction) {
+        historyRefusal.value = null
+        historyDialog.value = action
+    }
+
+    /** Dialog dismiss (back gesture / tap-outside); refused mid-flight, as the web's refuses it while confirming. */
     @MainThread
     fun dismissHistoryDialog() {
-        if (!historyActionPending.value) historyDialog.value = null
+        if (!historyActionPending.value) {
+            historyDialog.value = null
+            historyRefusal.value = null
+        }
     }
 
     /**
      * Confirms the open dialog: `POST /fork` (navigate to the child session
      * via [ChatEvent.SessionSuperseded] — the parent is untouched, no window
      * seed) or `POST /rewind` (authoritative tail resync + jump to latest;
-     * the hub also invalidates the window over SSE).
+     * the hub also invalidates the window over SSE). A refusal is said in
+     * the dialog, which stays (web `ConfirmDialog`), so it can be confirmed
+     * again.
      */
     fun confirmHistoryAction() {
         val action = historyDialog.value ?: return
         if (!historyActionPending.compareAndSet(expect = false, update = true)) return
+        historyRefusal.value = null
         scope.launch {
             when (action) {
-                is PendingHistoryAction.ForkCurrent -> runHistoryFork(messageLocalId = null)
-                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(action.messageLocalId)
+                is PendingHistoryAction.ForkCurrent -> runHistoryFork(messageLocalId = null, fromFallback = false)
+                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(action.messageLocalId, fromFallback = false)
                 is PendingHistoryAction.Rewind -> runHistoryRewind(action.messageLocalId)
             }
         }
     }
 
-    /** Closes the rewind fallback ("fork here") dialog without acting. */
+    /** Closes the rewind fallback ("fork here") dialog without acting (the web's lets it go while confirming, too). */
     @MainThread
     fun dismissRewindFallback() {
         rewindFallbackLocalId.value = null
+        historyRefusal.value = null
     }
 
     /**
      * Confirms the rewind fallback: fork at the boundary the hub reported as
      * fork-safe (`ambiguous_native_boundary_fork_safe`) instead of rewinding.
+     * A refusal is said in that dialog, which stays.
      */
     fun confirmRewindFallback() {
         val messageLocalId = rewindFallbackLocalId.value ?: return
         if (!historyActionPending.compareAndSet(expect = false, update = true)) return
-        scope.launch { runHistoryFork(messageLocalId) }
+        historyRefusal.value = null
+        scope.launch { runHistoryFork(messageLocalId, fromFallback = true) }
     }
 
     private fun historyRequestsAllowed(): Boolean {
@@ -3146,22 +3184,21 @@ class ChatViewModel(
      * `POST /fork` — on success the child session opens via
      * [ChatEvent.SessionSuperseded] (no window seed: the child loads its own
      * authoritative transcript; drafts stay with the parent, which still
-     * exists). Failure closes the dialog and surfaces a typed notice.
+     * exists). A refusal is said in the dialog that asked, which stays open.
      */
-    private suspend fun runHistoryFork(messageLocalId: String?) {
+    private suspend fun runHistoryFork(messageLocalId: String?, fromFallback: Boolean) {
         try {
             val response = withContext(workerContext) {
                 api.forkConversation(sessionId, messageLocalId)
             }
             historyDialog.value = null
             rewindFallbackLocalId.value = null
+            historyRefusal.value = null
             _events.tryEmit(ChatEvent.SessionSuperseded(response.sessionId))
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            historyDialog.value = null
-            rewindFallbackLocalId.value = null
-            _events.tryEmit(ChatEvent.Notice(ChatNotice.ForkFailed(formatHistoryActionError(error))))
+            historyRefused(error, fromFallback)
         } finally {
             historyActionPending.value = false
         }
@@ -3173,12 +3210,14 @@ class ChatViewModel(
      * SSE; the forced resync covers a racing/dropped event — web `onRefresh`)
      * and jump to the tail. 409 `ambiguous_native_boundary_fork_safe` opens
      * the "fork here" fallback dialog; a 500 `hydrateFailed` marks the
-     * session diverged and surfaces a distinct notice.
+     * session diverged and surfaces a distinct notice; any other refusal is
+     * said in the dialog, which stays open.
      */
     private suspend fun runHistoryRewind(messageLocalId: String) {
         try {
             withContext(workerContext) { api.rewindConversation(sessionId, messageLocalId) }
             historyDialog.value = null
+            historyRefusal.value = null
             val store = windowStore.value
             if (store != null) {
                 withContext(workerContext) {
@@ -3189,18 +3228,26 @@ class ChatViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            historyDialog.value = null
             when {
-                error is ApiError && error.code == REWIND_FALLBACK_CODE ->
+                error is ApiError && error.code == REWIND_FALLBACK_CODE -> {
+                    historyDialog.value = null
                     rewindFallbackLocalId.value = messageLocalId
-                rewindHydrateFailed(error) ->
+                }
+                rewindHydrateFailed(error) -> {
+                    historyDialog.value = null
                     _events.tryEmit(ChatEvent.Notice(ChatNotice.RewindDiverged))
-                else ->
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.RewindFailed(formatHistoryActionError(error))))
+                }
+                else -> historyRefused(error, fromFallback = false)
             }
         } finally {
             historyActionPending.value = false
         }
+    }
+
+    /** The hub refused: said in the dialog that asked, which stays; the fallback's when the fallback asked. */
+    private fun historyRefused(error: Exception, fromFallback: Boolean) {
+        val dialogUp = if (fromFallback) rewindFallbackLocalId.value != null else historyDialog.value != null
+        historyRefusal.value = if (dialogUp) dialogRefusal(error) else null
     }
 
     // ----------------------------------------------------------- queued bar --
