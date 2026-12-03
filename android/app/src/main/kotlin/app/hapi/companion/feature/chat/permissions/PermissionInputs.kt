@@ -29,6 +29,12 @@ data class AskQuestion(
     val question: String,
     val options: List<AskOption>,
     val multiSelect: Boolean,
+    /**
+     * The agent's form takes a typed answer besides its options (web
+     * `allowFreeText`): false when it says so, absent — an older message —
+     * meaning allowed.
+     */
+    val allowFreeText: Boolean = true,
 ) {
     /** The flat-answers key: stable id when present, else the index (web parity). */
     fun answerKey(index: Int, useStableIds: Boolean): String =
@@ -98,6 +104,7 @@ fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean): List<Ask
             question = question,
             options = options,
             multiSelect = multiSelect,
+            allowFreeText = if (cursorDialect) false else obj["allowFreeText"].boolOrNull != false,
         )
     }
     return questions

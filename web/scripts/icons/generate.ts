@@ -139,6 +139,8 @@ export const ICONS: readonly IconSource[] = [
     { id: 'abort-spinner', file: COMPOSER, component: 'AbortIcon', nth: 0 },
     // The page's one spinner (`components/Spinner.tsx`): in a permission card's button while its answer is on its wire.
     { id: 'spinner', file: 'components/Spinner.tsx', component: 'Spinner' },
+    // The tick in a question's box of several choices (`AskUserQuestionSelectionControl`): in a question card's option row.
+    { id: 'question-check', file: 'components/ToolCard/askUserQuestionOptionCard.tsx', component: 'AskUserQuestionSelectionControl', nth: 0 },
     { id: 'abort', file: COMPOSER, component: 'AbortIcon', nth: 1 },
     { id: 'send', file: COMPOSER, component: 'SendIcon' },
     { id: 'stop', file: COMPOSER, component: 'StopIcon' },

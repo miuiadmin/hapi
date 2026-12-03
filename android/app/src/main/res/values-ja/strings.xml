@@ -655,25 +655,9 @@
     <string name="chat_review_location_missing">場所なし</string>
 
     <!-- Permission footers (B-M3b) -->
-    <string name="chat_perm_type_answer">回答を入力…</string>
-    <string name="chat_perm_add_note">メモを追加…</string>
     <string name="chat_perm_none_of_the_above">いずれにも該当しない</string>
-    <string name="chat_perm_other_note_optional">必要に応じて、メモに詳細を追加してください。</string>
-    <string name="chat_perm_open_signin_failed">サインインページを開けませんでした。ブラウザがインストールされていることを確認して、もう一度お試しください。</string>
-    <string name="chat_question_submitting">回答を送信中…</string>
-    <string name="chat_question_your_answer">あなたの回答</string>
     <string name="chat_question_progress_a11y">質問 %1$d / %2$d</string>
-    <string name="chat_question_details">詳細</string>
     <string name="chat_question_unavailable">この質問を表示できませんでした。詳細を開いてリクエストを確認してください。</string>
-    <string name="chat_question_select_all">当てはまるものをすべて選択</string>
-    <string name="chat_question_optional">任意</string>
-    <string name="chat_question_other_answer">その他の回答</string>
-    <string name="chat_question_hide_note">メモを隠す</string>
-    <string name="chat_question_skip">スキップ</string>
-    <string name="chat_question_previous">前の質問</string>
-    <string name="chat_question_submit">回答を送信</string>
-    <string name="chat_question_next">次の質問</string>
-    <string name="chat_question_recommended">おすすめ</string>
 
     <!-- External links (B-M2d) -->
     <string name="chat_link_open_title">リンクを開きますか？</string>
@@ -734,6 +718,27 @@
     <string name="tool_question">Question</string>
     <string name="tool_questions">%1$d Questions</string>
     <string name="tool_questions_more">%1$s (+%2$d more)</string>
+
+    <!-- Question cards (web tool.waitingForReply, tool.prev/next/skip/submit, tool.requestUserInput.*, button.dismiss) -->
+    <string name="tool_waiting_for_reply">返信待ち</string>
+    <string name="tool_question_badge">質問</string>
+    <string name="tool_prev">← 前へ</string>
+    <string name="tool_next">次へ →</string>
+    <string name="tool_skip">スキップ</string>
+    <string name="tool_submit">送信</string>
+    <string name="tool_submitting">送信中…</string>
+    <string name="tool_select_option">1 つ以上のオプションを選択するか、回答を入力してください。</string>
+    <string name="tool_other">その他</string>
+    <string name="tool_other_description">自分で回答を入力</string>
+    <string name="tool_ask_user_question_other_placeholder">または自分で回答を入力…</string>
+    <string name="tool_request_user_input_add_note">メモを追加</string>
+    <string name="tool_request_user_input_note_label">補足メモ（任意）</string>
+    <string name="tool_request_user_input_note_placeholder">メモを追加…</string>
+    <string name="tool_request_user_input_other_label">上記のいずれでもない</string>
+    <string name="tool_request_user_input_other_description">必要に応じて、メモに詳細を追加してください。</string>
+    <string name="tool_request_user_input_text_placeholder">回答を入力…</string>
+    <string name="tool_request_user_input_popup_blocked">サインインページを開けませんでした。ポップアップを許可してもう一度お試しください。</string>
+    <string name="button_dismiss">閉じる</string>
     <string name="tool_write_lines">%1$d lines</string>
     <string name="tool_write_chars">%1$d chars</string>
     <string name="tool_edits_count">%1$s (%2$d edits)</string>

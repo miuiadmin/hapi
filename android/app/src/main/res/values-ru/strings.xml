@@ -792,25 +792,9 @@
     <string name="chat_review_location_missing">Нет местоположения</string>
 
     <!-- Permission footers (B-M3b) -->
-    <string name="chat_perm_type_answer">Введите ответ…</string>
-    <string name="chat_perm_add_note">Добавить примечание…</string>
     <string name="chat_perm_none_of_the_above">Ничего из перечисленного</string>
-    <string name="chat_perm_other_note_optional">При желании добавьте подробности в примечании.</string>
-    <string name="chat_perm_open_signin_failed">Не удалось открыть страницу входа. Убедитесь, что браузер установлен, и попробуйте ещё раз.</string>
-    <string name="chat_question_submitting">Отправка ответа…</string>
-    <string name="chat_question_your_answer">Ваш ответ</string>
     <string name="chat_question_progress_a11y">Вопрос %1$d из %2$d</string>
-    <string name="chat_question_details">Подробности</string>
     <string name="chat_question_unavailable">Не удалось показать этот вопрос. Откройте детали, чтобы изучить запрос.</string>
-    <string name="chat_question_select_all">Выберите все подходящие</string>
-    <string name="chat_question_optional">Необязательно</string>
-    <string name="chat_question_other_answer">Другой ответ</string>
-    <string name="chat_question_hide_note">Скрыть примечание</string>
-    <string name="chat_question_skip">Пропустить</string>
-    <string name="chat_question_previous">Предыдущий вопрос</string>
-    <string name="chat_question_submit">Отправить ответ</string>
-    <string name="chat_question_next">Следующий вопрос</string>
-    <string name="chat_question_recommended">Рекомендуется</string>
 
     <!-- External links (B-M2d) -->
     <string name="chat_link_open_title">Открыть ссылку?</string>
@@ -871,6 +855,27 @@
     <string name="tool_question">Question</string>
     <string name="tool_questions">%1$d Questions</string>
     <string name="tool_questions_more">%1$s (+%2$d more)</string>
+
+    <!-- Question cards (web tool.waitingForReply, tool.prev/next/skip/submit, tool.requestUserInput.*, button.dismiss) -->
+    <string name="tool_waiting_for_reply">Ожидание вашего ответа</string>
+    <string name="tool_question_badge">Вопрос</string>
+    <string name="tool_prev">← Назад</string>
+    <string name="tool_next">Далее →</string>
+    <string name="tool_skip">Пропустить</string>
+    <string name="tool_submit">Отправить</string>
+    <string name="tool_submitting">Отправка…</string>
+    <string name="tool_select_option">Выберите хотя бы один вариант или введите ответ.</string>
+    <string name="tool_other">Другое</string>
+    <string name="tool_other_description">Введите свой ответ</string>
+    <string name="tool_ask_user_question_other_placeholder">Или введите свой ответ…</string>
+    <string name="tool_request_user_input_add_note">Добавить примечание</string>
+    <string name="tool_request_user_input_note_label">Дополнительное примечание (необязательно)</string>
+    <string name="tool_request_user_input_note_placeholder">Добавить примечание…</string>
+    <string name="tool_request_user_input_other_label">Ничего из вышеперечисленного</string>
+    <string name="tool_request_user_input_other_description">При желании добавьте детали в примечаниях.</string>
+    <string name="tool_request_user_input_text_placeholder">Введите ответ…</string>
+    <string name="tool_request_user_input_popup_blocked">Не удалось открыть страницу входа. Разрешите всплывающие окна и попробуйте ещё раз.</string>
+    <string name="button_dismiss">Закрыть</string>
     <string name="tool_write_lines">%1$d lines</string>
     <string name="tool_write_chars">%1$d chars</string>
     <string name="tool_edits_count">%1$s (%2$d edits)</string>

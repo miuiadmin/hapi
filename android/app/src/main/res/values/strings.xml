@@ -779,25 +779,9 @@
     <string name="chat_review_location_missing">No location</string>
 
     <!-- Permission footers (B-M3b) -->
-    <string name="chat_perm_type_answer">Type your answer…</string>
-    <string name="chat_perm_add_note">Add a note…</string>
     <string name="chat_perm_none_of_the_above">None of the above</string>
-    <string name="chat_perm_other_note_optional">Optionally, add details in notes.</string>
-    <string name="chat_perm_open_signin_failed">Could not open the sign-in page. Check that a browser is installed and try again.</string>
-    <string name="chat_question_submitting">Submitting answer…</string>
-    <string name="chat_question_your_answer">Your answer</string>
     <string name="chat_question_progress_a11y">Question %1$d of %2$d</string>
-    <string name="chat_question_details">Details</string>
     <string name="chat_question_unavailable">This question could not be displayed. Open details to inspect the request.</string>
-    <string name="chat_question_select_all">Select all that apply</string>
-    <string name="chat_question_optional">Optional</string>
-    <string name="chat_question_other_answer">Other answer</string>
-    <string name="chat_question_hide_note">Hide note</string>
-    <string name="chat_question_skip">Skip</string>
-    <string name="chat_question_previous">Previous question</string>
-    <string name="chat_question_submit">Submit answer</string>
-    <string name="chat_question_next">Next question</string>
-    <string name="chat_question_recommended">Recommended</string>
 
     <!-- External links (B-M2d) -->
     <string name="chat_link_open_title">Open link?</string>
@@ -858,6 +842,27 @@
     <string name="tool_question">Question</string>
     <string name="tool_questions">%1$d Questions</string>
     <string name="tool_questions_more">%1$s (+%2$d more)</string>
+
+    <!-- Question cards (web tool.waitingForReply, tool.prev/next/skip/submit, tool.requestUserInput.*, button.dismiss) -->
+    <string name="tool_waiting_for_reply">Waiting for your reply</string>
+    <string name="tool_question_badge">Question</string>
+    <string name="tool_prev">← Prev</string>
+    <string name="tool_next">Next →</string>
+    <string name="tool_skip">Skip</string>
+    <string name="tool_submit">Submit</string>
+    <string name="tool_submitting">Submitting…</string>
+    <string name="tool_select_option">Please select at least one option or type an answer.</string>
+    <string name="tool_other">Other</string>
+    <string name="tool_other_description">Type your own answer</string>
+    <string name="tool_ask_user_question_other_placeholder">Or type your own answer…</string>
+    <string name="tool_request_user_input_add_note">Add a note</string>
+    <string name="tool_request_user_input_note_label">Additional note (optional)</string>
+    <string name="tool_request_user_input_note_placeholder">Add a note…</string>
+    <string name="tool_request_user_input_other_label">None of the above</string>
+    <string name="tool_request_user_input_other_description">Optionally, add details in notes.</string>
+    <string name="tool_request_user_input_text_placeholder">Type your answer…</string>
+    <string name="tool_request_user_input_popup_blocked">Could not open the sign-in page. Allow popups and try again.</string>
+    <string name="button_dismiss">Dismiss</string>
     <string name="tool_write_lines">%1$d lines</string>
     <string name="tool_write_chars">%1$d chars</string>
     <string name="tool_edits_count">%1$s (%2$d edits)</string>

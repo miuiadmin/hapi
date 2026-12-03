@@ -1156,6 +1156,28 @@
         }
       ]
     },
+    "question-check": {
+      "$source": "components/ToolCard/askUserQuestionOptionCard.tsx AskUserQuestionSelectionControl",
+      "viewBox": [
+        0,
+        0,
+        16,
+        16
+      ],
+      "fill": false,
+      "strokeWidth": null,
+      "strokeLinecap": "butt",
+      "strokeLinejoin": "miter",
+      "shapes": [
+        {
+          "d": "M3.5 8.2l2.8 2.8 6.2-6",
+          "stroke": true,
+          "strokeWidth": 2,
+          "strokeLinecap": "round",
+          "strokeLinejoin": "round"
+        }
+      ]
+    },
     "abort": {
       "$source": "components/AssistantChat/ComposerButtons.tsx AbortIcon",
       "viewBox": [

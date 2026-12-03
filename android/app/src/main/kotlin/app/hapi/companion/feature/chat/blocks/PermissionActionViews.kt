@@ -97,7 +97,6 @@ fun PendingPermissionFooter(
             enabled = true,
             submitting = override is PermissionRowOverride.Resolving,
             refusal = (override as? PermissionRowOverride.Failed)?.refusal?.words(fallback = R.string.chat_notice_request_failed),
-            openDetails = null,
             onSubmit = { action -> onAction(requestId, action) },
             modifier = modifier,
         )
@@ -259,9 +258,9 @@ private fun PermissionRowButton(label: String, tone: AnswerTone, onItsWire: Bool
     }
 }
 
-/** Web `components/Spinner.tsx` at `sm` — 16px, a ring at a quarter's opacity and an arc at three quarters — turning once a second (`animate-spin`). */
+/** Web `components/Spinner.tsx` at `sm` — 16px, a ring at a quarter's opacity and an arc at three quarters — turning once a second (`animate-spin`); a question's Submit pill shows it too. */
 @Composable
-private fun PageSpinner(tint: Color, modifier: Modifier = Modifier) {
+internal fun PageSpinner(tint: Color, modifier: Modifier = Modifier) {
     val turn by rememberInfiniteTransition(label = "page-spinner").animateFloat(
         initialValue = 0f,
         targetValue = 360f,

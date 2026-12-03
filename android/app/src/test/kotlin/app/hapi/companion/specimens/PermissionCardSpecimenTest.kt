@@ -220,7 +220,7 @@ class PermissionCardSpecimenTest {
         assertClose(72.dp, line.height(), "12 + 40 + 12, and 8 under (pb-2)")
     }
 
-    /** A question says a refused answer as its footers do (`mt-2 text-xs text-red-600` under the header); no permission card. */
+    /** A question says a refused answer as the web's question footers do (`mt-2 text-xs text-red-600` under the badge row), inside the tool card's own header; no permission card. */
     @Test
     fun `a question says a refused answer under its header`() {
         val block = previewToolCall("q1", "AskUserQuestion", ToolState.RUNNING, permission = ToolPermission(id = "q1", status = "pending", presence = setOf("id", "status")))
@@ -256,9 +256,16 @@ class PermissionCardSpecimenTest {
         }
         compose.waitForIdle()
         compose.onNodeWithTag("question-error", useUnmergedTree = true).assertIsDisplayed()
-        val header = compose.onNodeWithText("Database", useUnmergedTree = true).fetchSemanticsNode().rect()
+        val badges = compose.onNodeWithTag("question-badges", useUnmergedTree = true).fetchSemanticsNode().rect()
         val line = compose.onNodeWithTag("question-error", useUnmergedTree = true).fetchSemanticsNode().rect()
-        assertClose(8.dp, line.top - header.bottom, "mt-2 under the header")
+        assertClose(8.dp, line.top - badges.bottom, "mt-2 under the badge row")
+        // The question's header is the tool card's title while it waits (web `questionToolPresentation`).
+        val title = compose.onNodeWithText("Database", useUnmergedTree = true).fetchSemanticsNode().rect()
+        // The web's is at 46 on a 412 screen whose tool card starts at 12: 12 in, past a 14px glyph and its 8px gap.
+        assertClose(12.dp + 14.dp + 8.dp, title.left - 16.dp, "past the glyph and its gap, where a tool card's title starts")
+        // The web's multi-question card: the title's bottom at 198.5, the badge row at 251.75 — the header's 12, the
+        // answer area's 4, its border and padding, "Waiting for your reply" and its 8 under, and the row's own 0.25.
+        assertClose(53.25f.dp, badges.top - title.bottom, "from the title's bottom to the badge row, as on the web")
         compose.onAllNodesWithTag("permission-card", useUnmergedTree = true).assertCountEquals(0)
         compose.onNodeWithTag("question-submit", useUnmergedTree = true).assertIsDisplayed()
     }

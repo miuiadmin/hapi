@@ -1131,10 +1131,8 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
     again (`feature/chat/PermissionReply.kt`; web
     `recoverWindowAfterGapResume`), so a request the agent no longer waits
     for leaves the thread instead of standing there as waiting.
-  - A question (`AskUserQuestion`, `request_user_input`) keeps its own form
-    (`QuestionAnswerFormView`; its look is not yet the web's question
-    footers'); a refused answer is said there under the form's header, where
-    the web's footers say it (`mt-2 text-xs text-red-600`).
+  - A question (`AskUserQuestion`, `request_user_input`) has the web's
+    question card instead of a permission card (below, "Question cards").
   - Once no answer is waited for the card shows what the web's footer shows
     then (`permissionFooterContent`; `PermissionStateFooter` in
     `ToolCallBlockView.kt`): "Resolved" as a hint-coloured 12/16 line; the
@@ -1148,6 +1146,61 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
     the left and 356 wide on a 412dp screen, its words 13 in, the answers
     33.5 tall, 6 apart, 12 under what precedes them; a one-line red block 34,
     one of two lines 50.
+
+- **Question cards** (batch 38; web `ToolCard.tsx` over
+  `components/ToolCard/AskUserQuestionFooter.tsx` and
+  `RequestUserInputFooter.tsx`, `askUserQuestionOptionCard.tsx`;
+  `feature/chat/blocks/QuestionToolCard.kt`). A question waiting for its
+  answer is the tool card itself: the header names it as the web's
+  `questionToolPresentation` does while it waits — the first question's
+  header, "Question", or "3 Questions", in English as on the web, and no
+  detail line — with the waiting time counting and the lock; and 12 inside
+  the card, under the header, sits the answer area, a card of the page's
+  background (`p-3`; 16dp corners for `AskUserQuestion`, 8dp and 12 lower
+  for `request_user_input`) that says "Waiting for your reply", carries the
+  badge "Question" and the step — `[1/3]` in a mono pill, plain mono type
+  for `request_user_input` — and closes with a rule and a line of pills.
+  - A choice is a pill on the tool card's ground (`AskUserQuestionOptionRow`):
+    20dp corners, 12 × 8 of padding, a 16px circle for one choice or a round
+    box for several, the label 14/17.5 medium and a mono 12/16 description 4
+    under. The whole of it is at 70% until chosen and framed in a 1.5dp line
+    of the quote's colour once it is — the label in the text colour then, the
+    subtitle's before. A `request_user_input` choice is markdown: 15px in
+    lines of 24, the label medium and the description in mono, both in the
+    text colour. A link inside a choice is text there: the tap picks the
+    choice.
+  - An `AskUserQuestion` quotes its question (the markdown quote, its text at
+    14/24), under the step's own header as a badge when there are several.
+    "Other" is one more choice where the agent's form takes a typed answer
+    (`allowFreeText`), and choosing it sets a single choice aside and opens a
+    field (88 tall, 12dp corners, on the tool card's ground). It may always
+    be skipped — the skip is the answer "no" — and goes back and on with
+    "← Prev" and "Next →".
+  - A `request_user_input` sets its question plainly, may offer "None of the
+    above", and takes a note: "Add a note" appears on the last line once a
+    choice is made and opens a labelled field (60 tall, 6dp corners) that
+    takes the focus; a question with no choices is a field alone (88 tall).
+    "Dismiss" is offered only when the request says `isBlocking: false`.
+  - What the last line does is the web's too. A choice never moves to the
+    next step by itself: Next does, and says "Please select at least one
+    option or type an answer." in red under the badge row when the step has
+    no answer. Submit is always offered, goes to the first step without an
+    answer, and shows the page's spinner and "Submitting…" while the answer
+    is on its wire; every choice and pill is half opaque meanwhile. An answer
+    the hub did not take is said in the same red line (`question-error`). The
+    pills are 32 tall, round, 14/20 medium, on the tool card's ground with a
+    1px border — "Add a note" quieter, the hint colour on the subtle ground —
+    and half opaque while they cannot be pressed. A field with the focus
+    wears a 2dp ring in the button's colour in place of its hairline.
+  - The words are the web's (`tool.waitingForReply`, `tool.prev` / `next` /
+    `skip` / `submit` / `submitting` / `selectOption`, `tool.other*`,
+    `tool.requestUserInput.*`, `button.dismiss`), in the four languages. What
+    the card no longer says: a "Recommended" badge (the web shows the label
+    as written), the "multiple" / "optional" hints, a Details button (the
+    header opens the details, as every tool card's does).
+  - Specimens: `QuestionCardSpecimenTest` (`q-*`: one question, three
+    questions, and the three `request_user_input` kinds, in the states the
+    web's were shot in); each card's height is the web's own within a pixel.
 
 - **A Codex session whose models could not be listed** is told so over the
   composer, as on the web (`session.codexModelsLoadFailed`;

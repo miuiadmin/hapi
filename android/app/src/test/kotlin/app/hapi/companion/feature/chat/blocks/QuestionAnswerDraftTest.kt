@@ -24,18 +24,19 @@ class QuestionAnswerDraftTest {
             """{"question":"Which checks?","multiSelect":true,"options":[{"label":"lint"},{"label":"test"}]}]}""",
     )
 
-    @Test fun singleChoiceAdvancesAndSubmissionWaitsForEveryQuestion() {
+    /** Web `AskUserQuestionFooter`: a choice never moves to the next step; Next does, and only once the step is answered. */
+    @Test fun aChoiceStaysOnItsStepAndSubmissionWaitsForEveryQuestion() {
         val form = QuestionAnswerForm(twoQuestions)
         var draft = QuestionAnswerDraft()
         assertFalse(draft.isAnswered(0, form))
         assertEquals(draft, draft.next(form)) // Unanswered pages never advance.
 
         draft = draft.select(1, 0, form)
-        assertEquals(1, draft.currentPage(form))
+        assertEquals(0, draft.currentPage(form))
         assertNull(draft.submission(form))
 
-        draft = draft.select(0, 1, form).select(1, 1, form)
-        assertEquals(1, draft.currentPage(form)) // Multi-select stays on its page.
+        draft = draft.next(form).select(0, 1, form).select(1, 1, form)
+        assertEquals(1, draft.currentPage(form))
         assertEquals(
             PermissionAction.FlatAnswers(mapOf("0" to listOf("prod"), "1" to listOf("lint", "test"))),
             draft.submission(form),
@@ -43,16 +44,58 @@ class QuestionAnswerDraftTest {
         assertEquals(0, draft.previous(form).currentPage(form))
     }
 
-    @Test fun customAnswerReplacesSingleSelectionAndChoosingClearsIt() {
+    /** Web `updateOtherText` / `toggleOption`: typing is choosing "Other"; an ordinary single choice sets it aside, and does not erase it. */
+    @Test fun aTypedAnswerIsOtherAndAnOrdinaryChoiceSetsItAside() {
         val form = QuestionAnswerForm(twoQuestions)
         var draft = QuestionAnswerDraft().select(0, 0, form).previous(form).withText("  canary  ", 0, form)
         assertEquals(emptySet(), draft.selected(0))
+        assertTrue(draft.showsText(0, form))
         assertTrue(draft.isAnswered(0, form))
-        assertEquals(listOf("canary"), form.fields[0].values(draft.selected(0), draft.text(0, form)))
+        assertEquals(listOf("canary"), form.fields[0].values(draft.selected(0), draft.answerText(0, form)))
 
         draft = draft.select(1, 0, form)
-        assertEquals("", draft.text(0, form))
+        assertEquals("  canary  ", draft.text(0, form))
+        assertFalse(draft.showsText(0, form))
         assertEquals(setOf(1), draft.selected(0))
+        assertEquals(listOf("prod"), form.fields[0].values(draft.selected(0), draft.answerText(0, form)))
+
+        // "Other" chosen again: the typed answer is the answer again.
+        draft = draft.toggleOther(0, form)
+        assertEquals(emptySet(), draft.selected(0))
+        assertTrue(draft.showsText(0, form))
+        assertTrue(draft.isAnswered(0, form))
+    }
+
+    /** Web `toggleOther`: of several choices it is one more to tick; where the form takes no typed answer there is no "Other" at all. */
+    @Test fun otherIsOneMoreOfSeveralChoicesAndIsNotOfferedWhereTheFormTakesNoTypedAnswer() {
+        val form = QuestionAnswerForm(twoQuestions)
+        var draft = QuestionAnswerDraft().select(0, 0, form).next(form).select(0, 1, form)
+        assertEquals(1, draft.currentPage(form))
+        assertFalse(draft.showsText(1, form))
+        draft = draft.toggleOther(1, form)
+        assertTrue(draft.showsText(1, form))
+        assertEquals(setOf(0), draft.selected(1), "the choices made stay")
+        assertEquals(listOf("lint"), form.fields[1].values(draft.selected(1), draft.answerText(1, form)))
+        assertFalse(draft.toggleOther(1, form).showsText(1, form))
+
+        val closed = QuestionAnswerForm(
+            tool(
+                "AskUserQuestion",
+                """{"questions":[{"header":"Region","question":"Which?","allowFreeText":false,"options":[{"label":"EU"}]}]}""",
+            ),
+        )
+        assertFalse(closed.fields[0].allowsCustomAnswer)
+        var typed = QuestionAnswerDraft().withText("elsewhere", 0, closed)
+        assertTrue(typed.toggleOther(0, closed) == typed, "nothing to choose")
+        assertEquals(listOf("EU"), typed.select(0, 0, closed).let { closed.fields[0].values(it.selected(0), it.answerText(0, closed)) })
+    }
+
+    /** Web `isAsyncRequestUserInput`: only a `request_user_input` that says `isBlocking: false` may be dismissed. */
+    @Test fun onlyANonBlockingRequestUserInputIsDismissible() {
+        val input = """{"questions":[{"id":"theme","question":"Which?","options":[{"label":"Light"}]}]}"""
+        assertFalse(QuestionAnswerForm(tool("request_user_input", input)).dismissible)
+        assertTrue(QuestionAnswerForm(tool("request_user_input", input.dropLast(1) + ""","isBlocking":false}""")).dismissible)
+        assertFalse(QuestionAnswerForm(twoQuestions).dismissible)
     }
 
     @Test fun selectingOffPageIsIgnored() {
@@ -145,12 +188,6 @@ class QuestionAnswerDraftTest {
         val draft = QuestionAnswerDraft().select(1, 0, form).select(0, 1, form).toggleText(1, form).withText("x", 1, form)
         val saved = with(QuestionAnswerDraft.Saver) { androidx.compose.runtime.saveable.SaverScope { true }.save(draft) }!!
         assertEquals(draft, QuestionAnswerDraft.Saver.restore(saved))
-    }
-
-    @Test fun recommendedSuffixBecomesABadge() {
-        assertEquals(QuestionOptionTitle("Staging", true), QuestionOptionTitle.of("Staging (Recommended)"))
-        assertEquals(QuestionOptionTitle(" (Recommended)", false), QuestionOptionTitle.of(" (Recommended)"))
-        assertEquals(QuestionOptionTitle("Prod", false), QuestionOptionTitle.of("Prod"))
     }
 
     @Test fun cardStateFollowsPermissionAndAnswers() {

@@ -68,6 +68,7 @@ object HapiIcons {
     val ComposerExpand: ImageVector by lazy { webIcon(Specs.ComposerExpand) }
     val AbortSpinner: ImageVector by lazy { webIcon(Specs.AbortSpinner) }
     val Spinner: ImageVector by lazy { webIcon(Specs.Spinner) }
+    val QuestionCheck: ImageVector by lazy { webIcon(Specs.QuestionCheck) }
     val Abort: ImageVector by lazy { webIcon(Specs.Abort) }
     val Send: ImageVector by lazy { webIcon(Specs.Send) }
     val Stop: ImageVector by lazy { webIcon(Specs.Stop) }
@@ -174,6 +175,7 @@ object HapiIcons {
         "composer-expand" to Specs.ComposerExpand,
         "abort-spinner" to Specs.AbortSpinner,
         "spinner" to Specs.Spinner,
+        "question-check" to Specs.QuestionCheck,
         "abort" to Specs.Abort,
         "send" to Specs.Send,
         "stop" to Specs.Stop,
@@ -619,6 +621,9 @@ object HapiIcons {
                 shape("M21 12a9 9 0 0 0-9-9", stroke = true, strokeWidth = 2.5f, cap = StrokeCap.Round, alpha = 0.75f),
             ),
         )
+
+        /** `AskUserQuestionSelectionControl` — `components/ToolCard/askUserQuestionOptionCard.tsx`. */
+        val QuestionCheck = spec("QuestionCheck", viewport = 16f, shapes = arrayOf(shape("M3.5 8.2l2.8 2.8 6.2-6", stroke = true, strokeWidth = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round)))
 
         /** `AbortIcon` — `components/AssistantChat/ComposerButtons.tsx`. */
         val Abort = spec("Abort", viewport = 16f, fill = true, shapes = arrayOf(shape("M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4-2.5a.5.5 0 0 1 .5-.5h4a.5.5 0 0 1 .5.5v4a.5.5 0 0 1-.5.5h-4a.5.5 0 0 1-.5-.5v-4Z")))

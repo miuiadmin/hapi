@@ -15,6 +15,8 @@ import app.hapi.companion.feature.chat.permissions.requestUserInputAnswerValues
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolState
 import app.hapi.protocol.chat.isRequestUserInputToolName
+import app.hapi.protocol.wire.boolOrNull
+import app.hapi.protocol.wire.objOrNull
 
 /**
  * Presentation adapter only (iOS `QuestionAnswerForm` twin). The existing
@@ -43,7 +45,9 @@ internal class QuestionAnswerForm(tool: ChatToolCall) {
             override val options get() = ask.options
             override val multiple get() = ask.multiSelect
             override val required get() = true
-            override val allowsCustomAnswer get() = !stableOptionIds
+
+            /** Web: an "Other" choice only where the agent's form takes a typed answer; never in the Cursor dialect. */
+            override val allowsCustomAnswer get() = !stableOptionIds && ask.allowFreeText
             override val prefill get() = ""
             override val placeholder: String? get() = null
 
@@ -87,6 +91,16 @@ internal class QuestionAnswerForm(tool: ChatToolCall) {
     val cursorQuestion = isCursorAskQuestionToolName(toolPresentationName(tool.name))
     val nestedAnswers: Boolean
 
+    /** Codex's `request_user_input`, whose answers nest and whose card is the web's other footer. */
+    val requestUserInput: Boolean get() = nestedAnswers
+
+    /**
+     * A `request_user_input` that is not blocking (`isBlocking: false`, web
+     * `isAsyncRequestUserInput`): its card offers "Dismiss", which
+     * takes the question away without an answer.
+     */
+    val dismissible: Boolean
+
     /** Validated sign-in URL (request_user_input only); opened on submit after explicit confirmation. */
     val url: String?
     private val requestParsed = if (isRequestUserInputToolName(toolPresentationName(tool.name))) {
@@ -97,6 +111,7 @@ internal class QuestionAnswerForm(tool: ChatToolCall) {
         val name = toolPresentationName(tool.name)
         nestedAnswers = requestParsed != null
         url = requestParsed?.url
+        dismissible = requestParsed != null && tool.input.objOrNull?.get("isBlocking").boolOrNull == false
         fields = if (requestParsed != null) {
             // One answer slot per stable id; malformed duplicates must not
             // create two steps that silently overwrite one another on submit.
@@ -145,19 +160,49 @@ internal data class QuestionAnswerDraft(
         !form.cursorQuestion && (form.fields[index].options.isEmpty() || (expanded[index] ?: text(index, form).isNotEmpty()))
 
     fun isAnswered(index: Int, form: QuestionAnswerForm): Boolean =
-        form.fields[index].isAnswered(selected(index), text(index, form))
+        form.fields[index].isAnswered(selected(index), answerText(index, form))
 
     fun toggleText(index: Int, form: QuestionAnswerForm) = copy(expanded = expanded + (index to !showsText(index, form)))
+
+    /**
+     * The typed answer of the step at [index] as the web would count it (web
+     * `computeAnswersForQuestion`): of an `AskUserQuestion`, only while its
+     * "Other" choice is the one chosen — a single choice set aside by an
+     * ordinary option, though it stays for when "Other" is chosen again.
+     */
+    fun answerText(index: Int, form: QuestionAnswerForm): String {
+        val field = form.fields.getOrNull(index) ?: return ""
+        val typed = text(index, form)
+        return if (field.allowsCustomAnswer && !showsText(index, form)) "" else typed
+    }
 
     fun withText(text: String, index: Int, form: QuestionAnswerForm): QuestionAnswerDraft {
         val field = form.fields.getOrNull(index) ?: return this
         var next = copy(texts = texts + (index to text))
-        if (field.allowsCustomAnswer && !field.multiple && text.isNotBlank()) {
-            next = next.copy(selections = selections + (index to emptySet()))
+        // Web `updateOtherText`: a typed answer that says something is "Other", chosen.
+        if (field.allowsCustomAnswer && text.isNotBlank()) {
+            next = next.copy(expanded = expanded + (index to true))
+            if (!field.multiple) next = next.copy(selections = selections + (index to emptySet()))
         }
         return next
     }
 
+    /** Web `toggleOther`: "Other" takes the place of a single choice, and is one more of several choices. */
+    fun toggleOther(index: Int, form: QuestionAnswerForm): QuestionAnswerDraft {
+        val field = form.fields.getOrNull(index) ?: return this
+        if (index != currentPage(form) || !field.allowsCustomAnswer) return this
+        val chosen = showsText(index, form)
+        return if (field.multiple) {
+            copy(expanded = expanded + (index to !chosen))
+        } else {
+            copy(
+                selections = if (chosen) selections else selections + (index to emptySet()),
+                expanded = expanded + (index to true),
+            )
+        }
+    }
+
+    /** Web `toggleOption` / `selectOption`: a choice never moves to the next step by itself — Next does. */
     fun select(option: Int, index: Int, form: QuestionAnswerForm): QuestionAnswerDraft {
         val field = form.fields.getOrNull(index) ?: return this
         if (index != currentPage(form) || option !in field.options.indices) return this
@@ -171,11 +216,11 @@ internal data class QuestionAnswerDraft(
                 val current = selected(index).filterNot(field::isOtherOption).toSet()
                 copy(selections = selections + (index to if (option in current) current - option else current + option))
             }
-            else -> {
-                var next = copy(selections = selections + (index to setOf(option)))
-                if (field.allowsCustomAnswer) next = next.copy(texts = texts + (index to ""))
-                next.next(form)
-            }
+            // Web: an ordinary single choice sets "Other" aside (`otherSelected = false`).
+            else -> copy(
+                selections = selections + (index to setOf(option)),
+                expanded = if (field.allowsCustomAnswer) expanded + (index to false) else expanded,
+            )
         }
     }
 
@@ -190,7 +235,7 @@ internal data class QuestionAnswerDraft(
     fun submission(form: QuestionAnswerForm): PermissionAction? {
         if (form.fields.isEmpty() || !form.fields.indices.all { isAnswered(it, form) }) return null
         val answers = linkedMapOf<String, List<String>>()
-        form.fields.forEachIndexed { index, field -> answers[field.key] = field.values(selected(index), text(index, form)) }
+        form.fields.forEachIndexed { index, field -> answers[field.key] = field.values(selected(index), answerText(index, form)) }
         return if (form.nestedAnswers) PermissionAction.NestedAnswers(answers) else PermissionAction.FlatAnswers(answers)
     }
 
@@ -219,18 +264,6 @@ internal data class QuestionAnswerDraft(
     }
 }
 
-/** Option labels may end in " (Recommended)"; render that as a badge instead. */
-internal data class QuestionOptionTitle(val text: String, val recommended: Boolean) {
-    companion object {
-        private const val SUFFIX = " (Recommended)"
-
-        fun of(original: String): QuestionOptionTitle {
-            val stripped = if (original.endsWith(SUFFIX)) original.dropLast(SUFFIX.length).trim() else ""
-            return if (stripped.isNotEmpty()) QuestionOptionTitle(stripped, true) else QuestionOptionTitle(original, false)
-        }
-    }
-}
-
 internal enum class QuestionCardState {
     Answering, Submitting, Answered, Handled, Skipped, Canceled, Failed, Waiting;
 
@@ -253,9 +286,7 @@ internal enum class QuestionCardState {
 
 /** One-line answer recap; `otherLabel`/`emptyLabel` are the localized display strings. */
 internal fun questionAnswerSummary(question: QuestionDetail, otherLabel: String, emptyLabel: String): String? {
-    val choices = question.options.filter { it.selected }.map {
-        if (it.isOther) otherLabel else QuestionOptionTitle.of(it.label).text
-    }
+    val choices = question.options.filter { it.selected }.map { if (it.isOther) otherLabel else it.label }
     val values = choices + question.otherAnswers + listOfNotNull(question.note?.let { it.ifEmpty { emptyLabel } })
     if (values.isEmpty()) return null
     val joined = values.joinToString(" · ").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
