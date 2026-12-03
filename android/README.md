@@ -716,8 +716,9 @@ the scratchlist, share) still use Material Symbols Rounded vector drawables
 `HapiGlyphs.kt`; never emoji or text glyphs. A tool card's glyph is
 `ToolCardPresentation.icon`, chosen in `ToolCardPresentation.kt` the way the
 web's `knownTools.tsx` chooses it. Inline
-actions (approvals, plan actions) share `ChatActionButton`: 48dp minimum,
-10dp corners, one filled primary per row.
+actions (plan actions) share `ChatActionButton`: 48dp minimum, 10dp
+corners, one filled primary per row; a permission's answers are the web's
+pills (below, "The permission card").
 
 The settings pages are the web's (`feature/settings/SettingsKit.kt`, from
 `routes/settings/layout.tsx`, `SettingsNav.tsx` and
@@ -1093,14 +1094,70 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
     or not (the composer keeps what was not parked); a read state that could
     not be saved (it is asked for again); a schedule an edit of a queued
     message could not put back; a send or a park while an attachment is
-    still uploading (the composer's buttons are disabled until then, as the
-    web's); a model list that could not be loaded outside a Codex session
+    still uploading (the composer's buttons are disabled until then, as
+    the web's); a model list that could not be loaded outside a Codex session
     (the picker is not offered).
-  - Still the app's own words, to be moved where the web says them: the
-    permission card's answers — "already handled" and "could not send" are
-    toasts here, and the web says both inside the card (`PermissionFooter`);
-    a Codex session's models that could not be loaded are a toast here, and
-    the web says it over the composer.
+
+- **The permission card** (batch 36; web `ToolCard/PermissionFooter.tsx` and
+  `permissionReply.ts`; `feature/chat/blocks/PermissionActionViews.kt`).
+  Under a tool that waits for the operator's answer the card is the web's: a
+  card of the page's background with a 1dp border and 16dp corners, 12 inside
+  the tool card (`CardContent`'s `px-3 pb-3 pt-1`), 13 of padding inside the
+  border; "Waiting for approval…" (`tool.waitingForApproval`: 12/16, medium,
+  the hint colour); then the answers, 12 under it — full-width pills of 20dp
+  corners on the tool card's own ground, 12 × 8 of padding, a 14/17.5 medium
+  label (`tracking-tight`), one under another 6 apart. Allow is in the
+  success colour, "Allow for session" / "Allow all edits" / "Yes for session"
+  in the muted action colour, Deny / Abort in the error colour. Which answers
+  a flavor offers is `PermissionActionOptions`: the codex family Yes / Yes
+  For Session / Abort; dsh Allow / Deny; everyone else Allow / [Allow For
+  Session] / [Allow All Edits, a Claude edit tool] / Deny.
+  - While an answer is on its wire every pill is half opaque
+    (`disabled:opacity-50`) and that one shows the web's spinner at its end
+    (`HapiIcons.Spinner`, 16dp, a turn a second).
+  - An answer the hub did not take is said **inside the card**, never as a
+    toast (web `permissionReplyFailed`): 8 under the summary a red block —
+    12dp corners, the `badge-error` border, ground and text, 12 of padding
+    inside the border — with the hub's own sentence from `{error}`
+    (`apiErrorMessage`), else its `code`, else "request failed"
+    (`tool.requestFailed`). The card stays and asks again. Once the request is
+    gone from the hub's record — a 404, or a 409 that is not
+    `session_inactive` — the block says "The agent is no longer waiting for
+    this answer." (`tool.requestGone`), and the answers stay under it, as the
+    web leaves them, until the conversation comes back without the request.
+  - When the card shown may be out of date — the request is gone; the answer
+    was sent but the hub's answer could not be read (`engine_unresponsive`);
+    the line failed with the request on it — the conversation is asked for
+    again (`feature/chat/PermissionReply.kt`; web
+    `recoverWindowAfterGapResume`), so a request the agent no longer waits
+    for leaves the thread instead of standing there as waiting.
+  - A question (`AskUserQuestion`, `request_user_input`) keeps its own form
+    (`QuestionAnswerFormView`; its look is not yet the web's question
+    footers'); a refused answer is said there under the form's header, where
+    the web's footers say it (`mt-2 text-xs text-red-600`).
+  - Once no answer is waited for the card shows what the web's footer shows
+    then (`permissionFooterContent`; `PermissionStateFooter` in
+    `ToolCallBlockView.kt`): "Resolved" as a hint-coloured 12/16 line; the
+    reason alone, in the red block, of a refusal or a cancellation that gave
+    one; "Canceled: reason" of a canceled `request_user_input`; nothing for
+    an approval or a refusal without a reason — the card's own status shows
+    it. The status row that used to stand under the header (lock, "Awaiting
+    approval", "View full input") and the verdict labels are gone.
+  - Specimens: `PermissionCardSpecimenTest` (`perm-card-*`,
+    `codex-models-line-*`) pins the box against the web's: the card 28 from
+    the left and 356 wide on a 412dp screen, its words 13 in, the answers
+    33.5 tall, 6 apart, 12 under what precedes them; a one-line red block 34,
+    one of two lines 50.
+
+- **A Codex session whose models could not be listed** is told so over the
+  composer, as on the web (`session.codexModelsLoadFailed`;
+  `ChatScreen.kt`'s `CodexModelsErrorLine`): the strip's 12 at either side
+  and 8 under, a block of the subtle ground with 6dp corners and 12 of
+  padding, 14/20 in red-600 — "Failed to load Codex models: {error}". Of
+  other flavors nothing is said, as on the web. The app asks for the models
+  when the settings sheet opens (`loadModelOptions`); the web asks as soon
+  as a Codex session is open — so the line shows here from the sheet's first
+  opening on.
 
 ### Stopping a session
 

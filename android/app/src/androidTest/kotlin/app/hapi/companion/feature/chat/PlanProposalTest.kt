@@ -75,7 +75,7 @@ class PlanProposalTest {
         compose.onNodeWithText("Read input.plan.").assertIsDisplayed()
         compose.onNodeWithText("Input").assertDoesNotExist()
         compose.onNodeWithText("Result").assertDoesNotExist()
-        compose.onNodeWithText("Awaiting approval").assertDoesNotExist()
+        compose.onNodeWithText("Waiting for approval", substring = true).assertDoesNotExist()
         compose.onNodeWithText("Source").assertDoesNotExist()
         // The same call updates in place: the new proposal replaces the old one.
         compose.runOnIdle {
@@ -131,7 +131,8 @@ class PlanProposalTest {
         }
         compose.onNodeWithText("Review first").assertIsDisplayed()
         val document = compose.onNodeWithText("Then approve.").fetchSemanticsNode().boundsInRoot
-        val approval = compose.onNodeWithText("Awaiting approval").fetchSemanticsNode().boundsInRoot
+        // The card under the plan (web `tool.waitingForApproval`): "Waiting for approval…".
+        val approval = compose.onNodeWithText("Waiting for approval", substring = true).fetchSemanticsNode().boundsInRoot
         assertTrue("Read the plan before approval", document.bottom <= approval.top)
     }
 

@@ -85,9 +85,9 @@ class ChatNoticeToastTest {
     fun `every notice has its words`() {
         // One of each kind that is a toast: none may be left without a branch.
         val all = listOf(
-            ChatNotice.ResumeFailed, ChatNotice.QueuedEditKeptDraft, ChatNotice.QueuedAlreadyDelivered, ChatNotice.PermissionAlreadyHandled,
+            ChatNotice.ResumeFailed, ChatNotice.QueuedEditKeptDraft, ChatNotice.QueuedAlreadyDelivered,
             ChatNotice.CancelQueuedFailed("x"), ChatNotice.SteerFailed("x"), ChatNotice.DeliverNowUnavailable, ChatNotice.DeliverNowFailed("x"),
-            ChatNotice.PermissionRequestFailed("x"), ChatNotice.ChangeNotConfirmed(DialogRefusal.Said("")) {}, ChatNotice.CodexModelsLoadFailed("x"),
+            ChatNotice.ChangeNotConfirmed(DialogRefusal.Said("")) {},
             ChatNotice.TranslateInputFailed("x"), ChatNotice.ClearConversationFailed("x"),
             ChatNotice.SendCancelled, ChatNotice.SendCancelPending, ChatNotice.SendCancelNotReached, ChatNotice.SendCancelTooLate,
             ChatNotice.SendCancelFailed, ChatNotice.SendCancelUnconfirmed, ChatNotice.SendEditDraftKept, ChatNotice.SendEditAlreadyInvoked,

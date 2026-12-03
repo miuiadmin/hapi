@@ -157,7 +157,7 @@ class QuestionAnswerDraftTest {
         val pending = twoQuestions
         val details = questionToolDetails(pending)
         assertEquals(QuestionCardState.Answering, QuestionCardState.of(pending, details, null))
-        assertEquals(QuestionCardState.Submitting, QuestionCardState.of(pending, details, PermissionRowOverride.Resolving))
+        assertEquals(QuestionCardState.Submitting, QuestionCardState.of(pending, details, PermissionRowOverride.Resolving()))
         assertEquals(QuestionCardState.Handled, QuestionCardState.of(pending, details, PermissionRowOverride.AlreadyHandled))
         val denied = pending.copy(permission = pending.permission!!.copy(status = "denied"))
         assertEquals(QuestionCardState.Canceled, QuestionCardState.of(denied, questionToolDetails(denied), null))

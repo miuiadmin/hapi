@@ -104,6 +104,8 @@ import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.HapiPalette
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiToastAction
 import app.hapi.companion.ui.components.HapiToastHostState
@@ -131,6 +133,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -590,6 +594,10 @@ internal fun ChatScreen(
                         // first and the last open the config sheet, which hosts
                         // the context readout and the mode switcher.
                         val permissionMode = displayedPermissionMode(configState.permissionMode, configState.flavor)
+                        // A Codex session whose models could not be listed is told so here, over the composer
+                        // (web `session.codexModelsLoadFailed`); of other flavors nothing is said.
+                        val codexModelsError by viewModel.codexModelsError.collectAsState()
+                        if (codexModelsError != null) CodexModelsErrorLine(codexModelsError.orEmpty())
                         ChatComposer(
                             state = composerState,
                             connected = !reconnecting,
@@ -1321,9 +1329,8 @@ internal fun HapiToastHostState.showNotice(title: String) = show(HapiToastWords(
  * Null for the notice that is not a toast: a reopen the hub refused, which is
  * the app's failure dialog (`ChatHost`).
  *
- * Still the app's own words, under a title that stands for what the web says
- * inside the permission card: [ChatNotice.PermissionAlreadyHandled] and
- * [ChatNotice.PermissionRequestFailed].
+ * Every word is the web's; what the web says somewhere else (the permission
+ * card, over the composer, the failure dialog) is said there.
  */
 internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWords? {
     fun says(res: Int) = HapiToastWords(title = context.getString(res))
@@ -1335,7 +1342,6 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         ChatNotice.ResumeFailed -> failed(R.string.chat_notice_resume_failed, context.getString(R.string.chat_notice_failed_body))
         ChatNotice.QueuedEditKeptDraft -> says(R.string.chat_notice_edit_kept_draft)
         ChatNotice.QueuedAlreadyDelivered -> says(R.string.chat_notice_send_edit_already_invoked)
-        ChatNotice.PermissionAlreadyHandled -> says(R.string.chat_notice_request_already_handled)
         // The app's failure dialog says it (web `reportSessionActionFailure`).
         is ChatNotice.ReopenRefused -> null
         is ChatNotice.CancelQueuedFailed -> failed(R.string.chat_notice_cancel_failed, notice.detail)
@@ -1343,16 +1349,11 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         is ChatNotice.SteerFailed -> failed(R.string.chat_notice_steer_failed, notice.detail)
         ChatNotice.DeliverNowUnavailable -> says(R.string.chat_notice_deliver_now_unavailable)
         is ChatNotice.DeliverNowFailed -> failed(R.string.chat_notice_deliver_now_failed, notice.detail)
-        is ChatNotice.PermissionRequestFailed -> failed(R.string.chat_notice_request_failed, notice.detail)
         // Web `reportChangeNotConfirmed`: the hub's reason (or that the server could not be reached), and a way to ask again.
         is ChatNotice.ChangeNotConfirmed -> HapiToastWords(
             title = context.getString(R.string.session_config_unconfirmed),
             body = notice.refusal.words(context),
             action = HapiToastAction(context.getString(R.string.chat_retry)) { notice.retry() },
-        )
-        is ChatNotice.CodexModelsLoadFailed -> HapiToastWords(
-            title = context.getString(R.string.session_codex_models_load_failed),
-            body = notice.detail.orEmpty(),
         )
         // Web `dialog.error.default` as the title, the reason under it (`handleToggleTranslateInput`); and the shortcut that did not clear.
         is ChatNotice.TranslateInputFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
@@ -1369,4 +1370,24 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         ChatNotice.SendEditKeptAsUnsent -> says(R.string.chat_notice_send_edit_kept_as_unsent)
         ChatNotice.SendEditNotReachedKept -> says(R.string.chat_notice_send_edit_not_reached_kept)
     }
+}
+
+/**
+ * A Codex session whose models could not be listed, said over the composer
+ * (web `SessionChat.tsx`: `px-3 pb-2` around a `rounded-md bg-[var(--app-subtle-bg)]
+ * p-3 text-sm text-red-600` block reading "Failed to load Codex models: {error}").
+ * The strip it sits in already has the web's `px-3`.
+ */
+@Composable
+internal fun CodexModelsErrorLine(error: String) {
+    Text(
+        text = stringResource(R.string.session_codex_models_load_failed) + ": " + error,
+        style = MaterialTheme.typography.bodyMedium,
+        color = HapiPalette.red600,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .background(MaterialTheme.hapiTokens.subtleBg, RoundedCornerShape(6.dp))
+            .padding(12.dp),
+    )
 }

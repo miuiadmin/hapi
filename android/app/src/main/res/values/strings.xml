@@ -552,8 +552,6 @@
     <string name="chat_notice_steer_failed">Steer failed — message stays queued</string>
     <string name="chat_notice_deliver_now_unavailable">Runner unavailable — message stays queued</string>
     <string name="chat_notice_deliver_now_failed">Send now failed — message stays queued</string>
-    <string name="chat_notice_request_already_handled">Request was already handled</string>
-    <string name="chat_notice_request_failed">Request failed</string>
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->
     <string name="chat_history_fork">Fork</string>
@@ -634,6 +632,18 @@
     <string name="chat_notice_send_edit_not_reached_kept">Could not reach the server, so the cancel is not confirmed yet. The message is kept as not sent.</string>
     <string name="session_config_unconfirmed">Change not confirmed</string>
     <string name="session_codex_models_load_failed">Failed to load Codex models</string>
+    <string name="tool_waiting_for_approval">Waiting for approval…</string>
+    <string name="tool_allow">Allow</string>
+    <string name="tool_allow_for_session">Allow For Session</string>
+    <string name="tool_allow_all">Allow All Edits</string>
+    <string name="tool_deny">Deny</string>
+    <string name="tool_yes">Yes</string>
+    <string name="tool_yes_for_session">Yes For Session</string>
+    <string name="tool_abort_label">Abort</string>
+    <string name="tool_resolved">Resolved in Codex</string>
+    <string name="tool_canceled">Canceled</string>
+    <string name="chat_notice_request_failed">Request failed</string>
+    <string name="tool_request_gone">The agent is no longer waiting for this answer.</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
     <string name="chat_notice_failed_body" translatable="false">@string/dialog_error_default</string>
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
@@ -692,15 +702,6 @@
     <string name="chat_config_variant">Variant</string>
 
     <!-- Chat blocks (B-M2c/d) -->
-    <string name="chat_tool_awaiting_approval">Awaiting approval</string>
-    <string name="chat_tool_awaiting_approval_badge">Awaiting approval</string>
-    <string name="chat_tool_approved">Approved</string>
-    <string name="chat_tool_approved_for_session">Approved for session</string>
-    <string name="chat_tool_approved_allow_all_edits">Approved: allow all edits</string>
-    <string name="chat_tool_denied">Denied</string>
-    <string name="chat_tool_aborted">Aborted</string>
-    <string name="chat_tool_resolved">Resolved in Codex</string>
-    <string name="chat_tool_canceled">Canceled</string>
     <string name="chat_tool_status_pending">pending</string>
     <string name="chat_tool_status_error">error</string>
     <string name="chat_tool_status_done">Done</string>
@@ -778,13 +779,6 @@
     <string name="chat_review_location_missing">No location</string>
 
     <!-- Permission footers (B-M3b) -->
-    <string name="chat_perm_allow">Allow</string>
-    <string name="chat_perm_deny">Deny</string>
-    <string name="chat_perm_abort">Abort</string>
-    <string name="chat_perm_allow_for_session">Allow for this session</string>
-    <string name="chat_perm_allow_all_edits">Allow all edits</string>
-    <string name="chat_perm_more_options">More options</string>
-    <string name="chat_perm_already_handled">Already handled elsewhere</string>
     <string name="chat_perm_type_answer">Type your answer…</string>
     <string name="chat_perm_add_note">Add a note…</string>
     <string name="chat_perm_none_of_the_above">None of the above</string>
@@ -1075,7 +1069,6 @@
     <string name="chat_content_unavailable">This content is unavailable. Return to the conversation to load it again.</string>
     <string name="chat_latest_tool">Latest tool</string>
     <string name="chat_view_current_file">View current file</string>
-    <string name="chat_view_full_input">View full input</string>
     <string name="chat_view_process">View process · %1$d steps</string>
     <string name="chat_agent_process">Agent process</string>
     <string name="chat_show_image">Show image</string>

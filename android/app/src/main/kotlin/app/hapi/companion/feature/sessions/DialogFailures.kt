@@ -84,13 +84,17 @@ fun deleteRefusal(error: Exception): DialogRefusal {
 
 /** The refusal in the page's words. */
 @Composable
-fun DialogRefusal.words(): String = words(LocalContext.current)
+fun DialogRefusal.words(fallback: Int = R.string.dialog_error_default): String = words(LocalContext.current, fallback)
 
-/** The refusal in the page's words, for what is not composed (the body of a toast). */
-fun DialogRefusal.words(context: Context): String = when (this) {
+/**
+ * The refusal in the page's words, for what is not composed (the body of a
+ * toast); [fallback] is what is said when there is nothing of the hub's to
+ * read (the web hands each caller's own sentence to `requestFailureMessage`).
+ */
+fun DialogRefusal.words(context: Context, fallback: Int = R.string.dialog_error_default): String = when (this) {
     DialogRefusal.SessionActive -> context.getString(R.string.sessions_error_delete_active)
     is DialogRefusal.LiveJob -> context.getString(R.string.sessions_delete_live_meter, jobLabel)
     DialogRefusal.AttachedJobConflict -> context.getString(R.string.sessions_delete_conflict)
     DialogRefusal.HubUnreachable -> context.getString(R.string.request_unreachable)
-    is DialogRefusal.Said -> message.ifEmpty { context.getString(R.string.dialog_error_default) }
+    is DialogRefusal.Said -> message.ifEmpty { context.getString(fallback) }
 }

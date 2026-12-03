@@ -555,8 +555,6 @@
     <string name="chat_notice_steer_failed">Не удалось направить — сообщение остаётся в очереди</string>
     <string name="chat_notice_deliver_now_unavailable">Раннер недоступен — сообщение остаётся в очереди</string>
     <string name="chat_notice_deliver_now_failed">Не удалось отправить — сообщение остаётся в очереди</string>
-    <string name="chat_notice_request_already_handled">Запрос уже обработан</string>
-    <string name="chat_notice_request_failed">Запрос не выполнен</string>
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->
     <string name="chat_history_fork">Форк</string>
@@ -637,6 +635,18 @@
     <string name="chat_notice_send_edit_not_reached_kept">Не удалось связаться с сервером, отмена пока не подтверждена. Сообщение сохранено как неотправленное.</string>
     <string name="session_config_unconfirmed">Изменение не подтверждено</string>
     <string name="session_codex_models_load_failed">Не удалось загрузить модели Codex</string>
+    <string name="tool_waiting_for_approval">Ожидание одобрения…</string>
+    <string name="tool_allow">Разрешить</string>
+    <string name="tool_allow_for_session">Разрешить для сессии</string>
+    <string name="tool_allow_all">Разрешить все правки</string>
+    <string name="tool_deny">Отклонить</string>
+    <string name="tool_yes">Да</string>
+    <string name="tool_yes_for_session">Да для сессии</string>
+    <string name="tool_abort_label">Прервать</string>
+    <string name="tool_resolved">Разрешено в Codex</string>
+    <string name="tool_canceled">Отменено</string>
+    <string name="chat_notice_request_failed">Запрос не удался</string>
+    <string name="tool_request_gone">Агент больше не ждёт этого ответа.</string>
     <!-- The toast of a resume that failed says this under its title (web `dialog.error.default`). -->
     <!-- A conversation exported from its chat: the web's toast, a title and the file under it (`session.export.toast.success.*`). -->
     <string name="chat_export_toast_title">Диалог экспортирован</string>
@@ -693,15 +703,6 @@
     <string name="chat_config_variant">Вариант</string>
 
     <!-- Chat blocks (B-M2c/d) -->
-    <string name="chat_tool_awaiting_approval">Ожидает одобрения</string>
-    <string name="chat_tool_awaiting_approval_badge">Ожидает одобрения</string>
-    <string name="chat_tool_approved">Одобрено</string>
-    <string name="chat_tool_approved_for_session">Одобрено для сессии</string>
-    <string name="chat_tool_approved_allow_all_edits">Одобрено: разрешить все правки</string>
-    <string name="chat_tool_denied">Отклонено</string>
-    <string name="chat_tool_aborted">Прервано</string>
-    <string name="chat_tool_resolved">Решено в Codex</string>
-    <string name="chat_tool_canceled">Отменено</string>
     <string name="chat_tool_status_pending">ожидает</string>
     <string name="chat_tool_status_error">ошибка</string>
     <string name="chat_tool_status_done">Готово</string>
@@ -791,13 +792,6 @@
     <string name="chat_review_location_missing">Нет местоположения</string>
 
     <!-- Permission footers (B-M3b) -->
-    <string name="chat_perm_allow">Разрешить</string>
-    <string name="chat_perm_deny">Отклонить</string>
-    <string name="chat_perm_abort">Прервать</string>
-    <string name="chat_perm_allow_for_session">Разрешить для этой сессии</string>
-    <string name="chat_perm_allow_all_edits">Разрешить все правки</string>
-    <string name="chat_perm_more_options">Другие варианты</string>
-    <string name="chat_perm_already_handled">Уже обработано в другом месте</string>
     <string name="chat_perm_type_answer">Введите ответ…</string>
     <string name="chat_perm_add_note">Добавить примечание…</string>
     <string name="chat_perm_none_of_the_above">Ничего из перечисленного</string>
@@ -1089,7 +1083,6 @@
     <string name="chat_content_unavailable">Это содержимое недоступно. Вернитесь к разговору, чтобы загрузить его снова.</string>
     <string name="chat_latest_tool">Последний инструмент</string>
     <string name="chat_view_current_file">Показать текущий файл</string>
-    <string name="chat_view_full_input">Показать полный ввод</string>
     <string name="chat_view_process">Показать процесс · шагов: %1$d</string>
     <string name="chat_agent_process">Процесс агента</string>
     <string name="chat_show_image">Показать изображение</string>

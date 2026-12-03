@@ -2080,6 +2080,77 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
+    fun `a request the hub says is gone may be answered again`() = runTest {
+        val requests = mapOf("r-gone" to bashRequest())
+        val harness = InteractionHarness(this, detail(agentState = AgentState(requests = requests)))
+        harness.api.approveFailure = ApiError(404, code = "Request not found")
+        harness.viewModel.start()
+
+        harness.viewModel.resolvePermission("r-gone", PermissionAction.Allow)
+        harness.viewModel.uiState.first { it.permissionOverrides["r-gone"] == PermissionRowOverride.AlreadyHandled }
+
+        // The web leaves the card's answers under its message: another answer goes out, and this time the hub takes it.
+        harness.api.approveFailure = null
+        harness.viewModel.resolvePermission("r-gone", PermissionAction.Deny)
+        harness.viewModel.uiState.first { it.permissionOverrides["r-gone"] is PermissionRowOverride.Resolving }
+    }
+
+    @Test
+    fun `a permission answer the hub refused is said in the card, which asks again`() = runTest {
+        val requests = mapOf("r-refused" to bashRequest())
+        val harness = InteractionHarness(this, detail(agentState = AgentState(requests = requests)))
+        harness.api.approveFailure = ApiError(400, code = "bad_request", body = """{"error":"That tool may not be allowed"}""")
+        harness.viewModel.start()
+        val notices = mutableListOf<ChatNotice>()
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().collect { notices += it.notice }
+        }
+
+        harness.viewModel.resolvePermission("r-refused", PermissionAction.Allow)
+
+        harness.viewModel.uiState.first { it.permissionOverrides["r-refused"] is PermissionRowOverride.Failed }
+        val failed = harness.viewModel.uiState.value.permissionOverrides["r-refused"] as PermissionRowOverride.Failed
+        // The hub's sentence, for the card's red block (web `requestFailureMessage(error, t('tool.requestFailed'), t)`).
+        assertEquals(DialogRefusal.Said("That tool may not be allowed"), failed.refusal)
+        testScheduler.runCurrent()
+        assertTrue(notices.isEmpty(), "said inside the card, never as a toast")
+
+        // The card asks again: another answer goes out, and this time the hub takes it.
+        harness.api.approveFailure = null
+        harness.viewModel.resolvePermission("r-refused", PermissionAction.Deny)
+        harness.viewModel.uiState.first { it.permissionOverrides["r-refused"] is PermissionRowOverride.Resolving }
+        collector.cancel()
+    }
+
+    @Test
+    fun `a 409 that says the session is not running is a refusal, not a request gone`() = runTest {
+        val requests = mapOf("r-inactive" to bashRequest())
+        val harness = InteractionHarness(this, detail(agentState = AgentState(requests = requests)))
+        harness.api.approveFailure = ApiError(409, code = "session_inactive", body = """{"error":"Session is not active"}""")
+        harness.viewModel.start()
+
+        harness.viewModel.resolvePermission("r-inactive", PermissionAction.Allow)
+
+        harness.viewModel.uiState.first { it.permissionOverrides["r-inactive"] is PermissionRowOverride.Failed }
+        val failed = harness.viewModel.uiState.value.permissionOverrides["r-inactive"] as PermissionRowOverride.Failed
+        assertEquals(DialogRefusal.Said("Session is not active"), failed.refusal)
+    }
+
+    @Test
+    fun `a permission answer that never got through says the server could not be reached`() = runTest {
+        val requests = mapOf("r-away" to bashRequest())
+        val harness = InteractionHarness(this, detail(agentState = AgentState(requests = requests)))
+        harness.api.approveFailure = java.io.IOException("reset")
+        harness.viewModel.start()
+
+        harness.viewModel.resolvePermission("r-away", PermissionAction.Allow)
+
+        harness.viewModel.uiState.first { it.permissionOverrides["r-away"] is PermissionRowOverride.Failed }
+        val failed = harness.viewModel.uiState.value.permissionOverrides["r-away"] as PermissionRowOverride.Failed
+        assertEquals(DialogRefusal.HubUnreachable, failed.refusal)
+    }
+
+    @Test
     fun `successful resolve keeps the row resolving until the agentState patch settles it`() = runTest {
         val requests = mapOf("r-live" to bashRequest())
         val harness = InteractionHarness(this, detail(agentState = AgentState(requests = requests)))
@@ -2087,7 +2158,7 @@ class ChatViewModelInteractionTest {
 
         harness.viewModel.resolvePermission("r-live", PermissionAction.Allow)
         harness.viewModel.uiState.first {
-            it.permissionOverrides["r-live"] == PermissionRowOverride.Resolving
+            it.permissionOverrides["r-live"] is PermissionRowOverride.Resolving
         }
 
         // The agentState patch lands (request moved to completedRequests).

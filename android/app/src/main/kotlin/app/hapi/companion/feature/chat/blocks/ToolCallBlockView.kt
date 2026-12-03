@@ -4,7 +4,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -18,12 +17,10 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,10 +31,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -53,8 +48,6 @@ import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.PermissionRowOverride
-import app.hapi.companion.feature.chat.permissions.PermissionVerdictLabel
-import app.hapi.companion.feature.chat.permissions.PermissionVerdicts
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
@@ -119,8 +112,8 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
             ToolSummaryRow(
                 presentation, tool.state, expanded = expanded.takeIf { planProposal && chatSettings.toolCardsCollapsed },
                 tool = tool,
-                // The approval section owns the pending state; a "pending"
-                // chip beside "Awaiting approval" would repeat it (iOS showsStatus).
+                // The card under the header owns the pending state ("Waiting for
+                // approval…" inside it); a "pending" chip beside it would repeat it (iOS showsStatus).
                 showStatus = pendingApproval == null,
                 onClick = {
                     if (planProposal && chatSettings.toolCardsCollapsed) expanded = !expanded else inspection?.openTool(block.id)
@@ -151,18 +144,15 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
 
             tool.permission?.let { permission ->
                 if (pendingApproval != null && interactions != null) {
-                    val override = interactions.permissionOverrides[permission.id]
-                    ApprovalSection(
-                        resolving = override == PermissionRowOverride.Resolving,
-                        onViewInput = { inspection?.openTool(block.id) },
-                    ) {
+                    // Web `CardContent` (`px-3 pb-3 pt-1`) around `PermissionFooter`.
+                    Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp)) {
                         PendingPermissionFooter(
                             tool = tool, requestId = permission.id, flavor = interactions.flavor,
-                            override = override,
+                            override = interactions.permissionOverrides[permission.id],
                             onAction = interactions.resolvePermission,
                         )
                     }
-                } else PermissionStateRow(permission, tool, interactions?.flavor)
+                } else PermissionStateFooter(permission, tool)
             }
             if (steps != null) {
                 ToolCardLink(
@@ -183,52 +173,6 @@ internal fun ToolCardSurface(modifier: Modifier = Modifier, content: @Composable
         modifier = modifier.fillMaxWidth(),
         content = content,
     )
-}
-
-/**
- * Pending approval: a quiet status line (lock + caption, with the
- * full-input link on the same line) above the shared action buttons. While
- * submitting, a spinner takes the status icon's slot.
- */
-@Composable
-private fun ApprovalSection(resolving: Boolean, onViewInput: () -> Unit, actions: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-        HorizontalDivider(color = MaterialTheme.hapi.divider, modifier = Modifier.padding(horizontal = 12.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp),
-        ) {
-            Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
-                if (resolving) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 1.5.dp,
-                        color = MaterialTheme.hapi.textSecondary,
-                    )
-                } else {
-                    // web: what waits on the operator is a lock, amber.
-                    Icon(
-                        HapiIcons.ToolStatusPending, contentDescription = null,
-                        tint = HapiPalette.amber600, modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-            Text(
-                stringResource(R.string.chat_tool_awaiting_approval),
-                style = HapiTypography.rowSubtitle,
-                color = MaterialTheme.hapi.textSecondary,
-                modifier = Modifier.padding(start = 6.dp).weight(1f),
-            )
-            TextButton(onClick = onViewInput, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                Text(stringResource(R.string.chat_view_full_input), style = HapiTypography.rowSubtitle)
-                Icon(
-                    painterResource(R.drawable.ic_sym_arrow_outward), contentDescription = null,
-                    modifier = Modifier.padding(start = 2.dp).size(14.dp),
-                )
-            }
-        }
-        actions()
-    }
 }
 
 /** Caption-sized navigation row inside a tool card ("View process · 4 steps ›"). */
@@ -418,61 +362,35 @@ internal fun ToolStatusIndicator(state: String) {
 }
 
 /**
- * Read-only permission verdict: a quiet status line while pending (renders
- * only without a [LocalChatInteractions] provider — previews/tests; the live
- * chat replaces it with [ApprovalSection]), a subdued icon + label once
- * decided. Settled labels come from [PermissionVerdicts.classify] — the web
- * `formatPermissionSummary` port covering codex/claude decision, mode and
- * allowedTools (`Bash(command)` qualifier) inference.
+ * What the card shows of its request when no answer can be given here, or
+ * once none is waited for (web `permissionFooterContent` and the two other
+ * renderings of `PermissionFooter`): the line that says it is waiting; one
+ * line for a request resolved elsewhere; the reason, in a red block, for a
+ * refusal or a cancellation that gave one; and nothing for an approval or a
+ * refusal without a reason — the card's own status shows that. Each sits in
+ * the web's `CardContent` (`px-3 pb-3 pt-1`), `mt-2` under what precedes it.
  */
 @Composable
-private fun PermissionStateRow(permission: ToolPermission, tool: ChatToolCall, flavor: String?) {
-    if (permission.status == "pending") {
-        PermissionLine(
-            text = stringResource(R.string.chat_tool_awaiting_approval_badge),
-            icon = HapiIcons.ToolStatusPending,
-            tint = HapiPalette.amber600,
-        )
-        return
+private fun PermissionStateFooter(permission: ToolPermission, tool: ChatToolCall) {
+    val reason = permission.reason?.takeIf { it.isNotBlank() }
+    val summary = when {
+        permission.status == "pending" -> stringResource(R.string.tool_waiting_for_approval)
+        permission.status == "resolved" -> stringResource(R.string.tool_resolved)
+        permission.status == "canceled" && isQuestionDetailsTool(tool.name) ->
+            stringResource(R.string.tool_canceled) + (reason?.let { ": $it" } ?: "")
+        permission.status == "denied" || permission.status == "canceled" -> {
+            // The reason alone, in red; nothing at all when there is none.
+            if (reason != null) {
+                Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 12.dp)) {
+                    PermissionReplyError(reason)
+                }
+            }
+            return
+        }
+        else -> return
     }
-    val verdict = remember(permission, tool.name, tool.input, flavor) {
-        PermissionVerdicts.classify(permission, tool.name, tool.input, flavor)
-    }
-    val negative = verdict.label == PermissionVerdictLabel.DENIED || verdict.label == PermissionVerdictLabel.ABORTED
-    PermissionLine(
-        text = permissionVerdictLabel(verdict.label) + (verdict.reason?.let { " · $it" } ?: ""),
-        icon = when (verdict.label) {
-            PermissionVerdictLabel.DENIED, PermissionVerdictLabel.ABORTED -> HapiIcons.ToolStatusError
-            PermissionVerdictLabel.CANCELED -> HapiIcons.Close
-            PermissionVerdictLabel.WAITING_FOR_APPROVAL -> HapiIcons.ToolStatusPending
-            PermissionVerdictLabel.RESOLVED -> null
-            else -> HapiIcons.ToolStatusDone
-        },
-        tint = if (negative) MaterialTheme.colorScheme.error else MaterialTheme.hapi.textSecondary,
-    )
-}
-
-@Composable
-private fun permissionVerdictLabel(label: PermissionVerdictLabel): String = when (label) {
-    PermissionVerdictLabel.WAITING_FOR_APPROVAL -> stringResource(R.string.chat_tool_awaiting_approval_badge)
-    PermissionVerdictLabel.APPROVED -> stringResource(R.string.chat_tool_approved)
-    PermissionVerdictLabel.APPROVED_FOR_SESSION -> stringResource(R.string.chat_tool_approved_for_session)
-    PermissionVerdictLabel.APPROVED_ALLOW_ALL_EDITS -> stringResource(R.string.chat_tool_approved_allow_all_edits)
-    PermissionVerdictLabel.DENIED -> stringResource(R.string.chat_tool_denied)
-    PermissionVerdictLabel.ABORTED -> stringResource(R.string.chat_tool_aborted)
-    PermissionVerdictLabel.CANCELED -> stringResource(R.string.chat_tool_canceled)
-    PermissionVerdictLabel.RESOLVED -> stringResource(R.string.chat_tool_resolved)
-    PermissionVerdictLabel.ALLOW -> stringResource(R.string.chat_perm_allow)
-}
-
-@Composable
-private fun PermissionLine(text: String, icon: ImageVector?, tint: Color) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
-    ) {
-        icon?.let { Icon(imageVector = it, contentDescription = null, tint = tint, modifier = Modifier.padding(end = 6.dp).size(14.dp)) }
-        Text(text = text, style = HapiTypography.caption, color = tint)
+    Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 12.dp)) {
+        Text(text = summary, style = HapiTypography.wholeLines(HapiTypography.caption), color = MaterialTheme.hapi.hint)
     }
 }
 

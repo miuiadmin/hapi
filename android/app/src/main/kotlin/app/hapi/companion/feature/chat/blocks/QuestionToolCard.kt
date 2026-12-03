@@ -61,6 +61,9 @@ import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInspection
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.PermissionAction
+import app.hapi.companion.feature.chat.PermissionRowOverride
+import app.hapi.companion.feature.sessions.words
+import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
@@ -96,6 +99,8 @@ internal fun QuestionToolCard(block: ToolCallBlock, modifier: Modifier = Modifie
                 requestId = permission.id,
                 enabled = interactions != null,
                 submitting = state == QuestionCardState.Submitting,
+                // An answer the hub did not take is said in the form, as on the web's question footers.
+                refusal = (override as? PermissionRowOverride.Failed)?.refusal?.words(fallback = R.string.chat_notice_request_failed),
                 openDetails = inspection?.let { { it.openTool(block.id) } },
                 onSubmit = { action -> interactions?.resolvePermission?.invoke(permission.id, action) },
             )
@@ -190,6 +195,9 @@ private fun QuestionSummary(tool: ChatToolCall, details: QuestionToolDetails, st
  * note/other-answer field and a single primary action. Sign-in requests
  * (validated `input.url`) open the page together with submitting once the
  * confirmation option is selected — web's opener-null `window.open` analogue.
+ *
+ * [refusal] is what the hub said of an answer it did not take (web
+ * `permissionReplyFailed`); it is said where the form's own complaints are.
  */
 @Composable
 internal fun QuestionAnswerFormView(
@@ -200,6 +208,7 @@ internal fun QuestionAnswerFormView(
     openDetails: (() -> Unit)?,
     onSubmit: (PermissionAction) -> Unit,
     modifier: Modifier = Modifier,
+    refusal: String? = null,
 ) {
     val form = remember(tool.name, tool.input) { QuestionAnswerForm(tool) }
     var draft by rememberSaveable(requestId, stateSaver = QuestionAnswerDraft.Saver) { mutableStateOf(QuestionAnswerDraft()) }
@@ -217,7 +226,19 @@ internal fun QuestionAnswerFormView(
 
     Column(modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val field = form.fields.getOrNull(index)
-        FormHeader(field?.header, index, form.fields.size, openDetails, requestId)
+        Column {
+            FormHeader(field?.header, index, form.fields.size, openDetails, requestId)
+            // What the form could not do, or what the hub said of an answer it did not take
+            // (web: `mt-2 text-xs text-red-600` under the footers' header).
+            (error ?: refusal)?.let {
+                Text(
+                    text = it,
+                    style = HapiTypography.wholeLines(HapiTypography.caption),
+                    color = HapiPalette.red600,
+                    modifier = Modifier.padding(top = 8.dp).testTag("question-error"),
+                )
+            }
+        }
         if (field == null) {
             Text(
                 stringResource(R.string.chat_question_unavailable),
@@ -275,8 +296,6 @@ internal fun QuestionAnswerFormView(
                 modifier = Modifier.fillMaxWidth().focusRequester(textFocus).testTag("question-$index-text"),
             )
         }
-
-        error?.let { Text(it, style = HapiTypography.caption, color = MaterialTheme.colorScheme.error) }
 
         val last = index == form.fields.lastIndex
         val submission = if (last) draft.submission(form)?.takeIf { form.isUrlConfirmed(draft) } else null

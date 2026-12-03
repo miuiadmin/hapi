@@ -223,13 +223,35 @@ data class ChatHeaderUi(
     val translateInput: Boolean = false,
 )
 
-/** Optimistic-permission UI state layered over the reduced blocks (M3b). */
-enum class PermissionRowOverride {
-    /** Decision POSTed; waiting for the agentState patch to settle it. */
-    Resolving,
+/**
+ * Optimistic-permission UI state layered over the reduced blocks (M3b): what
+ * the card shows of an answer that was sent, on top of the request it is for.
+ */
+sealed interface PermissionRowOverride {
+    /**
+     * Decision POSTed; waiting for the agentState patch to settle it. [action]
+     * is the one on its wire — the card shows its spinner in that answer's
+     * button (web `loading` / `loadingForSession` / `loadingAllEdits`); null
+     * for an answer to a question.
+     */
+    data class Resolving(val action: PermissionAction? = null) : PermissionRowOverride
 
-    /** The hub said the request is no longer pending (404/409) — benign. */
-    AlreadyHandled,
+    /**
+     * The hub said the request is no longer pending — a 404, or a 409 that is
+     * not `session_inactive` (web `requestIsGone`): answered elsewhere or
+     * withdrawn. The card says the agent is no longer waiting and asks the
+     * conversation again; its answers stay, as on the web, until the thread
+     * comes back without the request.
+     */
+    data object AlreadyHandled : PermissionRowOverride
+
+    /**
+     * The hub did not take the answer. Said inside the card, in the red block
+     * under its summary (web `permissionReplyFailed`) — the card stays and
+     * asks again; [refusal] is the hub's sentence, or that the server could
+     * not be reached, or nothing (the card then says the request failed).
+     */
+    data class Failed(val refusal: DialogRefusal) : PermissionRowOverride
 }
 /** What [ChatScreen] renders. */
 data class ChatUiState(
@@ -481,6 +503,10 @@ sealed interface ChatEvent {
  *   (`sessionLastSeen.ts` asks again), a schedule an edit of a queued message
  *   could not put back, a send or a park the composer's own disabled buttons
  *   already keep from happening.
+ * - And two things are said where the web says them, not by a toast: an
+ *   answer the hub did not take, inside the permission card
+ *   ([PermissionRowOverride.Failed]); a Codex session's models it could not
+ *   list, over the composer ([codexModelsError]).
  */
 sealed interface ChatNotice {
     /** Resume failed (web `resume.failed.title` and its body). */
@@ -491,9 +517,6 @@ sealed interface ChatNotice {
 
     /** An edit of a message the agent had already taken (web `queuedMessages.editAlreadyInvoked`). */
     data object QueuedAlreadyDelivered : ChatNotice
-
-    /** The permission card was answered after the agent had stopped waiting; a toast here yet (the web says it inside the card). */
-    data object PermissionAlreadyHandled : ChatNotice
 
     /**
      * The hub refused to reopen the session from its header's menu: the app's
@@ -509,7 +532,6 @@ sealed interface ChatNotice {
     /** "Send now" found no runner to take the row; it stays where it is (web `queuedMessages.deliverNowUnavailable`). */
     data object DeliverNowUnavailable : ChatNotice
     data class DeliverNowFailed(val detail: String?) : ChatNotice
-    data class PermissionRequestFailed(val detail: String?) : ChatNotice
 
     /**
      * A setting the hub did not confirm the change of (web
@@ -517,13 +539,6 @@ sealed interface ChatNotice {
      * to ask again — [retry] makes the same change once more.
      */
     data class ChangeNotConfirmed(val refusal: DialogRefusal, val retry: () -> Unit) : ChatNotice
-
-    /**
-     * The models of a Codex session could not be listed (the web says it
-     * over the composer: `session.codexModelsLoadFailed`; here a toast as
-     * yet). Of other flavors nothing is said, as on the web.
-     */
-    data class CodexModelsLoadFailed(val detail: String?) : ChatNotice
 
     /** `/clear` or `/new` did not clear the conversation; the text is back in the composer. */
     data class ClearConversationFailed(val detail: String?) : ChatNotice
@@ -1154,6 +1169,18 @@ class ChatViewModel(
     private var featuresRequested = false
     private val mutableInputTranslationAvailable = MutableStateFlow(false)
     private val mutableTitleSuggestionAvailable = MutableStateFlow(false)
+    private val mutableCodexModelsError = MutableStateFlow<String?>(null)
+
+    /**
+     * The models of a Codex session could not be listed, and the web would
+     * say so over the composer (`session.codexModelsLoadFailed`: when the
+     * session is not driven by the user's own terminal, as Codex's
+     * collaboration settings are then offered): the reason; null when there
+     * is nothing to say. Of other flavors the web says nothing.
+     */
+    val codexModelsError: StateFlow<String?> = combine(mutableCodexModelsError, sessionStore.sessionDetail(sessionId)) { reason, session ->
+        reason.takeIf { session != null && session.metadata?.flavor == "codex" && !terminalControlled(session) }
+    }.stateIn(scope, SharingStarted.Eagerly, null)
 
     /**
      * The hub suggests titles (capability `titleSuggestion`): the rename
@@ -3924,12 +3951,18 @@ class ChatViewModel(
     /**
      * Apply one permission decision. Wire bodies match the web
      * `PermissionFooter`/`AskUserQuestionFooter`/`RequestUserInputFooter`
-     * exactly; 404/409 from the hub mean the request already settled
-     * elsewhere — surfaced as a benign [PermissionRowOverride.AlreadyHandled].
+     * exactly. An answer the hub did not take is said inside the card, never
+     * as a toast (web `permissionReplyFailed`): the request gone — a 404, or
+     * a 409 that is not `session_inactive` — is the benign
+     * [PermissionRowOverride.AlreadyHandled]; anything else is
+     * [PermissionRowOverride.Failed], and the card asks again.
      */
     fun resolvePermission(requestId: String, action: PermissionAction) {
-        if (permissionOverrides.value.containsKey(requestId)) return
-        permissionOverrides.update { it + (requestId to PermissionRowOverride.Resolving) }
+        // One answer on its wire at a time; a card whose answer the hub did not take, or whose
+        // request is gone, asks again (web: the buttons are enabled again once the error is set).
+        val current = permissionOverrides.value[requestId]
+        if (current is PermissionRowOverride.Resolving) return
+        permissionOverrides.update { it + (requestId to PermissionRowOverride.Resolving(action)) }
         scope.launch {
             try {
                 when (action) {
@@ -3942,14 +3975,26 @@ class ChatViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                if (error is ApiError && (error.status == 404 || error.status == 409)) {
-                    permissionOverrides.update { it + (requestId to PermissionRowOverride.AlreadyHandled) }
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PermissionAlreadyHandled))
-                } else {
-                    permissionOverrides.update { it - requestId }
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PermissionRequestFailed(error.message)))
+                permissionOverrides.update {
+                    it + (requestId to if (permissionRequestIsGone(error)) PermissionRowOverride.AlreadyHandled else PermissionRowOverride.Failed(dialogRefusal(error)))
                 }
+                // The card the thread still shows may be out of date — the answer may have reached the agent all
+                // the same, or the request is gone: the conversation is asked for again (web `recoverWindowAfterGapResume`).
+                if (permissionCardMayBeStale(error)) askForTheConversationAgain()
             }
+        }
+    }
+
+    /**
+     * Asks the hub for the conversation again: what it holds replaces this
+     * copy, so a request the agent no longer waits for leaves the thread
+     * instead of standing there as waiting (web `recoverWindowAfterGapResume`).
+     * Best-effort — a readback that fails changes nothing.
+     */
+    private fun askForTheConversationAgain() {
+        val store = windowStore.value ?: return
+        scope.launch(workerContext) {
+            runCatching { store.syncTail(ensureAfterCurrent = true, allowingHistoryReset = true) }
         }
     }
 
@@ -4182,14 +4227,15 @@ class ChatViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            notice(ChatNotice.CodexModelsLoadFailed(error.message))
+            mutableCodexModelsError.value = error.message
             return ConfigCatalogs()
         }
         val models = response.models
         return if (response.success && models != null) {
+            mutableCodexModelsError.value = null
             ConfigCatalogs(loadedFlavor = "codex", codexModels = models)
         } else {
-            notice(ChatNotice.CodexModelsLoadFailed(response.error))
+            mutableCodexModelsError.value = response.error
             ConfigCatalogs()
         }
     }

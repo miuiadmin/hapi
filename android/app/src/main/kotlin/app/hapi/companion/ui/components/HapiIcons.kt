@@ -67,6 +67,7 @@ object HapiIcons {
     val ComposerCollapse: ImageVector by lazy { webIcon(Specs.ComposerCollapse) }
     val ComposerExpand: ImageVector by lazy { webIcon(Specs.ComposerExpand) }
     val AbortSpinner: ImageVector by lazy { webIcon(Specs.AbortSpinner) }
+    val Spinner: ImageVector by lazy { webIcon(Specs.Spinner) }
     val Abort: ImageVector by lazy { webIcon(Specs.Abort) }
     val Send: ImageVector by lazy { webIcon(Specs.Send) }
     val Stop: ImageVector by lazy { webIcon(Specs.Stop) }
@@ -172,6 +173,7 @@ object HapiIcons {
         "composer-collapse" to Specs.ComposerCollapse,
         "composer-expand" to Specs.ComposerExpand,
         "abort-spinner" to Specs.AbortSpinner,
+        "spinner" to Specs.Spinner,
         "abort" to Specs.Abort,
         "send" to Specs.Send,
         "stop" to Specs.Stop,
@@ -606,6 +608,15 @@ object HapiIcons {
             shapes = arrayOf(
                 shape("M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z", strokeAlpha = 0.25f),
                 shape("M12 2a10 10 0 0 1 10 10", strokeAlpha = 0.75f),
+            ),
+        )
+
+        /** `Spinner` — `components/Spinner.tsx`. */
+        val Spinner = spec(
+            "Spinner",
+            shapes = arrayOf(
+                shape("M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0z", stroke = true, strokeWidth = 2.5f, alpha = 0.25f),
+                shape("M21 12a9 9 0 0 0-9-9", stroke = true, strokeWidth = 2.5f, cap = StrokeCap.Round, alpha = 0.75f),
             ),
         )
 

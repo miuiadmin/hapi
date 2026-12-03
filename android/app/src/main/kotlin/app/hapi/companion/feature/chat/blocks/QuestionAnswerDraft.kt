@@ -243,7 +243,7 @@ internal enum class QuestionCardState {
                 status == "denied" || status == "canceled" -> Canceled
                 details.hasAnswers -> Answered
                 override == PermissionRowOverride.AlreadyHandled -> Handled
-                status == "pending" -> if (override == PermissionRowOverride.Resolving) Submitting else Answering
+                status == "pending" -> if (override is PermissionRowOverride.Resolving) Submitting else Answering
                 tool.permission != null || tool.state == ToolState.COMPLETED -> Handled
                 else -> Waiting
             }

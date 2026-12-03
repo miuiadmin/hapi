@@ -64,7 +64,7 @@ class CodexPlanActionsTest {
         }
         compose.onNodeWithText("Plan proposal").performClick()
         compose.onNodeWithText("Plan document").assertIsDisplayed()
-        compose.onNodeWithText("Awaiting approval").assertDoesNotExist()
+        compose.onNodeWithText("Waiting for approval", substring = true).assertDoesNotExist()
         compose.onNodeWithTag("plan-implement-proposal").performScrollTo().assertIsEnabled()
         compose.onNodeWithTag("plan-continue-proposal").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("proposal"), continued) }

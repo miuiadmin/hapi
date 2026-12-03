@@ -31,7 +31,6 @@ class PermissionActionOptionsTest {
             assertEquals(row.deny, options.denyAction, "${row.flavor}, ${row.tool}")
             assertEquals(row.session, options.canAllowForSession, "${row.flavor}, ${row.tool}")
             assertEquals(row.edits, options.canAllowAllEdits, "${row.flavor}, ${row.tool}")
-            assertEquals(row.session || row.edits, options.hasOverflow, "${row.flavor}, ${row.tool}")
         }
     }
 
@@ -44,7 +43,6 @@ class PermissionActionOptionsTest {
             assertEquals(PermissionAction.Deny, options.denyAction, tool)
             assertFalse(options.canAllowForSession, tool)
             assertFalse(options.canAllowAllEdits, tool)
-            assertFalse(options.hasOverflow, tool)
         }
     }
 

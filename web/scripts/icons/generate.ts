@@ -137,6 +137,8 @@ export const ICONS: readonly IconSource[] = [
     { id: 'composer-collapse', file: COMPOSER, component: 'ComposerExpandIcon', nth: 0 },
     { id: 'composer-expand', file: COMPOSER, component: 'ComposerExpandIcon', nth: 1 },
     { id: 'abort-spinner', file: COMPOSER, component: 'AbortIcon', nth: 0 },
+    // The page's one spinner (`components/Spinner.tsx`): in a permission card's button while its answer is on its wire.
+    { id: 'spinner', file: 'components/Spinner.tsx', component: 'Spinner' },
     { id: 'abort', file: COMPOSER, component: 'AbortIcon', nth: 1 },
     { id: 'send', file: COMPOSER, component: 'SendIcon' },
     { id: 'stop', file: COMPOSER, component: 'StopIcon' },
