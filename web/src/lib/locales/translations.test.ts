@@ -33,6 +33,22 @@ describe('stop notice and parked row copy', () => {
     })
 })
 
+describe('bot home chat archive and delete copy', () => {
+    const english: Record<string, string> = en
+    const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
+    const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort()
+
+    // These sentences are what stands between an idle one-click archive and a bot that cannot be brought back;
+    // a missing key would fall back to English silently.
+    it.each(['session.botHomeChat.archiveWarning', 'session.botHomeChat.deleteWarning'])('ships %s in every locale, naming the bot', (key) => {
+        expect(placeholders(english[key])).toEqual(['bot'])
+        for (const [locale, dict] of dictionaries) {
+            expect(placeholders(dict[key] ?? ''), `${locale} ${key}`).toEqual(['bot'])
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+        }
+    })
+})
+
 describe('delete-session attached job copy', () => {
     const english: Record<string, string> = en
     const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]

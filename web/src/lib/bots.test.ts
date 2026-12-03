@@ -3,6 +3,7 @@ import type { BotItem, BotSummary, NeedsYouResponse } from '@hapi/protocol'
 import {
     botDisplayStatus,
     botItemEventHead,
+    botOwningSession,
     botWorkersSummaryKey,
     buildCreateBotRequest,
     EMPTY_CREATE_BOT_DRAFT,
@@ -88,6 +89,33 @@ describe('botDisplayStatus', () => {
             bot({ id: 'new', createdAt: 5 })
         ])
         expect(listed.map((entry) => entry.id)).toEqual(['new', 'old'])
+    })
+})
+
+describe('botOwningSession', () => {
+    it('names the bot that lives in the conversation while it is neither failed nor archived', () => {
+        const bots = [
+            bot({ id: 'live', homeChatSessionId: 'home-live' }),
+            bot({ id: 'paused', state: 'paused', homeChatSessionId: 'home-paused' }),
+            bot({ id: 'new', state: 'creating', homeChatSessionId: null }),
+            bot({ id: 'starting', state: 'creating', homeChatSessionId: 'home-starting' }),
+            bot({ id: 'dead', state: 'failed', homeChatSessionId: 'home-dead' }),
+            bot({ id: 'retired', state: 'archived', homeChatSessionId: 'home-retired' })
+        ]
+        expect(botOwningSession(bots, 'home-live')?.id).toBe('live')
+        expect(botOwningSession(bots, 'home-paused')?.id).toBe('paused')
+        expect(botOwningSession(bots, 'home-starting')?.id).toBe('starting')
+        // A failed or archived bot no longer lives anywhere: its conversation is an ordinary session.
+        expect(botOwningSession(bots, 'home-dead')).toBeUndefined()
+        expect(botOwningSession(bots, 'home-retired')).toBeUndefined()
+    })
+
+    it('is nobody for any other conversation, and for no conversation at all', () => {
+        const bots = [bot({ id: 'live', homeChatSessionId: 'home-live' })]
+        expect(botOwningSession(bots, 'some-other-session')).toBeUndefined()
+        expect(botOwningSession(bots, null)).toBeUndefined()
+        expect(botOwningSession(bots, undefined)).toBeUndefined()
+        expect(botOwningSession([], 'home-live')).toBeUndefined()
     })
 })
 

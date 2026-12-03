@@ -1,3 +1,4 @@
+import { useCallback } from 'react'
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type {
     BotItem,
@@ -11,7 +12,9 @@ import type {
 } from '@hapi/protocol'
 import { ApiError, apiErrorMessage, type ApiClient } from '@/api/client'
 import { queryKeys } from '@/lib/query-keys'
-import type { NeedsYouEntry } from '@/lib/bots'
+import { botOwningSession, type NeedsYouEntry } from '@/lib/bots'
+import { useAddToast } from '@/lib/toast-context'
+import { useTranslation } from '@/lib/use-translation'
 
 /** A hub without the bot routes answers 404; retrying cannot change that. */
 export function isBotsUnsupported(error: unknown): boolean {
@@ -200,6 +203,28 @@ export function useBots(api: ApiClient | null): { bots: BotSummary[]; isLoading:
     }
 }
 
+/**
+ * The bot whose home chat this session is, while the bot is neither failed
+ * nor archived; `undefined` for every other session. It reads the shared bots
+ * query through a selection, so a row that is nobody's home chat does not
+ * render again when that list loads, changes or fails.
+ */
+export function useBotOwningSession(api: ApiClient | null, sessionId: string | null | undefined): BotSummary | undefined {
+    const query = useQuery({
+        queryKey: queryKeys.bots,
+        queryFn: async () => {
+            if (!api) throw new Error('API unavailable')
+            return await api.listBots()
+        },
+        enabled: Boolean(api),
+        // The same policy as `useBotQuery`: the hub announces every change on the SSE stream.
+        staleTime: 30_000,
+        retry: false,
+        select: (data: { bots: BotSummary[] }) => botOwningSession(data.bots, sessionId)
+    })
+    return query.data
+}
+
 export function useBot(api: ApiClient | null, botId: string | null): {
     bot: BotSummary | null
     isLoading: boolean
@@ -340,17 +365,57 @@ export function useBotMutations(api: ApiClient | null) {
         onSettled: (_data, _error, input) => invalidateBotLedger(queryClient, input.botId, input.itemId)
     })
 
-    const archiveBot = useMutation({
+    const archiveBot = useArchiveBot(api)
+
+    return { createBot, setPaused, createItem, updateItem, commentItem, archiveBot }
+}
+
+/**
+ * Archiving a bot, on its own: the one mutation of the list that other places
+ * need by themselves (every session row, since any conversation may be a
+ * bot's home chat), without the rest of the ledger's.
+ */
+export function useArchiveBot(api: ApiClient | null) {
+    const queryClient = useQueryClient()
+    const requireApi = (): ApiClient => {
+        if (!api) throw new Error('API unavailable')
+        return api
+    }
+    return useMutation({
         mutationFn: async (botId: string): Promise<void> => {
             await requireApi().deleteBot(botId)
         },
         onSuccess: (_data, botId) => {
             // The hub stops listing it; take it out of the cached list at once too.
             const cached = queryClient.getQueryData<{ bots: BotSummary[] }>(queryKeys.bots)
-            if (cached) writeBots(cached.bots.filter((bot) => bot.id !== botId))
+            if (cached) queryClient.setQueryData(queryKeys.bots, { bots: cached.bots.filter((bot) => bot.id !== botId) })
         },
         onSettled: (_data, _error, botId) => invalidateBotSummaries(queryClient, botId)
     })
+}
 
-    return { createBot, setPaused, createItem, updateItem, commentItem, archiveBot }
+/**
+ * For archiving or deleting a conversation that may be a bot's home chat. A
+ * bot lives in that conversation: the confirmation names it, and once the
+ * conversation is gone the bot is archived with it instead of staying behind
+ * as a row that can only be archived.
+ */
+export function useBotHomeChatGuard(api: ApiClient | null, sessionId: string) {
+    const { t } = useTranslation()
+    const addToast = useAddToast()
+    const bot = useBotOwningSession(api, sessionId)
+    const { mutateAsync: archiveBotById, isPending: isArchivingBot } = useArchiveBot(api)
+    const archiveWarning = bot ? t('session.botHomeChat.archiveWarning', { bot: bot.name }) : null
+    const deleteWarning = bot ? t('session.botHomeChat.deleteWarning', { bot: bot.name }) : null
+    /** Called once the conversation was archived or deleted: a refusal here must not turn that into a failure. */
+    const archiveBotAfterRemoval = useCallback(async () => {
+        if (!bot) return
+        try {
+            await archiveBotById(bot.id)
+        } catch {
+            // The conversation is gone either way; the hub then lists the bot as failed, and its row offers the archive.
+            addToast({ title: t('bots.ledger.archiveFailed'), body: bot.name, sessionId: '', url: '' })
+        }
+    }, [bot, archiveBotById, addToast, t])
+    return { bot, archiveWarning, deleteWarning, archiveBotAfterRemoval, isArchivingBot }
 }

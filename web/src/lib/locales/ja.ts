@@ -1981,4 +1981,6 @@ export default {
   'settings.general.peerToolsBotsOnly.saveFailed': '設定を保存できませんでした。',
   'settings.general.peerToolsBotsOnly': 'ボットには許可',
   'settings.general.peerToolsBotsOnly.desc': 'ボットのメイン会話だけが 4 つのピアツールを使えます。他の会話は今までどおり使えません。',
+  'session.botHomeChat.archiveWarning': 'この会話はボット「{bot}」のメイン会話です。アーカイブすると、このボットも一緒にアーカイブされます。ボットは動かなくなり、ボット一覧から消えます。ほかの会話は残りますが、この操作は取り消せません。',
+  'session.botHomeChat.deleteWarning': 'この会話はボット「{bot}」のメイン会話です。削除すると、このボットも一緒にアーカイブされます。ボットは動かなくなり、ボット一覧から消えます。この操作は取り消せません。',
 } as const

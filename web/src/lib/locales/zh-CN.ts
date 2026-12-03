@@ -2093,4 +2093,6 @@ export default {
   'settings.general.peerToolsBotsOnly.saveFailed': '设置没有保存成功。',
   'settings.general.peerToolsBotsOnly': 'bot 仍可使用',
   'settings.general.peerToolsBotsOnly.desc': '只有 bot 的主对话拿得到这四个工具，别的会话照旧。',
+  'session.botHomeChat.archiveWarning': '这个对话是 bot「{bot}」的主对话。归档它，这个 bot 也会一并归档：它不再干活，从机器人列表里消失；它的其他会话都保留，这里没有撤销。',
+  'session.botHomeChat.deleteWarning': '这个对话是 bot「{bot}」的主对话。删除它，这个 bot 也会一并归档：它不再干活，从机器人列表里消失；这里没有撤销。',
 } as const

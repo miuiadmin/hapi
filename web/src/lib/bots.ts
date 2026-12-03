@@ -47,6 +47,16 @@ export function listableBots(bots: BotSummary[]): BotSummary[] {
         .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
 }
 
+/**
+ * The bot that lives in this conversation: its home chat, while the bot is
+ * neither failed nor archived. Removing that conversation takes the bot with
+ * it, so wherever one is archived or deleted asks first, then does both.
+ */
+export function botOwningSession(bots: BotSummary[], sessionId: string | null | undefined): BotSummary | undefined {
+    if (!sessionId) return undefined
+    return bots.find((bot) => bot.homeChatSessionId === sessionId && bot.state !== 'failed' && bot.state !== 'archived')
+}
+
 // ── Create form ──────────────────────────────────────────────────────
 
 export type CreateBotDraft = {

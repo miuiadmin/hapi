@@ -17,6 +17,7 @@ import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
 import { useScratchlistCount } from '@/lib/use-scratchlist-count'
 import { formatDeleteSessionError } from '@/lib/deleteSessionError'
 import { useSessionListAttachedJob } from '@/hooks/queries/useSessionListAttachedJob'
+import { useBotHomeChatGuard } from '@/hooks/queries/useBots'
 import { formatReasoningLabel, getReasoningEffortForFlavor } from '@/lib/codexStatusLabels'
 import { retargetSharePendingTransfer } from '@/lib/sharePendingState'
 import { getSessionModelLabel } from '@/lib/sessionModelLabel'
@@ -347,6 +348,8 @@ export function SessionHeader(props: {
     // The detail `session` carries no attached job; the list row does, and
     // the hub refuses to delete while a running job outlives the session.
     const hasRunningAttachedJob = useSessionListAttachedJob(session.id)?.status === 'running'
+    // A bot lives in its home chat: archiving or deleting that conversation archives the bot too, and both confirmations say so.
+    const botHomeChat = useBotHomeChatGuard(api, session.id)
     const deleteDescription = `${scratchlistCount > 0
         ? `${t('dialog.delete.description', { name: title })} ${t(
             scratchlistCount === 1
@@ -356,6 +359,8 @@ export function SessionHeader(props: {
         )}`
         : t('dialog.delete.description', { name: title })}${hasRunningAttachedJob
         ? ` ${t('dialog.delete.attachedJob')}`
+        : ''}${botHomeChat.deleteWarning
+        ? ` ${botHomeChat.deleteWarning}`
         : ''}`
 
     const handleDelete = async () => {
@@ -364,6 +369,8 @@ export function SessionHeader(props: {
         } catch (error) {
             throw new Error(formatDeleteSessionError(error, t))
         }
+        // The conversation first; only once it is gone does the bot that lived in it go with it.
+        await botHomeChat.archiveBotAfterRemoval()
         onSessionDeleted?.()
     }
 
@@ -743,8 +750,13 @@ export function SessionHeader(props: {
                 sessionId={session.id}
                 sessionName={title}
                 active={session.active}
-                onConfirm={archiveSession}
-                isPending={isPending}
+                // The conversation first; only once it is gone does the bot that lived in it go with it.
+                onConfirm={async () => {
+                    await archiveSession()
+                    await botHomeChat.archiveBotAfterRemoval()
+                }}
+                warning={botHomeChat.archiveWarning}
+                isPending={isPending || botHomeChat.isArchivingBot}
             />
 
             <DeleteSessionDialog
@@ -754,7 +766,7 @@ export function SessionHeader(props: {
                 onClose={() => setDeleteOpen(false)}
                 description={deleteDescription}
                 onConfirm={handleDelete}
-                isPending={isPending}
+                isPending={isPending || botHomeChat.isArchivingBot}
             />
         </>
     )

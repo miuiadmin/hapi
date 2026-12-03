@@ -2095,4 +2095,6 @@ export default {
   'settings.general.peerToolsBotsOnly.saveFailed': 'The setting could not be saved.',
   'settings.general.peerToolsBotsOnly': 'Bots can still use them',
   'settings.general.peerToolsBotsOnly.desc': "Only a bot's main conversation gets the four peer tools; every other session stays without them.",
+  'session.botHomeChat.archiveWarning': 'This conversation is where the bot “{bot}” lives. Archiving it archives the bot too: it stops working and leaves the bots list. Its other conversations are kept; this cannot be undone.',
+  'session.botHomeChat.deleteWarning': 'This conversation is where the bot “{bot}” lives. Deleting it archives the bot too: it stops working and leaves the bots list. This cannot be undone.',
 } as const

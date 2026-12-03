@@ -154,7 +154,7 @@ import { MachineFilterBar, MachineSummaryRow } from '@/components/MachineFilterB
 import { BotsSection } from '@/components/Bots/BotsSection'
 import { BotIcon } from '@/components/Bots/BotIcon'
 import { CreateBotDialog } from '@/components/Bots/CreateBotDialog'
-import { useBots } from '@/hooks/queries/useBots'
+import { useBotHomeChatGuard, useBots } from '@/hooks/queries/useBots'
 import { useSessionListMachineFilter } from '@/hooks/useSessionListMachineFilter'
 import { useForkFlow } from '@/hooks/useForkFlow'
 import { ForkPreviewDialog } from '@/components/AssistantChat/ForkPreviewDialog'
@@ -1535,6 +1535,8 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
         s.id,
         s.metadata?.flavor ?? null
     )
+    // A bot lives in its home chat: archiving that conversation archives the bot too, so it is never the one-click archive and the confirmation names the bot.
+    const botHomeChat = useBotHomeChatGuard(api, s.id)
     const holdPanel = useContext(CollapsiblePanelHoldContext)
     const overlayOpen = menuOpen || renameOpen || linkPrOpen || exportOpen || archiveOpen || forkFlowOpen
     useEffect(() => {
@@ -1640,7 +1642,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
     // an archived session moves between sections (e.g. out of Active), and the
     // spinner must survive that until the request settles.
     const quickArchivePending = useIsMutating({ mutationKey: sessionArchiveMutationKey(s.id), exact: true }) > 0
-    const archiveNeedsConfirmation = s.thinking || s.pendingRequestsCount > 0 || (s.backgroundTaskCount ?? 0) > 0
+    const archiveNeedsConfirmation = s.thinking || s.pendingRequestsCount > 0 || (s.backgroundTaskCount ?? 0) > 0 || botHomeChat.bot !== undefined
     // The row can turn inactive before the archive request settles (the hub
     // still confirms cleanup); keep the spinner until it does.
     const canArchive = s.active || isLiveLifecycleState(s.metadata?.lifecycleState)
@@ -1945,8 +1947,13 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
                     // the window on its neutral "archiving" copy while the
                     // request runs rather than claiming a disconnect.
                     active={quickArchivePending || s.active}
-                    onConfirm={archiveSession}
-                    isPending={isPending}
+                    // The conversation first; only once it is gone does the bot that lived in it go with it.
+                    onConfirm={async () => {
+                        await archiveSession()
+                        await botHomeChat.archiveBotAfterRemoval()
+                    }}
+                    warning={botHomeChat.archiveWarning}
+                    isPending={isPending || botHomeChat.isArchivingBot}
                 />
             ) : null}
 
@@ -1968,6 +1975,8 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     // still named and still cleared.
     const session = sessions.find((candidate) => candidate.id === target.id) ?? target
     const { deleteSession, isPending } = useSessionActions(api, session.id)
+    // A bot lives in its home chat: deleting that conversation archives the bot too, and the confirmation names it.
+    const botHomeChat = useBotHomeChatGuard(api, session.id)
     // tiann/hapi#1404: a running attached job outlives the session and makes the hub refuse the
     // delete (409). The row's summary carries it, so the confirm copy can name it and the delete
     // can clear it first — the same sentence and the same rule as the conversation header's copy.
@@ -1978,12 +1987,15 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
         } catch (error) {
             throw new Error(formatDeleteSessionError(error, t))
         }
+        await botHomeChat.archiveBotAfterRemoval()
     }
     return <DeleteSessionDialog isOpen api={api} sessionId={session.id} onClose={onClose}
         description={`${t('dialog.delete.description', { name: getSessionTitle(session) })}${runningAttachedJob
             ? ` ${t('dialog.delete.attachedJob')}`
+            : ''}${botHomeChat.deleteWarning
+            ? ` ${botHomeChat.deleteWarning}`
             : ''}`}
-        onConfirm={handleDelete} isPending={isPending} />
+        onConfirm={handleDelete} isPending={isPending || botHomeChat.isArchivingBot} />
 }
 
 type PullToRefreshState = 'idle' | 'pulling' | 'ready'
