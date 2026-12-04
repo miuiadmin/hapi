@@ -20,6 +20,7 @@ const report: CollectModelSetupResponse = {
 }
 const workReport: CollectModelSetupResponse = {
     claude: { status: 'managed', baseUrl: WORK, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'fake-work-key', seats: { ANTHROPIC_MODEL: 'qwen4-max' } },
+    dsh: { status: 'managed', baseUrl: WORK, apiKey: 'fake-work-dsh-key', defaultModelId: 'qwen4-max', models: [{ id: 'qwen4-max' }] },
 }
 
 /**
@@ -52,7 +53,11 @@ describe('SyncEngine with the model catalog', () => {
                 claude: machineId === 'm-home' && source.baseUrl === WORK
                     ? { state: 'unreachable', reasonCode: 'network' }
                     : { state: 'reachable', reasonCode: 'ok' },
-                dsh: { state: source.dshKey ? 'reachable' : 'skipped', reasonCode: source.dshKey ? 'ok' : 'no-key' },
+                dsh: !source.dshKey
+                    ? { state: 'skipped', reasonCode: 'no-key' }
+                    : machineId === 'm-home' && source.baseUrl === WORK
+                        ? { state: 'unreachable', reasonCode: 'network' }
+                        : { state: 'reachable', reasonCode: 'ok' },
             })),
         }) as never
         gateway.rpcGateway.listClaudeModelsForMachine = (async () => {
@@ -152,6 +157,12 @@ describe('SyncEngine with the model catalog', () => {
         const greyed = claude.availableModels?.filter((row) => row.sourceId === workId)
         expect(greyed?.length).toBeGreaterThan(0)
         expect(greyed?.every((row) => row.available === false && row.unavailableReason === 'network')).toBe(true)
+
+        // The same for dsh: a route this machine cannot reach is refused, and the runner is told nothing.
+        const dshSession = engine.getOrCreateSession('catalog-refused-dsh', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
+        ;(engine.getSession(dshSession.id) as { active: boolean }).active = true
+        await expect(engine.applySessionConfig(dshSession.id, { model: dshModelValue(`hapi-${workId.slice(4)}`, 'qwen4-max') })).rejects.toMatchObject({ reasonCode: 'network' })
+        expect(calls.configured).toHaveLength(0)
     })
 
     it('keeps a dsh session\'s live reasoning efforts next to the catalog list, and hands dsh its routes', async () => {

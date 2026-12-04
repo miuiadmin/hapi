@@ -6331,7 +6331,7 @@ export class SyncEngine {
         if (config.model === undefined || !machineId) return null
         const agent = session.metadata?.flavor ?? 'claude'
         if (agent !== 'claude' && agent !== 'dsh') return null
-        const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId })
+        const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId, purpose: 'switch' })
         if (!plan) return null
         if (plan.unavailable) throw new ModelUnavailableError(plan.unavailable)
         if (session.metadata?.capabilities?.modelCatalogLaunch !== true) {

@@ -77,7 +77,7 @@ describe('model catalog store', () => {
         expect(catalog.machines['m-home']).toMatchObject({
             name: '家里',
             claude: { status: 'managed', ownSourceId: source.id },
-            dsh: { status: 'managed', ownSourceId: source.id, defaultModelId: 'glm-5.3', ownModels: dshReport().models },
+            dsh: { status: 'managed', ownSourceId: source.id, defaultModelId: 'glm-5.3', ownModels: dshReport()?.models },
         })
         // Nothing was said about the machine's own route configuration: nothing is kept.
         expect(catalog.machines['m-home']?.dsh?.ownLlmConfig).toBeUndefined()

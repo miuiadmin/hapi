@@ -74,6 +74,8 @@ export interface SpawnPlanContext {
     model?: string | null
     /** The hub's id of the session being started or resumed. */
     sessionId?: string
+    /** `switch` when the model was picked just now (see `CatalogPlanInput.purpose`). */
+    purpose?: 'spawn' | 'switch'
 }
 
 type CatalogMutation = (current: ModelCatalog | null) => ModelCatalogMutation<null> | null
@@ -315,6 +317,7 @@ export class ModelCatalogService {
             model: ctx.model ?? null,
             modelSourceId: session?.metadata?.modelSourceId ?? null,
             reachability: this.lookup,
+            purpose: ctx.purpose ?? 'spawn',
         })
     }
 

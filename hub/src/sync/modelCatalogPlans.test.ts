@@ -238,6 +238,24 @@ describe('model catalog plans', () => {
         expect(plan('m-home', 'dsh', dshModelValue('hapi-bbbbbbbb', 'qwen4-max'))).toMatchObject({ sourceId: HOME, model: null, fallback: { from: dshModelValue('hapi-bbbbbbbb', 'qwen4-max'), to: '' } })
     })
 
+    it('refuses a dsh pick whose gateway is not mounted on the machine, where starting a session on it falls back to a default', () => {
+        const pick = dshModelValue('hapi-bbbbbbbb', 'qwen4-max')
+        // The company gateway holds no dsh key and is out of reach from home: not mounted.
+        expect(buildSessionLaunchPlan({ catalog: catalog(), machineId: 'm-home', agent: 'dsh', model: pick, purpose: 'switch', reachability })).toEqual({
+            sourceId: null,
+            ownGateway: false,
+            unavailable: { model: 'qwen4-max', reasonCode: 'no-key' },
+        })
+        // Out of reach, with a key: the reason says so.
+        const c = catalog()
+        c.sources[1] = { ...c.sources[1]!, dsh: { apiKey: 'work-dsh-key', keyEdited: false } }
+        expect(buildSessionLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: pick, purpose: 'switch', reachability }).unavailable).toEqual({ model: 'qwen4-max', reasonCode: 'network' })
+        // Starting a session that already has that model: it is moved to the machine's own default instead.
+        const spawn = buildSessionLaunchPlan({ catalog: catalog(), machineId: 'm-home', agent: 'dsh', model: pick, reachability })
+        expect(spawn.unavailable).toBeUndefined()
+        expect(spawn.fallback).toBeDefined()
+    })
+
     it('starts dsh on a machine without a setup of its own on a gateway of the catalog', () => {
         const c = catalog()
         const fresh = buildSessionLaunchPlan({ catalog: c, machineId: 'm-work', agent: 'dsh', model: null, reachability })

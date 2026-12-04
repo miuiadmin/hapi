@@ -139,6 +139,13 @@ export interface CatalogPlanInput {
     /** The gateway the session last ran on. */
     modelSourceId?: string | null
     reachability: ReachabilityLookup
+    /**
+     * `switch` when the owner picked the model just now: a model this machine
+     * cannot use is then refused. `spawn` (the default) when a session is being
+     * started on the model it already has: that model is replaced by one that
+     * can be used, and the plan says so.
+     */
+    purpose?: 'spawn' | 'switch'
 }
 
 export interface CatalogPlan {
@@ -376,6 +383,10 @@ export function buildSessionLaunchPlan(input: CatalogPlanInput): CatalogPlan {
         const sourceId = sourceIdOfCatalogRoute(parsed.route) as string
         if (routes.some((route) => route.route === parsed.route)) {
             plan.sourceId = sourceId
+        } else if (input.purpose === 'switch') {
+            // Picked just now, and the gateway is not mounted on this machine: refuse the pick, never run something else.
+            const access = accessTo(catalog, machineId, sourceId, 'dsh', reachability)
+            return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.available ? 'not-mounted' : (access.reasonCode ?? 'unreachable') } }
         } else {
             // The gateway is not mounted on this machine (or not any more): back to a default.
             if (ownId) {
