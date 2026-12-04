@@ -218,12 +218,13 @@ export type ProbeModelSourcesResponse = z.infer<typeof ProbeModelSourcesResponse
 // Hub -> runner: what one session is started with. Carries SECRETS.
 // ---------------------------------------------------------------------------
 
-/** The environment keys a launch plan may set for Claude Code. */
+/** The environment keys a launch plan may set for Claude Code (including empty-string blankers for conflicting user settings). */
 export const CLAUDE_LAUNCH_ENV_KEYS = [
     'ANTHROPIC_BASE_URL',
     'ANTHROPIC_AUTH_TOKEN',
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_MODEL',
+    'ANTHROPIC_SMALL_FAST_MODEL',
     'CLAUDE_CODE_SUBAGENT_MODEL',
     'ANTHROPIC_DEFAULT_OPUS_MODEL',
     'ANTHROPIC_DEFAULT_OPUS_MODEL_NAME',
@@ -233,18 +234,37 @@ export const CLAUDE_LAUNCH_ENV_KEYS = [
     'ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME',
     'ANTHROPIC_DEFAULT_FABLE_MODEL',
     'ANTHROPIC_DEFAULT_FABLE_MODEL_NAME',
+    'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_USE_VERTEX',
+    'CLAUDE_CODE_USE_FOUNDRY',
+    'CLAUDE_CODE_USE_GATEWAY',
+    'CLAUDE_CODE_USE_MANTLE',
+    'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+    'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
 ] as const
 
 export type ClaudeLaunchEnvKey = (typeof CLAUDE_LAUNCH_ENV_KEYS)[number]
 
 export const CLAUDE_LAUNCH_ENV_KEY_SET: ReadonlySet<string> = new Set(CLAUDE_LAUNCH_ENV_KEYS)
 
+/** Keys blanked with `""` in `--settings` so conflicting user settings.json env keys do not leak across gateways. */
+export const CLAUDE_LAUNCH_BLANK_ENV_KEYS = [
+    'ANTHROPIC_SMALL_FAST_MODEL',
+    'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_USE_VERTEX',
+    'CLAUDE_CODE_USE_FOUNDRY',
+    'CLAUDE_CODE_USE_GATEWAY',
+    'CLAUDE_CODE_USE_MANTLE',
+    'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+    'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+] as const
+
 export const SessionLaunchPlanSchema = z.object({
     catalogRevision: z.number().int().min(1),
-    /** Claude Code: goes into the settings file the session is started with. */
+    /** Claude Code: goes into the settings file (or per-session loopback proxy) the session is started with. Empty values explicitly blank conflicting keys in ~/.claude/settings.json. */
     claude: z.object({
         sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
-        env: z.record(z.string().min(1).max(128), z.string().min(1).max(4096)),
+        env: z.record(z.string().min(1).max(128), z.string().max(4096)),
     }).strict().optional(),
     /**
      * dsh: the machine's own route gets every model the catalog holds for its
@@ -431,10 +451,16 @@ export function stripClaude1mSuffix(model: string): string {
     return model.replace(/\[1m\]$/i, '')
 }
 
+/** Normalize a trailing `[1M]` / `[1m]` context suffix to lowercase `[1m]`, which Claude Code expects. */
+export function normalizeClaude1mSuffix(model: string): string {
+    return model.replace(/\[1m\]$/i, '[1m]')
+}
+
 /** The string Claude Code is started with for a catalog model. */
 export function claudeModelString(source: ModelCatalogSource, model: ModelCatalogModel): string {
-    if (model.claudeModel) return model.claudeModel
-    return source.claude?.context1m ? `${model.model}[1m]` : model.model
+    if (model.claudeModel) return normalizeClaude1mSuffix(model.claudeModel)
+    const bare = stripClaude1mSuffix(model.model)
+    return source.claude?.context1m ? `${bare}[1m]` : model.model
 }
 
 /** `••••` and the last four characters; a key is never shown whole. */

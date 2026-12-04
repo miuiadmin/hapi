@@ -12,6 +12,11 @@ import { isBotSession } from '@/modules/bot/replyVia';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings';
 import { filterClaudeLaunchEnv, readSessionLaunchFromEnv } from '@/agentModelConfig/sessionLaunch';
+import {
+    SessionModelProxy,
+    applyLoopbackNoProxyToEnv,
+    extractClaudeProxyUpstream,
+} from '@/agentModelConfig/sessionProxy';
 import { SessionLaunchPlanSchema } from '@hapi/protocol/modelCatalog';
 import { forwardClaudeAutoCompactionStart } from './utils/autoCompactionHook';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
@@ -62,7 +67,24 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
     // Read and immediately remove HAPI_MODEL_LAUNCH before any child is spawned.
     const initialLaunch = readSessionLaunchFromEnv();
-    const initialClaudeLaunchEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
+    const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
+    let sessionModelProxy: SessionModelProxy | null = null;
+    const resolveClaudeSettingsEnv = async (rawEnv: Record<string, string>): Promise<Record<string, string>> => {
+        const upstream = extractClaudeProxyUpstream(rawEnv);
+        if (!upstream) {
+            return rawEnv;
+        }
+        if (!sessionModelProxy) {
+            sessionModelProxy = await SessionModelProxy.start({ claude: upstream });
+        } else {
+            sessionModelProxy.setClaudeUpstream(upstream);
+        }
+        applyLoopbackNoProxyToEnv();
+        return sessionModelProxy.claudeEnvForSettings(rawEnv);
+    };
+    const initialClaudeLaunchEnv = initialClaudeLaunchRawEnv
+        ? await resolveClaudeSettingsEnv(initialClaudeLaunchRawEnv)
+        : undefined;
     let currentLaunchRevision: number | undefined = initialLaunch?.claude ? 1 : undefined;
 
     // Validate runner spawn requirements
@@ -319,13 +341,15 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             stopBackgroundSettleRetry();
             deferredMessages.length = 0;
         },
-        onAfterClose: () => {
+        onAfterClose: async () => {
             settleRetryAbort.abort();
             stopBackgroundSettleRetry();
             deferredMessages.length = 0;
             happyServer.stop();
             currentSessionRef.current?.localPermissionBridge.stop();
             hookServer.stop();
+            // Awaited, so nothing of this session keeps listening once it is closed.
+            await sessionModelProxy?.close();
             cleanupHookSettingsFile(hookSettingsPath, 'generateHookSettings');
             cleanupHookSettingsFile(localHookSettingsPath, 'generateHookSettings');
         }
@@ -1248,8 +1272,9 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
         let launchRevisionBumped = false;
         if (nextClaudeLaunchEnv !== null) {
-            rewriteHookSettingsEnv(hookSettingsPath, nextClaudeLaunchEnv);
-            rewriteHookSettingsEnv(localHookSettingsPath, nextClaudeLaunchEnv);
+            const settingsEnv = await resolveClaudeSettingsEnv(nextClaudeLaunchEnv);
+            rewriteHookSettingsEnv(hookSettingsPath, settingsEnv);
+            rewriteHookSettingsEnv(localHookSettingsPath, settingsEnv);
             currentLaunchRevision = (currentLaunchRevision ?? 0) + 1;
             launchRevisionBumped = true;
         }

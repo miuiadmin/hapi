@@ -63,12 +63,34 @@ export async function resolveWritableTarget(filePath: string): Promise<ResolvedW
     }
 }
 
+async function ensureFirstWriteBackup(
+    resolvedPath: string,
+    content: Buffer,
+    backupDir: string
+): Promise<void> {
+    const firstDir = join(backupDir, 'first-write')
+    await mkdir(firstDir, { recursive: true, mode: 0o700 })
+    const pathHash = sha256Hex(resolvedPath).slice(0, 12)
+    const safeName = basename(resolvedPath).replace(/[^a-zA-Z0-9._-]/g, '_')
+    const firstPath = join(firstDir, `${pathHash}-${safeName}.orig`)
+    try {
+        await writeFile(firstPath, content, { mode: 0o600, flag: 'wx' })
+        await chmod(firstPath, 0o600)
+        await writeFile(`${firstPath}.source`, `${resolvedPath}\n`, { mode: 0o600, flag: 'wx' }).catch(() => undefined)
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+            throw error
+        }
+    }
+}
+
 async function createBackupFile(
     resolvedPath: string,
     content: Buffer,
     backupDir: string,
     maxKeep = DEFAULT_MAX_BACKUPS
 ): Promise<string> {
+    await ensureFirstWriteBackup(resolvedPath, content, backupDir)
     await mkdir(backupDir, { recursive: true, mode: 0o700 })
     const stamp = `${Date.now()}-${randomUUID().slice(0, 8)}`
     const safeName = basename(resolvedPath).replace(/[^a-zA-Z0-9._-]/g, '_')

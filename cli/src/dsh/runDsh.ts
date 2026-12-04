@@ -7,9 +7,13 @@ import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc'
 import { bootstrapExistingSession, bootstrapSession } from '@/agent/sessionFactory'
 import {
     applyCatalogRouteKeysToEnv,
+    cleanupCatalogDshOverlay,
+    perSessionCatalogDshOverlayPath,
     readSessionLaunchFromEnv,
     writeCatalogDshOverlay,
 } from '@/agentModelConfig/sessionLaunch'
+import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig/sessionProxy'
+import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
 import type { AgentState, SessionPermissionMode } from '@/api/types'
@@ -48,13 +52,37 @@ export async function runDsh(opts: {
 
     // Read and immediately delete HAPI_MODEL_LAUNCH so children never see the raw secret blob.
     const initialLaunch = readSessionLaunchFromEnv()
+    let sessionModelProxy: SessionModelProxy | null = null
+    let sessionOverlayPath: string | null = null
     let catalogOverlayPath: string | undefined
     let initialCatalogRevision: number | undefined
+
+    const applyDshCatalogLaunch = async (dshLaunch: NonNullable<SessionLaunchPlan['dsh']>): Promise<string> => {
+        if (dshLaunch.routes.length > 0) {
+            if (!sessionModelProxy) {
+                sessionModelProxy = await SessionModelProxy.start({ dshRoutes: dshLaunch.routes })
+            } else {
+                sessionModelProxy.setDshRoutes(dshLaunch.routes)
+            }
+            applyLoopbackNoProxyToEnv()
+        } else if (sessionModelProxy) {
+            sessionModelProxy.setDshRoutes([])
+        }
+        const routesForChild = sessionModelProxy && dshLaunch.routes.length > 0
+            ? sessionModelProxy.dshProxyRoutes(dshLaunch.routes)
+            : dshLaunch.routes
+        sessionOverlayPath ??= perSessionCatalogDshOverlayPath()
+        const written = await writeCatalogDshOverlay(routesForChild, {
+            overlayPath: sessionOverlayPath,
+            own: dshLaunch.own,
+        })
+        applyCatalogRouteKeysToEnv(routesForChild)
+        return written.path
+    }
+
     if (initialLaunch?.dsh) {
         try {
-            const written = await writeCatalogDshOverlay(initialLaunch.dsh.routes, { own: initialLaunch.dsh.own })
-            applyCatalogRouteKeysToEnv(initialLaunch.dsh.routes)
-            catalogOverlayPath = written.path
+            catalogOverlayPath = await applyDshCatalogLaunch(initialLaunch.dsh)
             initialCatalogRevision = initialLaunch.catalogRevision
         } catch (error) {
             // Without the route table the session still runs on the machine's
@@ -147,10 +175,9 @@ export async function runDsh(opts: {
         effortMode: 'ignore',
         onApply: async (config) => {
             if (config.launch?.dsh) {
-                const written = await writeCatalogDshOverlay(config.launch.dsh.routes, { own: config.launch.dsh.own })
-                applyCatalogRouteKeysToEnv(config.launch.dsh.routes)
+                const overlayPath = await applyDshCatalogLaunch(config.launch.dsh)
                 launcherRef.current?.updateCatalogLaunch?.({
-                    overlayPath: written.path,
+                    overlayPath,
                     revision: config.launch.catalogRevision,
                 })
             }
@@ -171,7 +198,12 @@ export async function runDsh(opts: {
         session,
         logTag: 'dsh',
         stopKeepAlive: () => sessionRef.current?.stopKeepAlive(),
-        onBeforeClose: () => launcherRef.current?.kill()
+        onBeforeClose: async () => {
+            launcherRef.current?.kill()
+            // Awaited, so the session's route table and proxy are gone by the time the session is closed.
+            await sessionModelProxy?.close()
+            await cleanupCatalogDshOverlay(sessionOverlayPath)
+        }
     })
     lifecycle.registerProcessHandlers()
     registerKillSessionHandler(session.rpcHandlerManager, lifecycle, session)

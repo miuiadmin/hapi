@@ -126,11 +126,13 @@ describe('sessionLaunch', () => {
 
         // Changing routes rewrites the file.
         const third = await writeCatalogDshOverlay(
-            [{ ...routes[0], models: [{ id: 'm1' }, { id: 'm2' }] }],
+            [{ ...routes[0], models: [{ id: 'm1', inputModalities: ['text', 'image', 'pdf'] }, { id: 'm2' }] }],
             { overlayPath }
         )
         expect(third).toEqual({ path: overlayPath, changed: true })
-        expect(readFileSync(overlayPath, 'utf8')).toContain('m2')
+        const parsedThird = parseYaml(readFileSync(overlayPath, 'utf8')) as Array<{ id: string; config: { providers: Record<string, { models: Array<Record<string, unknown>> }> } }>
+        // llm-pi-ai only accepts text/image under `input`; pdf is stripped so the block stays valid.
+        expect(parsedThird[0].config.providers['hapi-bbbbbbbb'].models[0]).toEqual({ id: 'm1', input: ['text', 'image'] })
     })
 
     it('applies route keys to env and wires withCatalogDshOverlayEnv (machine overlay first, then the catalog one)', async () => {

@@ -44,11 +44,13 @@ export function readSessionLaunchFromEnv(env: NodeJS.ProcessEnv = process.env): 
 /**
  * Keep only whitelisted Claude launch environment keys from a launch plan so
  * an unexpected key can never overwrite unrelated wrapper/agent settings.
+ * Empty strings are kept intentionally: they blank conflicting keys from
+ * `~/.claude/settings.json` when merged via `--settings`.
  */
 export function filterClaudeLaunchEnv(env: Record<string, string>): Record<string, string> {
     const filtered: Record<string, string> = {}
     for (const [key, value] of Object.entries(env)) {
-        if (CLAUDE_LAUNCH_ENV_KEY_SET.has(key) && typeof value === 'string' && value.length > 0) {
+        if (CLAUDE_LAUNCH_ENV_KEY_SET.has(key) && typeof value === 'string') {
             filtered[key] = value
         }
     }
@@ -58,12 +60,28 @@ export function filterClaudeLaunchEnv(env: Record<string, string>): Record<strin
 /** What the hub says the machine's own dsh route lists: its configuration as the machine has it, with every model of the catalog. */
 export type CatalogDshOwn = NonNullable<SessionLaunchPlan['dsh']>['own']
 
-/** Where the model catalog's DSH route overlay lives under the runner state dir. */
+/** Where the shared model catalog DSH route overlay lives under the runner state dir. */
 export function catalogDshOverlayPath(baseDir: string = join(configuration.happyHomeDir, 'agent-model-config')): string {
     return join(baseDir, 'catalog-dsh-overlay.yml')
 }
 
-function dshEntryOf(entry: DshModelEntry): Record<string, unknown> {
+/** Per-session private 0600 DSH overlay path (deleted on wrapper exit so concurrent sessions never collide). */
+export function perSessionCatalogDshOverlayPath(
+    tmpBaseDir: string = join(configuration.happyHomeDir, 'tmp', 'dsh-overlays')
+): string {
+    return join(tmpBaseDir, `dsh-catalog-${process.pid}-${randomUUID().slice(0, 8)}.yml`)
+}
+
+/** Best-effort removal of a per-session catalog DSH overlay file on wrapper exit. */
+export async function cleanupCatalogDshOverlay(overlayPath: string | null | undefined): Promise<void> {
+    if (!overlayPath) return
+    await unlink(overlayPath).catch(() => undefined)
+}
+
+/** Modalities accepted by DSH's `llm-pi-ai` plugin (passing e.g. `pdf` invalidates the entire block). */
+const DSH_PI_AI_INPUT_MODALITIES: ReadonlySet<string> = new Set(['text', 'image'])
+
+function dshOwnEntryOf(entry: DshModelEntry): Record<string, unknown> {
     const copy: Record<string, unknown> = { id: entry.id }
     if (entry.name !== undefined) copy.name = entry.name
     if (entry.description !== undefined) copy.description = entry.description
@@ -75,6 +93,22 @@ function dshEntryOf(entry: DshModelEntry): Record<string, unknown> {
     if (entry.toolUpdate !== undefined) copy.toolUpdate = entry.toolUpdate
     if (entry.inputModalities && entry.inputModalities.length > 0) {
         copy.inputModalities = entry.inputModalities
+    }
+    return copy
+}
+
+function dshPiAiEntryOf(entry: DshModelEntry): Record<string, unknown> {
+    const copy: Record<string, unknown> = { id: entry.id }
+    if (entry.name !== undefined) copy.name = entry.name
+    if (entry.contextWindow !== undefined) copy.contextWindow = entry.contextWindow
+    if (entry.maxTokens !== undefined) copy.maxTokens = entry.maxTokens
+    if (entry.inputModalities && entry.inputModalities.length > 0) {
+        const sanitized = entry.inputModalities.filter(
+            (modality): modality is string => typeof modality === 'string' && DSH_PI_AI_INPUT_MODALITIES.has(modality)
+        )
+        if (sanitized.length > 0) {
+            copy.input = sanitized
+        }
     }
     return copy
 }
@@ -94,14 +128,14 @@ export function buildCatalogDshOverlayYaml(routes: readonly CatalogDshRoute[], o
             api: 'anthropic-messages',
             baseURL: route.baseUrl,
             apiKeyEnv: route.apiKeyEnv,
-            models: route.models.map(dshEntryOf),
+            models: route.models.map(dshPiAiEntryOf),
         }
     }
     const entries: Parameters<typeof serializeDshOverlay>[0] = []
     // Own route first: the machine's overlays are applied before this file, so
     // this row is the last word on the machine's own route.
     if (own) {
-        entries.push({ id: DSH_PLUGIN_IDS.llm, config: { ...own.config, models: own.models.map(dshEntryOf) } })
+        entries.push({ id: DSH_PLUGIN_IDS.llm, config: { ...own.config, models: own.models.map(dshOwnEntryOf) } })
     }
     if (routes.length > 0 || !own) {
         entries.push({ id: DSH_PLUGIN_IDS.piAi, config: { providers } })

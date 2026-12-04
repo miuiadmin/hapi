@@ -61,6 +61,8 @@ describe('model catalog contract', () => {
         expect(claudeModelString(source, model)).toBe('glm-5.4[1m]')
         expect(claudeModelString({ ...source, claude: { ...source.claude!, context1m: false } }, model)).toBe('glm-5.4')
         expect(claudeModelString({ ...source, claude: undefined }, { ...model, claudeModel: 'glm-5.4-thinking' })).toBe('glm-5.4-thinking')
+        // Uppercase [1M] stored from a machine config is normalized to lowercase [1m].
+        expect(claudeModelString(source, { ...model, claudeModel: 'deepseek-v4-flash-aipm[1M]' })).toBe('deepseek-v4-flash-aipm[1m]')
     })
 
     it('shows a key only by its last four characters', () => {
@@ -72,9 +74,15 @@ describe('model catalog contract', () => {
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('ANTHROPIC_BASE_URL')).toBe(true)
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('ANTHROPIC_AUTH_TOKEN')).toBe(true)
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('ANTHROPIC_DEFAULT_HAIKU_MODEL')).toBe(true)
+        expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('CLAUDE_CODE_USE_BEDROCK')).toBe(true)
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('PATH')).toBe(false)
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('HAPI_API_URL')).toBe(false)
-        expect(CLAUDE_LAUNCH_ENV_KEY_SET.size).toBe(13)
+        expect(CLAUDE_LAUNCH_ENV_KEY_SET.size).toBe(21)
+        // Empty-string blankers are allowed so `--settings` suppresses conflicting user env keys.
+        expect(() => SessionLaunchPlanSchema.parse({
+            catalogRevision: 1,
+            claude: { sourceId: SOURCE_ID, env: { ANTHROPIC_BASE_URL: 'https://gw.example.com', ANTHROPIC_AUTH_TOKEN: 'k', ANTHROPIC_API_KEY: '', CLAUDE_CODE_USE_BEDROCK: '' } },
+        })).not.toThrow()
     })
 
     it('accepts a catalog with two keys on one gateway and rejects a key on any view or picker answer', () => {

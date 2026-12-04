@@ -1379,7 +1379,7 @@ export default {
   'settings.storage.title': '存储空间',
   'settings.models.title': '模型设置',
   'settings.models.summary': '每台机器用同一份模型清单',
-  'settings.models.description': '每台机器能用哪些模型，在这里勾选就好，勾完就生效，不用保存。钥匙会自动从各台机器读过来，一般不用填。',
+  'settings.models.description': '每台机器能用哪些模型，在这里勾选就好，勾完就生效，不用保存。钥匙会自动从各台机器读过来，一般不用填。这里的设置只对 hapi 启动的会话生效，不会改动你电脑上原有的 Claude / DSH 配置文件；停用后一切照旧。',
   'settings.models.loading': '正在加载模型配置…',
   'settings.models.loadError': '无法加载模型配置',
   'settings.models.notConfigured': '尚未配置。在首次保存之前，各机器的本地代理文件不会被改动。',

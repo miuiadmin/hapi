@@ -232,4 +232,43 @@ describe('probeModelSources', () => {
         expect((thrown as Error).message).toBe('Invalid probe-model-sources request')
         expect((thrown as Error).message).not.toContain(secret)
     })
+
+    it('strips compat path suffixes (like /anthropic), sends User-Agent, and filters new-api non-chat models', async () => {
+        const seenPaths: string[] = []
+        let seenUserAgent: string | undefined
+        const { url } = await startServer((req, res) => {
+            seenPaths.push(req.url ?? '')
+            seenUserAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined
+            if (req.url === '/v1/models') {
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end(JSON.stringify({
+                    data: [
+                        { id: 'deepseek-chat', supported_endpoint_types: ['openai', 'anthropic'] },
+                        { id: 'text-embedding-3-large', supported_endpoint_types: ['embeddings'] },
+                        { id: 'flux-pro', supported_endpoint_types: ['image-generation'] },
+                        { id: 'plain-model' },
+                    ],
+                }))
+                return
+            }
+            res.writeHead(404)
+            res.end()
+        })
+
+        const response = await probeModelSources({
+            sources: [{
+                id: 'src_aaaaaaaa',
+                baseUrl: `${url}/anthropic`,
+                dshKey: 'sk-deepseek-key',
+            }],
+        })
+
+        expect(seenUserAgent).toBe('hapi-model-probe')
+        expect(seenPaths).toEqual(['/anthropic/v1/models', '/anthropic/models', '/v1/models'])
+        expect(response.results[0].dsh).toMatchObject({
+            state: 'reachable',
+            reasonCode: 'ok',
+            listedModelIds: ['deepseek-chat', 'plain-model'],
+        })
+    })
 })

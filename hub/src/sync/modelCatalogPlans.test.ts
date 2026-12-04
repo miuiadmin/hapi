@@ -118,8 +118,17 @@ describe('model catalog plans', () => {
             env: {
                 ANTHROPIC_BASE_URL: 'https://home.example.com',
                 ANTHROPIC_AUTH_TOKEN: 'home-claude-key',
+                ANTHROPIC_API_KEY: '',
                 ANTHROPIC_MODEL: 'glm-5.4[1m]',
+                ANTHROPIC_SMALL_FAST_MODEL: '',
                 CLAUDE_CODE_SUBAGENT_MODEL: 'glm-5.4[1m]',
+                CLAUDE_CODE_USE_BEDROCK: '',
+                CLAUDE_CODE_USE_VERTEX: '',
+                CLAUDE_CODE_USE_FOUNDRY: '',
+                CLAUDE_CODE_USE_GATEWAY: '',
+                CLAUDE_CODE_USE_MANTLE: '',
+                CLAUDE_CODE_USE_ANTHROPIC_AWS: '',
+                CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD: '',
                 ANTHROPIC_DEFAULT_OPUS_MODEL: 'glm-5.4[1m]',
                 ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: 'glm-5.4',
                 ANTHROPIC_DEFAULT_SONNET_MODEL: 'glm-5.4[1m]',
@@ -130,8 +139,8 @@ describe('model catalog plans', () => {
                 ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: 'glm-5.3-flash',
             },
         })
-        // One of the two key variables, the address, the model, the subagent model and the four seats' two names each.
-        expect(Object.keys(result.launch?.claude?.env ?? {})).toHaveLength(12)
+        // Both auth keys (one populated, one blanked), the address, the model, the subagent model, eight blankers for user-settings isolation, and the four seats' two names each.
+        expect(Object.keys(result.launch?.claude?.env ?? {})).toHaveLength(21)
         expect(result.unavailable).toBeUndefined()
     })
 

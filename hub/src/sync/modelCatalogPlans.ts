@@ -1,10 +1,12 @@
 import {
+    CLAUDE_LAUNCH_BLANK_ENV_KEYS,
     DSH_OWN_ROUTE,
     catalogKeyEnvName,
     catalogRouteName,
     claudeCatalogValue,
     claudeModelString,
     dshModelValue,
+    normalizeClaude1mSuffix,
     parseClaudeCatalogValue,
     parseDshModelValue,
     sourceIdOfCatalogRoute,
@@ -270,15 +272,22 @@ function resolveClaudeTarget(
 export function claudeLaunchEnv(source: ModelCatalogSource, claudeModel: string): Record<string, string> {
     const key = source.claude
     if (!key) return {}
+    const normalizedModel = normalizeClaude1mSuffix(claudeModel)
     const withSuffix = (gatewayModel: string): string => (key.context1m ? `${gatewayModel}[1m]` : gatewayModel)
-    const fast = key.fastModel ? withSuffix(stripClaude1mSuffix(key.fastModel)) : claudeModel
+    const fast = key.fastModel ? withSuffix(stripClaude1mSuffix(key.fastModel)) : normalizedModel
+    const oppositeAuthEnv = key.authEnvName === 'ANTHROPIC_AUTH_TOKEN' ? 'ANTHROPIC_API_KEY' : 'ANTHROPIC_AUTH_TOKEN'
     const env: Record<string, string> = {
         ANTHROPIC_BASE_URL: source.baseUrl,
         [key.authEnvName]: key.apiKey,
-        ANTHROPIC_MODEL: claudeModel,
-        CLAUDE_CODE_SUBAGENT_MODEL: claudeModel,
+        // Blank the opposite auth var and cloud protocol selectors so keys in ~/.claude/settings.json cannot leak across gateways.
+        [oppositeAuthEnv]: '',
+        ANTHROPIC_MODEL: normalizedModel,
+        CLAUDE_CODE_SUBAGENT_MODEL: normalizedModel,
     }
-    for (const [family, model] of [['OPUS', claudeModel], ['SONNET', claudeModel], ['FABLE', claudeModel], ['HAIKU', fast]] as const) {
+    for (const blankKey of CLAUDE_LAUNCH_BLANK_ENV_KEYS) {
+        env[blankKey] = ''
+    }
+    for (const [family, model] of [['OPUS', normalizedModel], ['SONNET', normalizedModel], ['FABLE', normalizedModel], ['HAIKU', fast]] as const) {
         if (!model) continue
         env[`ANTHROPIC_DEFAULT_${family}_MODEL`] = model
         env[`ANTHROPIC_DEFAULT_${family}_MODEL_NAME`] = shownName(model)

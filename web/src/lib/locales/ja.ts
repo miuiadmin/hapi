@@ -1287,7 +1287,7 @@ export default {
   'settings.storage.title': 'ストレージ',
   'settings.models.title': 'モデル設定',
   'settings.models.summary': 'すべてのマシンで共通のモデル一覧',
-  'settings.models.description': '各マシンで使えるモデルをここでチェックするだけで、すぐに反映され、保存は不要です。キーは各マシンから自動的に読み込まれるので、通常は入力不要です。',
+  'settings.models.description': '各マシンで使えるモデルをここでチェックするだけで、すぐに反映され、保存は不要です。キーは各マシンから自動的に読み込まれるので、通常は入力不要です。この設定は hapi が起動するセッションにのみ適用され、各コンピューターの Claude / DSH の設定ファイルは変更されません。オフにすれば元に戻ります。',
   'settings.models.loading': 'モデル設定を読み込み中…',
   'settings.models.loadError': 'モデル設定を読み込めませんでした',
   'settings.models.notConfigured': 'まだ設定されていません。最初に保存するまで、各マシンのローカル設定ファイルは変更されません。',

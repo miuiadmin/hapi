@@ -198,7 +198,7 @@ describe('runDsh', () => {
         delete process.env.HAPI_DSH_KEY_cccccccc
     })
 
-    it('reads HAPI_MODEL_LAUNCH at startup, writes the 0600 overlay, sets route key env, and handles launch updates in set-session-config', async () => {
+    it('reads HAPI_MODEL_LAUNCH at startup, starts the per-session proxy, writes a per-session 0600 route table without keys, and handles launch updates in set-session-config', async () => {
         process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify({
             catalogRevision: 1,
             dsh: {
@@ -230,9 +230,8 @@ describe('runDsh', () => {
             expect(harness.launcherConstructor).toHaveBeenCalled()
         })
 
-        // HAPI_MODEL_LAUNCH deleted from process.env; route key applied.
+        // HAPI_MODEL_LAUNCH deleted from process.env.
         expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
-        expect(process.env.HAPI_DSH_KEY_bbbbbbbb).toBe('sk-dsh-b-secret')
 
         const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as {
             catalogOverlayPath?: string
@@ -246,7 +245,19 @@ describe('runDsh', () => {
         }
         const initialOverlay = readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')
         expect(initialOverlay).toContain('hapi-bbbbbbbb')
+        // The route table names this session's loopback proxy, never the gateway's real address or key.
+        expect(initialOverlay).toMatch(/baseURL: '?http:\/\/127\.0\.0\.1:\d+\/dsh\/hapi-bbbbbbbb'?/)
+        expect(initialOverlay).not.toContain('https://gw-b.example.com')
         expect(initialOverlay).not.toContain('sk-dsh-b-secret')
+        // The child's environment carries the proxy's one-off token under the route's key name, never the real key:
+        // the real key lives only in the wrapper's memory.
+        const routeKey = process.env.HAPI_DSH_KEY_bbbbbbbb
+        expect(routeKey).toMatch(/^hapi-proxy-[a-f0-9]{48}$/)
+        expect(routeKey).not.toBe('sk-dsh-b-secret')
+        expect(JSON.stringify(process.env)).not.toContain('sk-dsh-b-secret')
+        // Loopback is kept out of system/corporate proxies.
+        expect(process.env.NO_PROXY).toContain('127.0.0.1')
+        expect(process.env.no_proxy).toContain('127.0.0.1')
 
         // Mid-session set-session-config carrying a new launch plan updates overlay, env, and launcher.
         const rpcOpts = harness.registerSessionConfigRpc.mock.calls.at(-1)![0] as {
@@ -269,18 +280,29 @@ describe('runDsh', () => {
             },
         })
 
-        expect(process.env.HAPI_DSH_KEY_cccccccc).toBe('sk-dsh-c-secret')
+        // Same one-off token for the new route (one proxy per session); the real key C never leaves the wrapper.
+        expect(process.env.HAPI_DSH_KEY_cccccccc).toBe(routeKey)
+        expect(JSON.stringify(process.env)).not.toContain('sk-dsh-c-secret')
         expect(harness.launcherUpdateCatalogLaunch).toHaveBeenCalledWith({
             overlayPath: launcherOpts.catalogOverlayPath,
             revision: 2,
         })
         const updatedOverlay = readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')
         expect(updatedOverlay).toContain('hapi-cccccccc')
+        expect(updatedOverlay).toMatch(/127\.0\.0\.1:\d+\/dsh\/hapi-cccccccc/)
+        expect(updatedOverlay).not.toContain('https://gw-c.example.com')
         expect(updatedOverlay).not.toContain('sk-dsh-c-secret')
+
+        // Closing the session runs the lifecycle's before-close hook (the lifecycle itself is mocked here):
+        // awaited, it removes the per-session route table and stops the proxy.
+        expect(existsSync(launcherOpts.catalogOverlayPath!)).toBe(true)
+        await harness.lifecycleOptions.onBeforeClose!()
+        expect(existsSync(launcherOpts.catalogOverlayPath!)).toBe(false)
 
         resolveLaunch()
         await runPromise
-        rmSync(launcherOpts.catalogOverlayPath!, { force: true })
+        delete process.env.HAPI_DSH_KEY_bbbbbbbb
+        delete process.env.HAPI_DSH_KEY_cccccccc
     })
 
     it('advertises modelCatalogLaunch in the session capabilities, keeping the other flags', async () => {

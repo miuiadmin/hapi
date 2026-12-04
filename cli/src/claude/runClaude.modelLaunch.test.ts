@@ -234,21 +234,28 @@ describe('runClaude model catalog launch plan', () => {
         // Deleted from process.env before any child starts.
         expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
 
-        // Both remote and local hook settings files got the filtered env (mode 0600).
+        // Both remote and local hook settings files point at the per-session loopback proxy
+        // (mode 0600) and NEVER write the real gateway secret key to disk.
         expect(harness.generatedCalls).toHaveLength(2)
         const remotePath = harness.generatedCalls[0].path
         const localPath = harness.generatedCalls[1].path
+        let proxyUrl = ''
+        let proxyToken = ''
         for (const filepath of [remotePath, localPath]) {
             if (process.platform !== 'win32') {
                 expect(statSync(filepath).mode & 0o777).toBe(0o600)
             }
-            const parsed = JSON.parse(readFileSync(filepath, 'utf8'))
+            const raw = readFileSync(filepath, 'utf8')
+            expect(raw).not.toContain('sk-gw-a-secret')
+            expect(raw).not.toContain('must-be-filtered')
+            const parsed = JSON.parse(raw)
             expect(parsed.hooks.SessionStart).toHaveLength(1)
-            expect(parsed.env).toEqual({
-                ANTHROPIC_BASE_URL: 'https://gw-a.example.com',
-                ANTHROPIC_AUTH_TOKEN: 'sk-gw-a-secret',
-                ANTHROPIC_MODEL: 'glm-5.4[1m]',
-            })
+            expect(parsed.env.ANTHROPIC_BASE_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/claude$/)
+            expect(parsed.env.ANTHROPIC_AUTH_TOKEN).toMatch(/^hapi-proxy-[a-f0-9]{48}$/)
+            expect(parsed.env.ANTHROPIC_API_KEY).toBe('')
+            expect(parsed.env.ANTHROPIC_MODEL).toBe('glm-5.4[1m]')
+            proxyUrl = parsed.env.ANTHROPIC_BASE_URL
+            proxyToken = parsed.env.ANTHROPIC_AUTH_TOKEN
         }
 
         // First user turn carries launchRevision: 1.
@@ -267,6 +274,7 @@ describe('runClaude model catalog launch plan', () => {
                         ANTHROPIC_BASE_URL: 'https://gw-b.example.com',
                         ANTHROPIC_API_KEY: 'sk-gw-b-secret',
                         ANTHROPIC_MODEL: 'glm-5.4[1m]',
+                        CLAUDE_CODE_USE_BEDROCK: '',
                     },
                 },
             },
@@ -276,14 +284,19 @@ describe('runClaude model catalog launch plan', () => {
         // RPC response never echoes the secret key.
         expect(JSON.stringify(rpcResult)).not.toContain('sk-gw-b-secret')
 
-        // Both hook settings files were atomically rewritten with the new env.
+        // Both hook settings files were atomically rewritten, still pointing at the same
+        // per-session loopback proxy with zero real keys on disk and preserving blankers.
         expect(rewriteHookSettingsEnv).toHaveBeenCalledTimes(2)
         for (const filepath of [remotePath, localPath]) {
-            const parsed = JSON.parse(readFileSync(filepath, 'utf8'))
+            const raw = readFileSync(filepath, 'utf8')
+            expect(raw).not.toContain('sk-gw-b-secret')
+            const parsed = JSON.parse(raw)
             expect(parsed.env).toEqual({
-                ANTHROPIC_BASE_URL: 'https://gw-b.example.com',
-                ANTHROPIC_API_KEY: 'sk-gw-b-secret',
+                ANTHROPIC_BASE_URL: proxyUrl,
+                ANTHROPIC_AUTH_TOKEN: proxyToken,
+                ANTHROPIC_API_KEY: '',
                 ANTHROPIC_MODEL: 'glm-5.4[1m]',
+                CLAUDE_CODE_USE_BEDROCK: '',
             })
         }
 

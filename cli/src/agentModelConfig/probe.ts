@@ -9,6 +9,31 @@ const DEFAULT_TIMEOUT_MS = 8_000
 const DEFAULT_CONCURRENCY = 4
 const MAX_LISTED_MODELS = 4000
 const MAX_MODEL_ID_LENGTH = 256
+const PROBE_USER_AGENT = 'hapi-model-probe'
+
+/**
+ * Compatibility path suffixes common on Anthropic-style proxy gateways (e.g.
+ * DeepSeek `https://api.deepseek.com/anthropic`, DashScope `/apps/anthropic`).
+ * When `{baseUrl}/v1/models` and `{baseUrl}/models` return 404, stripping one
+ * of these suffixes lets `/v1/models` resolve on the gateway root.
+ */
+const COMPAT_PATH_SUFFIXES = [
+    '/api/anthropic',
+    '/apps/anthropic',
+    '/anthropic',
+    '/claudecode',
+    '/coding',
+] as const
+
+/** new-api endpoint types that are never chat/messages models and should not pollute the picker. */
+const NON_CHAT_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
+    'image-generation',
+    'openai-video',
+    'embeddings',
+    'jina-rerank',
+    'audio-speech',
+    'audio-transcription',
+])
 
 export type ProbeModelSourcesDeps = {
     fetch?: typeof globalThis.fetch
@@ -22,6 +47,14 @@ function normalizeBaseUrl(baseUrl: string): string {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNonChatOnlyModel(entry: Record<string, unknown>): boolean {
+    const types = entry.supported_endpoint_types
+    if (!Array.isArray(types) || types.length === 0) return false
+    const stringTypes = types.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    if (stringTypes.length === 0) return false
+    return stringTypes.every((item) => NON_CHAT_ENDPOINT_TYPES.has(item.trim().toLowerCase()))
 }
 
 function pushUniqueId(raw: unknown, seen: Set<string>, out: string[]): void {
@@ -39,7 +72,7 @@ function extractModelIds(parsed: unknown): string[] | null {
     const out: string[] = []
     if (Array.isArray(parsed.data)) {
         for (const entry of parsed.data) {
-            if (isPlainObject(entry)) {
+            if (isPlainObject(entry) && !isNonChatOnlyModel(entry)) {
                 pushUniqueId(entry.id, seen, out)
             }
             if (out.length >= MAX_LISTED_MODELS) break
@@ -48,7 +81,7 @@ function extractModelIds(parsed: unknown): string[] | null {
     }
     if (Array.isArray(parsed.models)) {
         for (const entry of parsed.models) {
-            if (isPlainObject(entry)) {
+            if (isPlainObject(entry) && !isNonChatOnlyModel(entry)) {
                 pushUniqueId(entry.id ?? entry.name, seen, out)
             }
             if (out.length >= MAX_LISTED_MODELS) break
@@ -56,6 +89,31 @@ function extractModelIds(parsed: unknown): string[] | null {
         return out
     }
     return null
+}
+
+/** Candidate model-list URLs for a gateway root, ordered from most direct to suffix-stripped fallbacks. */
+function buildModelsCandidateUrls(root: string): string[] {
+    const urls: string[] = []
+    const add = (url: string) => {
+        if (!urls.includes(url)) urls.push(url)
+    }
+    add(`${root}/v1/models`)
+    add(`${root}/models`)
+    const lower = root.toLowerCase()
+    for (const suffix of COMPAT_PATH_SUFFIXES) {
+        if (lower.endsWith(suffix) && root.length > suffix.length) {
+            const stripped = root.slice(0, root.length - suffix.length).replace(/\/+$/, '')
+            if (stripped) {
+                if (suffix === '/apps/anthropic') {
+                    add(`${stripped}/compatible-mode/v1/models`)
+                }
+                add(`${stripped}/v1/models`)
+                add(`${stripped}/models`)
+            }
+            break
+        }
+    }
+    return urls
 }
 
 type FetchOutcome =
@@ -105,6 +163,7 @@ function buildAuthHeaders(apiKey: string, extra?: Record<string, string>): Recor
     return {
         Authorization: `Bearer ${apiKey}`,
         'x-api-key': apiKey,
+        'User-Agent': PROBE_USER_AGENT,
         ...extra,
     }
 }
@@ -124,13 +183,13 @@ async function probeSingleKey(
     const startedAt = Date.now()
     const elapsed = () => Math.max(0, Math.round(Date.now() - startedAt))
 
-    const tryModelsEndpoint = async (path: string): Promise<
+    const tryModelsEndpoint = async (url: string): Promise<
         | { done: true; result: ProbeModelSourceResult }
         | { done: false; status: number }
     > => {
         const outcome = await fetchWithTimeout(
             fetchImpl,
-            `${root}${path}`,
+            url,
             { method: 'GET', headers: buildAuthHeaders(apiKey) },
             timeoutMs
         )
@@ -185,20 +244,20 @@ async function probeSingleKey(
         }
     }
 
-    // 1. GET {baseUrl}/v1/models
-    const v1 = await tryModelsEndpoint('/v1/models')
-    if (v1.done) return v1.result
+    // 1. Try GET model-list endpoints ({root}/v1/models, {root}/models, and compat-suffix-stripped roots).
+    let lastMissStatus = 404
+    for (const candidateUrl of buildModelsCandidateUrls(root)) {
+        const attempt = await tryModelsEndpoint(candidateUrl)
+        if (attempt.done) return attempt.result
+        lastMissStatus = attempt.status
+    }
 
-    // 2. 404 / 405 -> retry GET {baseUrl}/models
-    const plain = await tryModelsEndpoint('/models')
-    if (plain.done) return plain.result
-
-    // 3. Still could not list models -> POST {baseUrl}/v1/messages when we have a model to name.
+    // 2. Still could not list models -> POST {baseUrl}/v1/messages when we have a model to name.
     if (!probeModel) {
         return {
             state: 'reachable',
-            reasonCode: `http-${plain.status}`,
-            httpStatus: plain.status,
+            reasonCode: `http-${lastMissStatus}`,
+            httpStatus: lastMissStatus,
             latencyMs: elapsed(),
         }
     }

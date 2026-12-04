@@ -190,6 +190,36 @@ describe('cli agentModelConfig', () => {
         expect(existsSync(backupDir) ? readdirSync(backupDir) : []).toEqual([])
     })
 
+    it('keeps the very first bytes of the user\'s settings.json forever, across many later saves', async () => {
+        const dir = createTempDir()
+        const settingsPath = join(dir, 'settings.json')
+        const original = JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: 'sk-user-original' }, permissions: { allow: ['Bash(ls:*)'] } }, null, 2) + '\n'
+        writeFileSync(settingsPath, original)
+        const service = new AgentModelConfigService({
+            baseDir: join(dir, 'agent-model-config'),
+            claudeSettingsPath: settingsPath,
+            runnerEnv: {},
+        })
+
+        // Eight saves: more than the five rotating backups, so the oldest rotating copy of the original is gone.
+        for (let revision = 1; revision <= 8; revision += 1) {
+            const res = await service.apply({ revision, profile: { claude: { baseUrl: `https://gw-${revision}.example.com`, model: `model-${revision}` } } })
+            expect(res.ok).toBe(true)
+        }
+
+        const backups = join(dir, 'agent-model-config', 'backups', 'claude')
+        const rotating = readdirSync(backups).filter((name) => name.endsWith('.bak'))
+        expect(rotating.length).toBeLessThanOrEqual(5)
+        const firstDir = join(backups, 'first-write')
+        const firstCopies = readdirSync(firstDir).filter((name) => name.endsWith('.orig'))
+        expect(firstCopies).toHaveLength(1)
+        const firstPath = join(firstDir, firstCopies[0]!)
+        expect(readFileSync(firstPath, 'utf8')).toBe(original)
+        expect(statSync(firstPath).mode & 0o777).toBe(0o600)
+        // The original file still holds what the user wrote there themselves.
+        expect(JSON.parse(readFileSync(firstPath, 'utf8')).permissions).toEqual({ allow: ['Bash(ls:*)'] })
+    })
+
     it('refuses to resolve the real Claude settings path inside a test runner', async () => {
         const dir = createTempDir()
         const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), runnerEnv: {} })
