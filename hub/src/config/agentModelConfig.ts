@@ -2,6 +2,7 @@ import {
     HubAgentModelConfigSchema,
     UpdateAgentModelConfigRequestSchema,
     normalizeAgentModelProfile,
+    normalizeAgentModelProfileOverride,
     type AgentModelProfile,
     type HubAgentModelConfig,
     type UpdateAgentModelConfigRequest,
@@ -39,8 +40,10 @@ export async function readAgentModelConfigStrict(dataDir: string): Promise<HubAg
 
 /**
  * The stored form of what the owner sent: trimmed, empty fields dropped,
- * overrides for machines that would change nothing dropped. Saving and
- * previewing both go through it, so a preview shows what the save would do.
+ * overrides that name no flavor dropped, a flavor an override does name kept
+ * even when every field in it is blank (blank means "not set on this
+ * machine"). Saving and previewing both go through it, so a preview shows
+ * what the save would do.
  */
 export function normalizeAgentModelConfigInput(input: UpdateAgentModelConfigRequest): {
     defaults: AgentModelProfile
@@ -61,8 +64,8 @@ function normalizeOverrides(
     for (const [machineId, profile] of Object.entries(raw)) {
         const trimmedId = machineId.trim()
         if (!trimmedId) continue
-        const normalized = normalizeAgentModelProfile(profile)
-        if (normalized.claude || normalized.dsh) {
+        const normalized = normalizeAgentModelProfileOverride(profile)
+        if (normalized.claude !== undefined || normalized.dsh !== undefined) {
             next[trimmedId] = normalized
         }
     }

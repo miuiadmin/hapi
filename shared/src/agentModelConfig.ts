@@ -418,64 +418,40 @@ export function normalizeAgentModelProfile(profile: AgentModelProfile | undefine
     }
 }
 
-function mergeClaudeConfig(
-    base: ClaudeModelConfig | undefined,
-    override: ClaudeModelConfig | undefined
-): ClaudeModelConfig | undefined {
-    if (!base && !override) return undefined
-    if (!override) return normalizeClaudeModelConfig(base)
-    if (!base) return normalizeClaudeModelConfig(override)
-
-    const mergedAliases: ClaudeModelAliases = {}
-    for (const family of CLAUDE_ALIAS_FAMILIES) {
-        const baseAlias = base.aliases?.[family]
-        const overrideAlias = override.aliases?.[family]
-        const merged = normalizeClaudeAlias({
-            model: overrideAlias?.model ?? baseAlias?.model,
-            name: overrideAlias?.name ?? baseAlias?.name,
-        })
-        if (merged) {
-            mergedAliases[family] = merged
-        }
-    }
-
-    return normalizeClaudeModelConfig({
-        baseUrl: override.baseUrl ?? base.baseUrl,
-        model: override.model ?? base.model,
-        subagentModel: override.subagentModel ?? base.subagentModel,
-        aliases: Object.keys(mergedAliases).length > 0 ? mergedAliases : undefined,
-    })
-}
-
-function mergeDshConfig(
-    base: DshModelConfig | undefined,
-    override: DshModelConfig | undefined
-): DshModelConfig | undefined {
-    if (!base && !override) return undefined
-    if (!override) return normalizeDshModelConfig(base)
-    if (!base) return normalizeDshModelConfig(override)
-    return normalizeDshModelConfig({
-        baseUrl: override.baseUrl ?? base.baseUrl,
-        defaultModel: override.defaultModel ?? base.defaultModel,
-        models: override.models ?? base.models,
-    })
+/**
+ * The stored form of one machine's override: trimmed and with blank fields
+ * dropped, but every flavor the override names kept — as `{}` when all of
+ * its fields are blank. Naming a flavor is what makes it stop following the
+ * default, so an override that sets nothing for it must survive saving.
+ * The input is taken to be schema-valid (the hub validates before storing).
+ */
+export function normalizeAgentModelProfileOverride(profile: AgentModelProfile | undefined): AgentModelProfile {
+    if (!profile) return {}
+    const next: AgentModelProfile = {}
+    if (profile.claude !== undefined) next.claude = normalizeClaudeModelConfig(ClaudeModelConfigSchema.parse(profile.claude)) ?? {}
+    if (profile.dsh !== undefined) next.dsh = normalizeDshModelConfig(DshModelConfigSchema.parse(profile.dsh)) ?? {}
+    return next
 }
 
 /**
- * Resolve the effective model configuration profile for a specific machine by
- * merging `config.defaults` with `config.machineOverrides?.[machineId]`.
+ * Resolve the effective model configuration profile for a specific machine.
+ *
+ * A machine's override replaces a flavor whole. Where
+ * `machineOverrides[machineId]` names a flavor (`claude`, `dsh`), the machine
+ * uses exactly the override's values for it: a field left blank there is not
+ * set on that machine and does not fall back to the default. Merging field by
+ * field would combine a gateway from one side with models that only exist on
+ * the other. A flavor the override does not name uses the default.
  */
 export function resolveEffectiveProfile(
     config: Pick<HubAgentModelConfig, 'defaults' | 'machineOverrides'>,
     machineId: string
 ): AgentModelProfile {
     const override = config.machineOverrides?.[machineId]
-    const claude = mergeClaudeConfig(config.defaults.claude, override?.claude)
-    const dsh = mergeDshConfig(config.defaults.dsh, override?.dsh)
-    return {
-        ...(claude ? { claude } : {}),
-        ...(dsh ? { dsh } : {}),
-    }
+    return normalizeAgentModelProfile({
+        claude: override?.claude !== undefined ? override.claude : config.defaults.claude,
+        dsh: override?.dsh !== undefined ? override.dsh : config.defaults.dsh,
+    })
 }
 
 /**

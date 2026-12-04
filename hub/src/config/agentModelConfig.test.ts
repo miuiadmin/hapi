@@ -61,14 +61,18 @@ describe('hub config agentModelConfig', () => {
                 },
             },
             machineOverrides: {
-                'machine-empty': { claude: { model: '   ' } },
+                // Names Claude Code and sets nothing: kept, so this machine stops following the default.
+                'machine-blank': { claude: { model: '   ' } },
                 'machine-work': { claude: { model: 'work-model' } },
+                // Names neither agent: dropped.
+                'machine-none': {},
             },
         }, () => 2000)
 
         expect(v2.revision).toBe(2)
         expect(v2.updatedAt).toBe(2000)
         expect(v2.machineOverrides).toEqual({
+            'machine-blank': { claude: {} },
             'machine-work': { claude: { model: 'work-model' } },
         })
 

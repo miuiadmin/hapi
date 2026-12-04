@@ -83,6 +83,33 @@ const PREVIEW: PreviewAgentModelConfigResponse = {
     ],
 }
 
+/** What a machine holds now, as the inspect endpoint reports it. */
+const INSPECTED = {
+    claude: {
+        filePath: '/home/me/.claude/settings.json',
+        exists: true,
+        managedEnv: { ANTHROPIC_BASE_URL: 'https://machine.example.com', ANTHROPIC_MODEL: 'machine-model' },
+        credentialPresent: true,
+    },
+    dsh: {
+        supported: true,
+        command: 'dsh',
+        args: ['--profile', 'acp'],
+        profile: 'acp',
+        overlayActive: false,
+        envBaseUrl: 'https://env.example.com',
+        provider: 'deepseek-official',
+        model: 'glm-machine',
+        models: [{ id: 'glm-machine', name: 'GLM machine' }],
+        baseURL: null,
+        ownProvider: 'deepseek-official',
+        ownModel: 'glm-machine',
+        ownModels: [{ id: 'glm-machine', name: 'GLM machine' }],
+        ownBaseURL: null,
+        uncarriableKeys: [],
+    },
+}
+
 function renderPage() {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     return render(
@@ -96,6 +123,9 @@ function renderPage() {
 
 const input = (label: string | RegExp) => screen.getByLabelText(label) as HTMLInputElement
 const saveButton = () => screen.getByRole('button', { name: /Preview and save/i })
+// The switch that names an agent for the machine shown in the overrides panel.
+const switchFor = (flavor: string) => screen.getByRole('checkbox', { name: `Set ${flavor} for this machine` })
+const lastOverrides = () => (previewAgentModelConfig.mock.calls[previewAgentModelConfig.mock.calls.length - 1]![0] as { machineOverrides: unknown }).machineOverrides
 
 describe('SettingsModelsPage', () => {
     beforeEach(() => {
@@ -282,53 +312,79 @@ describe('SettingsModelsPage', () => {
 
         const picker = screen.getByLabelText('Machine') as HTMLSelectElement
         expect(Array.from(picker.options).map((option) => option.textContent)).toEqual(['Home Mac', 'Company Mac', 'Old runner', 'Away'])
-        // Home Mac has no override yet: its fields are blank and say that blanks mean the defaults.
-        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('')
-        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).placeholder).toBe('https://llm.example.com')
-        expect(input(/Base URL \(baseURL\)/).placeholder).toBe('https://llm.example.com')
-        expect(screen.getByText('The list is empty: this machine uses the default list.')).toBeInTheDocument()
+        // Home Mac has no override: both agents follow the defaults, and no form is open.
+        expect(screen.getAllByText('Uses the defaults.')).toHaveLength(2)
+        expect(screen.queryByLabelText(/Base URL \(ANTHROPIC_BASE_URL\)/)).toBeNull()
 
-        fireEvent.change(input(/Base URL \(ANTHROPIC_BASE_URL\)/), { target: { value: 'https://home.example.com' } })
-
-        // Company Mac's saved override is there to be seen.
+        // Company Mac's saved override names Claude Code only; its DSH still follows the defaults.
         fireEvent.change(picker, { target: { value: 'm-work' } })
+        expect(switchFor('Claude Code')).toBeChecked()
+        expect(switchFor('DSH')).not.toBeChecked()
         expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('https://work.example.com')
+        expect(screen.queryByLabelText(/Base URL \(baseURL\)/)).toBeNull()
+
+        // Switching an agent on opens a form with nothing in it: a blank field is
+        // not set on this machine, never the default's value in disguise.
+        fireEvent.change(picker, { target: { value: 'm-home' } })
+        fireEvent.click(switchFor('Claude Code'))
+        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('')
+        expect(input('Default model (ANTHROPIC_MODEL)').value).toBe('')
+        expect(input('Default model (ANTHROPIC_MODEL)').placeholder).toBe('e.g. glm-5.4[1m]')
+        fireEvent.change(input(/Base URL \(ANTHROPIC_BASE_URL\)/), { target: { value: 'https://home.example.com' } })
 
         fireEvent.click(saveButton())
         await screen.findByRole('dialog', { name: 'Before saving' })
-        const request = previewAgentModelConfig.mock.calls[0]![0] as { machineOverrides: Record<string, { claude?: { baseUrl?: string } }> }
-        expect(request.machineOverrides).toEqual({
+        expect(lastOverrides()).toEqual({
             'm-work': { claude: { baseUrl: 'https://work.example.com' } },
             'm-home': { claude: { baseUrl: 'https://home.example.com' } },
         })
     })
 
-    it('takes a machine\'s current values into the form without saving', async () => {
-        inspectAgentModelConfig.mockResolvedValue({
-            claude: {
-                filePath: '/home/me/.claude/settings.json',
-                exists: true,
-                managedEnv: { ANTHROPIC_BASE_URL: 'https://machine.example.com', ANTHROPIC_MODEL: 'machine-model' },
-                credentialPresent: true,
-            },
-            dsh: {
-                supported: true,
-                command: 'dsh',
-                args: ['--profile', 'acp'],
-                profile: 'acp',
-                overlayActive: false,
-                envBaseUrl: 'https://env.example.com',
-                provider: 'deepseek-official',
-                model: 'glm-machine',
-                models: [{ id: 'glm-machine', name: 'GLM machine' }],
-                baseURL: null,
-                ownProvider: 'deepseek-official',
-                ownModel: 'glm-machine',
-                ownModels: [{ id: 'glm-machine', name: 'GLM machine' }],
-                ownBaseURL: null,
-                uncarriableKeys: [],
-            },
+    it('lets a machine set nothing for an agent the defaults configure', async () => {
+        renderPage()
+        await screen.findByText('Revision v1')
+        fireEvent.click(screen.getByRole('radio', { name: 'Per-machine overrides' }))
+
+        // Company Mac talks to its own DSH: name the agent and set only the default
+        // model. The default gateway and model list must not reach it.
+        fireEvent.change(screen.getByLabelText('Machine'), { target: { value: 'm-work' } })
+        fireEvent.click(switchFor('DSH'))
+        expect(input(/Base URL \(baseURL\)/).value).toBe('')
+        expect(screen.getByText('The list is empty: this machine sets no list and keeps its own.')).toBeInTheDocument()
+        fireEvent.change(input('Default model'), { target: { value: 'deepseek-v4-flash' } })
+
+        fireEvent.click(saveButton())
+        await screen.findByRole('dialog', { name: 'Before saving' })
+        expect(lastOverrides()).toEqual({
+            'm-work': { claude: { baseUrl: 'https://work.example.com' }, dsh: { defaultModel: 'deepseek-v4-flash' } },
         })
+    })
+
+    it('sends an agent that is switched on and left empty as empty, and forgets it when switched off', async () => {
+        renderPage()
+        await screen.findByText('Revision v1')
+        fireEvent.click(screen.getByRole('radio', { name: 'Per-machine overrides' }))
+        fireEvent.change(screen.getByLabelText('Machine'), { target: { value: 'm-home' } })
+
+        // Home Mac's DSH stays its own: nothing from the defaults, not even an empty default model.
+        fireEvent.click(switchFor('DSH'))
+        fireEvent.click(saveButton())
+        const dialog = await screen.findByRole('dialog', { name: 'Before saving' })
+        expect(lastOverrides()).toEqual({
+            'm-work': { claude: { baseUrl: 'https://work.example.com' } },
+            'm-home': { dsh: {} },
+        })
+
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Keep editing' }))
+        // Switched off again, the override is gone and Home Mac follows the defaults: nothing is left to save.
+        fireEvent.click(switchFor('DSH'))
+        expect(switchFor('DSH')).not.toBeChecked()
+        expect(screen.queryByLabelText(/Base URL \(baseURL\)/)).toBeNull()
+        expect(saveButton()).toBeDisabled()
+    })
+
+    it('takes a machine\'s current values into the form without saving', async () => {
+        inspectAgentModelConfig.mockResolvedValue(INSPECTED)
         renderPage()
         await screen.findByText('Revision v1')
 
@@ -342,6 +398,27 @@ describe('SettingsModelsPage', () => {
         fireEvent.click(within(dialog).getByRole('button', { name: 'Use these values as the defaults' }))
 
         await waitFor(() => expect(screen.queryByRole('dialog', { name: 'What Home Mac has now' })).toBeNull())
+        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('https://machine.example.com')
+        expect(input(/Base URL \(baseURL\)/).value).toBe('https://env.example.com')
+        expect(screen.getAllByLabelText('Model ID').map((field) => (field as HTMLInputElement).value)).toEqual(['glm-machine'])
+        expect(screen.getByText('These values are in the form now. Nothing is saved yet.')).toBeInTheDocument()
+        expect(updateAgentModelConfig).not.toHaveBeenCalled()
+    })
+
+    it('takes a machine\'s current values into its override and names both agents', async () => {
+        inspectAgentModelConfig.mockResolvedValue(INSPECTED)
+        renderPage()
+        await screen.findByText('Revision v1')
+
+        fireEvent.click(screen.getAllByRole('button', { name: 'What this machine has now' })[1]!)
+        const dialog = await screen.findByRole('dialog', { name: 'What Company Mac has now' })
+        fireEvent.click(within(dialog).getByRole('button', { name: "Use these values for this machine's override" }))
+
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'What Company Mac has now' })).toBeNull())
+        expect(screen.getByRole('radio', { name: 'Per-machine overrides' })).toHaveAttribute('aria-checked', 'true')
+        // The saved override named Claude Code only; taking the machine's values names DSH too.
+        expect(switchFor('Claude Code')).toBeChecked()
+        expect(switchFor('DSH')).toBeChecked()
         expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('https://machine.example.com')
         expect(input(/Base URL \(baseURL\)/).value).toBe('https://env.example.com')
         expect(screen.getAllByLabelText('Model ID').map((field) => (field as HTMLInputElement).value)).toEqual(['glm-machine'])

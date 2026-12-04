@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
+    AgentModelConfigFlavor,
     AgentModelConfigStatusResponse,
+    AgentModelProfile,
     ClaudeModelConfig,
     DshModelConfig,
     UpdateAgentModelConfigRequest,
@@ -15,6 +17,8 @@ import {
     ClaudeFormFields,
     DshFormFields,
     cloneProfileForm,
+    emptyClaudeForm,
+    emptyDshForm,
     emptyProfileForm,
     profileFormFromConfig,
     profileFormToConfig,
@@ -26,10 +30,15 @@ import {
     PreviewAgentModelConfigDialog,
 } from '@/components/settings/AgentModelConfigDialogs'
 import { MachineModelSyncTable } from '@/components/settings/MachineModelSyncTable'
-import { SettingsChoiceGroup, SettingsFieldLabel, SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
+import { SettingsChoiceGroup, SettingsFieldLabel, SettingsPageContent, SettingsSection, SettingsSwitch } from '@/components/settings/SettingsPrimitives'
 
 type Panel = 'defaults' | 'overrides'
 type Suggested = { claude?: ClaudeModelConfig; dsh?: DshModelConfig }
+/** The agents one machine's override names. */
+type Flavors = { claude: boolean; dsh: boolean }
+const FLAVORS: readonly AgentModelConfigFlavor[] = ['claude', 'dsh']
+const NO_FLAVORS: Flavors = { claude: false, dsh: false }
+const flavorsOf = (profile: AgentModelProfile): Flavors => ({ claude: profile.claude !== undefined, dsh: profile.dsh !== undefined })
 
 const PRIMARY_BUTTON_CLASS = 'rounded-lg bg-[var(--app-button)] px-3 py-2 text-sm font-medium text-[var(--app-button-text)] disabled:opacity-50'
 const SECONDARY_BUTTON_CLASS = 'rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50'
@@ -41,6 +50,7 @@ export default function SettingsModelsPage() {
     const queryClient = useQueryClient()
     const [defaults, setDefaults] = useState<ProfileForm>(emptyProfileForm)
     const [overrides, setOverrides] = useState<Record<string, ProfileForm>>({})
+    const [overrideFlavors, setOverrideFlavors] = useState<Record<string, Flavors>>({})
     const [formRevision, setFormRevision] = useState<number | null>(null)
     const [panel, setPanel] = useState<Panel>('defaults')
     const [overrideMachineId, setOverrideMachineId] = useState('')
@@ -72,27 +82,37 @@ export default function SettingsModelsPage() {
         setOverrides(Object.fromEntries(
             Object.entries(config?.machineOverrides ?? {}).map(([machineId, profile]) => [machineId, profileFormFromConfig(profile)])
         ))
+        setOverrideFlavors(Object.fromEntries(
+            Object.entries(config?.machineOverrides ?? {}).map(([machineId, profile]) => [machineId, flavorsOf(profile)])
+        ))
         setFormRevision(savedRevision)
     }, [savedRevision, formRevision, query.data?.config])
 
-    // What a save would send: the defaults, and only those overrides that set something.
+    // What a save would send: the defaults, and for each machine the agents its
+    // override names. A named agent goes in even with nothing in it: that is how
+    // a machine stops following the default for it.
     const built = useMemo(() => {
         const defaultsResult = profileFormToConfig(defaults)
         const errors = [...defaultsResult.errors]
         const machineOverrides: NonNullable<UpdateAgentModelConfigRequest['machineOverrides']> = {}
-        for (const [machineId, form] of Object.entries(overrides)) {
-            const result = profileFormToConfig(form)
-            errors.push(...result.errors)
-            if (Object.keys(result.profile).length > 0) {
-                machineOverrides[machineId] = result.profile
+        for (const machineId of new Set([...Object.keys(overrides), ...Object.keys(overrideFlavors)])) {
+            const on = overrideFlavors[machineId] ?? NO_FLAVORS
+            if (!on.claude && !on.dsh) continue
+            const result = profileFormToConfig(overrides[machineId] ?? emptyProfileForm())
+            const profile: AgentModelProfile = {}
+            if (on.claude) profile.claude = result.profile.claude ?? {}
+            if (on.dsh) {
+                profile.dsh = result.profile.dsh ?? {}
+                errors.push(...result.errors)
             }
+            machineOverrides[machineId] = profile
         }
         const request: UpdateAgentModelConfigRequest = {
             defaults: defaultsResult.profile,
             ...(Object.keys(machineOverrides).length > 0 ? { machineOverrides } : {}),
         }
         return { request, errors }
-    }, [defaults, overrides])
+    }, [defaults, overrides, overrideFlavors])
 
     const previewMutation = useMutation({
         mutationFn: async (payload: UpdateAgentModelConfigRequest) => {
@@ -147,7 +167,8 @@ export default function SettingsModelsPage() {
     // Every machine can get an override, also one that is away right now or whose override was set earlier.
     const overrideTargets = Array.from(new Set([...machines.map((machine) => machine.machineId), ...Object.keys(overrides)]))
     const selectedOverrideId = overrideTargets.includes(overrideMachineId) ? overrideMachineId : (overrideTargets[0] ?? '')
-    const selectedOverride = selectedOverrideId ? (overrides[selectedOverrideId] ?? emptyProfileForm()) : null
+    const selectedForm = selectedOverrideId ? (overrides[selectedOverrideId] ?? emptyProfileForm()) : null
+    const selectedOn: Flavors = selectedOverrideId ? (overrideFlavors[selectedOverrideId] ?? NO_FLAVORS) : NO_FLAVORS
     const dirty = config
         ? stableJson(built.request.defaults) !== stableJson(config.defaults)
             || stableJson(built.request.machineOverrides ?? {}) !== stableJson(config.machineOverrides ?? {})
@@ -179,7 +200,10 @@ export default function SettingsModelsPage() {
             setDefaults(profileFormFromConfig(suggested))
             setPanel('defaults')
         } else if (inspectMachineId) {
+            // What the machine has now, for both agents: one it has nothing for
+            // is named with nothing in it, so the defaults do not reach it.
             setOverrides((current) => ({ ...current, [inspectMachineId]: profileFormFromConfig(suggested) }))
+            setOverrideFlavors((current) => ({ ...current, [inspectMachineId]: { claude: true, dsh: true } }))
             setOverrideMachineId(inspectMachineId)
             setPanel('overrides')
         }
@@ -192,6 +216,35 @@ export default function SettingsModelsPage() {
     const setSelectedForm = (patch: Partial<ProfileForm>) => setOverrides((current) => (
         selectedOverrideId ? { ...current, [selectedOverrideId]: { ...(current[selectedOverrideId] ?? emptyProfileForm()), ...patch } } : current
     ))
+
+    // An agent is switched on with nothing in it, so switching it on changes no
+    // value on the machine by itself; switching it off drops what was in it.
+    function setSelectedFlavor(flavor: AgentModelConfigFlavor, on: boolean) {
+        if (!selectedOverrideId) return
+        const machineId = selectedOverrideId
+        const next = { ...(overrideFlavors[machineId] ?? NO_FLAVORS), [flavor]: on }
+        setOverrideFlavors((current) => {
+            const updated = { ...current }
+            if (next.claude || next.dsh) updated[machineId] = next
+            else delete updated[machineId]
+            return updated
+        })
+        if (!on) setSelectedForm(flavor === 'claude' ? { claude: emptyClaudeForm() } : { dsh: emptyDshForm() })
+    }
+
+    function removeSelectedOverride() {
+        if (!selectedOverrideId) return
+        setOverrides((current) => {
+            const next = { ...current }
+            delete next[selectedOverrideId]
+            return next
+        })
+        setOverrideFlavors((current) => {
+            const next = { ...current }
+            delete next[selectedOverrideId]
+            return next
+        })
+    }
 
     return (
         <SettingsPageContent description={t('settings.models.description')}>
@@ -268,52 +321,65 @@ export default function SettingsModelsPage() {
                                                 ))}
                                             </select>
                                         </label>
-                                        {selectedOverride ? (
+                                        {selectedForm ? (
                                             <>
-                                                <div className="mt-3 flex flex-wrap gap-2">
+                                                {/* -mx-3: the switches run the full width of the section, like every other row. */}
+                                                <div className="-mx-3 mt-3 divide-y divide-[var(--app-border)]">
+                                                    {FLAVORS.map((flavor) => {
+                                                        const on = selectedOn[flavor]
+                                                        return (
+                                                            <div key={flavor}>
+                                                                <SettingsSwitch
+                                                                    label={t('settings.models.overrideFlavorOn', { flavor: t(`settings.models.flavor.${flavor}`) })}
+                                                                    description={on ? t('settings.models.overrideFlavorHint') : t('settings.models.overrideFlavorOff')}
+                                                                    checked={on}
+                                                                    disabled={working}
+                                                                    onChange={(next) => setSelectedFlavor(flavor, next)}
+                                                                />
+                                                                {on ? (
+                                                                    <div className="px-3 pb-3">
+                                                                        <div className="mb-3 flex justify-end">
+                                                                            <button
+                                                                                type="button"
+                                                                                disabled={working}
+                                                                                onClick={() => setSelectedForm(flavor === 'claude'
+                                                                                    ? { claude: cloneProfileForm(defaults).claude }
+                                                                                    : { dsh: cloneProfileForm(defaults).dsh })}
+                                                                                className={SECONDARY_BUTTON_CLASS}
+                                                                            >
+                                                                                {t('settings.models.overridesCopyDefaults')}
+                                                                            </button>
+                                                                        </div>
+                                                                        {flavor === 'claude' ? (
+                                                                            <ClaudeFormFields
+                                                                                form={selectedForm.claude}
+                                                                                disabled={working}
+                                                                                onChange={(claude) => setSelectedForm({ claude })}
+                                                                            />
+                                                                        ) : (
+                                                                            <DshFormFields
+                                                                                form={selectedForm.dsh}
+                                                                                disabled={working}
+                                                                                errors={built.errors}
+                                                                                emptyModelsText={t('settings.models.dshModelsUnset')}
+                                                                                onChange={(dsh) => setSelectedForm({ dsh })}
+                                                                            />
+                                                                        )}
+                                                                    </div>
+                                                                ) : null}
+                                                            </div>
+                                                        )
+                                                    })}
+                                                </div>
+                                                <div className="mt-4 flex justify-end">
                                                     <button
                                                         type="button"
-                                                        disabled={working}
-                                                        onClick={() => setSelectedForm(cloneProfileForm(defaults))}
-                                                        className={SECONDARY_BUTTON_CLASS}
-                                                    >
-                                                        {t('settings.models.overridesCopyDefaults')}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        disabled={working || !overrides[selectedOverrideId]}
-                                                        onClick={() => setOverrides((current) => {
-                                                            const next = { ...current }
-                                                            delete next[selectedOverrideId]
-                                                            return next
-                                                        })}
+                                                        disabled={working || !(selectedOn.claude || selectedOn.dsh)}
+                                                        onClick={removeSelectedOverride}
                                                         className={SECONDARY_BUTTON_CLASS}
                                                     >
                                                         {t('settings.models.overridesClear')}
                                                     </button>
-                                                </div>
-                                                <div className="mt-4 space-y-6">
-                                                    <div>
-                                                        <h3 className="mb-3 text-sm font-semibold text-[var(--app-fg)]">{t('settings.models.claudeSection')}</h3>
-                                                        {/* Blank fields fall back to the defaults, so they are what the placeholders say. */}
-                                                        <ClaudeFormFields
-                                                            form={selectedOverride.claude}
-                                                            disabled={working}
-                                                            blankMeans={{ baseUrl: defaults.claude.baseUrl, model: defaults.claude.model, subagentModel: defaults.claude.subagentModel }}
-                                                            onChange={(claude) => setSelectedForm({ claude })}
-                                                        />
-                                                    </div>
-                                                    <div>
-                                                        <h3 className="mb-3 text-sm font-semibold text-[var(--app-fg)]">{t('settings.models.dshSection')}</h3>
-                                                        <DshFormFields
-                                                            form={selectedOverride.dsh}
-                                                            disabled={working}
-                                                            errors={built.errors}
-                                                            blankListMeansDefault
-                                                            blankMeans={{ baseUrl: defaults.dsh.baseUrl, defaultModel: defaults.dsh.defaultModel }}
-                                                            onChange={(dsh) => setSelectedForm({ dsh })}
-                                                        />
-                                                    </div>
                                                 </div>
                                             </>
                                         ) : null}

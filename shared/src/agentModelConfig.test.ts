@@ -9,6 +9,7 @@ import {
     UpdateAgentModelConfigRequestSchema,
     claudeConfigToManagedEnv,
     normalizeAgentModelProfile,
+    normalizeAgentModelProfileOverride,
     resolveEffectiveProfile,
 } from './agentModelConfig'
 import {
@@ -82,7 +83,7 @@ describe('agentModelConfig contract', () => {
         expect(Object.values(managed)).not.toContain(null)
     })
 
-    it('merges machine overrides over defaults field-by-field', () => {
+    it('replaces a whole agent with the machine override, without borrowing from the defaults', () => {
         const config = HubAgentModelConfigSchema.parse({
             revision: 3,
             updatedAt: 1700000000000,
@@ -95,6 +96,11 @@ describe('agentModelConfig contract', () => {
                         opus: { model: 'glm-5.4[1m]', name: 'glm-5.4' },
                         haiku: { model: 'glm-5.3-flash[1m]', name: 'glm-5.3-flash' },
                     },
+                },
+                dsh: {
+                    baseUrl: 'https://default.example.com',
+                    defaultModel: 'glm-5.3',
+                    models: [{ id: 'glm-5.3' }],
                 },
             },
             machineOverrides: {
@@ -109,18 +115,47 @@ describe('agentModelConfig contract', () => {
             },
         })
 
+        // No override: the defaults as they are.
         expect(resolveEffectiveProfile(config, 'machine-home')).toEqual(config.defaults)
+        // The override names Claude Code only, so Claude Code is exactly what it
+        // says (no default model, no default aliases) and DSH still follows the defaults.
         expect(resolveEffectiveProfile(config, 'machine-work')).toEqual({
             claude: {
                 baseUrl: 'https://work.example.com',
-                model: 'glm-5.4[1m]',
-                subagentModel: 'glm-5.4[1m]',
                 aliases: {
-                    opus: { model: 'glm-5.4[1m]', name: 'work-opus' },
-                    haiku: { model: 'glm-5.3-flash[1m]', name: 'glm-5.3-flash' },
+                    opus: { name: 'work-opus' },
                 },
             },
+            dsh: config.defaults.dsh,
         })
+    })
+
+    it('lets a machine opt out of an agent: an override that names it and sets nothing', () => {
+        const defaults = {
+            claude: { baseUrl: 'https://default.example.com', model: 'glm-5.4[1m]' },
+            dsh: { baseUrl: 'https://default.example.com', defaultModel: 'glm-5.3', models: [{ id: 'glm-5.3' }] },
+        }
+
+        // The company machine talks to its own DeepSeek with its own model list.
+        expect(resolveEffectiveProfile({ defaults, machineOverrides: { work: { dsh: {} } } }, 'work')).toEqual({
+            claude: defaults.claude,
+        })
+        expect(resolveEffectiveProfile({ defaults, machineOverrides: { work: { claude: {}, dsh: {} } } }, 'work')).toEqual({})
+        // A machine whose override names neither agent is one without an override.
+        expect(resolveEffectiveProfile({ defaults, machineOverrides: { work: {} } }, 'work')).toEqual(defaults)
+    })
+
+    it('keeps a flavor an override names as an empty object, and drops only what it does not name', () => {
+        expect(normalizeAgentModelProfileOverride({
+            claude: { baseUrl: '   ', model: 'work-model' },
+            dsh: { defaultModel: ' ' },
+        })).toEqual({ claude: { model: 'work-model' }, dsh: {} })
+        expect(normalizeAgentModelProfileOverride({ claude: { baseUrl: '  ' } })).toEqual({ claude: {} })
+        expect(normalizeAgentModelProfileOverride({ dsh: { baseUrl: 'https://work.example.com' } })).toEqual({
+            dsh: { baseUrl: 'https://work.example.com' },
+        })
+        expect(normalizeAgentModelProfileOverride({})).toEqual({})
+        expect(normalizeAgentModelProfileOverride(undefined)).toEqual({})
     })
 
     it('validates apply request/response and heartbeat report schemas', () => {

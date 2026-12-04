@@ -135,10 +135,8 @@ describe('AgentModelConfigCoordinator', () => {
 
         expect(calls).toHaveLength(1)
         expect(calls[0]?.machineId).toBe('m-ok')
-        expect(calls[0]?.request.profile.claude).toEqual({
-            baseUrl: 'https://llm.example.com',
-            model: 'override-model',
-        })
+        // The override replaces Claude Code whole: no default address is borrowed.
+        expect(calls[0]?.request.profile).toEqual({ claude: { model: 'override-model' } })
 
         const byId = new Map(result.machines.map((m) => [m.machineId, m]))
         expect(byId.get('m-ok')?.state).toBe('synced')
@@ -405,7 +403,12 @@ describe('AgentModelConfigCoordinator', () => {
         expect(ok.flavors.claude?.changedKeys).toEqual(['ANTHROPIC_BASE_URL'])
         // Only the two online, capable runners were asked, each with a dry run and their own resolved profile.
         expect(requests.map((request) => [request.revision, request.dryRun])).toEqual([[5, true], [5, true]])
-        expect(requests.every((request) => request.profile.claude?.baseUrl === 'https://llm.example.com' && request.profile.claude?.model === 'glm-5.4[1m]')).toBe(true)
+        // Each with its own resolved profile: the defaults for the runner without an
+        // override, and nothing at all for the one whose override names Claude Code
+        // and leaves every field blank.
+        const profiles = requests.map((request) => request.profile)
+        expect(profiles).toContainEqual({ claude: { baseUrl: 'https://llm.example.com', model: 'glm-5.4[1m]' } })
+        expect(profiles).toContainEqual({})
         expect(requests.some((request) => request.force)).toBe(false)
 
         const after = (await coordinator.getStatus()).machines.find((machine) => machine.machineId === 'm-ok')!

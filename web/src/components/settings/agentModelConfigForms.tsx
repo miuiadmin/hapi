@@ -278,16 +278,14 @@ export function FormErrorText(props: { children: ReactNode }) {
     return <div role="alert" className={ERROR_TEXT_CLASS}>{props.children}</div>
 }
 
-/** Everything the hub can set for Claude Code. `blankMeans` names the value a blank field falls back to (the default, in an override). */
+/** Everything the hub can set for Claude Code. A blank field is one the hub does not set. */
 export function ClaudeFormFields(props: {
     form: ClaudeForm
     disabled?: boolean
-    blankMeans?: { baseUrl: string; model: string; subagentModel: string }
     onChange: (next: ClaudeForm) => void
 }) {
     const { t } = useTranslation()
     const { form } = props
-    const fallsBack = props.blankMeans ?? { baseUrl: '', model: '', subagentModel: '' }
     const set = (patch: Partial<ClaudeForm>) => props.onChange({ ...form, ...patch })
     const setAlias = (family: AliasFamily, patch: Partial<{ model: string; name: string }>) => props.onChange({
         ...form,
@@ -299,21 +297,21 @@ export function ClaudeFormFields(props: {
             <FormTextField
                 label={t('settings.models.baseUrl')}
                 value={form.baseUrl}
-                placeholder={fallsBack.baseUrl || t('settings.models.baseUrlPlaceholder')}
+                placeholder={t('settings.models.baseUrlPlaceholder')}
                 disabled={props.disabled}
                 onChange={(value) => set({ baseUrl: value })}
             />
             <FormTextField
                 label={t('settings.models.defaultModel')}
                 value={form.model}
-                placeholder={fallsBack.model || t('settings.models.defaultModelPlaceholder')}
+                placeholder={t('settings.models.defaultModelPlaceholder')}
                 disabled={props.disabled}
                 onChange={(value) => set({ model: value })}
             />
             <FormTextField
                 label={t('settings.models.subagentModel')}
                 value={form.subagentModel}
-                placeholder={fallsBack.subagentModel || t('settings.models.defaultModelPlaceholder')}
+                placeholder={t('settings.models.defaultModelPlaceholder')}
                 disabled={props.disabled}
                 onChange={(value) => set({ subagentModel: value })}
             />
@@ -356,15 +354,13 @@ export function ClaudeFormFields(props: {
     )
 }
 
-/** Everything the hub can set for DSH. */
+/** Everything the hub can set for DSH. A blank field and an empty list are ones the hub does not set. */
 export function DshFormFields(props: {
     form: DshForm
     disabled?: boolean
     errors: DshFormError[]
-    /** True where a blank list means "the default list" (a machine override). */
-    blankListMeansDefault?: boolean
-    /** The values blank fields fall back to (the defaults, in an override); shown as placeholders. */
-    blankMeans?: { baseUrl: string; defaultModel: string }
+    /** What to say while the list is empty: who keeps its own list depends on where the form is. */
+    emptyModelsText?: string
     onChange: (next: DshForm) => void
 }) {
     const { t } = useTranslation()
@@ -379,14 +375,14 @@ export function DshFormFields(props: {
             <FormTextField
                 label={t('settings.models.dshBaseUrl')}
                 value={form.baseUrl}
-                placeholder={props.blankMeans?.baseUrl || t('settings.models.baseUrlPlaceholder')}
+                placeholder={t('settings.models.baseUrlPlaceholder')}
                 disabled={props.disabled}
                 onChange={(value) => set({ baseUrl: value })}
             />
             <FormTextField
                 label={t('settings.models.dshDefaultModel')}
                 value={form.defaultModel}
-                placeholder={props.blankMeans?.defaultModel || t('settings.models.defaultModelPlaceholder')}
+                placeholder={t('settings.models.defaultModelPlaceholder')}
                 disabled={props.disabled}
                 onChange={(value) => set({ defaultModel: value })}
             />
@@ -394,7 +390,7 @@ export function DshFormFields(props: {
                 <SettingsFieldLabel>{t('settings.models.dshModelsTitle')}</SettingsFieldLabel>
                 {form.models.length === 0 ? (
                     <div className={HINT_CLASS}>
-                        {props.blankListMeansDefault ? t('settings.models.dshModelsInherit') : t('settings.models.dshModelsEmpty')}
+                        {props.emptyModelsText ?? t('settings.models.dshModelsEmpty')}
                     </div>
                 ) : null}
                 <div className="space-y-2">

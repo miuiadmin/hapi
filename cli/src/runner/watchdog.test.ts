@@ -308,11 +308,10 @@ describe('ensureWatchdogInstalled', () => {
       }
       return undefined;
     });
-    if (originalWatchdogEnv === undefined) {
-      delete process.env.HAPI_RUNNER_WATCHDOG;
-    } else {
-      process.env.HAPI_RUNNER_WATCHDOG = originalWatchdogEnv;
-    }
+    // These tests are about a runner that has the watchdog on. test/setup.ts
+    // switches it off for every test (so none installs a real LaunchAgent); the
+    // one test of the opt-out sets the variable itself.
+    delete process.env.HAPI_RUNNER_WATCHDOG;
     if (originalHeartbeatIntervalEnv === undefined) {
       delete process.env.HAPI_RUNNER_HEARTBEAT_INTERVAL;
     } else {

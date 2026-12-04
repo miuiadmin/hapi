@@ -251,8 +251,11 @@ not part of it: every machine keeps its own.
   number and pushes it at once to every online runner. A runner that is away,
   or started later, receives it when it connects. **Preview** asks each runner
   what a save would change before anything is saved.
-- **Per-machine overrides** take the place of the defaults on that machine;
-  a field left blank uses the default.
+- **Per-machine overrides** replace an agent's defaults whole on that
+  machine. Switch an agent on for a machine and it uses exactly what the
+  override says there: a field left blank is not set on that machine. An
+  agent left off keeps using the defaults. Fields are not merged one by one,
+  which could pair one gateway with model names that exist only on another.
 - **Drift** — another tool changed the same values on a machine — is reported
   on the page and never undone. **Reapply** writes the hub's values again.
 - **Nothing happens before the first save**: a hub without

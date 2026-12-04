@@ -33,3 +33,7 @@ if (config.stubClaudePath) process.env.HAPI_CLAUDE_PATH = config.stubClaudePath
 process.env.HAPI_RUNNER_HTTP_TIMEOUT ??= '60000'
 // Keep heartbeat short so the version-mismatch test doesn't need to wait 60s
 process.env.HAPI_RUNNER_HEARTBEAT_INTERVAL ??= '30000'
+// No test may install the runner watchdog LaunchAgent: it outlives the run and
+// keeps firing every minute at a temporary home that is gone. The watchdog's
+// own tests opt back in by deleting the variable (src/runner/watchdog.test.ts).
+process.env.HAPI_RUNNER_WATCHDOG ??= '0'
