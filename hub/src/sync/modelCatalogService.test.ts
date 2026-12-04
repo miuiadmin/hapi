@@ -286,8 +286,59 @@ describe('model catalog service', () => {
         expect(h.service.present).toBe(true)
         const off = await h.service.disable()
         expect(off.catalog).toBeNull()
+        expect(off.disabled).toBe(true)
         expect(h.service.present).toBe(false)
         expect(await h.service.listClaudeModels('m-home')).toBeNull()
         expect(await h.service.planFor({ machineId: 'm-home', agent: 'claude', model: null })).toBeNull()
+    })
+
+    it('stays off: a runner that registers again, a new one, a heartbeat and a restart of the hub do not bring the catalog back', async () => {
+        const h = setup()
+        await h.service.collectMachine('m-home')
+        await h.service.disable()
+        h.collectCalls.length = 0
+
+        // Runners registering (the same one after a restart, and a new one), and heartbeats.
+        h.service.handleRpcRegister({ machineId: 'm-home', method: 'collect-model-setup', namespace: 'default' })
+        h.service.handleRpcRegister({ machineId: 'm-work', method: 'collect-model-setup', namespace: 'default' })
+        h.service.handleMachineAlive('m-home', true)
+        h.service.handleMachineAlive('m-work', true)
+        await new Promise((resolve) => setTimeout(resolve, 30))
+
+        expect(h.collectCalls).toEqual([])
+        expect(h.service.present).toBe(false)
+        expect(await h.service.status()).toMatchObject({ catalog: null, disabled: true })
+        expect((await h.service.status()).machines.find((m) => m.machineId === 'm-home')?.claude.status).toBe('not-collected')
+
+        // The hub itself restarts: read from the same settings file, still off.
+        __resetSettingsReadCacheForTests()
+        const restarted = new ModelCatalogService({
+            dataDir: () => h.dir,
+            getMachine: (machineId: string) => h.machines.get(machineId),
+            listMachines: () => [...h.machines.values()],
+            getSession: () => undefined,
+            onCatalogChanged: () => {},
+            now: () => h.clock.now,
+            collect: h.collect,
+            probe: h.probe,
+        } as unknown as ModelCatalogServiceDeps)
+        h.service = restarted
+        restarted.handleRpcRegister({ machineId: 'm-home', method: 'collect-model-setup', namespace: 'default' })
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        expect(restarted.present).toBe(false)
+        expect(h.collectCalls).toEqual([])
+        expect(await restarted.status()).toMatchObject({ catalog: null, disabled: true })
+
+        // Only the owner reading a machine from the page switches it back on.
+        await restarted.collectMachine('m-home', { byOwner: true })
+        // The other machine that is up is read again as well, so the list is whole at once; a runner that cannot be read is not asked.
+        await until(() => h.collectCalls.includes('m-work'), 'the other machine to be read again too')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        const back = await restarted.status()
+        expect(back.disabled).toBe(false)
+        expect(back.catalog?.sources.map((source) => source.baseUrl).sort()).toEqual([HOME, WORK].sort())
+        expect(back.machines.find((m) => m.machineId === 'm-work')?.claude.status).toBe('managed')
+        expect(h.collectCalls).not.toContain('m-old')
+        expect(restarted.present).toBe(true)
     })
 })

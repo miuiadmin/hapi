@@ -18,9 +18,11 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import type { ClaudeModelsResponse, DshModelsResponse } from '@hapi/protocol/apiTypes'
 import {
+    disableModelCatalog,
     mergeCollectedSetup,
     mergeProbedModels,
     readModelCatalog,
+    readModelCatalogDisabled,
     updateModelCatalog,
     upsertModel,
     type ModelCatalogMutation,
@@ -158,6 +160,17 @@ export class ModelCatalogService {
         return this.catalog
     }
 
+    /**
+     * Whether the owner switched the catalog off. It stays off until a machine
+     * is read from the page. Read from the settings file (cached, refreshed on
+     * every write) rather than kept here, so it can never disagree with what
+     * a restart of the hub would find.
+     */
+    private async isSwitchedOff(): Promise<boolean> {
+        const dataDir = this.deps.dataDir()
+        return dataDir ? await readModelCatalogDisabled(dataDir) : false
+    }
+
     private async commit(mutate: CatalogMutation): Promise<ModelCatalog | null> {
         const dataDir = this.deps.dataDir()
         if (!dataDir) return await this.load()
@@ -203,9 +216,14 @@ export class ModelCatalogService {
         return catalog.sources.some((source) => !this.reachability.get(machineId, source.id))
     }
 
-    /** Read a machine the first time it is seen (and once a week after that), then try the gateways from it. */
+    /**
+     * Read a machine the first time it is seen (and once a week after that),
+     * then try the gateways from it. Not while the owner has the catalog
+     * switched off: a runner that restarts does not bring it back.
+     */
     async ensureCollected(machineId: string): Promise<void> {
         if (!this.capable(this.deps.getMachine(machineId))) return
+        if (await this.isSwitchedOff()) return
         const catalog = await this.load()
         const record = catalog?.machines[machineId]
         if (record && this.now() - record.collectedAt < RECOLLECT_AFTER_MS) {
@@ -215,20 +233,33 @@ export class ModelCatalogService {
         await this.collectMachine(machineId)
     }
 
-    /** Read which gateways, keys and models a machine uses now and fold them into the catalog. */
-    async collectMachine(machineId: string): Promise<void> {
+    /**
+     * Read which gateways, keys and models a machine uses now and fold them
+     * into the catalog. Asked for by the owner (`byOwner`, the page's "read
+     * again"), this is also what switches a switched-off catalog back on.
+     */
+    async collectMachine(machineId: string, options: { byOwner?: boolean } = {}): Promise<void> {
         const key = `collect:${machineId}`
         const machine = this.deps.getMachine(machineId)
         if (this.inFlight.has(key) || !this.capable(machine)) return
         this.inFlight.add(key)
+        const switchedOn = options.byOwner === true && (await this.isSwitchedOff())
         try {
             const report = await this.deps.collect(machineId)
             const name = machineName(machine)
-            await this.commit((current) => ({ catalog: mergeCollectedSetup(current, machineId, name, report, this.now()), result: null }))
+            await this.commit((current) => ({ catalog: mergeCollectedSetup(current, machineId, name, report, this.now()), result: null, ...(switchedOn ? { switchedOnByOwner: true } : {}) }))
         } catch (error) {
             this.warn(`could not read the gateways and models of machine ${machineId}: ${describe(error)}`)
         } finally {
             this.inFlight.delete(key)
+        }
+        // Switched back on by this read: the other machines that are up are read again too, so the list is whole at once.
+        if (switchedOn) {
+            for (const machine of this.deps.listMachines()) {
+                if (machine.id !== machineId && machine.active === true && this.capable(machine)) {
+                    void this.ensureCollected(machine.id).catch(() => undefined)
+                }
+            }
         }
         await this.probeMachine(machineId, true)
         // This machine may have brought a gateway the others have not tried yet.
@@ -397,6 +428,7 @@ export class ModelCatalogService {
                 }
                 : null,
             machines: rows,
+            disabled: await this.isSwitchedOff(),
         }
     }
 
@@ -480,11 +512,21 @@ export class ModelCatalogService {
         return await this.status()
     }
 
-    /** Switch the whole thing off: the catalog is removed and every machine goes back to what it had. */
+    /**
+     * Switch the whole thing off: the catalog is removed and every machine
+     * goes back to what it had. It stays off — the hub remembers, and a runner
+     * that registers later does not bring it back — until a machine is read
+     * again from the page.
+     */
     async disable(): Promise<ModelCatalogStatusResponse> {
-        await this.commit(() => ({ catalog: null, result: null }))
+        const dataDir = this.deps.dataDir()
+        const had = await this.load()
+        if (!dataDir) return await this.status()
+        await disableModelCatalog(dataDir)
+        this.catalog = null
         this.reachability.forgetAll()
         this.probedAt.clear()
+        if (had) this.deps.onCatalogChanged({ catalog: null })
         return await this.status()
     }
 }

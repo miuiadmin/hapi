@@ -61,6 +61,7 @@ const HOME_MAC: ModelCatalogMachineStatus = {
 
 function status(shownInPicker: Record<string, boolean> = {}): ModelCatalogStatusResponse {
     return {
+        disabled: false,
         catalog: {
             revision: 3,
             updatedAt: 1000,

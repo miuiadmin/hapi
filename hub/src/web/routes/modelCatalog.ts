@@ -99,7 +99,7 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
     app.post('/model-catalog/machines/:id/collect', async (c) => {
         const engine = catalog(c, getSyncEngine)
         if (engine instanceof Response) return engine
-        return await run(c, engine, () => engine.getModelCatalog().collectMachine(c.req.param('id')))
+        return await run(c, engine, () => engine.getModelCatalog().collectMachine(c.req.param('id'), { byOwner: true }))
     })
 
     app.post('/model-catalog/machines/:id/probe', async (c) => {

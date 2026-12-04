@@ -123,13 +123,23 @@ export default function SettingsModelsPage() {
             ) : null}
 
             {status && !catalog ? (
-                // Nothing read from any machine yet: say that it happens by itself, and what to do if it does not.
-                <SettingsSection>
-                    <div className="px-3 py-3">
-                        <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.empty.title')}</div>
-                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.empty.body')}</div>
-                    </div>
-                </SettingsSection>
+                status.disabled ? (
+                    // Switched off by the owner, and it stays off: say so, and where it is switched on again.
+                    <SettingsSection>
+                        <div className="px-3 py-3">
+                            <div role="status" className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.off.title')}</div>
+                            <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.off.body')}</div>
+                        </div>
+                    </SettingsSection>
+                ) : (
+                    // Nothing read from any machine yet: say that it happens by itself, and what to do if it does not.
+                    <SettingsSection>
+                        <div className="px-3 py-3">
+                            <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.empty.title')}</div>
+                            <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.empty.body')}</div>
+                        </div>
+                    </SettingsSection>
+                )
             ) : null}
 
             {catalog ? (

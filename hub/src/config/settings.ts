@@ -106,6 +106,11 @@ export interface Settings {
      * that can be read has been read.
      */
     modelCatalog?: import('@hapi/protocol/modelCatalog').ModelCatalog
+    /**
+     * The owner switched the model catalog off. It stays off (no runner brings
+     * it back by registering) until a machine is read again from the page.
+     */
+    modelCatalogDisabled?: boolean
 }
 
 export function getSettingsFile(dataDir: string): string {

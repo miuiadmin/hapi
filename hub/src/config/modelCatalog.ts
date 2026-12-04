@@ -38,6 +38,27 @@ export async function readModelCatalog(dataDir: string): Promise<ModelCatalog | 
     return readModelCatalogFromSettings(settings)
 }
 
+/** Whether the owner switched the catalog off. */
+export async function readModelCatalogDisabled(dataDir: string): Promise<boolean> {
+    const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
+    return settings.modelCatalogDisabled === true
+}
+
+/**
+ * Switch the catalog off for good: the catalog is removed and the fact is
+ * remembered, so a runner that registers later does not bring it back.
+ */
+export async function disableModelCatalog(dataDir: string): Promise<void> {
+    await updateSettings<null>(getSettingsFile(dataDir), (current) => {
+        if (current.modelCatalog === undefined && current.modelCatalogDisabled === true) {
+            return { settings: current, result: null, write: false }
+        }
+        const settings: Settings = { ...current, modelCatalogDisabled: true }
+        delete settings.modelCatalog
+        return { settings, result: null, write: true }
+    })
+}
+
 function stableStringify(value: unknown): string {
     return JSON.stringify(value, (_key, inner) => {
         if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
@@ -66,6 +87,8 @@ function sameBody(a: ModelCatalog | null, b: ModelCatalog | null): boolean {
 export interface ModelCatalogMutation<T> {
     catalog: ModelCatalog | null
     result: T
+    /** The owner asked for this read on the page: it switches a switched-off catalog back on. */
+    switchedOnByOwner?: boolean
 }
 
 /**
@@ -84,11 +107,17 @@ export async function updateModelCatalog<T>(
     return await updateSettings<Outcome>(getSettingsFile(dataDir), (currentSettings) => {
         const current = readModelCatalogFromSettings(currentSettings)
         const mutation = mutate(current)
+        // Switched off by the owner: nothing but the owner's own read (from the page) may bring the catalog back.
+        if (mutation && currentSettings.modelCatalogDisabled === true && mutation.switchedOnByOwner !== true) {
+            return { settings: currentSettings, result: { catalog: current, result: mutation.result, changed: false }, write: false }
+        }
         if (!mutation) {
             return { settings: currentSettings, result: { catalog: current, result: null, changed: false }, write: false }
         }
         const same = sameBody(current, mutation.catalog)
         const settings: Settings = { ...currentSettings }
+        const switchedOn = mutation.switchedOnByOwner === true && currentSettings.modelCatalogDisabled === true
+        if (switchedOn) delete settings.modelCatalogDisabled
         if (mutation.catalog) {
             settings.modelCatalog = same
                 ? { ...mutation.catalog, revision: current!.revision, updatedAt: current!.updatedAt }
@@ -98,7 +127,7 @@ export async function updateModelCatalog<T>(
         }
         const next = settings.modelCatalog ?? null
         // Reading a machine again and finding everything as before only moves its "read at" stamp: written, revision kept.
-        const needsWrite = !same || stableStringify(current) !== stableStringify(next)
+        const needsWrite = switchedOn || !same || stableStringify(current) !== stableStringify(next)
         return { settings, result: { catalog: next, result: mutation.result, changed: !same }, write: needsWrite }
     })
 }

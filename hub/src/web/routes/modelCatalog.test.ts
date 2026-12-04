@@ -95,7 +95,7 @@ describe('model catalog routes', () => {
         expect((await app.request('/api/model-catalog/sources/src_aaaaaaaa/discover', json({ machineId: 'm1' }))).status).toBe(200)
         expect(seen[4]).toEqual(['discover', ['src_aaaaaaaa', 'm1']])
         expect((await app.request('/api/model-catalog/machines/m1/collect', { method: 'POST' })).status).toBe(200)
-        expect(seen[5]).toEqual(['collectMachine', ['m1']])
+        expect(seen[5]).toEqual(['collectMachine', ['m1', { byOwner: true }]])
         expect((await app.request('/api/model-catalog/machines/m1/probe', { method: 'POST' })).status).toBe(200)
         expect(seen[6]).toEqual(['probeMachine', ['m1', true]])
         expect((await app.request('/api/model-catalog', { method: 'DELETE' })).status).toBe(200)

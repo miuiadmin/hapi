@@ -6,9 +6,11 @@ import type { CollectModelSetupResponse, ModelCatalog } from '@hapi/protocol/mod
 import { __resetSettingsReadCacheForTests, getSettingsFile } from './settings'
 import {
     claudeModelsInUse,
+    disableModelCatalog,
     mergeCollectedSetup,
     mergeProbedModels,
     readModelCatalog,
+    readModelCatalogDisabled,
     updateModelCatalog,
 } from './modelCatalog'
 
@@ -201,5 +203,46 @@ describe('model catalog store', () => {
         expect(removed.catalog).toBeNull()
         expect(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')).modelCatalog).toBeUndefined()
         expect(await readModelCatalog(dir)).toBeNull()
+    })
+
+    it('stays switched off in the settings file: automatic writes are refused, only the owner\'s read switches it back on', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-model-catalog-off-'))
+        dirs.push(dir)
+        await updateModelCatalog(dir, (current) => ({ catalog: mergeCollectedSetup(current, 'm1', 'One', { claude: claudeReport() }, 1000), result: null }), () => 1000)
+        expect(await readModelCatalog(dir)).not.toBeNull()
+        expect(await readModelCatalogDisabled(dir)).toBe(false)
+
+        // Off: the catalog is gone, and the file remembers why.
+        await disableModelCatalog(dir)
+        expect(await readModelCatalog(dir)).toBeNull()
+        expect(await readModelCatalogDisabled(dir)).toBe(true)
+        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogDisabled'])
+        expect(statSync(getSettingsFile(dir)).mode & 0o777).toBe(0o600)
+
+        // While off, no automatic write brings a catalog back, and nothing is written.
+        const before = readFileSync(getSettingsFile(dir), 'utf8')
+        const automatic = await updateModelCatalog(dir, (current) => ({ catalog: mergeCollectedSetup(current, 'm1', 'One', { claude: claudeReport() }, 2000), result: null }), () => 2000)
+        expect(automatic.catalog).toBeNull()
+        expect(automatic.changed).toBe(false)
+        expect(readFileSync(getSettingsFile(dir), 'utf8')).toBe(before)
+
+        // A fresh read (as after a restart of the hub) still says off.
+        __resetSettingsReadCacheForTests()
+        expect(await readModelCatalogDisabled(dir)).toBe(true)
+
+        // The owner's read from the page switches it back on: catalog there, flag gone.
+        const byOwner = await updateModelCatalog(dir, (current) => ({ catalog: mergeCollectedSetup(current, 'm1', 'One', { claude: claudeReport() }, 3000), result: null, switchedOnByOwner: true }), () => 3000)
+        expect(byOwner.changed).toBe(true)
+        expect(byOwner.catalog?.revision).toBe(1)
+        expect(await readModelCatalogDisabled(dir)).toBe(false)
+        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalog'])
+
+        // Switching off what is already off writes nothing and stays consistent.
+        const offAgain = readFileSync(getSettingsFile(dir), 'utf8')
+        await disableModelCatalog(dir)
+        await disableModelCatalog(dir)
+        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogDisabled'])
+        expect(await readModelCatalog(dir)).toBeNull()
+        expect(offAgain).toContain('modelCatalog')
     })
 })

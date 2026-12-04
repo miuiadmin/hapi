@@ -336,6 +336,12 @@ export const ModelCatalogMachineStatusSchema = z.object({
 export type ModelCatalogMachineStatus = z.infer<typeof ModelCatalogMachineStatusSchema>
 
 export const ModelCatalogStatusResponseSchema = z.object({
+    /**
+     * The owner switched the catalog off. It then stays off: a runner that
+     * restarts does not bring it back, and machines answer the model lists
+     * themselves again. Only reading a machine from the page switches it on.
+     */
+    disabled: z.boolean(),
     /** Absent until the first machine that can be read has been read. */
     catalog: z.object({
         revision: z.number().int(),

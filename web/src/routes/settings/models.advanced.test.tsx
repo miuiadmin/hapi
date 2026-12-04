@@ -14,11 +14,12 @@ const updateAgentModelConfig = vi.fn()
 const previewAgentModelConfig = vi.fn()
 const reapplyAgentModelConfig = vi.fn()
 const inspectAgentModelConfig = vi.fn()
+const getModelCatalog = vi.fn()
 const navigateMock = vi.fn()
 
 vi.mock('@/lib/app-context', () => ({
     useAppContext: () => ({
-        api: { getAgentModelConfig, updateAgentModelConfig, previewAgentModelConfig, reapplyAgentModelConfig, inspectAgentModelConfig },
+        api: { getAgentModelConfig, updateAgentModelConfig, previewAgentModelConfig, reapplyAgentModelConfig, inspectAgentModelConfig, getModelCatalog },
     }),
 }))
 
@@ -134,6 +135,7 @@ const lastOverrides = () => (previewAgentModelConfig.mock.calls[previewAgentMode
 
 describe('SettingsModelsAdvancedPage', () => {
     beforeEach(() => {
+        getModelCatalog.mockResolvedValue({ disabled: false, catalog: null, machines: [] })
         vi.clearAllMocks()
         getAgentModelConfig.mockResolvedValue(STATUS)
         previewAgentModelConfig.mockResolvedValue(PREVIEW)
@@ -141,6 +143,22 @@ describe('SettingsModelsAdvancedPage', () => {
     })
 
     afterEach(cleanup)
+
+    it('says when the model list is in charge, and that saving here still writes the machines\' own files', async () => {
+        getModelCatalog.mockResolvedValue({ disabled: false, catalog: { revision: 1, updatedAt: 1, sources: [], models: [] }, machines: [] })
+        renderPage()
+
+        const notice = await screen.findByText(/The model list on the Model settings page is in charge/)
+        expect(notice).toHaveTextContent('Saving here still writes each machine\'s own configuration files')
+        expect(notice).toHaveTextContent('"Read again"')
+    })
+
+    it('says nothing about the model list while there is none', async () => {
+        renderPage()
+
+        expect(await screen.findByText('Revision v1')).toBeInTheDocument()
+        expect(screen.queryByText(/model list on the Model settings page/)).toBeNull()
+    })
 
     it('still renders the former page at the advanced route, with the way back to the simple one', async () => {
         renderPage()

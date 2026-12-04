@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useModelCatalog } from '@/hooks/queries/useModelCatalog'
 import { useNavigate } from '@tanstack/react-router'
 import type {
     AgentModelConfigFlavor,
@@ -73,6 +74,10 @@ export default function SettingsModelsAdvancedPage() {
         // Sync state lives in hub memory and changes with each runner heartbeat.
         refetchInterval: 5_000,
     })
+    // Whether the model list is in charge (it only reads the hub's answer; nothing here changes it).
+    const canReadCatalog = typeof api?.getModelCatalog === 'function'
+    const catalog = useModelCatalog(canReadCatalog ? api : null, { refetchInterval: 10_000 })
+    const catalogInCharge = Boolean(catalog.data?.catalog)
 
     // The forms follow the saved revision: a newer one replaces the fields,
     // while edits made against the revision already loaded are kept.
@@ -261,6 +266,11 @@ export default function SettingsModelsAdvancedPage() {
                     <span className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.advanced.back')}</span>
                 </button>
             </SettingsSection>
+            {catalogInCharge ? (
+                <SettingsSection>
+                    <div role="status" className="px-3 py-3 text-sm leading-snug text-[var(--app-fg)]">{t('settings.models.advanced.catalogInCharge')}</div>
+                </SettingsSection>
+            ) : null}
             {query.isLoading || query.error ? (
                 <SettingsSection>
                     {query.isLoading ? (

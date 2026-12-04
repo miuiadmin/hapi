@@ -112,6 +112,7 @@ const WORK_MAC: ModelCatalogMachineStatus = {
 
 function status(overrides: Partial<ModelCatalogStatusResponse> = {}): ModelCatalogStatusResponse {
     return {
+        disabled: false,
         catalog: { revision: 3, updatedAt: 1000, sources: [HOME, WORK], models: MODELS },
         machines: [HOME_MAC, WORK_MAC],
         ...overrides,
@@ -159,13 +160,31 @@ describe('SettingsModelsPage (the tick list)', () => {
         discoverModelCatalogSource.mockResolvedValue(status())
         recollectModelCatalogMachine.mockResolvedValue(status())
         probeModelCatalogMachine.mockResolvedValue(status())
-        deleteModelCatalog.mockResolvedValue({ catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        deleteModelCatalog.mockResolvedValue({ disabled: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
     })
 
     afterEach(cleanup)
 
+    it('says the list is turned off and stays off, and no longer promises that machines are read by themselves', async () => {
+        getModelCatalog.mockResolvedValue({
+            disabled: true,
+            catalog: null,
+            machines: [
+                { ...HOME_MAC, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
+            ],
+        })
+        renderPage()
+
+        expect(await screen.findByText('The model list is turned off')).toBeInTheDocument()
+        expect(screen.getByText(/It stays off/)).toHaveTextContent('"Read again"')
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+        // Reading a machine again is the way back on.
+        expect(within(machineRow('Home Mac')).getByRole('button', { name: 'Read again' })).toBeEnabled()
+    })
+
     it('says the machines are read by themselves while nothing has come from them yet', async () => {
         getModelCatalog.mockResolvedValue({
+            disabled: false,
             catalog: null,
             machines: [
                 { ...HOME_MAC, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
@@ -476,9 +495,12 @@ describe('SettingsModelsPage (the tick list)', () => {
         const dialog = await screen.findByRole('dialog', { name: 'Turn off the shared model list?' })
         expect(deleteModelCatalog).not.toHaveBeenCalled()
 
+        // The confirmation says it stays off.
+        expect(dialog).toHaveTextContent('It stays off')
         fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }))
         await waitFor(() => expect(deleteModelCatalog).toHaveBeenCalledTimes(1))
-        expect(await screen.findByText('Nothing has been read from your machines yet')).toBeInTheDocument()
+        expect(await screen.findByText('The model list is turned off')).toBeInTheDocument()
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
         expect(screen.queryByRole('region', { name: 'Home gateway' })).toBeNull()
     })
 
