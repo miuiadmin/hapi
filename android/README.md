@@ -1430,7 +1430,8 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   red-50 with red-600 words in a light theme, red-900 at a fifth with red-400
   in a dark one, when it cannot be used; a tenth of amber and the hint
   colour when the session will have to create it. The autocomplete's rows
-  float under the field as a view menu, as wide as it.
+  float under the field as a view menu, as wide as it. The field types a path
+  as it is: no capitals of the keyboard's own, nothing corrected.
 - **The session type.** The radio is the page's, as Chrome draws it: 13dp, a
   1dp ring — the accent when chosen, a mid grey (`#767676`, `#858585` in a
   dark theme) when not — round a 7.8dp dot of the accent, on Chrome's dark
@@ -1441,17 +1442,22 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   they are, the name no narrower than its longest unbreakable piece — so in
   Chinese the three-character name breaks over two lines beside a description
   of two, and in English the name keeps one line while its description takes
-  two. Once Worktree is chosen, the name's field (`px-2 py-1`: 30dp) takes
-  the description's place, with the app's own check of the name under it.
+  two. A touch anywhere on the row picks Worktree, as one anywhere on
+  Simple's row picks Simple. Once it is chosen, the name's field (`px-2
+  py-1`: 30dp) takes the description's place, with the app's own check of the
+  name under it.
 - **The agents.** One radio per installed agent — a 16dp icon, the name at
-  14/20 — 12dp apart on a line and 8dp between lines, every item of a line as
-  tall as the tallest of it. **More Agents** (a 26dp outlined word with a
+  14/20 — 12dp apart on a line and 8dp between lines, each centred in its
+  line as the web's stretched items have their content; the lines are made as
+  CSS `flex-wrap` makes them (`AgentLines`: an item is never squeezed into
+  the rest of a line, as Compose's `FlowRow` squeezes it). **More Agents** (a 26dp outlined word with a
   14dp chevron that turns over when open) shows the rest at 70% with why:
   `(Not installed or not on PATH)`, or `(Invalid runner configuration)` when
   that was the hub's reason; a flavor the hub did not speak of counts as not
   installed. Under them one line at most: still checking (the hint colour),
   the check failed (red, with an underlined **Retry**), or none installed
-  (red, with nothing to press).
+  (red, with nothing to press) — and nothing at all before a machine is
+  chosen, since nothing is asked then.
 - **The rest.** The model, the effort, the permission mode, the collaboration
   mode, the fast mode and the agent mode are select rows — the effort,
   collaboration and fast ones `(optional)`; the app's two effort lists (launch

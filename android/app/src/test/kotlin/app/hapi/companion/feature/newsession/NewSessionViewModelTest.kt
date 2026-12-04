@@ -53,6 +53,7 @@ import app.hapi.protocol.wire.SpawnResponse
 import app.hapi.protocol.wire.SpawnSessionRequest
 import app.hapi.protocol.wire.SyncEvent
 import kotlin.coroutines.Continuation
+import kotlinx.coroutines.CompletableDeferred
 import kotlin.coroutines.suspendCoroutine
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -119,6 +120,9 @@ private class FakeGateway : NewSessionGateway {
         AgentFlavor.CREATABLE.map { AgentAvailabilityEntry(agent = it.id, available = true) },
     )
     var availabilityThrows: Exception? = null
+    /** When set, the check waits for it: the state while the answer is on its way.
+     */
+    var availabilityWait: CompletableDeferred<Unit>? = null
     var outsideWorkspaceRoots: Set<String> = emptySet()
     var listDirectoryHandler: (suspend (String, Boolean) -> MachineListDirectoryResponse)? = null
 
@@ -148,6 +152,7 @@ private class FakeGateway : NewSessionGateway {
 
     override suspend fun agentAvailability(machineId: String): AgentAvailabilityResponse {
         availabilityCalls.add(machineId)
+        availabilityWait?.await()
         availabilityThrows?.let { throw it }
         return availabilityResult
     }
@@ -2723,14 +2728,37 @@ class NewSessionViewModelTest {
         assertTrue(gateway.spawnCalls.isEmpty())
     }
 
+    /** ★ Before a machine is chosen nothing is asked (web `useAgentAvailability` is off without one): the page says nothing of a check. */
+    @Test
+    fun `nothing is checked before a machine is chosen`() = runTest {
+        val gateway = FakeGateway().apply { availabilityThrows = ApiError(status = 500, code = "boom", body = null) }
+        val vm = buildViewModel(gateway, FakeMachineStore(emptyList()), FakePrefs())
+        advanceUntilIdle()
+
+        assertTrue(gateway.availabilityCalls.isEmpty())
+        assertFalse(vm.uiState.value.agentAvailabilityLoading, "the first signed build said the agents were being checked, for good")
+        assertNull(vm.uiState.value.agentAvailabilityError)
+        assertTrue(vm.uiState.value.unavailableAgents.isEmpty())
+        assertFalse(vm.uiState.value.noAgentsAvailable)
+    }
+
     /** While the check runs, and after it failed, no agent is listed as lacking: the web's `agentOptions` is empty then. */
     @Test
     fun `a running or failed check lists no agents`() = runTest {
-        val gateway = FakeGateway().apply { availabilityThrows = ApiError(status = 500, code = "boom", body = null) }
+        val answer = CompletableDeferred<Unit>()
+        val gateway = FakeGateway().apply {
+            availabilityThrows = ApiError(status = 500, code = "boom", body = null)
+            availabilityWait = answer
+        }
         val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        // The machine is chosen and the check is on its way.
         assertTrue(vm.uiState.value.agentAvailabilityLoading)
         assertTrue(vm.uiState.value.unavailableAgents.isEmpty())
         assertFalse(vm.uiState.value.noAgentsAvailable)
+
+        answer.complete(Unit)
+        advanceUntilIdle()
 
         advanceUntilIdle()
         assertNotNull(vm.uiState.value.agentAvailabilityError)

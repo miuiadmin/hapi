@@ -62,7 +62,9 @@ enum class HapiTextFieldSize { Field, Compact, Roomy }
  * focus:ring-[var(--app-button)] focus:border-transparent`); the create form's
  * fields ([focusRing] with [ringKeepsBorder]) keep their hairline inside a 2px
  * ring in the link color (`focus:ring-2 focus:ring-[var(--app-link)]`). The
- * corners are the web's 8px unless the page's own are other ([cornerRadius]).
+ * corners are the web's 8px unless the page's own are other ([cornerRadius]);
+ * [keyboardOptions] is the page's own too (a path is typed as it is: the create
+ * form's fields turn the keyboard's capitals and corrections off).
  */
 @Composable
 fun HapiTextField(
@@ -81,6 +83,7 @@ fun HapiTextField(
     focusRing: Boolean = false,
     ringKeepsBorder: Boolean = false,
     cornerRadius: Dp = 8.dp,
+    keyboardOptions: KeyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
 ) {
     val tokens = MaterialTheme.hapiTokens
     var focused by remember { mutableStateOf(false) }
@@ -139,7 +142,7 @@ fun HapiTextField(
             singleLine = true,
             textStyle = textStyle.copy(color = tokens.fg),
             cursorBrush = SolidColor(tokens.link),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardOptions = keyboardOptions,
             keyboardActions = KeyboardActions(onDone = { onDone() }),
             modifier = Modifier
                 .fillMaxWidth()

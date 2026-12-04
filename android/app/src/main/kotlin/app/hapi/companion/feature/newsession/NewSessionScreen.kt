@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -45,6 +46,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -59,10 +62,13 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Constraints
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.PageSpinner
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserSheet
@@ -683,6 +689,7 @@ private fun MachineRow(state: NewSessionUiState, onMachineSelected: (String) -> 
 }
 
 /** The directory (`DirectorySection`): the input with Browse at its end, the recent paths as chips, and what became of the path. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DirectoryRow(
     state: NewSessionUiState,
@@ -713,6 +720,7 @@ private fun DirectoryRow(
                     focusRing = true,
                     ringKeepsBorder = true,
                     cornerRadius = 6.dp,
+                    keyboardOptions = FORM_TEXT,
                 )
                 // The page's autocomplete: a floating panel under the field, its rows `px-3 py-2 text-sm` medium.
                 if (state.suggestions.isNotEmpty()) {
@@ -848,19 +856,19 @@ private fun SessionTypeRow(
             Text(stringResource(R.string.new_session_type_simple), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
             Text(stringResource(R.string.new_session_type_simple_desc), style = MaterialTheme.typography.bodySmall, color = tokens.hint)
         }
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 34.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
-                Modifier
-                    .selectable(selected = worktree, enabled = enabled, role = Role.RadioButton, onClick = { onSessionTypeChange(SESSION_TYPE_WORKTREE) })
-                    .semantics(mergeDescendants = true) {},
+        if (worktree) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 34.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                WebRadio(selected = worktree)
-            }
-            if (worktree) {
+                Box(
+                    Modifier
+                        .selectable(selected = true, enabled = enabled, role = Role.RadioButton, onClick = {})
+                        .semantics(mergeDescendants = true) {},
+                ) {
+                    WebRadio(selected = true)
+                }
                 // `w-full rounded-md border px-2 py-1 text-sm`: 30px, its focus a 2px ring round the hairline.
                 Column(Modifier.weight(1f)) {
                     HapiTextField(
@@ -877,13 +885,26 @@ private fun SessionTypeRow(
                         focusRing = true,
                         ringKeepsBorder = true,
                         cornerRadius = 6.dp,
+                        keyboardOptions = FORM_TEXT,
                     )
                     // The app's own check of the name (the runner slugs it): said under the field.
                     state.worktreeNameError?.let { error ->
                         Text(error, style = MaterialTheme.typography.bodySmall, color = HapiPalette.red600, modifier = Modifier.padding(top = 4.dp))
                     }
                 }
-            } else {
+            }
+        } else {
+            // The name stands for the row: a touch anywhere on it picks Worktree, as one anywhere on Simple's row picks Simple.
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 34.dp)
+                    .selectable(selected = false, enabled = enabled, role = Role.RadioButton, onClick = { onSessionTypeChange(SESSION_TYPE_WORKTREE) })
+                    .semantics(mergeDescendants = true) {},
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                WebRadio(selected = false)
                 // The name and its description on one line, each vertically centred (`ml-2` between them). They are
                 // two flex items that give way in proportion to how long they are (`flex-shrink: 1`): measured as
                 // they would each be on one line, the line is shared in that proportion — so in Chinese the
@@ -929,23 +950,21 @@ private fun SessionTypeRow(
     }
 }
 
+/** A path or a branch name is typed as it is: no capitals of the keyboard's own, nothing "corrected" (the web's input has neither). */
+private val FORM_TEXT = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, imeAction = ImeAction.Done)
+
 /**
  * The agents (`AgentSelector`): one radio per installed agent — its icon and
  * its name — 12px apart on a line and 8 between lines; the ones the machine
  * does not have stay behind **More Agents** and, shown, are at 70% with why.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AgentRow(state: NewSessionUiState, onAgentSelected: (String) -> Unit) {
     var showUnavailable by rememberSaveable { mutableStateOf(false) }
     val enabled = !state.formLocked
     FormRow(modifier = Modifier.testTag("new-session-agent")) {
         FieldLabel(stringResource(R.string.new_session_agent))
-        FlowRow(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        AgentLines {
             state.agents.forEach { agent ->
                 AgentOption(
                     value = agent.value,
@@ -954,7 +973,6 @@ private fun AgentRow(state: NewSessionUiState, onAgentSelected: (String) -> Unit
                     selected = state.form.agent == agent.value,
                     enabled = enabled,
                     onClick = { onAgentSelected(agent.value) },
-                    modifier = Modifier.fillMaxRowHeight(),
                 )
             }
             val others = state.unavailableAgents
@@ -976,10 +994,59 @@ private fun AgentRow(state: NewSessionUiState, onAgentSelected: (String) -> Unit
                         selected = false,
                         enabled = false,
                         onClick = {},
-                        modifier = Modifier.fillMaxRowHeight(),
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * The agents' lines, as CSS `flex-wrap` lays them out: every item at the
+ * width it asks for on a line of its own — it is not squeezed into what is
+ * left of a line, as Compose's `FlowRow` squeezes it — a new line when the
+ * next one does not fit, 12px between the items of a line and 8 between the
+ * lines; and every item of a line is centred in it, as the web's stretched
+ * one (`align-items: stretch`) has its content.
+ */
+@Composable
+private fun AgentLines(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val across = 12.dp.roundToPx()
+        val down = 8.dp.roundToPx()
+        val width = constraints.maxWidth
+        val asked = measurables.map { it.measure(Constraints(maxWidth = width)) }
+        val lines = mutableListOf<MutableList<Int>>()
+        var line = mutableListOf<Int>()
+        var used = 0
+        for (index in asked.indices) {
+            val itemWidth = asked[index].width
+            if (line.isNotEmpty() && used + across + itemWidth > width) {
+                lines += line
+                line = mutableListOf()
+                used = 0
+            }
+            line += index
+            used += (if (line.size > 1) across else 0) + itemWidth
+        }
+        lines += line
+        // Where every item goes: at its line's start, and centred in the line (each item is measured once, as
+        // Compose's layout has it — it is put where a stretched one would have its content).
+        val places = ArrayList<Triple<Placeable, Int, Int>>(asked.size)
+        var top = 0
+        for (item in lines) {
+            // Nothing to lay out (the check still running, or failed): an empty line is no line.
+            val height = item.maxOfOrNull { asked[it].height } ?: continue
+            var start = 0
+            for (index in item) {
+                val placeable = asked[index]
+                places += Triple(placeable, start, top + (height - placeable.height) / 2)
+                start += placeable.width + across
+            }
+            top += height + down
+        }
+        layout(width, (top - down).coerceAtLeast(0)) {
+            places.forEach { (placeable, x, y) -> placeable.placeRelative(x, y) }
         }
     }
 }
@@ -993,12 +1060,10 @@ private fun AgentOption(
     selected: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val tokens = MaterialTheme.hapiTokens
     Row(
-        // `modifier` carries the FlowRow's `fillMaxRowHeight()`: every item of a line is as tall as the tallest of it (`align-items: stretch`).
-        modifier
+        Modifier
             .alpha(if (reason == null) 1f else 0.7f)
             .selectable(selected = selected, enabled = enabled && reason == null, role = Role.RadioButton, onClick = onClick)
             .semantics(mergeDescendants = true) {},

@@ -12,6 +12,7 @@ import app.hapi.companion.feature.newsession.NewSessionLogic.usesNativePermissio
 import app.hapi.companion.feature.newsession.NewSessionLogic.usesSharedPermissionModeState
 import app.hapi.companion.feature.newsession.NewSessionLogic.worktreeNameError
 import app.hapi.data.api.ApiError
+import app.hapi.companion.feature.sessions.apiErrorMessage
 import app.hapi.data.store.MachineListStore
 import app.hapi.protocol.catalog.AgentFlavor
 import app.hapi.protocol.catalog.CodexCollaborationMode
@@ -1208,7 +1209,8 @@ class NewSessionViewModel(
                     throw cancellation
                 } catch (error: Exception) {
                     if (directoryRequestVersion == requestVersion && form.value.machineId == machineId) {
-                        directoryLookupError.value = error.message ?: strings.directoryLookupFailed
+                        // What the hub said of it, in the hub's own words — not the envelope the client wraps an answer in.
+                        directoryLookupError.value = apiErrorMessage(error, strings.directoryLookupFailed)
                     }
                     null
                 } else {
@@ -2283,7 +2285,8 @@ class NewSessionViewModel(
             recentPaths = currentForm.machineId?.let { stored.recentPaths[it] }.orEmpty(),
             directoryStatus = directoryStatus,
             agents = availableAgentIds.map { OptionItem(it, Flavors.label(it)) },
-            agentAvailabilityLoading = availability is AgentAvailabilityUi.Loading,
+            // Web `useAgentAvailability`: nothing is asked — and so nothing is "being checked" — before a machine is chosen.
+            agentAvailabilityLoading = availability is AgentAvailabilityUi.Loading && currentForm.machineId != null,
             agentAvailabilityError = availabilityError,
             unavailableAgents = unavailableAgents,
             noAgentsAvailable = checked && availableAgentIds.isEmpty(),

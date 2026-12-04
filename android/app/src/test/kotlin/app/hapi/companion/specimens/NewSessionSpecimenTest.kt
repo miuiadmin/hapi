@@ -3,6 +3,9 @@ package app.hapi.companion.specimens
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.test.assertIsDisplayed
@@ -28,6 +31,7 @@ import app.hapi.companion.feature.newsession.NewSessionPage
 import app.hapi.companion.feature.newsession.NewSessionUiState
 import app.hapi.companion.feature.newsession.OptionItem
 import app.hapi.companion.feature.newsession.PermissionUi
+import app.hapi.companion.feature.newsession.SESSION_TYPE_SIMPLE
 import app.hapi.companion.feature.newsession.SESSION_TYPE_WORKTREE
 import app.hapi.companion.feature.newsession.UnavailableAgentUi
 import app.hapi.companion.ui.theme.HapiTheme
@@ -35,6 +39,7 @@ import app.hapi.protocol.catalog.PermissionModes
 import com.github.takahirom.roborazzi.captureRoboImage
 import kotlin.math.abs
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -347,6 +352,7 @@ class NewSessionSpecimenTest {
     /** Still checking: one line in the hint colour, in a row of 8 + 16 + 8 and its hairline. */
     @Test
     fun theAgentsAreStillBeingChecked() {
+        // ★ With no agent to list the lines' layout has nothing to lay out: the first fix of this batch crashed here.
         show(SpecimenTheme.Light, checkingState().copy(agentAvailabilityLoading = true), animate = true)
         compose.onNodeWithText("正在检查已安装的 Agent…").assertIsDisplayed()
         assertClose(33.dp, box(tag("new-session-agent-note")).height(), "8 + 16 + 8 and the hairline")
@@ -389,6 +395,86 @@ class NewSessionSpecimenTest {
     fun loadingMachinesIsSaidInTheSelect() {
         show(SpecimenTheme.Light, mainState().copy(machines = emptyList(), form = NewSessionForm(), machinesLoading = true), animate = true)
         compose.onNodeWithText("加载机器…").assertIsDisplayed()
+    }
+
+    /**
+     * ★ What the first signed build got wrong (seen on the emulator, 2026-12-04 10:08): Compose's `FlowRow` squeezes
+     * an item into what is left of a line — a name broke over lines, a reason was cut to a narrow column — and a
+     * line came out 150px tall. The lines are made as CSS `flex-wrap` makes them: every item at the width it asks
+     * for, a new line when the next does not fit; a line is as tall as its tallest item and 8 is between lines.
+     */
+    @Test
+    fun moreAgentsLaysItsLinesOutWithoutGaps() {
+        show(SpecimenTheme.Light, mainState(), animate = true)
+        compose.onNodeWithTag("new-session-more-agents").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("收起其他 Agent").assertIsDisplayed()
+        val names = listOf("Antigravity", "Berry Agent", "DeepSeek Harness", "Copilot", "Grok Build", "Hermes", "Kimi", "OpenCode", "Pi", "ZCode")
+        // Every name is whole on its line: as wide as it is with its radio, its icon and why, at the least.
+        for (name in names) {
+            assertTrue(box(text(name)).height() <= 20.8.dp, "$name keeps to one line: ${box(text(name)).height()}")
+        }
+        // One under another, each a line's height and 8 under the one before it: no blank band between them.
+        val tops = names.map { box(text(it)).top.value }
+        val steps = tops.zipWithNext { a, b -> b - a }
+        assertTrue(steps.all { it in 20f..34f }, "the names follow 28 apart (20px lines, 8 between): $steps")
+        val grok = box(text("(Runner 配置无效)"))
+        assertTrue(grok.width() >= 80.dp && grok.height() <= 16.8.dp, "the reason is whole too: ${grok.width()} x ${grok.height()}")
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-more-agents-light.png")
+    }
+
+    /**
+     * ★ What the first signed build got wrong too: only the 13px radio picked Worktree — a touch on its name did
+     * nothing. The name stands for the row: a touch anywhere on it picks Worktree, as one anywhere on Simple's row
+     * picks Simple, and the name's field takes the description's place.
+     */
+    @Test
+    fun worktreeIsPickedByATouchOnItsName() {
+        var state by mutableStateOf(mainState())
+        compose.mainClock.autoAdvance = true
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                view = androidx.compose.ui.platform.LocalView.current
+                Box(Modifier.size(412.dp, 915.dp)) {
+                    NewSessionPage(title = stringResource(R.string.new_session_title), onBack = {}) {
+                        NewSessionContent(
+                            state = state,
+                            onMachineSelected = {},
+                            onDirectoryChange = {},
+                            onSuggestionPicked = {},
+                            onRecentPathPicked = {},
+                            onSessionTypeChange = { state = state.copy(form = state.form.copy(sessionType = it)) },
+                            onWorktreeNameChange = { state = state.copy(form = state.form.copy(worktreeName = it)) },
+                            onAgentSelected = {},
+                            onModelSelected = {},
+                            onEffortSelected = {},
+                            onReasoningEffortSelected = {},
+                            onPermissionModeSelected = {},
+                            onYoloToggle = {},
+                            onCollaborationModeSelected = {},
+                            onCopilotAgentModeSelected = {},
+                            onServiceTierSelected = {},
+                            onCreate = {},
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("工作树", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        assertEquals(SESSION_TYPE_WORKTREE, state.form.sessionType)
+        // In this state the directory row has no status box: the type row starts at 281.
+        assertBox(box(tag("new-session-worktree-name")), left = 33f, top = 357f, width = 369f, height = 30f, "the name's field where the description was")
+        compose.onNodeWithTag("new-session-worktree-name-input").performTextInput("feature-y")
+        compose.waitForIdle()
+        assertEquals("feature-y", state.form.worktreeName)
+        assertEquals(0, compose.onAllNodesWithText("在仓库旁创建新工作树（Cursor 使用原生 ~/.cursor/worktrees）", useUnmergedTree = true).fetchSemanticsNodes().size, "the description gave way")
+        compose.onNodeWithText("简单", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        assertEquals(SESSION_TYPE_SIMPLE, state.form.sessionType)
+        assertEquals(0, compose.onAllNodesWithTag("new-session-worktree-name", useUnmergedTree = true).fetchSemanticsNodes().size)
+        compose.onNodeWithText("工作树", useUnmergedTree = true).assertIsDisplayed()
     }
 
     // ----------------------------------------------------------------- pages --
