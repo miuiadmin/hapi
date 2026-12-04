@@ -8,6 +8,7 @@ import { withCatalogDshOverlayEnv } from './dshEnv'
 import {
     HAPI_MODEL_LAUNCH_ENV,
     applyCatalogRouteKeysToEnv,
+    buildCatalogDshOverlayYaml,
     catalogDshOverlayPath,
     filterClaudeLaunchEnv,
     readSessionLaunchFromEnv,
@@ -165,5 +166,58 @@ describe('sessionLaunch', () => {
         // Neither exists: the environment is returned untouched.
         const missingOverlay = withCatalogDshOverlayEnv(env, join(dir, 'nope.yml'))
         expect(missingOverlay).toBe(env)
+    })
+})
+
+describe('catalog DSH overlay: the machine\'s own route', () => {
+    const route = {
+        route: 'hapi-bbbbbbbb',
+        displayName: 'Company',
+        baseUrl: 'https://work.example.com',
+        apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+        apiKey: 'sk-route-key-never-on-disk',
+        models: [{ id: 'b-m1' }],
+    }
+    const own = {
+        config: { baseURL: 'https://home.example.com', maxTokens: 256000, apiKeyEnv: 'DEEPSEEK_API_KEY', models: [{ id: 'old-only' }] },
+        models: [{ id: 'old-only', name: 'Old', contextWindow: 1000000 }, { id: 'newly-ticked' }],
+    }
+
+    it('repeats the own configuration whole with the catalog\'s models in place of the list, before the extra routes', () => {
+        const entries = parseYaml(buildCatalogDshOverlayYaml([route], own)) as Array<{ id: string; config: Record<string, unknown> }>
+        expect(entries.map((entry) => entry.id)).toEqual(['llm-deepseek', 'llm-pi-ai'])
+        expect(entries[0]?.config).toEqual({
+            baseURL: 'https://home.example.com',
+            maxTokens: 256000,
+            apiKeyEnv: 'DEEPSEEK_API_KEY',
+            models: [{ id: 'old-only', name: 'Old', contextWindow: 1000000 }, { id: 'newly-ticked' }],
+        })
+        // The extra routes are unchanged by it.
+        expect(Object.keys((entries[1]?.config.providers as Record<string, unknown>) ?? {})).toEqual(['hapi-bbbbbbbb'])
+    })
+
+    it('without an own route the file holds the extra routes only', () => {
+        const entries = parseYaml(buildCatalogDshOverlayYaml([route])) as Array<{ id: string }>
+        expect(entries.map((entry) => entry.id)).toEqual(['llm-pi-ai'])
+    })
+
+    it('writes it (no key on disk) and rewrites when the hub adds a model', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-session-launch-own-'))
+        try {
+            const path = join(dir, 'catalog-dsh-overlay.yml')
+            const first = await writeCatalogDshOverlay([route], { overlayPath: path, own })
+            expect(first.changed).toBe(true)
+            expect(statSync(path).mode & 0o777).toBe(0o600)
+            expect(readFileSync(path, 'utf8')).not.toContain('sk-route-key-never-on-disk')
+            expect(readFileSync(path, 'utf8')).toContain('newly-ticked')
+
+            const again = await writeCatalogDshOverlay([route], { overlayPath: path, own })
+            expect(again.changed).toBe(false)
+            const grown = await writeCatalogDshOverlay([route], { overlayPath: path, own: { ...own, models: [...own.models, { id: 'later' }] } })
+            expect(grown.changed).toBe(true)
+            expect(readFileSync(path, 'utf8')).toContain('id: later')
+        } finally {
+            rmSync(dir, { recursive: true, force: true })
+        }
     })
 })

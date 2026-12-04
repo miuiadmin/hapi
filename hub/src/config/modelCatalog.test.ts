@@ -77,8 +77,20 @@ describe('model catalog store', () => {
         expect(catalog.machines['m-home']).toMatchObject({
             name: '家里',
             claude: { status: 'managed', ownSourceId: source.id },
-            dsh: { status: 'managed', ownSourceId: source.id, defaultModelId: 'glm-5.3' },
+            dsh: { status: 'managed', ownSourceId: source.id, defaultModelId: 'glm-5.3', ownModels: dshReport().models },
         })
+        // Nothing was said about the machine's own route configuration: nothing is kept.
+        expect(catalog.machines['m-home']?.dsh?.ownLlmConfig).toBeUndefined()
+    })
+
+    it('keeps what the machine told dsh about its own route, to repeat it when models are added there', () => {
+        const ownLlmConfig = { baseURL: HOME, maxTokens: 256000 }
+        const catalog = mergeCollectedSetup(null, 'm1', 'One', { dsh: dshReport({ ownLlmConfig }) }, 1000)
+        expect(catalog.machines.m1?.dsh?.ownLlmConfig).toEqual(ownLlmConfig)
+        // Only for a route the catalog can hand out.
+        const legacy = mergeCollectedSetup(null, 'm2', 'Two', { dsh: dshReport({ status: 'legacy', apiKey: null, ownLlmConfig }) }, 1000)
+        expect(legacy.machines.m2?.dsh?.ownLlmConfig).toBeUndefined()
+        expect(legacy.machines.m2?.dsh?.ownModels).toBeUndefined()
     })
 
     it('matches gateways by address; a key follows the machine until the owner replaces it on the hub', () => {

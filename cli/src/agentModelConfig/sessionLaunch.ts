@@ -8,6 +8,7 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
 import { logger } from '@/ui/logger'
+import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
 import { DSH_PLUGIN_IDS, serializeDshOverlay } from './dshConfig'
 
 export const HAPI_MODEL_LAUNCH_ENV = 'HAPI_MODEL_LAUNCH'
@@ -54,17 +55,38 @@ export function filterClaudeLaunchEnv(env: Record<string, string>): Record<strin
     return filtered
 }
 
+/** What the hub says the machine's own dsh route lists: its configuration as the machine has it, with every model of the catalog. */
+export type CatalogDshOwn = NonNullable<SessionLaunchPlan['dsh']>['own']
+
 /** Where the model catalog's DSH route overlay lives under the runner state dir. */
 export function catalogDshOverlayPath(baseDir: string = join(configuration.happyHomeDir, 'agent-model-config')): string {
     return join(baseDir, 'catalog-dsh-overlay.yml')
 }
 
+function dshEntryOf(entry: DshModelEntry): Record<string, unknown> {
+    const copy: Record<string, unknown> = { id: entry.id }
+    if (entry.name !== undefined) copy.name = entry.name
+    if (entry.description !== undefined) copy.description = entry.description
+    if (entry.contextWindow !== undefined) copy.contextWindow = entry.contextWindow
+    if (entry.maxTokens !== undefined) copy.maxTokens = entry.maxTokens
+    if (entry.imagePixelBudget !== undefined) copy.imagePixelBudget = entry.imagePixelBudget
+    if (entry.imageMaxBytes !== undefined) copy.imageMaxBytes = entry.imageMaxBytes
+    if (entry.systemPromptUpdate !== undefined) copy.systemPromptUpdate = entry.systemPromptUpdate
+    if (entry.toolUpdate !== undefined) copy.toolUpdate = entry.toolUpdate
+    if (entry.inputModalities && entry.inputModalities.length > 0) {
+        copy.inputModalities = entry.inputModalities
+    }
+    return copy
+}
+
 /**
- * Serialize the catalog's extra DSH routes as one `llm-pi-ai` overlay entry.
- * Only environment variable names (`apiKeyEnv`) appear in the file; secret key
- * values are never written to disk.
+ * Serialize the catalog's DSH overlay: the machine's own route with the
+ * catalog's models (its configuration repeated, since a patch replaces it
+ * whole) and the extra gateways as one `llm-pi-ai` entry. Only environment
+ * variable names (`apiKeyEnv`) appear in the file; secret key values are
+ * never written to disk.
  */
-export function buildCatalogDshOverlayYaml(routes: readonly CatalogDshRoute[]): string {
+export function buildCatalogDshOverlayYaml(routes: readonly CatalogDshRoute[], own?: CatalogDshOwn): string {
     const providers: Record<string, Record<string, unknown>> = {}
     for (const route of routes) {
         providers[route.route] = {
@@ -72,24 +94,19 @@ export function buildCatalogDshOverlayYaml(routes: readonly CatalogDshRoute[]): 
             api: 'anthropic-messages',
             baseURL: route.baseUrl,
             apiKeyEnv: route.apiKeyEnv,
-            models: route.models.map((entry) => {
-                const copy: Record<string, unknown> = { id: entry.id }
-                if (entry.name !== undefined) copy.name = entry.name
-                if (entry.description !== undefined) copy.description = entry.description
-                if (entry.contextWindow !== undefined) copy.contextWindow = entry.contextWindow
-                if (entry.maxTokens !== undefined) copy.maxTokens = entry.maxTokens
-                if (entry.imagePixelBudget !== undefined) copy.imagePixelBudget = entry.imagePixelBudget
-                if (entry.imageMaxBytes !== undefined) copy.imageMaxBytes = entry.imageMaxBytes
-                if (entry.systemPromptUpdate !== undefined) copy.systemPromptUpdate = entry.systemPromptUpdate
-                if (entry.toolUpdate !== undefined) copy.toolUpdate = entry.toolUpdate
-                if (entry.inputModalities && entry.inputModalities.length > 0) {
-                    copy.inputModalities = entry.inputModalities
-                }
-                return copy
-            }),
+            models: route.models.map(dshEntryOf),
         }
     }
-    return serializeDshOverlay([{ id: DSH_PLUGIN_IDS.piAi, config: { providers } }]) + '\n'
+    const entries: Parameters<typeof serializeDshOverlay>[0] = []
+    // Own route first: the machine's overlays are applied before this file, so
+    // this row is the last word on the machine's own route.
+    if (own) {
+        entries.push({ id: DSH_PLUGIN_IDS.llm, config: { ...own.config, models: own.models.map(dshEntryOf) } })
+    }
+    if (routes.length > 0 || !own) {
+        entries.push({ id: DSH_PLUGIN_IDS.piAi, config: { providers } })
+    }
+    return serializeDshOverlay(entries) + '\n'
 }
 
 /** An error that names only the operation and the OS error code, never file contents. */
@@ -104,10 +121,10 @@ function overlayWriteError(what: 'read' | 'write', error: unknown): Error {
  */
 export async function writeCatalogDshOverlay(
     routes: readonly CatalogDshRoute[],
-    options: { overlayPath?: string; baseDir?: string } = {}
+    options: { overlayPath?: string; baseDir?: string; own?: CatalogDshOwn } = {}
 ): Promise<{ path: string; changed: boolean }> {
     const targetPath = options.overlayPath ?? catalogDshOverlayPath(options.baseDir)
-    const nextText = buildCatalogDshOverlayYaml(routes)
+    const nextText = buildCatalogDshOverlayYaml(routes, options.own)
 
     try {
         const existingText = await readFile(targetPath, 'utf8')

@@ -51,7 +51,13 @@ function catalog(): ModelCatalog {
                 name: 'Home',
                 collectedAt: 1,
                 claude: { status: 'managed', ownSourceId: HOME, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'glm-5.3-flash[1m]', ANTHROPIC_DEFAULT_OPUS_MODEL: 'opus' } },
-                dsh: { status: 'managed', ownSourceId: HOME, defaultModelId: 'glm-5.3' },
+                dsh: {
+                    status: 'managed',
+                    ownSourceId: HOME,
+                    defaultModelId: 'glm-5.3',
+                    ownLlmConfig: { baseURL: 'https://home.example.com', maxTokens: 256000, models: [{ id: 'glm-5.3' }] },
+                    ownModels: [{ id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000 }],
+                },
             },
             'm-work': {
                 name: 'Work',
@@ -201,6 +207,25 @@ describe('model catalog plans', () => {
         // The company gateway has no dsh key, and is out of reach from home anyway.
     })
 
+    it('gives the machine\'s own dsh route every model the catalog holds for its gateway, on top of what the machine told dsh about it', () => {
+        const own = plan('m-home', 'dsh', null).launch?.dsh?.own
+        // The machine's own configuration is repeated whole (a patch replaces it); only the model list grows.
+        expect(own?.config).toEqual({ baseURL: 'https://home.example.com', maxTokens: 256000, models: [{ id: 'glm-5.3' }] })
+        // What the machine's own entries said is kept; a model only the gateway listed gets its id and name.
+        expect(own?.models).toEqual([
+            { id: 'glm-5.4' },
+            { id: 'glm-5.3-flash' },
+            { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000 },
+            { id: 'deepseek-v4-pro' },
+        ])
+        // A machine that reported no configuration of its own gets routes only.
+        const c = catalog()
+        c.machines['m-home'] = { ...c.machines['m-home']!, dsh: { ...c.machines['m-home']!.dsh!, ownLlmConfig: undefined } }
+        expect(buildSessionLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: null, reachability }).launch?.dsh?.own).toBeUndefined()
+        // Nothing of its own (a machine without a dsh setup): routes only.
+        expect(plan('m-new', 'dsh', null).launch?.dsh?.own).toBeUndefined()
+    })
+
     it('keeps a dsh pick on a mounted route, and falls back when the route is not mounted on the machine', () => {
         const pick = dshModelValue('hapi-cccccccc', 'deepseek-reasoner')
         const result = plan('m-home', 'dsh', pick)
@@ -241,7 +266,9 @@ describe('model catalog plans', () => {
             ['src_bbbbbbbb:qwen4-max', false, 'network'],
             ['src_bbbbbbbb:glm-5.4', false, 'network'],
         ])
+        // On default: only "Default" is the current row, not also the model it resolves to.
         expect(rows[0]).toMatchObject({ displayName: 'glm-5.4', isCurrent: true })
+        expect(rows[1]?.isCurrent).toBeUndefined()
         expect(rows.every((row) => row.sourceId === undefined || row.sourceName !== undefined)).toBe(true)
         expect(rows[1]?.sourceName).toBe('Home gateway')
         // glm-5.3 and deepseek-v4-pro are dsh's, and deepseek-v4-pro is not ticked: none of them is Claude's to pick.

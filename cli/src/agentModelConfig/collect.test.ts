@@ -239,7 +239,71 @@ describe('collectModelSetup', () => {
                 { id: 'glm-5.4', name: 'GLM-5.4', description: 'main', contextWindow: 1000000, maxTokens: 131072 },
                 { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000, maxTokens: 131072 },
             ],
+            // What dsh composes for the machine's own route, for the hub to repeat when it adds models there.
+            ownLlmConfig: {
+                models: [
+                    { id: 'glm-5.4', name: 'GLM-5.4', description: 'main', contextWindow: 1000000, maxTokens: 131072 },
+                    { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000, maxTokens: 131072 },
+                ],
+                baseURL: DSH_DEFAULT_BASE_URL,
+            },
         })
+    })
+
+    it('reports the own-route configuration dsh runs on today, the older machine overlay included, and never a secret', async () => {
+        const dir = createTempDir()
+        const dump = [
+            '# dump',
+            '- id: llm-deepseek',
+            '  config:',
+            '    baseURL: https://gw.example.com',
+            '    apiKeyEnv: DEEPSEEK_API_KEY',
+            '    maxTokens: 256000',
+            '    models:',
+            '      - id: m1',
+            '- id: acp',
+            '  config:',
+            '    provider: deepseek-official',
+            '    model: m1',
+            '',
+        ].join('\n')
+        const result = await collectModelSetup(
+            { agents: ['dsh'] },
+            { dshHome: dir, runDsh: async () => ({ code: 0, stdout: dump, stderr: '' }), env: { DEEPSEEK_API_KEY: 'sk-env-key' } }
+        )
+        expect(result.dsh?.status).toBe('managed')
+        // A field that names a key variable is a reference and stays; nothing that could hold a key is in the report.
+        expect(result.dsh?.ownLlmConfig).toEqual({
+            baseURL: 'https://gw.example.com',
+            apiKeyEnv: 'DEEPSEEK_API_KEY',
+            maxTokens: 256000,
+            models: [{ id: 'm1' }],
+        })
+        expect(JSON.stringify(result.dsh?.ownLlmConfig)).not.toContain('sk-env-key')
+    })
+
+    it('leaves DSH alone when its own-route configuration holds something the hub could not repeat', async () => {
+        const dir = createTempDir()
+        const dump = [
+            '- id: llm-deepseek',
+            '  config:',
+            '    maxTokens: !!js process.env.X',
+            '    models:',
+            '      - id: m1',
+            '- id: acp',
+            '  config:',
+            '    provider: deepseek-official',
+            '    model: m1',
+            '',
+        ].join('\n')
+        const result = await collectModelSetup(
+            { agents: ['dsh'] },
+            { dshHome: dir, runDsh: async () => ({ code: 0, stdout: dump, stderr: '' }), env: { DEEPSEEK_API_KEY: 'sk-env-key' } }
+        )
+        // dsh itself refuses the expression in the collect pass (it is reported as not repeatable), so the machine stays its own.
+        expect(result.dsh?.status).toBe('legacy')
+        expect(result.dsh?.ownLlmConfig).toBeUndefined()
+        expect(result.dsh?.note).toMatch(/cannot repeat|inline/)
     })
 
     it('reads DSH key from 0600 .credentials.yaml and refuses world-readable .credentials.yaml', async () => {
@@ -425,6 +489,8 @@ describe('collectModelSetup', () => {
             expect(result.dsh).toMatchObject({ status: 'managed', baseUrl: 'https://v3-gw.example.com' })
             expect(result.dsh?.models.map((model) => model.id)).toEqual(['glm-5.4'])
             expect(result.dsh?.defaultModelId).toBe('glm-5.4')
+            // The own-route configuration is what dsh runs on with that overlay: the last thing dsh printed.
+            expect(result.dsh?.ownLlmConfig).toEqual({ baseURL: 'https://v3-gw.example.com', models: [{ id: 'glm-5.4' }] })
         } finally {
             rmSync(overlayPath, { force: true })
         }

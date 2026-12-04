@@ -120,6 +120,10 @@ export const ModelCatalogMachineSchema = z.object({
     dsh: ModelCatalogMachineAgentSchema.extend({
         /** The model a new dsh session on this machine starts with (`null` = dsh's own default). */
         defaultModelId: z.string().max(256).nullable(),
+        /** The machine's own `llm-deepseek` configuration as dsh composes it today, without anything secret: repeated when the catalog adds models to that route, since a patch replaces the whole config. */
+        ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
+        /** The machine's own model entries with everything dsh was told about them. */
+        ownModels: z.array(DshModelEntrySchema).max(512).optional(),
     }).optional(),
 })
 
@@ -163,6 +167,8 @@ export const CollectModelSetupResponseSchema = z.object({
         apiKey: z.string().min(1).max(4096).nullable(),
         defaultModelId: z.string().max(256).nullable(),
         models: z.array(DshModelEntrySchema).max(512),
+        /** The `llm-deepseek` configuration as dsh composes it on this machine, without anything secret. */
+        ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
     }).strict().optional(),
 }).strict()
 
@@ -240,8 +246,17 @@ export const SessionLaunchPlanSchema = z.object({
         sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
         env: z.record(z.string().min(1).max(128), z.string().min(1).max(4096)),
     }).strict().optional(),
-    /** dsh: one extra route per gateway other than the machine's own; its key is put into the process environment under `apiKeyEnv`. */
+    /**
+     * dsh: the machine's own route gets every model the catalog holds for its
+     * gateway (its configuration repeated, since a patch replaces it whole),
+     * and one extra route per other gateway, whose key is put into the
+     * process environment under `apiKeyEnv`.
+     */
     dsh: z.object({
+        own: z.object({
+            config: z.record(z.string(), z.unknown()),
+            models: z.array(DshModelEntrySchema).max(2000),
+        }).strict().optional(),
         routes: z.array(z.object({
             route: z.string().regex(CATALOG_DSH_ROUTE_PATTERN),
             displayName: z.string().trim().min(1).max(64),

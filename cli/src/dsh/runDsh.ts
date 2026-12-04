@@ -52,7 +52,7 @@ export async function runDsh(opts: {
     let initialCatalogRevision: number | undefined
     if (initialLaunch?.dsh) {
         try {
-            const written = await writeCatalogDshOverlay(initialLaunch.dsh.routes)
+            const written = await writeCatalogDshOverlay(initialLaunch.dsh.routes, { own: initialLaunch.dsh.own })
             applyCatalogRouteKeysToEnv(initialLaunch.dsh.routes)
             catalogOverlayPath = written.path
             initialCatalogRevision = initialLaunch.catalogRevision
@@ -147,7 +147,7 @@ export async function runDsh(opts: {
         effortMode: 'ignore',
         onApply: async (config) => {
             if (config.launch?.dsh) {
-                const written = await writeCatalogDshOverlay(config.launch.dsh.routes)
+                const written = await writeCatalogDshOverlay(config.launch.dsh.routes, { own: config.launch.dsh.own })
                 applyCatalogRouteKeysToEnv(config.launch.dsh.routes)
                 launcherRef.current?.updateCatalogLaunch?.({
                     overlayPath: written.path,

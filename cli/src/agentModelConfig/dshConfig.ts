@@ -63,6 +63,15 @@ const SECRET_REFERENCE_PATTERN = /(ENV|VAR|REF|NAME|PATH|FILE)$/i
 export function isSecretValueKey(key: string): boolean {
     return SECRET_KEY_PATTERN.test(key) && !SECRET_REFERENCE_PATTERN.test(key)
 }
+
+/**
+ * A configuration entry that could hold a secret: a secret-looking name with
+ * a string (or missing) value. A number or a flag under such a name is a
+ * setting, not a key — `llm-deepseek`'s `maxTokens` is one.
+ */
+export function isSecretConfigEntry(key: string, value: unknown): boolean {
+    return isSecretValueKey(key) && (value === null || value === undefined || typeof value === 'string')
+}
 const STANDARD_TAGS = new Set([
     'tag:yaml.org,2002:map',
     'tag:yaml.org,2002:seq',
@@ -296,7 +305,7 @@ function withoutSecretLookingKeys(config: Record<string, unknown>): { kept: Reco
     const kept: Record<string, unknown> = {}
     const dropped: string[] = []
     for (const [key, value] of Object.entries(config)) {
-        if (isSecretValueKey(key)) dropped.push(key)
+        if (isSecretConfigEntry(key, value)) dropped.push(key)
         else kept[key] = value
     }
     return { kept, dropped }
@@ -835,7 +844,8 @@ export function extractDshCollectDetails(dumpText: string): DshCollectDetails {
             for (const pair of configNode.items) {
                 const rawKey = (pair.key as { value?: unknown } | null)?.value
                 if (typeof rawKey !== 'string') continue
-                if (isSecretValueKey(rawKey)) {
+                const rawValue = (pair.value as { value?: unknown } | null)?.value
+                if (isSecretConfigEntry(rawKey, rawValue)) {
                     llmSecretKeys.push(rawKey)
                 }
                 if (rawKey === 'apiKeyEnv') {

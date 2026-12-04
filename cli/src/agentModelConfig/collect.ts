@@ -28,7 +28,9 @@ import {
     DshUnavailableError,
     envWithoutSecrets,
     extractDshCollectDetails,
+    extractModelPlugins,
     inspectDshModelConfig,
+    isSecretConfigEntry,
     resolveDshHome,
     resolveDshLaunch,
     runDshCommand,
@@ -386,11 +388,14 @@ async function collectDshSetup(
         return unsupported(launch.reason)
     }
 
-    let dumpStdout: string | null = null
+    // Every configuration dsh printed, in order: the machine's own first, then
+    // with the hub's older per-machine overlay when one exists (so the last one
+    // is what the machine's dsh runs on today).
+    const dumps: string[] = []
     const capturingRunDsh: RunDsh = async (command, args, childEnv) => {
         const result = await runDsh(command, args, envWithoutSecrets(childEnv))
-        if (result.code === 0 && dumpStdout === null) {
-            dumpStdout = result.stdout
+        if (result.code === 0) {
+            dumps.push(result.stdout)
         }
         return result
     }
@@ -414,8 +419,9 @@ async function collectDshSetup(
         return unsupported(inspected.note)
     }
 
-    // dumpStdout is the machine's own composition (the first successful run);
+    // dumps[0] is the machine's own composition (the first successful run);
     // without it nothing can be said about the machine.
+    const dumpStdout = dumps[0] ?? null
     if (dumpStdout === null) {
         throw new Error('Could not read DSH configuration')
     }
@@ -513,6 +519,31 @@ async function collectDshSetup(
         }
     }
 
+    // What dsh composes for the machine's own route today, without anything
+    // secret. The hub repeats it when it adds models to that route (a patch
+    // replaces the whole config), so a configuration it could not repeat is
+    // one it must leave alone.
+    let ownLlmConfig: Record<string, unknown> | undefined
+    if (status === 'managed' && baseUrl) {
+        let llm: Record<string, unknown> | null = null
+        try {
+            llm = extractModelPlugins(dumps[dumps.length - 1] ?? '').plugins.llm
+        } catch {
+            llm = null
+        }
+        if (!llm) {
+            status = 'legacy'
+            note = 'DSH configuration holds something the hub cannot repeat; leaving DSH unmanaged'
+        } else {
+            const config: Record<string, unknown> = {}
+            for (const [key, value] of Object.entries(llm)) {
+                if (!isSecretConfigEntry(key, value)) config[key] = value
+            }
+            config.baseURL = baseUrl
+            ownLlmConfig = config
+        }
+    }
+
     const notes = [
         ...(overlayBroken ? ['dsh does not start with the hub overlay on this machine'] : []),
         ...(note ? [note] : []),
@@ -524,6 +555,7 @@ async function collectDshSetup(
         apiKey,
         defaultModelId,
         models,
+        ...(ownLlmConfig ? { ownLlmConfig } : {}),
     }
 }
 

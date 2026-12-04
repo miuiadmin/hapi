@@ -321,6 +321,10 @@ export function mergeCollectedSetup(
             }
             entry.ownSourceId = source.id
         }
+        // What dsh was told about the machine's own route: repeated whole when the
+        // catalog adds models to that route, since a patch replaces its config.
+        if (dsh.status === 'managed' && dsh.ownLlmConfig) entry.ownLlmConfig = dsh.ownLlmConfig
+        if (dsh.status === 'managed') entry.ownModels = dsh.models
         Object.assign(machine, { dsh: entry })
     }
 

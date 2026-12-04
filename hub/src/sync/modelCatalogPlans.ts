@@ -283,6 +283,23 @@ function dshRouteEntries(catalog: ModelCatalog, source: ModelCatalogSource): Dsh
     return modelsOf(catalog, source.id, 'dsh').map((model) => ({ id: model.model, ...(model.name ? { name: model.name } : {}) }))
 }
 
+type CatalogDshLaunch = NonNullable<SessionLaunchPlan['dsh']>
+
+/**
+ * What the machine's own dsh route lists: every model the catalog holds for
+ * its gateway, each with what the machine's own configuration says about it.
+ */
+function dshOwnRoute(catalog: ModelCatalog, machineId: string): CatalogDshLaunch['own'] {
+    const ownId = ownSourceId(catalog, machineId, 'dsh')
+    const machine = catalog.machines[machineId]?.dsh
+    if (!ownId || !machine?.ownLlmConfig) return undefined
+    const own = new Map((machine.ownModels ?? []).map((entry) => [entry.id, entry]))
+    return {
+        config: machine.ownLlmConfig,
+        models: modelsOf(catalog, ownId, 'dsh').map((model) => own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) }),
+    }
+}
+
 function dshDefaultRowForUnconfiguredMachine(
     catalog: ModelCatalog,
     machineId: string,
@@ -331,7 +348,8 @@ export function buildSessionLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     // switching to its models needs no restart. The machine's own gateway stays
     // on dsh's fixed route, with the machine's own configuration.
     const ownId = ownSourceId(catalog, machineId, 'dsh')
-    const routes: NonNullable<SessionLaunchPlan['dsh']>['routes'] = []
+    const own = dshOwnRoute(catalog, machineId)
+    const routes: CatalogDshLaunch['routes'] = []
     for (const source of catalog.sources) {
         if (source.id === ownId || !source.dsh) continue
         if (!accessTo(catalog, machineId, source.id, 'dsh', reachability).available) continue
@@ -344,10 +362,13 @@ export function buildSessionLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             models: dshRouteEntries(catalog, source),
         })
     }
+    const dshLaunch: CatalogDshLaunch | undefined = own || routes.length > 0
+        ? { ...(own ? { own } : {}), routes }
+        : undefined
     const plan: CatalogPlan = {
         sourceId: null,
         ownGateway: false,
-        ...(routes.length > 0 ? { launch: { catalogRevision: catalog.revision, dsh: { routes } } } : {}),
+        ...(dshLaunch ? { launch: { catalogRevision: catalog.revision, dsh: dshLaunch } } : {}),
     }
 
     const parsed = typeof input.model === 'string' ? parseDshModelValue(input.model) : null
@@ -425,8 +446,10 @@ export function claudePickerRows(
     current?: CurrentModel
 ): ClaudeModelSummary[] {
     const currentTarget = resolveClaudeTarget(catalog, machineId, current?.model, current?.modelSourceId, reachability).target
+    // A session is on a named model only when one was picked by name; "Default" and the aliases are the machine's own choice.
+    const explicit = typeof current?.model === 'string' && current.model.trim() !== '' && !CLAUDE_ALIASES.has(current.model)
     const isCurrent = (sourceId: string, claudeModel: string): boolean =>
-        currentTarget !== null && currentTarget !== undefined && currentTarget.source.id === sourceId && currentTarget.claudeModel === claudeModel
+        explicit && currentTarget !== null && currentTarget !== undefined && currentTarget.source.id === sourceId && currentTarget.claudeModel === claudeModel
 
     // "Default" is the model the machine's own gateway starts on.
     const ownId = ownSourceId(catalog, machineId, 'claude')
@@ -436,9 +459,8 @@ export function claudePickerRows(
     const defaultRow: ClaudeModelSummary = { value: 'default' }
     if (machineDefault?.claudeModel) {
         defaultRow.displayName = shownName(machineDefault.claudeModel)
-        // The session is "on default" when nothing explicit was picked, not when a model was chosen by name.
-        const explicit = typeof current?.model === 'string' && current.model.trim() !== '' && !CLAUDE_ALIASES.has(current.model)
-        defaultRow.isCurrent = !explicit && isCurrent(machineDefault.source.id, machineDefault.claudeModel)
+        defaultRow.isCurrent = !explicit && currentTarget !== null && currentTarget !== undefined
+            && currentTarget.source.id === machineDefault.source.id && currentTarget.claudeModel === machineDefault.claudeModel
     }
     const rows: ClaudeModelSummary[] = [defaultRow]
 
@@ -463,7 +485,7 @@ export function claudePickerRows(
             rows.push(row)
         }
         // The model the session is on stays listed even after it was unticked.
-        if (!currentListed && currentTarget?.row && currentTarget.source.id === source.id) {
+        if (explicit && !currentListed && currentTarget?.row && currentTarget.source.id === source.id) {
             rows.push(rowOf(currentTarget.row))
         }
     }
