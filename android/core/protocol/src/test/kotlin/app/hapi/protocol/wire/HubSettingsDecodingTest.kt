@@ -34,6 +34,35 @@ class HubSettingsDecodingTest {
         assertEquals(false, settings.disablePeerTools)
     }
 
+    /** ★ `peerSpawnDefaults` (Settings → General; batch 44): the create form opens on them, as the web's does. */
+    @Test
+    fun `decodes the peer spawn defaults`() {
+        val settings = HapiJson.decodeFromString(
+            HubSettings.serializer(),
+            """
+            {
+              "sessionSummaryContract": false,
+              "sessionSummaryInChat": false,
+              "peerSpawnDefaults": {"agent": "claude", "permissionMode": "yolo", "models": {"claude": "sonnet"}}
+            }
+            """,
+        )
+        val defaults = settings.peerSpawnDefaults
+        assertTrue(defaults != null)
+        assertEquals("claude", defaults!!.agent)
+        assertEquals("yolo", defaults.permissionMode)
+        assertEquals(mapOf("claude" to "sonnet"), defaults.models)
+    }
+
+    @Test
+    fun `a hub without peer spawn defaults decodes them null`() {
+        val settings = HapiJson.decodeFromString(
+            HubSettings.serializer(),
+            """{"sessionSummaryContract": false, "sessionSummaryInChat": true}""",
+        )
+        assertNull(settings.peerSpawnDefaults)
+    }
+
     @Test
     fun `upstream shape decodes with the fork extensions null`() {
         val settings = HapiJson.decodeFromString(

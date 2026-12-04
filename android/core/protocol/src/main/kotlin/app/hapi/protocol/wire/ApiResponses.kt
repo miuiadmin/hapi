@@ -219,6 +219,24 @@ data class HubSettings(
     val autoTitlePerTurn: Boolean? = null,
     /** Hide peer-session tools (list_peers / inspect_peer / ping_peer) (fork ext, default off). */
     val disablePeerTools: Boolean? = null,
+    /**
+     * What new sessions start on when the caller says nothing (`ResolvedPeerSpawnDefaultsSchema`; Settings →
+     * General): the hub resolves them, so all three are set — the stock ones are the agent `claude`, the permission
+     * mode `yolo` and the model `sonnet` for Claude. Null from a hub that has none (2026-12-04, batch 44: the
+     * create form opens on these, as the web's does).
+     */
+    val peerSpawnDefaults: PeerSpawnDefaults? = null,
+)
+
+/**
+ * `GET /api/hub-settings`'s `peerSpawnDefaults`: the default agent, the default permission mode (as the hub
+ * resolved it for that agent), and a model per flavor.
+ */
+@Serializable
+data class PeerSpawnDefaults(
+    val agent: String? = null,
+    val permissionMode: String? = null,
+    val models: Map<String, String> = emptyMap(),
 )
 
 /**

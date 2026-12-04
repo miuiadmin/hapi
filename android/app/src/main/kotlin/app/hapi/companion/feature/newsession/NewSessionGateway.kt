@@ -10,6 +10,7 @@ import app.hapi.protocol.wire.CodexLocalSessionsResponse
 import app.hapi.protocol.wire.CodexMergeDuplicateSessionsResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.AgentAvailabilityResponse
+import app.hapi.protocol.wire.PeerSpawnDefaults
 import app.hapi.protocol.wire.AgyModelsResponse
 import app.hapi.protocol.wire.CopilotModelsResponse
 import app.hapi.protocol.wire.CursorModelsResponse
@@ -49,6 +50,12 @@ interface NewSessionGateway {
 
     /** `GET /api/machines/:id/agent-availability`. */
     suspend fun agentAvailability(machineId: String): AgentAvailabilityResponse
+
+    /**
+     * The hub's spawn defaults (Settings → General; `GET /api/hub-settings`'s `peerSpawnDefaults`), or null from a
+     * hub that has none. The form opens on them, as the web's does (batch 44).
+     */
+    suspend fun hubSpawnDefaults(): PeerSpawnDefaults? = null
 
     /** `GET /api/machines/:id/codex-models` (RPC-wrapped; 503 `rpc_target_missing` = hide picker). */
     suspend fun codexModels(machineId: String): CodexModelsResponse
@@ -175,6 +182,8 @@ class ApiNewSessionGateway(private val api: HapiApi) : NewSessionGateway {
 
     override suspend fun pathsExist(machineId: String, paths: List<String>): MachinePathsExistsResponse =
         api.checkMachinePathsExist(machineId, paths)
+
+    override suspend fun hubSpawnDefaults(): PeerSpawnDefaults? = api.getHubSettings().peerSpawnDefaults
 
     override suspend fun agentAvailability(machineId: String): AgentAvailabilityResponse =
         api.getMachineAgentAvailability(machineId)

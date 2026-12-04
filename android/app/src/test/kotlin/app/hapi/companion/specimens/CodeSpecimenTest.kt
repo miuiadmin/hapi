@@ -9,6 +9,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalView
@@ -63,15 +67,28 @@ class CodeSpecimenTest {
     @Test fun cliDark() = cli(SpecimenTheme.Dark)
     @Test fun cliOled() = cli(SpecimenTheme.Oled)
 
-    /** Waits until each of [codes] is drawn with its syntax colour (its text carries spans). */
-    private fun awaitHighlight(vararg codes: String) {
+    /**
+     * Waits until each of [codes] is drawn with its syntax colour (its text carries spans). The colour is computed
+     * off the main thread and cached (`CodeBlock.highlightedCode`), and in a whole-suite run it at times does not
+     * reach the composition: in 2 of 5 such runs on 2026-12-04 a block stayed plain for the whole first wait while
+     * its spans were in the cache and the workers were idle (alone, the test always colours; the cause was not
+     * found). On a first timeout [recompose] composes the page afresh, which takes the spans from the cache at
+     * once; a second timeout fails with what was seen.
+     */
+    private fun awaitHighlight(recompose: () -> Unit, vararg codes: String) {
         fun spansOf(node: SemanticsNode): Int =
             node.config.getOrNull(SemanticsProperties.Text)?.sumOf { it.spanStyles.size } ?: 0
         fun nodesOf(code: String): List<SemanticsNode> =
             compose.onAllNodes(hasText(code, substring = true), useUnmergedTree = true).fetchSemanticsNodes()
         fun coloured(code: String): Boolean = nodesOf(code).any { node -> spansOf(node) > 0 }
         try {
-            compose.waitUntil(timeoutMillis = 15_000) { codes.all(::coloured) }
+            compose.waitUntil(timeoutMillis = 5_000) { codes.all(::coloured) }
+        } catch (_: ComposeTimeoutException) {
+            recompose()
+            compose.waitForIdle()
+        }
+        try {
+            compose.waitUntil(timeoutMillis = 5_000) { codes.all(::coloured) }
         } catch (timedOut: ComposeTimeoutException) {
             val seen = codes.joinToString("; ") { code ->
                 val nodes = nodesOf(code)
@@ -79,8 +96,37 @@ class CodeSpecimenTest {
                     node.config.getOrNull(SemanticsProperties.Text)?.map { t -> t.text.take(24) }
                 }}"
             }
-            throw AssertionError("the code's colour did not come: $seen", timedOut)
+            throw AssertionError("the code's colour did not come: $seen\nCACHE ${highlightCacheDump()}\nWORKERS ${dispatcherWorkers()}", timedOut)
         }
+    }
+
+    /**
+     * What the highlight cache holds, read by reflection (it is private): `codeHash/language/dark = number of
+     * spans`. An entry with no spans means the highlighter came back empty for that code; no entry, that its colour
+     * was never computed.
+     */
+    private fun highlightCacheDump(): String = runCatching {
+        val cache = Class.forName("app.hapi.companion.ui.markdown.HighlightCache")
+        @Suppress("UNCHECKED_CAST")
+        val map = cache.getDeclaredField("map").apply { isAccessible = true }.get(cache) as Map<Any?, Any?>
+        map.entries.joinToString("  ") { (key, spans) ->
+            val text = key.toString()
+            fun field(name: String) = text.substringAfter("$name=").substringBeforeCommaOrParen()
+            "${field("codeHash")}/${field("language")}/d${field("dark")}" + (if (field("text") != "0") "/t${field("text")}" else "") + "=${(spans as List<*>).size}"
+        }.ifEmpty { "(empty)" }
+    }.getOrElse { "not read: ${it::class.java.simpleName}" }
+
+    /**
+     * The default dispatcher's workers and what each is doing (state and the first frames of its stack): the
+     * colour is computed there, and a worker held by something else holds the colour back.
+     */
+    private fun dispatcherWorkers(): String {
+        val workers = Thread.getAllStackTraces().entries.filter { it.key.name.startsWith("DefaultDispatcher-worker") }
+        val byState = workers.groupingBy { it.key.state }.eachCount()
+        val busy = workers.filter { it.key.state != Thread.State.WAITING && it.key.state != Thread.State.TIMED_WAITING }
+        return "${workers.size} workers, by state $byState; not waiting: " + busy.joinToString("  ") { (thread, stack) ->
+            "${thread.name}:${thread.state}(" + stack.take(6).joinToString(" < ") { it.className.substringAfterLast('.') + "." + it.methodName } + ")"
+        }.ifEmpty { "none" }
     }
 
     // ------------------------------------------------------------- measuring --
@@ -142,24 +188,27 @@ class CodeSpecimenTest {
     // -------------------------------------------------------------- specimens --
 
     private fun blocks(theme: SpecimenTheme) {
+        var attempt by mutableIntStateOf(0)
         compose.setContent {
-            Specimen(theme, margins = 12.dp) {
-                Column {
-                    // The web `CodeBlock`'s own look: 12/16, a title, both buttons.
-                    CodeBlock(code = shell, language = "bash", title = "Command", modifier = Modifier.padding(bottom = 12.dp))
-                    // Markdown's: 14/20, the language as the label, the code 16px from the right edge.
-                    CodeBlock(code = kotlin, language = "kotlin", compact = false, codeEndPadding = 16.dp, modifier = Modifier.padding(bottom = 12.dp))
-                    // A tool result: no wrap button, a title of its own.
-                    CodeBlock(code = json, language = "json", title = "Input", showActions = false, modifier = Modifier.padding(bottom = 12.dp))
-                    // Past 18 lines: cut at 160 with the note.
-                    CodeBlock(code = numbered, language = "text", title = "stdout", showActions = false, collapseLongContent = true, collapsedHeight = 160.dp)
+            key(attempt) {
+                Specimen(theme, margins = 12.dp) {
+                    Column {
+                        // The web `CodeBlock`'s own look: 12/16, a title, both buttons.
+                        CodeBlock(code = shell, language = "bash", title = "Command", modifier = Modifier.padding(bottom = 12.dp))
+                        // Markdown's: 14/20, the language as the label, the code 16px from the right edge.
+                        CodeBlock(code = kotlin, language = "kotlin", compact = false, codeEndPadding = 16.dp, modifier = Modifier.padding(bottom = 12.dp))
+                        // A tool result: no wrap button, a title of its own.
+                        CodeBlock(code = json, language = "json", title = "Input", showActions = false, modifier = Modifier.padding(bottom = 12.dp))
+                        // Past 18 lines: cut at 160 with the note.
+                        CodeBlock(code = numbered, language = "text", title = "stdout", showActions = false, collapseLongContent = true, collapsedHeight = 160.dp)
+                    }
                 }
             }
         }
         // ★ The colour is computed off the main thread and arrives a moment after the first frame
         // (`CodeBlock.highlightedCode`: `produceState` + `Dispatchers.Default`), which `waitForIdle` does not
         // wait for: under load the shot caught the JSON block plain (2026-12-04, twice in five runs).
-        awaitHighlight(shell, kotlin, json)
+        awaitHighlight({ compose.runOnUiThread { attempt++ } }, shell, kotlin, json)
         compose.captureSpecimen("code-blocks", theme)
     }
 
@@ -354,4 +403,9 @@ class CodeSpecimenTest {
             }
         }
     }
+}
+
+private fun String.substringBeforeCommaOrParen(): String {
+    val i = indexOfFirst { it == ',' || it == ')' }
+    return if (i < 0) this else substring(0, i)
 }

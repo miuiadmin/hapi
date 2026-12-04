@@ -1510,14 +1510,23 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   web's `LocalSessionImportActions`: the title at 12/16 medium, a line at
   11px that ends in an ellipsis, a 30dp **Choose history** at the end). The
   directory browser sheet and the import dialogs are Material's still.
-- **Left for the owner to decide — the hub's spawn defaults.** The web's form
-  opens on what Settings → General holds for new sessions (stock: the
-  permission mode Yolo, Claude's model Sonnet), so its selects read "Yolo"
-  and "Sonnet" before anything is touched; the app's form does not read them
-  and opens on each flavor's own default (the permission mode Default,
-  Antigravity's Request Review, Berry's switch off) and on the CLI's own
-  model. Which of the two the app should do changes what a session is
-  created with, so it was not changed here.
+- **The hub's spawn defaults are read, as the web reads them** (batch 44, the
+  owner's decision): the form opens on what Settings → General holds for new
+  sessions (`peerSpawnDefaults` of `GET /api/hub-settings`; stock: the agent
+  Claude, the permission mode Yolo, Claude's model Sonnet), so its selects
+  read "Yolo" and "Sonnet" before anything is touched — the permission mode
+  mapped onto each flavor's own (`resolvePermissionModeForFlavor`: Claude's
+  `bypassPermissions`, Antigravity's `always-proceed`, Grok's
+  `bypassPermissions`; Berry's YOLO switch on), and the hub's model of the
+  flavor where it has one (a model the machine's catalog does not list is
+  dropped there, as a remembered one is). What wins over the hub: the agent
+  picked last (it is remembered, as the web's `hapi:newSession:agent` is),
+  what the user chose before the defaults arrived, and what the machine and
+  the flavor remember from the last session made there; a restored draft is
+  the user's own form and is not seeded. **Create waits until the defaults
+  have been read once** (`hubDefaultsPending`), and a hub that cannot say
+  leaves the page on its own defaults. The app's settings page cannot edit
+  these defaults yet (the web's can).
 
 ## Connection status and home filters
 

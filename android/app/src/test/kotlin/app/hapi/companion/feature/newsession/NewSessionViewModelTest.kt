@@ -50,6 +50,7 @@ import app.hapi.protocol.wire.PiLocalSessionsResponse
 import app.hapi.protocol.wire.ReopenSessionResponse
 import app.hapi.protocol.wire.ResumeSessionResponse
 import app.hapi.protocol.wire.SpawnResponse
+import app.hapi.protocol.wire.PeerSpawnDefaults
 import app.hapi.protocol.wire.SpawnSessionRequest
 import app.hapi.protocol.wire.SyncEvent
 import kotlin.coroutines.Continuation
@@ -120,6 +121,11 @@ private class FakeGateway : NewSessionGateway {
         AgentFlavor.CREATABLE.map { AgentAvailabilityEntry(agent = it.id, available = true) },
     )
     var availabilityThrows: Exception? = null
+    /** The hub's spawn defaults the gateway answers with (batch 44); null = a hub without any. */
+    var hubSpawn: PeerSpawnDefaults? = null
+    /** When set, the hub-settings answer waits for it: the form while the defaults are on their way. */
+    var hubWait: CompletableDeferred<Unit>? = null
+    var hubThrows: Exception? = null
     /** When set, the check waits for it: the state while the answer is on its way.
      */
     var availabilityWait: CompletableDeferred<Unit>? = null
@@ -155,6 +161,12 @@ private class FakeGateway : NewSessionGateway {
         availabilityWait?.await()
         availabilityThrows?.let { throw it }
         return availabilityResult
+    }
+
+    override suspend fun hubSpawnDefaults(): PeerSpawnDefaults? {
+        hubWait?.await()
+        hubThrows?.let { throw it }
+        return hubSpawn
     }
 
     override suspend fun codexModels(machineId: String): CodexModelsResponse {
@@ -940,6 +952,54 @@ class NewSessionLogicTest {
         assertEquals("default", NewSessionLogic.defaultPermissionMode("cursor"))
         assertEquals("default", NewSessionLogic.defaultPermissionMode("pi"), "no launch modes: the word, never sent")
         assertEquals("request-review", NewSessionLogic.defaultPermissionMode("agy"))
+    }
+
+    /** ★ `resolvePermissionModeForFlavor` (`shared/src/peerSpawnDefaults.ts`): a permission intent onto a mode the flavor can launch with. */
+    @Test
+    fun `a permission intent is mapped onto the flavor's launchable mode`() {
+        // A mode of the flavor's own stays.
+        assertEquals("read-only", NewSessionLogic.resolvePermissionModeForFlavor("read-only", "codex"))
+        assertEquals("plan", NewSessionLogic.resolvePermissionModeForFlavor("plan", "cursor"))
+        assertEquals("autoReview", NewSessionLogic.resolvePermissionModeForFlavor("autoReview", "codex"))
+        // Codex has no safe-yolo: that intent becomes its own YOLO.
+        assertEquals("yolo", NewSessionLogic.resolvePermissionModeForFlavor("safe-yolo", "codex"))
+        // The hub's stock yolo is each flavor's own YOLO.
+        assertEquals("bypassPermissions", NewSessionLogic.resolvePermissionModeForFlavor("yolo", "claude"))
+        assertEquals("always-proceed", NewSessionLogic.resolvePermissionModeForFlavor("yolo", "agy"))
+        assertEquals("yolo", NewSessionLogic.resolvePermissionModeForFlavor("yolo", "cursor"))
+        assertEquals("bypassPermissions", NewSessionLogic.resolvePermissionModeForFlavor("yolo", "grok"))
+        assertEquals("safe-yolo", NewSessionLogic.resolvePermissionModeForFlavor("safe-yolo", "kimi"), "Codex has no safe-yolo; Kimi does, and it stays")
+        // Anything else is Default — never a YOLO; Antigravity has none and takes Request Review; Pi launches with none.
+        assertEquals("bypassPermissions", NewSessionLogic.resolvePermissionModeForFlavor("safe-yolo", "claude"), "Claude has no safe-yolo: the intent is its YOLO equivalent")
+        assertEquals("default", NewSessionLogic.resolvePermissionModeForFlavor("read-only", "claude"))
+        assertEquals("default", NewSessionLogic.resolvePermissionModeForFlavor("default", "codex"))
+        assertEquals("request-review", NewSessionLogic.resolvePermissionModeForFlavor("default", "agy"))
+        assertEquals("request-review", NewSessionLogic.resolvePermissionModeForFlavor("read-only", "agy"))
+        assertEquals("default", NewSessionLogic.resolvePermissionModeForFlavor("yolo", "pi"))
+        for (mode in listOf("yolo", "safe-yolo", "bypassPermissions", "always-proceed")) assertTrue(NewSessionLogic.isYoloStylePermissionMode(mode))
+        assertFalse(NewSessionLogic.isYoloStylePermissionMode("plan"))
+        // `seedNewSessionFromPeerSpawnDefaults`: the hub's agent, when this client can create it — else Claude.
+        assertEquals("codex", NewSessionLogic.hubDefaultAgent(PeerSpawnDefaults(agent = "codex")))
+        assertEquals("claude", NewSessionLogic.hubDefaultAgent(PeerSpawnDefaults(agent = "gemini")))
+        assertEquals("claude", NewSessionLogic.hubDefaultAgent(PeerSpawnDefaults()))
+        assertEquals("sonnet", NewSessionLogic.hubModelFor(PeerSpawnDefaults(models = mapOf("claude" to " sonnet ")), "claude"))
+        assertNull(NewSessionLogic.hubModelFor(PeerSpawnDefaults(models = mapOf("claude" to "  ")), "claude"))
+        assertNull(NewSessionLogic.hubModelFor(null, "claude"))
+    }
+
+    /** ★ With nothing remembered the hub's default permission mode is the one (web `hubMode`); a remembered one wins. */
+    @Test
+    fun `the hub's permission mode is the default one of its flavor`() {
+        val hub = "yolo"
+        assertEquals("bypassPermissions", NewSessionLogic.resolvePreferredLaunchSettings("claude", null, hub).permissionMode)
+        assertEquals("always-proceed", NewSessionLogic.resolvePreferredLaunchSettings("agy", null, hub).permissionMode)
+        assertEquals("yolo", NewSessionLogic.resolvePreferredLaunchSettings("cursor", null, hub).permissionMode)
+        assertEquals("plan", NewSessionLogic.resolvePreferredLaunchSettings("claude", PreferredLaunchSettings(permissionMode = "plan"), hub).permissionMode)
+        // A remembered mode that left the catalog falls back to Default, never to the hub's YOLO.
+        assertEquals("default", NewSessionLogic.resolvePreferredLaunchSettings("claude", PreferredLaunchSettings(permissionMode = "read-only"), hub).permissionMode)
+        // Grok and Berry are not shared-mode flavors: nothing is remembered or resolved for them.
+        assertNull(NewSessionLogic.resolvePreferredLaunchSettings("grok", null, hub).permissionMode)
+        assertNull(NewSessionLogic.resolvePreferredLaunchSettings("berry", null, hub).permissionMode)
     }
 
     fun `pre-slice drafts without cursorSelectedBase decode with the auto default`() {
@@ -2851,6 +2911,175 @@ class NewSessionViewModelTest {
         assertNull(vm.uiState.value.agentAvailabilityError)
         assertTrue(vm.uiState.value.unavailableAgents.isEmpty())
         assertFalse(vm.uiState.value.noAgentsAvailable)
+    }
+
+    /** The hub's stock defaults: Claude, the permission mode yolo (Claude's bypassPermissions), Claude's model sonnet. */
+    private fun stockHub() = PeerSpawnDefaults(agent = "claude", permissionMode = "yolo", models = mapOf("claude" to "sonnet"))
+
+    /**
+     * ★ The owner's decision of 2026-12-04 (#19): the form opens on the hub's spawn defaults as the web's does
+     * (Settings → General). The stock ones put Claude on Yolo and Sonnet; the app opened on Default and on the
+     * CLI's own model until then.
+     */
+    @Test
+    fun `the form opens on the hub's spawn defaults`() = runTest {
+        val gateway = FakeGateway().apply { hubSpawn = stockHub() }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+
+        val form = vm.uiState.value.form
+        assertEquals("claude", form.agent)
+        assertEquals("bypassPermissions", form.permissionMode, "the hub's yolo, for Claude")
+        assertEquals("sonnet", form.model, "the hub's model for Claude")
+        assertTrue(form.yolo, "the YOLO toggle (Berry's) follows the hub's mode")
+        assertFalse(vm.uiState.value.hubDefaultsPending)
+
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.canCreate)
+        vm.create()
+        advanceUntilIdle()
+        val sent = gateway.spawnCalls.single().second
+        assertEquals("bypassPermissions", sent.permissionMode)
+        assertEquals("sonnet", sent.model)
+    }
+
+    /** Web `hubDefaultsPending`: Create waits until the hub's defaults have been read once. */
+    @Test
+    fun `Create waits for the hub's defaults`() = runTest {
+        val answer = CompletableDeferred<Unit>()
+        val gateway = FakeGateway().apply { hubSpawn = stockHub(); hubWait = answer }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.hubDefaultsPending)
+        assertFalse(vm.uiState.value.canCreate, "nothing is created on the page's own defaults before the hub's are known")
+
+        answer.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.hubDefaultsPending)
+        assertTrue(vm.uiState.value.canCreate)
+        assertEquals("bypassPermissions", vm.uiState.value.form.permissionMode)
+    }
+
+    /** Web: an error unlocks Create with the local defaults. */
+    @Test
+    fun `a hub that cannot say leaves the page on its own defaults`() = runTest {
+        val gateway = FakeGateway().apply { hubThrows = ApiError(status = 500, code = "boom", body = null) }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.hubDefaultsPending, "Create is unlocked")
+        assertEquals("default", vm.uiState.value.form.permissionMode)
+        assertEquals("auto", vm.uiState.value.form.model)
+        assertTrue(vm.uiState.value.canCreate)
+
+        val bare = FakeGateway().apply { hubSpawn = PeerSpawnDefaults(agent = "claude") }
+        val bareVm = buildViewModel(bare, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        assertEquals("default", bareVm.uiState.value.form.permissionMode, "a hub without a default mode seeds nothing more")
+    }
+
+    /** What the machine and the flavor remember from the last session made there wins, as on the web. */
+    @Test
+    fun `a remembered launch setting wins over the hub`() = runTest {
+        val prefs = FakePrefs(
+            stored = NewSessionPrefsData(
+                lastMachineId = "m1",
+                launchSettings = mapOf("m1" to mapOf("claude" to PreferredLaunchSettings(model = "opus", permissionMode = "plan"))),
+            ),
+        )
+        val vm = buildViewModel(FakeGateway().apply { hubSpawn = stockHub() }, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        assertEquals("plan", vm.uiState.value.form.permissionMode)
+        assertEquals("opus", vm.uiState.value.form.model)
+    }
+
+    /** What the user chose before the defaults arrived is not replaced by them (web `editedPermissionRef` / `editedModelRef`). */
+    @Test
+    fun `what the user chose first is kept`() = runTest {
+        val answer = CompletableDeferred<Unit>()
+        val gateway = FakeGateway().apply { hubSpawn = stockHub(); hubWait = answer }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setPermissionMode("plan")
+        vm.setModel("opus")
+        answer.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("plan", vm.uiState.value.form.permissionMode)
+        assertEquals("opus", vm.uiState.value.form.model)
+    }
+
+    /** The agent picked last is sticky (web `hapi:newSession:agent`): the hub's default agent is not applied over it. */
+    @Test
+    fun `a sticky agent keeps the hub's default agent away`() = runTest {
+        val prefs = FakePrefs(stored = NewSessionPrefsData(lastMachineId = "m1", lastAgent = "codex"))
+        val vm = buildViewModel(FakeGateway().apply { hubSpawn = stockHub() }, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        assertEquals("codex", vm.uiState.value.form.agent)
+        assertEquals("yolo", vm.uiState.value.form.permissionMode, "the hub's mode for Codex")
+    }
+
+    @Test
+    fun `the hub's default agent is applied when none is sticky`() = runTest {
+        val vm = buildViewModel(
+            FakeGateway().apply { hubSpawn = stockHub().copy(agent = "codex") },
+            FakeMachineStore(listOf(machine("m1"))),
+            FakePrefs(),
+        )
+        advanceUntilIdle()
+        assertEquals("codex", vm.uiState.value.form.agent)
+        assertEquals("yolo", vm.uiState.value.form.permissionMode)
+    }
+
+    @Test
+    fun `the agent picked last is remembered`() = runTest {
+        val prefs = FakePrefs()
+        val vm = buildViewModel(FakeGateway(), FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        vm.setAgent("codex")
+        advanceUntilIdle()
+        assertEquals("codex", prefs.stored.lastAgent)
+    }
+
+    /** A draft is the user's own form (web `restoredFromBrowseRef`): nothing is seeded into it. */
+    @Test
+    fun `a restored draft is not seeded`() = runTest {
+        val prefs = FakePrefs(draft = NewSessionForm(machineId = "m1", directory = "/repo", permissionMode = "plan", model = "opus"))
+        val vm = buildViewModel(FakeGateway().apply { hubSpawn = stockHub() }, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        assertEquals("plan", vm.uiState.value.form.permissionMode)
+        assertEquals("opus", vm.uiState.value.form.model)
+    }
+
+    /**
+     * ★ The defaults follow the flavor on every agent switch, each with its own modes and its own model of the
+     * hub's. (A model the machine's catalog does not list is dropped on both platforms, as a remembered one is.)
+     */
+    @Test
+    fun `the hub's defaults follow the flavor on an agent switch`() = runTest {
+        val hub = PeerSpawnDefaults(agent = "claude", permissionMode = "yolo", models = mapOf("claude" to "sonnet", "codex" to "gpt-5.2-codex"))
+        val vm = buildViewModel(FakeGateway().apply { hubSpawn = hub }, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        assertEquals("bypassPermissions", vm.uiState.value.form.permissionMode)
+
+        vm.setAgent("agy")
+        advanceUntilIdle()
+        assertEquals("always-proceed", vm.uiState.value.form.permissionMode, "Antigravity's own YOLO")
+        vm.setAgent("cursor")
+        advanceUntilIdle()
+        assertEquals("yolo", vm.uiState.value.form.permissionMode)
+        vm.setAgent("grok")
+        advanceUntilIdle()
+        assertEquals("bypassPermissions", vm.uiState.value.form.permissionMode, "Grok's own: its mode is not remembered, and follows the hub on each switch")
+        vm.setAgent("berry")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.form.yolo, "Berry's YOLO toggle follows the hub's mode")
+        vm.setAgent("claude")
+        advanceUntilIdle()
+        assertEquals("sonnet", vm.uiState.value.form.model, "back on Claude: the hub's model, nothing being remembered yet")
     }
 
     /** ★ A failed check says the page's own sentence (the web's `agentAvailabilityFailed`), never the hub's envelope:

@@ -4,6 +4,7 @@ import app.hapi.protocol.catalog.AgentFlavor
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.protocol.wire.CodexModelSummary
+import app.hapi.protocol.wire.PeerSpawnDefaults
 import app.hapi.protocol.wire.SpawnSessionRequest
 import kotlinx.serialization.Serializable
 
@@ -87,15 +88,42 @@ object NewSessionLogic {
      * Antigravity has no Default and starts on Request Review; a flavor with no launch modes (Pi) keeps the
      * word, which is never sent for it.
      */
-    fun defaultPermissionMode(flavor: String?): String {
-        val modes = PermissionModes.forFlavor(flavor)
-        return when {
-            modes.isEmpty() -> "default"
-            flavor == "agy" && PermissionMode.RequestReview in modes -> PermissionMode.RequestReview.wireId
-            PermissionMode.Default in modes -> PermissionMode.Default.wireId
-            else -> modes.first().wireId
+    fun defaultPermissionMode(flavor: String?): String = resolvePermissionModeForFlavor("default", flavor)
+
+    /** The modes the web calls YOLO (`YOLO_STYLE_PERMISSION_MODES`): the agent approves its own tool calls. */
+    private val YOLO_STYLE_MODES = setOf("yolo", "safe-yolo", "bypassPermissions", "always-proceed")
+
+    /** `YOLO_EQUIVALENTS`, in the web's order: the first one the flavor launches on is what a YOLO intent becomes. */
+    private val YOLO_EQUIVALENTS = listOf("yolo", "always-proceed", "bypassPermissions")
+
+    /** `isYoloStylePermissionMode`. */
+    fun isYoloStylePermissionMode(mode: String?): Boolean = mode in YOLO_STYLE_MODES
+
+    /**
+     * `resolvePermissionModeForFlavor` (`shared/src/peerSpawnDefaults.ts`): maps a permission intent onto a mode
+     * the flavor can launch with. A mode of its own stays; a YOLO one becomes the flavor's own YOLO (Claude's
+     * `bypassPermissions`, Antigravity's `always-proceed`); anything else is Default, or Antigravity's Request
+     * Review, or the first — and `default` for a flavor with no launch modes (Pi), which never sends it.
+     */
+    fun resolvePermissionModeForFlavor(mode: String, flavor: String?): String {
+        val launch = PermissionModes.forFlavor(flavor).map { it.wireId }
+        if (mode in launch) return mode
+        if (mode == "safe-yolo" || mode in YOLO_EQUIVALENTS) {
+            YOLO_EQUIVALENTS.firstOrNull { it in launch }?.let { return it }
         }
+        if (launch.isEmpty()) return "default"
+        if (flavor == "agy" && "request-review" in launch) return "request-review"
+        if ("default" in launch) return "default"
+        return launch.first()
     }
+
+    /** `seedNewSessionFromPeerSpawnDefaults`: the hub's default agent, if this client can create it — else Claude. */
+    fun hubDefaultAgent(defaults: PeerSpawnDefaults): String =
+        defaults.agent?.takeIf { agent -> AgentFlavor.CREATABLE.any { it.id == agent } } ?: "claude"
+
+    /** The hub's model for a flavor (`hubPeerSpawnDefaults.models[agent]?.trim()`): null when it has none. */
+    fun hubModelFor(defaults: PeerSpawnDefaults?, agent: String): String? =
+        defaults?.models?.get(agent)?.trim()?.ifEmpty { null }
 
     /** Whether [mode] is one of the flavor's launch modes (`isPermissionModeAllowedForFlavor`). */
     fun permissionModeAllowed(mode: String?, flavor: String?): Boolean =
@@ -139,13 +167,14 @@ object NewSessionLogic {
      *   catalog falls back to the flavor's own default
      *   ([defaultPermissionMode]; never to a stale toggle); non
      *   shared-mode flavors resolve to null (not remembered).
-     * - the hub's peer-spawn defaults (Settings → General) are not read by
-     *   the app's form: a flavor with nothing remembered starts on its own
-     *   default, where the web starts on the hub's (its stock one is Yolo).
+     * - with nothing remembered, the hub's default permission mode for the
+     *   flavor ([hubPermissionMode], Settings → General; its stock one is
+     *   Yolo) — as on the web since 2026-12-04 (batch 44).
      */
     fun resolvePreferredLaunchSettings(
         agent: String?,
         stored: PreferredLaunchSettings?,
+        hubPermissionMode: String? = null,
     ): PreferredLaunchSettings {
         val model = if (agent == "claude") {
             stored?.model?.takeIf { it in NewSessionCatalogs.CLAUDE_MODELS.map(OptionItem::value) } ?: "auto"
@@ -164,10 +193,17 @@ object NewSessionLogic {
         } else {
             stored?.modelReasoningEffort ?: "default"
         }
+        // With nothing remembered the hub's default permission mode is the one (web `hubMode`): mapped onto the
+        // flavor, when that is a mode of its own — the stock `yolo` is Claude's `bypassPermissions`.
         val permissionMode = if (usesSharedPermissionModeState(agent)) {
-            stored?.permissionMode
-                ?.takeIf { mode -> PermissionModes.forFlavor(agent).any { it.wireId == mode } }
-                ?: defaultPermissionMode(agent)
+            val remembered = stored?.permissionMode
+            val hubMode = hubPermissionMode?.let { resolvePermissionModeForFlavor(it, agent) }
+            when {
+                remembered != null && permissionModeAllowed(remembered, agent) -> remembered
+                remembered != null -> defaultPermissionMode(agent)
+                hubMode != null && permissionModeAllowed(hubMode, agent) -> hubMode
+                else -> defaultPermissionMode(agent)
+            }
         } else {
             null
         }

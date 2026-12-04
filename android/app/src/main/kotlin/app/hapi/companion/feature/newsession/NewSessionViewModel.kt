@@ -5,9 +5,12 @@ import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserControl
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
 import app.hapi.companion.feature.newsession.NewSessionLogic.buildSpawnRequest
 import app.hapi.companion.feature.newsession.NewSessionLogic.defaultPermissionMode
+import app.hapi.companion.feature.newsession.NewSessionLogic.hubModelFor
 import app.hapi.companion.feature.newsession.NewSessionLogic.launchPreferenceFrom
 import app.hapi.companion.feature.newsession.NewSessionLogic.parentQuery
+import app.hapi.companion.feature.newsession.NewSessionLogic.isYoloStylePermissionMode
 import app.hapi.companion.feature.newsession.NewSessionLogic.permissionModeAllowed
+import app.hapi.companion.feature.newsession.NewSessionLogic.resolvePermissionModeForFlavor
 import app.hapi.companion.feature.newsession.NewSessionLogic.pushRecent
 import app.hapi.companion.feature.newsession.NewSessionLogic.resolvePreferredLaunchSettings
 import app.hapi.companion.feature.newsession.NewSessionLogic.usesNativePermissionSelect
@@ -26,6 +29,7 @@ import app.hapi.protocol.wire.AgentAvailabilityEntry
 import app.hapi.protocol.wire.AgyModelSummary
 import app.hapi.protocol.wire.AgyModelsResponse
 import app.hapi.protocol.wire.CodexModelSummary
+import app.hapi.protocol.wire.PeerSpawnDefaults
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.CopilotModelSummary
 import app.hapi.protocol.wire.CopilotModelsResponse
@@ -284,6 +288,11 @@ data class NewSessionUiState(
     val showPiLaunchConfig: Boolean = true,
     /** Web `isFormDisabled`: spawning or any codex/pi-import activity locks the form. */
     val formLocked: Boolean = false,
+    /**
+     * Web `hubDefaultsPending`: Create waits until the hub's spawn defaults have been read once (or the hub has
+     * said it cannot), so that nothing is created on the page's own defaults before the hub's are known.
+     */
+    val hubDefaultsPending: Boolean = false,
 )
 
 /** What the codex-history inline section renders (web `CodexImportActions`). */
@@ -524,6 +533,20 @@ class NewSessionViewModel(
      */
     private var draftRestored = false
 
+    /**
+     * The hub's spawn defaults (Settings → General; web `hubPeerSpawnDefaults`): what the form opens on before
+     * anything is remembered or touched. Null until they arrive — and for good when the hub could not say (the
+     * web unlocks Create with the page's own defaults then).
+     */
+    private var hubDefaults: PeerSpawnDefaults? = null
+    private val hubDefaultsPending = MutableStateFlow(true)
+
+    /** Web `editedAgentRef` / `editedPermissionRef` / `editedModelRef`: what the user chose is not replaced by the hub's. */
+    private var editedAgent = false
+    private var editedPermission = false
+    private var editedModel = false
+    private var editedYolo = false
+
     /** Parent-listing cache: retyping within the same parent re-filters locally. */
     private var cachedListing: Pair<Pair<String, String>, List<MachineDirectoryEntry>>? = null
 
@@ -538,7 +561,8 @@ class NewSessionViewModel(
         scope.launch {
             prefsData.value = runCatching { prefs.readPrefs() }.getOrDefault(NewSessionPrefsData())
             val draft = runCatching { prefs.readDraft() }.getOrNull()?.let(NewSessionLogic::sanitizeDraft)
-            var initial = draft ?: NewSessionForm()
+            // Web `loadPreferredAgent`: the agent picked last, else Claude (the hub's default agent comes with its defaults).
+            var initial = draft ?: NewSessionForm(agent = stickyAgent(prefsData.value) ?: "claude")
             draftRestored = draft != null
             if (initialMachineId != null) {
                 if (draft?.machineId != null && draft.machineId != initialMachineId) {
@@ -564,6 +588,24 @@ class NewSessionViewModel(
             // autocomplete dropdown — suggestions belong to typing.
             suppressSuggestions = true
             scheduleDirectoryWork()
+
+            // The hub's spawn defaults seed the form once they arrive (web `hubPeerSpawnDefaults`); Create waits for
+            // them. A hub that cannot say leaves the page on its own defaults, as on the web. On their own
+            // coroutine: the machine is picked and the catalogs asked for meanwhile, as on the web — a slow hub
+            // settings answer must not hold the machine back, or its late arrival would redo the form's defaults
+            // over what the user had already picked.
+            scope.launch {
+                val defaults = try {
+                    gateway.hubSpawnDefaults()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    null
+                }
+                hubDefaults = defaults
+                hubDefaultsPending.value = false
+                if (defaults != null) seedFromHubDefaults(defaults)
+            }
 
             // Draft persistence: every later edit lands in DataStore so
             // backing out never loses input (web `newSessionFormDraft.ts`).
@@ -607,8 +649,8 @@ class NewSessionViewModel(
     val uiState: StateFlow<NewSessionUiState> = combine(
         form,
         machineStore.machines,
-        combine(codexModels, agentAvailability, flavorCatalogs, grokAutoSupport) { codex, availability, flavors, grokAuto ->
-            CatalogState(codex, availability, flavors, grokAuto)
+        combine(codexModels, agentAvailability, flavorCatalogs, grokAutoSupport, hubDefaultsPending) { codex, availability, flavors, grokAuto, hubPending ->
+            CatalogState(codex, availability, flavors, grokAuto, hubPending)
         },
         combine(suggestions, pathExistence, prefsData, outsideWorkspaceRoots, directoryLookupError) {
                 s, exists, stored, outside, lookupError ->
@@ -662,6 +704,7 @@ class NewSessionViewModel(
         val flavors: FlavorCatalogs = FlavorCatalogs(),
         /** Live Grok Auto capability probe (null = unknown, never disables). */
         val grokAutoSupported: Boolean? = null,
+        val hubDefaultsPending: Boolean = true,
     )
 
     private data class DirectoryData(
@@ -673,6 +716,10 @@ class NewSessionViewModel(
     )
 
     // ------------------------------------------------------------ actions --
+
+    /** The agent picked last, when this client can create it (web `loadPreferredAgent`): null when none was picked. */
+    private fun stickyAgent(stored: NewSessionPrefsData): String? =
+        stored.lastAgent?.takeIf { agent -> AgentFlavor.CREATABLE.any { it.id == agent } }
 
     fun setMachine(machineId: String) {
         if (machineId == form.value.machineId) return
@@ -705,7 +752,20 @@ class NewSessionViewModel(
         directoryBrowser.close()
     }
 
+    /** The user's pick: it is remembered, and the hub's defaults no longer replace what was chosen here. */
     fun setAgent(agent: String) {
+        if (agent == form.value.agent) return
+        editedAgent = true
+        if (stickyAgent(prefsData.value) != agent) {
+            val updated = prefsData.value.copy(lastAgent = agent)
+            prefsData.value = updated
+            val target = prefs
+            scope.launch { runCatching { target.writePrefs(updated) } }
+        }
+        switchAgent(agent)
+    }
+
+    private fun switchAgent(agent: String) {
         if (agent == form.value.agent) return
         // A user (or availability-coerced) agent switch ends draft preservation
         // (web `handleAgentChange` clears `preserveRestoredDraftRef`).
@@ -744,6 +804,7 @@ class NewSessionViewModel(
             val next = current.copy(model = model)
             if (current.agent == "codex") reconcileCodexSelections(next) else next
         }
+        editedModel = true
         when (form.value.agent) {
             "agy" -> agyModelPickedByUser = model != "auto"
             "opencode" -> {
@@ -762,6 +823,7 @@ class NewSessionViewModel(
     fun setModelReasoningEffort(value: String) = form.update { it.copy(modelReasoningEffort = value) }
 
     fun setPermissionMode(mode: String) {
+        editedPermission = true
         form.update { current ->
             // Grok `auto` is offered only while the machine supports it (web
             // permission reconcile effect applied at click time too).
@@ -784,6 +846,7 @@ class NewSessionViewModel(
      * deferred via [pendingCursorBase] while the catalog is still loading.
      */
     fun setCursorBase(baseKey: String) {
+        editedModel = true
         if (baseKey == "auto") {
             pendingCursorBase = null
             form.update { it.copy(cursorSelectedBase = "auto", model = "auto") }
@@ -809,6 +872,7 @@ class NewSessionViewModel(
 
     /** Cursor variant row (web `handleCursorEffortChange`) — the wire itself. */
     fun setCursorVariant(wireId: String) {
+        editedModel = true
         val current = form.value
         if (current.agent != "cursor") return
         if (wireId == "auto") {
@@ -829,7 +893,11 @@ class NewSessionViewModel(
         form.update { it.copy(model = wireId) }
     }
 
-    fun setYolo(enabled: Boolean) = form.update { it.copy(yolo = enabled) }
+    fun setYolo(enabled: Boolean) {
+        editedPermission = true
+        editedYolo = true
+        form.update { it.copy(yolo = enabled) }
+    }
 
     fun setSessionType(sessionType: String) {
         confirmCreateDirectory.value = false
@@ -1076,6 +1144,38 @@ class NewSessionViewModel(
         }
     }
 
+    /**
+     * Web's seed effect, once the hub's spawn defaults have arrived (2026-12-04, batch 44 — the owner's decision
+     * that the app open as the web does): the agent is the hub's when no agent is sticky and none was chosen; the
+     * permission mode and the model are the hub's for the flavor when the user chose none and nothing is remembered
+     * for the machine; the YOLO toggle follows the hub's mode too. A restored draft is the user's own form: nothing is
+     * seeded into it.
+     */
+    private fun seedFromHubDefaults(defaults: PeerSpawnDefaults) {
+        if (draftRestored || preserveRestoredDraft) return
+        val sticky = stickyAgent(prefsData.value) != null
+        if (!sticky && !editedAgent && !editedPermission && !editedModel) {
+            NewSessionLogic.hubDefaultAgent(defaults).let { hubAgent -> if (hubAgent != form.value.agent) switchAgent(hubAgent) }
+        }
+        val hubMode = defaults.permissionMode ?: return // a hub without a default mode: nothing more to seed
+        val target = form.value.agent
+        val remapped = resolvePermissionModeForFlavor(hubMode, target)
+        val saved = form.value.machineId?.let { prefsData.value.launchSettings[it]?.get(target) }
+        if (!editedPermission && saved?.permissionMode == null) {
+            when {
+                usesSharedPermissionModeState(target) -> form.update { it.copy(permissionMode = remapped) }
+                // Grok's own mode (its Auto depends on the machine): the mapped mode is one of its own.
+                target == "grok" -> form.update { it.copy(permissionMode = remapped) }
+                // Pi's is managed: nothing to set.
+            }
+        }
+        val hubModel = hubModelFor(defaults, target)
+        if (!editedModel && saved?.model == null && hubModel != null) {
+            form.update { it.copy(model = hubModel, cursorSelectedBase = if (target == "cursor") hubModel else it.cursorSelectedBase) }
+        }
+        if (!editedYolo) form.update { it.copy(yolo = isYoloStylePermissionMode(remapped)) }
+    }
+
     // ---------------------------------------------------------- internals --
 
     private fun pickPath(path: String) {
@@ -1110,19 +1210,23 @@ class NewSessionViewModel(
             }
             return
         }
-        val resolved = resolvePreferredLaunchSettings(
-            agent,
-            prefsData.value.launchSettings[machineId]?.get(agent),
-        )
+        val remembered = prefsData.value.launchSettings[machineId]?.get(agent)
+        val resolved = resolvePreferredLaunchSettings(agent, remembered, hubDefaults?.permissionMode)
+        // Web: a remembered model wins; without one the hub's model for the flavor is inherited.
+        val hubModel = hubModelFor(hubDefaults, agent)
         form.update { current ->
             current.copy(
-                model = resolved.model,
+                model = if (remembered != null) resolved.model else (hubModel ?: resolved.model),
+                cursorSelectedBase = if (remembered == null && agent == "cursor" && hubModel != null) hubModel else current.cursorSelectedBase,
                 effort = resolved.effort,
                 modelReasoningEffort = resolved.modelReasoningEffort,
-                permissionMode = if (usesSharedPermissionModeState(agent)) {
-                    resolved.permissionMode ?: "default"
-                } else {
-                    current.permissionMode
+                permissionMode = when {
+                    usesSharedPermissionModeState(agent) -> resolved.permissionMode ?: defaultPermissionMode(agent)
+                    // Grok keeps its mode out of the remembered settings and takes the hub's on every switch
+                    // (web `grokPermissionMode`), mapped onto its own four — until the user picks one.
+                    agent == "grok" && !editedPermission ->
+                        hubDefaults?.permissionMode?.let { resolvePermissionModeForFlavor(it, agent) } ?: current.permissionMode
+                    else -> current.permissionMode
                 },
             )
         }
@@ -1301,8 +1405,9 @@ class NewSessionViewModel(
                 ?.filter { it.available && AgentFlavor.CREATABLE.any { flavor -> flavor.id == it.agent } }
                 ?.map { it.agent }
                 .orEmpty()
+            // A coerced switch (the chosen agent is not on this machine) is not the user's pick: nothing is made sticky.
             if (available.isNotEmpty() && form.value.agent !in available) {
-                setAgent(available.first())
+                switchAgent(available.first())
             }
         }
     }
@@ -2340,6 +2445,7 @@ class NewSessionViewModel(
             isSpawning = flags.isSpawning,
             spawnError = flags.spawnError,
             canCreate = currentForm.machineId != null &&
+                !catalogs.hubDefaultsPending &&
                 trimmed.isNotEmpty() &&
                 !flags.isSpawning &&
                 !codexImportBusy &&
@@ -2359,6 +2465,7 @@ class NewSessionViewModel(
             piImport = piSection,
             showPiLaunchConfig = showPiLaunchConfig,
             formLocked = formLocked,
+            hubDefaultsPending = catalogs.hubDefaultsPending,
         )
     }
 

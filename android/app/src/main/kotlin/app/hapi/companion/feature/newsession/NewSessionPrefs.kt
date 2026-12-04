@@ -20,6 +20,11 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class NewSessionPrefsData(
     val lastMachineId: String? = null,
+    /**
+     * The agent picked last (web `hapi:newSession:agent`, saved on every pick): the form opens on it, and while
+     * it is there the hub's default agent is not applied (2026-12-04, batch 44).
+     */
+    val lastAgent: String? = null,
     /** Machine id → most-recent-first spawn directories (cap [NewSessionLogic.MAX_RECENT_PATHS]). */
     val recentPaths: Map<String, List<String>> = emptyMap(),
     /**
