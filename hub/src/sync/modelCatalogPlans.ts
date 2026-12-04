@@ -151,6 +151,8 @@ export interface CatalogPlan {
     unavailable?: { model: string; reasonCode: string }
     /** The asked-for model could not be used and another was chosen instead (no explicit pick to refuse). */
     fallback?: { from: string; to: string }
+    /** The model is on the gateway the machine itself uses for this agent, so an agent process started before the catalog can run it as it is. */
+    ownGateway: boolean
 }
 
 interface ClaudeTarget {
@@ -301,20 +303,21 @@ function dshDefaultRowForUnconfiguredMachine(
 export function buildSessionLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     const { catalog, machineId, agent, reachability } = input
     if (!isActiveFor(catalog, machineId, agent)) {
-        return { sourceId: null }
+        return { sourceId: null, ownGateway: false }
     }
 
     if (agent === 'claude') {
         const resolved = resolveClaudeTarget(catalog, machineId, input.model, input.modelSourceId, reachability)
         if (resolved.unavailable) {
-            return { sourceId: null, unavailable: resolved.unavailable }
+            return { sourceId: null, ownGateway: false, unavailable: resolved.unavailable }
         }
         const target = resolved.target
-        if (!target) return { sourceId: null }
+        if (!target) return { sourceId: null, ownGateway: false }
         const env = claudeLaunchEnv(target.source, target.claudeModel)
-        if (Object.keys(env).length === 0 || !target.claudeModel) return { sourceId: target.source.id, model: input.model === null ? null : undefined }
+        if (Object.keys(env).length === 0 || !target.claudeModel) return { sourceId: target.source.id, ownGateway: target.source.id === ownSourceId(catalog, machineId, 'claude'), model: input.model === null ? null : undefined }
         const plan: CatalogPlan = {
             sourceId: target.source.id,
+            ownGateway: target.source.id === ownSourceId(catalog, machineId, 'claude'),
             model: target.claudeModel,
             launch: { catalogRevision: catalog.revision, claude: { sourceId: target.source.id, env } },
         }
@@ -343,6 +346,7 @@ export function buildSessionLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     }
     const plan: CatalogPlan = {
         sourceId: null,
+        ownGateway: false,
         ...(routes.length > 0 ? { launch: { catalogRevision: catalog.revision, dsh: { routes } } } : {}),
     }
 
@@ -362,11 +366,13 @@ export function buildSessionLaunchPlan(input: CatalogPlanInput): CatalogPlan {
                 plan.sourceId = fallback?.source.id ?? null
             }
             plan.fallback = { from: input.model ?? '', to: plan.model ?? '' }
+            plan.ownGateway = Boolean(ownId)
         }
         return plan
     }
     if (parsed && parsed.route === DSH_OWN_ROUTE) {
         plan.sourceId = ownId ?? null
+        plan.ownGateway = Boolean(ownId)
         // On a machine with no dsh of its own the fixed route has no key: the
         // same model on a catalog gateway is used instead.
         if (!ownId) {
@@ -390,6 +396,7 @@ export function buildSessionLaunchPlan(input: CatalogPlanInput): CatalogPlan {
         }
     }
     if (ownId && !parsed) plan.sourceId = ownId
+    if (ownId && !parsed) plan.ownGateway = true
     return plan
 }
 

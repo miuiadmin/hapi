@@ -233,9 +233,40 @@ Settings page; the hub writes them to `settings.json`.
 | `providerCredentials` | – | Voice and dictation keys saved from Settings. |
 | `elevenLabsMaxDurationSeconds` | `1800` | See `ELEVENLABS_MAX_DURATION_SECONDS`. |
 | `vapidKeys` | Generated | Web Push keys. Do not edit. |
-| `agentModelConfig` | – | The hub-wide agent model configuration written by **Settings → Models**; absent until the first save. See below. |
+| `modelCatalog` | – | The hub's model catalog — gateways with a key per agent and the models each offers — written by **Settings → Models**; absent until the first runner that can be read has connected. Holds keys. See below. |
+| `agentModelConfig` | – | The hub-wide agent model configuration written by **Settings → Models → Advanced**; absent until the first save. See below. |
 
-### Agent model configuration
+### Model catalog
+
+**Settings → Models** keeps one list of models for every machine (hub owner
+only). After the upgrade nothing has to be set up: when a runner connects,
+the hub reads which gateways, keys and models that machine uses for Claude
+Code and DSH, tries every gateway from that machine, and reads the models
+each gateway offers. The keys are stored on the hub and shown only by their
+last four characters.
+
+- **The picker in a conversation** shows the same list on every machine,
+  grouped by gateway, the machine's own gateway first. A model the machine
+  cannot reach stays in the list, greyed out, with the reason. Picking a
+  model switches to it; the hub hands the session's agent what it needs for
+  that gateway (its address and key), so switching to a model of another
+  machine's gateway works the same way. DSH switches without a restart;
+  Claude Code restarts with the conversation resumed, as it does for every
+  model change.
+- **Shown models**: only the models the machines run on today are shown at
+  first. Everything else a gateway lists is kept in **Settings → Models**,
+  where ticking a model adds it to the pickers; "Show more models…" at the
+  end of a picker opens the same list.
+- Runners too old to be read, and machines whose agent the hub cannot read
+  (for example a Claude Code login that is not a key), are left exactly as
+  they were.
+- The catalog covers the hub's own namespace and the agents Claude Code and
+  DSH.
+- To switch it off, use **Disable** on the page: every machine goes back to
+  what it had, and nothing on the machines has to be undone.
+
+### Agent model configuration (advanced)
+
 
 **Settings → Models** (hub owner only) keeps one model configuration on the
 hub and pushes it to every runner that can apply it, so an agent's endpoint,

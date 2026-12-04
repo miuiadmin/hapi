@@ -78,11 +78,15 @@ export interface SpawnPlanContext {
 
 type CatalogMutation = (current: ModelCatalog | null) => ModelCatalogMutation<null> | null
 
-/** A model was picked that this machine cannot use (its gateway is out of reach from there, or its key was refused). */
+/**
+ * A model was picked that cannot be used where the session runs: the gateway
+ * is out of reach from the machine, its key was refused, or the session's
+ * agent process was started before the catalog existed and cannot be moved.
+ */
 export class ModelUnavailableError extends Error {
     readonly reasonCode: string
-    constructor(unavailable: { model: string; reasonCode: string }) {
-        super(`This model cannot be used on this machine (${unavailable.reasonCode})`)
+    constructor(unavailable: { model: string; reasonCode: string }, place = 'on this machine') {
+        super(`This model cannot be used ${place} (${unavailable.reasonCode})`)
         this.name = 'ModelUnavailableError'
         this.reasonCode = unavailable.reasonCode
     }

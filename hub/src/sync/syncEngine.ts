@@ -6334,6 +6334,18 @@ export class SyncEngine {
         const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId })
         if (!plan) return null
         if (plan.unavailable) throw new ModelUnavailableError(plan.unavailable)
+        if (session.metadata?.capabilities?.modelCatalogLaunch !== true) {
+            // The session's agent process was started by a CLI from before the
+            // catalog: it cannot be told which gateway to run on. A model of the
+            // machine's own gateway still works; one of another gateway is refused.
+            if (!plan.ownGateway) {
+                throw new ModelUnavailableError(
+                    { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: 'session-started-before-catalog' },
+                    'in this session'
+                )
+            }
+            return { model: plan.model, launch: undefined, sourceId: plan.sourceId }
+        }
         return { model: plan.model, launch: plan.launch, sourceId: plan.sourceId }
     }
 
@@ -8969,16 +8981,18 @@ export class SyncEngine {
     async listDshModelsForSession(sessionId: string): Promise<RpcListDshModelsResponse> {
         const session = this.sessionCache.getSession(sessionId)
         const machineId = session?.metadata?.machineId
-        if (machineId) {
+        // A session whose agent process predates the catalog switches models the way it always did.
+        if (machineId && session.metadata?.capabilities?.modelCatalogLaunch === true) {
             const fromCatalog = await this.modelCatalog.listDshModels(machineId, {
                 model: session.model,
                 modelSourceId: session.metadata?.modelSourceId,
             })
             if (fromCatalog) {
-                // The live process alone knows which reasoning efforts the current model offers.
+                // The live process alone knows which model the session is on right now and which reasoning efforts it offers.
                 const live = await this.rpcGateway.listDshModelsForSession(sessionId).catch(() => null)
                 return {
                     ...fromCatalog,
+                    ...(live?.currentModelId !== undefined ? { currentModelId: live.currentModelId } : {}),
                     ...(live?.effortOptions !== undefined ? { effortOptions: live.effortOptions } : {}),
                     ...(live?.currentEffortId !== undefined ? { currentEffortId: live.currentEffortId } : {}),
                 }

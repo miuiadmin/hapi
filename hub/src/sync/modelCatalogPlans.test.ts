@@ -145,6 +145,7 @@ describe('model catalog plans', () => {
     it('refuses a Claude pick the machine cannot use, instead of silently running something else', () => {
         expect(plan('m-home', 'claude', claudeCatalogValue(WORK, 'qwen4-max'))).toEqual({
             sourceId: null,
+            ownGateway: false,
             unavailable: { model: 'qwen4-max', reasonCode: 'network' },
         })
         // DeepSeek holds no key for Claude Code.
@@ -165,6 +166,10 @@ describe('model catalog plans', () => {
 
     it('resolves Claude aliases through the machine\'s own seats', () => {
         expect(plan('m-home', 'claude', 'haiku')).toMatchObject({ sourceId: HOME, model: 'glm-5.3-flash[1m]' })
+        expect(plan('m-home', 'claude', null)?.ownGateway).toBe(true)
+        expect(plan('m-new', 'claude', claudeCatalogValue(WORK, 'qwen4-max'))?.ownGateway).toBe(false)
+        expect(plan('m-home', 'dsh', dshModelValue('deepseek-official', 'glm-5.3'))?.ownGateway).toBe(true)
+        expect(plan('m-home', 'dsh', dshModelValue('hapi-cccccccc', 'deepseek-reasoner'))?.ownGateway).toBe(false)
         // A seat that is itself an alias names nothing of this gateway: the gateway's default, and the plan says so.
         expect(plan('m-home', 'claude', 'opus')).toMatchObject({ sourceId: HOME, model: 'glm-5.4[1m]', fallback: { from: 'opus', to: 'glm-5.4[1m]' } })
         expect(plan('m-home', 'claude', 'default')).toMatchObject({ sourceId: HOME, model: 'default' })
@@ -222,9 +227,9 @@ describe('model catalog plans', () => {
     })
 
     it('changes nothing for a machine the catalog does not answer for', () => {
-        expect(plan('m-legacy', 'claude', null)).toEqual({ sourceId: null })
-        expect(plan('m-legacy', 'dsh', dshModelValue('deepseek-official', 'deepseek-v4-flash'))).toEqual({ sourceId: null })
-        expect(plan('m-nowhere', 'dsh', null)).toEqual({ sourceId: null })
+        expect(plan('m-legacy', 'claude', null)).toEqual({ sourceId: null, ownGateway: false })
+        expect(plan('m-legacy', 'dsh', dshModelValue('deepseek-official', 'deepseek-v4-flash'))).toEqual({ sourceId: null, ownGateway: false })
+        expect(plan('m-nowhere', 'dsh', null)).toEqual({ sourceId: null, ownGateway: false })
     })
 
     it("lists for Claude Code: Default, then each gateway's ticked models, the machine's own first, unreachable ones greyed", () => {

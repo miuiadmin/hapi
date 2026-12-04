@@ -54,6 +54,8 @@ export type OpencodeClearOperation = z.infer<typeof OpencodeClearOperationSchema
 const SessionCapabilitiesSchema = z.object({
     concurrentClients: z.boolean().optional(),
     terminal: z.boolean().optional(),
+    /** This session's agent process can be started from what the hub's model catalog says (a wrapper of a CLI that knows launch plans). */
+    modelCatalogLaunch: z.boolean().optional(),
     conversationHistory: ConversationHistoryCapabilitiesSchema.optional()
 })
 

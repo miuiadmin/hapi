@@ -110,7 +110,7 @@ describe('SyncEngine with the model catalog', () => {
         await engine.getModelCatalog().collectMachine('m-home')
         const homeId = (await engine.getModelCatalog().status()).catalog!.sources[0]!.id
 
-        const session = engine.getOrCreateSession('catalog-claude', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
+        const session = engine.getOrCreateSession('catalog-claude', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
         ;(engine.getSession(session.id) as { active: boolean }).active = true
 
         await engine.applySessionConfig(session.id, { model: `${homeId}:glm-5.4[1m]` })
@@ -143,7 +143,7 @@ describe('SyncEngine with the model catalog', () => {
         await engine.getModelCatalog().collectMachine('m-work')
         const workId = (await engine.getModelCatalog().status()).catalog!.sources.find((source) => source.baseUrl === WORK)!.id
 
-        const session = engine.getOrCreateSession('catalog-refused', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
+        const session = engine.getOrCreateSession('catalog-refused', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
         ;(engine.getSession(session.id) as { active: boolean }).active = true
         await expect(engine.applySessionConfig(session.id, { model: `${workId}:qwen4-max` })).rejects.toBeInstanceOf(ModelUnavailableError)
         expect(calls.configured).toHaveLength(0)
@@ -157,7 +157,7 @@ describe('SyncEngine with the model catalog', () => {
     it('keeps a dsh session\'s live reasoning efforts next to the catalog list, and hands dsh its routes', async () => {
         const { engine, calls } = make()
         await engine.getModelCatalog().collectMachine('m-home')
-        const session = engine.getOrCreateSession('catalog-dsh', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
+        const session = engine.getOrCreateSession('catalog-dsh', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
         ;(engine.getSession(session.id) as { active: boolean }).active = true
         const models = await engine.listDshModelsForSession(session.id)
         expect(models.catalogRevision).toBeDefined()
@@ -176,9 +176,47 @@ describe('SyncEngine with the model catalog', () => {
         await engine.getModelCatalog().collectMachine('m-old')
         expect((await engine.getModelCatalog().status()).machines.find((row) => row.machineId === 'm-old')?.claude.status).toBe('old-runner')
         expect(await engine.listClaudeModelsForMachine('m-old')).toEqual({ success: true, availableModels: [{ value: 'opus' }] })
-        const session = engine.getOrCreateSession('old-runner-session', { path: '/tmp/project', host: 'm-old.local', flavor: 'claude', machineId: 'm-old' }, { requests: {}, completedRequests: {} }, 'default')
+        const session = engine.getOrCreateSession('old-runner-session', { path: '/tmp/project', host: 'm-old.local', flavor: 'claude', machineId: 'm-old', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
         ;(engine.getSession(session.id) as { active: boolean }).active = true
         await engine.applySessionConfig(session.id, { model: 'opus' })
         expect(calls.configured).toEqual([{ config: { model: 'opus' }, extra: undefined }])
+    })
+
+    it('leaves a session whose agent process predates the catalog on its own gateway: models of it switch, models of another gateway are refused', async () => {
+        const { engine, gateway, calls, addMachine } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        const sources = (await engine.getModelCatalog().status()).catalog!.sources
+        const homeId = sources.find((source) => source.baseUrl === HOME)!.id
+        gateway.rpcGateway.listDshModelsForSession = (async () => ({ success: true, availableModels: [{ modelId: dshModelValue('deepseek-official', 'glm-5.3') }], currentModelId: dshModelValue('deepseek-official', 'glm-5.3') })) as never
+
+        const session = engine.getOrCreateSession('started-before-catalog', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
+        ;(engine.getSession(session.id) as { active: boolean }).active = true
+
+        // Its own gateway's model: switched as before, with no launch plan (the process would not understand one).
+        await engine.applySessionConfig(session.id, { model: `${homeId}:glm-5.4[1m]` })
+        expect(calls.configured).toEqual([{ config: { model: 'glm-5.4[1m]' }, extra: undefined }])
+
+        // The same on the hub is what the machine uses for dsh: its list is the live one.
+        const dshSession = engine.getOrCreateSession('started-before-catalog-dsh', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
+        const models = await engine.listDshModelsForSession(dshSession.id)
+        expect(models.catalogRevision).toBeUndefined()
+        expect(models.availableModels?.map((row) => row.modelId)).toEqual([dshModelValue('deepseek-official', 'glm-5.3')])
+
+        // From the company machine the home gateway is in reach, but a process from before the catalog cannot be moved onto it.
+        addMachine('m-work', [MACHINE_CAPABILITIES.ModelCatalog])
+        await engine.getModelCatalog().collectMachine('m-work')
+        const homeSource = (await engine.getModelCatalog().status()).catalog!.sources.find((source) => source.baseUrl === HOME)!.id
+        const workSession = engine.getOrCreateSession('started-before-catalog-work', { path: '/tmp/project', host: 'm-work.local', flavor: 'claude', machineId: 'm-work' }, { requests: {}, completedRequests: {} }, 'default')
+        ;(engine.getSession(workSession.id) as { active: boolean }).active = true
+        const before = calls.configured.length
+        await expect(engine.applySessionConfig(workSession.id, { model: `${homeSource}:glm-5.4[1m]` })).rejects.toMatchObject({ reasonCode: 'session-started-before-catalog' })
+        expect(calls.configured).toHaveLength(before)
+
+        // The same session, started again by a runner that knows the catalog (its wrapper says so): the pick goes through.
+        const metadata = engine.getSession(workSession.id)!.metadata as { capabilities?: Record<string, unknown> }
+        metadata.capabilities = { ...metadata.capabilities, modelCatalogLaunch: true }
+        await engine.applySessionConfig(workSession.id, { model: `${homeSource}:glm-5.4[1m]` })
+        expect(calls.configured[before]?.config).toEqual({ model: 'glm-5.4[1m]' })
+        expect((calls.configured[before]?.extra as { launch?: { claude?: { sourceId?: string } } })?.launch?.claude?.sourceId).toBe(homeSource)
     })
 })
