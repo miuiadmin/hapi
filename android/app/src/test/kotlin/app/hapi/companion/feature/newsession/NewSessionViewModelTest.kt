@@ -2742,6 +2742,21 @@ class NewSessionViewModelTest {
         assertFalse(vm.uiState.value.noAgentsAvailable)
     }
 
+    /** ★ A failed check says the page's own sentence (the web's `agentAvailabilityFailed`), never the hub's envelope:
+     * on the emulator (2026-12-04 13:14) the line stood there as `HTTP 500: {"error":"RPC handler not registered: …"}`. */
+    @Test
+    fun `a failed check says the page's sentence, not the envelope`() = runTest {
+        val gateway = FakeGateway().apply {
+            availabilityThrows = ApiError(status = 500, code = "RPC handler not registered: ref-machine:agent-availability", body = null)
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+
+        val error = vm.uiState.value.agentAvailabilityError
+        assertEquals(NewSessionStrings().agentAvailabilityFailed, error)
+        assertFalse(error.orEmpty().contains("HTTP"), "the envelope: $error")
+    }
+
     /** While the check runs, and after it failed, no agent is listed as lacking: the web's `agentOptions` is empty then. */
     @Test
     fun `a running or failed check lists no agents`() = runTest {

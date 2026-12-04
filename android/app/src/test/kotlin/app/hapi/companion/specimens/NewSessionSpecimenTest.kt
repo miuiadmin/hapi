@@ -362,16 +362,59 @@ class NewSessionSpecimenTest {
         assertEquals(0, compose.onAllNodesWithText("重试").fetchSemanticsNodes().size)
     }
 
-    /** The check failed: red, with an underlined Retry that asks again. */
+    /**
+     * The check failed: red, with an underlined Retry that asks again — and where the web has them.
+     * ★ Measured since 2026-12-04 13:14, on the emulator: Retry stood 12px off the screen's edge (the 12px of its
+     * start padding were left out of its reported width), and the sentence was the hub's envelope where the web says
+     * its own. Web `newsession-failed` (zh-CN, 412 wide): the sentence at 12, Retry 24 wide with its right edge at
+     * 402, the two on one line, the row 33 high.
+     */
     @Test
     fun aFailedCheckOffersRetry() {
         val calls = Calls()
         show(SpecimenTheme.Light, checkingState().copy(agentAvailabilityLoading = false, agentAvailabilityError = "无法检查已安装的 Agent。"), calls, animate = true)
+        val sentence = box(text("无法检查已安装的 Agent。"))
+        val retry = box(text("重试"))
         compose.onNodeWithText("无法检查已安装的 Agent。").assertIsDisplayed()
+        assertClose(12.dp, sentence.left, "the sentence starts at the row's 12")
+        assertClose(16.dp, sentence.height(), "one line of 16")
+        // Retry's box, as the tree gives it, is its word, the 12 before it and the 2 above and below (the padded
+        // node); in the row it lays out 16 tall.
+        assertClose(24.dp, retry.width() - 12.dp, "Retry is a 24px word", slack = 3f)
+        assertClose(402.dp, retry.right, "Retry ends 10 from the screen's edge (the row's `pr-[10px]`)", slack = 1f)
+        assertClose(20.dp, retry.height(), "the word and the 2 above and below that make it touchable")
+        assertClose(sentence.top, retry.top + 2.dp, "on the sentence's line")
+        assertClose(sentence.right, retry.left, "the sentence's box ends where Retry's 12 begin (`gap-3`)")
         assertClose(33.dp, box(tag("new-session-agent-note")).height(), "8 + 16 + 8 and the hairline")
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-failed-light.png")
         compose.onNodeWithText("重试").performClick()
         compose.waitForIdle()
         assertEquals(1, calls.retry)
+    }
+
+    /**
+     * ★ The same line with the sentence that wraps (the web's `runnerUpgradeRequired`, in English): the sentence two
+     * lines (32), Retry a 16px word centred beside it, 12 after the sentence's box, ending at 402; the row 49 high.
+     * Web `newsession-failedupgrade` (en, 412 wide): the sentence `[12, 457, 348, 32]`, Retry `[372, 465, 30, 16]`.
+     */
+    @Test
+    @Config(qualifiers = "en-rUS-w412dp-h915dp-xxhdpi")
+    fun aFailedCheckWithAWrappingSentenceLeavesRetryBesideIt() {
+        val words = "Upgrade and restart this machine's HAPI runner before creating sessions."
+        show(SpecimenTheme.Light, checkingState().copy(agentAvailabilityLoading = false, agentAvailabilityError = words), animate = true)
+        val sentence = box(text(words))
+        val retry = box(text("Retry"))
+        compose.onNodeWithText(words).assertIsDisplayed()
+        assertClose(12.dp, sentence.left, "the sentence starts at 12")
+        assertClose(32.dp, sentence.height(), "two lines of 16")
+        // The test's font is a little narrower than the web's: the word's width is given room.
+        assertClose(348.dp, sentence.width(), "the sentence's box: what is left of 390 after Retry's 12 and its word (web: 348)", slack = 6f)
+        assertClose(30.dp, retry.width() - 12.dp, "Retry is a 30px word in English (web: 30)", slack = 6f)
+        assertClose(sentence.right, retry.left, "12 after the sentence's box: its end is where Retry's box begins")
+        assertClose(402.dp, retry.right, "Retry ends at 402", slack = 1f)
+        assertClose(sentence.top + 8.dp, retry.top + 2.dp, "centred beside the two lines: 8 down (the tree's box has the 2 above the word)")
+        assertClose(49.dp, box(tag("new-session-agent-note")).height(), "8 + 32 + 8 and the hairline")
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-failed-upgrade-en-light.png")
     }
 
     /** None installed: red, and nothing to press. */

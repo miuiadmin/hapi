@@ -1462,9 +1462,12 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   `(Not installed or not on PATH)`, or `(Invalid runner configuration)` when
   that was the hub's reason; a flavor the hub did not speak of counts as not
   installed. Under them one line at most: still checking (the hint colour),
-  the check failed (red, with an underlined **Retry**), or none installed
-  (red, with nothing to press) — and nothing at all before a machine is
-  chosen, since nothing is asked then.
+  the check failed (red: the page's own sentence — "Could not check
+  installed Agents.", or that the machine's runner is outdated — never the
+  hub's envelope; an underlined **Retry** ends the row, and a sentence that
+  wraps leaves it a 16dp word centred beside the text, 12dp after), or none
+  installed (red, with nothing to press) — and nothing at all before a
+  machine is chosen, since nothing is asked then.
 - **The rest.** The model, the effort, the permission mode, the collaboration
   mode, the fast mode and the agent mode are select rows — the effort,
   collaboration and fast ones `(optional)`; the app's two effort lists (launch

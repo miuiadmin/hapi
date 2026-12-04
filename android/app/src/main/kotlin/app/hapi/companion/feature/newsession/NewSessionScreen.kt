@@ -294,7 +294,9 @@ internal fun NewSessionContent(
                 NoteRow(modifier = Modifier.testTag("new-session-agent-note")) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(error.orEmpty(), style = small, color = HapiPalette.red600, modifier = Modifier.weight(1f))
-                        // `underline`: a 16px word; the 2px more it takes to touch are not the row's (it lays out 16 tall).
+                        // `underline`: a 16px word after the sentence's box (`gap-3`: its 12px of start padding, which
+                        // count — the first build left them out of the reported width, and Retry stood 12px off the
+                        // screen's edge, 2026-12-04 13:14); the 2px more it takes to touch are not the row's (it lays out 16 tall).
                         Text(
                             text = stringResource(R.string.new_session_retry),
                             style = small,
@@ -304,7 +306,7 @@ internal fun NewSessionContent(
                                 .layout { measurable, constraints ->
                                     val word = measurable.measure(constraints)
                                     val extra = (word.height - 16.dp.roundToPx()) / 2
-                                    layout(word.width - 12.dp.roundToPx(), word.height - 2 * extra) { word.place(0, -extra) }
+                                    layout(word.width, word.height - 2 * extra) { word.place(0, -extra) }
                                 }
                                 .clickable(enabled = !locked, onClick = onRetryAgentAvailability)
                                 .padding(start = 12.dp, top = 2.dp, bottom = 2.dp),

@@ -1272,10 +1272,12 @@ class NewSessionViewModel(
                 if (error.code == "runner_upgrade_required") {
                     AgentAvailabilityUi.Failed(strings.runnerUpgradeRequired, upgradeRequired = true)
                 } else {
-                    AgentAvailabilityUi.Failed(error.message ?: strings.agentAvailabilityFailed)
+                    // The page's own sentence (the web's `agentAvailabilityFailed`), never the hub's envelope:
+                    // on the emulator the line stood there as `HTTP 500: {"error":"RPC handler not registered: …"}`.
+                    AgentAvailabilityUi.Failed(strings.agentAvailabilityFailed)
                 }
-            } catch (error: Exception) {
-                AgentAvailabilityUi.Failed(error.message ?: strings.agentAvailabilityFailed)
+            } catch (_: Exception) {
+                AgentAvailabilityUi.Failed(strings.agentAvailabilityFailed)
             }
             if (form.value.machineId != machineId) return@launch
             agentAvailability.value = state
