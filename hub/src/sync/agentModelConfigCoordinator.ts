@@ -10,9 +10,15 @@ import {
     type MachineAgentModelConfigFlavorReport,
     type MachineAgentModelConfigReport,
     type MachineModelConfigSyncState,
+    type PreviewAgentModelConfigMachine,
+    type PreviewAgentModelConfigResponse,
+    type UpdateAgentModelConfigRequest,
 } from '@hapi/protocol'
+import type { AgentModelFlavorApplyResult } from '@hapi/protocol/agentModelConfig'
+import { normalizeAgentModelConfigInput } from '../config/agentModelConfig'
 import type { Machine } from './machineCache'
 
+const FLAVORS: readonly AgentModelConfigFlavor[] = ['claude', 'dsh']
 const DEFAULT_BACKOFF_SCHEDULE_MS = [5_000, 15_000, 45_000, 120_000] as const
 const DEFAULT_BACKOFF_CAP_MS = 300_000
 
@@ -41,6 +47,8 @@ export type AgentModelConfigCoordinatorDeps = {
         machineId: string,
         request: ApplyAgentModelConfigRequest
     ) => Promise<ApplyAgentModelConfigResponse>
+    /** Called after a runner took a configuration (never for a dry run). */
+    onApplied?: (machineId: string, response: ApplyAgentModelConfigResponse) => void
     now?: () => number
     backoffScheduleMs?: readonly number[]
     backoffCapMs?: number
@@ -72,6 +80,7 @@ function responseToReport(response: ApplyAgentModelConfigResponse): MachineAgent
             ...(result.envConflicts?.length ? { envConflicts: result.envConflicts } : {}),
             ...(result.credentialChanged !== undefined ? { credentialChanged: result.credentialChanged } : {}),
             ...(result.error ? { error: clampError(result.error) } : {}),
+            ...(result.note ? { note: clampError(result.note) } : {}),
         }
     }
     return {
@@ -79,6 +88,10 @@ function responseToReport(response: ApplyAgentModelConfigResponse): MachineAgent
         appliedAt: response.appliedAt,
         flavors,
     }
+}
+
+function hasUnsupportedFlavor(report: MachineAgentModelConfigReport | null): boolean {
+    return FLAVORS.some((flavor) => report?.flavors?.[flavor]?.state === 'unsupported')
 }
 
 function machineHasCapability(machine: Machine | undefined, record: MachineSyncRecord | undefined): boolean {
@@ -96,16 +109,19 @@ function machineLabel(machine: Machine): string {
 
 function summarizeFlavorStates(
     flavors: Partial<Record<AgentModelConfigFlavor, MachineAgentModelConfigFlavorReport>>
-): 'synced' | 'drifted' | 'conflict' | 'error' {
+): 'synced' | 'drifted' | 'conflict' | 'unsupported' | 'error' {
     let hasDrifted = false
+    let hasUnsupported = false
     let hasConflict = false
     for (const entry of Object.values(flavors)) {
         if (!entry) continue
         if (entry.state === 'error') return 'error'
         if (entry.state === 'drifted') hasDrifted = true
+        if (entry.state === 'unsupported') hasUnsupported = true
         if (entry.state === 'conflict') hasConflict = true
     }
     if (hasDrifted) return 'drifted'
+    if (hasUnsupported) return 'unsupported'
     if (hasConflict) return 'conflict'
     return 'synced'
 }
@@ -165,8 +181,11 @@ export class AgentModelConfigCoordinator {
         record.seenRpcRegister = true
         // Reconnect / fresh runner registration resets backoff so recovery is immediate.
         record.nextRetryAt = null
+        // A flavor the machine could not support may be supportable now (the
+        // launch settings changed with the restart), so ask again on every connect.
+        const askAgain = hasUnsupportedFlavor(record.lastReport)
 
-        void this.maybeAutoPush(event.machineId, 'rpc-register')
+        void this.maybeAutoPush(event.machineId, 'rpc-register', askAgain)
     }
 
     /**
@@ -184,7 +203,18 @@ export class AgentModelConfigCoordinator {
 
         const record = this.getOrCreateRecord(machineId)
         if (report) {
-            record.lastReport = report
+            // A runner that cannot support a flavor applies nothing for it and so
+            // has nothing to say about it later. What the last push learned
+            // ("unsupported", and why) stays on record until the next push answers.
+            const flavors: Partial<Record<AgentModelConfigFlavor, MachineAgentModelConfigFlavorReport>> = { ...report.flavors }
+            const before = record.lastReport?.flavors
+            for (const flavor of FLAVORS) {
+                const earlier = before?.[flavor]
+                if (!report.flavors[flavor] && earlier?.state === 'unsupported') {
+                    flavors[flavor] = earlier
+                }
+            }
+            record.lastReport = { ...report, flavors }
             if (report.appliedAt !== undefined) {
                 record.lastSyncAt = report.appliedAt
             }
@@ -195,7 +225,8 @@ export class AgentModelConfigCoordinator {
 
     private async maybeAutoPush(
         machineId: string,
-        trigger: 'rpc-register' | 'heartbeat'
+        trigger: 'rpc-register' | 'heartbeat',
+        evenIfInSync = false
     ): Promise<void> {
         let config: HubAgentModelConfig | null
         try {
@@ -214,7 +245,7 @@ export class AgentModelConfigCoordinator {
         }
 
         const reportedRevision = record.lastReport?.revision ?? null
-        if (reportedRevision !== null && reportedRevision >= config.revision) {
+        if (reportedRevision !== null && reportedRevision >= config.revision && !evenIfInSync) {
             // Runner is already at (or ahead of) hub revision. If healthy, clear
             // any stale transient push error. Never overwrite drift automatically.
             if (summarizeFlavorStates(record.lastReport?.flavors ?? {}) !== 'error') {
@@ -255,6 +286,9 @@ export class AgentModelConfigCoordinator {
         const run = (async (): Promise<ApplyAgentModelConfigResponse | null> => {
             try {
                 const response = await this.deps.applyToMachine(machineId, request)
+                if (response.ok) {
+                    this.deps.onApplied?.(machineId, response)
+                }
                 const report = responseToReport(response)
                 record.lastReport = report
                 record.lastSyncAt = response.appliedAt || this.now()
@@ -365,6 +399,47 @@ export class AgentModelConfigCoordinator {
                 flavors: responseToReport(applyResult).flavors,
             }
         return { machine: status, applyResult }
+    }
+
+    /**
+     * What saving `input` would do on every machine, asked of the runners
+     * themselves (a dry run there writes nothing). Machines that are away or
+     * too old are listed as such.
+     */
+    async preview(input: UpdateAgentModelConfigRequest): Promise<PreviewAgentModelConfigResponse> {
+        const current = await this.deps.readConfig()
+        const candidate = normalizeAgentModelConfigInput(input)
+        const revision = (current?.revision ?? 0) + 1
+        const machines = this.deps.listMachines()
+        const previewed: PreviewAgentModelConfigMachine[] = await Promise.all(machines.map(async (machine) => {
+            const base = {
+                machineId: machine.id,
+                name: machineLabel(machine),
+                online: machine.active === true,
+                capable: machineHasCapability(machine, this.records.get(machine.id)),
+            }
+            if (!base.online) return { ...base, outcome: 'offline' as const, flavors: {} }
+            if (!base.capable) return { ...base, outcome: 'needs-upgrade' as const, flavors: {} }
+            try {
+                const response = await this.deps.applyToMachine(machine.id, {
+                    revision,
+                    profile: resolveEffectiveProfile(candidate, machine.id),
+                    dryRun: true,
+                })
+                return {
+                    ...base,
+                    outcome: 'previewed' as const,
+                    flavors: (response.flavors ?? {}) as Partial<Record<AgentModelConfigFlavor, AgentModelFlavorApplyResult>>,
+                    ...(response.error ? { error: clampError(response.error) } : {}),
+                }
+            } catch (error) {
+                return { ...base, outcome: 'error' as const, flavors: {}, error: clampError(error instanceof Error ? error.message : 'The runner did not answer') }
+            }
+        }))
+        return {
+            revision,
+            machines: previewed.sort((a, b) => a.name.localeCompare(b.name) || a.machineId.localeCompare(b.machineId)),
+        }
     }
 
     async getStatus(): Promise<{

@@ -1,5 +1,8 @@
+import { join } from 'node:path'
 import type { DshModelsResponse, DshReasoningEffortOption } from '@hapi/protocol/apiTypes'
 import { createDshBackend } from '@/dsh/utils/dshBackend'
+import { managedDshOverlayPath, withDshManagedModelConfigEnv } from '@/agentModelConfig/dshEnv'
+import { configuration } from '@/configuration'
 
 export type ListDshModelsForMachineResponse = DshModelsResponse
 
@@ -36,7 +39,8 @@ let inflight: Promise<ListDshModelsForMachineResponse> | null = null
  * field for it). The session is throwaway and closed right after.
  */
 async function runDshModelsProbe(): Promise<ListDshModelsForMachineResponse> {
-    const backend = createDshBackend()
+    // Asked of dsh as sessions get it, hub model overlay included.
+    const backend = createDshBackend(withDshManagedModelConfigEnv(process.env, managedDshOverlayPath(join(configuration.happyHomeDir, 'agent-model-config'))))
     try {
         const result = await Promise.race([
             (async () => {
@@ -107,6 +111,14 @@ async function runDshModelsProbe(): Promise<ListDshModelsForMachineResponse> {
     } finally {
         await backend.disconnect().catch(() => {})
     }
+}
+
+/**
+ * Drop the cached DSH model list after the hub overlay changed it, so the next
+ * request asks dsh again.
+ */
+export function invalidateDshModelsCache(): void {
+    cache = null
 }
 
 export async function listDshModelsForMachine(): Promise<ListDshModelsForMachineResponse> {

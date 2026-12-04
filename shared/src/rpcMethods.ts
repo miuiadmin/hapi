@@ -92,7 +92,9 @@ export const RPC_METHODS = {
     /** Machine-level: create a bot's home folder and seed its rules file. */
     PrepareBotHome: 'prepare-bot-home',
     /** Machine-level: apply hub-centralized non-secret model config to local agent files. */
-    ApplyAgentModelConfig: 'apply-agent-model-config'
+    ApplyAgentModelConfig: 'apply-agent-model-config',
+    /** Machine-level, read-only: what the machine's agent model configuration is now. */
+    InspectAgentModelConfig: 'inspect-agent-model-config'
 } as const
 
 export const RPC_TARGET_MISSING_ERROR_CODE = 'rpc_target_missing' as const

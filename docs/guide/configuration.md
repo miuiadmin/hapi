@@ -233,6 +233,43 @@ Settings page; the hub writes them to `settings.json`.
 | `providerCredentials` | – | Voice and dictation keys saved from Settings. |
 | `elevenLabsMaxDurationSeconds` | `1800` | See `ELEVENLABS_MAX_DURATION_SECONDS`. |
 | `vapidKeys` | Generated | Web Push keys. Do not edit. |
+| `agentModelConfig` | – | The hub-wide agent model configuration written by **Settings → Models**; absent until the first save. See below. |
+
+### Agent model configuration
+
+**Settings → Models** (hub owner only) keeps one model configuration on the
+hub and pushes it to every runner that can apply it, so an agent's endpoint,
+model names and aliases are set once instead of on each machine. API keys are
+not part of it: every machine keeps its own.
+
+| Agent | What the hub can set | Where the runner writes it |
+|-------|----------------------|----------------------------|
+| Claude Code | `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` / `…_MODEL_NAME` for opus, sonnet, haiku and fable | The `env` block of `~/.claude/settings.json`. No other key of the file is touched, and `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` never are. |
+| DeepSeek Harness (DSH) | Base URL, default model, model list | One extra patch file, `~/.hapi/agent-model-config/dsh-overlay.yml`, appended to dsh's arguments as `--patch`. The machine's own `cordis.patch.yml` files are left as they are. |
+
+- **Saving** stores the configuration under `agentModelConfig` with a revision
+  number and pushes it at once to every online runner. A runner that is away,
+  or started later, receives it when it connects. **Preview** asks each runner
+  what a save would change before anything is saved.
+- **Per-machine overrides** take the place of the defaults on that machine;
+  a field left blank uses the default.
+- **Drift** — another tool changed the same values on a machine — is reported
+  on the page and never undone. **Reapply** writes the hub's values again.
+- **Nothing happens before the first save**: a hub without
+  `agentModelConfig` sends nothing, and a runner that has never applied
+  anything writes no file.
+- A runner too old to apply is listed as "needs upgrade" and is not called.
+- Backups of `settings.json` are kept in
+  `~/.hapi/agent-model-config/backups/claude/` (the latest five).
+- To undo, change the values on the page and save, or remove
+  `agentModelConfig` from the hub's `settings.json`. To restore a machine's
+  file by hand, copy a backup back.
+- The DSH part needs the official `dsh` started from a profile. Where
+  `HAPI_DSH_ACP_COMMAND` names a custom server there is no `--patch` to
+  append to, and the page says so for that machine.
+
+Sessions that are already running keep the configuration they started with;
+new ones use the saved one.
 
 ## CLI
 

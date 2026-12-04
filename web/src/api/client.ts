@@ -23,6 +23,8 @@ import type {
 } from '@hapi/protocol'
 import type {
     AgentModelConfigStatusResponse,
+    InspectAgentModelConfigResponse,
+    PreviewAgentModelConfigResponse,
     ReapplyAgentModelConfigResponse,
     UpdateAgentModelConfigRequest,
 } from '@hapi/protocol/agentModelConfig'
@@ -1968,6 +1970,20 @@ export class ApiClient {
             method: 'PUT',
             body: JSON.stringify(payload)
         })
+    }
+
+    /** Asks every online runner what saving `payload` would change there. Nothing is saved. */
+    async previewAgentModelConfig(payload: UpdateAgentModelConfigRequest): Promise<PreviewAgentModelConfigResponse> {
+        return await this.request<PreviewAgentModelConfigResponse>('/api/agent-model-config/preview', {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        })
+    }
+
+    async inspectAgentModelConfig(machineId: string): Promise<InspectAgentModelConfigResponse> {
+        return await this.request<InspectAgentModelConfigResponse>(
+            `/api/agent-model-config/machines/${encodeURIComponent(machineId)}/inspect`
+        )
     }
 
     async reapplyAgentModelConfig(machineId: string): Promise<ReapplyAgentModelConfigResponse> {

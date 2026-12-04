@@ -54,6 +54,82 @@ describe('agentModelConfig routes', () => {
         expect((await app.request('/api/agent-model-config/machines/m1/reapply', {
             method: 'POST',
         })).status).toBe(403)
+        expect((await app.request('/api/agent-model-config/preview', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ defaults: {} }),
+        })).status).toBe(403)
+        expect((await app.request('/api/agent-model-config/machines/m1/inspect')).status).toBe(403)
+    })
+
+    it('POST preview validates the body, answers with what the engine says, and needs an engine', async () => {
+        const dir = createTempDir()
+        const previewResult = { revision: 2, machines: [{ machineId: 'm1', name: 'Home', online: true, capable: true, outcome: 'previewed', flavors: {} }] }
+        const seen: unknown[] = []
+        const engine = {
+            previewAgentModelConfig: async (input: unknown) => { seen.push(input); return previewResult },
+        } as unknown as SyncEngine
+        const app = createApp(dir, 'default', engine)
+
+        const bad = await app.request('/api/agent-model-config/preview', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ defaults: { claude: { baseUrl: 'ftp://x' } } }),
+        })
+        expect(bad.status).toBe(400)
+
+        const good = await app.request('/api/agent-model-config/preview', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ defaults: { claude: { baseUrl: 'https://llm.example.com' } } }),
+        })
+        expect(good.status).toBe(200)
+        expect(good.headers.get('cache-control')).toBe('no-store')
+        expect(await good.json()).toEqual(previewResult)
+        expect(seen).toEqual([{ defaults: { claude: { baseUrl: 'https://llm.example.com' } } }])
+
+        const withoutEngine = createApp(dir, 'default', null)
+        expect((await withoutEngine.request('/api/agent-model-config/preview', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ defaults: {} }),
+        })).status).toBe(503)
+    })
+
+    it('GET inspect needs an online, capable machine and maps runner errors', async () => {
+        const dir = createTempDir()
+        let machine: Machine | undefined
+        let inspectImpl: () => Promise<unknown> = async () => ({
+            claude: { filePath: '/home/me/.claude/settings.json', exists: true, managedEnv: { ANTHROPIC_MODEL: 'glm-5.4[1m]' }, credentialPresent: true },
+            dsh: { supported: false, note: 'custom server', command: 'x', args: [], profile: '', overlayActive: false, provider: null, model: null, models: [], baseURL: null, envBaseUrl: null, ownProvider: null, ownModel: null, ownModels: [], ownBaseURL: null, uncarriableKeys: [] },
+        })
+        const engine = {
+            getMachine: (id: string) => (machine && machine.id === id ? machine : undefined),
+            inspectAgentModelConfig: async () => await inspectImpl(),
+        } as unknown as SyncEngine
+        const app = createApp(dir, 'default', engine)
+        const cap = { capabilities: [MACHINE_CAPABILITIES.AgentModelConfig] }
+        const online = () => ({ id: 'm1', namespace: 'default', active: true, metadata: cap }) as unknown as Machine
+
+        expect((await app.request('/api/agent-model-config/machines/m1/inspect')).status).toBe(404)
+        machine = { id: 'm1', namespace: 'default', active: false, metadata: cap } as unknown as Machine
+        expect((await app.request('/api/agent-model-config/machines/m1/inspect')).status).toBe(409)
+        machine = { id: 'm1', namespace: 'default', active: true, metadata: { capabilities: [] } } as unknown as Machine
+        expect((await app.request('/api/agent-model-config/machines/m1/inspect')).status).toBe(409)
+
+        machine = online()
+        const ok = await app.request('/api/agent-model-config/machines/m1/inspect')
+        expect(ok.status).toBe(200)
+        expect((await ok.json() as { claude: { managedEnv: unknown } }).claude.managedEnv).toEqual({ ANTHROPIC_MODEL: 'glm-5.4[1m]' })
+
+        inspectImpl = async () => { throw new RpcTargetMissingError('m1:inspect-agent-model-config', 'handler-not-registered') }
+        expect((await app.request('/api/agent-model-config/machines/m1/inspect')).status).toBe(503)
+        inspectImpl = async () => { throw new RpcTimeoutError('m1:inspect-agent-model-config', 30_000) }
+        expect((await app.request('/api/agent-model-config/machines/m1/inspect')).status).toBe(504)
+        inspectImpl = async () => { throw new Error('dsh --dump-config failed') }
+        const failed = await app.request('/api/agent-model-config/machines/m1/inspect')
+        expect(failed.status).toBe(500)
+        expect((await failed.json() as { error: string }).error).toBe('dsh --dump-config failed')
     })
 
     it('GET returns null config when inert, PUT validates, saves, and bumps revision', async () => {

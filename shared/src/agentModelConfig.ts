@@ -105,12 +105,31 @@ export const ClaudeModelConfigSchema = z.object({
 
 export type ClaudeModelConfig = z.infer<typeof ClaudeModelConfigSchema>
 
+/**
+ * Per-model limits and modes dsh accepts on a model entry. Optional and passed
+ * through as given; dsh itself validates them when the runner composes the
+ * configuration (`--dump-config`), so an invalid value is reported there and
+ * nothing is applied.
+ */
+export const DshModelEntryExtraSchema = z.object({
+    imagePixelBudget: z.number().int().positive().optional(),
+    imageMaxBytes: z.number().int().positive().optional(),
+    systemPromptUpdate: optionalTrimmedString(64),
+    toolUpdate: optionalTrimmedString(64),
+    inputModalities: z.array(optionalTrimmedString(32)).max(8).optional(),
+})
+
 export const DshModelEntrySchema = z.object({
     id: z.string().trim().min(1).max(256),
     name: optionalTrimmedString(256),
     contextWindow: z.number().int().positive().max(100_000_000).optional(),
     maxTokens: z.number().int().positive().max(10_000_000).optional(),
     description: optionalTrimmedString(512),
+    imagePixelBudget: DshModelEntryExtraSchema.shape.imagePixelBudget,
+    imageMaxBytes: DshModelEntryExtraSchema.shape.imageMaxBytes,
+    systemPromptUpdate: DshModelEntryExtraSchema.shape.systemPromptUpdate,
+    toolUpdate: DshModelEntryExtraSchema.shape.toolUpdate,
+    inputModalities: DshModelEntryExtraSchema.shape.inputModalities,
 })
 
 export type DshModelEntry = z.infer<typeof DshModelEntrySchema>
@@ -149,7 +168,7 @@ export type UpdateAgentModelConfigRequest = z.infer<typeof UpdateAgentModelConfi
 export const AgentModelConfigFlavorSchema = z.enum(['claude', 'dsh'])
 export type AgentModelConfigFlavor = z.infer<typeof AgentModelConfigFlavorSchema>
 
-export const AgentModelFlavorStateSchema = z.enum(['inert', 'synced', 'drifted', 'conflict', 'error'])
+export const AgentModelFlavorStateSchema = z.enum(['inert', 'synced', 'drifted', 'conflict', 'unsupported', 'error'])
 export type AgentModelFlavorState = z.infer<typeof AgentModelFlavorStateSchema>
 
 export const AgentModelFlavorApplyResultSchema = z.object({
@@ -162,6 +181,8 @@ export const AgentModelFlavorApplyResultSchema = z.object({
     driftedKeys: z.array(z.string().max(128)).max(32).optional(),
     credentialChanged: z.boolean().optional(),
     error: z.string().max(500).optional(),
+    /** A plain-language remark, e.g. why a flavor is `unsupported` here. */
+    note: z.string().max(500).optional(),
 })
 
 export type AgentModelFlavorApplyResult = z.infer<typeof AgentModelFlavorApplyResultSchema>
@@ -192,6 +213,7 @@ export const MachineAgentModelConfigFlavorReportSchema = z.object({
     envConflicts: z.array(z.string().max(128)).max(32).optional(),
     credentialChanged: z.boolean().optional(),
     error: z.string().max(500).optional(),
+    note: z.string().max(500).optional(),
 })
 
 export type MachineAgentModelConfigFlavorReport = z.infer<typeof MachineAgentModelConfigFlavorReportSchema>
@@ -209,6 +231,7 @@ export const MachineModelConfigSyncStateSchema = z.enum([
     'synced',
     'drifted',
     'conflict',
+    'unsupported',
     'error',
     'pending',
     'offline',
@@ -248,6 +271,91 @@ export const ReapplyAgentModelConfigResponseSchema = z.object({
 
 export type ReapplyAgentModelConfigResponse = z.infer<typeof ReapplyAgentModelConfigResponseSchema>
 
+/** What a machine has now, for the owner to look at before filling the form. Never carries a credential. */
+export const InspectedClaudeModelConfigSchema = z.object({
+    filePath: z.string().min(1).max(1024),
+    exists: z.boolean(),
+    /** Only keys of `CLAUDE_MANAGED_ENV_KEYS`, only those present in the file. */
+    managedEnv: z.record(z.string().max(128), z.string().max(2048)),
+    /** Whether a credential key is set in the file (the value itself is never read out). */
+    credentialPresent: z.boolean(),
+    /** Why the file could not be read; then the other fields are empty. */
+    error: z.string().max(500).optional(),
+})
+
+export type InspectedClaudeModelConfig = z.infer<typeof InspectedClaudeModelConfigSchema>
+
+export const InspectedDshModelEntrySchema = DshModelEntrySchema.extend({
+    unknown: z.record(z.string().max(128), z.unknown()).optional(),
+})
+
+export type InspectedDshModelEntry = z.infer<typeof InspectedDshModelEntrySchema>
+
+export const InspectedDshModelConfigSchema = z.object({
+    supported: z.boolean(),
+    note: z.string().max(500).optional(),
+    command: z.string().max(256),
+    args: z.array(z.string().max(1024)).max(32),
+    profile: z.string().max(128),
+    /** A hub overlay is in effect on this machine right now. */
+    overlayActive: z.boolean(),
+    /** What dsh uses now (with the overlay when one is active). */
+    provider: z.string().max(256).nullable(),
+    model: z.string().max(256).nullable(),
+    models: z.array(InspectedDshModelEntrySchema).max(128),
+    baseURL: z.string().max(2048).nullable(),
+    /** The endpoint the runner's environment names (`DEEPSEEK_BASE_URL`), which dsh uses when no config sets one. */
+    envBaseUrl: z.string().max(2048).nullable(),
+    /** The same from the machine's own configuration, before any hub overlay. */
+    ownProvider: z.string().max(256).nullable(),
+    ownModel: z.string().max(256).nullable(),
+    ownModels: z.array(InspectedDshModelEntrySchema).max(128),
+    ownBaseURL: z.string().max(2048).nullable(),
+    /** Plugin configs the hub overlay cannot carry (e.g. one holding an expression). */
+    uncarriableKeys: z.array(z.string().max(128)).max(32),
+    /** Why dsh could not be asked; then the values are empty. */
+    error: z.string().max(500).optional(),
+})
+
+export type InspectedDshModelConfig = z.infer<typeof InspectedDshModelConfigSchema>
+
+export const InspectAgentModelConfigRequestSchema = z.object({}).passthrough()
+
+export type InspectAgentModelConfigRequest = z.infer<typeof InspectAgentModelConfigRequestSchema>
+
+/**
+ * Answer of the runner's `inspect-agent-model-config`. Each flavor is present
+ * when the runner can say something about it. No credential value ever appears.
+ */
+export const InspectAgentModelConfigResponseSchema = z.object({
+    claude: InspectedClaudeModelConfigSchema.optional(),
+    dsh: InspectedDshModelConfigSchema.optional(),
+})
+
+export type InspectAgentModelConfigResponse = z.infer<typeof InspectAgentModelConfigResponseSchema>
+
+export const PreviewAgentModelConfigMachineSchema = z.object({
+    machineId: z.string(),
+    name: z.string(),
+    online: z.boolean(),
+    capable: z.boolean(),
+    outcome: z.enum(['previewed', 'offline', 'needs-upgrade', 'error']),
+    /** Present for `previewed`: per flavor what would change; `dryRun` is set on each. */
+    flavors: z.partialRecord(AgentModelConfigFlavorSchema, AgentModelFlavorApplyResultSchema),
+    error: z.string().max(500).optional(),
+})
+
+export type PreviewAgentModelConfigMachine = z.infer<typeof PreviewAgentModelConfigMachineSchema>
+
+/** What saving a configuration would do, asked before it is saved. */
+export const PreviewAgentModelConfigResponseSchema = z.object({
+    /** The revision the save would get. */
+    revision: z.number().int().min(1),
+    machines: z.array(PreviewAgentModelConfigMachineSchema),
+})
+
+export type PreviewAgentModelConfigResponse = z.infer<typeof PreviewAgentModelConfigResponseSchema>
+
 function normalizeClaudeAlias(alias: ClaudeModelAliasConfig | undefined): ClaudeModelAliasConfig | undefined {
     if (!alias) return undefined
     const next: ClaudeModelAliasConfig = {}
@@ -283,13 +391,19 @@ export function normalizeDshModelConfig(config: DshModelConfig | undefined): Dsh
     if (config.baseUrl) next.baseUrl = config.baseUrl
     if (config.defaultModel) next.defaultModel = config.defaultModel
     if (config.models && config.models.length > 0) {
-        next.models = config.models.map((entry) => ({
-            id: entry.id,
-            ...(entry.name ? { name: entry.name } : {}),
-            ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
-            ...(entry.maxTokens !== undefined ? { maxTokens: entry.maxTokens } : {}),
-            ...(entry.description ? { description: entry.description } : {}),
-        }))
+        next.models = config.models.map((entry) => {
+            const normalized: DshModelEntry = { id: entry.id }
+            for (const field of ['name', 'description', 'systemPromptUpdate', 'toolUpdate'] as const) {
+                if (entry[field]) normalized[field] = entry[field]
+            }
+            for (const field of ['contextWindow', 'maxTokens', 'imagePixelBudget', 'imageMaxBytes'] as const) {
+                if (entry[field] !== undefined) normalized[field] = entry[field]
+            }
+            if (entry.inputModalities && entry.inputModalities.length > 0) {
+                normalized.inputModalities = entry.inputModalities.filter((value): value is string => Boolean(value))
+            }
+            return normalized
+        })
     }
     return Object.keys(next).length > 0 ? next : undefined
 }

@@ -1,6 +1,8 @@
 import React from 'react'
+import { join } from 'node:path'
 import { RPC_METHODS } from '@hapi/protocol'
 import { logger } from '@/ui/logger'
+import { configuration } from '@/configuration'
 import { convertAgentMessage } from '@/agent/messageConverter'
 import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types'
 import {
@@ -16,6 +18,7 @@ import type { AcpConfigOptionDescriptor } from '@/agent/backends/acp'
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
 import { isPeerToolsDisabled, withPeerToolsPreference } from '@/modules/common/peerTools'
 import { createDshBackend } from './utils/dshBackend'
+import { managedDshOverlayPath, withDshManagedModelConfigEnv } from '@/agentModelConfig/dshEnv'
 import { buildDshPromptContent } from './utils/dshPromptContent'
 import { DshPluginReloadCoordinator } from './utils/dshPluginReload'
 import type { DshSession } from './session'
@@ -751,8 +754,13 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
      * keeps the captured default and re-applies the LIVE user preference.
      */
     private async establishBackend(opts: { respawn: boolean }): Promise<void> {
+        // The hub's model overlay (when the runner has written one) is appended
+        // to dsh's arguments here, so a respawn picks up a newly applied one.
         const backend = createDshBackend(
-            withPeerToolsPreference(this.session.client.peerToolsDisabled ?? isPeerToolsDisabled()),
+            withDshManagedModelConfigEnv(
+                withPeerToolsPreference(this.session.client.peerToolsDisabled ?? isPeerToolsDisabled()),
+                managedDshOverlayPath(join(configuration.happyHomeDir, 'agent-model-config'))
+            ),
             { permissionMode: this.opts.permissionMode }
         )
         this.backend = backend

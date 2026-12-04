@@ -3,8 +3,10 @@ import { PrepareBotHomeResponseSchema, type PrepareBotHomeRequest, type PrepareB
 import { DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import {
     ApplyAgentModelConfigResponseSchema,
+    InspectAgentModelConfigResponseSchema,
     type ApplyAgentModelConfigRequest,
     type ApplyAgentModelConfigResponse,
+    type InspectAgentModelConfigResponse,
 } from '@hapi/protocol/agentModelConfig'
 import {
     UsageQueryResultSchema,
@@ -103,6 +105,9 @@ export class RunnerStopRpcError extends Error {
  * level) without swallowing real RPC errors like timeouts or protocol
  * failures.
  */
+/** Applying or inspecting the model configuration starts dsh on the machine; give that room beyond the usual RPC timeout. */
+const AGENT_MODEL_CONFIG_RPC_TIMEOUT_MS = 60_000
+
 export class RpcTargetMissingError extends Error {
     readonly code: 'handler-not-registered' | 'socket-disconnected' | 'foreign-namespace'
     readonly method: string
@@ -600,8 +605,15 @@ export class RpcGateway {
         machineId: string,
         request: ApplyAgentModelConfigRequest
     ): Promise<ApplyAgentModelConfigResponse> {
-        const result = await this.machineRpc(machineId, RPC_METHODS.ApplyAgentModelConfig, request)
+        // The runner asks dsh up to three times while applying (about 0.1s each
+        // here, more on a cold or slow machine), so this call gets longer than most.
+        const result = await this.machineRpc(machineId, RPC_METHODS.ApplyAgentModelConfig, request, AGENT_MODEL_CONFIG_RPC_TIMEOUT_MS)
         return ApplyAgentModelConfigResponseSchema.parse(result)
+    }
+
+    async inspectAgentModelConfig(machineId: string): Promise<InspectAgentModelConfigResponse> {
+        const result = await this.machineRpc(machineId, RPC_METHODS.InspectAgentModelConfig, {}, AGENT_MODEL_CONFIG_RPC_TIMEOUT_MS)
+        return InspectAgentModelConfigResponseSchema.parse(result)
     }
 
     async getGitStatus(sessionId: string, cwd?: string): Promise<RpcCommandResponse> {

@@ -100,7 +100,7 @@ import {
 } from '@hapi/protocol/usageQuery'
 import { UsageQueryService } from '@/usageQuery/service'
 import { AgentModelConfigService } from '@/agentModelConfig/service'
-import type { MachineAgentModelConfigReport } from '@hapi/protocol/agentModelConfig'
+import type { InspectAgentModelConfigResponse, MachineAgentModelConfigReport } from '@hapi/protocol/agentModelConfig'
 import { getAgentQuotasResponse } from '@/agent/agentQuotas'
 
 export { normalizeWindowsDriveRoot } from './machinePathPolicy'
@@ -250,6 +250,13 @@ export class ApiMachineClient {
             RPC_METHODS.ApplyAgentModelConfig,
             async (params) => {
                 return await this.agentModelConfigService.apply(params)
+            }
+        )
+
+        this.rpcHandlerManager.registerHandler<unknown, InspectAgentModelConfigResponse>(
+            RPC_METHODS.InspectAgentModelConfig,
+            async () => {
+                return await this.agentModelConfigService.inspect()
             }
         )
 

@@ -29,7 +29,9 @@ import type {
     AgentModelConfigMachineStatus,
     AgentModelConfigStatusResponse,
     ApplyAgentModelConfigResponse,
+    InspectAgentModelConfigResponse,
     MachineAgentModelConfigReport,
+    PreviewAgentModelConfigResponse,
     UpdateAgentModelConfigRequest,
 } from '@hapi/protocol/agentModelConfig'
 import type { RpcRegisterEvent } from '../socket/handlers/cli'
@@ -534,6 +536,14 @@ export class SyncEngine {
             listMachines: () => this.machineCache.getMachinesByNamespace('default'),
             getMachine: (machineId) => this.machineCache.getMachine(machineId),
             applyToMachine: (machineId, request) => this.rpcGateway.applyAgentModelConfig(machineId, request),
+            // What the machine's agents offer may have moved with the file that was
+            // just written; the hub's cached model lists for it are from before.
+            onApplied: (machineId, response) => {
+                const changed = Object.values(response.flavors).some((result) => result && result.changedKeys.length > 0)
+                if (changed) {
+                    this.modelListCache.release(machineId)
+                }
+            },
         })
         return this.agentModelConfigCoordinator
     }
@@ -3310,6 +3320,14 @@ export class SyncEngine {
         applyResult: ApplyAgentModelConfigResponse
     }> {
         return await this.agentModelConfig.reapplyMachine(machineId)
+    }
+
+    previewAgentModelConfig(input: UpdateAgentModelConfigRequest): Promise<PreviewAgentModelConfigResponse> {
+        return this.agentModelConfig.preview(input)
+    }
+
+    inspectAgentModelConfig(machineId: string): Promise<InspectAgentModelConfigResponse> {
+        return this.rpcGateway.inspectAgentModelConfig(machineId)
     }
 
     handleMachineAlive(payload: {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
     chmodSync,
     existsSync,
+    mkdirSync,
     mkdtempSync,
     readdirSync,
     readFileSync,
@@ -12,6 +13,9 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { utimesSync } from 'node:fs'
+import { parse } from 'yaml'
+import { fakeDsh, type FakeDshEntry } from '../test/fakeDsh'
 import { atomicUpdateFile } from './atomicFile'
 import { applyClaudeModelConfig } from './claudeWriter'
 import { AgentModelConfigService } from './service'
@@ -373,5 +377,189 @@ describe('cli agentModelConfig', () => {
         }
         const baks = readdirSync(backupDir).filter((name) => name.endsWith('.bak'))
         expect(baks.length).toBeLessThanOrEqual(5)
+    })
+})
+
+describe('AgentModelConfigService with Claude and DSH', () => {
+    const dirs: string[] = []
+    const FAKE_TOKEN = 'sk-service-test-token'
+    const HUB_DSH = {
+        baseUrl: 'https://llm.example.com',
+        defaultModel: 'glm-5.4',
+        models: [{ id: 'glm-5.4', name: 'GLM-5.4' }, { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
+    }
+    /** A dsh that must not be started. */
+    const never = async (): Promise<never> => { throw new Error('dsh must not be started here') }
+    const at = (path: string, seconds: number) => utimesSync(path, seconds, seconds)
+
+    function sandbox(extraEnv: NodeJS.ProcessEnv = {}) {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-cli-model-both-'))
+        dirs.push(dir)
+        const settingsPath = join(dir, '.claude', 'settings.json')
+        mkdirSync(join(dir, '.claude'), { recursive: true })
+        writeFileSync(settingsPath, JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: FAKE_TOKEN }, permissions: { allow: [] } }, null, 2) + '\n')
+        return { dir, settingsPath, env: { DSH_HOME: join(dir, 'dsh-home'), ...extraEnv } as NodeJS.ProcessEnv }
+    }
+    const overlayOf = (dir: string) => join(dir, 'agent-model-config', 'dsh-overlay.yml')
+
+    afterEach(() => {
+        while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+    })
+
+    it('applies both flavors and reports both on the heartbeat', async () => {
+        const { dir, settingsPath, env } = sandbox()
+        const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env, runDsh: fakeDsh() })
+
+        const res = await service.apply({ revision: 1, profile: { claude: { baseUrl: 'https://llm.example.com', model: 'glm-5.4[1m]' }, dsh: HUB_DSH } })
+
+        expect(res.ok).toBe(true)
+        expect(res.flavors.claude).toMatchObject({ state: 'synced', changedKeys: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL'] })
+        expect(res.flavors.dsh).toMatchObject({ state: 'synced', changedKeys: ['llm-deepseek.baseURL', 'llm-deepseek.models', 'acp.model', 'agent-default-model.model'] })
+        expect(existsSync(overlayOf(dir))).toBe(true)
+        expect(JSON.parse(readFileSync(settingsPath, 'utf8')).env.ANTHROPIC_AUTH_TOKEN).toBe(FAKE_TOKEN)
+
+        const report = await service.getHeartbeatReport()
+        expect(report).toMatchObject({ revision: 1, flavors: { claude: { state: 'synced' }, dsh: { state: 'synced' } } })
+        const stateText = readFileSync(join(dir, 'agent-model-config', 'state.json'), 'utf8')
+        expect(stateText).not.toContain(FAKE_TOKEN)
+        expect(JSON.parse(stateText).dsh.hubBaseUrl).toBe('https://llm.example.com')
+    })
+
+    it('never starts dsh for a configuration that has nothing for DSH', async () => {
+        const { dir, settingsPath, env } = sandbox()
+        const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env, runDsh: never })
+
+        const res = await service.apply({ revision: 1, profile: { claude: { model: 'glm-5.4[1m]' } } })
+
+        expect(res.ok).toBe(true)
+        expect(res.flavors.dsh).toBeUndefined()
+        expect((await service.getHeartbeatReport())?.flavors.dsh).toBeUndefined()
+    })
+
+    it('a dry run of both flavors writes nothing and is not remembered', async () => {
+        const { dir, settingsPath, env } = sandbox()
+        const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env, runDsh: fakeDsh() })
+
+        const res = await service.apply({ revision: 7, dryRun: true, profile: { claude: { baseUrl: 'https://llm.example.com' }, dsh: HUB_DSH } })
+
+        expect(res).toMatchObject({ ok: true, revision: 7, dryRun: true })
+        expect(res.flavors.claude?.changedKeys).toEqual(['ANTHROPIC_BASE_URL'])
+        expect(res.flavors.dsh?.changedKeys).toHaveLength(4)
+        expect(existsSync(join(dir, 'agent-model-config'))).toBe(false)
+        expect(JSON.parse(readFileSync(settingsPath, 'utf8')).env.ANTHROPIC_BASE_URL).toBeUndefined()
+        expect(await service.getHeartbeatReport()).toBeUndefined()
+    })
+
+    it('when one flavor fails nothing is remembered; the heartbeat says so and a retry heals it', async () => {
+        const { dir, settingsPath, env } = sandbox()
+        const base = { baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env }
+        await new AgentModelConfigService({ ...base, runDsh: fakeDsh() }).apply({ revision: 1, profile: { claude: { model: 'v1-model' }, dsh: HUB_DSH } })
+
+        const failing = new AgentModelConfigService({ ...base, runDsh: fakeDsh({ fail: 'dsh: command not found' }) })
+        const res = await failing.apply({ revision: 2, profile: { claude: { model: 'v2-model' }, dsh: { ...HUB_DSH, defaultModel: 'glm-5.3-flash' } } })
+
+        expect(res.ok).toBe(false)
+        expect(res.flavors.claude?.state).toBe('synced')
+        expect(res.flavors.dsh).toMatchObject({ state: 'error', changedKeys: [] })
+        expect(res.error).toContain('command not found')
+        // Claude's file already holds v2; the remembered revision is still v1.
+        expect(JSON.parse(readFileSync(settingsPath, 'utf8')).env.ANTHROPIC_MODEL).toBe('v2-model')
+        expect(JSON.parse(readFileSync(join(dir, 'agent-model-config', 'state.json'), 'utf8')).revision).toBe(1)
+        const between = await failing.getHeartbeatReport()
+        expect(between?.revision).toBe(1)
+        expect(between?.flavors.claude).toMatchObject({ state: 'drifted', driftedKeys: ['ANTHROPIC_MODEL'] })
+        expect(between?.flavors.dsh).toMatchObject({ state: 'synced' })
+        // The DSH overlay from v1 is untouched by the failed v2.
+        expect((parse(readFileSync(overlayOf(dir), 'utf8')) as FakeDshEntry[]).find((entry) => entry.id === 'acp')?.config?.model).toBe('glm-5.4')
+
+        const healed = await new AgentModelConfigService({ ...base, runDsh: fakeDsh() }).apply({ revision: 2, profile: { claude: { model: 'v2-model' }, dsh: { ...HUB_DSH, defaultModel: 'glm-5.3-flash' } } })
+        expect(healed.ok).toBe(true)
+        expect(healed.flavors.dsh?.changedKeys).toEqual(['acp.model', 'agent-default-model.model'])
+        expect(await new AgentModelConfigService({ ...base, runDsh: never }).getHeartbeatReport()).toMatchObject({ revision: 2, flavors: { claude: { state: 'synced' }, dsh: { state: 'synced' } } })
+    })
+
+    it('a machine where dsh is a custom server reports that without failing', async () => {
+        const { dir, settingsPath, env } = sandbox({ HAPI_DSH_ACP_COMMAND: '/opt/other-acp' })
+        const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env, runDsh: never })
+
+        const res = await service.apply({ revision: 1, profile: { claude: { model: 'glm-5.4[1m]' }, dsh: HUB_DSH } })
+
+        expect(res.ok).toBe(true)
+        expect(res.flavors.dsh).toMatchObject({ state: 'unsupported' })
+        expect(res.flavors.dsh?.note).toContain('custom DSH server')
+        expect(existsSync(overlayOf(dir))).toBe(false)
+        expect((await service.getHeartbeatReport())?.flavors.dsh).toBeUndefined()
+    })
+
+    it('keeps Claude working on a machine where dsh cannot be started', async () => {
+        const { dir, settingsPath, env } = sandbox()
+        const noDsh = async () => { throw Object.assign(new Error('spawn dsh ENOENT'), { code: 'ENOENT' }) }
+        const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env, runDsh: noDsh })
+
+        const res = await service.apply({ revision: 1, profile: { claude: { model: 'glm-5.4[1m]' }, dsh: HUB_DSH } })
+
+        // Not a failed push: the hub will not retry it, and Claude's result is remembered.
+        expect(res.ok).toBe(true)
+        expect(res.flavors.claude).toMatchObject({ state: 'synced' })
+        expect(res.flavors.dsh).toMatchObject({ state: 'unsupported' })
+        expect(JSON.parse(readFileSync(join(dir, 'agent-model-config', 'state.json'), 'utf8'))).toMatchObject({ revision: 1, claude: { managedEnv: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } } })
+        expect(JSON.parse(readFileSync(join(dir, 'agent-model-config', 'state.json'), 'utf8')).dsh).toBeUndefined()
+        expect(await service.getHeartbeatReport()).toMatchObject({ revision: 1, flavors: { claude: { state: 'synced' } } })
+    })
+
+    it('names a DEEPSEEK_BASE_URL in the runner environment that differs from the hub endpoint', async () => {
+        const { dir, settingsPath, env } = sandbox({ DEEPSEEK_BASE_URL: 'https://env-endpoint.example.com', DEEPSEEK_API_KEY: 'sk-must-not-be-copied' })
+        const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env, runDsh: fakeDsh() })
+
+        const res = await service.apply({ revision: 1, profile: { dsh: HUB_DSH } })
+
+        expect(res.flavors.dsh).toMatchObject({ state: 'synced', envConflicts: ['DEEPSEEK_BASE_URL'] })
+        expect((await service.getHeartbeatReport())?.flavors.dsh).toMatchObject({ state: 'synced', envConflicts: ['DEEPSEEK_BASE_URL'] })
+        const stateText = readFileSync(join(dir, 'agent-model-config', 'state.json'), 'utf8')
+        expect(stateText).not.toContain('sk-must-not-be-copied')
+        expect(readFileSync(overlayOf(dir), 'utf8')).not.toContain('sk-must-not-be-copied')
+    })
+
+    it('reports an edited overlay as drift without starting dsh, and reapply fixes it', async () => {
+        const { dir, settingsPath, env } = sandbox()
+        const options = { baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env }
+        const applied = new AgentModelConfigService({ ...options, runDsh: fakeDsh() })
+        await applied.apply({ revision: 1, profile: { dsh: HUB_DSH } })
+
+        const edited = parse(readFileSync(overlayOf(dir), 'utf8')) as FakeDshEntry[]
+        edited.find((entry) => entry.id === 'acp')!.config!.model = 'hand-edited'
+        writeFileSync(overlayOf(dir), JSON.stringify(edited))
+        const checker = new AgentModelConfigService({ ...options, runDsh: never })
+        expect((await checker.getHeartbeatReport())?.flavors.dsh).toMatchObject({ state: 'drifted', driftedKeys: ['overlay'] })
+
+        const reapplied = new AgentModelConfigService({ ...options, runDsh: fakeDsh() })
+        await reapplied.apply({ revision: 1, force: true, profile: { dsh: HUB_DSH } })
+        expect((await reapplied.getHeartbeatReport())?.flavors.dsh).toMatchObject({ state: 'synced' })
+    })
+
+    it('inspect tells both flavors without a credential value', async () => {
+        const { dir, settingsPath, env } = sandbox()
+        const service = new AgentModelConfigService({ baseDir: join(dir, 'agent-model-config'), claudeSettingsPath: settingsPath, runnerEnv: env, runDsh: fakeDsh() })
+        await service.apply({ revision: 1, profile: { claude: { baseUrl: 'https://llm.example.com' }, dsh: HUB_DSH } })
+
+        const inspected = await service.inspect()
+
+        expect(inspected.claude).toMatchObject({
+            exists: true,
+            filePath: settingsPath,
+            managedEnv: { ANTHROPIC_BASE_URL: 'https://llm.example.com' },
+            credentialPresent: true,
+        })
+        expect(inspected.dsh).toMatchObject({
+            supported: true,
+            overlayActive: true,
+            model: 'glm-5.4',
+            baseURL: 'https://llm.example.com',
+            ownModel: 'glm-5.3',
+            ownBaseURL: null,
+        })
+        expect(inspected.dsh?.models.map((entry) => entry.id)).toEqual(['glm-5.4', 'glm-5.3-flash'])
+        expect(inspected.dsh?.ownModels.map((entry) => entry.id)).toEqual(['glm-5.4', 'glm-5.3'])
+        expect(JSON.stringify(inspected)).not.toContain(FAKE_TOKEN)
     })
 })

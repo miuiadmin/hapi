@@ -3,6 +3,7 @@ import {
     MACHINE_CAPABILITIES,
     RPC_TARGET_MISSING_ERROR_CODE,
     UpdateAgentModelConfigRequestSchema,
+    type UpdateAgentModelConfigRequest,
 } from '@hapi/protocol'
 import { readAgentModelConfig, writeAgentModelConfig } from '../../config/agentModelConfig'
 import { AgentModelConfigNotConfiguredError } from '../../sync/agentModelConfigCoordinator'
@@ -20,6 +21,18 @@ function requireOwner(c: Context<WebAppEnv>): Response | null {
     return null
 }
 
+async function parseConfigBody(c: Context<WebAppEnv>): Promise<UpdateAgentModelConfigRequest | Response> {
+    const json = await c.req.json().catch(() => null)
+    const parsed = UpdateAgentModelConfigRequestSchema.safeParse(json)
+    if (!parsed.success) {
+        return c.json({
+            error: 'Invalid agent model configuration',
+            issues: parsed.error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })),
+        }, 400)
+    }
+    return parsed.data
+}
+
 function requireAgentModelConfigCapability(
     c: Context<WebAppEnv>,
     machine: Machine | Response
@@ -32,6 +45,31 @@ function requireAgentModelConfigCapability(
         }, 409)
     }
     return null
+}
+
+/** The machine a per-machine request names, once it is online and able to apply. */
+function requireApplicableMachine(
+    c: Context<WebAppEnv>,
+    engine: SyncEngine,
+    machineId: string
+): Machine | Response {
+    const machine = requireMachine(c, engine, machineId)
+    if (machine instanceof Response) return machine
+    if (!machine.active) {
+        return c.json({ error: 'Machine is offline', code: 'machine_offline' }, 409)
+    }
+    return requireAgentModelConfigCapability(c, machine) ?? machine
+}
+
+/** A runner that is registered but cannot be reached right now. */
+function rpcErrorResponse(c: Context<WebAppEnv>, error: unknown): Response {
+    if (error instanceof RpcTargetMissingError) {
+        return c.json({ error: error.message, code: RPC_TARGET_MISSING_ERROR_CODE }, 503)
+    }
+    if (error instanceof RpcTimeoutError) {
+        return c.json({ error: error.message, code: 'rpc_timeout' }, 504)
+    }
+    return c.json({ error: error instanceof Error ? error.message : 'The runner did not answer' }, 500)
 }
 
 export function createAgentModelConfigRoutes(
@@ -57,25 +95,49 @@ export function createAgentModelConfigRoutes(
         const forbidden = requireOwner(c)
         if (forbidden) return forbidden
 
-        const json = await c.req.json().catch(() => null)
-        const parsed = UpdateAgentModelConfigRequestSchema.safeParse(json)
-        if (!parsed.success) {
-            return c.json({
-                error: 'Invalid agent model configuration',
-                issues: parsed.error.issues.map((issue) => ({
-                    path: issue.path.join('.'),
-                    message: issue.message,
-                })),
-            }, 400)
-        }
+        const config = await parseConfigBody(c)
+        if (config instanceof Response) return config
 
         c.header('Cache-Control', 'no-store')
         const engine = getSyncEngine()
         if (engine) {
-            return c.json(await engine.saveAgentModelConfig(dataDir, parsed.data))
+            return c.json(await engine.saveAgentModelConfig(dataDir, config))
         }
-        const config = await writeAgentModelConfig(dataDir, parsed.data)
-        return c.json({ config, machines: [] })
+        const saved = await writeAgentModelConfig(dataDir, config)
+        return c.json({ config: saved, machines: [] })
+    })
+
+    // What a save would do, asked of the runners; nothing is saved or written.
+    app.post('/agent-model-config/preview', async (c) => {
+        const forbidden = requireOwner(c)
+        if (forbidden) return forbidden
+
+        const config = await parseConfigBody(c)
+        if (config instanceof Response) return config
+
+        c.header('Cache-Control', 'no-store')
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return c.json(await engine.previewAgentModelConfig(config))
+    })
+
+    // What a machine holds now; carries no credential value.
+    app.get('/agent-model-config/machines/:id/inspect', async (c) => {
+        const forbidden = requireOwner(c)
+        if (forbidden) return forbidden
+
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+
+        const machine = requireApplicableMachine(c, engine, c.req.param('id'))
+        if (machine instanceof Response) return machine
+
+        c.header('Cache-Control', 'no-store')
+        try {
+            return c.json(await engine.inspectAgentModelConfig(machine.id))
+        } catch (error) {
+            return rpcErrorResponse(c, error)
+        }
     })
 
     app.post('/agent-model-config/machines/:id/reapply', async (c) => {
@@ -85,33 +147,17 @@ export function createAgentModelConfigRoutes(
         const engine = requireSyncEngine(c, getSyncEngine)
         if (engine instanceof Response) return engine
 
-        const machineId = c.req.param('id')
-        const machine = requireMachine(c, engine, machineId)
+        const machine = requireApplicableMachine(c, engine, c.req.param('id'))
         if (machine instanceof Response) return machine
-
-        if (!machine.active) {
-            return c.json({ error: 'Machine is offline', code: 'machine_offline' }, 409)
-        }
-
-        const capErr = requireAgentModelConfigCapability(c, machine)
-        if (capErr) return capErr
 
         c.header('Cache-Control', 'no-store')
         try {
-            const result = await engine.reapplyAgentModelConfig(machineId)
-            return c.json(result)
+            return c.json(await engine.reapplyAgentModelConfig(machine.id))
         } catch (error) {
             if (error instanceof AgentModelConfigNotConfiguredError) {
                 return c.json({ error: error.message, code: 'agent_model_config_not_configured' }, 400)
             }
-            if (error instanceof RpcTargetMissingError) {
-                return c.json({ error: error.message, code: RPC_TARGET_MISSING_ERROR_CODE }, 503)
-            }
-            if (error instanceof RpcTimeoutError) {
-                return c.json({ error: error.message, code: 'rpc_timeout' }, 504)
-            }
-            const message = error instanceof Error ? error.message : 'Failed to reapply model configuration'
-            return c.json({ error: message }, 500)
+            return rpcErrorResponse(c, error)
         }
     })
 

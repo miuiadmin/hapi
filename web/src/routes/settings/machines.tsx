@@ -1,6 +1,8 @@
 import { useRef, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import { MACHINE_DISPLAY_NAME_MAX_LENGTH } from '@hapi/protocol'
+import type { AgentModelConfigMachineStatus } from '@hapi/protocol/agentModelConfig'
 import type { ApiClient } from '@/api/client'
 import type { Machine } from '@/types/api'
 import { useAppContext } from '@/lib/app-context'
@@ -8,9 +10,26 @@ import { useTranslation } from '@/lib/use-translation'
 import { useMachines } from '@/hooks/queries/useMachines'
 import { getMachineTitle } from '@/hooks/useMachineLabels'
 import { queryKeys } from '@/lib/query-keys'
+import { stateLabel } from '@/components/settings/agentModelConfigLabels'
+import { getNamespaceFromToken } from '@/components/settings/SettingsNav'
 import { SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
 
-function MachineRow(props: { api: ApiClient | null; machine: Machine }) {
+/** Read-only: how far this machine is with the hub's model configuration; leads to the page that manages it. */
+function ModelConfigBadge(props: { status: AgentModelConfigMachineStatus }) {
+    const { t } = useTranslation()
+    const navigate = useNavigate()
+    return (
+        <button
+            type="button"
+            onClick={() => navigate({ to: '/settings/models' })}
+            className="mt-0.5 block max-w-full truncate text-left text-xs text-[var(--app-hint)] hover:text-[var(--app-link)]"
+        >
+            {t('settings.models.badge', { state: stateLabel(t, props.status.state) })}
+        </button>
+    )
+}
+
+function MachineRow(props: { api: ApiClient | null; machine: Machine; modelConfig?: AgentModelConfigMachineStatus }) {
     const { t } = useTranslation()
     const queryClient = useQueryClient()
     const [editing, setEditing] = useState(false)
@@ -103,6 +122,7 @@ function MachineRow(props: { api: ApiClient | null; machine: Machine }) {
                     {subtitle ? (
                         <div className="mt-0.5 truncate text-xs leading-snug text-[var(--app-hint)]">{subtitle}</div>
                     ) : null}
+                    {props.modelConfig ? <ModelConfigBadge status={props.modelConfig} /> : null}
                 </div>
             </div>
             {error ? <div role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">{error}</div> : null}
@@ -112,8 +132,19 @@ function MachineRow(props: { api: ApiClient | null; machine: Machine }) {
 
 export default function SettingsMachinesPage() {
     const { t } = useTranslation()
-    const { api } = useAppContext()
+    const { api, token } = useAppContext()
     const { machines } = useMachines(api, true)
+    // The hub's model configuration is the owner's to see; anyone else gets no badge and no request.
+    const isOwner = getNamespaceFromToken(token ?? '') === 'default'
+    const modelConfig = useQuery({
+        queryKey: queryKeys.agentModelConfig,
+        queryFn: async () => {
+            if (!api) throw new Error('API unavailable')
+            return await api.getAgentModelConfig()
+        },
+        enabled: Boolean(api) && isOwner,
+        retry: false,
+    })
 
     return (
         <SettingsPageContent description={t('settings.machines.description')}>
@@ -122,7 +153,12 @@ export default function SettingsMachinesPage() {
                     <div className="px-3 py-3 text-sm text-[var(--app-hint)]">{t('settings.machines.empty')}</div>
                 ) : (
                     machines.map((machine) => (
-                        <MachineRow key={machine.id} api={api} machine={machine} />
+                        <MachineRow
+                            key={machine.id}
+                            api={api}
+                            machine={machine}
+                            modelConfig={modelConfig.data?.machines.find((status) => status.machineId === machine.id)}
+                        />
                     ))
                 )}
             </SettingsSection>

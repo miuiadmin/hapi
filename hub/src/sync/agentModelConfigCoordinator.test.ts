@@ -63,6 +63,18 @@ function makeOkResponse(revision: number, state: 'synced' | 'drifted' | 'conflic
     }
 }
 
+function waitForCalls(predicate: () => boolean): Promise<void> {
+    const startedAt = Date.now()
+    return new Promise((resolve, reject) => {
+        const tick = () => {
+            if (predicate()) { resolve(); return }
+            if (Date.now() - startedAt > 2000) { reject(new Error('coordinator never pushed')); return }
+            setTimeout(tick, 5)
+        }
+        tick()
+    })
+}
+
 describe('AgentModelConfigCoordinator', () => {
     it('stays inert and never calls runners when hub has no saved config', async () => {
         const calls: Array<{ machineId: string; request: ApplyAgentModelConfigRequest }> = []
@@ -282,6 +294,159 @@ describe('AgentModelConfigCoordinator', () => {
         releaseRpc()
         await new Promise((resolve) => setTimeout(resolve, 10))
         expect((await coordinator.getStatus()).machines[0]?.state).toBe('synced')
+    })
+
+    it('keeps saying a flavor is unsupported between heartbeats, does not retry on them, and asks again on reconnect', async () => {
+        const config: HubAgentModelConfig = {
+            revision: 1,
+            updatedAt: 1000,
+            defaults: { claude: { baseUrl: 'https://llm.example.com' }, dsh: { defaultModel: 'glm-5.4' } },
+        }
+        let calls = 0
+        let dshSupported = false
+        const machines = new Map<string, Machine>([['m1', makeMachine('m1')]])
+        const coordinator = new AgentModelConfigCoordinator({
+            readConfig: async () => config,
+            listMachines: () => Array.from(machines.values()),
+            getMachine: (id) => machines.get(id),
+            applyToMachine: async (_id, request) => {
+                calls += 1
+                return {
+                    ok: true,
+                    revision: request.revision,
+                    appliedAt: 5000 + calls,
+                    flavors: {
+                        claude: { flavor: 'claude', state: 'synced', changedKeys: ['ANTHROPIC_BASE_URL'], files: [] },
+                        dsh: dshSupported
+                            ? { flavor: 'dsh', state: 'synced', changedKeys: ['acp.model'], files: [] }
+                            : { flavor: 'dsh', state: 'unsupported', changedKeys: [], files: [], note: 'HAPI_DSH_ACP_COMMAND names a custom DSH server' },
+                    },
+                }
+            },
+        })
+
+        await coordinator.saveAndFanOut(async () => config)
+        // The runner keeps nothing for a flavor it could not apply, so its heartbeats
+        // say nothing about DSH. What the push learned must not be forgotten.
+        coordinator.handleMachineAlive('m1', 'default', {
+            revision: 1,
+            appliedAt: 5001,
+            flavors: { claude: { state: 'synced' } },
+        })
+        await new Promise((resolve) => setTimeout(resolve, 10))
+
+        let machine = (await coordinator.getStatus()).machines[0]!
+        expect(machine.state).toBe('unsupported')
+        expect(machine.capable).toBe(true)
+        expect(machine.lastError).toBeNull()
+        expect(machine.flavors.dsh).toMatchObject({ state: 'unsupported', note: 'HAPI_DSH_ACP_COMMAND names a custom DSH server' })
+        expect(machine.flavors.claude).toMatchObject({ state: 'synced' })
+        // Nothing to retry: an unsupported flavor is not a failure.
+        expect(calls).toBe(1)
+
+        // The runner is started again with DSH launchable; on connecting it registers the handler.
+        dshSupported = true
+        coordinator.handleRpcRegister({ machineId: 'm1', method: RPC_METHODS.ApplyAgentModelConfig, namespace: 'default' })
+        await waitForCalls(() => calls === 2)
+
+        machine = (await coordinator.getStatus()).machines[0]!
+        expect(machine.state).toBe('synced')
+        expect(machine.flavors.dsh).toMatchObject({ state: 'synced' })
+
+        // And a later connect of an ordinary, in-sync runner asks nothing.
+        coordinator.handleRpcRegister({ machineId: 'm1', method: RPC_METHODS.ApplyAgentModelConfig, namespace: 'default' })
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(calls).toBe(2)
+    })
+
+    it('previews a configuration with a dry run per online runner and changes nothing', async () => {
+        let storedConfig: HubAgentModelConfig | null = {
+            revision: 4,
+            updatedAt: 1000,
+            defaults: { claude: { baseUrl: 'https://old.example.com' } },
+        }
+        const requests: ApplyAgentModelConfigRequest[] = []
+        const machines = new Map<string, Machine>([
+            ['m-ok', makeMachine('m-ok', { displayName: 'Zeta' })],
+            ['m-broken', makeMachine('m-broken', { displayName: 'Alpha' })],
+            ['m-old', makeMachine('m-old', { displayName: 'Beta', capable: false })],
+            ['m-off', makeMachine('m-off', { displayName: 'Gamma', active: false })],
+        ])
+        const coordinator = new AgentModelConfigCoordinator({
+            readConfig: async () => storedConfig,
+            listMachines: () => Array.from(machines.values()),
+            getMachine: (id) => machines.get(id),
+            applyToMachine: async (machineId, request) => {
+                requests.push(request)
+                if (machineId === 'm-broken') throw new Error('connection reset')
+                return makeOkResponse(request.revision)
+            },
+        })
+        // A machine that is already in sync stays so after the preview.
+        coordinator.handleMachineAlive('m-ok', 'default', { revision: 4, flavors: { claude: { state: 'synced' } } })
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        requests.length = 0
+
+        const preview = await coordinator.preview({
+            defaults: { claude: { baseUrl: 'https://llm.example.com', model: 'glm-5.4[1m]' } },
+            machineOverrides: { 'm-ok': { claude: { baseUrl: '  ' } } },
+        })
+
+        expect(preview.revision).toBe(5)
+        expect(preview.machines.map((machine) => [machine.name, machine.outcome])).toEqual([
+            ['Alpha', 'error'],
+            ['Beta', 'needs-upgrade'],
+            ['Gamma', 'offline'],
+            ['Zeta', 'previewed'],
+        ])
+        const broken = preview.machines.find((machine) => machine.machineId === 'm-broken')!
+        expect(broken.error).toBe('connection reset')
+        const ok = preview.machines.find((machine) => machine.machineId === 'm-ok')!
+        expect(ok.flavors.claude?.changedKeys).toEqual(['ANTHROPIC_BASE_URL'])
+        // Only the two online, capable runners were asked, each with a dry run and their own resolved profile.
+        expect(requests.map((request) => [request.revision, request.dryRun])).toEqual([[5, true], [5, true]])
+        expect(requests.every((request) => request.profile.claude?.baseUrl === 'https://llm.example.com' && request.profile.claude?.model === 'glm-5.4[1m]')).toBe(true)
+        expect(requests.some((request) => request.force)).toBe(false)
+
+        const after = (await coordinator.getStatus()).machines.find((machine) => machine.machineId === 'm-ok')!
+        expect(after).toMatchObject({ state: 'synced', appliedRevision: 4, targetRevision: 4 })
+        expect(storedConfig?.revision).toBe(4)
+    })
+
+    it('tells the hub when a runner took a configuration, never for a dry run', async () => {
+        const config: HubAgentModelConfig = {
+            revision: 1,
+            updatedAt: 1000,
+            defaults: { claude: { baseUrl: 'https://llm.example.com' } },
+        }
+        const applied: Array<[string, boolean]> = []
+        const machines = new Map<string, Machine>([['m1', makeMachine('m1')]])
+        let changed = true
+        const coordinator = new AgentModelConfigCoordinator({
+            readConfig: async () => config,
+            listMachines: () => Array.from(machines.values()),
+            getMachine: (id) => machines.get(id),
+            applyToMachine: async (_id, request) => {
+                if (request.dryRun) throw new Error('a dry run must not count as applied')
+                return {
+                    ok: true,
+                    revision: request.revision,
+                    appliedAt: 5000,
+                    flavors: { claude: { flavor: 'claude', state: 'synced', changedKeys: changed ? ['ANTHROPIC_BASE_URL'] : [], files: [] } },
+                }
+            },
+            onApplied: (machineId, response) => { applied.push([machineId, response.flavors.claude!.changedKeys.length > 0]) },
+        })
+
+        await coordinator.saveAndFanOut(async () => config)
+        // The same configuration pushed again by hand: taken, nothing changed.
+        changed = false
+        await coordinator.reapplyMachine('m1')
+
+        // Asking what a save would do is not an apply.
+        await coordinator.preview({ defaults: { claude: { baseUrl: 'https://llm.example.com' } } })
+
+        expect(applied).toEqual([['m1', true], ['m1', false]])
     })
 
     it('throws AgentModelConfigNotConfiguredError on reapply when hub has no config', async () => {

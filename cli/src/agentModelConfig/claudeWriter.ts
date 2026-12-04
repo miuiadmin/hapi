@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
@@ -7,6 +8,7 @@ import {
     type AgentModelFlavorApplyResult,
     type ClaudeManagedEnvKey,
     type ClaudeModelConfig,
+    type InspectedClaudeModelConfig,
     type MachineAgentModelConfigFlavorReport,
 } from '@hapi/protocol/agentModelConfig'
 import { getClaudeSettingsPath } from '@/claude/utils/claudeSettings'
@@ -17,6 +19,14 @@ const CREDENTIAL_HASH_PREFIX = 'claude-cred-v1:'
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Whether a Claude credential key is set. The value itself stays in the file. */
+export function hasClaudeCredential(envObj: Record<string, unknown> | undefined): boolean {
+    if (!envObj) return false
+    const token = envObj.ANTHROPIC_AUTH_TOKEN
+    const apiKey = envObj.ANTHROPIC_API_KEY
+    return (typeof token === 'string' && token.length > 0) || (typeof apiKey === 'string' && apiKey.length > 0)
 }
 
 /**
@@ -349,4 +359,44 @@ export async function checkClaudeDrift(
     }
 
     return { state: 'synced' }
+}
+
+/**
+ * What the machine's Claude settings hold for the managed keys right now.
+ * Only managed keys are read out; of the credential only whether one is set.
+ */
+export function inspectClaudeModelConfig(options: { settingsPath: string }): InspectedClaudeModelConfig {
+    const base: InspectedClaudeModelConfig = {
+        filePath: options.settingsPath,
+        exists: false,
+        managedEnv: {},
+        credentialPresent: false,
+    }
+    let raw: string
+    try {
+        raw = readFileSync(options.settingsPath, 'utf8')
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === 'ENOENT') return base
+        return { ...base, error: error instanceof Error ? error.message.slice(0, 500) : 'Could not read Claude settings.json' }
+    }
+    let env: Record<string, unknown>
+    try {
+        env = parseClaudeSettingsJson(raw).env as Record<string, unknown> | undefined ?? {}
+        if (!isPlainObject(env)) env = {}
+    } catch (error) {
+        return { ...base, exists: true, error: error instanceof Error ? error.message.slice(0, 500) : 'Invalid Claude settings.json' }
+    }
+    const managedEnv: Record<string, string> = {}
+    for (const key of CLAUDE_MANAGED_ENV_KEYS) {
+        if (typeof env[key] === 'string' && (env[key] as string).length > 0) {
+            managedEnv[key] = env[key] as string
+        }
+    }
+    return {
+        filePath: options.settingsPath,
+        exists: true,
+        managedEnv,
+        credentialPresent: hasClaudeCredential(env),
+    }
 }

@@ -7,9 +7,19 @@ import SettingsMachinesPage from '@/routes/settings/machines'
 
 const renameMachineMock = vi.fn()
 const machinesMock = vi.fn()
+const navigateMock = vi.fn()
+// What the app context hands the page beyond renaming; only the model-config tests fill it in.
+const extraContext = { token: undefined as string | undefined, getAgentModelConfig: undefined as undefined | ReturnType<typeof vi.fn> }
 
 vi.mock('@/lib/app-context', () => ({
-    useAppContext: () => ({ api: { renameMachine: renameMachineMock } }),
+    useAppContext: () => ({
+        api: { renameMachine: renameMachineMock, ...(extraContext.getAgentModelConfig ? { getAgentModelConfig: extraContext.getAgentModelConfig } : {}) },
+        token: extraContext.token,
+    }),
+}))
+
+vi.mock('@tanstack/react-router', () => ({
+    useNavigate: () => navigateMock,
 }))
 
 vi.mock('@/hooks/queries/useMachines', () => ({
@@ -52,6 +62,8 @@ function startEditing(name: string) {
 describe('SettingsMachinesPage', () => {
     beforeEach(() => {
         vi.clearAllMocks()
+        extraContext.token = undefined
+        extraContext.getAgentModelConfig = undefined
         renameMachineMock.mockResolvedValue(undefined)
         machinesMock.mockReturnValue([makeMachine()])
     })
@@ -179,5 +191,31 @@ describe('SettingsMachinesPage', () => {
         renderPage()
 
         expect(screen.getByText('No machines online.')).toBeTruthy()
+    })
+
+    it('tells the hub owner how far a machine is with the model configuration and leads to its page', async () => {
+        extraContext.token = `header.${btoa('{"ns":"default"}')}.signature`
+        extraContext.getAgentModelConfig = vi.fn().mockResolvedValue({
+            config: null,
+            machines: [{
+                machineId: 'machine-1', name: 'workstation.local', online: true, capable: true,
+                state: 'inert', appliedRevision: null, targetRevision: null, lastSyncAt: null, lastError: null, flavors: {},
+            }],
+        })
+        renderPage()
+
+        fireEvent.click(await screen.findByRole('button', { name: 'Model config: Not configured' }))
+
+        expect(navigateMock).toHaveBeenCalledWith({ to: '/settings/models' })
+    })
+
+    it('asks nothing about the model configuration for someone who is not the hub owner', async () => {
+        extraContext.token = `header.${btoa('{"ns":"team"}')}.signature`
+        extraContext.getAgentModelConfig = vi.fn().mockResolvedValue({ config: null, machines: [] })
+        renderPage()
+        await screen.findByRole('button', { name: 'Rename workstation.local' })
+
+        expect(extraContext.getAgentModelConfig).not.toHaveBeenCalled()
+        expect(screen.queryByRole('button', { name: /Model config/ })).toBeNull()
     })
 })

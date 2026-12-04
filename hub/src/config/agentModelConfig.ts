@@ -37,6 +37,22 @@ export async function readAgentModelConfigStrict(dataDir: string): Promise<HubAg
     return readAgentModelConfigFromSettings(settings)
 }
 
+/**
+ * The stored form of what the owner sent: trimmed, empty fields dropped,
+ * overrides for machines that would change nothing dropped. Saving and
+ * previewing both go through it, so a preview shows what the save would do.
+ */
+export function normalizeAgentModelConfigInput(input: UpdateAgentModelConfigRequest): {
+    defaults: AgentModelProfile
+    machineOverrides: Record<string, AgentModelProfile> | undefined
+} {
+    const parsed = UpdateAgentModelConfigRequestSchema.parse(input)
+    return {
+        defaults: normalizeAgentModelProfile(parsed.defaults),
+        machineOverrides: normalizeOverrides(parsed.machineOverrides),
+    }
+}
+
 function normalizeOverrides(
     raw: Record<string, AgentModelProfile> | undefined
 ): Record<string, AgentModelProfile> | undefined {
@@ -62,9 +78,7 @@ export async function writeAgentModelConfig(
     input: UpdateAgentModelConfigRequest,
     now: () => number = Date.now
 ): Promise<HubAgentModelConfig> {
-    const parsed = UpdateAgentModelConfigRequestSchema.parse(input)
-    const defaults = normalizeAgentModelProfile(parsed.defaults)
-    const machineOverrides = normalizeOverrides(parsed.machineOverrides)
+    const { defaults, machineOverrides } = normalizeAgentModelConfigInput(input)
 
     return updateSettings(getSettingsFile(dataDir), (current) => {
         const existing = readAgentModelConfigFromSettings(current)
