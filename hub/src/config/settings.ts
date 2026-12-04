@@ -100,6 +100,12 @@ export interface Settings {
      * (Claude Code, DSH). Absent until first save; inert when unset.
      */
     agentModelConfig?: import('@hapi/protocol/agentModelConfig').HubAgentModelConfig
+    /**
+     * One model list for every machine: the gateways with a key per agent and
+     * the models each offers. Holds secrets; absent until the first runner
+     * that can be read has been read.
+     */
+    modelCatalog?: import('@hapi/protocol/modelCatalog').ModelCatalog
 }
 
 export function getSettingsFile(dataDir: string): string {

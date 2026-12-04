@@ -57,6 +57,7 @@ import { loadScratchlistAttachmentLimitsFromEnv } from '../../config/scratchlist
 import { validateScratchlistAttachmentsForWrite, scratchlistSessionBytesBeforeForPut } from '../../scratchlistAttachments/validate'
 import { TitleSuggestionError } from '../../sync/titleSuggestion'
 import { RpcTargetMissingError, RpcTimeoutError } from '../../sync/rpcGateway'
+import { ModelUnavailableError } from '../../sync/modelCatalogService'
 import { mapExternalRefRouteError } from '../../sync/externalRefErrors'
 import {
     MAX_CONTENT_SEARCH_SESSION_SCOPE_BYTES,
@@ -1689,7 +1690,10 @@ export function createSessionsRoutes(
             return c.json({ ok: true })
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Failed to apply model'
-            return c.json({ error: message }, 409)
+            // A model of the hub's catalog that this machine cannot use: the
+            // page says why, in its own words, from the code.
+            const refused = error instanceof ModelUnavailableError
+            return c.json({ error: message, ...(refused ? { code: 'model_unavailable', reasonCode: error.reasonCode } : {}) }, 409)
         }
     })
 

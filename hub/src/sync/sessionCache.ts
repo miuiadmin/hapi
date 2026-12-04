@@ -3157,6 +3157,41 @@ export class SessionCache {
         session.metadataVersion = result.version
     }
 
+    /**
+     * Which gateway of the hub's model catalog the session's model was picked
+     * from. `session.model` keeps the agent's own model string, which two
+     * gateways can share.
+     */
+    setModelSourceId(sessionId: string, sourceId: string | null): void {
+        const session = this.getSession(sessionId)
+        const currentMetadata = session?.metadata
+        if (!session || !currentMetadata) return
+        if ((currentMetadata.modelSourceId ?? null) === sourceId) return
+
+        const nextMetadata = { ...currentMetadata }
+        if (sourceId === null) {
+            delete nextMetadata.modelSourceId
+        } else {
+            nextMetadata.modelSourceId = sourceId
+        }
+        const result = this.store.sessions.updateSessionMetadata(
+            session.id,
+            nextMetadata,
+            session.metadataVersion,
+            session.namespace,
+            { touchUpdatedAt: false }
+        )
+        if (result.result === 'error') {
+            return
+        }
+        const parsed = MetadataSchema.safeParse(result.value)
+        if (!parsed.success) {
+            return
+        }
+        session.metadata = parsed.data
+        session.metadataVersion = result.version
+    }
+
     private mergeAgentState(oldState: unknown | null, newState: unknown | null): unknown | null {
         if (oldState === null) return newState
         if (newState === null) return oldState

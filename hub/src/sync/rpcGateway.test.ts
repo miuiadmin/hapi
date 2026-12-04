@@ -398,3 +398,88 @@ describe('RpcGateway machine RPC namespace', () => {
         expect(calls).toHaveLength(1)
     })
 })
+
+describe('RpcGateway with the model catalog', () => {
+    const launch = {
+        catalogRevision: 2,
+        claude: { sourceId: 'src_aaaaaaaa', env: { ANTHROPIC_BASE_URL: 'https://gw.example.com', ANTHROPIC_AUTH_TOKEN: 'fake-key-0001', ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
+    }
+
+    it('starts a Claude Code or dsh session with what the catalog says, and with the model string the catalog names', async () => {
+        const { gateway, calls } = createGateway()
+        const planned: unknown[] = []
+        gateway.setSpawnLaunchPlanner(async (context) => {
+            planned.push(context)
+            return { launch, model: 'glm-5.4[1m]' }
+        })
+
+        await gateway.spawnSession('machine-1', '/workspace', 'claude', 'src_aaaaaaaa:glm-5.4[1m]', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'session-9')
+        const payload = JSON.parse(calls[calls.length - 1]!.params) as { model?: string; launch?: unknown }
+        expect(planned).toEqual([{ machineId: 'machine-1', agent: 'claude', model: 'src_aaaaaaaa:glm-5.4[1m]', sessionId: 'session-9' }])
+        expect(payload.model).toBe('glm-5.4[1m]')
+        expect(payload.launch).toEqual(launch)
+
+        // Other agents are not the catalog's business.
+        calls.length = 0
+        await gateway.spawnSession('machine-1', '/workspace', 'codex')
+        expect(JSON.parse(calls[calls.length - 1]!.params)).not.toHaveProperty('launch')
+        expect(planned).toHaveLength(1)
+
+        // A planner that cannot answer leaves the session as it would have been.
+        gateway.setSpawnLaunchPlanner(async () => { throw new Error('catalog unavailable') })
+        calls.length = 0
+        await gateway.spawnSession('machine-1', '/workspace', 'dsh', '["deepseek-official","glm-5.3"]')
+        const plain = JSON.parse(calls[calls.length - 1]!.params) as { model?: string; launch?: unknown }
+        expect(plain.model).toBe('["deepseek-official","glm-5.3"]')
+        expect(plain.launch).toBeUndefined()
+    })
+
+    it('sends a launch plan with a session config change only when the caller has one', async () => {
+        const { gateway, calls } = createGateway()
+        await gateway.requestSessionConfig('session-1', { model: 'glm-5.4[1m]' })
+        expect(JSON.parse(calls[calls.length - 1]!.params)).toEqual({ model: 'glm-5.4[1m]' })
+
+        await gateway.requestSessionConfig('session-1', { model: 'glm-5.4[1m]' }, { launch, respawn: true })
+        expect(JSON.parse(calls[calls.length - 1]!.params)).toEqual({ model: 'glm-5.4[1m]', launch, respawn: true })
+
+        await gateway.requestSessionConfig('session-1', { effort: 'low' }, { respawn: true })
+        expect(JSON.parse(calls[calls.length - 1]!.params)).toEqual({ effort: 'low', respawn: true })
+    })
+
+    it('reads a machine strictly, giving it a minute', async () => {
+        const answer = {
+            claude: { status: 'managed', baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'fake-key-0001', seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
+            dsh: { status: 'unconfigured', baseUrl: null, apiKey: null, defaultModelId: null, models: [] },
+        }
+        const make = (reply: () => unknown) => {
+            const timeouts: number[] = []
+            const calls: Array<{ method: string; params: string }> = []
+            const socket = {
+                timeout(timeoutMs: number) {
+                    timeouts.push(timeoutMs)
+                    return { async emitWithAck(_event: string, payload: { method: string; params: string }) { calls.push(payload); return JSON.stringify(reply()) } }
+                },
+            }
+            const io = { of: () => ({ sockets: { get: () => socket } }) } as unknown as Server
+            const gateway = new RpcGateway(io, { getSocketIdForMethod: () => 'socket-1' } as unknown as RpcRegistry)
+            return { gateway, timeouts, calls }
+        }
+
+        const good = make(() => answer)
+        expect(JSON.parse(JSON.stringify(await good.gateway.collectModelSetup('machine-1')))).toEqual(answer)
+        expect(good.calls[0]).toEqual({ method: 'machine-1:collect-model-setup', params: '{}' })
+        expect(good.timeouts[0]).toBe(60_000)
+
+        // An answer that carries more than the contract says is refused, not passed on.
+        const extra = make(() => ({ ...answer, extra: true }))
+        await expect(extra.gateway.collectModelSetup('machine-1')).rejects.toThrow()
+        const stray = make(() => ({ ...answer, claude: { ...answer.claude, token: 'x' } }))
+        await expect(stray.gateway.collectModelSetup('machine-1')).rejects.toThrow()
+
+        const request = { sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', claudeKey: 'fake-key-0001' }] }
+        const probes = make(() => ({ results: [{ id: 'src_aaaaaaaa', claude: { state: 'reachable', reasonCode: 'ok' }, dsh: { state: 'skipped', reasonCode: 'no-key' } }] }))
+        expect((await probes.gateway.probeModelSources('machine-1', request)).results[0]?.claude.state).toBe('reachable')
+        expect(JSON.parse(probes.calls[0]!.params)).toEqual(request)
+        expect(probes.timeouts[0]).toBe(60_000)
+    })
+})

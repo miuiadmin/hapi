@@ -324,12 +324,16 @@ export const UpdateModelCatalogSourceRequestSchema = z.object({
     context1m: z.boolean().optional(),
 }).strict()
 
+export type UpdateModelCatalogSourceRequest = z.infer<typeof UpdateModelCatalogSourceRequestSchema>
+
 export const AddModelCatalogModelRequestSchema = z.object({
     sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
     model: trimmedString(256),
     name: optionalTrimmedString(128),
     claudeModel: optionalTrimmedString(256),
 }).strict()
+
+export type AddModelCatalogModelRequest = z.infer<typeof AddModelCatalogModelRequestSchema>
 
 export const UpdateModelCatalogModelRequestSchema = z.object({
     name: z.preprocess(
@@ -343,10 +347,14 @@ export const UpdateModelCatalogModelRequestSchema = z.object({
     shownInPicker: z.boolean().optional(),
 }).strict()
 
+export type UpdateModelCatalogModelRequest = z.infer<typeof UpdateModelCatalogModelRequestSchema>
+
 export const SetModelCatalogModelsShownRequestSchema = z.object({
     ids: z.array(z.string().regex(MODEL_CATALOG_ID_PATTERN)).min(1).max(4000),
     shown: z.boolean(),
 }).strict()
+
+export type SetModelCatalogModelsShownRequest = z.infer<typeof SetModelCatalogModelsShownRequestSchema>
 
 // ---------------------------------------------------------------------------
 // Values the pickers hand back

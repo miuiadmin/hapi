@@ -81,6 +81,14 @@ import type {
     WorkspaceGitDiffFileRequest,
     WorkspaceRipgrepRequest
 } from '@hapi/protocol/apiTypes'
+import {
+    CollectModelSetupResponseSchema,
+    ProbeModelSourcesResponseSchema,
+    type CollectModelSetupResponse,
+    type ProbeModelSourcesRequest,
+    type ProbeModelSourcesResponse,
+    type SessionLaunchPlan,
+} from '@hapi/protocol/modelCatalog'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
 
@@ -88,6 +96,8 @@ const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
 // Codex can spend 30s awaiting startup after preflight and process creation.
 const CODEX_SPAWN_RPC_TIMEOUT_MS = 60_000
 const UPLOAD_CHUNK_RPC_TIMEOUT_MS = 60_000
+// Reading a machine's setup starts dsh there once for its configuration; trying every gateway from it is one request per gateway and key.
+const MODEL_CATALOG_RPC_TIMEOUT_MS = 60_000
 
 export class RunnerStopRpcError extends Error {
     constructor(readonly timedOut: boolean, cause: unknown) {
@@ -107,6 +117,14 @@ export class RunnerStopRpcError extends Error {
  */
 /** Applying or inspecting the model configuration starts dsh on the machine; give that room beyond the usual RPC timeout. */
 const AGENT_MODEL_CONFIG_RPC_TIMEOUT_MS = 60_000
+
+/** What the hub's model catalog says a session starts with, and the model string the runner gets for it. */
+export type SpawnLaunchPlanner = (context: {
+    machineId: string
+    agent: AgentFlavor
+    model?: string | null
+    sessionId?: string
+}) => Promise<{ launch?: SessionLaunchPlan; model?: string | null } | null>
 
 export class RpcTargetMissingError extends Error {
     readonly code: 'handler-not-registered' | 'socket-disconnected' | 'foreign-namespace'
@@ -295,9 +313,15 @@ export class RpcGateway {
             collaborationMode?: CodexCollaborationMode
             copilotAgentMode?: CopilotAgentMode
             autoBridgeTransientModelErrors?: boolean
-        }
+        },
+        /** What the hub's model catalog says the session's agent should run on from now on (carries keys). */
+        extra?: { launch?: SessionLaunchPlan; respawn?: boolean }
     ): Promise<unknown> {
-        return await this.sessionRpc(sessionId, RPC_METHODS.SetSessionConfig, config)
+        return await this.sessionRpc(sessionId, RPC_METHODS.SetSessionConfig, {
+            ...config,
+            ...(extra?.launch ? { launch: extra.launch } : {}),
+            ...(extra?.respawn ? { respawn: true } : {}),
+        })
     }
 
     async killSession(sessionId: string, options: {
@@ -383,6 +407,23 @@ export class RpcGateway {
         }
     }
 
+    private spawnLaunchPlanner: SpawnLaunchPlanner | null = null
+
+    /** From now on every Claude Code or dsh session is started with what the model catalog says for it. */
+    setSpawnLaunchPlanner(planner: SpawnLaunchPlanner | null): void {
+        this.spawnLaunchPlanner = planner
+    }
+
+    async collectModelSetup(machineId: string): Promise<CollectModelSetupResponse> {
+        const result = await this.machineRpc(machineId, RPC_METHODS.CollectModelSetup, {}, MODEL_CATALOG_RPC_TIMEOUT_MS)
+        return CollectModelSetupResponseSchema.parse(result)
+    }
+
+    async probeModelSources(machineId: string, request: ProbeModelSourcesRequest): Promise<ProbeModelSourcesResponse> {
+        const result = await this.machineRpc(machineId, RPC_METHODS.ProbeModelSources, request, MODEL_CATALOG_RPC_TIMEOUT_MS)
+        return ProbeModelSourcesResponseSchema.parse(result)
+    }
+
     async spawnSession(
         machineId: string,
         directory: string,
@@ -420,6 +461,25 @@ export class RpcGateway {
         }
     > {
         try {
+            let launch: SessionLaunchPlan | undefined
+            if (this.spawnLaunchPlanner && (agent === 'claude' || agent === 'dsh')) {
+                // The catalog only ever narrows what a session runs on. When it cannot
+                // answer, the session starts as it would have without it.
+                try {
+                    const planned = await this.spawnLaunchPlanner({
+                        machineId,
+                        agent,
+                        model,
+                        sessionId: reservedSessionId ?? existingSessionId,
+                    })
+                    if (planned) {
+                        launch = planned.launch
+                        if (planned.model !== undefined) model = planned.model ?? undefined
+                    }
+                } catch {
+                    launch = undefined
+                }
+            }
             const result = await this.machineRpc(
                 machineId,
                 RPC_METHODS.SpawnHappySession,
@@ -428,6 +488,7 @@ export class RpcGateway {
                     directory,
                     agent,
                     model,
+                    ...(launch ? { launch } : {}),
                     modelReasoningEffort,
                     yolo,
                     sessionType,

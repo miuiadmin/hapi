@@ -46,6 +46,7 @@ import { createDevicesRoutes } from './routes/devices'
 import { createVoiceRoutes } from './routes/voice'
 import { createHubSettingsRoutes } from './routes/hubSettings'
 import { createAgentModelConfigRoutes } from './routes/agentModelConfig'
+import { createModelCatalogRoutes } from './routes/modelCatalog'
 import { createWorkGraphRoutes } from './routes/workGraph'
 import { createTelemetryRoutes } from './routes/telemetry'
 import { createPerfTimingMiddleware } from './perfTimingMiddleware'
@@ -430,6 +431,7 @@ export function createWebApp(options: {
     // the hub-plane perf level cache after the write (review finding #1).
     app.route('/api', createHubSettingsRoutes(configuration.dataDir, options.getSyncEngine, options.store))
     app.route('/api', createAgentModelConfigRoutes(configuration.dataDir, options.getSyncEngine))
+    app.route('/api', createModelCatalogRoutes(options.getSyncEngine))
     app.route('/api', createUsageRoutes(options.store, options.getSyncEngine))
     app.route('/api', createActivityRoutes(options.store))
     app.route('/api', createGitRoutes(options.getSyncEngine))

@@ -76,6 +76,32 @@ function waitForCalls(predicate: () => boolean): Promise<void> {
 }
 
 describe('AgentModelConfigCoordinator', () => {
+    it('leaves the machines alone while the model catalog is in charge', async () => {
+        const calls: Array<{ machineId: string; request: ApplyAgentModelConfigRequest }> = []
+        const machines = new Map<string, Machine>([['m1', makeMachine('m1')]])
+        const coordinator = new AgentModelConfigCoordinator({
+            readConfig: async () => ({
+                revision: 3,
+                updatedAt: 1000,
+                defaults: { claude: { baseUrl: 'https://llm.example.com' } },
+            }),
+            listMachines: () => Array.from(machines.values()),
+            getMachine: (id) => machines.get(id),
+            applyToMachine: async (machineId, request) => {
+                calls.push({ machineId, request })
+                return makeOkResponse(request.revision)
+            },
+            catalogActive: () => true,
+        })
+
+        coordinator.handleRpcRegister({ machineId: 'm1', method: RPC_METHODS.ApplyAgentModelConfig, namespace: 'default' })
+        coordinator.handleMachineAlive('m1', 'default')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+        // The runner is behind (it never reported a revision) and would be pushed to; the catalog now says what sessions run on.
+        expect(calls).toHaveLength(0)
+    })
+
     it('stays inert and never calls runners when hub has no saved config', async () => {
         const calls: Array<{ machineId: string; request: ApplyAgentModelConfigRequest }> = []
         const machines = new Map<string, Machine>([['m1', makeMachine('m1')]])

@@ -25,6 +25,8 @@ import { hasConversationMessageContent, unwrapRoleWrappedRecordEnvelope } from '
 import { readAutoTitlePerTurnEnabled } from '../config/autoTitlePerTurn'
 import { readAgentModelConfig, writeAgentModelConfig } from '../config/agentModelConfig'
 import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
+import { ModelCatalogService, ModelUnavailableError } from './modelCatalogService'
+import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import type {
     AgentModelConfigMachineStatus,
     AgentModelConfigStatusResponse,
@@ -544,8 +546,34 @@ export class SyncEngine {
                     this.modelListCache.release(machineId)
                 }
             },
+            catalogActive: () => this.modelCatalog.present,
         })
         return this.agentModelConfigCoordinator
+    }
+    private modelCatalogService: ModelCatalogService | null = null
+    /** One model list for every machine: reads each runner's gateways, keys and models, answers its pickers and says what its sessions start with. */
+    private get modelCatalog(): ModelCatalogService {
+        if (!this.modelCatalogService) {
+            this.modelCatalogService = new ModelCatalogService({
+                dataDir: () => this.resolveSettingsDataDir(),
+                collect: (machineId) => this.rpcGateway.collectModelSetup(machineId),
+                probe: (machineId, request) => this.rpcGateway.probeModelSources(machineId, request),
+                listMachines: () => this.machineCache.getMachinesByNamespace('default'),
+                getMachine: (machineId) => this.machineCache.getMachine(machineId),
+                getSession: (sessionId) => this.sessionCache.getSession(sessionId),
+                // The pickers are answered from the catalog from now on; a list cached from a runner is from before.
+                onCatalogChanged: () => {
+                    for (const machine of this.machineCache.getMachinesByNamespace('default')) {
+                        this.modelListCache.release(machine.id)
+                    }
+                },
+            })
+            this.rpcGateway.setSpawnLaunchPlanner((context) => this.modelCatalog.planFor(context))
+        }
+        return this.modelCatalogService
+    }
+    getModelCatalog(): ModelCatalogService {
+        return this.modelCatalog
     }
     private readonly messageService: MessageService
     private readonly titleSuggestionService: TitleSuggestionService
@@ -3302,6 +3330,7 @@ export class SyncEngine {
 
     handleRpcRegister(event: RpcRegisterEvent): void {
         this.agentModelConfig.handleRpcRegister(event)
+        this.modelCatalog.handleRpcRegister(event)
     }
 
     async getAgentModelConfigStatus(): Promise<AgentModelConfigStatusResponse> {
@@ -3341,6 +3370,7 @@ export class SyncEngine {
         this.machineCache.handleMachineAlive(payload)
         const machine = this.machineCache.getMachine(payload.machineId)
         const nowActive = machine?.active === true
+        this.modelCatalog.handleMachineAlive(payload.machineId, nowActive)
         if (!wasActive && nowActive) {
             // Runner recovery: requeue wakes whose rapid-retry budget expired.
             this.requeuePendingJobTerminalWakes()
@@ -6222,20 +6252,35 @@ export class SyncEngine {
             collaborationMode?: CodexCollaborationMode
             copilotAgentMode?: CopilotAgentMode
             autoBridgeTransientModelErrors?: boolean
-        }
+        },
+        /** Set by callers that are not a model pick from the catalog. */
+        extra?: { launch?: SessionLaunchPlan; respawn?: boolean }
     ): Promise<void> {
         const session = this.sessionCache.getSession(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
+        // A model picked from the hub's catalog names a gateway. The session's
+        // agent is told to run on it first; a pick this machine cannot use is refused.
+        const planned = await this.planCatalogModelSwitch(sessionId, session, config)
+        if (typeof planned?.model === 'string') {
+            config = { ...config, model: planned.model }
+        }
+        const launch = extra?.launch ?? planned?.launch
+        const respawn = extra?.respawn === true || planned?.launch !== undefined
         if (!session?.active) {
             // For inactive sessions, update the in-memory cache directly without
             // an RPC call — the CLI is not running yet. The updated value will be
             // passed to the spawned process when the session is resumed.
             this.sessionCache.applySessionConfig(sessionId, config)
+            if (planned) this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
             this.releaseSessionModelCatalog(sessionId, config)
             return
         }
 
-        const result = await this.rpcGateway.requestSessionConfig(sessionId, config) as Record<string, unknown>
+        const result = await this.rpcGateway.requestSessionConfig(
+            sessionId,
+            config,
+            launch ? { launch, respawn } : undefined
+        ) as Record<string, unknown>
         if (!result || typeof result !== 'object') {
             throw new Error('Invalid response from session config RPC')
         }
@@ -6267,7 +6312,29 @@ export class SyncEngine {
         }
 
         this.sessionCache.applySessionConfig(sessionId, applied)
+        if (planned) this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
         this.releaseSessionModelCatalog(sessionId, config)
+    }
+
+    /**
+     * What the hub's model catalog says about moving this session to
+     * `config.model`: the agent's own model string for it, what its process
+     * must be started with, and the gateway it names. Null when the catalog
+     * does not answer for this session's machine and agent.
+     */
+    private async planCatalogModelSwitch(
+        sessionId: string,
+        session: Session | undefined,
+        config: { model?: unknown }
+    ): Promise<{ model?: string | null; launch?: SessionLaunchPlan; sourceId: string | null } | null> {
+        const machineId = session?.metadata?.machineId
+        if (config.model === undefined || !machineId) return null
+        const agent = session.metadata?.flavor ?? 'claude'
+        if (agent !== 'claude' && agent !== 'dsh') return null
+        const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId })
+        if (!plan) return null
+        if (plan.unavailable) throw new ModelUnavailableError(plan.unavailable)
+        return { model: plan.model, launch: plan.launch, sourceId: plan.sourceId }
     }
 
     /**
@@ -8812,6 +8879,8 @@ export class SyncEngine {
     }
 
     async listClaudeModelsForMachine(machineId: string): Promise<RpcListClaudeModelsResponse> {
+        const fromCatalog = await this.modelCatalog.listClaudeModels(machineId)
+        if (fromCatalog) return fromCatalog
         return await this.modelListCache.get(
             `${machineId}|claude-models`,
             () => this.rpcGateway.listClaudeModelsForMachine(machineId),
@@ -8888,6 +8957,8 @@ export class SyncEngine {
     }
 
     async listDshModelsForMachine(machineId: string): Promise<RpcListDshModelsResponse> {
+        const fromCatalog = await this.modelCatalog.listDshModels(machineId)
+        if (fromCatalog) return fromCatalog
         return await this.modelListCache.get(
             `${machineId}|dsh-models`,
             () => this.rpcGateway.listDshModelsForMachine(machineId),
@@ -8896,6 +8967,23 @@ export class SyncEngine {
     }
 
     async listDshModelsForSession(sessionId: string): Promise<RpcListDshModelsResponse> {
+        const session = this.sessionCache.getSession(sessionId)
+        const machineId = session?.metadata?.machineId
+        if (machineId) {
+            const fromCatalog = await this.modelCatalog.listDshModels(machineId, {
+                model: session.model,
+                modelSourceId: session.metadata?.modelSourceId,
+            })
+            if (fromCatalog) {
+                // The live process alone knows which reasoning efforts the current model offers.
+                const live = await this.rpcGateway.listDshModelsForSession(sessionId).catch(() => null)
+                return {
+                    ...fromCatalog,
+                    ...(live?.effortOptions !== undefined ? { effortOptions: live.effortOptions } : {}),
+                    ...(live?.currentEffortId !== undefined ? { currentEffortId: live.currentEffortId } : {}),
+                }
+            }
+        }
         return await this.modelListCache.get(
             `${sessionId}|dsh-models`,
             () => this.rpcGateway.listDshModelsForSession(sessionId),

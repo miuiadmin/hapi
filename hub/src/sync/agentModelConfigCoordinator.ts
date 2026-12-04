@@ -49,6 +49,8 @@ export type AgentModelConfigCoordinatorDeps = {
     ) => Promise<ApplyAgentModelConfigResponse>
     /** Called after a runner took a configuration (never for a dry run). */
     onApplied?: (machineId: string, response: ApplyAgentModelConfigResponse) => void
+    /** True while the hub's model catalog is in charge of what sessions run on; the per-machine files are then left alone. */
+    catalogActive?: () => boolean
     now?: () => number
     backoffScheduleMs?: readonly number[]
     backoffCapMs?: number
@@ -235,6 +237,7 @@ export class AgentModelConfigCoordinator {
             return
         }
         if (!config) return
+        if (this.deps.catalogActive?.()) return
 
         const machine = this.deps.getMachine(machineId)
         if (!machine || machine.namespace !== 'default') return
