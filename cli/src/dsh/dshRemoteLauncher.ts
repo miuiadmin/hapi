@@ -18,7 +18,11 @@ import type { AcpConfigOptionDescriptor } from '@/agent/backends/acp'
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
 import { isPeerToolsDisabled, withPeerToolsPreference } from '@/modules/common/peerTools'
 import { createDshBackend } from './utils/dshBackend'
-import { managedDshOverlayPath, withDshManagedModelConfigEnv } from '@/agentModelConfig/dshEnv'
+import {
+    managedDshOverlayPath,
+    withCatalogDshOverlayEnv,
+    withDshManagedModelConfigEnv,
+} from '@/agentModelConfig/dshEnv'
 import { buildDshPromptContent } from './utils/dshPromptContent'
 import { DshPluginReloadCoordinator } from './utils/dshPluginReload'
 import type { DshSession } from './session'
@@ -98,6 +102,18 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     /** True while a prompt batch is on the wire — plugin reloads wait for the
      * turn to settle instead of killing it. */
     private promptActive = false
+    /** Path to the model catalog's DSH route overlay when a launch plan is active. */
+    private catalogOverlayPath: string | null = null
+    /** Bumped whenever `set-session-config` supplies a new DSH launch plan
+     * (the route table and keys on disk/env changed); a dsh process started
+     * before that does not know the new routes. */
+    private catalogLaunchSeq = 0
+    /** Value of `catalogLaunchSeq` when the current backend was spawned. */
+    private launchedCatalogSeq = 0
+    /** The catalog revisions of the pending plan and of the one the current
+     * backend was started with (diagnostics only). */
+    private pendingCatalogRevision: number | null = null
+    private launchedCatalogRevision: number | null = null
 
     constructor(
         private readonly session: DshSession,
@@ -108,6 +124,10 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
              * DSH_PERMISSION_MODE (read-only / danger-full-access); the dsh
              * server reads it only at spawn and has no runtime mode RPC. */
             permissionMode?: string
+            /** Catalog route-table overlay path written before the launcher was built. */
+            catalogOverlayPath?: string
+            /** Catalog revision of that overlay. */
+            catalogRevision?: number
             onModelRollback?: (model: string | null) => void
             onConfigDiscovered?: (model: string | null) => void
             /** A reasoning-effort switch failed (or the model exposes no
@@ -126,6 +146,21 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         } = {}
     ) {
         super(process.env.DEBUG ? session.logPath : undefined)
+        this.catalogOverlayPath = opts.catalogOverlayPath ?? null
+        this.pendingCatalogRevision = opts.catalogRevision ?? null
+        if (opts.catalogOverlayPath !== undefined) this.catalogLaunchSeq = 1
+    }
+
+    /**
+     * A `set-session-config` wrote a new catalog overlay and route keys
+     * (pending until the next dsh start). Models the live process already
+     * knows keep switching live; a turn asking for one it does not know
+     * restarts the process first (see the main loop).
+     */
+    updateCatalogLaunch(update: { overlayPath: string; revision: number }): void {
+        this.catalogOverlayPath = update.overlayPath
+        this.pendingCatalogRevision = update.revision
+        this.catalogLaunchSeq += 1
     }
 
     async launch(): Promise<RemoteLauncherExitReason> {
@@ -364,7 +399,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
 
             // Reference the CURRENT backend/session per iteration (not a
             // const captured at loop start): a respawn swaps both.
-            const backend = this.backend!
+            let backend = this.backend!
             let acpSessionId = this.acpSessionId!
 
             if (this.acpSessionEnded) {
@@ -545,6 +580,50 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     batch.mode.model = this.currentBackendModel ?? undefined
                 }
             } else if (requestedModel && requestedModel !== this.currentBackendModel) {
+                const availableModels = backend.getSessionModelsMetadata(acpSessionId)?.availableModels ?? []
+                const modelKnown = availableModels.some((entry) => entry.modelId === requestedModel)
+                if (!modelKnown && this.catalogLaunchSeq > this.launchedCatalogSeq) {
+                    let reloaded = false
+                    try {
+                        await this.respawnBackend({
+                            statusMessage: 'Reloading DSH with updated model routes…'
+                        })
+                        reloaded = true
+                    } catch (error) {
+                        const message = error instanceof Error ? error.message : String(error)
+                        logger.warn('[dsh-acp] catalog reload failed', { message })
+                        this.session.sendSessionEvent({ type: 'message', message: `DSH model reload failed: ${message}` })
+                        this.messageBuffer.addMessage(`DSH model reload failed: ${message}`, 'status')
+                    }
+                    if (!reloaded) {
+                        batch.mode.model = this.currentBackendModel ?? undefined
+                        this.opts.onModelRollback?.(this.currentBackendModel)
+                        if (generationAtDequeue !== this.abortGeneration
+                            && !this.shouldExit
+                            && terminalAbortsAtDequeue === this.terminalAbortCount) {
+                            requeue()
+                            this.messageBuffer.addMessage('Aborted while reloading DSH for the new model; the queued message will run after the stop settles', 'status')
+                        }
+                        if (this.session.queue.size() === 0 && !this.shouldExit) {
+                            this.session.sendSessionEvent({ type: 'ready' })
+                        }
+                        continue
+                    }
+                    if (generationAtDequeue !== this.abortGeneration) {
+                        if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
+                            requeue()
+                            this.messageBuffer.addMessage('Aborted while reloading DSH for the new model; the queued message will run after the stop settles', 'status')
+                        } else {
+                            this.messageBuffer.addMessage('Aborted while reloading DSH for the new model; dropping the queued message', 'status')
+                        }
+                        if (this.session.queue.size() === 0 && !this.shouldExit) {
+                            this.session.sendSessionEvent({ type: 'ready' })
+                        }
+                        continue
+                    }
+                    backend = this.backend!
+                    acpSessionId = this.acpSessionId!
+                }
                 const applied = await this.applyModelSwitch(backend, acpSessionId, requestedModel)
                 if (applied) {
                     batch.mode.model = applied
@@ -756,13 +835,25 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     private async establishBackend(opts: { respawn: boolean }): Promise<void> {
         // The hub's model overlay (when the runner has written one) is appended
         // to dsh's arguments here, so a respawn picks up a newly applied one.
-        const backend = createDshBackend(
-            withDshManagedModelConfigEnv(
-                withPeerToolsPreference(this.session.client.peerToolsDisabled ?? isPeerToolsDisabled()),
-                managedDshOverlayPath(join(configuration.happyHomeDir, 'agent-model-config'))
-            ),
-            { permissionMode: this.opts.permissionMode }
-        )
+        // With a catalog launch plan the catalog's route-table overlay follows
+        // it: the two touch different plugin rows (see withCatalogDshOverlayEnv).
+        const machineOverlayPath = managedDshOverlayPath(join(configuration.happyHomeDir, 'agent-model-config'))
+        const peerEnv = withPeerToolsPreference(this.session.client.peerToolsDisabled ?? isPeerToolsDisabled())
+        const dshEnv = this.catalogOverlayPath
+            ? withCatalogDshOverlayEnv(peerEnv, this.catalogOverlayPath, machineOverlayPath)
+            : withDshManagedModelConfigEnv(peerEnv, machineOverlayPath)
+        // The child being started reads the catalog overlay and the route keys
+        // as they are now; whatever was pending is in effect from here on.
+        if (this.catalogOverlayPath) {
+            logger.debug('[dsh-acp] starting dsh with the model catalog routes', {
+                revision: this.pendingCatalogRevision,
+                previousRevision: this.launchedCatalogRevision,
+                changed: this.catalogLaunchSeq !== this.launchedCatalogSeq,
+            })
+        }
+        this.launchedCatalogSeq = this.catalogLaunchSeq
+        this.launchedCatalogRevision = this.pendingCatalogRevision
+        const backend = createDshBackend(dshEnv, { permissionMode: this.opts.permissionMode })
         this.backend = backend
         this.acpSessionId = null
         backend.onStderrError((error) => {
@@ -981,14 +1072,15 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
      * Throws when re-establishment fails; `this.backend` is then null so the
      * next message starts a fresh attempt instead of reusing the corpse.
      */
-    private async respawnBackend(): Promise<void> {
+    private async respawnBackend(opts: { statusMessage?: string } = {}): Promise<void> {
         if (this.respawnInProgress) {
             throw new Error('DSH reconnect already in progress')
         }
         this.respawnInProgress = true
         try {
-            this.session.sendSessionEvent({ type: 'message', message: 'DSH connection lost; reconnecting…' })
-            this.messageBuffer.addMessage('DSH connection lost; reconnecting…', 'status')
+            const statusMessage = opts.statusMessage ?? 'DSH connection lost; reconnecting…'
+            this.session.sendSessionEvent({ type: 'message', message: statusMessage })
+            this.messageBuffer.addMessage(statusMessage, 'status')
             const deadBackend = this.backend
             const deadPermissionHandler = this.permissionHandler
             // Detach everything bound to the dead backend BEFORE rebuilding so

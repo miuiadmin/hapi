@@ -53,6 +53,30 @@ import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewar
 import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
+import { HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch';
+
+/**
+ * Strip secret material (`token` and model-catalog `launch` keys) from spawn
+ * options before writing them to the runner debug log. Pure for unit testing.
+ */
+export function redactSpawnOptionsForLog(options: SpawnSessionOptions): Record<string, unknown> {
+  const redacted: Record<string, unknown> = { ...options };
+  if (options.token !== undefined) {
+    redacted.token = '[redacted]';
+  }
+  if (options.launch !== undefined) {
+    redacted.launch = {
+      catalogRevision: options.launch.catalogRevision,
+      ...(options.launch.claude
+        ? { claude: { sourceId: options.launch.claude.sourceId, env: '[redacted]' } }
+        : {}),
+      ...(options.launch.dsh
+        ? { dsh: { routesCount: options.launch.dsh.routes.length } }
+        : {})
+    };
+  }
+  return redacted;
+}
 
 /**
  * Deduplicates a preallocated HAPI-row spawn only while its child is alive.
@@ -692,7 +716,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     // Spawn a new session (sessionId reserved for future --resume functionality)
     let spawnSession!: SpawnDeduplicator;
     const spawnSessionOnce = async (options: SpawnSessionOptions): Promise<SpawnSessionResult> => {
-      logger.debugLargeJson('[RUNNER RUN] Spawning session', options);
+      logger.debugLargeJson('[RUNNER RUN] Spawning session', redactSpawnOptionsForLog(options));
 
       const { directory, sessionId, machineId, approvedNewDirectoryCreation = true } = options;
       const agent = options.agent ?? 'claude';
@@ -890,6 +914,13 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
             HAPI_WORKTREE_NAME: worktreeInfo.name,
             HAPI_WORKTREE_PATH: worktreeInfo.worktreePath,
             HAPI_WORKTREE_CREATED_AT: String(worktreeInfo.createdAt)
+          };
+        }
+
+        if (options.launch) {
+          extraEnv = {
+            ...extraEnv,
+            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(options.launch)
           };
         }
 

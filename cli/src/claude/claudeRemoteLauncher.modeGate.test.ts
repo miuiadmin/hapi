@@ -271,4 +271,20 @@ describe('claudeRemoteLauncher live effort changes', () => {
             { permissionMode: 'default', effort: 'low', messages: ['two'] }
         ])
     })
+
+    it('restarts Claude when launchRevision changes even if model, effort and permissionMode are unchanged', async () => {
+        const applier = vi.fn(async () => true)
+        harness.effortApplier = applier
+
+        await run([
+            ['one', { permissionMode: 'default', model: 'glm-5.4[1m]', effort: 'high', launchRevision: 1 }],
+            ['two', { permissionMode: 'default', model: 'glm-5.4[1m]', effort: 'high', launchRevision: 2 }]
+        ], 'two')
+
+        expect(applier).not.toHaveBeenCalled()
+        expect(harness.spawns).toEqual([
+            { permissionMode: 'default', effort: 'high', messages: ['one'] },
+            { permissionMode: 'default', effort: 'high', messages: ['two'] }
+        ])
+    })
 })

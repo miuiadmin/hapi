@@ -153,4 +153,60 @@ describe('sessionConfigRpc', () => {
 
         await expect(harness.getHandler()({ model: null })).rejects.toThrow('Invalid model')
     })
+
+    it('forwards validated launch and respawn to onApply without echoing secrets into applied', async () => {
+        const harness = createRpcHarness()
+        const onApply = vi.fn()
+        const launch = {
+            catalogRevision: 2,
+            dsh: {
+                routes: [{
+                    route: 'hapi-aaaaaaaa',
+                    displayName: 'Gateway A',
+                    baseUrl: 'https://gw-a.example.com',
+                    apiKeyEnv: 'HAPI_DSH_KEY_aaaaaaaa',
+                    apiKey: 'sk-secret-never-echoed',
+                    models: [{ id: 'm1' }],
+                }],
+            },
+        }
+
+        registerSessionConfigRpc({
+            rpcHandlerManager: harness.rpcHandlerManager,
+            flavor: 'dsh',
+            modelMode: 'nullable',
+            onApply,
+        })
+
+        const result = await harness.getHandler()({
+            model: '["hapi-aaaaaaaa","m1"]',
+            launch,
+            respawn: true,
+        }) as { applied: Record<string, unknown> }
+
+        expect(onApply).toHaveBeenCalledWith({
+            model: '["hapi-aaaaaaaa","m1"]',
+            launch,
+            respawn: true,
+        })
+        expect(result.applied).toEqual({ model: '["hapi-aaaaaaaa","m1"]' })
+        expect(JSON.stringify(result)).not.toContain('sk-secret-never-echoed')
+    })
+
+    it('rejects malformed launch plans without leaking secrets and rejects non-boolean respawn', async () => {
+        const harness = createRpcHarness()
+        registerSessionConfigRpc({
+            rpcHandlerManager: harness.rpcHandlerManager,
+            flavor: 'dsh',
+            modelMode: 'nullable',
+            onApply: vi.fn(),
+        })
+
+        const secret = 'sk-invalid-launch-secret'
+        await expect(harness.getHandler()({
+            launch: { catalogRevision: 0, claude: { sourceId: 'bad', env: { ANTHROPIC_AUTH_TOKEN: secret } } },
+        })).rejects.toThrow(/^Invalid session launch plan$/)
+
+        await expect(harness.getHandler()({ respawn: 'yes' })).rejects.toThrow(/^Invalid respawn flag$/)
+    })
 })

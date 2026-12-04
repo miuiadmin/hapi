@@ -1,0 +1,303 @@
+import {
+    ProbeModelSourcesRequestSchema,
+    type ProbeModelSourceResult,
+    type ProbeModelSourcesRequest,
+    type ProbeModelSourcesResponse,
+} from '@hapi/protocol/modelCatalog'
+
+const DEFAULT_TIMEOUT_MS = 8_000
+const DEFAULT_CONCURRENCY = 4
+const MAX_LISTED_MODELS = 4000
+const MAX_MODEL_ID_LENGTH = 256
+
+export type ProbeModelSourcesDeps = {
+    fetch?: typeof globalThis.fetch
+    timeoutMs?: number
+    concurrency?: number
+}
+
+function normalizeBaseUrl(baseUrl: string): string {
+    return baseUrl.trim().replace(/\/+$/, '')
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function pushUniqueId(raw: unknown, seen: Set<string>, out: string[]): void {
+    if (typeof raw !== 'string') return
+    const trimmed = raw.trim()
+    if (trimmed.length === 0 || trimmed.length > MAX_MODEL_ID_LENGTH) return
+    if (seen.has(trimmed)) return
+    seen.add(trimmed)
+    out.push(trimmed)
+}
+
+function extractModelIds(parsed: unknown): string[] | null {
+    if (!isPlainObject(parsed)) return null
+    const seen = new Set<string>()
+    const out: string[] = []
+    if (Array.isArray(parsed.data)) {
+        for (const entry of parsed.data) {
+            if (isPlainObject(entry)) {
+                pushUniqueId(entry.id, seen, out)
+            }
+            if (out.length >= MAX_LISTED_MODELS) break
+        }
+        return out
+    }
+    if (Array.isArray(parsed.models)) {
+        for (const entry of parsed.models) {
+            if (isPlainObject(entry)) {
+                pushUniqueId(entry.id ?? entry.name, seen, out)
+            }
+            if (out.length >= MAX_LISTED_MODELS) break
+        }
+        return out
+    }
+    return null
+}
+
+type FetchOutcome =
+    | { ok: true; response: Response }
+    | { ok: false; reasonCode: 'timeout' | 'network' }
+
+async function fetchWithTimeout(
+    fetchImpl: typeof globalThis.fetch,
+    url: string,
+    init: RequestInit,
+    timeoutMs: number
+): Promise<FetchOutcome> {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+    }, timeoutMs)
+    try {
+        const response = await fetchImpl(url, { ...init, signal: controller.signal })
+        return { ok: true, response }
+    } catch {
+        return { ok: false, reasonCode: timedOut ? 'timeout' : 'network' }
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
+async function readJsonBody(response: Response): Promise<{ ok: true; value: unknown } | { ok: false }> {
+    try {
+        const text = await response.text()
+        return { ok: true, value: JSON.parse(text) }
+    } catch {
+        return { ok: false }
+    }
+}
+
+async function discardBody(response: Response): Promise<void> {
+    try {
+        await response.body?.cancel()
+    } catch {
+        // ignore cancel errors on already-closed streams
+    }
+}
+
+function buildAuthHeaders(apiKey: string, extra?: Record<string, string>): Record<string, string> {
+    return {
+        Authorization: `Bearer ${apiKey}`,
+        'x-api-key': apiKey,
+        ...extra,
+    }
+}
+
+async function probeSingleKey(
+    baseUrl: string,
+    apiKey: string | undefined,
+    probeModel: string | undefined,
+    fetchImpl: typeof globalThis.fetch,
+    timeoutMs: number
+): Promise<ProbeModelSourceResult> {
+    if (!apiKey) {
+        return { state: 'skipped', reasonCode: 'no-key' }
+    }
+
+    const root = normalizeBaseUrl(baseUrl)
+    const startedAt = Date.now()
+    const elapsed = () => Math.max(0, Math.round(Date.now() - startedAt))
+
+    const tryModelsEndpoint = async (path: string): Promise<
+        | { done: true; result: ProbeModelSourceResult }
+        | { done: false; status: number }
+    > => {
+        const outcome = await fetchWithTimeout(
+            fetchImpl,
+            `${root}${path}`,
+            { method: 'GET', headers: buildAuthHeaders(apiKey) },
+            timeoutMs
+        )
+        if (!outcome.ok) {
+            return {
+                done: true,
+                result: { state: 'unreachable', reasonCode: outcome.reasonCode, latencyMs: elapsed() },
+            }
+        }
+        const { response } = outcome
+        const status = response.status
+        if (status === 401 || status === 403) {
+            await discardBody(response)
+            return {
+                done: true,
+                result: { state: 'unauthorized', reasonCode: `http-${status}`, httpStatus: status, latencyMs: elapsed() },
+            }
+        }
+        if (status >= 200 && status < 300) {
+            const json = await readJsonBody(response)
+            if (!json.ok) {
+                return {
+                    done: true,
+                    result: { state: 'reachable', reasonCode: 'bad-response', httpStatus: status, latencyMs: elapsed() },
+                }
+            }
+            const listedModelIds = extractModelIds(json.value)
+            if (listedModelIds !== null) {
+                return {
+                    done: true,
+                    result: {
+                        state: 'reachable',
+                        reasonCode: 'ok',
+                        httpStatus: status,
+                        latencyMs: elapsed(),
+                        listedModelIds,
+                    },
+                }
+            }
+            return {
+                done: true,
+                result: { state: 'reachable', reasonCode: 'bad-response', httpStatus: status, latencyMs: elapsed() },
+            }
+        }
+        await discardBody(response)
+        if (status === 404 || status === 405) {
+            return { done: false, status }
+        }
+        return {
+            done: true,
+            result: { state: 'reachable', reasonCode: `http-${status}`, httpStatus: status, latencyMs: elapsed() },
+        }
+    }
+
+    // 1. GET {baseUrl}/v1/models
+    const v1 = await tryModelsEndpoint('/v1/models')
+    if (v1.done) return v1.result
+
+    // 2. 404 / 405 -> retry GET {baseUrl}/models
+    const plain = await tryModelsEndpoint('/models')
+    if (plain.done) return plain.result
+
+    // 3. Still could not list models -> POST {baseUrl}/v1/messages when we have a model to name.
+    if (!probeModel) {
+        return {
+            state: 'reachable',
+            reasonCode: `http-${plain.status}`,
+            httpStatus: plain.status,
+            latencyMs: elapsed(),
+        }
+    }
+
+    const postOutcome = await fetchWithTimeout(
+        fetchImpl,
+        `${root}/v1/messages`,
+        {
+            method: 'POST',
+            headers: buildAuthHeaders(apiKey, {
+                'content-type': 'application/json',
+                'anthropic-version': '2023-06-01',
+            }),
+            body: JSON.stringify({
+                model: probeModel,
+                max_tokens: 1,
+                messages: [{ role: 'user', content: 'hi' }],
+            }),
+        },
+        timeoutMs
+    )
+    if (!postOutcome.ok) {
+        return { state: 'unreachable', reasonCode: postOutcome.reasonCode, latencyMs: elapsed() }
+    }
+    const postRes = postOutcome.response
+    const postStatus = postRes.status
+    if (postStatus === 401 || postStatus === 403) {
+        await discardBody(postRes)
+        return { state: 'unauthorized', reasonCode: `http-${postStatus}`, httpStatus: postStatus, latencyMs: elapsed() }
+    }
+    if (postStatus >= 200 && postStatus < 300) {
+        const json = await readJsonBody(postRes)
+        if (!json.ok) {
+            return { state: 'reachable', reasonCode: 'bad-response', httpStatus: postStatus, latencyMs: elapsed() }
+        }
+        return { state: 'reachable', reasonCode: 'ok', httpStatus: postStatus, latencyMs: elapsed() }
+    }
+    await discardBody(postRes)
+    return { state: 'reachable', reasonCode: `http-${postStatus}`, httpStatus: postStatus, latencyMs: elapsed() }
+}
+
+async function runWithConcurrency<T>(tasks: ReadonlyArray<() => Promise<T>>, concurrency: number): Promise<T[]> {
+    const limit = Math.max(1, Math.floor(concurrency))
+    const results: T[] = new Array(tasks.length)
+    let nextIndex = 0
+
+    const worker = async () => {
+        while (nextIndex < tasks.length) {
+            const index = nextIndex
+            nextIndex += 1
+            results[index] = await tasks[index]()
+        }
+    }
+
+    const workerCount = Math.min(limit, tasks.length)
+    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+    return results
+}
+
+/**
+ * Probe each catalog gateway from this machine with each agent's key and return
+ * reachability + discovered model ids. Never returns response bodies or keys.
+ */
+export async function probeModelSources(
+    request: ProbeModelSourcesRequest | unknown,
+    deps: ProbeModelSourcesDeps = {}
+): Promise<ProbeModelSourcesResponse> {
+    const parsed = ProbeModelSourcesRequestSchema.safeParse(request)
+    if (!parsed.success) {
+        // Never include the request payload in the error: it carries API keys.
+        throw new Error('Invalid probe-model-sources request')
+    }
+
+    const fetchImpl = deps.fetch ?? globalThis.fetch
+    const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const concurrency = deps.concurrency ?? DEFAULT_CONCURRENCY
+
+    type Slot = { sourceIndex: number; agent: 'claude' | 'dsh' }
+    const slots: Slot[] = []
+    const tasks: Array<() => Promise<ProbeModelSourceResult>> = []
+
+    for (let i = 0; i < parsed.data.sources.length; i += 1) {
+        const source = parsed.data.sources[i]
+        slots.push({ sourceIndex: i, agent: 'claude' })
+        tasks.push(() => probeSingleKey(source.baseUrl, source.claudeKey, source.probeModel, fetchImpl, timeoutMs))
+
+        slots.push({ sourceIndex: i, agent: 'dsh' })
+        tasks.push(() => probeSingleKey(source.baseUrl, source.dshKey, source.probeModel, fetchImpl, timeoutMs))
+    }
+
+    const flatResults = await runWithConcurrency(tasks, concurrency)
+    const results: ProbeModelSourcesResponse['results'] = parsed.data.sources.map((source) => ({
+        id: source.id,
+        claude: { state: 'skipped', reasonCode: 'no-key' },
+        dsh: { state: 'skipped', reasonCode: 'no-key' },
+    }))
+    for (let i = 0; i < slots.length; i += 1) {
+        const slot = slots[i]
+        results[slot.sourceIndex][slot.agent] = flatResults[i]
+    }
+    return { results }
+}

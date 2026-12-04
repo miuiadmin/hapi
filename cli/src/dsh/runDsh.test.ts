@@ -1,6 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { RPC_METHODS } from '@hapi/protocol'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
+import { HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
 
 const harness = vi.hoisted(() => {
     const session = {
@@ -37,7 +39,8 @@ const harness = vi.hoisted(() => {
         registerKillSessionHandler: vi.fn(),
         registerSessionConfigRpc: vi.fn(),
         launcherLaunch: vi.fn(async () => {}),
-        launcherConstructor: vi.fn()
+        launcherConstructor: vi.fn(),
+        launcherUpdateCatalogLaunch: vi.fn()
     }
 })
 
@@ -72,6 +75,10 @@ vi.mock('./dshRemoteLauncher', () => ({
         }
 
         async kill(): Promise<void> {}
+
+        updateCatalogLaunch(update: { overlayPath: string; revision: number }): void {
+            harness.launcherUpdateCatalogLaunch(update)
+        }
     }
 }))
 
@@ -90,6 +97,10 @@ describe('runDsh', () => {
         harness.registerSessionConfigRpc.mockClear()
         harness.launcherLaunch.mockClear()
         harness.launcherConstructor.mockClear()
+        harness.launcherUpdateCatalogLaunch.mockClear()
+        delete process.env[HAPI_MODEL_LAUNCH_ENV]
+        delete process.env.HAPI_DSH_KEY_bbbbbbbb
+        delete process.env.HAPI_DSH_KEY_cccccccc
         harness.bootstrapExistingSession.mockResolvedValue({
             api: {},
             session: harness.session,
@@ -179,5 +190,109 @@ describe('runDsh', () => {
             RPC_METHODS.HandoffLocal,
             expect.any(Function)
         )
+    })
+
+    afterEach(() => {
+        delete process.env[HAPI_MODEL_LAUNCH_ENV]
+        delete process.env.HAPI_DSH_KEY_bbbbbbbb
+        delete process.env.HAPI_DSH_KEY_cccccccc
+    })
+
+    it('reads HAPI_MODEL_LAUNCH at startup, writes the 0600 overlay, sets route key env, and handles launch updates in set-session-config', async () => {
+        process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify({
+            catalogRevision: 1,
+            dsh: {
+                routes: [{
+                    route: 'hapi-bbbbbbbb',
+                    displayName: 'Gateway B',
+                    baseUrl: 'https://gw-b.example.com',
+                    apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                    apiKey: 'sk-dsh-b-secret',
+                    models: [{ id: 'm1' }],
+                }],
+            },
+        })
+
+        let resolveLaunch!: () => void
+        harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
+            resolveLaunch = resolve
+        }))
+
+        harness.bootstrapSession.mockResolvedValue({
+            api: {},
+            session: harness.session,
+            sessionInfo: { id: 'hapi-session-dsh', metadata: {} },
+            metadata: {},
+        })
+
+        const runPromise = runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project' })
+        await vi.waitFor(() => {
+            expect(harness.launcherConstructor).toHaveBeenCalled()
+        })
+
+        // HAPI_MODEL_LAUNCH deleted from process.env; route key applied.
+        expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
+        expect(process.env.HAPI_DSH_KEY_bbbbbbbb).toBe('sk-dsh-b-secret')
+
+        const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as {
+            catalogOverlayPath?: string
+            catalogRevision?: number
+        }
+        expect(launcherOpts.catalogRevision).toBe(1)
+        expect(launcherOpts.catalogOverlayPath).toBeTruthy()
+        expect(existsSync(launcherOpts.catalogOverlayPath!)).toBe(true)
+        if (process.platform !== 'win32') {
+            expect(statSync(launcherOpts.catalogOverlayPath!).mode & 0o777).toBe(0o600)
+        }
+        const initialOverlay = readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')
+        expect(initialOverlay).toContain('hapi-bbbbbbbb')
+        expect(initialOverlay).not.toContain('sk-dsh-b-secret')
+
+        // Mid-session set-session-config carrying a new launch plan updates overlay, env, and launcher.
+        const rpcOpts = harness.registerSessionConfigRpc.mock.calls.at(-1)![0] as {
+            onApply: (config: Record<string, unknown>) => Promise<void>
+        }
+        await rpcOpts.onApply({
+            model: '["hapi-cccccccc","m2"]',
+            launch: {
+                catalogRevision: 2,
+                dsh: {
+                    routes: [{
+                        route: 'hapi-cccccccc',
+                        displayName: 'Gateway C',
+                        baseUrl: 'https://gw-c.example.com',
+                        apiKeyEnv: 'HAPI_DSH_KEY_cccccccc',
+                        apiKey: 'sk-dsh-c-secret',
+                        models: [{ id: 'm2' }],
+                    }],
+                },
+            },
+        })
+
+        expect(process.env.HAPI_DSH_KEY_cccccccc).toBe('sk-dsh-c-secret')
+        expect(harness.launcherUpdateCatalogLaunch).toHaveBeenCalledWith({
+            overlayPath: launcherOpts.catalogOverlayPath,
+            revision: 2,
+        })
+        const updatedOverlay = readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')
+        expect(updatedOverlay).toContain('hapi-cccccccc')
+        expect(updatedOverlay).not.toContain('sk-dsh-c-secret')
+
+        resolveLaunch()
+        await runPromise
+        rmSync(launcherOpts.catalogOverlayPath!, { force: true })
+    })
+
+    it('advertises modelCatalogLaunch in the session capabilities, keeping the other flags', async () => {
+        harness.session.updateMetadata.mockClear()
+        await launchFresh()
+
+        const mutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
+        expect(mutators.length).toBeGreaterThan(0)
+        const next = mutators[0]({ capabilities: { terminal: true }, flavor: 'dsh' })
+        expect(next).toEqual({
+            capabilities: { terminal: true, modelCatalogLaunch: true },
+            flavor: 'dsh',
+        })
     })
 })

@@ -1,4 +1,5 @@
 import { isPermissionModeAllowedForFlavor, type AgentFlavor } from '@hapi/protocol'
+import { SessionLaunchPlanSchema, type SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { PermissionModeSchema } from '@hapi/protocol/schemas'
 import type { PermissionMode } from '@hapi/protocol/types'
@@ -9,6 +10,8 @@ type SessionConfigState<TPermissionMode extends PermissionMode = PermissionMode>
     model?: string | null
     modelReasoningEffort?: string | null
     effort?: string | null
+    launch?: SessionLaunchPlan
+    respawn?: boolean
 }
 
 type RegisterSessionConfigRpcOptions<TPermissionMode extends PermissionMode = PermissionMode> = {
@@ -70,7 +73,14 @@ export function registerSessionConfigRpc<TPermissionMode extends PermissionMode>
             throw new Error('Invalid session config payload')
         }
 
-        const config = payload as { permissionMode?: unknown; model?: unknown; modelReasoningEffort?: unknown; effort?: unknown }
+        const config = payload as {
+            permissionMode?: unknown
+            model?: unknown
+            modelReasoningEffort?: unknown
+            effort?: unknown
+            launch?: unknown
+            respawn?: unknown
+        }
         const applied: Record<string, unknown> = {}
         const next: SessionConfigState<TPermissionMode> = {}
 
@@ -110,9 +120,26 @@ export function registerSessionConfigRpc<TPermissionMode extends PermissionMode>
             }
         }
 
+        if (config.launch !== undefined) {
+            const parsedLaunch = SessionLaunchPlanSchema.safeParse(config.launch)
+            if (!parsedLaunch.success) {
+                throw new Error('Invalid session launch plan')
+            }
+            // Secret-bearing launch plans are applied locally and never echoed back in `applied`.
+            next.launch = parsedLaunch.data
+        }
+
+        if (config.respawn !== undefined) {
+            if (typeof config.respawn !== 'boolean') {
+                throw new Error('Invalid respawn flag')
+            }
+            next.respawn = config.respawn
+        }
+
         const normalized = await onApply(next)
         if (normalized) {
-            Object.assign(applied, normalized)
+            const { launch: _ignoredLaunch, respawn: _ignoredRespawn, ...safeNormalized } = normalized
+            Object.assign(applied, safeNormalized)
         }
         await onAfterApply?.()
 

@@ -46,14 +46,21 @@ export const DSH_PLUGIN_IDS = {
     llm: 'llm-deepseek',
     acp: 'acp',
     defaultModel: 'agent-default-model',
+    piAi: 'llm-pi-ai',
 } as const
+
+export const DSH_DEFAULT_BASE_URL = 'https://api.deepseek.com/anthropic'
+export const DSH_DEFAULT_API_KEY_ENV = 'DEEPSEEK_API_KEY'
+/** The model rows a stock dsh 0.2.2-rc.5 shows for `acp` and `agent-default-model` (measured 2026-12-04); anything else was configured on the machine. */
+export const DSH_STOCK_ACP_MODEL = 'deepseek-v4-flash'
+export const DSH_STOCK_AGENT_DEFAULT_MODEL = 'deepseek-flash'
 
 const DUMP_CONFIG_TIMEOUT_MS = 20_000
 const SECRET_KEY_PATTERN = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i
 /** A key that only names where a secret lives (`apiKeyEnv`) is not a secret itself. */
 const SECRET_REFERENCE_PATTERN = /(ENV|VAR|REF|NAME|PATH|FILE)$/i
 
-function isSecretValueKey(key: string): boolean {
+export function isSecretValueKey(key: string): boolean {
     return SECRET_KEY_PATTERN.test(key) && !SECRET_REFERENCE_PATTERN.test(key)
 }
 const STANDARD_TAGS = new Set([
@@ -763,10 +770,109 @@ function describePlugins(plugins: DshModelPlugins) {
     }
 }
 
+export type DshCollectDetails = {
+    piAiConfigured: boolean
+    llmSecretKeys: string[]
+    apiKeyEnv: string | null
+    acpProvider: string | null
+    acpModel: string | null
+    defaultModelProvider: string | null
+    defaultModel: string | null
+}
+
+/**
+ * Inspect extra plugin rows out of a `--dump-config` print for model-catalog
+ * collection without exposing any secret values.
+ */
+export function extractDshCollectDetails(dumpText: string): DshCollectDetails {
+    const doc = parseDocument(dumpText, { strict: false })
+    if (doc.errors.length > 0) {
+        throw new Error('Could not parse DSH configuration')
+    }
+    const root = doc.contents
+    if (!isSeq(root)) {
+        throw new Error('Could not parse DSH configuration')
+    }
+
+    let piAiConfigured = false
+    const llmSecretKeys: string[] = []
+    let apiKeyEnv: string | null = null
+    let acpProvider: string | null = null
+    let acpModel: string | null = null
+    let defaultModelProvider: string | null = null
+    let defaultModel: string | null = null
+
+    const nonEmptyString = (value: unknown): string | null =>
+        typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+
+    for (const item of root.items) {
+        if (!isMap(item)) continue
+        const id: unknown = item.get('id')
+        const configNode = item.get('config', true) as Node | undefined
+
+        if (id === DSH_PLUGIN_IDS.piAi) {
+            if (configNode !== undefined && configNode !== null) {
+                if (!isMap(configNode)) {
+                    piAiConfigured = true
+                } else if (configNode.items.length > 0) {
+                    // Empty `{ providers: {} }` still means dormant; anything else counts as user config.
+                    const onlyEmptyProviders = configNode.items.length === 1
+                        && (() => {
+                            const pair = configNode.items[0]
+                            const key = (pair.key as { value?: unknown } | null)?.value
+                            const val = pair.value as Node | undefined
+                            return key === 'providers' && (val === undefined || val === null || (isMap(val) && val.items.length === 0))
+                        })()
+                    if (!onlyEmptyProviders) {
+                        piAiConfigured = true
+                    }
+                }
+            }
+            continue
+        }
+
+        if (id === DSH_PLUGIN_IDS.llm && configNode && isMap(configNode)) {
+            for (const pair of configNode.items) {
+                const rawKey = (pair.key as { value?: unknown } | null)?.value
+                if (typeof rawKey !== 'string') continue
+                if (isSecretValueKey(rawKey)) {
+                    llmSecretKeys.push(rawKey)
+                }
+                if (rawKey === 'apiKeyEnv') {
+                    const rawVal = (pair.value as { value?: unknown } | null)?.value
+                    apiKeyEnv = nonEmptyString(rawVal)
+                }
+            }
+            continue
+        }
+
+        if (id === DSH_PLUGIN_IDS.acp && configNode && isMap(configNode)) {
+            acpProvider = nonEmptyString(configNode.get('provider'))
+            acpModel = nonEmptyString(configNode.get('model'))
+            continue
+        }
+
+        if (id === DSH_PLUGIN_IDS.defaultModel && configNode && isMap(configNode)) {
+            defaultModelProvider = nonEmptyString(configNode.get('provider'))
+            defaultModel = nonEmptyString(configNode.get('model'))
+        }
+    }
+
+    return {
+        piAiConfigured,
+        llmSecretKeys,
+        apiKeyEnv,
+        acpProvider,
+        acpModel,
+        defaultModelProvider,
+        defaultModel,
+    }
+}
+
 export type InspectDshDeps = {
     env: NodeJS.ProcessEnv
     runDsh: RunDsh
-    overlayPath: string
+    overlayPath?: string
 }
 
 /** The endpoint named in the environment, which dsh falls back to when no config sets one. */
@@ -838,11 +944,11 @@ export async function inspectDshModelConfig(deps: InspectDshDeps): Promise<Inspe
         uncarriableKeys: problems.slice(0, 32),
     }
 
-    const overlayActive = (await readOverlayText(deps.overlayPath)) !== null
+    const overlayActive = Boolean(deps.overlayPath) && (await readOverlayText(deps.overlayPath!)) !== null
     if (!overlayActive) {
         return { ...base, ...ownPart, ...ownView }
     }
-    const withRun = await deps.runDsh(launch.command, [...launch.args, '--patch', deps.overlayPath, '--dump-config'], deps.env)
+    const withRun = await deps.runDsh(launch.command, [...launch.args, '--patch', deps.overlayPath!, '--dump-config'], deps.env)
     if (withRun.code !== 0) {
         return {
             ...base,

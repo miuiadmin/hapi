@@ -69,7 +69,7 @@ export function detectClaudeEnvConflicts(
     return conflicts
 }
 
-function parseClaudeSettingsJson(raw: string): Record<string, unknown> {
+export function parseClaudeSettingsJson(raw: string): Record<string, unknown> {
     let parsed: unknown
     try {
         parsed = JSON.parse(raw)

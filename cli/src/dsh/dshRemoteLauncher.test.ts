@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { configuration } from '@/configuration'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
 import type { DshMode } from './types'
 
@@ -89,89 +93,96 @@ const harness = vi.hoisted(() => ({
     promptContentInputs: [] as Array<{ text: string; images: unknown[] | undefined }>
 }))
 
-vi.mock('./utils/dshBackend', () => ({
-    createDshBackend: vi.fn((env?: unknown, opts?: { permissionMode?: string }) => {
-        harness.createCalls.push({
-            env: env as Record<string, string | undefined> | undefined,
-            opts
-        })
-        const backend = {
-            initialize: vi.fn(async () => {
-                if (harness.initializeErrorQueue.length > 0) {
-                    const error = harness.initializeErrorQueue.shift()
-                    if (error) throw error
-                }
-            }),
-            newSession: vi.fn(async (config: unknown) => {
-                harness.newSessionConfig = config
-                harness.newSessionCalls.push(config)
-                if (harness.newSessionBlocker) {
-                    await harness.newSessionBlocker
-                }
-                if (harness.newSessionError) throw harness.newSessionError
-                return `dsh-session-${harness.newSessionCalls.length}`
-            }),
-            prompt: vi.fn(async (sessionId: string, content: unknown[], onUpdate: (message: unknown) => void) => {
-                harness.promptSessionIds.push(sessionId)
-                harness.prompts.push(content)
-                if (harness.promptBlocker) {
-                    await harness.promptBlocker
-                }
-                if (harness.promptErrorQueue.length > 0) {
-                    const error = harness.promptErrorQueue.shift()
-                    if (error) throw error
-                }
-                onUpdate({ type: 'text', text: 'answer' })
-                if (harness.promptStopReason !== null) {
-                    onUpdate({ type: 'turn_complete', stopReason: harness.promptStopReason })
-                }
-            }),
-            cancelPrompt: vi.fn(async () => {
-                if (harness.supportsCancel) return
-                if (harness.cancelBlocker) {
-                    await harness.cancelBlocker
-                }
-                harness.sessionClosedHandler?.()
-            }),
-            supportsSessionResume: vi.fn(() => harness.supportsResume),
-            resumeSession: vi.fn(async (config: unknown) => {
-                harness.resumeCalls.push(config)
-                if (harness.resumeBlocker) {
-                    await harness.resumeBlocker
-                }
-                if (harness.resumeError) throw harness.resumeError
-                return (config as { sessionId: string }).sessionId
-            }),
-            supportsCancelNotification: vi.fn(() => harness.supportsCancel),
-            supportsImagePrompts: vi.fn(() => harness.supportsImages),
-            getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) =>
-                category === 'thought_level' ? harness.thoughtLevelOption : harness.modelOption),
-            getSessionModelsMetadata: vi.fn(() => harness.modelsMetadata),
-            setConfigOption: vi.fn(async (sessionId: string, configId: string, value: string) => {
-                harness.setConfigOptionCalls.push({ sessionId, configId, value })
-                if (harness.setConfigOptionErrorQueue.length > 0) {
-                    const error = harness.setConfigOptionErrorQueue.shift()
-                    if (error) throw error
-                }
-                if (harness.configOptionError) throw harness.configOptionError
-                return {}
-            }),
-            onStderrError: vi.fn(),
-            onSessionClosedByCancel: vi.fn((handler: () => void) => {
-                harness.sessionClosedHandler = handler
-            }),
-            onPermissionRequest: vi.fn(),
-            disconnect: vi.fn(async () => {
-                if (harness.disconnectBlocker) {
-                    await harness.disconnectBlocker
-                }
+// Only the backend factory is replaced. The module's other exports stay real
+// so the launch-argument resolution behind the DSH overlays
+// (`resolveDshAcpCommand`) behaves as in production.
+vi.mock('./utils/dshBackend', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('./utils/dshBackend')>()
+    return {
+        ...actual,
+        createDshBackend: vi.fn((env?: unknown, opts?: { permissionMode?: string }) => {
+            harness.createCalls.push({
+                env: env as Record<string, string | undefined> | undefined,
+                opts
             })
-        }
-        harness.backends.push(backend)
-        harness.backend = backend
-        return backend
-    })
-}))
+            const backend = {
+                initialize: vi.fn(async () => {
+                    if (harness.initializeErrorQueue.length > 0) {
+                        const error = harness.initializeErrorQueue.shift()
+                        if (error) throw error
+                    }
+                }),
+                newSession: vi.fn(async (config: unknown) => {
+                    harness.newSessionConfig = config
+                    harness.newSessionCalls.push(config)
+                    if (harness.newSessionBlocker) {
+                        await harness.newSessionBlocker
+                    }
+                    if (harness.newSessionError) throw harness.newSessionError
+                    return `dsh-session-${harness.newSessionCalls.length}`
+                }),
+                prompt: vi.fn(async (sessionId: string, content: unknown[], onUpdate: (message: unknown) => void) => {
+                    harness.promptSessionIds.push(sessionId)
+                    harness.prompts.push(content)
+                    if (harness.promptBlocker) {
+                        await harness.promptBlocker
+                    }
+                    if (harness.promptErrorQueue.length > 0) {
+                        const error = harness.promptErrorQueue.shift()
+                        if (error) throw error
+                    }
+                    onUpdate({ type: 'text', text: 'answer' })
+                    if (harness.promptStopReason !== null) {
+                        onUpdate({ type: 'turn_complete', stopReason: harness.promptStopReason })
+                    }
+                }),
+                cancelPrompt: vi.fn(async () => {
+                    if (harness.supportsCancel) return
+                    if (harness.cancelBlocker) {
+                        await harness.cancelBlocker
+                    }
+                    harness.sessionClosedHandler?.()
+                }),
+                supportsSessionResume: vi.fn(() => harness.supportsResume),
+                resumeSession: vi.fn(async (config: unknown) => {
+                    harness.resumeCalls.push(config)
+                    if (harness.resumeBlocker) {
+                        await harness.resumeBlocker
+                    }
+                    if (harness.resumeError) throw harness.resumeError
+                    return (config as { sessionId: string }).sessionId
+                }),
+                supportsCancelNotification: vi.fn(() => harness.supportsCancel),
+                supportsImagePrompts: vi.fn(() => harness.supportsImages),
+                getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) =>
+                    category === 'thought_level' ? harness.thoughtLevelOption : harness.modelOption),
+                getSessionModelsMetadata: vi.fn(() => harness.modelsMetadata),
+                setConfigOption: vi.fn(async (sessionId: string, configId: string, value: string) => {
+                    harness.setConfigOptionCalls.push({ sessionId, configId, value })
+                    if (harness.setConfigOptionErrorQueue.length > 0) {
+                        const error = harness.setConfigOptionErrorQueue.shift()
+                        if (error) throw error
+                    }
+                    if (harness.configOptionError) throw harness.configOptionError
+                    return {}
+                }),
+                onStderrError: vi.fn(),
+                onSessionClosedByCancel: vi.fn((handler: () => void) => {
+                    harness.sessionClosedHandler = handler
+                }),
+                onPermissionRequest: vi.fn(),
+                disconnect: vi.fn(async () => {
+                    if (harness.disconnectBlocker) {
+                        await harness.disconnectBlocker
+                    }
+                })
+            }
+            harness.backends.push(backend)
+            harness.backend = backend
+            return backend
+        })
+    }
+})
 
 vi.mock('./utils/dshPromptContent', async (importOriginal) => {
     const actual = await importOriginal<typeof import('./utils/dshPromptContent')>()
@@ -1936,5 +1947,113 @@ describe('DshRemoteLauncher', () => {
         await launcher.launch()
 
         expect(harness.prompts).toEqual([[{ type: 'text', text: 'look at this' }]])
+    })
+
+    it('appends the machine-wide overlay first and the catalog overlay after it when catalogOverlayPath is set', async () => {
+        const tempDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-catalog-overlay-'))
+        const v3Dir = join(configuration.happyHomeDir, 'agent-model-config')
+        const v3Overlay = join(v3Dir, 'dsh-overlay.yml')
+        const catalogOverlay = join(tempDir, 'catalog-dsh-overlay.yml')
+        mkdirSync(v3Dir, { recursive: true })
+        writeFileSync(v3Overlay, '- id: llm-deepseek\n  config: {}\n', { mode: 0o600 })
+        writeFileSync(catalogOverlay, '- id: llm-pi-ai\n  config:\n    providers: {}\n', { mode: 0o600 })
+
+        try {
+            const session = createSessionWithMode()
+            await new DshRemoteLauncher(session as never, { catalogOverlayPath: catalogOverlay }).launch()
+
+            expect(harness.createCalls).toHaveLength(1)
+            const argsJson = harness.createCalls[0].env?.HAPI_DSH_ACP_ARGS_JSON
+            expect(argsJson).toBeDefined()
+            expect(JSON.parse(argsJson!)).toEqual([
+                '--profile', 'acp',
+                '--patch', v3Overlay,
+                '--patch', catalogOverlay,
+            ])
+        } finally {
+            rmSync(v3Overlay, { force: true })
+            rmSync(tempDir, { recursive: true, force: true })
+        }
+    })
+
+    it('switches live without respawning when the requested model is already known to the live backend', async () => {
+        const ROUTE_B_M1 = '["hapi-bbbbbbbb","m1"]'
+        harness.modelOption = { id: 'model', category: 'model', currentValue: FLASH }
+        harness.modelsMetadata = {
+            availableModels: [{ modelId: FLASH }, { modelId: ROUTE_B_M1 }],
+            currentModelId: FLASH,
+        }
+
+        const queue = createQueue()
+        const session = createSession(queue)
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+
+        // Wait for initial establishment before sending a catalog update + switch turn.
+        await vi.waitFor(() => expect(harness.backends).toHaveLength(1))
+        launcher.updateCatalogLaunch({ overlayPath: '/tmp/unused-catalog.yml', revision: 2 })
+        queue.push('switch to mounted route', { model: ROUTE_B_M1 })
+        queue.close()
+        await done
+
+        expect(harness.backends).toHaveLength(1)
+        expect(harness.setConfigOptionCalls).toEqual([
+            { sessionId: 'dsh-session-1', configId: 'model', value: ROUTE_B_M1 },
+        ])
+    })
+
+    it('respawns and resumes before switching when the requested model is unknown to the live backend and a new launch arrived', async () => {
+        const ROUTE_C_M2 = '["hapi-cccccccc","m2"]'
+        const tempDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-catalog-respawn-'))
+        const catalogOverlay = join(tempDir, 'catalog-dsh-overlay.yml')
+        writeFileSync(catalogOverlay, '- id: llm-pi-ai\n  config:\n    providers: {}\n', { mode: 0o600 })
+
+        try {
+            harness.supportsResume = true
+            harness.modelOption = { id: 'model', category: 'model', currentValue: FLASH }
+            harness.modelsMetadata = {
+                availableModels: [{ modelId: FLASH }],
+                currentModelId: FLASH,
+            }
+
+            const queue = createQueue()
+            const session = createSession(queue)
+            const launcher = new DshRemoteLauncher(session as never)
+            const done = launcher.launch()
+
+            await vi.waitFor(() => expect(harness.backends).toHaveLength(1))
+            // Simulate set-session-config writing a new overlay with route C.
+            launcher.updateCatalogLaunch({ overlayPath: catalogOverlay, revision: 2 })
+            // After respawn, the new backend advertises ROUTE_C_M2.
+            harness.modelsMetadata = {
+                availableModels: [{ modelId: FLASH }],
+                currentModelId: FLASH,
+            }
+            const firstBackend = harness.backends[0]
+            firstBackend.getSessionModelsMetadata.mockReturnValue({
+                availableModels: [{ modelId: FLASH }],
+                currentModelId: FLASH,
+            })
+
+            queue.push('switch to newly added route', { model: ROUTE_C_M2 })
+            queue.close()
+            await done
+
+            // Respawned into a second backend using the new catalog overlay, resumed the session, then switched model.
+            expect(harness.backends).toHaveLength(2)
+            expect(JSON.parse(harness.createCalls[1].env!.HAPI_DSH_ACP_ARGS_JSON!)).toEqual([
+                '--profile', 'acp', '--patch', catalogOverlay,
+            ])
+            expect(harness.resumeCalls).toHaveLength(1)
+            expect(harness.resumeCalls[0]).toMatchObject({ sessionId: 'dsh-session-1' })
+            expect(harness.setConfigOptionCalls).toContainEqual({
+                sessionId: 'dsh-session-1',
+                configId: 'model',
+                value: ROUTE_C_M2,
+            })
+            expect(harness.prompts).toEqual([[{ type: 'text', text: 'switch to newly added route' }]])
+        } finally {
+            rmSync(tempDir, { recursive: true, force: true })
+        }
     })
 })

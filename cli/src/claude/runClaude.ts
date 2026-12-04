@@ -10,7 +10,9 @@ import { startHappyServer, toClaudeAllowedHapiMcpTools } from '@/claude/utils/st
 import { withBotCliAllowedTools } from '@/modules/bot/allowedTools';
 import { isBotSession } from '@/modules/bot/replyVia';
 import { startHookServer } from '@/claude/utils/startHookServer';
-import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/modules/common/hooks/generateHookSettings';
+import { generateHookSettingsFile, cleanupHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings';
+import { filterClaudeLaunchEnv, readSessionLaunchFromEnv } from '@/agentModelConfig/sessionLaunch';
+import { SessionLaunchPlanSchema } from '@hapi/protocol/modelCatalog';
 import { forwardClaudeAutoCompactionStart } from './utils/autoCompactionHook';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
 import type { Session } from './session';
@@ -58,6 +60,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     logger.debugLargeJson('[START] HAPI process started', getEnvironmentInfo());
     logger.debug(`[START] Options: startedBy=${startedBy}, startingMode=${options.startingMode}`);
 
+    // Read and immediately remove HAPI_MODEL_LAUNCH before any child is spawned.
+    const initialLaunch = readSessionLaunchFromEnv();
+    const initialClaudeLaunchEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
+    let currentLaunchRevision: number | undefined = initialLaunch?.claude ? 1 : undefined;
+
     // Validate runner spawn requirements
     if (startedBy === 'runner' && options.startingMode === 'local') {
         logger.debug('Runner spawn requested with local mode - forcing remote mode');
@@ -87,6 +94,17 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         });
     const { api, session, sessionInfo } = bootstrap;
     logger.debug(`Session created: ${sessionInfo.id}`);
+
+    // This wrapper can start Claude Code from the hub's launch plan (gateway,
+    // key and models go into the hook settings file), so the hub may attach one
+    // to a model change; a wrapper of an older CLI generation cannot and would
+    // switch the model on the machine's own gateway. Written first, before any
+    // turn or config change can arrive; the later capabilities write below
+    // spreads what is there, so the flag stays.
+    session.updateMetadata((metadata) => ({
+        ...metadata,
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true }
+    }));
 
     const currentSessionRef: { current: Session | null } = { current: null };
     let resolveSessionReady!: (session: Session) => void;
@@ -259,7 +277,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
     const hookSettingsPath = generateHookSettingsFile(hookServer.port, hookServer.token, {
         filenamePrefix: 'session-hook',
-        logLabel: 'generateHookSettings'
+        logLabel: 'generateHookSettings',
+        ...(initialClaudeLaunchEnv ? { env: initialClaudeLaunchEnv } : {})
     });
     // The interactive TUI gets a separate settings file that also forwards
     // UserPromptSubmit/PreToolUse (their payloads carry permission_mode), so a
@@ -271,7 +290,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         filenamePrefix: 'session-hook-local',
         logLabel: 'generateHookSettings',
         trackPermissionMode: true,
-        includeLocalPermissions: true
+        includeLocalPermissions: true,
+        ...(initialClaudeLaunchEnv ? { env: initialClaudeLaunchEnv } : {})
     });
     logger.debug(`[START] Generated hook settings files: ${hookSettingsPath}, ${localHookSettingsPath}`);
 
@@ -911,7 +931,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
                 customSystemPrompt: messageCustomSystemPrompt,
                 appendSystemPrompt: messageAppendSystemPrompt,
                 allowedTools: messageAllowedTools,
-                disallowedTools: messageDisallowedTools
+                disallowedTools: messageDisallowedTools,
+                ...(currentLaunchRevision !== undefined ? { launchRevision: currentLaunchRevision } : {})
             };
             // Use raw text only, ignore attachments for special commands
             const commandText = specialCommand.originalMessage || message.content.text;
@@ -930,7 +951,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
                 customSystemPrompt: messageCustomSystemPrompt,
                 appendSystemPrompt: messageAppendSystemPrompt,
                 allowedTools: messageAllowedTools,
-                disallowedTools: messageDisallowedTools
+                disallowedTools: messageDisallowedTools,
+                ...(currentLaunchRevision !== undefined ? { launchRevision: currentLaunchRevision } : {})
             };
             // Use raw text only, ignore attachments for special commands
             const commandText = specialCommand.originalMessage || message.content.text;
@@ -957,7 +979,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
                 customSystemPrompt: messageCustomSystemPrompt,
                 appendSystemPrompt: messageAppendSystemPrompt,
                 allowedTools: messageAllowedTools,
-                disallowedTools: messageDisallowedTools
+                disallowedTools: messageDisallowedTools,
+                ...(currentLaunchRevision !== undefined ? { launchRevision: currentLaunchRevision } : {})
             };
 
             if (!specialCommand.prompt) {
@@ -983,7 +1006,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             customSystemPrompt: messageCustomSystemPrompt,
             appendSystemPrompt: messageAppendSystemPrompt,
             allowedTools: messageAllowedTools,
-            disallowedTools: messageDisallowedTools
+            disallowedTools: messageDisallowedTools,
+            ...(currentLaunchRevision !== undefined ? { launchRevision: currentLaunchRevision } : {})
         };
         messageQueue.push(formattedText, enhancedMode, localId);
         logger.debugLargeJson('User message pushed to queue:', message)
@@ -1184,7 +1208,27 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         if (!payload || typeof payload !== 'object') {
             throw new Error('Invalid session config payload');
         }
-        const config = payload as { permissionMode?: unknown; model?: unknown; effort?: unknown };
+        const config = payload as {
+            permissionMode?: unknown;
+            model?: unknown;
+            effort?: unknown;
+            launch?: unknown;
+            respawn?: unknown;
+        };
+
+        let nextClaudeLaunchEnv: Record<string, string> | null = null;
+        if (config.launch !== undefined) {
+            const parsedLaunch = SessionLaunchPlanSchema.safeParse(config.launch);
+            if (!parsedLaunch.success) {
+                throw new Error('Invalid session launch plan');
+            }
+            if (parsedLaunch.data.claude) {
+                nextClaudeLaunchEnv = filterClaudeLaunchEnv(parsedLaunch.data.claude.env);
+            }
+        }
+        if (config.respawn !== undefined && typeof config.respawn !== 'boolean') {
+            throw new Error('Invalid respawn flag');
+        }
 
         // The remote launcher reverts the session mode when Claude refuses one.
         const sessionPermissionMode = currentSessionRef.current?.getPermissionMode();
@@ -1192,17 +1236,30 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             currentPermissionMode = sessionPermissionMode as PermissionMode;
         }
 
-        if (config.permissionMode !== undefined) {
-            currentPermissionMode = resolvePermissionMode(config.permissionMode);
+        const nextPermissionMode = config.permissionMode !== undefined
+            ? resolvePermissionMode(config.permissionMode)
+            : currentPermissionMode;
+        const nextModel = config.model !== undefined
+            ? resolveModel(config.model)
+            : currentModel;
+        const nextEffort = config.effort !== undefined
+            ? resolveEffort(config.effort)
+            : currentEffort;
+
+        let launchRevisionBumped = false;
+        if (nextClaudeLaunchEnv !== null) {
+            rewriteHookSettingsEnv(hookSettingsPath, nextClaudeLaunchEnv);
+            rewriteHookSettingsEnv(localHookSettingsPath, nextClaudeLaunchEnv);
+            currentLaunchRevision = (currentLaunchRevision ?? 0) + 1;
+            launchRevisionBumped = true;
+        }
+        if (config.respawn === true && !launchRevisionBumped) {
+            currentLaunchRevision = (currentLaunchRevision ?? 0) + 1;
         }
 
-        if (config.model !== undefined) {
-            currentModel = resolveModel(config.model);
-        }
-
-        if (config.effort !== undefined) {
-            currentEffort = resolveEffort(config.effort);
-        }
+        currentPermissionMode = nextPermissionMode;
+        currentModel = nextModel;
+        currentEffort = nextEffort;
 
         syncSessionModes();
         return { applied: { permissionMode: currentPermissionMode, model: currentModel, effort: currentEffort } };

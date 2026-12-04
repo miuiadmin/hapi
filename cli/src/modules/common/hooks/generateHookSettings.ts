@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { writeFileSync, mkdirSync, unlinkSync, existsSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { configuration } from '@/configuration';
 import { logger } from '@/ui/logger';
 import { getHappyCliCommand } from '@/utils/spawnHappyCLI';
@@ -16,10 +17,11 @@ type HookCommandConfig = {
     }>;
 };
 
-type HookSettings = {
+export type HookSettings = {
     hooksConfig?: {
         enabled?: boolean;
     };
+    env?: Record<string, string>;
     hooks: {
         SessionStart: HookCommandConfig[];
         PreCompact: HookCommandConfig[];
@@ -50,13 +52,16 @@ export type HookSettingsOptions = {
     trackPermissionMode?: boolean;
     /** Mirror main-session permissions without suppressing the native dialog. Local only. */
     includeLocalPermissions?: boolean;
+    /** Per-session environment variables (e.g. model catalog gateway + key). Never logged. */
+    env?: Record<string, string>;
 };
 
 export function buildHookSettings(
     command: string,
     hooksEnabled?: boolean,
     trackPermissionMode?: boolean,
-    includeLocalPermissions?: boolean
+    includeLocalPermissions?: boolean,
+    env?: Record<string, string>
 ): HookSettings {
     const commandHook = {
         hooks: [
@@ -96,6 +101,9 @@ export function buildHookSettings(
             enabled: hooksEnabled
         };
     }
+    if (env && Object.keys(env).length > 0) {
+        settings.env = { ...env };
+    }
 
     return settings;
 }
@@ -106,7 +114,12 @@ export function generateHookSettingsFile(
     options: HookSettingsOptions
 ): string {
     const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks');
-    mkdirSync(hooksDir, { recursive: true });
+    mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+    try {
+        chmodSync(hooksDir, 0o700);
+    } catch {
+        // Best-effort on filesystems that ignore POSIX modes (e.g. Windows).
+    }
 
     const filename = `${options.filenamePrefix}-${process.pid}.json`;
     const filepath = join(hooksDir, filename);
@@ -125,13 +138,62 @@ export function generateHookSettingsFile(
         hookCommand,
         options.hooksEnabled,
         options.trackPermissionMode,
-        options.includeLocalPermissions
+        options.includeLocalPermissions,
+        options.env
     );
 
-    writeFileSync(filepath, JSON.stringify(settings, null, 4));
+    writeFileSync(filepath, JSON.stringify(settings, null, 4), { encoding: 'utf8', mode: 0o600 });
+    try {
+        chmodSync(filepath, 0o600);
+    } catch {
+        // Best-effort on filesystems that ignore POSIX modes.
+    }
     logger.debug(`[${options.logLabel}] Created hook settings file: ${filepath}`);
 
     return filepath;
+}
+
+/**
+ * Atomically replace the `env` block of an existing hook settings file while
+ * keeping its hooks and other top-level fields intact. Mode stays 0600 because
+ * `env` may carry an API key.
+ */
+export function rewriteHookSettingsEnv(filepath: string, env: Record<string, string>): void {
+    let parsed: Record<string, unknown>;
+    try {
+        const raw = readFileSync(filepath, 'utf8');
+        const value: unknown = JSON.parse(raw);
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new Error('Invalid hook settings');
+        }
+        parsed = { ...(value as Record<string, unknown>) };
+    } catch {
+        throw new Error('Could not read hook settings file');
+    }
+
+    if (Object.keys(env).length > 0) {
+        parsed.env = { ...env };
+    } else {
+        delete parsed.env;
+    }
+
+    const tmpPath = `${filepath}.tmp-${randomUUID()}`;
+    try {
+        writeFileSync(tmpPath, JSON.stringify(parsed, null, 4), { encoding: 'utf8', mode: 0o600 });
+        try {
+            chmodSync(tmpPath, 0o600);
+        } catch {
+            // Best-effort on filesystems that ignore POSIX modes.
+        }
+        renameSync(tmpPath, filepath);
+    } catch {
+        try {
+            if (existsSync(tmpPath)) unlinkSync(tmpPath);
+        } catch {
+            // ignore cleanup errors
+        }
+        throw new Error('Could not update hook settings file');
+    }
 }
 
 export function cleanupHookSettingsFile(filepath: string, logLabel: string): void {

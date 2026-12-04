@@ -7,6 +7,32 @@ export function managedDshOverlayPath(baseDir: string): string {
     return join(baseDir, 'dsh-overlay.yml')
 }
 
+function withDshOverlayEnv(
+    baseEnv: NodeJS.ProcessEnv,
+    overlayPath: string
+): NodeJS.ProcessEnv {
+    if (!overlayFilePresent(overlayPath)) return baseEnv
+    return appendDshPatches(baseEnv, [overlayPath])
+}
+
+function overlayFilePresent(overlayPath: string): boolean {
+    try {
+        return existsSync(overlayPath) && statSync(overlayPath).isFile()
+    } catch {
+        return false
+    }
+}
+
+function appendDshPatches(baseEnv: NodeJS.ProcessEnv, overlayPaths: string[]): NodeJS.ProcessEnv {
+    const launch = resolveDshLaunch(baseEnv)
+    if (!launch.supported) return baseEnv
+    const patches = overlayPaths.flatMap((overlayPath) => ['--patch', overlayPath])
+    return {
+        ...baseEnv,
+        HAPI_DSH_ACP_ARGS_JSON: JSON.stringify([...launch.args, ...patches]),
+    }
+}
+
 /**
  * The environment dsh is started in. When the runner has written a hub
  * overlay, the launch arguments get `--patch <overlay>` appended; everything
@@ -21,17 +47,27 @@ export function withDshManagedModelConfigEnv(
     baseEnv: NodeJS.ProcessEnv,
     overlayPath: string
 ): NodeJS.ProcessEnv {
-    let overlayPresent = false
-    try {
-        overlayPresent = existsSync(overlayPath) && statSync(overlayPath).isFile()
-    } catch {
-        overlayPresent = false
-    }
-    if (!overlayPresent) return baseEnv
-    const launch = resolveDshLaunch(baseEnv)
-    if (!launch.supported) return baseEnv
-    return {
-        ...baseEnv,
-        HAPI_DSH_ACP_ARGS_JSON: JSON.stringify([...launch.args, '--patch', overlayPath]),
-    }
+    return withDshOverlayEnv(baseEnv, overlayPath)
+}
+
+/**
+ * The environment for a dsh that also mounts the model catalog's routes.
+ * dsh applies `--patch` files in order and each one replaces whole plugin
+ * rows, so the two overlays are appended one after the other: the machine's
+ * own (`dsh-overlay.yml`: `llm-deepseek`, `acp`, `agent-default-model`) as
+ * {@link withDshManagedModelConfigEnv} would add it, then the catalog's
+ * (`catalog-dsh-overlay.yml`: `llm-pi-ai` only). They touch different rows, so
+ * the machine's own route stays exactly what it is today. A file that does not
+ * exist is left out.
+ */
+export function withCatalogDshOverlayEnv(
+    baseEnv: NodeJS.ProcessEnv,
+    catalogOverlayPath: string,
+    machineOverlayPath?: string
+): NodeJS.ProcessEnv {
+    const present = [machineOverlayPath, catalogOverlayPath].filter(
+        (overlayPath): overlayPath is string => typeof overlayPath === 'string' && overlayFilePresent(overlayPath)
+    )
+    if (present.length === 0) return baseEnv
+    return appendDshPatches(baseEnv, present)
 }

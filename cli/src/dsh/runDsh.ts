@@ -5,6 +5,11 @@ import { registerLocalHandoffHandler } from '@/agent/localHandoff'
 import { createRunnerLifecycle, setControlledByUser } from '@/agent/runnerLifecycle'
 import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc'
 import { bootstrapExistingSession, bootstrapSession } from '@/agent/sessionFactory'
+import {
+    applyCatalogRouteKeysToEnv,
+    readSessionLaunchFromEnv,
+    writeCatalogDshOverlay,
+} from '@/agentModelConfig/sessionLaunch'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
 import type { AgentState, SessionPermissionMode } from '@/api/types'
@@ -40,6 +45,27 @@ export async function runDsh(opts: {
     const workingDirectory = opts.workingDirectory ?? getInvokedCwd()
     const startedBy = opts.startedBy ?? 'terminal'
     const startingMode = 'remote' as const
+
+    // Read and immediately delete HAPI_MODEL_LAUNCH so children never see the raw secret blob.
+    const initialLaunch = readSessionLaunchFromEnv()
+    let catalogOverlayPath: string | undefined
+    let initialCatalogRevision: number | undefined
+    if (initialLaunch?.dsh) {
+        try {
+            const written = await writeCatalogDshOverlay(initialLaunch.dsh.routes)
+            applyCatalogRouteKeysToEnv(initialLaunch.dsh.routes)
+            catalogOverlayPath = written.path
+            initialCatalogRevision = initialLaunch.catalogRevision
+        } catch (error) {
+            // Without the route table the session still runs on the machine's
+            // own route; the hub's catalog models then fail to switch and roll
+            // back, which is better than not starting the session at all.
+            logger.warn('[dsh] could not write the model catalog routes; starting without them', {
+                message: error instanceof Error ? error.message : String(error),
+            })
+        }
+    }
+
     const initialState: AgentState = {
         controlledByUser: false,
         startingMode
@@ -63,6 +89,15 @@ export async function runDsh(opts: {
         })
     const { api, session, sessionInfo } = bootstrap
     setControlledByUser(session, startingMode)
+
+    // This wrapper can start dsh from the hub's launch plan (extra routes and
+    // their keys), so the hub may attach one to a model change; a wrapper of an
+    // older CLI generation cannot and would switch the model on the machine's
+    // own gateway. No other write here rebuilds `capabilities`.
+    session.updateMetadata((metadata) => ({
+        ...metadata,
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true }
+    }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))
     const sessionRef: { current: DshSession | null } = { current: null }
@@ -110,7 +145,15 @@ export async function runDsh(opts: {
         modelMode: 'nullable',
         modelReasoningEffortMode: 'nullable',
         effortMode: 'ignore',
-        onApply: (config) => {
+        onApply: async (config) => {
+            if (config.launch?.dsh) {
+                const written = await writeCatalogDshOverlay(config.launch.dsh.routes)
+                applyCatalogRouteKeysToEnv(config.launch.dsh.routes)
+                launcherRef.current?.updateCatalogLaunch?.({
+                    overlayPath: written.path,
+                    revision: config.launch.catalogRevision,
+                })
+            }
             if (config.model !== undefined) currentModel = config.model
             if (config.modelReasoningEffort !== undefined) currentReasoningEffort = config.modelReasoningEffort
             // Runtime permission-mode switching (mode picker in the web/mobile
@@ -158,6 +201,8 @@ export async function runDsh(opts: {
         // workspace-write). Mid-session switches stay HAPI-side auto-approval
         // — dsh exposes no runtime mode RPC.
         permissionMode: opts.permissionMode,
+        ...(catalogOverlayPath !== undefined ? { catalogOverlayPath } : {}),
+        ...(initialCatalogRevision !== undefined ? { catalogRevision: initialCatalogRevision } : {}),
         onModelRollback: (model) => {
             currentModel = model ?? undefined
             syncSessionMode()

@@ -100,7 +100,16 @@ import {
 } from '@hapi/protocol/usageQuery'
 import { UsageQueryService } from '@/usageQuery/service'
 import { AgentModelConfigService } from '@/agentModelConfig/service'
+import { collectModelSetup } from '@/agentModelConfig/collect'
+import { probeModelSources } from '@/agentModelConfig/probe'
 import type { InspectAgentModelConfigResponse, MachineAgentModelConfigReport } from '@hapi/protocol/agentModelConfig'
+import {
+    SessionLaunchPlanSchema,
+    type CollectModelSetupRequest,
+    type CollectModelSetupResponse,
+    type ProbeModelSourcesRequest,
+    type ProbeModelSourcesResponse,
+} from '@hapi/protocol/modelCatalog'
 import { getAgentQuotasResponse } from '@/agent/agentQuotas'
 
 export { normalizeWindowsDriveRoot } from './machinePathPolicy'
@@ -206,7 +215,11 @@ export class ApiMachineClient {
         private readonly workspaceRoots?: string[],
         private readonly getAliveSessionIds?: () => string[],
         private readonly onSessionWake?: (sessionId: string) => void,
-        deps: { agentModelConfigService?: AgentModelConfigService } = {}
+        deps: {
+            agentModelConfigService?: AgentModelConfigService
+            collectModelSetup?: (params: unknown) => Promise<CollectModelSetupResponse>
+            probeModelSources?: (params: unknown) => Promise<ProbeModelSourcesResponse>
+        } = {}
     ) {
         this.pathPolicy = new MachinePathPolicy({
             workspaceRoots,
@@ -257,6 +270,26 @@ export class ApiMachineClient {
             RPC_METHODS.InspectAgentModelConfig,
             async () => {
                 return await this.agentModelConfigService.inspect()
+            }
+        )
+
+        this.rpcHandlerManager.registerHandler<CollectModelSetupRequest | undefined, CollectModelSetupResponse>(
+            RPC_METHODS.CollectModelSetup,
+            async (params) => {
+                if (deps.collectModelSetup) {
+                    return await deps.collectModelSetup(params)
+                }
+                return await collectModelSetup(params)
+            }
+        )
+
+        this.rpcHandlerManager.registerHandler<ProbeModelSourcesRequest, ProbeModelSourcesResponse>(
+            RPC_METHODS.ProbeModelSources,
+            async (params) => {
+                if (deps.probeModelSources) {
+                    return await deps.probeModelSources(params)
+                }
+                return await probeModelSources(params)
             }
         )
 
@@ -674,10 +707,19 @@ export class ApiMachineClient {
             return forkArchivedCodex(request, () => this.pathPolicy.allowsSpawn(request.directory))
         })
         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnHappySession, async (params: any) => {
-            const { directory, sessionId, existingSessionId, reservedSessionId, resumeSessionId, machineId, approvedNewDirectoryCreation, agent, model, effort, modelReasoningEffort, yolo, permissionMode, serviceTier, collaborationMode, copilotAgentMode, token, sessionType, worktreeName, startingMode, forkSession, resumeSessionAt } = params || {}
+            const { directory, sessionId, existingSessionId, reservedSessionId, resumeSessionId, machineId, approvedNewDirectoryCreation, agent, model, effort, modelReasoningEffort, yolo, permissionMode, serviceTier, collaborationMode, copilotAgentMode, token, sessionType, worktreeName, startingMode, forkSession, resumeSessionAt, launch: rawLaunch } = params || {}
 
             if (!directory) {
                 throw new Error('Directory is required')
+            }
+
+            let launch: SpawnSessionOptions['launch'] = undefined
+            if (rawLaunch !== undefined) {
+                const parsedLaunch = SessionLaunchPlanSchema.safeParse(rawLaunch)
+                if (!parsedLaunch.success) {
+                    throw new Error('Invalid session launch plan')
+                }
+                launch = parsedLaunch.data
             }
 
             const resolvedDirectory = await this.pathPolicy.resolveForCheck(directory)
@@ -721,6 +763,7 @@ export class ApiMachineClient {
                 startingMode,
                 forkSession: forkSession === true,
                 resumeSessionAt: typeof resumeSessionAt === 'string' ? resumeSessionAt : undefined,
+                launch,
                 validateDirectory: async (path) => await this.pathPolicy.allowsSpawn(path),
             })
 

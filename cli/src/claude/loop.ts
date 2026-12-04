@@ -20,6 +20,8 @@ export interface EnhancedMode {
     appendSystemPrompt?: string;
     allowedTools?: string[];
     disallowedTools?: string[];
+    /** Bumped when a new model-catalog launch plan rewrites the hook settings env. */
+    launchRevision?: number;
 }
 
 /**
@@ -36,7 +38,8 @@ export function claudeProcessModeKey(mode: EnhancedMode) {
         customSystemPrompt: mode.customSystemPrompt,
         appendSystemPrompt: mode.appendSystemPrompt,
         allowedTools: mode.allowedTools,
-        disallowedTools: mode.disallowedTools
+        disallowedTools: mode.disallowedTools,
+        ...(mode.launchRevision !== undefined ? { launchRevision: mode.launchRevision } : {})
     };
 }
 

@@ -1231,3 +1231,86 @@ describe('ApiMachineClient child-exit notices', () => {
         }
     })
 })
+
+describe('ApiMachineClient model catalog RPCs', () => {
+    it('registers collect-model-setup and probe-model-sources and forwards launch in spawn-happy-session', async () => {
+        const machine = makeMachine('catalog-machine')
+        const workspaceRoot = mkdtempSync(join(tmpdir(), 'hapi-catalog-rpc-'))
+        const collectSpy = vi.fn(async () => ({
+            claude: { status: 'unconfigured' as const, seats: {} },
+        }))
+        const probeSpy = vi.fn(async () => ({
+            results: [{
+                id: 'src_aaaaaaaa',
+                claude: { state: 'skipped' as const, reasonCode: 'no-key' },
+                dsh: { state: 'skipped' as const, reasonCode: 'no-key' },
+            }],
+        }))
+        const spawnSpy = vi.fn(async () => ({ type: 'success' as const, sessionId: 'sess-1' }))
+
+        const client = new ApiMachineClient('cli-token', machine, [workspaceRoot], undefined, undefined, {
+            collectModelSetup: collectSpy,
+            probeModelSources: probeSpy,
+        })
+        client.setRPCHandlers({
+            spawnSession: spawnSpy,
+            stopSession: async () => 'stopped',
+            requestShutdown: () => {},
+        })
+
+        const manager = (client as unknown as {
+            rpcHandlerManager: { handleRequest: (req: { method: string; params: string }) => Promise<string> }
+        }).rpcHandlerManager
+
+        try {
+            const collected = JSON.parse(await manager.handleRequest({
+                method: `${machine.id}:collect-model-setup`,
+                params: JSON.stringify({ agents: ['claude'] }),
+            }))
+            expect(collectSpy).toHaveBeenCalledWith({ agents: ['claude'] })
+            expect(collected).toEqual({ claude: { status: 'unconfigured', seats: {} } })
+
+            const probed = JSON.parse(await manager.handleRequest({
+                method: `${machine.id}:probe-model-sources`,
+                params: JSON.stringify({ sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com' }] }),
+            }))
+            expect(probeSpy).toHaveBeenCalledOnce()
+            expect(probed.results[0].id).toBe('src_aaaaaaaa')
+
+            const launch = {
+                catalogRevision: 4,
+                claude: {
+                    sourceId: 'src_aaaaaaaa',
+                    env: {
+                        ANTHROPIC_BASE_URL: 'https://gw.example.com',
+                        ANTHROPIC_AUTH_TOKEN: 'sk-spawn-secret',
+                    },
+                },
+            }
+            const spawned = JSON.parse(await manager.handleRequest({
+                method: `${machine.id}:spawn-happy-session`,
+                params: JSON.stringify({ directory: workspaceRoot, agent: 'claude', launch }),
+            }))
+            expect(spawned).toEqual({ type: 'success', sessionId: 'sess-1' })
+            expect(spawnSpy).toHaveBeenCalledWith(expect.objectContaining({
+                directory: workspaceRoot,
+                agent: 'claude',
+                launch,
+            }))
+
+            const badSpawn = JSON.parse(await manager.handleRequest({
+                method: `${machine.id}:spawn-happy-session`,
+                params: JSON.stringify({
+                    directory: workspaceRoot,
+                    agent: 'claude',
+                    launch: { catalogRevision: 0, claude: { sourceId: 'bad', env: { ANTHROPIC_AUTH_TOKEN: 'sk-do-not-leak' } } },
+                }),
+            }))
+            expect(badSpawn).toEqual({ error: 'Invalid session launch plan' })
+            expect(JSON.stringify(badSpawn)).not.toContain('sk-do-not-leak')
+        } finally {
+            client.shutdown()
+            rmSync(workspaceRoot, { recursive: true, force: true })
+        }
+    })
+})
