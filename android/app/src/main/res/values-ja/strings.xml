@@ -106,6 +106,7 @@
     <string name="new_session_permission_managed">エージェントが管理</string>
     <string name="new_session_permission_managed_desc">このエージェントは自身で権限を管理します。YOLO モードは利用できません。</string>
     <string name="new_session_grok_auto_unavailable">利用不可</string>
+    <string name="new_session_model_default">デフォルト</string>
     <string name="new_session_grok_auto_unavailable_desc">このアカウントまたは CLI ビルドでは、Grok の Auto 権限が有効になっていません。</string>
     <string name="new_session_yolo">YOLO モード</string>
     <string name="new_session_yolo_title">承認とサンドボックスを回避</string>
@@ -868,7 +869,7 @@
     <string name="new_session_error_directory_missing_confirm">ディレクトリが存在しません。もう一度クリックすると自動的に作成します。</string>
     <string name="new_session_error_create">セッションの作成に失敗しました</string>
     <string name="new_session_error_codex_models">Codex のモデルの読み込みに失敗しました</string>
-    <string name="new_session_error_models_detail">モデルの読み込みに失敗しました: %1$s</string>
+    <string name="new_session_error_models_detail">モデルを読み込めませんでした: %1$s</string>
     <string name="new_session_error_worktree_name">名前には英字または数字を 1 文字以上含めてください</string>
     <string name="new_session_error_directory_outside_workspace_roots">ディレクトリは、このマシンのワークスペースルートのいずれかの内側にする必要があります。</string>
     <string name="directory_browser_error">ディレクトリの参照に失敗しました</string>

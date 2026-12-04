@@ -113,6 +113,8 @@
     <string name="new_session_permission_managed">Managed by agent</string>
     <string name="new_session_permission_managed_desc">This agent manages its own permissions. YOLO mode is not available.</string>
     <string name="new_session_grok_auto_unavailable">unavailable</string>
+    <!-- The row of a picker that means "nothing picked" where the web says `newSession.model.default`: Antigravity's and OpenCode's model, Pi's and OpenCode's thinking level. -->
+    <string name="new_session_model_default">Default</string>
     <string name="new_session_grok_auto_unavailable_desc">Grok did not enable Auto permissions for this account or CLI build.</string>
     <string name="new_session_yolo">YOLO mode</string>
     <string name="new_session_yolo_title">Bypass approvals and sandbox</string>

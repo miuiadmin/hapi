@@ -14,11 +14,14 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -59,6 +62,26 @@ class CodeSpecimenTest {
     @Test fun cliLight() = cli(SpecimenTheme.Light)
     @Test fun cliDark() = cli(SpecimenTheme.Dark)
     @Test fun cliOled() = cli(SpecimenTheme.Oled)
+
+    /** Waits until each of [codes] is drawn with its syntax colour (its text carries spans). */
+    private fun awaitHighlight(vararg codes: String) {
+        fun spansOf(node: SemanticsNode): Int =
+            node.config.getOrNull(SemanticsProperties.Text)?.sumOf { it.spanStyles.size } ?: 0
+        fun nodesOf(code: String): List<SemanticsNode> =
+            compose.onAllNodes(hasText(code, substring = true), useUnmergedTree = true).fetchSemanticsNodes()
+        fun coloured(code: String): Boolean = nodesOf(code).any { node -> spansOf(node) > 0 }
+        try {
+            compose.waitUntil(timeoutMillis = 15_000) { codes.all(::coloured) }
+        } catch (timedOut: ComposeTimeoutException) {
+            val seen = codes.joinToString("; ") { code ->
+                val nodes = nodesOf(code)
+                "$code -> ${nodes.size} node(s), spans ${nodes.map(::spansOf)}, texts ${nodes.map { node ->
+                    node.config.getOrNull(SemanticsProperties.Text)?.map { t -> t.text.take(24) }
+                }}"
+            }
+            throw AssertionError("the code's colour did not come: $seen", timedOut)
+        }
+    }
 
     // ------------------------------------------------------------- measuring --
 
@@ -133,6 +156,10 @@ class CodeSpecimenTest {
                 }
             }
         }
+        // ★ The colour is computed off the main thread and arrives a moment after the first frame
+        // (`CodeBlock.highlightedCode`: `produceState` + `Dispatchers.Default`), which `waitForIdle` does not
+        // wait for: under load the shot caught the JSON block plain (2026-12-04, twice in five runs).
+        awaitHighlight(shell, kotlin, json)
         compose.captureSpecimen("code-blocks", theme)
     }
 

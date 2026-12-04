@@ -12,11 +12,13 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -24,8 +26,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.feature.newsession.AgyUi
 import app.hapi.companion.feature.newsession.CodexImportSectionUi
+import app.hapi.companion.feature.newsession.CursorModels
+import app.hapi.companion.feature.newsession.CursorUi
 import app.hapi.companion.feature.newsession.DirectoryStatusUi
+import app.hapi.companion.feature.newsession.FlavorModelOptions
 import app.hapi.companion.feature.newsession.MachineOptionUi
 import app.hapi.companion.feature.newsession.NewSessionCatalogs
 import app.hapi.companion.feature.newsession.NewSessionContent
@@ -33,6 +39,7 @@ import app.hapi.companion.feature.newsession.NewSessionForm
 import app.hapi.companion.feature.newsession.NewSessionPage
 import app.hapi.companion.feature.newsession.NewSessionUiState
 import app.hapi.companion.feature.newsession.OptionItem
+import app.hapi.companion.feature.newsession.PiImportSectionUi
 import app.hapi.companion.feature.newsession.PermissionUi
 import app.hapi.companion.feature.newsession.SESSION_TYPE_SIMPLE
 import app.hapi.companion.feature.newsession.SESSION_TYPE_WORKTREE
@@ -333,23 +340,208 @@ class NewSessionSpecimenTest {
         assertEquals("feature-y", calls.worktreeName)
     }
 
-    /** The web's YOLO toggle: a 36×20 track that is the border colour until it is on; its thumb 16px, 2px in. */
+    /**
+     * The web's YOLO toggle — Berry's, the one flavor still on it (★ batch 43: this test had Cursor here, which is
+     * on the mode select on the web): a 36×20 track that is the border colour until it is on; its thumb 16px, 2px in.
+     * Web `newsession-berry` (zh-CN, 412 wide): Berry Agent, Claude and Codex on the agents' first line, Cursor and
+     * More Agents on the second; the row at 509, its label at 521, three lines at 543 / 563 / 579 (20 + 16 + 16),
+     * the switch `[366, 559, 36, 20]` centred on them.
+     */
     @Test
     fun theYoloToggleIsTheWebToggle() {
         val calls = Calls()
         val toggle = mainState().copy(
-            form = NewSessionForm(machineId = "ref-machine", directory = "/data/github/hapi", agent = "cursor"),
+            form = NewSessionForm(machineId = REF, directory = "/data/github/hapi", agent = "berry"),
+            agents = listOf(OptionItem("berry", "Berry Agent"), OptionItem("claude", "Claude"), OptionItem("codex", "Codex"), OptionItem("cursor", "Cursor")),
             modelOptions = null,
             effortOptions = null,
             permission = PermissionUi.YoloToggle("Yolo"),
         )
         show(SpecimenTheme.Light, toggle, calls, animate = true)
+        assertRow("new-session-agent", 408f, 101f)
+        assertBox(box(text("Berry Agent")), 53f, 442f, 76.8f, 20f, "Berry Agent, first in the catalog's order", slack = 5f)
+        // (Its x is where the test's font ends "Cursor": the web's 108.4, less under Roboto.)
+        assertClose(473.dp, box(text("Cursor")).top, "Cursor on the second line (its text 3 into the 26px line)")
+        val more = box(tag("new-session-more-agents"))
+        assertClose(470.dp, more.top, "More Agents on the same line, 26 high")
+        assertClose(26.dp, more.height(), "More Agents: 26 high")
+        assertRow("new-session-permission", 509f, 99f)
+        val yoloLabel = box(text("YOLO 模式"))
+        assertClose(12.dp, yoloLabel.left, "the label starts at 12")
+        assertClose(521.dp, yoloLabel.top, "the label at 521")
+        assertClose(16.dp, yoloLabel.height(), "the label: one line of 16")
+        // Three lines at 12: what it does (14/20), then two of the hint's 12/16 — the second says the native mode.
+        val whatItDoes = box(text("跳过审批和沙箱"))
+        assertClose(12.dp, whatItDoes.left, "what it does starts at 12")
+        assertClose(543.dp, whatItDoes.top, "what it does at 543")
+        assertClose(20.dp, whatItDoes.height(), "what it does: 14/20")
+        val underIt = box(text("启动时使用危险的代理标志。"))
+        assertClose(12.dp, underIt.left, "the line under it starts at 12")
+        assertClose(whatItDoes.bottom, underIt.top, "the line under it right below")
+        assertClose(16.dp, underIt.height(), "the line under it: 12/16")
+        val native = box(text("将应用原生的 Yolo 模式。"))
+        assertClose(12.dp, native.left, "the native-mode line starts at 12")
+        assertClose(underIt.bottom, native.top, "the native-mode line right below")
+        assertClose(16.dp, native.height(), "the native-mode line: 12/16")
+        // The switch is centred on the three lines (543 .. 595: 559).
         val track = box(tag("new-session-toggle"))
-        // Under the agents: the row at 481, its label and 6, then centred in the 52px of the three lines.
-        assertBox(track, left = 366f, top = 531f, width = 36f, height = 20f, "the toggle", slack = 1.5f)
+        assertClose((whatItDoes.top + native.bottom) / 2, (track.top + track.bottom) / 2, "the switch centred on the lines", slack = 1.5f)
+        assertBox(box(tag("new-session-toggle")), 366f, 559f, 36f, 20f, "the toggle", slack = 1.5f)
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-yolo-light.png")
         compose.onNodeWithTag("new-session-toggle").performClick()
         compose.waitForIdle()
         assertEquals(true, calls.yolo)
+    }
+
+    /**
+     * ★ Cursor is on the web's mode select (batch 43: the app had the YOLO toggle here and sent `yolo`). Web
+     * `newsession-cursor` (zh-CN, 412 wide): its model select reading "Auto", the line that says the list is empty
+     * right under it, 权限模式 at 664.5 with its select `[12, 686.5, 390, 38]`, the buttons at 749.5 — 57.5 above
+     * the app's rows, which have no Cursor history to import and so none of the web's strip for it.
+     */
+    @Test
+    fun cursorsPermissionIsTheWebsSelect() {
+        val calls = Calls()
+        val cursor = mainState().copy(
+            form = NewSessionForm(machineId = REF, directory = "/data/github/hapi", agent = "cursor"),
+            modelOptions = null,
+            effortOptions = null,
+            permission = PermissionUi.NativeSelect(PermissionModes.forFlavor("cursor").map { OptionItem(it.wireId, it.label) }),
+            cursor = CursorUi.Ready(
+                mode = CursorModels.PickerMode.FLAT,
+                modelOptions = listOf(OptionItem("auto", "Auto")),
+                selectedModel = "auto",
+                variantOptions = emptyList(),
+                selectedVariant = "auto",
+                showVariantPicker = false,
+                unavailable = true,
+            ),
+        )
+        show(SpecimenTheme.Light, cursor, calls, animate = true)
+        assertRow("new-session-model", 481f, 85f)
+        assertBox(box(select(1)), 12f, 515f, 390f, 38f, "the model select: the machine's has the tag too")
+        assertBox(box(text("Auto")), 25f, 524f, 30f, 20f, "it reads Auto", slack = 6f)
+        val empty = box(text("暂无 Cursor 模型列表。请先运行一次 Cursor 会话，或使用 Auto。"))
+        assertClose(12.dp, empty.left, "the line under it starts at 12")
+        assertClose(566.dp, empty.top, "the line under it: right under the select's row")
+        assertClose(16.dp, empty.height(), "one line of 16")
+        assertEquals(0, compose.onAllNodesWithTag("new-session-toggle", useUnmergedTree = true).fetchSemanticsNodes().size, "no toggle on the page")
+        assertRow("new-session-permission", 595f, 85f)
+        assertBox(box(text("权限模式")), 12f, 607f, 48f, 16f, "the label")
+        assertBox(box(select(2)), 12f, 629f, 390f, 38f, "Cursor's permission select")
+        assertBox(box(text("Default")), 25f, 638f, 44f, 20f, "it starts on Default", slack = 6f)
+        assertRow("new-session-actions", 680f, 64f)
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-cursor-light.png")
+        select(2).performClick()
+        compose.waitForIdle()
+        // (The select's own text is a node of the same name while its rows are open: the rows are the last ones.)
+        for (word in listOf("Default", "Plan Mode", "Ask Mode", "Debug Mode", "Auto", "Yolo")) {
+            assertTrue(compose.onAllNodesWithText(word).fetchSemanticsNodes().isNotEmpty(), "the menu offers $word")
+        }
+        compose.onAllNodesWithText("Plan Mode").onLast().assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertEquals("plan", calls.permission)
+    }
+
+    /**
+     * ★ Antigravity is on the web's mode select and starts on Request Review — it has no Default (batch 43: the app
+     * had the YOLO toggle here). Web `newsession-agy` (zh-CN, 412 wide): the agents in the catalog's order, so
+     * Antigravity is first and Cursor and More Agents take the second line; the model row with its sign-in wall —
+     * the red line (three lines, 48), the hint, the outlined Retry 48×26; 权限模式 at 676 with its select
+     * `[12, 698, 390, 38]`; the buttons at 761. (The wall's words are the app's own on purpose: the web has no
+     * Chinese for them and shows English there.)
+     */
+    @Test
+    fun antigravitysPermissionIsTheWebsSelect() {
+        val calls = Calls()
+        val agy = mainState().copy(
+            form = NewSessionForm(machineId = REF, directory = "/data/github/hapi", agent = "agy", permissionMode = "request-review"),
+            agents = listOf(OptionItem("agy", "Antigravity"), OptionItem("claude", "Claude"), OptionItem("codex", "Codex"), OptionItem("cursor", "Cursor")),
+            modelOptions = null,
+            effortOptions = null,
+            permission = PermissionUi.NativeSelect(PermissionModes.forFlavor("agy").map { OptionItem(it.wireId, it.label) }),
+            agy = AgyUi.Error(
+                "HTTP 503 Service Unavailable: {\"success\":false,\"error\":\"RPC handler not registered: ref-machine:listAgyModels\",\"code\":\"rpc_target_missing\"}",
+            ),
+        )
+        show(SpecimenTheme.Light, agy, calls, animate = true)
+        assertRow("new-session-agent", 408f, 101f, slack = 27f)
+        assertBox(box(text("Antigravity")), 53f, 442f, 69.5f, 20f, "Antigravity, first in the catalog's order", slack = 6f)
+        // On the web Cursor does not fit the first line by 9px and takes the second with More Agents; the test's
+        // font is that much narrower and keeps all four on one line. Everything below is measured from the row's end.
+        val agentsBottom = box(tag("new-session-agent")).bottom
+        val error = box(compose.onNode(hasText("需要身份验证", substring = true), useUnmergedTree = true))
+        assertClose(12.dp, error.left, "the red line starts at 12")
+        assertClose(agentsBottom + 36.dp, error.top, "the red line: the row's 12, the label's 16 and 8")
+        // The test's font is a little narrower than the web's: three lines as on the web, or one more.
+        assertTrue(error.height() == 48.dp || error.height() == 64.dp, "three or four lines of 16: ${error.height()}")
+        val shift = error.height() - 48.dp
+        assertClose(155.dp + shift, box(tag("new-session-model")).height(), "the model row: 12 + 16 + 8 + 48 + 8 + 16 + 8 + 26 + 12 + 1")
+        val hint = box(text("请在终端运行 `agy` 以登录 Google。"))
+        assertClose(error.bottom + 8.dp, hint.top, "the hint, 8 under the red line")
+        assertClose(12.dp, hint.left, "the hint starts at 12")
+        val retry = box(text("重试"))
+        assertClose(hint.bottom + 13.dp, retry.top, "Retry (a 26px word: its text 5 in), 8 under the hint")
+        assertClose(24f.dp, retry.width(), "Retry is its 24px word (the web's button is 48 with its 32px word)", slack = 4f)
+        val permissionTop = box(tag("new-session-model")).bottom
+        assertClose(agentsBottom + 155.dp + shift, permissionTop, "the permission row right under the model row (on the web: 509 + 155 = 664)")
+        assertClose(85.dp, box(tag("new-session-permission")).height(), "12 + 16 + 6 + 38 + 12 + 1")
+        assertBox(box(text("权限模式")), 12f, 676f + shift.value + (permissionTop - 664.dp).value, 48f, 16f, "the label")
+        assertBox(box(select(1)), 12f, 698f + shift.value + (permissionTop - 664.dp).value, 390f, 38f, "Antigravity's permission select")
+        assertBox(box(text("Request Review")), 25f, 707f + shift.value + (permissionTop - 664.dp).value, 92f, 20f, "it starts on Request Review", slack = 8f)
+        assertClose(permissionTop + 85.dp, box(tag("new-session-actions")).top, "the buttons' row right under it (on the web: 664 + 85 = 749)")
+        assertClose(64.dp, box(tag("new-session-actions")).height(), "12 + 36 + 16")
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-agy-light.png")
+        select(1).performClick()
+        compose.waitForIdle()
+        for (word in listOf("Request Review", "Accept Edits", "Plan Mode", "Always Proceed")) {
+            compose.onAllNodesWithText(word).onLast().assertIsDisplayed()
+        }
+        compose.onAllNodesWithText("Always Proceed").onLast().performClick()
+        compose.waitForIdle()
+        assertEquals("always-proceed", calls.permission)
+    }
+
+    /**
+     * Pi's permission is managed: the web's note under the label, two lines (web `newsession-pi`, zh-CN, 412 wide:
+     * 权限模式 at 802.5, "由代理管理" at 824.5 (14/20), the hint at 846.5 (12/16), the buttons at 887.5). Above it,
+     * as on the web: Pi's history strip, the model select ("Default") with the failure's red line under it, and the
+     * thinking level whose first row is the page's own word for it (默认 on the web; the app said "Default" until
+     * batch 43).
+     */
+    @Test
+    fun pisPermissionIsTheManagedNote() {
+        val pi = mainState().copy(
+            form = NewSessionForm(machineId = REF, directory = "/data/github/hapi", agent = "pi"),
+            agents = listOf(OptionItem("claude", "Claude"), OptionItem("codex", "Codex"), OptionItem("cursor", "Cursor"), OptionItem("pi", "Pi")),
+            modelOptions = FlavorModelOptions.piModelOptions(emptyList()),
+            modelsError = "加载模型失败: HTTP 503 Service Unavailable: {\"success\":false,\"error\":\"RPC handler not registered: ref-machine:listPiModelsForMachine\",\"code\":\"rpc_target_missing\"}",
+            effortOptions = listOf(OptionItem("auto", "默认")) + FlavorModelOptions.piThinkingLevelOptions(null, null),
+            reasoningEffortOptions = null,
+            permission = PermissionUi.Managed,
+            piImport = PiImportSectionUi(),
+        )
+        show(SpecimenTheme.Light, pi)
+        assertRow("new-session-agent", 408f, 101f)
+        assertBox(box(text("Pi")), 341.8f, 442f, 12.1f, 20f, "Pi, fourth on the agents' first line", slack = 9f)
+        assertBox(box(tag("new-session-choose-history")), 336f, 522.3f, 66f, 30f, "the strip's Choose history")
+        val failure = box(compose.onNode(hasText("加载模型失败", substring = true), useUnmergedTree = true))
+        assertClose(600.5f.dp, box(select(1)).top, "the model select", slack = 0.8f)
+        assertClose(12.dp, failure.left, "the failure starts at 12")
+        assertTrue(failure.height() == 48.dp || failure.height() == 64.dp, "three or four lines of 16: ${failure.height()}")
+        val shift = failure.height() - 48.dp
+        assertClose(box(select(1)).bottom + 6.dp, failure.top, "the failure, 6 under the select")
+        val labels = compose.onAllNodesWithTag("new-session-label", useUnmergedTree = true)
+        assertBox(box(labels[1]), 12f, 717.5f + shift.value, 82.3f, 16f, "the thinking level's label", slack = 4f)
+        assertBox(box(select(2)), 12f, 739.5f + shift.value, 390f, 38f, "the thinking level's select")
+        assertBox(box(text("默认")), 25f, 748.5f + shift.value, 24f, 20f, "its first row in the page's own words", slack = 4f)
+        // (The half-pixel rows of the web — the strip is 57.5 — round to within a pixel.)
+        assertRow("new-session-permission", 790.5f + shift.value, 85f, slack = 1.2f)
+        assertBox(box(text("权限模式")), 12f, 802.5f + shift.value, 48f, 16f, "the label")
+        assertBox(box(text("由代理管理")), 12f, 824.5f + shift.value, 70f, 20f, "the title", slack = 5f)
+        assertBox(box(text("此代理自行管理权限，YOLO 模式不适用。")), 12f, 846.5f + shift.value, 221f, 16f, "the hint", slack = 8f)
+        assertEquals(0, compose.onAllNodesWithTag("new-session-toggle", useUnmergedTree = true).fetchSemanticsNodes().size, "no toggle on the page")
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-pi-light.png")
     }
 
     /** Still checking: one line in the hint colour, in a row of 8 + 16 + 8 and its hairline. */

@@ -120,6 +120,7 @@
     <string name="new_session_permission_managed">由代理管理</string>
     <string name="new_session_permission_managed_desc">此代理自行管理权限，YOLO 模式不适用。</string>
     <string name="new_session_grok_auto_unavailable">不可用</string>
+    <string name="new_session_model_default">默认</string>
     <string name="new_session_grok_auto_unavailable_desc">Grok 尚未为此账号或 CLI 版本启用自动权限模式。</string>
     <string name="new_session_yolo">YOLO 模式</string>
     <string name="new_session_yolo_title">跳过审批和沙箱</string>
@@ -1020,7 +1021,7 @@
     <string name="new_session_error_directory_missing_confirm">目录不存在。再次点击按钮将自动新建该目录。</string>
     <string name="new_session_error_create">创建会话失败</string>
     <string name="new_session_error_codex_models">加载 Codex 模型失败</string>
-    <string name="new_session_error_models_detail">加载模型失败：%1$s</string>
+    <string name="new_session_error_models_detail">加载模型失败: %1$s</string>
     <string name="new_session_error_worktree_name">名称需要至少包含一个字母或数字</string>
     <string name="new_session_error_directory_outside_workspace_roots">目录必须位于此机器配置的某个工作区根目录内。</string>
     <string name="directory_browser_error">浏览目录失败</string>

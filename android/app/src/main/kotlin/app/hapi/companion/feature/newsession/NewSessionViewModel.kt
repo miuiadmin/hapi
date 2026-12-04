@@ -4,8 +4,10 @@ import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPrefs
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserController
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
 import app.hapi.companion.feature.newsession.NewSessionLogic.buildSpawnRequest
+import app.hapi.companion.feature.newsession.NewSessionLogic.defaultPermissionMode
 import app.hapi.companion.feature.newsession.NewSessionLogic.launchPreferenceFrom
 import app.hapi.companion.feature.newsession.NewSessionLogic.parentQuery
+import app.hapi.companion.feature.newsession.NewSessionLogic.permissionModeAllowed
 import app.hapi.companion.feature.newsession.NewSessionLogic.pushRecent
 import app.hapi.companion.feature.newsession.NewSessionLogic.resolvePreferredLaunchSettings
 import app.hapi.companion.feature.newsession.NewSessionLogic.usesNativePermissionSelect
@@ -129,6 +131,8 @@ class NewSessionStrings(
     val selectVariant: String = "Select variant",
     /** Grok `auto` permission row suffix when the account/CLI lacks Auto. */
     val grokAutoUnavailable: String = "unavailable",
+    /** The row of a picker that means nothing picked, where the web says `newSession.model.default` (默认 / デフォルト / По умолчанию). */
+    val modelDefault: String = "Default",
     val grokAutoUnavailableDesc: String = "Grok did not enable Auto permissions for this account or CLI build.",
 )
 
@@ -1094,7 +1098,18 @@ class NewSessionViewModel(
      * the remembered settings entirely.
      */
     private fun applyPreferredLaunchSettings(machineId: String?, agent: String) {
-        if (machineId == null) return
+        if (machineId == null) {
+            // Nothing is remembered without a machine; the flavor's own default still holds — Antigravity has no
+            // `default` (its first is Request Review), and the hub refuses a mode outside the flavor's catalog.
+            form.update { current ->
+                if (usesSharedPermissionModeState(agent) && !permissionModeAllowed(current.permissionMode, agent)) {
+                    current.copy(permissionMode = defaultPermissionMode(agent))
+                } else {
+                    current
+                }
+            }
+            return
+        }
         val resolved = resolvePreferredLaunchSettings(
             agent,
             prefsData.value.launchSettings[machineId]?.get(agent),
@@ -1968,11 +1983,17 @@ class NewSessionViewModel(
             else -> null
         }
 
-        val availableAgentIds = (availability as? AgentAvailabilityUi.Loaded)
+        // The web lists the agents in the catalog's order, whatever order the machine answered in
+        // (`CREATABLE_AGENT_FLAVORS.map(…)`, then the available ones): Antigravity and Berry come before Claude.
+        // The app took the answer's order until 2026-12-04 (seen on the emulator with Antigravity, Berry and Pi
+        // made installed: they came after Cursor there, and first on the web).
+        val availableSet = (availability as? AgentAvailabilityUi.Loaded)
             ?.agents
             ?.filter { entry -> entry.available && AgentFlavor.CREATABLE.any { it.id == entry.agent } }
             ?.map { it.agent }
+            ?.toSet()
             .orEmpty()
+        val availableAgentIds = AgentFlavor.CREATABLE.map { it.id }.filter { it in availableSet }
         // Web: the three lines under the agents are three cases of their own — still checking, the check
         // failed (with Retry), and a machine with no supported agent (no Retry).
         val availabilityError = (availability as? AgentAvailabilityUi.Failed)?.message
@@ -2040,7 +2061,7 @@ class NewSessionViewModel(
                 else -> if (variants.isEmpty()) {
                     null
                 } else {
-                    listOf(OptionItem("default", "Default")) + variants.map { OptionItem(it, it) }
+                    listOf(OptionItem("default", strings.modelDefault)) + variants.map { OptionItem(it, it) }
                 }
             }
             else -> null
@@ -2144,7 +2165,7 @@ class NewSessionViewModel(
                         }
                         .orEmpty()
                     AgyUi.Ready(
-                        options = listOf(OptionItem("auto", "Default")) +
+                        options = listOf(OptionItem("auto", strings.modelDefault)) +
                             synthetic +
                             catalog.models.map { OptionItem(it.modelId, it.name ?: it.modelId) },
                         selected = selected ?: "auto",
@@ -2171,7 +2192,7 @@ class NewSessionViewModel(
                     OpencodeUi.Empty
                 } else {
                     OpencodeUi.Ready(
-                        options = listOf(OptionItem("auto", "Default")) + catalog.models.map { model ->
+                        options = listOf(OptionItem("auto", strings.modelDefault)) + catalog.models.map { model ->
                             val suffix = if (model.modelId == catalog.currentModelId) {
                                 " (${strings.opencodeDefaultLabel})"
                             } else {
@@ -2303,7 +2324,7 @@ class NewSessionViewModel(
                     grokCatalog?.currentModelId,
                 )
                 // A non-reasoning Pi model has no thinking levels at all.
-                agent == "pi" && piSelectedModel?.reasoning != false -> listOf(OptionItem("auto", "Default")) +
+                agent == "pi" && piSelectedModel?.reasoning != false -> listOf(OptionItem("auto", strings.modelDefault)) +
                     FlavorModelOptions.piThinkingLevelOptions(currentForm.effort, piSelectedModel?.thinkingLevelMap)
                 else -> null
             },

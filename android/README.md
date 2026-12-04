@@ -1453,8 +1453,10 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   Simple's row picks Simple. Once it is chosen, the name's field (`px-2
   py-1`: 30dp) takes the description's place, with the app's own check of the
   name under it.
-- **The agents.** One radio per installed agent — a 16dp icon, the name at
-  14/20 — 12dp apart on a line and 8dp between lines, each centred in its
+- **The agents.** In the catalog's order, whatever order the machine
+  answered in (Antigravity and Berry before Claude; batch 43 — the app took
+  the answer's order until then): one radio per installed agent — a 16dp
+  icon, the name at 14/20 — 12dp apart on a line and 8dp between lines, each centred in its
   line as the web's stretched items have their content; the lines are made as
   CSS `flex-wrap` makes them (`AgentLines`: an item is never squeezed into
   the rest of a line, as Compose's `FlowRow` squeezes it). **More Agents** (a 26dp outlined word with a
@@ -1472,8 +1474,17 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   mode, the fast mode and the agent mode are select rows — the effort,
   collaboration and fast ones `(optional)`; the app's two effort lists (launch
   and reasoning) share the web's one label, and Claude's unset row reads
-  "Default" as every effort list's does. The YOLO preference of the flavors
-  without a mode of their own is the web's 36×20 switch. The model pickers of
+  "Default" as every effort list's does. **The permission control is the
+  web's for each flavor** (batch 43): every flavor with launch modes of its
+  own has the mode select — Antigravity (Request Review, Accept Edits, Plan
+  Mode, Always Proceed) and Cursor (Default, Plan Mode, Ask Mode, Debug Mode,
+  Auto, Yolo) included; until then the app had its YOLO toggle for those two
+  and sent `yolo` where the web sends `permissionMode`. Antigravity has no
+  Default and starts on Request Review; a form carrying a mode the flavor
+  lacks sends the flavor's own default, never that mode. Berry is the one
+  flavor still on the web's 36×20 YOLO switch (what it does, the line under
+  it, and the native mode it maps to); Pi's permission is managed — the web's
+  two-line note under the label. The model pickers of
   Antigravity, OpenCode and Cursor keep their states in the same frame (a
   12dp spinner, the outlined Retry, the line that says Cursor has no models
   yet). What went wrong is a red 14/20 line of its own. Then **Cancel** and
@@ -1485,15 +1496,28 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   placeholder, the three agent lines and why an agent is missing, the effort
   label, "Permission Mode", and what the page says of a directory that does
   not exist. (The web has no Russian for four of the new lines: they are
-  written here.)
+  written here.) Where the web says `newSession.model.default` for the row of
+  a picker that means nothing picked, the page says it in its own language
+  (默认 / デフォルト / По умолчанию): Antigravity's and OpenCode's model, Pi's
+  and OpenCode's thinking level; Claude's, Codex's and Grok's lists read
+  "Default" on the web in every language, and so here. "Failed to load
+  models: …" is the web's sentence in each language too. (Antigravity's
+  sign-in wall keeps the app's own words on purpose: the web has no Chinese,
+  Japanese or Russian for them.)
 - **Not carried.** The web offers to import a local history for Claude,
   Cursor, OpenCode and DSH as well as Codex and Pi; the app has no such
   import, so those four strips are not drawn (Codex's and Pi's are, as the
   web's `LocalSessionImportActions`: the title at 12/16 medium, a line at
   11px that ends in an ellipsis, a 30dp **Choose history** at the end). The
-  permission control of Antigravity and Cursor is still the app's YOLO
-  toggle where the web has its native select. The directory browser sheet
-  and the import dialogs are Material's still.
+  directory browser sheet and the import dialogs are Material's still.
+- **Left for the owner to decide — the hub's spawn defaults.** The web's form
+  opens on what Settings → General holds for new sessions (stock: the
+  permission mode Yolo, Claude's model Sonnet), so its selects read "Yolo"
+  and "Sonnet" before anything is touched; the app's form does not read them
+  and opens on each flavor's own default (the permission mode Default,
+  Antigravity's Request Review, Berry's switch off) and on the CLI's own
+  model. Which of the two the app should do changes what a session is
+  created with, so it was not changed here.
 
 ## Connection status and home filters
 

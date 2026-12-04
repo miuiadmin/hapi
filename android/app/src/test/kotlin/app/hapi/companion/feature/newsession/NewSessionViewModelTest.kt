@@ -449,8 +449,12 @@ class SpawnBodyTest {
         assertNull(body["startingMode"], "startingMode stays unset in v1 (runner defaults to remote)")
     }
 
+    /**
+     * ★ Berry is the only flavor that sends `yolo` (2026-12-04, batch 43): Antigravity and Cursor are on the
+     * web's mode select and send `permissionMode`, as grok and the codex-family flavors do.
+     */
     @Test
-    fun `grok sends permissionMode not yolo, cursor sends yolo not permissionMode`() {
+    fun `grok sends permissionMode not yolo, cursor sends its mode, berry alone sends yolo`() {
         val grok = encode(
             NewSessionLogic.buildSpawnRequest(
                 NewSessionForm(directory = "/repo", agent = "grok", permissionMode = "auto", yolo = true),
@@ -462,15 +466,25 @@ class SpawnBodyTest {
 
         val cursor = encode(
             NewSessionLogic.buildSpawnRequest(
-                NewSessionForm(directory = "/repo", agent = "cursor", yolo = true, model = "sonic"),
+                NewSessionForm(directory = "/repo", agent = "cursor", yolo = true, model = "sonic", permissionMode = "ask"),
                 codexFastTierVisible = false,
             ),
         )
         // Cursor ALWAYS pins the wire model (`auto` or the exact id — the CLI
-        // needs the explicit flag, web `resolvedModel` for cursor).
-        assertEquals(setOf("directory", "agent", "model", "yolo", "sessionType"), cursor.keys)
+        // needs the explicit flag, web `resolvedModel` for cursor). Its permission
+        // is its mode; the toggle's value is not sent.
+        assertEquals(setOf("directory", "agent", "model", "permissionMode", "sessionType"), cursor.keys)
         assertEquals("sonic", cursor["model"]!!.jsonPrimitive.content)
-        assertEquals(true, cursor["yolo"]!!.jsonPrimitive.boolean)
+        assertEquals("ask", cursor["permissionMode"]!!.jsonPrimitive.content)
+
+        val berry = encode(
+            NewSessionLogic.buildSpawnRequest(
+                NewSessionForm(directory = "/repo", agent = "berry", yolo = true),
+                codexFastTierVisible = false,
+            ),
+        )
+        assertEquals(setOf("directory", "agent", "yolo", "sessionType"), berry.keys)
+        assertEquals(true, berry["yolo"]!!.jsonPrimitive.boolean)
 
         val cursorAuto = encode(
             NewSessionLogic.buildSpawnRequest(
@@ -479,26 +493,30 @@ class SpawnBodyTest {
             ),
         )
         assertEquals("auto", cursorAuto["model"]!!.jsonPrimitive.content)
+        assertEquals("default", cursorAuto["permissionMode"]!!.jsonPrimitive.content)
     }
 
     @Test
     fun `flavor spawn bodies map model, effort and permission fields per flavor`() {
-        // agy: catalog model when picked, omitted when auto; yolo (no native select).
+        // agy: catalog model when picked, omitted when auto; its permission is its mode (★ batch 43: `yolo`
+        // is not sent any more) — and a form still carrying `default`, which Antigravity lacks, sends Request Review.
         val agy = encode(
             NewSessionLogic.buildSpawnRequest(
-                NewSessionForm(directory = "/repo", agent = "agy", model = "gemini-3.7-flash-high", yolo = true),
+                NewSessionForm(directory = "/repo", agent = "agy", model = "gemini-3.7-flash-high", yolo = true, permissionMode = "always-proceed"),
                 codexFastTierVisible = false,
             ),
         )
-        assertEquals(setOf("directory", "agent", "model", "yolo", "sessionType"), agy.keys)
+        assertEquals(setOf("directory", "agent", "model", "permissionMode", "sessionType"), agy.keys)
         assertEquals("gemini-3.7-flash-high", agy["model"]!!.jsonPrimitive.content)
+        assertEquals("always-proceed", agy["permissionMode"]!!.jsonPrimitive.content)
         val agyAuto = encode(
             NewSessionLogic.buildSpawnRequest(
                 NewSessionForm(directory = "/repo", agent = "agy"),
                 codexFastTierVisible = false,
             ),
         )
-        assertEquals(setOf("directory", "agent", "yolo", "sessionType"), agyAuto.keys)
+        assertEquals(setOf("directory", "agent", "permissionMode", "sessionType"), agyAuto.keys)
+        assertEquals("request-review", agyAuto["permissionMode"]!!.jsonPrimitive.content)
 
         // opencode: model + modelReasoningEffort + native permissionMode, never yolo.
         val opencode = encode(
@@ -788,11 +806,25 @@ class NewSessionLogicTest {
                 NewSessionForm(agent = "grok", model = "auto", permissionMode = "plan"),
             ),
         )
-        // YOLO-toggle flavors (cursor) never carry a remembered mode either.
+        // The YOLO-toggle flavor (Berry) never carries a remembered mode either.
         assertEquals(
             PreferredLaunchSettings(),
             NewSessionLogic.launchPreferenceFrom(
-                NewSessionForm(agent = "cursor", yolo = true, permissionMode = "plan"),
+                NewSessionForm(agent = "berry", yolo = true, permissionMode = "plan"),
+            ),
+        )
+        // ★ Antigravity and Cursor are on the web's mode select since 2026-12-04 (batch 43): their mode is
+        // remembered like every other select flavor's.
+        assertEquals(
+            PreferredLaunchSettings(permissionMode = "ask"),
+            NewSessionLogic.launchPreferenceFrom(
+                NewSessionForm(agent = "cursor", yolo = true, permissionMode = "ask"),
+            ),
+        )
+        assertEquals(
+            PreferredLaunchSettings(permissionMode = "plan"),
+            NewSessionLogic.launchPreferenceFrom(
+                NewSessionForm(agent = "agy", permissionMode = "plan"),
             ),
         )
         // Codex remembers its model/reasoning pair.
@@ -861,7 +893,7 @@ class NewSessionLogicTest {
             ),
         )
 
-        // Grok / cursor never resolve a remembered mode, even if one leaked in.
+        // Grok / Berry never resolve a remembered mode, even if one leaked in.
         assertEquals(
             PreferredLaunchSettings(),
             NewSessionLogic.resolvePreferredLaunchSettings(
@@ -872,10 +904,42 @@ class NewSessionLogicTest {
         assertEquals(
             PreferredLaunchSettings(),
             NewSessionLogic.resolvePreferredLaunchSettings(
+                "berry",
+                PreferredLaunchSettings(permissionMode = "yolo"),
+            ),
+        )
+        // ★ Cursor is on the web's mode select: a mode of its own catalog is remembered.
+        assertEquals(
+            PreferredLaunchSettings(permissionMode = "yolo"),
+            NewSessionLogic.resolvePreferredLaunchSettings(
                 "cursor",
                 PreferredLaunchSettings(permissionMode = "yolo"),
             ),
         )
+        // ★ Antigravity has no Default: nothing remembered, or a mode that left its catalog, is Request
+        // Review (web `resolvePermissionModeForFlavor('default', 'agy')`); a mode of its catalog survives.
+        assertEquals(
+            PreferredLaunchSettings(permissionMode = "request-review"),
+            NewSessionLogic.resolvePreferredLaunchSettings("agy", null),
+        )
+        assertEquals(
+            PreferredLaunchSettings(permissionMode = "request-review"),
+            NewSessionLogic.resolvePreferredLaunchSettings(
+                "agy",
+                PreferredLaunchSettings(permissionMode = "default"),
+            ),
+        )
+        assertEquals(
+            PreferredLaunchSettings(permissionMode = "plan"),
+            NewSessionLogic.resolvePreferredLaunchSettings(
+                "agy",
+                PreferredLaunchSettings(permissionMode = "plan"),
+            ),
+        )
+        assertEquals("default", NewSessionLogic.defaultPermissionMode("claude"))
+        assertEquals("default", NewSessionLogic.defaultPermissionMode("cursor"))
+        assertEquals("default", NewSessionLogic.defaultPermissionMode("pi"), "no launch modes: the word, never sent")
+        assertEquals("request-review", NewSessionLogic.defaultPermissionMode("agy"))
     }
 
     fun `pre-slice drafts without cursorSelectedBase decode with the auto default`() {
@@ -1558,8 +1622,8 @@ class NewSessionViewModelTest {
             (zcodeSelect as PermissionUi.NativeSelect).options.map { it.value },
         )
 
-        // Berry is not a codex-family permission agent; it keeps the legacy
-        // YOLO toggle (web parity) with the native yolo mode as its label.
+        // Berry is the one flavor still on the YOLO toggle (web parity), with
+        // the native yolo mode as its label.
         vm.setAgent("berry")
         advanceUntilIdle()
         val berryToggle = vm.uiState.value.permission
@@ -1568,15 +1632,44 @@ class NewSessionViewModelTest {
 
         vm.setAgent("claude")
         advanceUntilIdle()
-        // Claude is on the native select now; the YOLO toggle only remains for
-        // the flavors still carrying it (cursor here).
         assertTrue(vm.uiState.value.permission is PermissionUi.NativeSelect)
 
+        // ★ Antigravity and Cursor are on the web's mode select too (2026-12-04, batch 43: the app still had
+        // the YOLO toggle for them and sent `yolo` where the web sends `permissionMode`). Antigravity has no
+        // Default: its form starts on Request Review.
         vm.setAgent("cursor")
         advanceUntilIdle()
-        val toggle = vm.uiState.value.permission
-        assertTrue(toggle is PermissionUi.YoloToggle)
-        assertEquals("Yolo", (toggle as PermissionUi.YoloToggle).nativeModeLabel)
+        val cursorSelect = vm.uiState.value.permission
+        assertTrue(cursorSelect is PermissionUi.NativeSelect)
+        assertEquals(
+            listOf("default", "plan", "ask", "debug", "autoReview", "yolo"),
+            (cursorSelect as PermissionUi.NativeSelect).options.map { it.value },
+        )
+        assertEquals("default", vm.uiState.value.form.permissionMode)
+        vm.setAgent("agy")
+        advanceUntilIdle()
+        val agySelect = vm.uiState.value.permission
+        assertTrue(agySelect is PermissionUi.NativeSelect)
+        assertEquals(
+            listOf("Request Review", "Accept Edits", "Plan Mode", "Always Proceed"),
+            (agySelect as PermissionUi.NativeSelect).options.map { it.label },
+        )
+        assertEquals("request-review", vm.uiState.value.form.permissionMode, "Antigravity's form starts on Request Review, never on a mode it lacks")
+    }
+
+    /** ★ The same without a machine (nothing is remembered then): the flavor's own default still holds. */
+    @Test
+    fun `antigravity starts on request review without a machine too`() = runTest {
+        val vm = buildViewModel(FakeGateway(), FakeMachineStore(emptyList()), FakePrefs())
+        advanceUntilIdle()
+        vm.setAgent("agy")
+        advanceUntilIdle()
+        assertEquals("request-review", vm.uiState.value.form.permissionMode)
+        assertEquals("request-review", NewSessionLogic.buildSpawnRequest(vm.uiState.value.form, codexFastTierVisible = false).permissionMode)
+        // And a form that somehow carries a mode Antigravity lacks sends Request Review, not that mode.
+        val fixed = NewSessionLogic.buildSpawnRequest(vm.uiState.value.form.copy(permissionMode = "default"), codexFastTierVisible = false)
+        assertEquals("request-review", fixed.permissionMode)
+        assertNull(fixed.yolo, "no `yolo` for a select flavor")
     }
 
     @Test
@@ -2702,6 +2795,24 @@ class NewSessionViewModelTest {
         assertEquals("Antigravity", others.first().label)
         assertFalse(state.noAgentsAvailable)
         assertNull(state.agentAvailabilityError)
+    }
+
+    /**
+     * ★ The installed agents are listed in the catalog's order, whatever order the machine answered in (web
+     * `CREATABLE_AGENT_FLAVORS.map(…)`, then the available ones). 2026-12-04, on the emulator, with Antigravity,
+     * Berry and Pi made installed: they came after Cursor in the app, and come first on the web.
+     */
+    @Test
+    fun `the installed agents are listed in the catalog's order`() = runTest {
+        val gateway = FakeGateway().apply {
+            availabilityResult = AgentAvailabilityResponse(
+                listOf("claude", "codex", "cursor", "agy", "berry", "pi").map { AgentAvailabilityEntry(agent = it, available = true) },
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+
+        assertEquals(listOf("agy", "berry", "claude", "codex", "cursor", "pi"), vm.uiState.value.agents.map { it.value })
     }
 
     /** Web: a machine with no supported agent is the page's own red line, not a failed check — and nothing is spawned for it. */
