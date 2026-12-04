@@ -1431,7 +1431,14 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   in a dark one, when it cannot be used; a tenth of amber and the hint
   colour when the session will have to create it. The autocomplete's rows
   float under the field as a view menu, as wide as it. The field types a path
-  as it is: no capitals of the keyboard's own, nothing corrected.
+  as it is: no capitals of the keyboard's own, nothing corrected. It — and
+  Worktree's name field — keeps what is typed itself while the form echoes
+  it back (`TypedText`): the form's values come back from the view model a
+  hop after each key, and a field bound to them was set back to the older
+  text between keys, so letters typed fast were dropped or set down after
+  what followed them. What is typed is passed on at once; the form's echo of
+  it is told from a change made elsewhere (a path picked, a draft restored, a
+  history's directory), and only such a change replaces the field's text.
 - **The session type.** The radio is the page's, as Chrome draws it: 13dp, a
   1dp ring — the accent when chosen, a mid grey (`#767676`, `#858585` in a
   dark theme) when not — round a 7.8dp dot of the accent, on Chrome's dark

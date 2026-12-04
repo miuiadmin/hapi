@@ -8,6 +8,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -475,6 +478,82 @@ class NewSessionSpecimenTest {
         assertEquals(SESSION_TYPE_SIMPLE, state.form.sessionType)
         assertEquals(0, compose.onAllNodesWithTag("new-session-worktree-name", useUnmergedTree = true).fetchSemanticsNodes().size)
         compose.onNodeWithText("工作树", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    /**
+     * ★ The third thing the emulator showed (2026-12-04 11:30, the signed build v29.124): the form keeps its values in
+     * the view model and they come back a hop after each keystroke; the field, bound to that lagging value, was reset
+     * to the older one in between — "/data/github/missing-repo" came out as "/data/githu/missing-repob". The field
+     * keeps what is typed, the form's echo of it changes nothing, and a change made elsewhere is taken.
+     */
+    @Test
+    fun aFieldKeepsWhatIsTypedWhileTheFormCatchesUp() {
+        var form by mutableStateOf(NewSessionForm(machineId = REF, agent = "claude", sessionType = SESSION_TYPE_WORKTREE))
+        val directorySent = ArrayList<String>()
+        val nameSent = ArrayList<String>()
+        compose.mainClock.autoAdvance = true
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                view = androidx.compose.ui.platform.LocalView.current
+                Box(Modifier.size(412.dp, 915.dp)) {
+                    NewSessionPage(title = stringResource(R.string.new_session_title), onBack = {}) {
+                        NewSessionContent(
+                            state = mainState().copy(form = form, recentPaths = emptyList()),
+                            onMachineSelected = {},
+                            onDirectoryChange = { directorySent += it },
+                            onSuggestionPicked = {},
+                            onRecentPathPicked = {},
+                            onSessionTypeChange = {},
+                            onWorktreeNameChange = { nameSent += it },
+                            onAgentSelected = {},
+                            onModelSelected = {},
+                            onEffortSelected = {},
+                            onReasoningEffortSelected = {},
+                            onPermissionModeSelected = {},
+                            onYoloToggle = {},
+                            onCollaborationModeSelected = {},
+                            onCopilotAgentModeSelected = {},
+                            onServiceTierSelected = {},
+                            onCreate = {},
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        val directory = compose.onNodeWithTag("new-session-directory-field-input", useUnmergedTree = true)
+        val name = compose.onNodeWithTag("new-session-worktree-name-input", useUnmergedTree = true)
+        fun shows(word: String) = SemanticsMatcher("EditableText = '$word'") { it.config[SemanticsProperties.EditableText].text == word }
+
+        // Every key lands while the form has echoed none yet.
+        val path = "/data/github/missing-repo"
+        for (key in path) {
+            directory.performTextInput(key.toString())
+            name.performTextInput(key.toString())
+        }
+        directory.assert(shows(path))
+        name.assert(shows(path))
+        assertEquals(List(path.length) { path.take(it + 1) }, directorySent, "every key was passed on, in order")
+        assertEquals(directorySent, nameSent)
+
+        // The form's echoes arrive late, one by one: none of them is a change.
+        for (echo in directorySent.take(12)) {
+            form = form.copy(directory = echo, worktreeName = echo)
+            compose.waitForIdle()
+        }
+        directory.assert(shows(path))
+        name.assert(shows(path))
+        form = form.copy(directory = directorySent.last(), worktreeName = nameSent.last())
+        compose.waitForIdle()
+        directory.assert(shows(path))
+        name.assert(shows(path))
+
+        // A path picked, a draft restored: taken — and taking it is not typing it.
+        form = form.copy(directory = "/picked/from/the/browser", worktreeName = "feature-from-before")
+        compose.waitForIdle()
+        directory.assert(shows("/picked/from/the/browser"))
+        name.assert(shows("feature-from-before"))
+        assertFalse(directorySent.contains("/picked/from/the/browser"), "taking it is not typing it")
     }
 
     // ----------------------------------------------------------------- pages --

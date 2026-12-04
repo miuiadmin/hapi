@@ -39,6 +39,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -701,14 +702,15 @@ private fun DirectoryRow(
     val tokens = MaterialTheme.hapiTokens
     val enabled = !state.formLocked
     val directoryLabel = stringResource(R.string.new_session_directory)
+    val directory = rememberTypedText(state.form.directory, onDirectoryChange)
     FormRow(modifier = Modifier.testTag("new-session-directory")) {
         FieldLabel(directoryLabel)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             BoxWithConstraints(Modifier.weight(1f)) {
                 // `w-full rounded-md border p-2 text-sm`: 38px; the focus is a 2px ring in the link colour round the hairline.
                 HapiTextField(
-                    value = state.form.directory,
-                    onValueChange = onDirectoryChange,
+                    value = directory.text,
+                    onValueChange = directory::typed,
                     enabled = enabled,
                     placeholder = stringResource(R.string.new_session_directory_placeholder),
                     label = directoryLabel,
@@ -840,6 +842,7 @@ private fun SessionTypeRow(
     val enabled = !state.formLocked
     val worktree = state.form.sessionType == SESSION_TYPE_WORKTREE
     val worktreeNameLabel = stringResource(R.string.new_session_worktree_name)
+    val worktreeName = rememberTypedText(state.form.worktreeName, onWorktreeNameChange)
     FormRow(modifier = Modifier.testTag("new-session-type")) {
         FieldLabel(stringResource(R.string.new_session_type))
         // `flex items-center gap-2 cursor-pointer min-h-[34px]`: the radio, the name, then its description, each 8px on.
@@ -872,8 +875,8 @@ private fun SessionTypeRow(
                 // `w-full rounded-md border px-2 py-1 text-sm`: 30px, its focus a 2px ring round the hairline.
                 Column(Modifier.weight(1f)) {
                     HapiTextField(
-                        value = state.form.worktreeName,
-                        onValueChange = onWorktreeNameChange,
+                        value = worktreeName.text,
+                        onValueChange = worktreeName::typed,
                         enabled = enabled,
                         placeholder = stringResource(R.string.new_session_worktree_name_placeholder),
                         label = worktreeNameLabel,
@@ -948,6 +951,52 @@ private fun SessionTypeRow(
             }
         }
     }
+}
+
+/**
+ * What a text field of the form shows while it is typed into. The form keeps
+ * its values in the view model and they come back through its flows — a hop
+ * later than the keystroke — and a text field bound to a value that lags is
+ * reset to the older one on the recompositions in between: letters typed fast
+ * were dropped or set down after what followed them ("/data/github/missing-repo"
+ * came out as "/data/githu/missing-repob"; 2026-12-04, on the emulator, with
+ * the signed build). So the field keeps its own copy, set as each key lands,
+ * and takes the form's value only when the form changed it from elsewhere (a
+ * path picked, a draft restored, a history's directory): the form's echo of
+ * what was typed is not that (the search field of the list does the same).
+ */
+private class TypedText(initial: String, private val onValueChange: (String) -> Unit) {
+    var text by mutableStateOf(initial)
+        private set
+
+    /** What was typed and the form has not echoed yet, oldest first. */
+    private val unanswered = ArrayDeque<String>()
+
+    fun typed(value: String) {
+        text = value
+        unanswered.addLast(value)
+        onValueChange(value)
+    }
+
+    /** The form's value as it came back. */
+    fun answered(formValue: String) {
+        val echo = unanswered.indexOf(formValue)
+        if (echo >= 0) {
+            repeat(echo + 1) { unanswered.removeFirst() }
+            return
+        }
+        unanswered.clear()
+        if (formValue != text) text = formValue
+    }
+}
+
+@Composable
+private fun rememberTypedText(formValue: String, onValueChange: (String) -> Unit): TypedText {
+    // The copy outlives the composable's recompositions; a new callback of a later one is the one called.
+    val latest = rememberUpdatedState(onValueChange)
+    val typed = remember { TypedText(formValue) { latest.value(it) } }
+    LaunchedEffect(formValue) { typed.answered(formValue) }
+    return typed
 }
 
 /** A path or a branch name is typed as it is: no capitals of the keyboard's own, nothing "corrected" (the web's input has neither). */
