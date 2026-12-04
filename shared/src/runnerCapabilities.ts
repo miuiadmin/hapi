@@ -41,6 +41,8 @@ export const MACHINE_CAPABILITIES = {
     LocalSessionImport: 'local-session-import',
     /** Apply hub-centralized non-secret agent model configuration on this runner. */
     AgentModelConfig: RPC_METHODS.ApplyAgentModelConfig,
+    /** Read this machine's gateways, keys and models, probe gateways from it, and start sessions from a launch plan. */
+    ModelCatalog: RPC_METHODS.CollectModelSetup,
 } as const
 
 export type MachineCapability =
@@ -57,6 +59,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.WorkspaceFileAccess,
     MACHINE_CAPABILITIES.LocalSessionImport,
     MACHINE_CAPABILITIES.AgentModelConfig,
+    MACHINE_CAPABILITIES.ModelCatalog,
 ]
 
 /**

@@ -94,7 +94,11 @@ export const RPC_METHODS = {
     /** Machine-level: apply hub-centralized non-secret model config to local agent files. */
     ApplyAgentModelConfig: 'apply-agent-model-config',
     /** Machine-level, read-only: what the machine's agent model configuration is now. */
-    InspectAgentModelConfig: 'inspect-agent-model-config'
+    InspectAgentModelConfig: 'inspect-agent-model-config',
+    /** Machine-level: read which gateways, keys and models this machine uses now (Claude Code and dsh). */
+    CollectModelSetup: 'collect-model-setup',
+    /** Machine-level: try each catalog gateway from this machine and read its model list. */
+    ProbeModelSources: 'probe-model-sources'
 } as const
 
 export const RPC_TARGET_MISSING_ERROR_CODE = 'rpc_target_missing' as const

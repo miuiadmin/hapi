@@ -34,7 +34,8 @@
         "./settingsFileLock": "./src/settingsFileLock.ts",
         "./telemetry": "./src/telemetry.ts",
         "./agentCliSpawnLease": "./src/agentCliSpawnLease.ts",
-        "./agentModelConfig": "./src/agentModelConfig.ts"
+        "./agentModelConfig": "./src/agentModelConfig.ts",
+        "./modelCatalog": "./src/modelCatalog.ts"
     },
     "sideEffects": false,
     "scripts": {

@@ -430,6 +430,9 @@ export const MetadataSchema = z.object({
     // the provider so web can resolve the exact model when two providers
     // share a modelId.
     piSelectedModel: z.object({ provider: z.string(), modelId: z.string() }).nullable().optional(),
+    // Which gateway of the hub's model catalog `session.model` was chosen
+    // from (claude / dsh). Two gateways can offer the same model name.
+    modelSourceId: z.string().max(64).optional(),
     // Structured session↔contribution links (e.g. GitHub PRs). tiann/hapi#1160.
     externalRefs: ExternalRefsSchema.optional(),
     lastModelError: z.object({

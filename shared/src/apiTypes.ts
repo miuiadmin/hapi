@@ -1498,6 +1498,13 @@ export type DshReasoningEffortOption = {
 export type DshModelSummary = {
     modelId: string
     name?: string
+    /** Set when the hub's model catalog answered: which gateway the model
+     * lives on, and whether this machine can reach it (`false` = shown but
+     * greyed out, with `unavailableReason` saying why). */
+    sourceId?: string
+    sourceName?: string
+    available?: boolean
+    unavailableReason?: string
     /** This model's reasoning-effort levels, captured at probe time by
      * switching the throwaway probe session onto the model and reading its
      * `reasoning_effort` config option (category thought_level). Absent when
@@ -1512,6 +1519,8 @@ export type DshModelSummary = {
  */
 export type DshModelsResponse = {
     success: boolean
+    /** Present when this list came from the hub's model catalog. */
+    catalogRevision?: number
     availableModels?: DshModelSummary[]
     currentModelId?: string | null
     /** The live `reasoning_effort` config option of the session's CURRENT
@@ -1726,15 +1735,24 @@ export type ListPiModelsResponse = PiModelsResponse
 
 /** One row of the `claude` CLI's own model picker, as reported by its `initialize` control response. */
 export type ClaudeModelSummary = {
-    /** What `claude --model` accepts: an alias that follows the family (`opus`) or a full model id. */
+    /** What `claude --model` accepts: an alias that follows the family (`opus`) or a full model id. From the hub's model catalog: `src_xxxxxxxx:` followed by the model string. */
     value: string
     displayName?: string
+    /** Set when the hub's model catalog answered: which gateway the model
+     * lives on, and whether this machine can reach it (`false` = shown but
+     * greyed out, with `unavailableReason` saying why). */
+    sourceId?: string
+    sourceName?: string
+    available?: boolean
+    unavailableReason?: string
     /** Effort levels the model accepts: `[]` = no effort control, undefined = unknown. */
     effortLevels?: string[]
 }
 
 export type ClaudeModelsResponse = {
     success: boolean
+    /** Present when this list came from the hub's model catalog. */
+    catalogRevision?: number
     availableModels?: ClaudeModelSummary[]
     error?: string
 }

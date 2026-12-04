@@ -1,5 +1,4 @@
-import type { AgentFlavor } from '@hapi/protocol'
-import type { CopilotAgentMode } from '@hapi/protocol'
+import type { AgentFlavor, CopilotAgentMode, SessionLaunchPlan } from '@hapi/protocol'
 
 export interface SpawnSessionOptions {
     machineId?: string
@@ -29,6 +28,9 @@ export interface SpawnSessionOptions {
     forkSession?: boolean
     /** Claude: resume truncated to the entry with this uuid (v2.1.223+). */
     resumeSessionAt?: string
+    /** What the hub's model catalog says this session starts with (gateway,
+     * keys, models). Carries secrets: never log it. */
+    launch?: SessionLaunchPlan
     /** Runner-internal post-create containment revalidation. Never serialized. */
     validateDirectory?: (path: string) => Promise<boolean>
 }
