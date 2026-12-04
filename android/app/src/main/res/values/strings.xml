@@ -1396,4 +1396,119 @@
     <string name="passkey_enter_hub">Enter Hub address manually</string>
     <string name="passkey_hub_address_required">This passkey does not include its Hub address. Enter the address, then continue with the passkey.</string>
     <string name="passkey_error_wrong_hub">This passkey belongs to a different Hub. Choose a passkey for this Hub or check the address.</string>
+
+    <string name="local_import_cancel">Cancel</string>
+    <!-- claude history import (batch 45; web claudeImport.*). -->
+    <string name="claude_import_inline_title">Import Claude history</string>
+    <string name="claude_import_inline_description">Optional: choose an existing local Claude session to import and continue.</string>
+    <string name="claude_import_inline_clear">Clear</string>
+    <string name="claude_import_inline_choose">Choose history</string>
+    <string name="claude_import_dialog_title">Import Claude sessions</string>
+    <string name="claude_import_dialog_description">Select local Claude histories. One selection is continued now; multiple selections are imported in the background.</string>
+    <string name="claude_import_dialog_concurrent_warning">Multiple processes can open the same Claude session, but avoid writing from stale copies. Before continuing in HAPI, reload or close any other Claude process to avoid an unintended branch.</string>
+    <string name="claude_import_loading">Scanning Claude sessions…</string>
+    <string name="claude_import_empty">No importable Claude sessions found.</string>
+    <string name="claude_import_selected_count" tools:ignore="PluralsCandidate">%1$d selected</string>
+    <string name="claude_import_clear_all">Clear all</string>
+    <string name="claude_import_select_all">Select all</string>
+    <string name="claude_import_all_directories">All directories</string>
+    <string name="claude_import_search">Search title, prompt, path, or ID</string>
+    <string name="claude_import_imported">Imported</string>
+    <string name="claude_import_importing">Importing…</string>
+    <string name="claude_import_confirm">Import</string>
+    <string name="claude_import_success_title">Claude sessions imported</string>
+    <string name="claude_import_success_body" tools:ignore="PluralsCandidate">Imported %1$d Claude sessions.</string>
+    <string name="claude_import_failed_title">Claude import failed</string>
+    <string name="claude_import_failed_body">Failed to import Claude history.</string>
+    <string name="claude_import_failed_partial" tools:ignore="PluralsCandidate">%1$d sessions failed: %2$s</string>
+    <string name="claude_import_error_diverged">The local Claude transcript changed after the previous import. Review the session before continuing.</string>
+    <string name="claude_import_error_already_imported">This Claude session is already imported into HAPI and has no new messages to add.</string>
+    <string name="claude_import_error_active">Stop the active Hapi Claude session before importing newer native history.</string>
+
+    <!-- cursor history import (batch 45; web cursorImport.*). -->
+    <string name="cursor_import_inline_title">Import Cursor history</string>
+    <string name="cursor_import_inline_description">Optional: choose an existing local Cursor chat to verify and continue.</string>
+    <string name="cursor_import_inline_clear">Clear</string>
+    <string name="cursor_import_inline_choose">Choose history</string>
+    <string name="cursor_import_dialog_title">Import Cursor sessions</string>
+    <string name="cursor_import_dialog_description">Select local Cursor chats. One selection is continued now; multiple selections are imported in the background. Legacy chats are transplanted to ACP after verify.</string>
+    <string name="cursor_import_dialog_concurrent_warning">Close or reload other Cursor processes that have the same chat open before continuing in HAPI, so the ACP store does not diverge.</string>
+    <string name="cursor_import_loading">Scanning Cursor sessions…</string>
+    <string name="cursor_import_empty">No importable Cursor sessions found.</string>
+    <string name="cursor_import_selected_count" tools:ignore="PluralsCandidate">%1$d selected</string>
+    <string name="cursor_import_clear_all">Clear all</string>
+    <string name="cursor_import_select_all">Select all</string>
+    <string name="cursor_import_all_directories">All directories</string>
+    <string name="cursor_import_search">Search title, prompt, path, or ID</string>
+    <string name="cursor_import_imported">Imported</string>
+    <string name="cursor_import_importing">Importing…</string>
+    <string name="cursor_import_confirm">Import</string>
+    <string name="cursor_import_success_title">Cursor sessions imported</string>
+    <string name="cursor_import_success_body" tools:ignore="PluralsCandidate">Imported %1$d Cursor sessions.</string>
+    <string name="cursor_import_failed_title">Cursor import failed</string>
+    <string name="cursor_import_failed_body">Failed to import Cursor history.</string>
+    <string name="cursor_import_failed_partial" tools:ignore="PluralsCandidate">%1$d sessions failed: %2$s</string>
+    <string name="cursor_import_error_agent_binary_not_found">The Cursor agent binary was not found on that machine.</string>
+    <string name="cursor_import_error_already_imported">This Cursor session is already imported into HAPI.</string>
+    <string name="cursor_import_error_ambiguous_legacy_store">Multiple legacy Cursor stores matched this id; pick a workspace path and try again.</string>
+    <string name="cursor_import_error_corrupted_store">The Cursor store looks corrupted and was not imported.</string>
+    <string name="cursor_import_error_missing_on_disk_store">No Cursor store was found for this chat on the runner.</string>
+    <string name="cursor_import_error_target_already_exists">An ACP Cursor session already exists for this id on disk.</string>
+    <string name="cursor_import_error_verify_load_failed">Cursor ACP verify failed to load this chat. It was not imported.</string>
+    <string name="cursor_import_error_verify_timeout">Cursor ACP verify timed out before the chat could be imported.</string>
+
+    <!-- opencode history import (batch 45; web opencodeSync.*). -->
+    <string name="opencode_import_inline_title" tools:ignore="MissingTranslation">Import OpenCode history</string>
+    <string name="opencode_import_inline_description" tools:ignore="MissingTranslation">Optional: choose an existing local OpenCode session to import and continue.</string>
+    <string name="opencode_import_inline_clear" tools:ignore="MissingTranslation">Clear</string>
+    <string name="opencode_import_inline_choose" tools:ignore="MissingTranslation">Choose history</string>
+    <string name="opencode_import_dialog_title" tools:ignore="MissingTranslation">Import OpenCode sessions</string>
+    <string name="opencode_import_dialog_description" tools:ignore="MissingTranslation">Select local OpenCode histories. One selection is continued now; multiple selections are imported in the background.</string>
+    <string name="opencode_import_dialog_concurrent_warning" tools:ignore="MissingTranslation">Multiple processes can open the same OpenCode session, but avoid writing from stale copies. Before continuing in HAPI, reload or close any other OpenCode process to avoid an unintended branch.</string>
+    <string name="opencode_import_loading" tools:ignore="MissingTranslation">Scanning OpenCode sessions…</string>
+    <string name="opencode_import_empty" tools:ignore="MissingTranslation">No importable OpenCode sessions found.</string>
+    <string name="opencode_import_selected_count" tools:ignore="PluralsCandidate,MissingTranslation">%1$d selected</string>
+    <string name="opencode_import_clear_all" tools:ignore="MissingTranslation">Clear all</string>
+    <string name="opencode_import_select_all" tools:ignore="MissingTranslation">Select all</string>
+    <string name="opencode_import_all_directories" tools:ignore="MissingTranslation">All directories</string>
+    <string name="opencode_import_search" tools:ignore="MissingTranslation">Search title, prompt, path, or ID</string>
+    <string name="opencode_import_imported" tools:ignore="MissingTranslation">Imported</string>
+    <string name="opencode_import_importing" tools:ignore="MissingTranslation">Importing…</string>
+    <string name="opencode_import_confirm" tools:ignore="MissingTranslation">Import</string>
+    <string name="opencode_import_success_title" tools:ignore="MissingTranslation">OpenCode sessions imported</string>
+    <string name="opencode_import_success_body" tools:ignore="PluralsCandidate,MissingTranslation">Imported %1$d OpenCode sessions.</string>
+    <string name="opencode_import_failed_title" tools:ignore="MissingTranslation">OpenCode import failed</string>
+    <string name="opencode_import_failed_body" tools:ignore="MissingTranslation">Failed to import OpenCode history.</string>
+    <string name="opencode_import_failed_partial" tools:ignore="PluralsCandidate,MissingTranslation">%1$d sessions failed: %2$s</string>
+    <string name="opencode_import_error_diverged" tools:ignore="MissingTranslation">The local OpenCode branch changed after the previous import. Review the session before continuing.</string>
+    <string name="opencode_import_error_already_imported" tools:ignore="MissingTranslation">This OpenCode session is already imported into HAPI and has no new messages to add.</string>
+    <string name="opencode_import_error_active" tools:ignore="MissingTranslation">Stop the active Hapi OpenCode session before importing newer native history.</string>
+
+    <!-- dsh history import (batch 45; web dshSync.*). -->
+    <string name="dsh_import_inline_title">Import DSH history</string>
+    <string name="dsh_import_inline_description">Optional: pick an existing local DeepSeek Harness session (read straight from disk, no DSH launch) and continue the conversation with its history imported.</string>
+    <string name="dsh_import_inline_clear">Clear</string>
+    <string name="dsh_import_inline_choose">Choose history</string>
+    <string name="dsh_import_dialog_title">Import DSH sessions</string>
+    <string name="dsh_import_dialog_description">Pick local DSH history. One selection continues immediately; multiple selections bulk-import into the session list.</string>
+    <string name="dsh_import_loading">Scanning local DSH sessions…</string>
+    <string name="dsh_import_empty">No importable DSH session found.</string>
+    <string name="dsh_import_selected_count" tools:ignore="PluralsCandidate">%1$d selected</string>
+    <string name="dsh_import_clear_all">Clear all</string>
+    <string name="dsh_import_select_all">Select all</string>
+    <string name="dsh_import_all_directories">All directories</string>
+    <string name="dsh_import_search">Search titles, messages, paths or IDs</string>
+    <string name="dsh_import_imported">Imported</string>
+    <string name="dsh_import_importing">Importing…</string>
+    <string name="dsh_import_confirm">Import</string>
+    <string name="dsh_import_success_title">DSH sessions imported</string>
+    <string name="dsh_import_success_body" tools:ignore="PluralsCandidate">Imported %1$d DSH sessions.</string>
+    <string name="dsh_import_failed_title">DSH import failed</string>
+    <string name="dsh_import_failed_body">Failed to import DSH history.</string>
+    <string name="dsh_import_failed_partial" tools:ignore="PluralsCandidate">%1$d sessions failed to import: %2$s</string>
+    <string name="dsh_import_error_diverged">The DSH session changed after the previous import. Review the session before continuing.</string>
+    <string name="dsh_import_error_already_imported">This DSH session is already imported into HAPI with no new messages.</string>
+    <string name="dsh_import_error_active">Stop the running Hapi DSH session first, then import the new native history.</string>
+    <string name="dsh_import_error_too_large">This DSH session is too large to import in one go (%1$s).</string>
+    <string name="dsh_import_error_unreadable">The DSH session log could not be read (%1$s).</string>
 </resources>

@@ -53,6 +53,10 @@ import app.hapi.protocol.wire.DshModelsResponse
 import app.hapi.protocol.wire.HermesModelsResponse
 import app.hapi.protocol.wire.ZcodeModelsResponse
 import app.hapi.protocol.wire.PiImportSessionsRequest
+import app.hapi.protocol.wire.LocalImportFlavor
+import app.hapi.protocol.wire.LocalImportRequest
+import app.hapi.protocol.wire.LocalImportResponse
+import app.hapi.protocol.wire.LocalSessionsResponse
 import app.hapi.protocol.wire.PiImportSessionsResponse
 import app.hapi.protocol.wire.PiLocalSessionsResponse
 import app.hapi.protocol.wire.PasskeyListResponse
@@ -1018,6 +1022,36 @@ class HapiApi internal constructor(
      */
     suspend fun importPiSessions(payload: PiImportSessionsRequest): PiImportSessionsResponse =
         request("POST", url("api", "pi", "import-sessions").build(), payload.toJsonBody())
+
+    // ------------------------------------------- local history import, any flavor --
+
+    /**
+     * `GET /api/<flavor>/sessions?cwd=&machineId=` — local sessions for Claude, Cursor, OpenCode, or DSH
+     * (web `getClaudeSessions` / `getCursorSessions` / `getOpencodeSessions` / `getDshSessions`). Query params
+     * ride along only when non-blank after trimming, and the trimmed value is sent.
+     */
+    suspend fun getLocalSessions(
+        flavor: LocalImportFlavor,
+        cwd: String? = null,
+        machineId: String? = null,
+    ): LocalSessionsResponse {
+        val target = url("api", flavor.route, "sessions").apply {
+            cwd?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("cwd", it) }
+            machineId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("machineId", it) }
+        }
+        return request("GET", target.build())
+    }
+
+    /**
+     * `POST /api/<flavor>/import-sessions` — import local sessions into HAPI. Uses [LocalImportRequest.toJsonObject]
+     * so explicit `null` launch fields survive serialization (the hub checks key presence to clear stale config
+     * on re-import).
+     */
+    suspend fun importLocalSessions(
+        flavor: LocalImportFlavor,
+        payload: LocalImportRequest,
+    ): LocalImportResponse =
+        request("POST", url("api", flavor.route, "import-sessions").build(), jsonBody(payload.toJsonObject()))
 
 
     // --------------------------------------------------------- git & files --

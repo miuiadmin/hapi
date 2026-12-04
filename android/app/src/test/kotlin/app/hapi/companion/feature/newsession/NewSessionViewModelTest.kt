@@ -50,6 +50,13 @@ import app.hapi.protocol.wire.PiLocalSessionsResponse
 import app.hapi.protocol.wire.ReopenSessionResponse
 import app.hapi.protocol.wire.ResumeSessionResponse
 import app.hapi.protocol.wire.SpawnResponse
+import app.hapi.protocol.wire.LocalImportError
+import app.hapi.protocol.wire.LocalImportFlavor
+import app.hapi.protocol.wire.LocalImportRequest
+import app.hapi.protocol.wire.LocalImportResponse
+import app.hapi.protocol.wire.LocalImportResult
+import app.hapi.protocol.wire.LocalSessionItem
+import app.hapi.protocol.wire.LocalSessionsResponse
 import app.hapi.protocol.wire.PeerSpawnDefaults
 import app.hapi.protocol.wire.SpawnSessionRequest
 import app.hapi.protocol.wire.SyncEvent
@@ -68,11 +75,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -92,6 +103,11 @@ private class FakeGateway : NewSessionGateway {
     val piSessionsCalls = mutableListOf<Pair<String?, String?>>()
     val piImportCalls = mutableListOf<PiImportSessionsRequest>()
     val piReopenCalls = mutableListOf<String>()
+    val localListCalls = mutableListOf<Triple<LocalImportFlavor, String?, String?>>()
+    val localImportCalls = mutableListOf<Pair<LocalImportFlavor, LocalImportRequest>>()
+    var localSessionsResult: LocalSessionsResponse = LocalSessionsResponse(success = true, sessions = emptyList())
+    var localListWait: CompletableDeferred<Unit>? = null
+    var localImportResult: LocalImportResponse = LocalImportResponse(success = true)
 
     var entries: List<MachineDirectoryEntry> = emptyList()
     var existsAnswer: (String) -> Boolean? = { true }
@@ -309,6 +325,17 @@ private class FakeGateway : NewSessionGateway {
     override suspend fun reopenSession(sessionId: String): ReopenSessionResponse {
         piReopenCalls.add(sessionId)
         return piReopenResult
+    }
+
+    override suspend fun localSessions(flavor: LocalImportFlavor, cwd: String?, machineId: String?): LocalSessionsResponse {
+        localListCalls.add(Triple(flavor, cwd, machineId))
+        localListWait?.await()
+        return localSessionsResult
+    }
+
+    override suspend fun importLocalSessions(flavor: LocalImportFlavor, request: LocalImportRequest): LocalImportResponse {
+        localImportCalls.add(flavor to request)
+        return localImportResult
     }
 }
 
@@ -2639,6 +2666,325 @@ class NewSessionViewModelTest {
 
         assertEquals(listOf("h-9"), spawnedIds, "merge redirect rides the spawned one-shot")
         assertFalse(vm.codexImport.state.value.duplicateMergeConfirmOpen)
+    }
+
+    // ----------------------------- history import: Claude, Cursor, OpenCode, DSH --
+
+    private fun localSession(id: String, cwd: String? = "/repo/$id"): LocalSessionItem = LocalSessionItem(
+        id = id,
+        title = "Session $id",
+        lastUserMessage = "message $id",
+        cwd = cwd,
+        file = "/store/$id",
+        modifiedAt = 1_700_000_000_000,
+        messageCount = 2,
+    )
+
+    /** A gateway whose flavor list answers with [sessions] and whose import makes a Hapi session for each. */
+    private fun historyGateway(vararg sessions: LocalSessionItem) = FakeGateway().apply {
+        localSessionsResult = LocalSessionsResponse(success = true, sessions = sessions.toList(), machineId = "m1")
+        localImportResult = LocalImportResponse(
+            success = true,
+            machineId = "m1",
+            results = sessions.map { LocalImportResult(sessionId = it.id, hapiSessionId = "hapi-${it.id}", action = "created") },
+        )
+        piReopenResult = ReopenSessionResponse(sessionId = "hapi-reopened", resumed = true)
+    }
+
+    /**
+     * Opens the flavor's dialog, waits for the list (no row is toggled while it loads, as on the web), checks [id]
+     * and confirms: the one row is chosen on the strip, and the dialog closes.
+     */
+    private fun TestScope.chooseHistory(vm: NewSessionViewModel, id: String) {
+        vm.openLocalImportDialog()
+        advanceUntilIdle()
+        val controller = vm.localImports.getValue(LocalImportFlavor.of(vm.uiState.value.form.agent)!!)
+        controller.toggle(id)
+        controller.confirm()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `the strip is on the page for the four flavors, and opens the list dialog`() = runTest {
+        val gateway = historyGateway(localSession("a", cwd = "/data/work"), localSession("b", cwd = "/data/work"))
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        for ((agent, flavor) in listOf("claude" to LocalImportFlavor.Claude, "cursor" to LocalImportFlavor.Cursor, "opencode" to LocalImportFlavor.Opencode, "dsh" to LocalImportFlavor.Dsh)) {
+            vm.setAgent(agent)
+            vm.setDirectory("/data/work")
+            advanceUntilIdle()
+            val section = vm.uiState.value.localImport
+            assertNull(section.selectedTitle, "$agent: nothing chosen, the strip says its description")
+            assertNull(section.dialog)
+            assertEquals(LocalImportStrings::class.java, section.words!!::class.java)
+
+            vm.openLocalImportDialog()
+            advanceUntilIdle()
+            assertNotNull(vm.uiState.value.localImport.dialog, "$agent: the dialog is open")
+            assertEquals(Triple<LocalImportFlavor, String?, String?>(flavor, "/data/work", "m1"), gateway.localListCalls.last())
+            assertEquals("/data/work", vm.uiState.value.localImport.dialog!!.directory, "the filter is the form's directory: it has sessions")
+            vm.localImports.getValue(flavor).close()
+        }
+        assertEquals(4, gateway.localListCalls.size)
+    }
+
+    @Test
+    fun `choosing a history puts its title on the strip and its directory in the form`() = runTest {
+        val gateway = historyGateway(localSession("a", cwd = "/elsewhere/a"))
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "a")
+        advanceUntilIdle()
+        assertEquals("Session a", vm.uiState.value.localImport.selectedTitle)
+        assertEquals("/elsewhere/a", vm.uiState.value.form.directory)
+        assertNull(vm.uiState.value.localImport.dialog, "the dialog closed")
+        assertFalse(vm.uiState.value.formLocked)
+        assertTrue(vm.uiState.value.canCreate)
+
+        vm.clearLocalImportSelection()
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.localImport.selectedTitle)
+    }
+
+    @Test
+    fun `Create with a Claude history imports it with the form's choices and opens what it made`() = runTest {
+        val gateway = historyGateway(localSession("a"))
+        val prefs = FakePrefs()
+        val vmScope = newVmScope()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), prefs, scope = vmScope)
+        advanceUntilIdle()
+        val spawnedIds = mutableListOf<String>()
+        vmScope.launch { vm.spawned.collect(spawnedIds::add) }
+
+        vm.setDirectory("/data/work")
+        vm.setModel("sonnet")
+        vm.setEffort("high")
+        vm.setPermissionMode("plan")
+        chooseHistory(vm, "a")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.canCreate)
+
+        vm.create()
+        advanceUntilIdle()
+
+        assertTrue(gateway.spawnCalls.isEmpty(), "the import replaces the spawn")
+        val (flavor, request) = gateway.localImportCalls.single()
+        assertEquals(LocalImportFlavor.Claude, flavor)
+        val body = request.toJsonObject()
+        assertEquals(JsonPrimitive("a"), body["sessionIds"]!!.jsonArray.single())
+        assertEquals(JsonPrimitive("/repo/a"), body["cwd"], "the session's own cwd")
+        assertEquals(JsonPrimitive("m1"), body["machineId"], "the machine the list came from")
+        assertEquals(JsonPrimitive("sonnet"), body["model"])
+        assertEquals(JsonPrimitive("high"), body["effort"])
+        assertEquals(JsonPrimitive("plan"), body["permissionMode"])
+        assertFalse("modelReasoningEffort" in body, "Claude names no reasoning effort")
+        assertEquals(listOf("hapi-a"), gateway.piReopenCalls)
+        assertEquals(listOf("hapi-reopened"), spawnedIds)
+        assertEquals("m1", prefs.stored.lastMachineId)
+        assertTrue(prefs.draftCleared)
+    }
+
+    @Test
+    fun `Create with a Claude history on its defaults clears the launch config with explicit nulls`() = runTest {
+        // A hub with the stock permission default (Yolo) and no model of its own.
+        val gateway = historyGateway(localSession("a")).apply { hubSpawn = PeerSpawnDefaults(agent = "claude", permissionMode = "yolo") }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "a")
+        advanceUntilIdle()
+        vm.create()
+        advanceUntilIdle()
+        val body = gateway.localImportCalls.single().second.toJsonObject()
+        assertEquals(JsonNull, body["model"], "`model: resolvedModel ?? null` — present, to clear a stale one")
+        assertEquals(JsonNull, body["effort"])
+        assertEquals(JsonPrimitive("bypassPermissions"), body["permissionMode"], "the hub's stock default for Claude")
+    }
+
+    @Test
+    fun `Create with a DSH history sends its model and permission mode, and a reasoning effort only when one was picked`() = runTest {
+        val gateway = historyGateway(localSession("d1")).apply { hubSpawn = PeerSpawnDefaults(agent = "claude", permissionMode = "yolo") }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setAgent("dsh")
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "d1")
+        advanceUntilIdle()
+        vm.create()
+        advanceUntilIdle()
+        val body = gateway.localImportCalls.single().second.toJsonObject()
+        assertEquals(LocalImportFlavor.Dsh, gateway.localImportCalls.single().first)
+        assertEquals(JsonNull, body["model"])
+        assertEquals(JsonPrimitive("yolo"), body["permissionMode"], "the hub's stock default, DSH's own")
+        assertFalse("modelReasoningEffort" in body, "an unset level is not named")
+        assertEquals(listOf("hapi-reopened"), gateway.piReopenCalls.map { "hapi-reopened" })
+    }
+
+    @Test
+    fun `Create with an OpenCode history always names its reasoning effort`() = runTest {
+        val gateway = historyGateway(localSession("o1")).apply { hubSpawn = PeerSpawnDefaults(agent = "claude", permissionMode = "yolo") }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setAgent("opencode")
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "o1")
+        advanceUntilIdle()
+        vm.create()
+        advanceUntilIdle()
+        val (flavor, request) = gateway.localImportCalls.single()
+        assertEquals(LocalImportFlavor.Opencode, flavor)
+        val body = request.toJsonObject()
+        assertEquals(JsonNull, body["model"])
+        assertEquals(JsonNull, body["modelReasoningEffort"], "`modelReasoningEffort: resolved ?? null` — present")
+        assertEquals(JsonPrimitive("yolo"), body["permissionMode"])
+    }
+
+    @Test
+    fun `Create with a Cursor history sends the session, its cwd and the machine only`() = runTest {
+        val gateway = historyGateway(localSession("c1"))
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setAgent("cursor")
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "c1")
+        advanceUntilIdle()
+        vm.create()
+        advanceUntilIdle()
+        val (flavor, request) = gateway.localImportCalls.single()
+        assertEquals(LocalImportFlavor.Cursor, flavor)
+        val body = request.toJsonObject().keys.toList()
+        assertEquals(listOf("sessionIds", "cwd", "machineId"), body)
+    }
+
+    @Test
+    fun `a history that failed to import is said as the form's error, and nothing is spawned`() = runTest {
+        val gateway = historyGateway(localSession("a")).apply {
+            localImportResult = LocalImportResponse(
+                success = false,
+                results = listOf(LocalImportResult(sessionId = "a", hapiSessionId = null, error = LocalImportError(code = "already_in_hapi", message = "dup"))),
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "a")
+        advanceUntilIdle()
+        vm.create()
+        advanceUntilIdle()
+        assertEquals("This Claude session is already imported into HAPI and has no new messages to add.", vm.uiState.value.spawnError)
+        assertTrue(gateway.spawnCalls.isEmpty())
+        assertTrue(gateway.piReopenCalls.isEmpty())
+        assertFalse(vm.uiState.value.localImport.busy)
+        assertTrue(vm.uiState.value.canCreate, "the form is unlocked again")
+    }
+
+    @Test
+    fun `the form is locked and Create waits while the list is read`() = runTest {
+        val gateway = historyGateway(localSession("a")).apply { localListWait = CompletableDeferred() }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setDirectory("/data/work")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.canCreate)
+        vm.openLocalImportDialog()
+        // The lock is the controller's at once; the page reads it through the combined state, once that has run.
+        assertTrue(vm.localImports.getValue(LocalImportFlavor.Claude).state.value.loading, "said at once")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.formLocked)
+        assertFalse(vm.uiState.value.canCreate)
+        gateway.localListWait!!.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.formLocked)
+    }
+
+    @Test
+    fun `a machine change or an agent switch clears the chosen history`() = runTest {
+        val gateway = historyGateway(localSession("a"))
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"), machine("m2"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "a")
+        advanceUntilIdle()
+        assertEquals("Session a", vm.uiState.value.localImport.selectedTitle)
+
+        vm.setAgent("codex")
+        advanceUntilIdle()
+        assertNull(vm.localImports.getValue(LocalImportFlavor.Claude).state.value.selectedSessionId)
+
+        vm.setAgent("claude")
+        vm.setDirectory("/data/work")
+        chooseHistory(vm, "a")
+        advanceUntilIdle()
+        assertNotNull(vm.localImports.getValue(LocalImportFlavor.Claude).state.value.selectedSessionId)
+        vm.setMachine("m2")
+        advanceUntilIdle()
+        assertNull(vm.localImports.getValue(LocalImportFlavor.Claude).state.value.selectedSessionId, "the listing machine is gone, and so is what it listed")
+        assertNull(vm.localImports.getValue(LocalImportFlavor.Claude).state.value.machineId)
+    }
+
+    @Test
+    fun `what a bulk import came to is said in the notices`() = runTest {
+        val gateway = historyGateway(localSession("a"), localSession("b")).apply {
+            localImportResult = LocalImportResponse(
+                success = false,
+                results = listOf(
+                    LocalImportResult(sessionId = "a", hapiSessionId = "hapi-a", action = "created"),
+                    LocalImportResult(sessionId = "b", hapiSessionId = null, error = LocalImportError(code = "session_active", message = "busy")),
+                ),
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        val notices = mutableListOf<LocalImportNotice>()
+        backgroundScope.launch { vm.importNotices.collect { notices.add(it) } }
+        vm.setDirectory("/data/work")
+        vm.openLocalImportDialog()
+        advanceUntilIdle()
+        vm.localImports.getValue(LocalImportFlavor.Claude).selectAll()
+        vm.localImports.getValue(LocalImportFlavor.Claude).confirm()
+        advanceUntilIdle()
+        assertEquals(
+            listOf(
+                LocalImportNotice("Claude sessions imported", "Imported 1 Claude sessions."),
+                LocalImportNotice("Claude import failed", "1 sessions failed: Stop the active Hapi Claude session before importing newer native history."),
+            ),
+            notices,
+        )
+    }
+
+    @Test
+    fun `the history import request of each flavor`() {
+        val session = LocalSessionItem(id = "x", title = "t", cwd = "/repo/x", file = "f", modifiedAt = 1)
+        val form = NewSessionForm(machineId = "m1", directory = "/form", agent = "claude", model = "sonnet", effort = "high", modelReasoningEffort = "max", permissionMode = "plan")
+        val claude = NewSessionLogic.buildLocalImportRequest(LocalImportFlavor.Claude, form, session, formMachineId = "m1", importMachineId = null)
+        assertEquals("m1", claude.machineId, "the form's machine when the list named none")
+        assertEquals("/repo/x", claude.cwd)
+        assertTrue(claude.includeModel); assertEquals("sonnet", claude.model)
+        assertTrue(claude.includeEffort); assertEquals("high", claude.effort)
+        assertFalse(claude.includeModelReasoningEffort)
+        assertTrue(claude.includePermissionMode); assertEquals("plan", claude.permissionMode)
+
+        // A session without a cwd falls back to the form's; a mode outside the flavor's catalog to its default.
+        val bare = NewSessionLogic.buildLocalImportRequest(LocalImportFlavor.Claude, form.copy(directory = "  /form/  "), session.copy(cwd = null), "m1", importMachineId = "m-echo")
+        assertEquals("/form/", bare.cwd)
+        assertEquals("m-echo", bare.machineId, "the machine the list came from")
+        val outside = NewSessionLogic.buildLocalImportRequest(LocalImportFlavor.Claude, form.copy(permissionMode = "safe-yolo"), session, "m1", null)
+        assertEquals("default", outside.permissionMode)
+
+        val dsh = NewSessionLogic.buildLocalImportRequest(LocalImportFlavor.Dsh, form.copy(agent = "dsh", permissionMode = "yolo"), session, "m1", null)
+        assertTrue(dsh.includeModel); assertEquals("sonnet", dsh.model)
+        assertFalse(dsh.includeEffort)
+        assertTrue(dsh.includeModelReasoningEffort, "DSH: named when one was picked"); assertEquals("max", dsh.modelReasoningEffort)
+        assertFalse(NewSessionLogic.buildLocalImportRequest(LocalImportFlavor.Dsh, form.copy(modelReasoningEffort = "default"), session, "m1", null).includeModelReasoningEffort)
+
+        val opencode = NewSessionLogic.buildLocalImportRequest(LocalImportFlavor.Opencode, form.copy(modelReasoningEffort = "default", permissionMode = "plan"), session, "m1", null)
+        assertTrue(opencode.includeModelReasoningEffort, "OpenCode: always named"); assertNull(opencode.modelReasoningEffort)
+        assertEquals("plan", opencode.permissionMode)
+
+        val cursor = NewSessionLogic.buildLocalImportRequest(LocalImportFlavor.Cursor, form, session, "m1", null)
+        assertFalse(cursor.includeModel); assertFalse(cursor.includeEffort); assertFalse(cursor.includeModelReasoningEffort); assertFalse(cursor.includePermissionMode)
+        assertEquals(listOf("sessionIds", "cwd", "machineId"), cursor.toJsonObject().keys.toList())
     }
 
     // ------------------------------------------------------ pi import (C) --

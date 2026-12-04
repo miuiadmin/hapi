@@ -84,14 +84,23 @@ fun HapiAlertDialog(
     showCloseButton: Boolean = true,
     /** The whole last row, for a dialog whose buttons are not simply at its end (the rename dialog's). */
     footer: (@Composable RowScope.() -> Unit)? = null,
+    /**
+     * A header the web starts at the left (`DialogHeader className="text-left"`: the history-import
+     * dialog's): the title and the description begin at the dialog's padding, the 48px before the close
+     * button (`pr-12`) kept clear as ever — on a phone too, where the web's other headers are centred.
+     */
+    headerAlignStart: Boolean = false,
 ) {
     val tokens = MaterialTheme.hapiTokens
     val hint = MaterialTheme.hapi.hint
-    // `text-base font-semibold leading-none tracking-tight`, centered.
+    val titleLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
+    // `text-base font-semibold leading-none tracking-tight`, centered — or at the start (see [headerAlignStart]), where
+    // the line is the web's own 16px one: that header (`LocalSessionImportDialog`) has no minimum under its title.
     val titleStyle = MaterialTheme.typography.bodyLarge.copy(
         fontWeight = FontWeight.SemiBold,
         letterSpacing = (-0.4).sp,
-        textAlign = TextAlign.Center,
+        textAlign = if (headerAlignStart) TextAlign.Start else TextAlign.Center,
+        lineHeight = if (headerAlignStart) 16.sp else titleLineHeight,
     )
     val bodyStyle = MaterialTheme.typography.bodyMedium
     Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -121,7 +130,13 @@ fun HapiAlertDialog(
                     }
                     if (title != null) {
                         // `min-h-6 px-10 text-center`: the title keeps clear of the close button.
-                        Box(Modifier.fillMaxWidth().heightIn(min = 24.dp).padding(horizontal = 40.dp), contentAlignment = Alignment.TopCenter) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .then(if (headerAlignStart) Modifier else Modifier.heightIn(min = 24.dp))
+                                .then(if (headerAlignStart) Modifier.padding(end = 48.dp) else Modifier.padding(horizontal = 40.dp)),
+                            contentAlignment = if (headerAlignStart) Alignment.TopStart else Alignment.TopCenter,
+                        ) {
                             CompositionLocalProvider(LocalTextStyle provides titleStyle, LocalContentColor provides tokens.fg) { title() }
                         }
                     }

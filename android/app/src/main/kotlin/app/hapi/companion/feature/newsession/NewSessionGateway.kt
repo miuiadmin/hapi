@@ -22,6 +22,10 @@ import app.hapi.protocol.wire.MachinePathsExistsResponse
 import app.hapi.protocol.wire.OpencodeModelsResponse
 import app.hapi.protocol.wire.OpencodeModelVariantsResponse
 import app.hapi.protocol.wire.PiModelsResponse
+import app.hapi.protocol.wire.LocalImportFlavor
+import app.hapi.protocol.wire.LocalImportRequest
+import app.hapi.protocol.wire.LocalImportResponse
+import app.hapi.protocol.wire.LocalSessionsResponse
 import app.hapi.protocol.wire.PiImportSessionsRequest
 import app.hapi.protocol.wire.PiImportSessionsResponse
 import app.hapi.protocol.wire.PiLocalSessionsResponse
@@ -34,7 +38,7 @@ import app.hapi.protocol.wire.SpawnSessionRequest
  * The machine endpoints the create form talks to, as a seam so JVM tests
  * drive [NewSessionViewModel] with fakes (the concrete [HapiApi] is final).
  */
-interface NewSessionGateway {
+interface NewSessionGateway : LocalImportGateway {
     /** `POST /api/machines/:id/spawn` — check `type`, not HTTP status. */
     suspend fun spawn(machineId: String, request: SpawnSessionRequest): SpawnResponse
 
@@ -166,7 +170,24 @@ interface NewSessionGateway {
      * reopens the imported session as-is (web `api.reopenSession`); the
      * returned id may differ from [sessionId] (superseding spawn).
      */
+    override suspend fun reopenSession(sessionId: String): ReopenSessionResponse
+}
+
+/** What a history import needs of the hub: the list, the import, and the reopen of what it made. */
+interface LocalImportGateway {
     suspend fun reopenSession(sessionId: String): ReopenSessionResponse
+
+    /**
+     * `GET /api/<flavor>/sessions` — the local history of Claude, Cursor, OpenCode or DSH on the machine (web
+     * `getLocalSessions`). A soft failure is HTTP 200 `success:false` with the reason in `error`; the policy
+     * is [LocalImportController]'s.
+     */
+    suspend fun localSessions(flavor: LocalImportFlavor, cwd: String?, machineId: String?): LocalSessionsResponse =
+        LocalSessionsResponse(success = false, error = "Unsupported")
+
+    /** `POST /api/<flavor>/import-sessions` — failures are a top-level `success:false` or per-item `results[i].error`. */
+    suspend fun importLocalSessions(flavor: LocalImportFlavor, request: LocalImportRequest): LocalImportResponse =
+        LocalImportResponse(success = false, error = "Unsupported")
 }
 
 /** Production adapter over the hub's [HapiApi]. */
@@ -255,4 +276,10 @@ class ApiNewSessionGateway(private val api: HapiApi) : NewSessionGateway {
 
     override suspend fun reopenSession(sessionId: String): ReopenSessionResponse =
         api.reopenSession(sessionId)
+
+    override suspend fun localSessions(flavor: LocalImportFlavor, cwd: String?, machineId: String?): LocalSessionsResponse =
+        api.getLocalSessions(flavor, cwd, machineId)
+
+    override suspend fun importLocalSessions(flavor: LocalImportFlavor, request: LocalImportRequest): LocalImportResponse =
+        api.importLocalSessions(flavor, request)
 }

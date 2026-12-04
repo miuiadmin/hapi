@@ -44,6 +44,12 @@ internal fun ImportStrip(
     onClear: () -> Unit,
     modifier: Modifier = Modifier,
     error: String? = null,
+    /**
+     * Whether Choose history can be pressed while a scan runs. The web's generic strip shows the scanning word
+     * on a button that is pressed no more (`LocalSessionImportActions`: `disabled={props.isDisabled ||
+     * props.isLoading}`); the codex and pi ones leave it pressed. Null keeps the strip's own rule.
+     */
+    chooseEnabled: Boolean? = null,
     extra: (@Composable () -> Unit)? = null,
 ) {
     val tokens = MaterialTheme.hapiTokens
@@ -77,7 +83,7 @@ internal fun ImportStrip(
                             .padding(vertical = 2.dp),
                     )
                 }
-                SubtleButton(label = chooseLabel, onClick = onChoose, enabled = enabled, modifier = Modifier.testTag("new-session-choose-history"))
+                SubtleButton(label = chooseLabel, onClick = onChoose, enabled = chooseEnabled ?: enabled, modifier = Modifier.testTag("new-session-choose-history"))
             }
         }
         error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = HapiPalette.red600) }

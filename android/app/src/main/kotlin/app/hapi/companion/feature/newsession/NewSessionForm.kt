@@ -4,6 +4,9 @@ import app.hapi.protocol.catalog.AgentFlavor
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.protocol.wire.CodexModelSummary
+import app.hapi.protocol.wire.LocalImportFlavor
+import app.hapi.protocol.wire.LocalImportRequest
+import app.hapi.protocol.wire.LocalSessionItem
 import app.hapi.protocol.wire.PeerSpawnDefaults
 import app.hapi.protocol.wire.SpawnSessionRequest
 import kotlinx.serialization.Serializable
@@ -284,6 +287,43 @@ object NewSessionLogic {
             },
             copilotAgentMode = if (agent == "copilot") form.copilotAgentMode else null,
             startingMode = null,
+        )
+    }
+
+    // ------------------------------------------------- history import --
+
+    /**
+     * What Create sends to import the session chosen on the strip of Claude, Cursor, OpenCode or DSH (web
+     * `handleCreate`, the flavor's branch): the session, its own cwd (the form's only when it has none), and the
+     * machine the list came from (the form's as the fallback) — with the form's launch choices, because the
+     * reopen that follows launches with what the import persisted. Claude: its model (null clears one), its
+     * effort (null likewise) and its permission mode. DSH: its model, its permission mode, and a reasoning
+     * effort only when one was picked. OpenCode: its model, its reasoning effort (null when Default) and its
+     * permission mode. Cursor: nothing of these — its import verifies the chat and takes no launch config.
+     */
+    fun buildLocalImportRequest(
+        flavor: LocalImportFlavor,
+        form: NewSessionForm,
+        selected: LocalSessionItem,
+        formMachineId: String,
+        importMachineId: String?,
+    ): LocalImportRequest {
+        val model = form.model.trim().takeIf { it.isNotEmpty() && it != "auto" }
+        val reasoningEffort = form.modelReasoningEffort.takeIf { it != "default" }
+        val agent = flavor.route
+        return LocalImportRequest(
+            sessionIds = listOf(selected.id),
+            cwd = selected.cwd ?: form.trimmedDirectory.ifEmpty { null },
+            machineId = importMachineId ?: formMachineId,
+            includeModel = flavor != LocalImportFlavor.Cursor,
+            model = model,
+            includeEffort = flavor == LocalImportFlavor.Claude,
+            effort = form.effort.takeIf { it != "auto" },
+            includeModelReasoningEffort = flavor == LocalImportFlavor.Opencode || (flavor == LocalImportFlavor.Dsh && reasoningEffort != null),
+            modelReasoningEffort = reasoningEffort,
+            includePermissionMode = flavor != LocalImportFlavor.Cursor,
+            // Only a mode of the flavor's own catalog goes out: the hub refuses any other.
+            permissionMode = form.permissionMode.takeIf { permissionModeAllowed(it, agent) } ?: defaultPermissionMode(agent),
         )
     }
 

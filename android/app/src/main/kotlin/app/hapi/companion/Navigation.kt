@@ -65,6 +65,9 @@ import app.hapi.companion.feature.newsession.ApiNewSessionGateway
 import app.hapi.companion.feature.newsession.NewSessionPrefs
 import app.hapi.companion.feature.newsession.NewSessionScreen
 import app.hapi.companion.feature.newsession.NewSessionStrings
+import app.hapi.companion.feature.newsession.LocalImportStrings
+import app.hapi.companion.feature.newsession.localImportStrings
+import app.hapi.protocol.wire.LocalImportFlavor
 import app.hapi.companion.feature.newsession.NewSessionViewModel
 import app.hapi.companion.feature.pairing.ManualEntryScreen
 import app.hapi.companion.feature.pairing.PairingScreen
@@ -743,6 +746,7 @@ fun HapiNavigation() {
                     NewSessionViewModelHolder(
                         hubGraph, graph.newSessionPrefs, machineId,
                         newSessionStrings(formContext),
+                        importStrings = { flavor -> localImportStrings(formContext, flavor) },
                     )
                 },
             )
@@ -1208,6 +1212,7 @@ private class NewSessionViewModelHolder(
     prefs: NewSessionPrefs,
     initialMachineId: String?,
     strings: NewSessionStrings,
+    importStrings: (LocalImportFlavor) -> LocalImportStrings,
 ) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1218,6 +1223,9 @@ private class NewSessionViewModelHolder(
         scope = scope,
         initialMachineId = initialMachineId,
         strings = strings,
+        importStrings = importStrings,
+        // Web `refetchSessions` after a history import brought something in.
+        refreshSessions = { hubGraph.sessionStore.refresh() },
     )
 
     override fun onCleared() {

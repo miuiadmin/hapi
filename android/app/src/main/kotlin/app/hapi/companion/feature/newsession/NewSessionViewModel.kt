@@ -3,6 +3,7 @@ package app.hapi.companion.feature.newsession
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPrefs
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserController
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
+import app.hapi.companion.feature.newsession.NewSessionLogic.buildLocalImportRequest
 import app.hapi.companion.feature.newsession.NewSessionLogic.buildSpawnRequest
 import app.hapi.companion.feature.newsession.NewSessionLogic.defaultPermissionMode
 import app.hapi.companion.feature.newsession.NewSessionLogic.hubModelFor
@@ -40,6 +41,7 @@ import app.hapi.protocol.wire.GrokModelSummary
 import app.hapi.protocol.wire.GrokModelsResponse
 import app.hapi.protocol.wire.KimiModelSummary
 import app.hapi.protocol.wire.KimiModelsResponse
+import app.hapi.protocol.wire.LocalImportFlavor
 import app.hapi.protocol.wire.Machine
 import app.hapi.protocol.wire.MachineDirectoryEntry
 import app.hapi.protocol.wire.OpencodeModelSummary
@@ -278,6 +280,8 @@ data class NewSessionUiState(
     val codexImport: CodexImportSectionUi = CodexImportSectionUi(),
     /** Pi-history inline section; renders only for agent pi. */
     val piImport: PiImportSectionUi = PiImportSectionUi(),
+    /** The history-import strip of Claude, Cursor, OpenCode or DSH; renders only for those agents. */
+    val localImport: LocalImportSectionUi = LocalImportSectionUi(),
     /**
      * Web `showPiLaunchConfig` (`agent !== 'pi' || !selectedPiImportSession`):
      * launch-only model/effort controls hide while a Pi history is selected —
@@ -286,7 +290,7 @@ data class NewSessionUiState(
      * this flag only anticipates them (it is exposed for parity + tests).
      */
     val showPiLaunchConfig: Boolean = true,
-    /** Web `isFormDisabled`: spawning or any codex/pi-import activity locks the form. */
+    /** Web `isFormDisabled`: spawning, or any codex, pi or other history-import activity, locks the form. */
     val formLocked: Boolean = false,
     /**
      * Web `hubDefaultsPending`: Create waits until the hub's spawn defaults have been read once (or the hub has
@@ -347,6 +351,17 @@ class NewSessionViewModel(
     private val codexImportStore: CodexImportedSessionsStore = MemoryCodexImportedSessionsStore(),
     private val codexStrings: CodexImportStrings = CodexImportStrings(),
     private val piStrings: PiImportStrings = PiImportStrings(),
+    /** The words of each flavor's history import (web `claudeImport.*`, `cursorImport.*`, `opencodeSync.*`, `dshSync.*`). */
+    importStrings: (LocalImportFlavor) -> LocalImportStrings = { flavor ->
+        when (flavor) {
+            LocalImportFlavor.Claude -> LocalImportStrings.claude()
+            LocalImportFlavor.Cursor -> LocalImportStrings.cursor()
+            LocalImportFlavor.Opencode -> LocalImportStrings.opencode()
+            LocalImportFlavor.Dsh -> LocalImportStrings.dsh()
+        }
+    },
+    /** The session list is asked for again after a history import brought something in (web `refetchSessions`). */
+    private val refreshSessions: suspend () -> Unit = {},
 ) {
     private val form = MutableStateFlow(NewSessionForm())
     private val prefsData = MutableStateFlow(NewSessionPrefsData())
@@ -473,6 +488,39 @@ class NewSessionViewModel(
         strings = piStrings,
         applyDirectory = ::setDirectory,
     )
+
+    /** What the history imports came to (web `addToast` of `*.success.*` / `*.failed.*`); the screen shows them. */
+    private val _importNotices = MutableSharedFlow<LocalImportNotice>(extraBufferCapacity = 8)
+    val importNotices: SharedFlow<LocalImportNotice> = _importNotices.asSharedFlow()
+
+    /**
+     * The history import of Claude, Cursor, OpenCode and DSH — one controller each, as the web has one
+     * `useLocalSessionImport` each ([LocalImportController]).
+     */
+    val localImports: Map<LocalImportFlavor, LocalImportController> = LocalImportFlavor.entries.associateWith { flavor ->
+        LocalImportController(
+            scope = scope,
+            flavor = flavor,
+            gateway = gateway,
+            strings = importStrings(flavor),
+            applyDirectory = ::setDirectory,
+            refreshSessions = refreshSessions,
+            say = { _importNotices.tryEmit(it) },
+        )
+    }
+    private val localImportStates: StateFlow<Map<LocalImportFlavor, LocalImportUiState>> = combine(
+        localImports.getValue(LocalImportFlavor.Claude).state,
+        localImports.getValue(LocalImportFlavor.Cursor).state,
+        localImports.getValue(LocalImportFlavor.Opencode).state,
+        localImports.getValue(LocalImportFlavor.Dsh).state,
+    ) { claude, cursor, opencode, dsh ->
+        mapOf(
+            LocalImportFlavor.Claude to claude,
+            LocalImportFlavor.Cursor to cursor,
+            LocalImportFlavor.Opencode to opencode,
+            LocalImportFlavor.Dsh to dsh,
+        )
+    }.stateIn(scope = scope, started = SharingStarted.Eagerly, initialValue = emptyMap())
 
     private var directoryJob: Job? = null
     private var codexJob: Job? = null
@@ -662,11 +710,11 @@ class NewSessionViewModel(
             confirmCreateDirectory,
             machinesRefreshSettled,
             // Pair wrap: the outer combine stays within the 5-flow overload.
-            combine(codexImport.state, piImport.state) { codexImportState, piImportState ->
-                codexImportState to piImportState
+            combine(codexImport.state, piImport.state, localImportStates) { codexImportState, piImportState, local ->
+                ImportStates(codexImportState, piImportState, local)
             },
         ) { spawning, error, confirmed, settled, imports ->
-            SpawnFlags(spawning, error, confirmed, settled, imports.first, imports.second)
+            SpawnFlags(spawning, error, confirmed, settled, imports.codex, imports.pi, imports.local)
         },
     ) { currentForm, machines, catalogs, directoryData, flags ->
         buildUiState(currentForm, machines, catalogs, directoryData, flags)
@@ -685,8 +733,15 @@ class NewSessionViewModel(
                 machinesSettled = false,
                 codexImport = codexImport.state.value,
                 piImport = piImport.state.value,
+                localImports = localImports.mapValues { it.value.state.value },
             ),
         ),
+    )
+
+    private data class ImportStates(
+        val codex: CodexImportUiState,
+        val pi: PiImportUiState,
+        val local: Map<LocalImportFlavor, LocalImportUiState>,
     )
 
     private data class SpawnFlags(
@@ -696,6 +751,8 @@ class NewSessionViewModel(
         val machinesSettled: Boolean,
         val codexImport: CodexImportUiState,
         val piImport: PiImportUiState,
+        /** By flavor; empty until the controllers' first states are combined. */
+        val localImports: Map<LocalImportFlavor, LocalImportUiState> = emptyMap(),
     )
 
     private data class CatalogState(
@@ -795,6 +852,8 @@ class NewSessionViewModel(
         // from pi (declared divergence — web only bumps its generation).
         if (agent != "codex") codexImport.resetForAgentChange()
         if (agent != "pi") piImport.resetForAgentChange()
+        // Web: the chosen history of every other flavor is cleared on an agent switch.
+        for ((flavor, controller) in localImports) if (flavor.route != agent) controller.resetForAgentChange()
         refreshCodexModelsIfNeeded()
         refreshFlavorCatalogs()
     }
@@ -986,6 +1045,19 @@ class NewSessionViewModel(
         piImport.clearInlineSelection()
     }
 
+    /** The strip's Choose-history of Claude, Cursor, OpenCode or DSH (web `onChooseHistory`): open the dialog and ask for the list. */
+    fun openLocalImportDialog() {
+        val current = form.value
+        val machineId = current.machineId ?: return
+        val controller = LocalImportFlavor.of(current.agent)?.let(localImports::get) ?: return
+        controller.openDialog(current.trimmedDirectory, machineId)
+    }
+
+    /** That strip's Clear (web `onClear`). */
+    fun clearLocalImportSelection() {
+        LocalImportFlavor.of(form.value.agent)?.let(localImports::get)?.clearInlineSelection()
+    }
+
     /**
      * Spawn. Directory existence is re-checked server-side first (web
      * `handleCreate`): a missing worktree base is an error; a missing simple
@@ -1108,6 +1180,25 @@ class NewSessionViewModel(
                             }
                             is PiImportAtCreateResult.Failed ->
                                 spawnError.value = result.rawError
+                        }
+                        return@launch
+                    }
+                }
+
+                // The history import of Claude, Cursor, OpenCode or DSH (web `handleCreate`, the flavor's branch): the
+                // session chosen on the strip is imported with the form's launch choices, and the Hapi session it made is
+                // reopened — in the place of a spawn.
+                LocalImportFlavor.of(current.agent)?.let { flavor ->
+                    val controller = localImports.getValue(flavor)
+                    val selected = controller.state.value.selectedSession
+                    if (selected != null) {
+                        val importRequest = buildLocalImportRequest(flavor, current, selected, machineId, controller.state.value.machineId)
+                        when (val result = controller.importAtCreate(importRequest)) {
+                            is LocalImportAtCreateResult.Imported -> {
+                                persistOnSuccess(machineId, directory, current)
+                                _spawned.tryEmit(result.sessionId)
+                            }
+                            is LocalImportAtCreateResult.Failed -> spawnError.value = result.message
                         }
                         return@launch
                     }
@@ -1260,6 +1351,7 @@ class NewSessionViewModel(
         // `handleMachineChange` codex + pi blocks).
         codexImport.resetForContextChange()
         piImport.resetForContextChange()
+        for (controller in localImports.values) controller.resetForContextChange()
         pathExistence.value = emptyMap()
         outsideWorkspaceRoots.value = emptySet()
         directoryLookupError.value = null
@@ -2385,7 +2477,12 @@ class NewSessionViewModel(
         val piImportBusy = piImportState.loading ||
             piImportState.importing ||
             piImportState.importingAtCreate
-        val formLocked = flags.isSpawning || codexImportBusy || piImportBusy
+        // The four other history imports (web `isFormDisabled`: their importing flags — the scan's loading counts
+        // too here, as it does for the codex and pi ones).
+        val flavor = LocalImportFlavor.of(agent)
+        val localImportState = flags.localImports[flavor]
+        val localImportBusy = localImportState?.busy == true
+        val formLocked = flags.isSpawning || codexImportBusy || piImportBusy || localImportBusy
         val codexSection = CodexImportSectionUi(
             selectedTitle = codexImportState.selectedSession?.title,
             loading = codexImportState.loading,
@@ -2403,6 +2500,18 @@ class NewSessionViewModel(
         // while a pi history is selected — the import reopens the native
         // session as-is and they would silently not apply.
         val showPiLaunchConfig = agent != "pi" || piImportState.selectedSession == null
+        val localSection = if (flavor != null && localImportState != null) {
+            LocalImportSectionUi(
+                selectedTitle = localImportState.selectedSession?.title,
+                loading = localImportState.loading,
+                error = localImportState.error,
+                busy = localImportBusy,
+                dialog = if (localImportState.open) localImportState else null,
+                words = localImports.getValue(flavor).words,
+            )
+        } else {
+            LocalImportSectionUi()
+        }
 
         return NewSessionUiState(
             form = currentForm,
@@ -2450,6 +2559,7 @@ class NewSessionViewModel(
                 !flags.isSpawning &&
                 !codexImportBusy &&
                 !piImportBusy &&
+                !localImportBusy &&
                 !missingWorktreeDirectory &&
                 !directoryOutsideRoots &&
                 availability is AgentAvailabilityUi.Loaded &&
@@ -2463,6 +2573,7 @@ class NewSessionViewModel(
             cursor = cursorUi,
             codexImport = codexSection,
             piImport = piSection,
+            localImport = localSection,
             showPiLaunchConfig = showPiLaunchConfig,
             formLocked = formLocked,
             hubDefaultsPending = catalogs.hubDefaultsPending,

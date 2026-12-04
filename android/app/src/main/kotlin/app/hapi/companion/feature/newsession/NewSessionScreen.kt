@@ -87,8 +87,11 @@ import app.hapi.companion.ui.components.HapiTextFieldSize
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.components.HapiToastWords
+import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.catalog.PermissionModes
+import app.hapi.protocol.wire.LocalImportFlavor
 
 
 /**
@@ -114,9 +117,14 @@ fun NewSessionScreen(
     val directoryBrowser by viewModel.directoryBrowser.state.collectAsState()
     val codexImport by viewModel.codexImport.state.collectAsState()
     val piImport by viewModel.piImport.state.collectAsState()
+    // What the history imports of Claude, Cursor, OpenCode and DSH came to is said in the app's toasts (web `addToast`).
+    val toasts = LocalHapiToasts.current
 
     LaunchedEffect(viewModel) {
         viewModel.spawned.collect(onCreated)
+    }
+    LaunchedEffect(viewModel, toasts) {
+        viewModel.importNotices.collect { notice -> toasts.show(HapiToastWords(title = notice.title, body = notice.body)) }
     }
 
     NewSessionPage(title = stringResource(R.string.new_session_title), onBack = onBack) {
@@ -148,6 +156,8 @@ fun NewSessionScreen(
             onCodexImportClear = viewModel::clearCodexImportSelection,
             onPiImportChoose = viewModel::openPiImportDialog,
             onPiImportClear = viewModel::clearPiImportSelection,
+            onLocalImportChoose = viewModel::openLocalImportDialog,
+            onLocalImportClear = viewModel::clearLocalImportSelection,
             onCancel = onBack,
         )
     }
@@ -198,6 +208,25 @@ fun NewSessionScreen(
             onSearchQueryChange = viewModel.piImport::setSearchQuery,
             onConfirm = viewModel.piImport::confirm,
         )
+    }
+    // The one history-import dialog of Claude, Cursor, OpenCode and DSH (web `LocalSessionImportDialog`).
+    val localDialog = state.localImport.dialog
+    val localWords = state.localImport.words
+    if (localDialog != null && localWords != null) {
+        val controller = viewModel.localImports[LocalImportFlavor.of(state.form.agent)]
+        if (controller != null) {
+            LocalSessionImportDialog(
+                dialog = localDialog,
+                words = localWords,
+                onDismiss = controller::close,
+                onToggle = controller::toggle,
+                onSelectAll = controller::selectAll,
+                onClearSelection = controller::clearSelection,
+                onDirectoryChange = controller::setDirectory,
+                onQueryChange = controller::setQuery,
+                onConfirm = controller::confirm,
+            )
+        }
     }
 }
 
@@ -266,6 +295,8 @@ internal fun NewSessionContent(
     onCodexImportClear: () -> Unit = {},
     onPiImportChoose: () -> Unit = {},
     onPiImportClear: () -> Unit = {},
+    onLocalImportChoose: () -> Unit = {},
+    onLocalImportClear: () -> Unit = {},
     /** The web's Cancel: back to the list. */
     onCancel: () -> Unit = {},
 ) {
@@ -334,6 +365,18 @@ internal fun NewSessionContent(
                 onChooseHistory = onPiImportChoose,
                 onClear = onPiImportClear,
             )
+        }
+        // Claude, Cursor, OpenCode and DSH: the one generic strip, each in its own words.
+        if (LocalImportFlavor.of(form.agent) != null) {
+            state.localImport.words?.let { words ->
+                LocalImportActions(
+                    section = state.localImport,
+                    words = words,
+                    isDisabled = locked,
+                    onChooseHistory = onLocalImportChoose,
+                    onClear = onLocalImportClear,
+                )
+            }
         }
 
         val pickersEnabled = !state.isSpawning

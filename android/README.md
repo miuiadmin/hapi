@@ -1504,12 +1504,30 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
   models: …" is the web's sentence in each language too. (Antigravity's
   sign-in wall keeps the app's own words on purpose: the web has no Chinese,
   Japanese or Russian for them.)
-- **Not carried.** The web offers to import a local history for Claude,
-  Cursor, OpenCode and DSH as well as Codex and Pi; the app has no such
-  import, so those four strips are not drawn (Codex's and Pi's are, as the
-  web's `LocalSessionImportActions`: the title at 12/16 medium, a line at
-  11px that ends in an ellipsis, a 30dp **Choose history** at the end). The
-  directory browser sheet and the import dialogs are Material's still.
+- **Claude, Cursor, OpenCode and DSH import a local history** (batch 45, the
+  owner's decision): the strip under the agents is the web's
+  `LocalSessionImportActions` — the title at 12/16 medium, a line at 11px
+  that ends in an ellipsis, Clear while a history is chosen, a 30dp **Choose
+  history** at the end that says it is scanning and takes no press while the
+  list is read — in each flavor's own words, cut from the web's locale files
+  (`claudeImport.*`, `cursorImport.*`, `opencodeSync.*`, `dshSync.*`). It
+  opens the web's one `LocalSessionImportDialog`: a header at the left, the
+  amber warning where the flavor has one (Claude, Cursor, OpenCode), the
+  count beside Clear all and Select all, the bare directory select and the
+  search, the rows in a box at most half the window high — Chrome's own 16px
+  checkbox, the title with the "Imported" pill, the last message, the date —
+  and Cancel and Import. Confirming one row chooses it on the strip and
+  makes its directory the form's; more than one is the bulk import, said as
+  the web's toasts. **Create with a history chosen imports it** with the
+  form's launch choices (Claude: model, effort, permission mode; DSH: model,
+  permission mode, and a reasoning effort only when one was picked; OpenCode:
+  model, reasoning effort, permission mode; Cursor: none) and opens the
+  session it made. The list is `GET /api/<flavor>/sessions`, the import
+  `POST /api/<flavor>/import-sessions`; the app's toasts are under a dialog
+  window, so a failure that keeps the dialog open is said in it as well. The
+  web has no Russian for the OpenCode words: they are English there and here.
+  Not carried: the directory browser sheet and the Codex and Pi import
+  dialogs are Material's still.
 - **The hub's spawn defaults are read, as the web reads them** (batch 44, the
   owner's decision): the form opens on what Settings → General holds for new
   sessions (`peerSpawnDefaults` of `GET /api/hub-settings`; stock: the agent

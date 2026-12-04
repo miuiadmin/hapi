@@ -25,6 +25,8 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import app.hapi.companion.R
 import app.hapi.companion.feature.newsession.AgyUi
 import app.hapi.companion.feature.newsession.CodexImportSectionUi
@@ -32,7 +34,10 @@ import app.hapi.companion.feature.newsession.CursorModels
 import app.hapi.companion.feature.newsession.CursorUi
 import app.hapi.companion.feature.newsession.DirectoryStatusUi
 import app.hapi.companion.feature.newsession.FlavorModelOptions
+import app.hapi.companion.feature.newsession.LocalImportSectionUi
 import app.hapi.companion.feature.newsession.MachineOptionUi
+import app.hapi.companion.feature.newsession.localImportStrings
+import app.hapi.protocol.wire.LocalImportFlavor
 import app.hapi.companion.feature.newsession.NewSessionCatalogs
 import app.hapi.companion.feature.newsession.NewSessionContent
 import app.hapi.companion.feature.newsession.NewSessionForm
@@ -65,8 +70,10 @@ import org.robolectric.annotation.GraphicsMode
  * the same form (`_style-parity/web-ref-usage/<language>-<theme>/newsession-*`: a machine
  * online, Claude chosen, two recent paths), with the web's measurements
  * asserted — the same 412×915 viewport, so every row lines up. The web shows
- * an import strip for Claude too; the app has no such import, so what follows
- * the agents stands 57.5 higher here. Fake data, no hub; see `Specimen.kt`.
+ * an import strip for Claude too; since batch 45 (2026-12-04) the app has the strip, and
+ * the pages and the tests that measure against the web show it (`claudePageState`); the
+ * other tests show the form without it (`mainState`) and keep their own numbers. Fake
+ * data, no hub; see `Specimen.kt`.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -74,24 +81,25 @@ import org.robolectric.annotation.GraphicsMode
 class NewSessionSpecimenTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun pageLight() = page("new-session", SpecimenTheme.Light, mainState())
-    @Test fun pageDark() = page("new-session", SpecimenTheme.Dark, mainState())
+    @Test fun pageLight() = page("new-session", SpecimenTheme.Light, claudePageState())
+    @Test fun pageDark() = page("new-session", SpecimenTheme.Dark, claudePageState())
     @Test fun codexLight() = page("new-session-codex", SpecimenTheme.Light, codexState())
     @Test fun worktreeLight() = page("new-session-worktree", SpecimenTheme.Light, worktreeState())
 
     @Test
     @Config(qualifiers = "en-rUS-w412dp-h915dp-xxhdpi")
-    fun pageEnglishLight() = page("new-session-en", SpecimenTheme.Light, mainState())
+    fun pageEnglishLight() = page("new-session-en", SpecimenTheme.Light, claudePageState())
 
     /**
      * The web's rows (`newsession-main.styles.json`, Chinese, light): the header 57 with its hairline; a machine
-     * row 85 tall, a directory row 139 (two recent paths), the session type 127, the agents 73, then a select row
-     * of 85 for the model, the effort and the permission, and the buttons' 64 at the end. Every row starts where
-     * the one before ended and its hairline.
+     * row 85 tall, a directory row 139 (two recent paths), the session type 127, the agents 73, the history-import
+     * strip 57.5 (batch 45: Claude's, as the web's page has it), then a select row of 85 for the model, the effort
+     * and the permission, and the buttons' 64 at the end. Every row starts where the one before ended and its
+     * hairline.
      */
     @Test
     fun theRowsAreTheWebRows() {
-        show(SpecimenTheme.Light, mainState())
+        show(SpecimenTheme.Light, claudePageState())
         val header = box(tag("new-session-header"))
         assertClose(57.dp, header.height(), "the header: 56 over a hairline")
         assertClose(52.dp, box(text("创建会话")).left, "the title 8px after the 32px back button")
@@ -100,17 +108,18 @@ class NewSessionSpecimenTest {
         assertRow("new-session-directory", top = 142f, height = 139f)
         assertRow("new-session-type", top = 281f, height = 127f)
         assertRow("new-session-agent", top = 408f, height = 73f)
-        assertRow("new-session-model", top = 481f, height = 85f)
-        assertRow("new-session-effort", top = 566f, height = 85f)
-        assertRow("new-session-permission", top = 651f, height = 85f)
-        assertRow("new-session-actions", top = 736f, height = 64f)
+        assertRow("new-session-import", top = 481f, height = 57.5f)
+        assertRow("new-session-model", top = 538.5f, height = 85f)
+        assertRow("new-session-effort", top = 623.5f, height = 85f)
+        assertRow("new-session-permission", top = 708.5f, height = 85f)
+        assertRow("new-session-actions", top = 793.5f, height = 64f)
     }
 
     /** Every label: 12 in, 12 under its row's top, a whole 16px line in the medium weight. */
     @Test
     fun theLabelsAreTheWebLabels() {
-        show(SpecimenTheme.Light, mainState())
-        for ((word, top) in listOf("机器" to 69f, "目录" to 154f, "会话类型" to 293f, "代理" to 420f, "模型" to 493f, "权限模式" to 663f)) {
+        show(SpecimenTheme.Light, claudePageState())
+        for ((word, top) in listOf("机器" to 69f, "目录" to 154f, "会话类型" to 293f, "代理" to 420f, "模型" to 550.5f, "权限模式" to 720.5f)) {
             val label = box(text(word))
             assertClose(12.dp, label.left, "\"$word\" left")
             assertClose(top.dp, label.top, "\"$word\" top")
@@ -119,7 +128,7 @@ class NewSessionSpecimenTest {
         // "(optional)" is a span of its own to the semantics tree: the effort's label is found by the tag every select row's label has (the second one).
         val effort = compose.onAllNodesWithTag("new-session-label", useUnmergedTree = true)[1].fetchSemanticsNode().rect()
         assertClose(12.dp, effort.left, "the effort's label left")
-        assertClose(578.dp, effort.top, "the effort's label top")
+        assertClose(635.5.dp, effort.top, "the effort's label top")
         assertClose(16.dp, effort.height(), "the effort's label is one 16px line")
     }
 
@@ -131,14 +140,14 @@ class NewSessionSpecimenTest {
      */
     @Test
     fun theControlsAreTheWebBoxes() {
-        show(SpecimenTheme.Light, mainState())
+        show(SpecimenTheme.Light, claudePageState())
         val selects = compose.onAllNodesWithTag("new-session-select", useUnmergedTree = true).fetchSemanticsNodes()
         assertEquals(4, selects.size, "machine, model, effort, permission")
         fun rectOf(index: Int) = compose.onAllNodesWithTag("new-session-select", useUnmergedTree = true)[index].fetchSemanticsNode().rect()
         assertBox(rectOf(0), left = 12f, top = 91f, width = 390f, height = 38f, "the machine's select")
-        assertBox(rectOf(1), left = 12f, top = 515f, width = 390f, height = 38f, "the model's select")
-        assertBox(rectOf(2), left = 12f, top = 600f, width = 390f, height = 38f, "the effort's select")
-        assertBox(rectOf(3), left = 12f, top = 685f, width = 390f, height = 38f, "the permission's select")
+        assertBox(rectOf(1), left = 12f, top = 572.5f, width = 390f, height = 38f, "the model's select")
+        assertBox(rectOf(2), left = 12f, top = 657.5f, width = 390f, height = 38f, "the effort's select")
+        assertBox(rectOf(3), left = 12f, top = 742.5f, width = 390f, height = 38f, "the permission's select")
         assertClose(21.dp, box(text("Ref Mac (darwin) · CLI 0.36.5")).left, "the machine's text: pl-2")
         assertClose(25.dp, compose.onAllNodesWithText("Default", useUnmergedTree = true)[0].fetchSemanticsNode().rect().left, "a select's text: pl-3")
         for (chevron in compose.onAllNodesWithTag("new-session-chevron", useUnmergedTree = true).fetchSemanticsNodes()) {
@@ -165,8 +174,8 @@ class NewSessionSpecimenTest {
 
         val cancel = compose.onAllNodesWithTag("hapi-button", useUnmergedTree = true)[0].fetchSemanticsNode().rect()
         val create = compose.onAllNodesWithTag("hapi-button", useUnmergedTree = true)[1].fetchSemanticsNode().rect()
-        assertBox(cancel, left = 274f, top = 748f, width = 60f, height = 36f, "Cancel", slack = 3f)
-        assertBox(create, left = 342f, top = 748f, width = 60f, height = 36f, "Create", slack = 3f)
+        assertBox(cancel, left = 274f, top = 805.5f, width = 60f, height = 36f, "Cancel", slack = 3f)
+        assertBox(create, left = 342f, top = 805.5f, width = 60f, height = 36f, "Create", slack = 3f)
         assertClose(8.dp, create.left - cancel.right, "the buttons are 8px apart")
     }
 
@@ -396,14 +405,16 @@ class NewSessionSpecimenTest {
     /**
      * ★ Cursor is on the web's mode select (batch 43: the app had the YOLO toggle here and sent `yolo`). Web
      * `newsession-cursor` (zh-CN, 412 wide): its model select reading "Auto", the line that says the list is empty
-     * right under it, 权限模式 at 664.5 with its select `[12, 686.5, 390, 38]`, the buttons at 749.5 — 57.5 above
-     * the app's rows, which have no Cursor history to import and so none of the web's strip for it.
+     * right under it, 权限模式 at 664.5 with its select `[12, 686.5, 390, 38]`, the buttons at 749.5. Since batch
+     * 45 the page has the web's Cursor history strip under the agents too (`[0, 481, 412, 57.5]`), so the rows
+     * stand where the web's do.
      */
     @Test
     fun cursorsPermissionIsTheWebsSelect() {
         val calls = Calls()
         val cursor = mainState().copy(
             form = NewSessionForm(machineId = REF, directory = "/data/github/hapi", agent = "cursor"),
+            localImport = LocalImportSectionUi(words = wordsOf(LocalImportFlavor.Cursor)),
             modelOptions = null,
             effortOptions = null,
             permission = PermissionUi.NativeSelect(PermissionModes.forFlavor("cursor").map { OptionItem(it.wireId, it.label) }),
@@ -418,19 +429,21 @@ class NewSessionSpecimenTest {
             ),
         )
         show(SpecimenTheme.Light, cursor, calls, animate = true)
-        assertRow("new-session-model", 481f, 85f)
-        assertBox(box(select(1)), 12f, 515f, 390f, 38f, "the model select: the machine's has the tag too")
-        assertBox(box(text("Auto")), 25f, 524f, 30f, 20f, "it reads Auto", slack = 6f)
+        assertRow("new-session-import", 481f, 57.5f)
+        assertBox(box(text("导入 Cursor 历史")), 12f, 493f, 96f, 16f, "the strip's title", slack = 6f)
+        assertRow("new-session-model", 538.5f, 85f)
+        assertBox(box(select(1)), 12f, 572.5f, 390f, 38f, "the model select: the machine's has the tag too")
+        assertBox(box(text("Auto")), 25f, 581.5f, 30f, 20f, "it reads Auto", slack = 6f)
         val empty = box(text("暂无 Cursor 模型列表。请先运行一次 Cursor 会话，或使用 Auto。"))
         assertClose(12.dp, empty.left, "the line under it starts at 12")
-        assertClose(566.dp, empty.top, "the line under it: right under the select's row")
+        assertClose(623.5.dp, empty.top, "the line under it: right under the select's row")
         assertClose(16.dp, empty.height(), "one line of 16")
         assertEquals(0, compose.onAllNodesWithTag("new-session-toggle", useUnmergedTree = true).fetchSemanticsNodes().size, "no toggle on the page")
-        assertRow("new-session-permission", 595f, 85f)
-        assertBox(box(text("权限模式")), 12f, 607f, 48f, 16f, "the label")
-        assertBox(box(select(2)), 12f, 629f, 390f, 38f, "Cursor's permission select")
-        assertBox(box(text("Default")), 25f, 638f, 44f, 20f, "it starts on Default", slack = 6f)
-        assertRow("new-session-actions", 680f, 64f)
+        assertRow("new-session-permission", 652.5f, 85f)
+        assertBox(box(text("权限模式")), 12f, 664.5f, 48f, 16f, "the label")
+        assertBox(box(select(2)), 12f, 686.5f, 390f, 38f, "Cursor's permission select")
+        assertBox(box(text("Default")), 25f, 695.5f, 44f, 20f, "it starts on Default", slack = 6f)
+        assertRow("new-session-actions", 737.5f, 64f)
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/specimens/new-session-cursor-light.png")
         select(2).performClick()
         compose.waitForIdle()
@@ -873,6 +886,17 @@ class NewSessionSpecimenTest {
         )
     }
 
+    /**
+     * The web reference's page as the app draws it since batch 45 — with the Claude history strip under the
+     * agents (web `ClaudeImportActions`), in the test's own language. The tests that measure the page against the
+     * web's numbers show this one; the others show [mainState], which has no strip, and keep their own numbers.
+     */
+    private fun claudePageState(): NewSessionUiState = mainState().copy(
+        localImport = LocalImportSectionUi(words = localImportStrings(ApplicationProvider.getApplicationContext(), LocalImportFlavor.Claude)),
+    )
+
+    private fun wordsOf(flavor: LocalImportFlavor) = localImportStrings(ApplicationProvider.getApplicationContext(), flavor)
+
     private fun codexState(): NewSessionUiState = mainState().copy(
         form = NewSessionForm(machineId = REF, directory = "/data/github/hapi", agent = "codex"),
         modelOptions = listOf(OptionItem("auto", "Default")),
@@ -884,7 +908,7 @@ class NewSessionSpecimenTest {
         codexImport = CodexImportSectionUi(),
     )
 
-    private fun worktreeState(): NewSessionUiState = mainState().copy(
+    private fun worktreeState(): NewSessionUiState = claudePageState().copy(
         form = NewSessionForm(machineId = REF, directory = "/data/github/missing-repo", agent = "claude", sessionType = SESSION_TYPE_WORKTREE),
         directoryStatus = DirectoryStatusUi("worktree 需要已存在的仓库目录。", isError = true),
     )
