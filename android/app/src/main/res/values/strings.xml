@@ -69,30 +69,29 @@
     <string name="home_cancel">Cancel</string>
 
     <!-- New session (B-M3d) -->
-    <string name="new_session_title">New session</string>
-    <string name="new_session_back">Back</string>
+    <string name="new_session_title">Create Session</string>
     <string name="new_session_fab">New session</string>
     <string name="new_session_machine">Machine</string>
     <string name="new_session_machines_loading">Loading machines…</string>
-    <string name="new_session_no_machines">No machines online</string>
+    <string name="new_session_no_machines">No machines available</string>
     <string name="new_session_runner_spawn_error">Runner last spawn error: %1$s</string>
     <string name="new_session_directory">Directory</string>
     <string name="new_session_directory_placeholder">/path/to/project</string>
-    <string name="new_session_browse">Browse directories</string>
+    <string name="new_session_browse">Browse</string>
     <string name="directory_browser_choose_directory">Choose directory</string>
     <string name="directory_browser_up">Go to parent directory</string>
     <string name="directory_browser_refresh">Refresh</string>
     <string name="directory_browser_show_hidden">Show hidden</string>
     <string name="directory_browser_empty">No subdirectories</string>
     <string name="directory_browser_select_current">Select current directory</string>
-    <string name="new_session_recent_paths">Recent paths</string>
+    <string name="new_session_recent_paths">Recent paths:</string>
     <string name="new_session_type">Session type</string>
     <string name="new_session_type_simple">Simple</string>
     <string name="new_session_type_simple_desc">Use selected directory as-is</string>
     <string name="new_session_type_worktree">Worktree</string>
-    <string name="new_session_type_worktree_desc">Create a new git worktree next to the repo</string>
+    <string name="new_session_type_worktree_desc">Create a new worktree next to repo (Cursor uses native ~/.cursor/worktrees)</string>
     <string name="new_session_worktree_name">Worktree name</string>
-    <string name="new_session_worktree_name_placeholder">feature-x (optional)</string>
+    <string name="new_session_worktree_name_placeholder">feature-x (default 1228-xxxx)</string>
     <string name="new_session_agent">Agent</string>
     <string name="new_session_agent_availability_loading">Checking installed Agents…</string>
     <string name="new_session_retry">Retry</string>
@@ -110,8 +109,7 @@
     <string name="new_session_select_variant">Select variant</string>
     <string name="new_session_cursor_unavailable">No Cursor models yet. Start a Cursor session once, or use Auto.</string>
     <string name="new_session_effort">Effort</string>
-    <string name="new_session_reasoning_effort">Reasoning effort</string>
-    <string name="new_session_permission_mode">Permission mode</string>
+    <string name="new_session_permission_mode">Permission Mode</string>
     <string name="new_session_permission_managed">Managed by agent</string>
     <string name="new_session_permission_managed_desc">This agent manages its own permissions. YOLO mode is not available.</string>
     <string name="new_session_grok_auto_unavailable">unavailable</string>
@@ -125,10 +123,17 @@
     <string name="new_session_fast_mode">Fast mode</string>
     <string name="new_session_fast_mode_standard">Standard</string>
     <string name="new_session_fast_mode_fast">Fast</string>
-    <string name="new_session_loading">Loading…</string>
     <string name="new_session_create">Create</string>
     <string name="new_session_creating">Creating…</string>
     <string name="new_session_create_and_make_directory">Create and make directory</string>
+    <!-- The create form as the web draws it (web newSession.moreAgents, newSession.agentUnavailableReason.*,
+         newSession.model.optional, runner.skew.updateRequired; the words are the web's own). -->
+    <string name="new_session_more_agents">More Agents</string>
+    <string name="new_session_hide_other_agents">Hide other Agents</string>
+    <string name="new_session_agent_reason_not_found">Not installed or not on PATH</string>
+    <string name="new_session_agent_reason_invalid_configuration">Invalid runner configuration</string>
+    <string name="new_session_model_optional">optional</string>
+    <string name="new_session_runner_update_required">UPDATE REQUIRED</string>
 
     <!-- Settings scaffold (B-M4e) -->
     <string name="settings_title">Settings</string>
@@ -1014,17 +1019,17 @@
     <!-- New session form notices (B-M3d) -->
     <string name="new_session_error_worktree_missing">Worktree sessions require an existing repository directory.</string>
     <string name="new_session_error_directory_missing">Directory does not exist. Creating the session will create it automatically.</string>
-    <string name="new_session_error_directory_missing_confirm">Directory does not exist. Tap Create again to create it automatically.</string>
+    <string name="new_session_error_directory_missing_confirm">Directory does not exist. Click again to create it automatically.</string>
     <string name="new_session_error_create">Failed to create session</string>
     <string name="new_session_error_codex_models">Failed to load Codex models</string>
     <string name="new_session_error_models_detail">Failed to load models: %1$s</string>
     <string name="new_session_error_worktree_name">Name needs at least one letter or digit</string>
     <string name="new_session_error_directory_outside_workspace_roots">Directory must be inside one of this machine’s workspace roots.</string>
     <string name="directory_browser_error">Failed to browse directories</string>
-    <string name="new_session_error_agent_availability">Failed to check installed Agents</string>
+    <string name="new_session_error_agent_availability">Could not check installed Agents.</string>
     <string name="new_session_error_runner_upgrade_required">Upgrade and restart this machine’s HAPI runner before creating sessions.</string>
     <string name="new_session_error_no_available_agents">No supported Agents are installed on this machine.</string>
-    <string name="new_session_error_selected_agent_unavailable">The selected Agent is not available on this machine.</string>
+    <string name="new_session_error_selected_agent_unavailable">The selected Agent is no longer available on this machine. Refresh and choose another Agent.</string>
     <string name="chat_back_to_latest">Back to latest</string>
     <string name="chat_history_retry">Couldn\'t load history. Tap to retry.</string>
     <string name="chat_history_continue">Continue loading history</string>

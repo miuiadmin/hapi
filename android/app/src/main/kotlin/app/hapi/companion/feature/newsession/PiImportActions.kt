@@ -1,19 +1,9 @@
 package app.hapi.companion.feature.newsession
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import app.hapi.companion.ui.components.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 
 /**
@@ -29,54 +19,15 @@ fun PiImportActions(
     onChooseHistory: () -> Unit,
     onClear: () -> Unit,
 ) {
-    Column(
+    ImportStrip(
+        title = stringResource(R.string.pi_import_inline_title),
+        line = state.selectedTitle ?: stringResource(R.string.pi_import_inline_description),
+        chooseLabel = stringResource(if (state.loading) R.string.pi_import_loading else R.string.pi_import_inline_choose),
+        clearLabel = if (state.selectedTitle != null) stringResource(R.string.pi_import_inline_clear) else null,
+        enabled = !isDisabled,
+        onChoose = onChooseHistory,
+        onClear = onClear,
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    stringResource(R.string.pi_import_inline_title),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    state.selectedTitle
-                        ?: stringResource(R.string.pi_import_inline_description),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (state.selectedTitle != null) {
-                TextButton(onClick = onClear, enabled = !isDisabled) {
-                    Text(stringResource(R.string.pi_import_inline_clear))
-                }
-            }
-            OutlinedButton(
-                onClick = onChooseHistory,
-                enabled = !isDisabled && !state.loading,
-            ) {
-                Text(
-                    if (state.loading) {
-                        stringResource(R.string.pi_import_loading)
-                    } else {
-                        stringResource(R.string.pi_import_inline_choose)
-                    },
-                )
-            }
-        }
-        state.error?.let { error ->
-            Text(
-                error,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-    }
+        error = state.error,
+    )
 }

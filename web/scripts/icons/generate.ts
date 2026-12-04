@@ -152,6 +152,8 @@ export const ICONS: readonly IconSource[] = [
     { id: 'photo', file: PICKER, component: 'PhotoIcon' },
     { id: 'camera', file: PICKER, component: 'CameraIcon' },
     { id: 'file', file: PICKER, component: 'FileIcon' },
+    // The Browse button of the create form (`components/NewSession/DirectorySection.tsx`).
+    { id: 'folder', file: 'components/NewSession/DirectorySection.tsx', component: 'FolderIcon' },
     // The attachment chip.
     { id: 'attachment-remove', file: 'components/AssistantChat/AttachmentItem.tsx', component: 'RemoveIcon' },
     { id: 'attachment-error', file: 'components/AssistantChat/AttachmentItem.tsx', component: 'ErrorIcon' },

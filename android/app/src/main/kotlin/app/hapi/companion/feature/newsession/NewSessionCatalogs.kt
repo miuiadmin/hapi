@@ -26,8 +26,9 @@ object NewSessionCatalogs {
         OptionItem("haiku", "Haiku"),
     )
 
+    /** `CLAUDE_EFFORT_OPTIONS`: its unset row reads "Default", as every effort list's does on the web. */
     val CLAUDE_EFFORTS: List<OptionItem> = listOf(
-        OptionItem("auto", "Auto"),
+        OptionItem("auto", "Default"),
         OptionItem("low", "Low"),
         OptionItem("medium", "Medium"),
         OptionItem("high", "High"),

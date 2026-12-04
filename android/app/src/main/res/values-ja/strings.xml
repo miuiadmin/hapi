@@ -74,36 +74,34 @@
     <string name="home_cancel">キャンセル</string>
 
     <!-- New session (B-M3d) -->
-    <string name="new_session_title">新規セッション</string>
-    <string name="new_session_back">戻る</string>
+    <string name="new_session_title">セッションを作成</string>
     <string name="new_session_fab">新規セッション</string>
     <string name="new_session_machine">マシン</string>
     <string name="new_session_machines_loading">マシンを読み込み中…</string>
-    <string name="new_session_no_machines">オンラインのマシンがありません</string>
+    <string name="new_session_no_machines">利用可能なマシンはありません</string>
     <string name="new_session_runner_spawn_error">ランナーの前回の起動エラー: %1$s</string>
     <string name="new_session_directory">ディレクトリ</string>
     <string name="new_session_directory_placeholder">/path/to/project</string>
-    <string name="new_session_browse">ディレクトリを参照</string>
+    <string name="new_session_browse">参照</string>
     <string name="directory_browser_choose_directory">ディレクトリを選択</string>
     <string name="directory_browser_up">親ディレクトリへ移動</string>
     <string name="directory_browser_refresh">更新</string>
     <string name="directory_browser_show_hidden">隠しファイルを表示</string>
     <string name="directory_browser_empty">サブディレクトリがありません</string>
     <string name="directory_browser_select_current">現在のディレクトリを選択</string>
-    <string name="new_session_recent_paths">最近のパス</string>
+    <string name="new_session_recent_paths">最近のパス:</string>
     <string name="new_session_type">セッションの種類</string>
     <string name="new_session_type_simple">シンプル</string>
     <string name="new_session_type_simple_desc">選択したディレクトリをそのまま使用</string>
     <string name="new_session_type_worktree">Worktree</string>
-    <string name="new_session_type_worktree_desc">リポジトリの隣に新しい git worktree を作成</string>
+    <string name="new_session_type_worktree_desc">リポジトリの隣に新しい worktree を作成（Cursor はネイティブの ~/.cursor/worktrees を使用）</string>
     <string name="new_session_worktree_name">Worktree名</string>
-    <string name="new_session_worktree_name_placeholder">feature-x（任意）</string>
+    <string name="new_session_worktree_name_placeholder">feature-x（デフォルト 1228-xxxx）</string>
     <string name="new_session_agent">エージェント</string>
-    <string name="new_session_agent_availability_loading">インストール済みのエージェントを確認中…</string>
+    <string name="new_session_agent_availability_loading">インストール済みの Agent を確認中…</string>
     <string name="new_session_retry">再試行</string>
     <string name="new_session_model">モデル</string>
-    <string name="new_session_effort">エフォート</string>
-    <string name="new_session_reasoning_effort">推論エフォート</string>
+    <string name="new_session_effort">推論強度</string>
     <string name="new_session_permission_mode">権限モード</string>
     <string name="new_session_permission_managed">エージェントが管理</string>
     <string name="new_session_permission_managed_desc">このエージェントは自身で権限を管理します。YOLO モードは利用できません。</string>
@@ -118,10 +116,17 @@
     <string name="new_session_fast_mode">高速モード</string>
     <string name="new_session_fast_mode_standard">標準</string>
     <string name="new_session_fast_mode_fast">高速</string>
-    <string name="new_session_loading">読み込み中…</string>
     <string name="new_session_create">作成</string>
     <string name="new_session_creating">作成中…</string>
     <string name="new_session_create_and_make_directory">ディレクトリを作成して続行</string>
+    <!-- The create form as the web draws it (web newSession.moreAgents, newSession.agentUnavailableReason.*,
+         newSession.model.optional, runner.skew.updateRequired; the words are the web's own). -->
+    <string name="new_session_more_agents">その他の Agent</string>
+    <string name="new_session_hide_other_agents">その他の Agent を隠す</string>
+    <string name="new_session_agent_reason_not_found">未インストール、または PATH にありません</string>
+    <string name="new_session_agent_reason_invalid_configuration">runner の設定が無効です</string>
+    <string name="new_session_model_optional">任意</string>
+    <string name="new_session_runner_update_required">更新が必要</string>
 
     <!-- Settings scaffold (B-M4e) -->
     <string name="settings_title">設定</string>
@@ -858,19 +863,19 @@
     <string name="pairing_notice_passkey_session_invalid">パスキーでのサインインが終了しました。パスキーが削除されたか、Hub のアクセストークンが変更されたか、セッションの有効期限が切れた可能性があります。続行するには、もう一度サインインしてください。</string>
 
     <!-- New session form notices (B-M3d) -->
-    <string name="new_session_error_worktree_missing">Worktreeのセッションには、既存のリポジトリディレクトリが必要です。</string>
+    <string name="new_session_error_worktree_missing">Worktree セッションには、既存のリポジトリディレクトリが必要です。</string>
     <string name="new_session_error_directory_missing">ディレクトリが存在しません。セッションを作成すると自動的に作成されます。</string>
-    <string name="new_session_error_directory_missing_confirm">ディレクトリが存在しません。もう一度「作成」をタップすると自動的に作成されます。</string>
+    <string name="new_session_error_directory_missing_confirm">ディレクトリが存在しません。もう一度クリックすると自動的に作成します。</string>
     <string name="new_session_error_create">セッションの作成に失敗しました</string>
     <string name="new_session_error_codex_models">Codex のモデルの読み込みに失敗しました</string>
     <string name="new_session_error_models_detail">モデルの読み込みに失敗しました: %1$s</string>
     <string name="new_session_error_worktree_name">名前には英字または数字を 1 文字以上含めてください</string>
     <string name="new_session_error_directory_outside_workspace_roots">ディレクトリは、このマシンのワークスペースルートのいずれかの内側にする必要があります。</string>
     <string name="directory_browser_error">ディレクトリの参照に失敗しました</string>
-    <string name="new_session_error_agent_availability">インストール済みのエージェントの確認に失敗しました</string>
-    <string name="new_session_error_runner_upgrade_required">セッションを作成する前に、このマシンの HAPI ランナーをアップグレードして再起動してください。</string>
-    <string name="new_session_error_no_available_agents">このマシンには対応するエージェントがインストールされていません。</string>
-    <string name="new_session_error_selected_agent_unavailable">選択したエージェントはこのマシンで利用できません。</string>
+    <string name="new_session_error_agent_availability">インストール済みの Agent を確認できませんでした。</string>
+    <string name="new_session_error_runner_upgrade_required">セッションを作成する前に、このマシンの HAPI runner をアップグレードして再起動してください。</string>
+    <string name="new_session_error_no_available_agents">このマシンには対応する Agent がインストールされていません。</string>
+    <string name="new_session_error_selected_agent_unavailable">選択した Agent はこのマシンで利用できなくなりました。更新して別の Agent を選択してください。</string>
     <string name="chat_back_to_latest">最新へ戻る ↓</string>
     <string name="chat_history_retry">履歴を読み込めませんでした。タップして再試行してください。</string>
     <string name="chat_history_continue">履歴の読み込みを続ける</string>

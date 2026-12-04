@@ -1393,6 +1393,92 @@ They are review aids for visual changes, not committed goldens or store
 screenshots. Roborazzi is pinned to 1.60.0: later releases ship Kotlin 2.3
 metadata this Kotlin 2.1 build cannot read.
 
+### The create form
+
+The new-session page is the web's form (batch 42; `router.tsx`'s
+`NewSessionPage`, `components/NewSession/*`; `feature/newsession/NewSessionScreen.kt`).
+`NewSessionSpecimenTest` measures it against the web's shots.
+
+- **The frame.** The page header — `ui/components/HapiPageHeader.kt`, which
+  the settings pages use too — is a 56dp row with 12dp of padding: a 32dp
+  round back button with a 20dp chevron in the hint colour, the title 8dp
+  after it, over a hairline. Settings titles are 18/28 semibold, this one
+  16/24 ("Create Session", the web's words). Under it one column of rows:
+  every row is 12dp in on the left and 10dp on the right (`px-3`, cut to
+  `pr-[10px]`), 12dp above and below its parts, 6dp between them (`gap-1.5`;
+  8 where the web has `gap-2`), and a hairline under every row but the last
+  (`divide-y`). A label over a control is 12/16 medium in the hint colour;
+  where the web has it, `(optional)` follows in the normal weight.
+- **A select** is 38dp tall — 8dp corners, a hairline, the text 12dp in and a
+  16dp chevron 12dp from the end; the machine's own has 6dp corners and the
+  text 8dp in — at half strength while disabled, showing the chosen row's
+  label, else the first row's (as a native select does). A touch opens its
+  rows as a view menu centred under it, the chosen one marked.
+- **The machine.** The option reads `displayName | host | first 8 of the id`,
+  ` (platform)` and ` · CLI <version>`, and ` · UPDATE REQUIRED` while an
+  online machine's runner lacks a capability the hub requires. With no
+  machine the select says "No machines available", while they load
+  "Loading machines…". The runner's last spawn error is a red line of its
+  own under the row. (The CPU / memory line the app had under the select is
+  gone: the web has none.)
+- **The directory.** A 38dp field (`p-2`: `HapiTextFieldSize.Roomy`) whose
+  focus is a 2dp ring in the link colour round its hairline, with **Browse**
+  — the subtle ground inside a hairline, the web's folder icon at 14dp — at
+  its end. The recent paths are chips that show a path's last two segments
+  (`getPathDisplayName`; 4dp corners, 24dp tall, at most 200dp wide) under
+  "Recent paths:". What became of the path is said in a box 4dp under:
+  red-50 with red-600 words in a light theme, red-900 at a fifth with red-400
+  in a dark one, when it cannot be used; a tenth of amber and the hint
+  colour when the session will have to create it. The autocomplete's rows
+  float under the field as a view menu, as wide as it.
+- **The session type.** The radio is the page's, as Chrome draws it: 13dp, a
+  1dp ring — the accent when chosen, a mid grey (`#767676`, `#858585` in a
+  dark theme) when not — round a 7.8dp dot of the accent, on Chrome's dark
+  grey in a dark theme. Simple is a 34dp row: the radio, the name at 14/20
+  and its description at 12/16 in the hint colour, 8dp apart. Worktree's name
+  and description share the rest of the line as two flex items do — measured
+  as they would each be on one line, then shrunk in proportion to how long
+  they are, the name no narrower than its longest unbreakable piece — so in
+  Chinese the three-character name breaks over two lines beside a description
+  of two, and in English the name keeps one line while its description takes
+  two. Once Worktree is chosen, the name's field (`px-2 py-1`: 30dp) takes
+  the description's place, with the app's own check of the name under it.
+- **The agents.** One radio per installed agent — a 16dp icon, the name at
+  14/20 — 12dp apart on a line and 8dp between lines, every item of a line as
+  tall as the tallest of it. **More Agents** (a 26dp outlined word with a
+  14dp chevron that turns over when open) shows the rest at 70% with why:
+  `(Not installed or not on PATH)`, or `(Invalid runner configuration)` when
+  that was the hub's reason; a flavor the hub did not speak of counts as not
+  installed. Under them one line at most: still checking (the hint colour),
+  the check failed (red, with an underlined **Retry**), or none installed
+  (red, with nothing to press).
+- **The rest.** The model, the effort, the permission mode, the collaboration
+  mode, the fast mode and the agent mode are select rows — the effort,
+  collaboration and fast ones `(optional)`; the app's two effort lists (launch
+  and reasoning) share the web's one label, and Claude's unset row reads
+  "Default" as every effort list's does. The YOLO preference of the flavors
+  without a mode of their own is the web's 36×20 switch. The model pickers of
+  Antigravity, OpenCode and Cursor keep their states in the same frame (a
+  12dp spinner, the outlined Retry, the line that says Cursor has no models
+  yet). What went wrong is a red 14/20 line of its own. Then **Cancel** and
+  **Create** at the right, 8dp apart; Create shows the web's spinner and
+  "Creating…" while the session is being made, and "Create and make
+  directory" once a missing directory is confirmed.
+- **The words are the web's**, in the four languages: the title, Browse, the
+  no-machines line, "Recent paths:", the worktree description and
+  placeholder, the three agent lines and why an agent is missing, the effort
+  label, "Permission Mode", and what the page says of a directory that does
+  not exist. (The web has no Russian for four of the new lines: they are
+  written here.)
+- **Not carried.** The web offers to import a local history for Claude,
+  Cursor, OpenCode and DSH as well as Codex and Pi; the app has no such
+  import, so those four strips are not drawn (Codex's and Pi's are, as the
+  web's `LocalSessionImportActions`: the title at 12/16 medium, a line at
+  11px that ends in an ellipsis, a 30dp **Choose history** at the end). The
+  permission control of Antigravity and Cursor is still the app's YOLO
+  toggle where the web has its native select. The directory browser sheet
+  and the import dialogs are Material's still.
+
 ## Connection status and home filters
 
 The web client's menus and dialogs live in `ui/components/HapiMenus.kt`,

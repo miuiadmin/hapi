@@ -40,6 +40,7 @@ import app.hapi.protocol.wire.OpencodeModelsResponse
 import app.hapi.protocol.wire.OpencodeModelVariantsResponse
 import app.hapi.protocol.wire.PiModelSummary
 import app.hapi.protocol.wire.PiModelsResponse
+import app.hapi.protocol.wire.RunnerSkew
 import app.hapi.protocol.wire.objOrNull
 import app.hapi.protocol.wire.longOrNull
 import app.hapi.protocol.wire.stringOrNull
@@ -68,8 +69,20 @@ data class MachineOptionUi(
     val id: String,
     /** `displayName || host || id.take(8)` plus ` (platform)` and CLI version. */
     val label: String,
-    /** e.g. `CPU 12% · Mem 45%`; null when the runner reports no health. */
-    val healthLabel: String?,
+    /**
+     * The machine is online and its runner lacks a capability the hub
+     * requires: the web's option then ends in ` · UPDATE REQUIRED`
+     * (`getMachineOptionLabel`, `runner.skew.updateRequired`).
+     */
+    val needsUpdate: Boolean = false,
+)
+
+/** A creatable agent this machine does not have (web `AgentSelector`'s collapsed list): its flavor and why. */
+data class UnavailableAgentUi(
+    val value: String,
+    val label: String,
+    /** The hub's reason was `invalid_configuration`; anything else reads as "not installed or not on PATH". */
+    val invalidConfiguration: Boolean = false,
 )
 
 /** Directory hint under the input (web `directoryStatusMessage` + tone). */
@@ -92,9 +105,8 @@ class NewSessionStrings(
     val worktreeNameInvalid: String = "Name needs at least one letter or digit",
     val directoryOutsideWorkspaceRoots: String = "Directory must be inside one of this machine's workspace roots.",
     val directoryLookupFailed: String = "Failed to browse directories",
-    val agentAvailabilityFailed: String = "Failed to check installed Agents",
+    val agentAvailabilityFailed: String = "Could not check installed Agents.",
     val runnerUpgradeRequired: String = "Upgrade and restart this machine's HAPI runner before creating sessions.",
-    val noAvailableAgents: String = "No supported Agents are installed on this machine.",
     val selectedAgentUnavailable: String = "The selected Agent is not available on this machine.",
     // Flavor model pickers (web `newSession.agyModel.*`, `newSession.model.*`,
     // `newSession.opencodeModel.*`, `newSession.grokAutoUnavailable*`).
@@ -221,7 +233,12 @@ data class NewSessionUiState(
     /** Creatable flavors (value = flavor id, label from the catalog). */
     val agents: List<OptionItem>,
     val agentAvailabilityLoading: Boolean,
+    /** Set only when the check failed (web `agentAvailability.error`); an installed-none machine is [noAgentsAvailable]. */
     val agentAvailabilityError: String?,
+    /** The creatable agents the machine does not have, in the catalog's order; empty while loading or after a failure. */
+    val unavailableAgents: List<UnavailableAgentUi> = emptyList(),
+    /** The check succeeded and no creatable agent is installed: the page's own red line (web `newSession.noAvailableAgents`). */
+    val noAgentsAvailable: Boolean = false,
     /** Null hides the model picker (v1: only claude + supported codex). */
     val modelOptions: List<OptionItem>?,
     val modelsLoading: Boolean,
@@ -1952,10 +1969,24 @@ class NewSessionViewModel(
             ?.filter { entry -> entry.available && AgentFlavor.CREATABLE.any { it.id == entry.agent } }
             ?.map { it.agent }
             .orEmpty()
-        val availabilityError = when (availability) {
-            AgentAvailabilityUi.Loading -> null
-            is AgentAvailabilityUi.Failed -> availability.message
-            is AgentAvailabilityUi.Loaded -> if (availableAgentIds.isEmpty()) strings.noAvailableAgents else null
+        // Web: the three lines under the agents are three cases of their own — still checking, the check
+        // failed (with Retry), and a machine with no supported agent (no Retry).
+        val availabilityError = (availability as? AgentAvailabilityUi.Failed)?.message
+        val checked = availability is AgentAvailabilityUi.Loaded && currentForm.machineId != null
+        val reported = (availability as? AgentAvailabilityUi.Loaded)?.agents?.associateBy { it.agent }
+        // A flavor the hub did not speak of counts as not installed, as on the web (`?? { available: false, reason: 'not_found' }`).
+        val unavailableAgents = if (checked) {
+            AgentFlavor.CREATABLE
+                .filter { it.id !in availableAgentIds }
+                .map { flavor ->
+                    UnavailableAgentUi(
+                        value = flavor.id,
+                        label = Flavors.label(flavor.id),
+                        invalidConfiguration = reported?.get(flavor.id)?.reason == "invalid_configuration",
+                    )
+                }
+        } else {
+            emptyList()
         }
 
         val flavors = catalogs.flavors
@@ -2254,6 +2285,8 @@ class NewSessionViewModel(
             agents = availableAgentIds.map { OptionItem(it, Flavors.label(it)) },
             agentAvailabilityLoading = availability is AgentAvailabilityUi.Loading,
             agentAvailabilityError = availabilityError,
+            unavailableAgents = unavailableAgents,
+            noAgentsAvailable = checked && availableAgentIds.isEmpty(),
             modelOptions = modelOptions,
             modelsLoading = modelsLoading,
             modelsError = modelsError,
@@ -2316,7 +2349,11 @@ class NewSessionViewModel(
             else -> null
         }
 
-        /** `getMachineOptionLabel` (web `MachineSelector`), minus capability-skew (TODO). */
+        /**
+         * `getMachineOptionLabel` (web `MachineSelector`): the title, ` (platform)`, ` · CLI <version>`;
+         * [MachineOptionUi.needsUpdate] is the web's last part — an online
+         * machine whose runner is skewed says so (`runner.skew.updateRequired`).
+         */
         fun machineOption(machine: Machine): MachineOptionUi {
             val metadata = machine.metadata
             val title = metadata?.displayName?.takeIf { it.isNotBlank() }
@@ -2324,13 +2361,11 @@ class NewSessionViewModel(
                 ?: machine.id.take(8)
             val platform = metadata?.platform?.let { " ($it)" }.orEmpty()
             val version = metadata?.happyCliVersion?.let { " · CLI $it" }.orEmpty()
-            val health = machine.health?.let { health ->
-                listOfNotNull(
-                    health.cpuPercent?.let { "CPU ${it.toInt()}%" },
-                    health.memoryPercent?.let { "Mem ${it.toInt()}%" },
-                ).joinToString(" · ").ifEmpty { null }
-            }
-            return MachineOptionUi(id = machine.id, label = "$title$platform$version", healthLabel = health)
+            return MachineOptionUi(
+                id = machine.id,
+                label = "$title$platform$version",
+                needsUpdate = machine.active && RunnerSkew.isMachineCapabilitySkewed(metadata?.capabilities),
+            )
         }
 
         /** `formatRunnerSpawnError` (`web/src/utils/formatRunnerSpawnError.ts`). */

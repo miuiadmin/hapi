@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -41,7 +40,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -64,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiPageHeader
 import app.hapi.companion.ui.components.HapiSwitch
 import app.hapi.companion.ui.components.HapiTextField
 import app.hapi.companion.ui.components.HapiTextFieldSize
@@ -110,59 +109,14 @@ internal fun SettingsPage(
 }
 
 /**
- * The web's settings header: a 56px row with 12px of padding — a 32px round
- * back button with a 20px chevron in the hint color, then the title at 18/28
- * semibold 8px after it — over a hairline (`border-b`, `p-3`, `gap-2`).
+ * The web's settings header — [HapiPageHeader] with the settings pages' own
+ * title (18/28 semibold): a 56px row with 12px of padding, a 32px round back
+ * button with a 20px chevron in the hint color, the title 8px after it, over a
+ * hairline (`border-b`, `p-3`, `gap-2`).
  */
 @Composable
-internal fun SettingsHeader(title: String, onBack: (() -> Unit)?) {
-    val tokens = MaterialTheme.hapiTokens
-    val backLabel = stringResource(R.string.settings_back)
-    Column(
-        Modifier.fillMaxWidth().background(tokens.bg).statusBarsPadding().testTag("settings-header"),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().height(56.dp).padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (onBack != null) {
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onBack)
-                        .semantics(mergeDescendants = true) {
-                            contentDescription = backLabel
-                            role = Role.Button
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    // web `BackIcon`: the row chevron, turned around.
-                    Icon(
-                        imageVector = HapiIcons.Chevron,
-                        contentDescription = null,
-                        tint = tokens.hint,
-                        modifier = Modifier.size(20.dp).rotate(180f),
-                    )
-                }
-            }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = 18.sp,
-                    lineHeight = 28.sp,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-                color = tokens.fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        HorizontalDivider(thickness = 1.dp, color = tokens.border)
-    }
-}
+internal fun SettingsHeader(title: String, onBack: (() -> Unit)?) =
+    HapiPageHeader(title, onBack, tag = "settings-header")
 
 /** The line a page opens with (`text-sm text-[var(--app-hint)]`). */
 @Composable

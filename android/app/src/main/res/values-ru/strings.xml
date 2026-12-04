@@ -69,30 +69,29 @@
     <string name="home_cancel">Отмена</string>
 
     <!-- New session (B-M3d) -->
-    <string name="new_session_title">Новая сессия</string>
-    <string name="new_session_back">Назад</string>
+    <string name="new_session_title">Создать сессию</string>
     <string name="new_session_fab">Новая сессия</string>
     <string name="new_session_machine">Машина</string>
     <string name="new_session_machines_loading">Загрузка машин…</string>
-    <string name="new_session_no_machines">Нет машин онлайн</string>
+    <string name="new_session_no_machines">Нет доступных машин</string>
     <string name="new_session_runner_spawn_error">Последняя ошибка запуска раннера: %1$s</string>
     <string name="new_session_directory">Каталог</string>
     <string name="new_session_directory_placeholder">/путь/к/проекту</string>
-    <string name="new_session_browse">Обзор каталогов</string>
+    <string name="new_session_browse">Обзор</string>
     <string name="directory_browser_choose_directory">Выбрать каталог</string>
     <string name="directory_browser_up">Перейти в родительский каталог</string>
     <string name="directory_browser_refresh">Обновить</string>
     <string name="directory_browser_show_hidden">Показывать скрытые</string>
     <string name="directory_browser_empty">Нет подкаталогов</string>
     <string name="directory_browser_select_current">Выбрать текущий каталог</string>
-    <string name="new_session_recent_paths">Недавние пути</string>
+    <string name="new_session_recent_paths">Недавние пути:</string>
     <string name="new_session_type">Тип сессии</string>
     <string name="new_session_type_simple">Обычная</string>
     <string name="new_session_type_simple_desc">Использовать выбранный каталог как есть</string>
     <string name="new_session_type_worktree">Worktree</string>
-    <string name="new_session_type_worktree_desc">Создать новый git worktree рядом с репозиторием</string>
+    <string name="new_session_type_worktree_desc">Создать новое рабочее дерево рядом с репозиторием (Cursor использует нативные ~/.cursor/worktrees)</string>
     <string name="new_session_worktree_name">Имя worktree</string>
-    <string name="new_session_worktree_name_placeholder">feature-x (необязательно)</string>
+    <string name="new_session_worktree_name_placeholder">feature-x (по умолчанию 1228-xxxx)</string>
     <string name="new_session_agent">Агент</string>
     <string name="new_session_agent_availability_loading">Проверка установленных агентов…</string>
     <string name="new_session_retry">Повторить</string>
@@ -109,8 +108,7 @@
     <string name="new_session_variant">Вариант</string>
     <string name="new_session_select_variant">Выбрать вариант</string>
     <string name="new_session_cursor_unavailable">Моделей Cursor пока нет. Запустите сессию Cursor один раз или используйте Auto.</string>
-    <string name="new_session_effort">Усилие</string>
-    <string name="new_session_reasoning_effort">Усилие рассуждений</string>
+    <string name="new_session_effort">Уровень рассуждений</string>
     <string name="new_session_permission_mode">Режим разрешений</string>
     <string name="new_session_permission_managed">Управляется агентом</string>
     <string name="new_session_permission_managed_desc">Этот агент сам управляет разрешениями. Режим YOLO недоступен.</string>
@@ -125,10 +123,17 @@
     <string name="new_session_fast_mode">Быстрый режим</string>
     <string name="new_session_fast_mode_standard">Стандартный</string>
     <string name="new_session_fast_mode_fast">Быстрый</string>
-    <string name="new_session_loading">Загрузка…</string>
     <string name="new_session_create">Создать</string>
     <string name="new_session_creating">Создание…</string>
     <string name="new_session_create_and_make_directory">Создать и создать каталог</string>
+    <!-- The create form as the web draws it (web newSession.moreAgents, newSession.agentUnavailableReason.*,
+         newSession.model.optional, runner.skew.updateRequired; the words are the web's own). -->
+    <string name="new_session_more_agents">Другие агенты</string>
+    <string name="new_session_hide_other_agents">Скрыть других агентов</string>
+    <string name="new_session_agent_reason_not_found">Не установлен или отсутствует в PATH</string>
+    <string name="new_session_agent_reason_invalid_configuration">Недопустимая конфигурация runner</string>
+    <string name="new_session_model_optional">необязательно</string>
+    <string name="new_session_runner_update_required">ТРЕБУЕТСЯ ОБНОВЛЕНИЕ</string>
 
     <!-- Settings scaffold (B-M4e) -->
     <string name="settings_title">Настройки</string>
@@ -1025,19 +1030,19 @@
     <string name="pairing_notice_passkey_session_invalid">Вход по ключу доступа завершён — ключ удалён, токен доступа хаба изменился или сессия истекла. Войдите снова, чтобы продолжить.</string>
 
     <!-- New session form notices (B-M3d) -->
-    <string name="new_session_error_worktree_missing">Для сессий worktree нужен существующий каталог репозитория.</string>
+    <string name="new_session_error_worktree_missing">Сессии с рабочим деревом требуют существующего каталога репозитория.</string>
     <string name="new_session_error_directory_missing">Каталог не существует. При создании сессии он будет создан автоматически.</string>
-    <string name="new_session_error_directory_missing_confirm">Каталог не существует. Нажмите «Создать» ещё раз, чтобы создать его автоматически.</string>
+    <string name="new_session_error_directory_missing_confirm">Каталог не существует. Нажмите ещё раз, чтобы создать его автоматически.</string>
     <string name="new_session_error_create">Не удалось создать сессию</string>
     <string name="new_session_error_codex_models">Не удалось загрузить модели Codex</string>
     <string name="new_session_error_models_detail">Не удалось загрузить модели: %1$s</string>
     <string name="new_session_error_worktree_name">Имя должно содержать хотя бы одну букву или цифру</string>
     <string name="new_session_error_directory_outside_workspace_roots">Каталог должен находиться внутри одного из корней рабочего пространства этой машины.</string>
     <string name="directory_browser_error">Не удалось просмотреть каталоги</string>
-    <string name="new_session_error_agent_availability">Не удалось проверить установленных агентов</string>
-    <string name="new_session_error_runner_upgrade_required">Обновите и перезапустите раннер HAPI этой машины перед созданием сессий.</string>
-    <string name="new_session_error_no_available_agents">На этой машине не установлено ни одного поддерживаемого агента.</string>
-    <string name="new_session_error_selected_agent_unavailable">Выбранный агент недоступен на этой машине.</string>
+    <string name="new_session_error_agent_availability">Не удалось проверить установленных агентов.</string>
+    <string name="new_session_error_runner_upgrade_required">Перед созданием сессий обновите и перезапустите раннер HAPI на этой машине.</string>
+    <string name="new_session_error_no_available_agents">На этой машине не установлены поддерживаемые агенты.</string>
+    <string name="new_session_error_selected_agent_unavailable">Выбранный агент больше недоступен на этой машине. Обновите список и выберите другого агента.</string>
     <string name="chat_back_to_latest">К последним</string>
     <string name="chat_history_retry">Не удалось загрузить историю. Нажмите, чтобы повторить.</string>
     <string name="chat_history_continue">Продолжить загрузку истории</string>

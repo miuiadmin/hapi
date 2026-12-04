@@ -38,12 +38,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 
-/** The web's two input heights: a form field (`py-2.5`, 46px, 16px text) and the small one of the machines page (`py-1`, 30px, 14px text). */
-enum class HapiTextFieldSize { Field, Compact }
+/**
+ * The web's three input heights: a dialog's form field (`py-2.5`, 46px, 16px text), the small one of the machines page and the create form's worktree name (`px-2 py-1`, 30px, 14px text), and the create form's directory (`p-2`, 38px, 14px text).
+ */
+enum class HapiTextFieldSize { Field, Compact, Roomy }
 
 /**
  * The web's text input — `pl-3 pr-12 py-2.5 text-base` in a dialog's form,
@@ -53,10 +56,13 @@ enum class HapiTextFieldSize { Field, Compact }
  * names the box to tests (the field in it is `"$tag-input"`), [label] to
  * accessibility services.
  *
- * How it shows the focus is the two pages' two ways: the machines page
- * turns its hairline into the link color; a dialog's form field
- * ([focusRing]) keeps a transparent hairline inside a 2px ring in the button
- * color (`focus:ring-2 focus:ring-[var(--app-button)] focus:border-transparent`).
+ * How it shows the focus is the web's three ways: the machines page turns its
+ * hairline into the link color; a dialog's form field ([focusRing]) keeps a
+ * transparent hairline inside a 2px ring in the button color (`focus:ring-2
+ * focus:ring-[var(--app-button)] focus:border-transparent`); the create form's
+ * fields ([focusRing] with [ringKeepsBorder]) keep their hairline inside a 2px
+ * ring in the link color (`focus:ring-2 focus:ring-[var(--app-link)]`). The
+ * corners are the web's 8px unless the page's own are other ([cornerRadius]).
  */
 @Composable
 fun HapiTextField(
@@ -73,12 +79,22 @@ fun HapiTextField(
     autoFocus: Boolean = false,
     size: HapiTextFieldSize = HapiTextFieldSize.Field,
     focusRing: Boolean = false,
+    ringKeepsBorder: Boolean = false,
+    cornerRadius: Dp = 8.dp,
 ) {
     val tokens = MaterialTheme.hapiTokens
     var focused by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) { if (autoFocus) focusRequester.requestFocus() }
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(cornerRadius)
+    // The color of a focused field's 2px ring; its hairline stays or gives way to the ring, as the page has it.
+    val ring = if (ringKeepsBorder) tokens.link else tokens.button
+    val hairline = when {
+        focused && focusRing -> if (ringKeepsBorder) tokens.border else Color.Transparent
+        focused -> tokens.link
+        else -> tokens.border
+    }
+    val inner = if (size == HapiTextFieldSize.Field) 10.dp else if (size == HapiTextFieldSize.Roomy) 8.dp else 4.dp
     val textStyle = if (size == HapiTextFieldSize.Field) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium
     // The box is one node — hairline included — to tests and to accessibility services; the field inside is another.
     Box(
@@ -88,25 +104,21 @@ fun HapiTextField(
             .let { if (enabled) it else it.alpha(0.6f) }
             .drawBehind {
                 if (focused && focusRing) {
-                    val ring = 2.dp.toPx()
+                    val width = 2.dp.toPx()
                     // `this.size`: the box being drawn (the parameter of the same name is the field's height).
                     val box = this.size
                     drawRoundRect(
-                        color = tokens.button,
-                        topLeft = Offset(-ring, -ring),
-                        size = Size(box.width + 2 * ring, box.height + 2 * ring),
-                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
-                        style = Stroke(width = ring),
+                        color = ring,
+                        topLeft = Offset(-width, -width),
+                        size = Size(box.width + 2 * width, box.height + 2 * width),
+                        cornerRadius = CornerRadius((cornerRadius + 2.dp).toPx(), (cornerRadius + 2.dp).toPx()),
+                        style = Stroke(width = width),
                     )
                 }
             }
             .border(
                 1.dp,
-                when {
-                    focused && focusRing -> Color.Transparent
-                    focused -> tokens.link
-                    else -> tokens.border
-                },
+                hairline,
                 shape,
             )
             .background(tokens.bg, shape)
@@ -115,9 +127,9 @@ fun HapiTextField(
             .padding(1.dp)
             .padding(
                 start = if (size == HapiTextFieldSize.Field) 11.dp else 8.dp,
-                top = if (size == HapiTextFieldSize.Field) 10.dp else 4.dp,
+                top = inner,
                 end = if (size == HapiTextFieldSize.Field) 47.dp else 8.dp,
-                bottom = if (size == HapiTextFieldSize.Field) 10.dp else 4.dp,
+                bottom = inner,
             ),
     ) {
         BasicTextField(

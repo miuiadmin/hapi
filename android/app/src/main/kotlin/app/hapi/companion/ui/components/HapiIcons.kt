@@ -79,6 +79,7 @@ object HapiIcons {
     val Photo: ImageVector by lazy { webIcon(Specs.Photo) }
     val Camera: ImageVector by lazy { webIcon(Specs.Camera) }
     val File: ImageVector by lazy { webIcon(Specs.File) }
+    val Folder: ImageVector by lazy { webIcon(Specs.Folder) }
     val AttachmentRemove: ImageVector by lazy { webIcon(Specs.AttachmentRemove) }
     val AttachmentError: ImageVector by lazy { webIcon(Specs.AttachmentError) }
     val AttachmentDrag: ImageVector by lazy { webIcon(Specs.AttachmentDrag) }
@@ -186,6 +187,7 @@ object HapiIcons {
         "photo" to Specs.Photo,
         "camera" to Specs.Camera,
         "file" to Specs.File,
+        "folder" to Specs.Folder,
         "attachment-remove" to Specs.AttachmentRemove,
         "attachment-error" to Specs.AttachmentError,
         "attachment-drag" to Specs.AttachmentDrag,
@@ -694,6 +696,9 @@ object HapiIcons {
                 shape("M14 3v5h5M9 13h6M9 17h6"),
             ),
         )
+
+        /** `FolderIcon` — `components/NewSession/DirectorySection.tsx`. */
+        val Folder = spec("Folder", stroke = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round, shapes = arrayOf(shape("M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z")))
 
         /** `RemoveIcon` — `components/AssistantChat/AttachmentItem.tsx`. */
         val AttachmentRemove = spec(

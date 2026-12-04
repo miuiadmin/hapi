@@ -2667,4 +2667,103 @@ class NewSessionViewModelTest {
         assertEquals("rpc down", vm.piImport.state.value.error)
         assertEquals("rpc down", vm.uiState.value.piImport.error)
     }
+
+    // ------------------------------------------------ the page's own facts (batch 42)
+
+    /** Web `agentOptions`: a flavor the hub did not speak of is "not installed"; one it refused for its configuration says so. */
+    @Test
+    fun `the agents the machine lacks are listed with why`() = runTest {
+        val gateway = FakeGateway().apply {
+            availabilityResult = AgentAvailabilityResponse(
+                listOf(
+                    AgentAvailabilityEntry(agent = "claude", available = true),
+                    AgentAvailabilityEntry(agent = "codex", available = false, reason = "invalid_configuration"),
+                ),
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals(listOf("claude"), state.agents.map { it.value })
+        val others = state.unavailableAgents
+        assertEquals(
+            AgentFlavor.CREATABLE.map { it.id }.filter { it != "claude" },
+            others.map { it.value },
+            "every other creatable flavor, in the catalog's order",
+        )
+        assertTrue(others.single { it.value == "codex" }.invalidConfiguration)
+        assertFalse(others.single { it.value == "cursor" }.invalidConfiguration, "not spoken of: not found")
+        assertEquals("Antigravity", others.first().label)
+        assertFalse(state.noAgentsAvailable)
+        assertNull(state.agentAvailabilityError)
+    }
+
+    /** Web: a machine with no supported agent is the page's own red line, not a failed check — and nothing is spawned for it. */
+    @Test
+    fun `a machine with no supported agent is its own line`() = runTest {
+        val gateway = FakeGateway().apply {
+            availabilityResult = AgentAvailabilityResponse(
+                listOf(AgentAvailabilityEntry(agent = "claude", available = false, reason = "not_found")),
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state.noAgentsAvailable)
+        assertNull(state.agentAvailabilityError)
+        assertEquals(AgentFlavor.CREATABLE.size, state.unavailableAgents.size)
+        assertFalse(state.canCreate)
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+        vm.create()
+        advanceUntilIdle()
+        assertEquals(NewSessionStrings().selectedAgentUnavailable, vm.uiState.value.spawnError)
+        assertTrue(gateway.spawnCalls.isEmpty())
+    }
+
+    /** While the check runs, and after it failed, no agent is listed as lacking: the web's `agentOptions` is empty then. */
+    @Test
+    fun `a running or failed check lists no agents`() = runTest {
+        val gateway = FakeGateway().apply { availabilityThrows = ApiError(status = 500, code = "boom", body = null) }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        assertTrue(vm.uiState.value.agentAvailabilityLoading)
+        assertTrue(vm.uiState.value.unavailableAgents.isEmpty())
+        assertFalse(vm.uiState.value.noAgentsAvailable)
+
+        advanceUntilIdle()
+        assertNotNull(vm.uiState.value.agentAvailabilityError)
+        assertTrue(vm.uiState.value.unavailableAgents.isEmpty())
+        assertFalse(vm.uiState.value.noAgentsAvailable)
+    }
+
+    /** Web `getMachineOptionLabel`: an online machine whose runner is skewed says so at the end of its option. */
+    @Test
+    fun `a skewed runner is said in the machine option`() {
+        fun option(capabilities: List<String>?, active: Boolean = true): MachineOptionUi = NewSessionViewModel.machineOption(
+            machine("ref").copy(
+                active = active,
+                metadata = MachineMetadata(
+                    host = "ref-local",
+                    platform = "darwin",
+                    happyCliVersion = "0.36.5",
+                    displayName = "Ref Mac",
+                    capabilities = capabilities,
+                ),
+            ),
+        )
+        assertEquals("Ref Mac (darwin) · CLI 0.36.5", option(listOf("agent-availability", "cursor-chat-store-status")).label)
+        assertFalse(option(listOf("agent-availability", "cursor-chat-store-status")).needsUpdate)
+        assertTrue(option(listOf("agent-availability")).needsUpdate)
+        assertTrue(option(null).needsUpdate, "a runner that said nothing is skewed")
+        assertFalse(option(null, active = false).needsUpdate, "only an online one, as on the web")
+        assertEquals("devbox (linux) · CLI 1.0.0", NewSessionViewModel.machineOption(machine("m1")).label)
+    }
+
+    /** Web `CLAUDE_EFFORT_OPTIONS`: the unset row reads Default, as every effort list's does. */
+    @Test
+    fun `claude's unset effort reads Default`() {
+        assertEquals(listOf("Default", "Low", "Medium", "High", "XHigh", "Max"), NewSessionCatalogs.CLAUDE_EFFORTS.map { it.label })
+    }
 }
