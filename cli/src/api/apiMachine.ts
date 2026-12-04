@@ -102,6 +102,7 @@ import { UsageQueryService } from '@/usageQuery/service'
 import { AgentModelConfigService } from '@/agentModelConfig/service'
 import { collectModelSetup } from '@/agentModelConfig/collect'
 import { probeModelSources } from '@/agentModelConfig/probe'
+import { currentSetupFingerprint, setupFiles, startSetupFingerprintWatcher } from '@/agentModelConfig/setupFingerprint'
 import type { InspectAgentModelConfigResponse, MachineAgentModelConfigReport } from '@hapi/protocol/agentModelConfig'
 import {
     SessionLaunchPlanSchema,
@@ -292,6 +293,9 @@ export class ApiMachineClient {
                 return await probeModelSources(params)
             }
         )
+
+        // The fingerprint of this machine's setup files, recomputed in the background (the heartbeat never waits on the disk).
+        startSetupFingerprintWatcher(setupFiles())
 
         this.rpcHandlerManager.registerHandler(
             RPC_METHODS.UsageQueryGetSettings,
@@ -1047,6 +1051,8 @@ export class ApiMachineClient {
             health?: unknown
             aliveSessions?: string[]
             agentModelConfig?: MachineAgentModelConfigReport
+            /** Of this machine's setup files as last computed in the background; the hub reads the machine again when it changes. */
+            modelSetup?: { fingerprint: string }
         } = {
             machineId: this.machine.id,
             time: Date.now(),
@@ -1063,6 +1069,11 @@ export class ApiMachineClient {
         const modelConfigReport = this.agentModelConfigService.currentReport()
         if (modelConfigReport) {
             payload.agentModelConfig = modelConfigReport
+        }
+        // Only the runner daemon's heartbeat speaks for the machine (same rule as `aliveSessions`).
+        const setupFingerprint = aliveSessions ? currentSetupFingerprint() : undefined
+        if (setupFingerprint) {
+            payload.modelSetup = { fingerprint: setupFingerprint }
         }
         this.socket.emit('machine-alive', payload)
         const installedCliMtimeMs = getInstalledCliMtimeMs()

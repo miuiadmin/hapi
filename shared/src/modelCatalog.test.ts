@@ -4,7 +4,10 @@ import {
     CATALOG_DSH_ROUTE_PATTERN,
     CLAUDE_LAUNCH_ENV_KEY_SET,
     CollectModelSetupResponseSchema,
+    DSH_PROTOCOLS,
+    DSH_DEFAULT_PROTOCOL,
     ModelCatalogSchema,
+    ProbeModelSourcesRequestSchema,
     ProbeModelSourcesResponseSchema,
     SessionLaunchPlanSchema,
     catalogKeyEnvName,
@@ -18,7 +21,7 @@ import {
     sourceIdOfCatalogRoute,
     stripClaude1mSuffix,
 } from './modelCatalog'
-import { CURRENT_MACHINE_CAPABILITIES, MACHINE_CAPABILITIES } from './runnerCapabilities'
+import { CURRENT_MACHINE_CAPABILITIES, MACHINE_CAPABILITIES, REQUIRED_MACHINE_CAPABILITIES } from './runnerCapabilities'
 import { RPC_METHODS } from './rpcMethods'
 
 const SOURCE_ID = 'src_1a2b3c4d'
@@ -131,5 +134,63 @@ describe('model catalog contract', () => {
     it('is advertised by this CLI generation as a machine capability that is not required', () => {
         expect(MACHINE_CAPABILITIES.ModelCatalog).toBe(RPC_METHODS.CollectModelSetup)
         expect(CURRENT_MACHINE_CAPABILITIES).toContain(MACHINE_CAPABILITIES.ModelCatalog)
+    })
+
+    it('reads the dsh routes of a machine, with every protocol, strictly', () => {
+        expect(DSH_PROTOCOLS).toEqual(['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'])
+        expect(DSH_DEFAULT_PROTOCOL).toBe('anthropic-messages')
+        const route = { api: 'anthropic-messages', baseURL: 'https://gw.example.com', apiKeyEnv: 'SHADOW_KEY', models: [{ id: 'm1', name: 'M1', contextWindow: 200000, reasoningEfforts: { off: null, high: 'high' } }] }
+        const report = { dsh: { status: 'routes', baseUrl: null, apiKey: null, defaultModelId: null, models: [], piAi: { providers: { shadow: route }, keys: { shadow: { apiKey: 'ks', machineLocal: false } } } } }
+        // Taken as it is, whatever else the route says.
+        expect(CollectModelSetupResponseSchema.parse(report)).toEqual(report)
+        // The answer keeps nothing an older hub does not know: its strict check would refuse the whole machine.
+        expect(CollectModelSetupResponseSchema.safeParse({ ...report, setupFingerprint: 'ab'.repeat(32) }).success).toBe(false)
+        // A route's key is reported as a value with a flag, never as a bare string.
+        expect(CollectModelSetupResponseSchema.safeParse({ dsh: { ...report.dsh, piAi: { providers: { shadow: route }, keys: { shadow: 'ks' } } } }).success).toBe(false)
+        expect(CollectModelSetupResponseSchema.safeParse({ dsh: { ...report.dsh, piAi: { providers: { shadow: route }, keys: { shadow: { apiKey: 'ks' } } } } }).success).toBe(false)
+
+        const probe = { sources: [{ id: SOURCE_ID, baseUrl: 'https://gw.example.com/v1', dshKey: 'k', protocol: 'openai-responses' }] }
+        expect(ProbeModelSourcesRequestSchema.parse(probe)).toEqual(probe)
+        expect(() => ProbeModelSourcesRequestSchema.parse({ sources: [{ ...probe.sources[0], protocol: 'grpc' }] })).toThrow()
+    })
+
+    it('carries a machine\'s own routes beside the catalog\'s, each catalog route with its protocol and the models as they were defined', () => {
+        const plan = {
+            catalogRevision: 4,
+            dsh: {
+                ownPiAi: { shadow: { api: 'anthropic-messages', baseURL: 'https://gw.example.com', apiKeyEnv: 'SHADOW_KEY', models: [{ id: 'm1' }] } },
+                routes: [{
+                    route: 'hapi-1a2b3c4d', displayName: 'Vendor', baseUrl: 'https://gw.example.com/v1', apiKeyEnv: 'HAPI_DSH_KEY_1a2b3c4d', apiKey: 'k',
+                    api: 'openai-responses', provider: { reasoning: 'high' },
+                    models: [{ id: 'gpt-x' }], rawModels: { 'gpt-x': { id: 'gpt-x', name: 'GPT X', maxTokens: 128000, input: ['text', 'image'] } },
+                }],
+            },
+        }
+        expect(SessionLaunchPlanSchema.parse(plan)).toEqual(plan)
+        expect(() => SessionLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], api: 'grpc' }] } })).toThrow()
+        // A route is a catalog route: a machine's own route id is refused there.
+        expect(() => SessionLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], route: 'shadow' }] } })).toThrow()
+    })
+
+    it('stores a gateway\'s dsh protocol, a model\'s definition as the machine had it, and what a machine\'s routes became', () => {
+        const catalog = ModelCatalogSchema.parse({
+            revision: 1,
+            updatedAt: 1,
+            sources: [{ id: SOURCE_ID, name: 'Vendor', baseUrl: 'https://gw.example.com/v1', dsh: { apiKey: 'k2', keyEdited: false, protocol: 'openai-responses', provider: { reasoning: 'high' } }, discoveredAt: null }],
+            models: [{ id: 'm_00000001', sourceId: SOURCE_ID, model: 'gpt-x', agents: ['dsh'], shownInPicker: true, origin: 'machine', dshModel: { id: 'gpt-x', name: 'GPT X', maxTokens: 128000 } }],
+            machines: { m1: { name: 'work', collectedAt: 1, setupFingerprint: 'ab'.repeat(32), dsh: { status: 'routes', defaultModelId: null, ownPiAi: { vendor: { api: 'openai-responses' } }, routeSources: { vendor: SOURCE_ID } } } },
+        })
+        expect(catalog.machines.m1?.dsh?.routeSources).toEqual({ vendor: SOURCE_ID })
+        expect(() => ModelCatalogSchema.parse({ ...catalog, sources: [{ ...catalog.sources[0], dsh: { ...catalog.sources[0]!.dsh!, protocol: 'grpc' } }] })).toThrow()
+        expect(() => ModelCatalogSchema.parse({ ...catalog, machines: { m1: { ...catalog.machines.m1!, setupFingerprint: 'not-a-fingerprint' } } })).toThrow()
+        expect(() => ModelCatalogSchema.parse({ ...catalog, machines: { m1: { ...catalog.machines.m1!, dsh: { ...catalog.machines.m1!.dsh!, routeSources: { vendor: 'not-a-source' } } } } })).toThrow()
+        // A gateway without a Claude key never reaches Claude Code: nothing to give.
+        expect(catalog.sources[0]?.claude).toBeUndefined()
+    })
+
+    it('names the capability of a runner that can carry its machine\'s own routes; it is not required', () => {
+        expect(MACHINE_CAPABILITIES.ModelCatalogRoutes).toBe('model-catalog-routes')
+        expect(CURRENT_MACHINE_CAPABILITIES).toContain(MACHINE_CAPABILITIES.ModelCatalogRoutes)
+        expect(REQUIRED_MACHINE_CAPABILITIES).not.toContain(MACHINE_CAPABILITIES.ModelCatalogRoutes)
     })
 })

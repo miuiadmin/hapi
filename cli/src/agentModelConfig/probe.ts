@@ -1,5 +1,7 @@
 import {
+    DSH_DEFAULT_PROTOCOL,
     ProbeModelSourcesRequestSchema,
+    type DshProtocol,
     type ProbeModelSourceResult,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
@@ -82,7 +84,9 @@ function extractModelIds(parsed: unknown): string[] | null {
     if (Array.isArray(parsed.models)) {
         for (const entry of parsed.models) {
             if (isPlainObject(entry) && !isNonChatOnlyModel(entry)) {
-                pushUniqueId(entry.id ?? entry.name, seen, out)
+                const raw = entry.id ?? entry.name
+                // Gemini-style listings name a model "models/<id>".
+                pushUniqueId(typeof raw === 'string' && raw.startsWith('models/') ? raw.slice('models/'.length) : raw, seen, out)
             }
             if (out.length >= MAX_LISTED_MODELS) break
         }
@@ -91,11 +95,22 @@ function extractModelIds(parsed: unknown): string[] | null {
     return null
 }
 
-/** Candidate model-list URLs for a gateway root, ordered from most direct to suffix-stripped fallbacks. */
-function buildModelsCandidateUrls(root: string): string[] {
+/**
+ * Candidate model-list URLs for a gateway root, ordered from most direct to
+ * suffix-stripped fallbacks. A Gemini-native route's root ends in `/v1beta`
+ * and lists at `/models`; the others list at `/v1/models` or `/models`.
+ */
+function buildModelsCandidateUrls(root: string, protocol: DshProtocol = DSH_DEFAULT_PROTOCOL): string[] {
     const urls: string[] = []
     const add = (url: string) => {
         if (!urls.includes(url)) urls.push(url)
+    }
+    if (protocol === 'google-generative-ai') {
+        add(`${root}/models`)
+        add(`${root}/v1beta/models`)
+    } else if (/\/v\d+[a-z]*$/i.test(root)) {
+        // A root that already ends in a version segment (a dsh route's usually does: `…/v1`) lists at its own `/models`.
+        add(`${root}/models`)
     }
     add(`${root}/v1/models`)
     add(`${root}/models`)
@@ -159,12 +174,54 @@ async function discardBody(response: Response): Promise<void> {
     }
 }
 
-function buildAuthHeaders(apiKey: string, extra?: Record<string, string>): Record<string, string> {
+/**
+ * How a protocol's key travels: dsh sends an anthropic-messages key in
+ * `x-api-key`, an OpenAI-protocol key as a bearer token, and a
+ * google-generative-ai key in `x-goog-api-key` (measured against dsh
+ * 0.2.2-rc.5). Both forms the protocol could take are offered, so gateways
+ * that accept either answer.
+ */
+function buildAuthHeaders(apiKey: string, protocol: DshProtocol = DSH_DEFAULT_PROTOCOL, extra?: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = { 'User-Agent': PROBE_USER_AGENT }
+    if (protocol === 'google-generative-ai') {
+        headers['x-goog-api-key'] = apiKey
+        headers.Authorization = `Bearer ${apiKey}`
+    } else if (protocol === 'openai-responses' || protocol === 'openai-completions') {
+        headers.Authorization = `Bearer ${apiKey}`
+    } else {
+        headers.Authorization = `Bearer ${apiKey}`
+        headers['x-api-key'] = apiKey
+    }
+    return { ...headers, ...extra }
+}
+
+/** The one-token request a gateway gets when it lists nothing: one turn on `probeModel`, in the route's protocol. */
+function oneTokenRequest(root: string, protocol: DshProtocol, probeModel: string): { url: string; headers: Record<string, string>; body: string } {
+    if (protocol === 'google-generative-ai') {
+        return {
+            url: `${root}/models/${encodeURIComponent(probeModel)}:generateContent`,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1 } }),
+        }
+    }
+    if (protocol === 'openai-responses') {
+        return {
+            url: `${root}/responses`,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model: probeModel, input: 'hi', max_output_tokens: 1 }),
+        }
+    }
+    if (protocol === 'openai-completions') {
+        return {
+            url: `${root}/chat/completions`,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model: probeModel, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 }),
+        }
+    }
     return {
-        Authorization: `Bearer ${apiKey}`,
-        'x-api-key': apiKey,
-        'User-Agent': PROBE_USER_AGENT,
-        ...extra,
+        url: `${root}/v1/messages`,
+        headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model: probeModel, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
     }
 }
 
@@ -173,7 +230,8 @@ async function probeSingleKey(
     apiKey: string | undefined,
     probeModel: string | undefined,
     fetchImpl: typeof globalThis.fetch,
-    timeoutMs: number
+    timeoutMs: number,
+    protocol: DshProtocol = DSH_DEFAULT_PROTOCOL
 ): Promise<ProbeModelSourceResult> {
     if (!apiKey) {
         return { state: 'skipped', reasonCode: 'no-key' }
@@ -190,7 +248,7 @@ async function probeSingleKey(
         const outcome = await fetchWithTimeout(
             fetchImpl,
             url,
-            { method: 'GET', headers: buildAuthHeaders(apiKey) },
+            { method: 'GET', headers: buildAuthHeaders(apiKey, protocol) },
             timeoutMs
         )
         if (!outcome.ok) {
@@ -246,7 +304,7 @@ async function probeSingleKey(
 
     // 1. Try GET model-list endpoints ({root}/v1/models, {root}/models, and compat-suffix-stripped roots).
     let lastMissStatus = 404
-    for (const candidateUrl of buildModelsCandidateUrls(root)) {
+    for (const candidateUrl of buildModelsCandidateUrls(root, protocol)) {
         const attempt = await tryModelsEndpoint(candidateUrl)
         if (attempt.done) return attempt.result
         lastMissStatus = attempt.status
@@ -262,20 +320,14 @@ async function probeSingleKey(
         }
     }
 
+    const one = oneTokenRequest(root, protocol, probeModel)
     const postOutcome = await fetchWithTimeout(
         fetchImpl,
-        `${root}/v1/messages`,
+        one.url,
         {
             method: 'POST',
-            headers: buildAuthHeaders(apiKey, {
-                'content-type': 'application/json',
-                'anthropic-version': '2023-06-01',
-            }),
-            body: JSON.stringify({
-                model: probeModel,
-                max_tokens: 1,
-                messages: [{ role: 'user', content: 'hi' }],
-            }),
+            headers: buildAuthHeaders(apiKey, protocol, one.headers),
+            body: one.body,
         },
         timeoutMs
     )
@@ -345,7 +397,7 @@ export async function probeModelSources(
         tasks.push(() => probeSingleKey(source.baseUrl, source.claudeKey, source.probeModel, fetchImpl, timeoutMs))
 
         slots.push({ sourceIndex: i, agent: 'dsh' })
-        tasks.push(() => probeSingleKey(source.baseUrl, source.dshKey, source.probeModel, fetchImpl, timeoutMs))
+        tasks.push(() => probeSingleKey(source.baseUrl, source.dshKey, source.probeModel, fetchImpl, timeoutMs, source.protocol))
     }
 
     const flatResults = await runWithConcurrency(tasks, concurrency)

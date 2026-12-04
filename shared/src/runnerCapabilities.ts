@@ -43,6 +43,8 @@ export const MACHINE_CAPABILITIES = {
     AgentModelConfig: RPC_METHODS.ApplyAgentModelConfig,
     /** Read this machine's gateways, keys and models, probe gateways from it, and start sessions from a launch plan. */
     ModelCatalog: RPC_METHODS.CollectModelSetup,
+    /** Also carries a machine's own dsh routes in a launch plan, and routes of every dsh protocol: the plan then has fields only these runners know. */
+    ModelCatalogRoutes: 'model-catalog-routes',
 } as const
 
 export type MachineCapability =
@@ -60,6 +62,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.LocalSessionImport,
     MACHINE_CAPABILITIES.AgentModelConfig,
     MACHINE_CAPABILITIES.ModelCatalog,
+    MACHINE_CAPABILITIES.ModelCatalogRoutes,
 ]
 
 /**

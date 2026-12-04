@@ -28,6 +28,7 @@ import {
     DshUnavailableError,
     envWithoutSecrets,
     extractDshCollectDetails,
+    extractDshPiAiConfig,
     extractModelPlugins,
     inspectDshModelConfig,
     isSecretConfigEntry,
@@ -279,11 +280,11 @@ async function collectClaudeSetup(
 // dsh
 // ---------------------------------------------------------------------------
 
-async function readDshCredentialsFile(
-    dshHome: string,
-    apiKeyEnv: string
-): Promise<{ exists: boolean; ownerOnly: boolean; apiKey: string | null; hasAccountRecord: boolean }> {
-    const absent = { exists: false, ownerOnly: false, apiKey: null, hasAccountRecord: false }
+type DshCredentials = { exists: boolean; ownerOnly: boolean; refs: Record<string, unknown>; hasAccountRecord: boolean }
+
+/** The references of `~/.dsh/.credentials.yaml` (`refs`: environment variable name → key). Read only when the file is for its owner alone. */
+async function readDshCredentialsRefs(dshHome: string): Promise<DshCredentials> {
+    const absent: DshCredentials = { exists: false, ownerOnly: false, refs: {}, hasAccountRecord: false }
     const credPath = join(dshHome, '.credentials.yaml')
     let st
     try {
@@ -297,24 +298,28 @@ async function readDshCredentialsFile(
     const ownerOnly = process.platform === 'win32' || (st.mode & 0o077) === 0
     // Only read when owner-only (matches dsh-credentials-local's 0600 requirement).
     if (!ownerOnly) {
-        return { exists: true, ownerOnly: false, apiKey: null, hasAccountRecord: false }
+        return { exists: true, ownerOnly: false, refs: {}, hasAccountRecord: false }
     }
     let parsed: unknown
     try {
         const raw = await readFile(credPath, 'utf8')
         parsed = parseYaml(raw)
     } catch {
-        return { exists: true, ownerOnly: true, apiKey: null, hasAccountRecord: false }
+        return { exists: true, ownerOnly: true, refs: {}, hasAccountRecord: false }
     }
     if (!isPlainObject(parsed)) {
-        return { exists: true, ownerOnly: true, apiKey: null, hasAccountRecord: false }
+        return { exists: true, ownerOnly: true, refs: {}, hasAccountRecord: false }
     }
-    const refs = isPlainObject(parsed.refs) ? parsed.refs : null
-    const rawKey = refs ? nonEmptyString(refs[apiKeyEnv]) : undefined
-    const apiKey = rawKey && rawKey.length <= MAX_KEY_LENGTH ? rawKey : null
+    const refs = isPlainObject(parsed.refs) ? parsed.refs : {}
     const records = isPlainObject(parsed.records) ? parsed.records : null
     const hasAccountRecord = Boolean(records && records['deepseek-account-platform/default'])
-    return { exists: true, ownerOnly: true, apiKey, hasAccountRecord }
+    return { exists: true, ownerOnly: true, refs, hasAccountRecord }
+}
+
+/** The key a route's `apiKeyEnv` names in the credentials file, when it is there and looks like a key. */
+function referencedKey(credentials: DshCredentials, apiKeyEnv: string): string | null {
+    const rawKey = nonEmptyString(credentials.refs[apiKeyEnv])
+    return rawKey && rawKey.length <= MAX_KEY_LENGTH ? rawKey : null
 }
 
 /** Whether one of the machine's own dsh patch files configures a model plugin (`llm-deepseek`, `acp`, `agent-default-model`). */
@@ -446,11 +451,14 @@ async function collectDshSetup(
     const apiKeyEnv = details.apiKeyEnv ?? DSH_DEFAULT_API_KEY_ENV
     const envKey = nonEmptyString(env[apiKeyEnv])
     let apiKey: string | null = envKey && envKey.length <= MAX_KEY_LENGTH ? envKey : null
-    const credentials = apiKey === null
-        ? await readDshCredentialsFile(dshHome, apiKeyEnv)
-        : { exists: false, ownerOnly: false, apiKey: null, hasAccountRecord: false }
+    // The machine's own dsh routes (`llm-pi-ai`), when it has any: what the hub has to repeat in every launch plan.
+    const piAi = details.piAiConfigured ? extractDshPiAiConfig(dumpStdout) : ({ present: false } as const)
+    const piAiRepeatable = piAi.present && piAi.repeatable
+    const credentials = apiKey === null || piAiRepeatable
+        ? await readDshCredentialsRefs(dshHome)
+        : { exists: false, ownerOnly: false, refs: {}, hasAccountRecord: false }
     if (apiKey === null) {
-        apiKey = credentials.apiKey
+        apiKey = referencedKey(credentials, apiKeyEnv)
     }
 
     // What a new ACP session on this machine starts with is `acp.model`;
@@ -464,9 +472,11 @@ async function collectDshSetup(
 
     let status: ModelCatalogAgentStatus
     let note: string | undefined
-    if (details.piAiConfigured) {
+    if (piAi.present && !piAi.repeatable) {
         status = 'legacy'
-        note = 'Machine configures custom llm-pi-ai routes; leaving DSH unmanaged'
+        note = `DSH routes of this machine cannot be repeated (${piAi.reason}); leaving DSH unmanaged`
+    } else if (piAi.present) {
+        status = 'routes'
     } else if (details.llmSecretKeys.length > 0) {
         status = 'legacy'
         note = 'DSH llm-deepseek config contains an inline credential field'
@@ -544,6 +554,22 @@ async function collectDshSetup(
         }
     }
 
+    // For each of the machine's routes: the value of the key its `apiKeyEnv` names, and whether the
+    // route can only work on this machine (it points at this machine itself).
+    let piAiReport: NonNullable<NonNullable<CollectModelSetupResponse['dsh']>['piAi']> | undefined
+    if (piAiRepeatable) {
+        const keys: Record<string, { apiKey: string | null; machineLocal: boolean }> = {}
+        for (const [routeId, provider] of Object.entries(piAi.providers)) {
+            const routeKeyEnv = nonEmptyString(provider.apiKeyEnv)
+            const fromEnv = routeKeyEnv ? nonEmptyString(env[routeKeyEnv]) : undefined
+            const routeKey = fromEnv && fromEnv.length <= MAX_KEY_LENGTH
+                ? fromEnv
+                : (routeKeyEnv ? referencedKey(credentials, routeKeyEnv) : null)
+            keys[routeId] = { apiKey: routeKey, machineLocal: isLoopbackUrl(provider.baseURL) }
+        }
+        piAiReport = { providers: piAi.providers, keys }
+    }
+
     const notes = [
         ...(overlayBroken ? ['dsh does not start with the hub overlay on this machine'] : []),
         ...(note ? [note] : []),
@@ -556,6 +582,18 @@ async function collectDshSetup(
         defaultModelId,
         models,
         ...(ownLlmConfig ? { ownLlmConfig } : {}),
+        ...(piAiReport ? { piAi: piAiReport } : {}),
+    }
+}
+
+/** Whether a route's address is this machine itself (`127.0.0.1`, `localhost`, `::1`): such a route works nowhere else. */
+function isLoopbackUrl(raw: unknown): boolean {
+    if (typeof raw !== 'string') return false
+    try {
+        const hostname = new URL(raw).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+        return hostname === 'localhost' || hostname === '::1' || /^127\./.test(hostname)
+    } catch {
+        return false
     }
 }
 
@@ -564,10 +602,12 @@ async function collectDshSetup(
  * Code and dsh. The returned keys travel only back to the hub over the
  * authenticated RPC channel and are never logged.
  *
- * `status`: `managed` = address and key could be read; `legacy` = the agent
- * is set up in a way the catalog cannot hand out (or its key cannot be read),
- * so the hub leaves its sessions alone; `unconfigured` = nothing of its own;
- * `unsupported` = dsh cannot be asked here.
+ * `status`: `managed` = address and key could be read; `routes` = dsh has
+ * routes of its own that the catalog repeats as they are (their keys are read
+ * by the names they give); `legacy` = the agent is set up in a way the catalog
+ * cannot hand out or repeat (or its key cannot be read), so the hub leaves its
+ * sessions alone; `unconfigured` = nothing of its own; `unsupported` = dsh
+ * cannot be asked here.
  */
 export async function collectModelSetup(
     request?: CollectModelSetupRequest | unknown,
@@ -585,6 +625,8 @@ export async function collectModelSetup(
         }
     }
 
+    // The answer keeps the shape an older hub can read (its checks reject what it does not
+    // know): the fingerprint of the machine's setup files travels with the heartbeat instead.
     const response: CollectModelSetupResponse = {}
     if (agents.includes('claude')) {
         response.claude = await collectClaudeSetup(deps)

@@ -24,6 +24,8 @@ describe('probeModelSources', () => {
         return { url: `http://127.0.0.1:${port}`, server }
     }
 
+    const url0 = (server: Server) => `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
     afterEach(async () => {
         while (servers.length > 0) {
             const server = servers.pop()!
@@ -191,6 +193,101 @@ describe('probeModelSources', () => {
         expect(response.results[2].claude).toMatchObject({ state: 'unreachable', reasonCode: 'timeout' })
         expect(response.results[3].claude).toMatchObject({ state: 'reachable', reasonCode: 'http-502', httpStatus: 502 })
         expect(response.results[4].claude).toMatchObject({ state: 'unreachable', reasonCode: 'network' })
+    })
+
+    it('asks a google-generative-ai route the way dsh does: the key in x-goog-api-key, the list at /models, models named "models/<id>"', async () => {
+        const seen: Array<{ url?: string; goog?: string; xApiKey?: string; auth?: string }> = []
+        const { url } = await startServer((req, res) => {
+            seen.push({ url: req.url, goog: req.headers['x-goog-api-key'] as string | undefined, xApiKey: req.headers['x-api-key'] as string | undefined, auth: req.headers.authorization })
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ models: [{ name: 'models/gemini-4-neon' }, { name: 'models/gemini-3.1-flash' }] }))
+        })
+
+        const response = await probeModelSources({
+            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1beta`, dshKey: 'goog-route-key', protocol: 'google-generative-ai' }],
+        })
+
+        expect(seen).toEqual([{ url: '/v1beta/models', goog: 'goog-route-key', xApiKey: undefined, auth: 'Bearer goog-route-key' }])
+        expect(response.results[0]?.dsh).toMatchObject({ state: 'reachable', reasonCode: 'ok', listedModelIds: ['gemini-4-neon', 'gemini-3.1-flash'] })
+    })
+
+    it('asks a google-generative-ai route for one turn when it lists nothing', async () => {
+        const seen: Array<{ method?: string; url?: string; goog?: string; body: unknown }> = []
+        const { url } = await startServer((req, res, requestBody) => {
+            if (req.method === 'GET') {
+                res.writeHead(404)
+                res.end()
+                return
+            }
+            seen.push({ method: req.method, url: req.url, goog: req.headers['x-goog-api-key'] as string | undefined, body: JSON.parse(requestBody || 'null') })
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ candidates: [] }))
+        })
+
+        const response = await probeModelSources({
+            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1beta`, dshKey: 'goog-route-key', protocol: 'google-generative-ai', probeModel: 'gemini-4-neon' }],
+        })
+
+        expect(seen).toEqual([{
+            method: 'POST',
+            url: '/v1beta/models/gemini-4-neon:generateContent',
+            goog: 'goog-route-key',
+            body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1 } },
+        }])
+        expect(response.results[0]?.dsh).toMatchObject({ state: 'reachable', reasonCode: 'ok' })
+    })
+
+    it('asks the OpenAI protocols as a bearer token: the list at /models (the route\'s root ends in /v1), then /responses or /chat/completions', async () => {
+        for (const [protocol, path, expectedBody] of [
+            ['openai-responses', '/v1/responses', { model: 'gpt-x', input: 'hi', max_output_tokens: 1 }],
+            ['openai-completions', '/v1/chat/completions', { model: 'gpt-x', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 }],
+        ] as const) {
+            const seen: Array<{ method?: string; url?: string; auth?: string; xApiKey?: string; body: unknown }> = []
+            const { server } = await startServer((req, res, requestBody) => {
+                seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined, body: requestBody ? JSON.parse(requestBody) : null })
+                if (req.method === 'GET' && req.url === '/v1/models') {
+                    res.writeHead(200, { 'content-type': 'application/json' })
+                    res.end(JSON.stringify({ data: [{ id: 'gpt-x' }, { id: 'text-embedding-3-large', supported_endpoint_types: ['embeddings'] }] }))
+                    return
+                }
+                res.writeHead(404)
+                res.end()
+            })
+            servers.push(server)
+
+            const listed = await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url0(server)}/v1`, dshKey: 'openai-route-key', protocol }] })
+            expect(listed.results[0]?.dsh, protocol).toMatchObject({ state: 'reachable', reasonCode: 'ok', listedModelIds: ['gpt-x'] })
+            expect(seen.map((s) => `${s.method} ${s.url}`), protocol).toEqual(['GET /v1/models'])
+            expect(seen[0]?.auth, protocol).toBe('Bearer openai-route-key')
+            expect(seen[0]?.xApiKey, protocol).toBeUndefined()
+
+            const noList = await startServer((req, res, requestBody) => {
+                if (req.method === 'GET') {
+                    res.writeHead(404)
+                    res.end()
+                    return
+                }
+                seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: JSON.parse(requestBody || 'null') })
+                res.writeHead(401)
+                res.end()
+            })
+            servers.push(noList.server)
+            const one = await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url0(noList.server)}/v1`, dshKey: 'openai-route-key', protocol, probeModel: 'gpt-x' }] })
+            expect(one.results[0]?.dsh, protocol).toMatchObject({ state: 'unauthorized', reasonCode: 'http-401' })
+            expect(seen[seen.length - 1], protocol).toMatchObject({ method: 'POST', url: path, auth: 'Bearer openai-route-key', body: expectedBody })
+        }
+    })
+
+    it('keeps asking an anthropic-messages route with both header forms (a route without a protocol is one)', async () => {
+        const seen: Array<{ url?: string; auth?: string; xApiKey?: string }> = []
+        const { url } = await startServer((req, res) => {
+            seen.push({ url: req.url, auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined })
+            res.writeHead(404)
+            res.end()
+        })
+        await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1`, dshKey: 'k', protocol: 'anthropic-messages', probeModel: 'm' }] })
+        expect(seen.map((s) => s.url)).toEqual(['/v1/models', '/v1/v1/models', '/v1/v1/messages'])
+        expect(seen[0]).toMatchObject({ auth: 'Bearer k', xApiKey: 'k' })
     })
 
     it('caps concurrent requests at 4', async () => {

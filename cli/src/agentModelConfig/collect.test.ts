@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { parse as parseYaml } from 'yaml'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CollectModelSetupResponseSchema } from '@hapi/protocol/modelCatalog'
@@ -7,6 +8,14 @@ import { configuration } from '@/configuration'
 import { DSH_BASE_DUMP, fakeDsh } from '@/test/fakeDsh'
 import { DSH_DEFAULT_BASE_URL, DshUnavailableError, type RunDsh } from './dshConfig'
 import { collectModelSetup } from './collect'
+
+/** The `llm-pi-ai` row of a dsh configuration as dsh prints it: seven routes over four protocols, written by another tool on that machine. */
+const PIAI_ROW = readFileSync(new URL('./__fixtures__/dsh-pi-ai-routes.yml', import.meta.url), 'utf8')
+const PIAI_PROVIDERS = (parseYaml(PIAI_ROW) as Array<{ config: { providers: Record<string, unknown> } }>)[0]!.config.providers
+const PIAI_ROUTE_IDS = Object.keys(PIAI_PROVIDERS)
+
+/** dsh's print, returned as it is (the shared fake re-serialises, which would drop YAML tags). */
+const rawDsh = (stdout: string): RunDsh => async () => ({ code: 0, stdout, stderr: '' })
 
 describe('collectModelSetup', () => {
     const dirs: string[] = []
@@ -417,23 +426,8 @@ describe('collectModelSetup', () => {
         expect(dotEnv.dsh?.note).not.toContain('sk-in-dotenv')
     })
 
-    it('marks DSH legacy when llm-pi-ai has config, llm-deepseek has inline apiKey, or account login is active', async () => {
+    it('marks DSH legacy when llm-deepseek has an inline apiKey or an account login is active', async () => {
         const dir = createTempDir()
-
-        const piAiDump = `${DSH_BASE_DUMP}
-- id: llm-pi-ai
-  config:
-    providers:
-      custom-gw:
-        api: anthropic-messages
-        baseURL: https://custom.example.com
-`
-        const piAiResult = await collectModelSetup(
-            { agents: ['dsh'] },
-            { dshHome: dir, runDsh: fakeDsh({ baseDump: piAiDump }), env: { DEEPSEEK_API_KEY: 'sk-dsh-key' } }
-        )
-        expect(piAiResult.dsh?.status).toBe('legacy')
-        expect(piAiResult.dsh?.note).toMatch(/pi-ai/i)
 
         const inlineKeyDump = DSH_BASE_DUMP.replace(
             '    models:',
@@ -454,6 +448,95 @@ describe('collectModelSetup', () => {
         )
         expect(accountResult.dsh?.status).toBe('legacy')
         expect(accountResult.dsh?.note).toMatch(/account/i)
+    })
+
+    it('reports the machine\'s own dsh routes as they are, each key read by the name it gives, and the fingerprint of its setup files', async () => {
+        const dir = createTempDir()
+        const dshHome = join(dir, 'dsh')
+        mkdirSync(dshHome, { recursive: true })
+        writeFileSync(join(dshHome, '.credentials.yaml'), [
+            'version: 1',
+            'refs:',
+            '  GW_B_API_KEY: key-b-from-the-file',
+            '  LOCAL_PROXY_API_KEY: key-local-from-the-file',
+            '',
+        ].join('\n'), { mode: 0o600 })
+        const deps = {
+            dshHome,
+            runDsh: fakeDsh({ baseDump: `${DSH_BASE_DUMP}\n${PIAI_ROW}` }),
+            env: { DEEPSEEK_API_KEY: 'sk-fixed-route-key', GW_A_DSH_KEY: 'key-a-from-env', GW_A_DSH_KEY_SECOND: 'key-a-second-from-env' },
+        }
+
+        const result = await collectModelSetup({ agents: ['dsh'] }, deps)
+
+        expect(CollectModelSetupResponseSchema.parse(result)).toEqual(result)
+        const dsh = result.dsh!
+        expect(dsh.status).toBe('routes')
+        expect(dsh.note).toBeUndefined()
+        expect(PIAI_ROUTE_IDS).toHaveLength(7)
+        // Every route exactly as dsh prints it: this is what the hub repeats when it adds one.
+        expect(dsh.piAi?.providers).toEqual(PIAI_PROVIDERS)
+        // Each key by the name the route gives: the environment first, then the credentials file; null when neither has it.
+        expect(dsh.piAi?.keys).toEqual({
+            gateway: { apiKey: 'key-a-from-env', machineLocal: false },
+            shadow: { apiKey: 'key-b-from-the-file', machineLocal: false },
+            'gateway-copy': { apiKey: 'key-a-from-env', machineLocal: false },
+            'vendor-c': { apiKey: null, machineLocal: false },
+            'local-proxy': { apiKey: 'key-local-from-the-file', machineLocal: true },
+            'gateway-copy-2': { apiKey: 'key-a-from-env', machineLocal: false },
+            'gateway-copy-3': { apiKey: 'key-a-second-from-env', machineLocal: false },
+        })
+        // The fixed route is read as before; the hub is not told to add models to it (no `ownLlmConfig`).
+        expect(dsh.baseUrl).toBe(DSH_DEFAULT_BASE_URL)
+        expect(dsh.apiKey).toBe('sk-fixed-route-key')
+        expect(dsh.ownLlmConfig).toBeUndefined()
+        // A key is in the answer exactly once: under its route.
+        const text = JSON.stringify(result)
+        expect(text.split('key-b-from-the-file').length - 1).toBe(1)
+        expect(text.split('key-local-from-the-file').length - 1).toBe(1)
+        // Nothing an older hub does not know (its checks reject the whole answer then): the
+        // fingerprint of the machine's setup files travels with the heartbeat, not with this answer.
+        expect(Object.keys(result)).toEqual(['dsh'])
+    })
+
+    it('reads no key from a credentials file that is not for its owner alone; keys in the environment are still read', async () => {
+        const dir = createTempDir()
+        const dshHome = join(dir, 'dsh')
+        mkdirSync(dshHome, { recursive: true })
+        const file = join(dshHome, '.credentials.yaml')
+        writeFileSync(file, 'refs:\n  GW_B_API_KEY: key-b-from-the-file\n', { mode: 0o600 })
+        chmodSync(file, 0o644)
+
+        const result = await collectModelSetup(
+            { agents: ['dsh'] },
+            { dshHome, runDsh: fakeDsh({ baseDump: `${DSH_BASE_DUMP}\n${PIAI_ROW}` }), env: { GW_A_DSH_KEY: 'key-a-from-env', GW_A_DSH_KEY_SECOND: 'key-a-second-from-env' } }
+        )
+
+        expect(result.dsh?.status).toBe('routes')
+        expect(result.dsh?.piAi?.keys.shadow).toEqual({ apiKey: null, machineLocal: false })
+        expect(result.dsh?.piAi?.keys.gateway).toEqual({ apiKey: 'key-a-from-env', machineLocal: false })
+        expect(JSON.stringify(result)).not.toContain('key-b-from-the-file')
+    })
+
+    it('leaves DSH alone when the machine\'s routes cannot be repeated, and says why without the secret', async () => {
+        const dir = createTempDir()
+        const cases: Array<[string, string, RegExp]> = [
+            ['a YAML tag', '- id: llm-pi-ai\n  config:\n    providers:\n      r:\n        baseURL: !!js process.env.X\n', /cannot be repeated/],
+            ['an anchor', '- id: llm-pi-ai\n  config:\n    providers:\n      a:\n        baseURL: &u https://a.example.com\n        apiKeyEnv: A_KEY\n      b:\n        baseURL: *u\n        apiKeyEnv: B_KEY\n', /anchor or alias/],
+            ['a credential written into a route', '- id: llm-pi-ai\n  config:\n    providers:\n      r:\n        apiKey: sk-inline-route-secret\n        baseURL: https://r.example.com\n', /credential/],
+            ['a route that is not a mapping', '- id: llm-pi-ai\n  config:\n    providers:\n      r: https://r.example.com\n', /not a mapping/],
+            ['a route under a name the hub gives its own routes', '- id: llm-pi-ai\n  config:\n    providers:\n      hapi-abcdefgh:\n        baseURL: https://r.example.com\n', /name the hub gives/],
+        ]
+        for (const [what, row, why] of cases) {
+            const result = await collectModelSetup(
+                { agents: ['dsh'] },
+                { dshHome: dir, runDsh: rawDsh(`${DSH_BASE_DUMP}\n${row}`), env: { DEEPSEEK_API_KEY: 'sk-dsh-key' } }
+            )
+            expect(result.dsh?.status, what).toBe('legacy')
+            expect(result.dsh?.note, what).toMatch(why)
+            expect(result.dsh?.piAi, what).toBeUndefined()
+            expect(JSON.stringify(result), what).not.toContain('sk-inline-route-secret')
+        }
     })
 
     it('reports what dsh uses now, including the hub\'s older per-machine overlay', async () => {

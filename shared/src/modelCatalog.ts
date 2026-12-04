@@ -27,10 +27,19 @@ export const CATALOG_DSH_KEY_ENV_PATTERN = /^HAPI_DSH_KEY_[a-z0-9]{8}$/
 export type ModelCatalogAgent = 'claude' | 'dsh'
 export const MODEL_CATALOG_AGENTS: readonly ModelCatalogAgent[] = ['claude', 'dsh']
 
+/** The wire protocols dsh's `llm-pi-ai` plugin speaks: a route's `api`. */
+export const DSH_PROTOCOLS = ['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'] as const
+export const DshProtocolSchema = z.enum(DSH_PROTOCOLS)
+export type DshProtocol = z.infer<typeof DshProtocolSchema>
+export const DSH_DEFAULT_PROTOCOL: DshProtocol = 'anthropic-messages'
+
 export const ModelCatalogAgentSchema = z.enum(['claude', 'dsh'])
 
-/** What a machine itself holds for an agent, as the runner reports it. */
-export const ModelCatalogAgentStatusSchema = z.enum(['managed', 'legacy', 'unconfigured', 'unsupported'])
+/**
+ * What a machine itself holds for an agent, as the runner reports it.
+ * `routes`: dsh routes of the machine's own (`llm-pi-ai`) that the hub can repeat as they are.
+ */
+export const ModelCatalogAgentStatusSchema = z.enum(['managed', 'routes', 'legacy', 'unconfigured', 'unsupported'])
 export type ModelCatalogAgentStatus = z.infer<typeof ModelCatalogAgentStatusSchema>
 
 const trimmedString = (maxLength: number) => z.string().trim().min(1).max(maxLength)
@@ -79,7 +88,12 @@ export const ModelCatalogSourceSchema = z.object({
         /** Append `[1m]` to the model names Claude Code is started with (Claude Code turns it into the 1M-context request header). */
         context1m: z.boolean(),
     }).optional(),
-    dsh: ModelCatalogSourceKeySchema.optional(),
+    dsh: ModelCatalogSourceKeySchema.extend({
+        /** The protocol dsh talks to this gateway with; absent means `anthropic-messages`. */
+        protocol: DshProtocolSchema.optional(),
+        /** What the route said besides its address, key and models (for example `reasoning`), kept as it was. */
+        provider: z.record(z.string(), z.unknown()).optional(),
+    }).optional(),
     discoveredAt: z.number().int().nullable(),
 })
 
@@ -93,6 +107,8 @@ export const ModelCatalogModelSchema = z.object({
     name: optionalTrimmedString(128),
     /** What Claude Code is started with when it differs from `model` (plus the source's `[1m]` rule). */
     claudeModel: optionalTrimmedString(256),
+    /** The model as a dsh route of its gateway defines it (limits, efforts, compat…), kept as it was and written as it is. */
+    dshModel: z.record(z.string(), z.unknown()).optional(),
     /** Which agents' keys can reach this model on this gateway. */
     agents: z.array(ModelCatalogAgentSchema).min(1).max(2),
     /** Ticked by the owner: appears in the pickers. Only models in use anywhere are ticked when the catalog is first read together. */
@@ -113,6 +129,12 @@ export const ModelCatalogMachineAgentSchema = z.object({
 export const ModelCatalogMachineSchema = z.object({
     name: z.string().max(128),
     collectedAt: z.number().int(),
+    /**
+     * Of the files that hold the machine's setup, as last reported by the runner's
+     * heartbeat. Learned from the heartbeat (the collect answer keeps the shape an older
+     * hub can read); a later heartbeat with another value has the machine read again.
+     */
+    setupFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     claude: ModelCatalogMachineAgentSchema.extend({
         /** The seat values Claude Code resolves on this machine (environment key to model), for naming models of sessions that predate the catalog. */
         seats: z.record(z.string(), z.string()),
@@ -120,6 +142,10 @@ export const ModelCatalogMachineSchema = z.object({
     dsh: ModelCatalogMachineAgentSchema.extend({
         /** The model a new dsh session on this machine starts with (`null` = dsh's own default). */
         defaultModelId: z.string().max(256).nullable(),
+        /** The machine's `llm-pi-ai` providers as dsh composes them, without anything secret: repeated in every launch plan, since adding a route replaces the whole row. */
+        ownPiAi: z.record(z.string(), z.unknown()).optional(),
+        /** The machine's own routes that are gateways of the catalog: route id to source id. */
+        routeSources: z.record(z.string().min(1).max(128), z.string().regex(MODEL_SOURCE_ID_PATTERN)).optional(),
         /** The machine's own `llm-deepseek` configuration as dsh composes it today, without anything secret: repeated when the catalog adds models to that route, since a patch replaces the whole config. */
         ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
         /** The machine's own model entries with everything dsh was told about them. */
@@ -169,6 +195,19 @@ export const CollectModelSetupResponseSchema = z.object({
         models: z.array(DshModelEntrySchema).max(512),
         /** The `llm-deepseek` configuration as dsh composes it on this machine, without anything secret. */
         ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
+        /**
+         * The machine's own `llm-pi-ai` routes, when it has any. `providers` is the row as dsh
+         * composes it with every secret-looking entry absent (its keys are named, not written);
+         * `keys` gives, per route, the value of the key its `apiKeyEnv` names (`null` when the
+         * runner could not read it) and whether the route only works on this machine.
+         */
+        piAi: z.object({
+            providers: z.record(z.string(), z.unknown()),
+            keys: z.record(z.string(), z.object({
+                apiKey: z.string().min(1).max(4096).nullable(),
+                machineLocal: z.boolean(),
+            }).strict()),
+        }).strict().optional(),
     }).strict().optional(),
 }).strict()
 
@@ -197,6 +236,8 @@ export const ProbeModelSourcesRequestSchema = z.object({
         baseUrl: gatewayUrl,
         claudeKey: z.string().min(1).max(4096).optional(),
         dshKey: z.string().min(1).max(4096).optional(),
+        /** The protocol dsh uses with this gateway; it decides how the gateway is asked. Absent means `anthropic-messages`. */
+        protocol: DshProtocolSchema.optional(),
         /** A model of this gateway, for the one-token request used when the gateway lists nothing. */
         probeModel: optionalTrimmedString(256),
     }).strict()).max(64),
@@ -277,13 +318,24 @@ export const SessionLaunchPlanSchema = z.object({
             config: z.record(z.string(), z.unknown()),
             models: z.array(DshModelEntrySchema).max(2000),
         }).strict().optional(),
+        /**
+         * The machine's own `llm-pi-ai` providers, as they are. Their keys stay
+         * names dsh resolves on the machine; nothing secret is in here.
+         */
+        ownPiAi: z.record(z.string(), z.unknown()).optional(),
         routes: z.array(z.object({
             route: z.string().regex(CATALOG_DSH_ROUTE_PATTERN),
             displayName: z.string().trim().min(1).max(64),
             baseUrl: gatewayUrl,
             apiKeyEnv: z.string().regex(CATALOG_DSH_KEY_ENV_PATTERN),
             apiKey: z.string().min(1).max(4096),
+            /** The protocol of this route; absent means `anthropic-messages`. */
+            api: DshProtocolSchema.optional(),
+            /** What the route said besides these fields (for example `reasoning`), written as it was. */
+            provider: z.record(z.string(), z.unknown()).optional(),
             models: z.array(DshModelEntrySchema).max(2000),
+            /** The definitions of the models as the machine's route has them, by id: written as they are in place of the typed entry. */
+            rawModels: z.record(z.string(), z.unknown()).optional(),
         }).strict()).max(32),
     }).strict().optional(),
 }).strict()
@@ -304,13 +356,16 @@ export const ModelCatalogSourceViewSchema = ModelCatalogSourceSchema.omit({ clau
         context1m: z.boolean(),
         keyEdited: z.boolean(),
     }).strict().optional(),
-    dsh: z.object({ keyEdited: z.boolean() }).strict().optional(),
+    dsh: z.object({
+        keyEdited: z.boolean(),
+        protocol: DshProtocolSchema.optional(),
+    }).strict().optional(),
 })
 
 export type ModelCatalogSourceView = z.infer<typeof ModelCatalogSourceViewSchema>
 
 export const ModelCatalogMachineAgentViewSchema = z.object({
-    status: z.enum(['managed', 'legacy', 'unconfigured', 'unsupported', 'old-runner', 'not-collected']),
+    status: z.enum(['managed', 'routes', 'legacy', 'unconfigured', 'unsupported', 'old-runner', 'not-collected']),
     note: optionalTrimmedString(256),
 })
 

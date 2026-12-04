@@ -30,7 +30,8 @@ import { spawn } from 'node:child_process'
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import { isMap, isSeq, parseDocument, stringify, type Node } from 'yaml'
+import { isAlias, isMap, isSeq, parseDocument, stringify, type Node } from 'yaml'
+import { CATALOG_DSH_ROUTE_PATTERN } from '@hapi/protocol/modelCatalog'
 import type {
     AgentModelFlavorApplyResult,
     DshModelConfig,
@@ -253,6 +254,102 @@ function isPlainJson(value: unknown): boolean {
         return Object.values(value as Record<string, unknown>).every(isPlainJson)
     }
     return false
+}
+
+function carriesAnchorOrAlias(node: Node | undefined): boolean {
+    if (!node) return false
+    if (node.anchor) return true
+    if (isAlias(node)) return true
+    if (isMap(node)) {
+        return node.items.some((pair) => carriesAnchorOrAlias(pair.key as Node) || carriesAnchorOrAlias(pair.value as Node | undefined))
+    }
+    if (isSeq(node)) {
+        return node.items.some((item) => carriesAnchorOrAlias(item as Node))
+    }
+    return false
+}
+
+/** A value anywhere in a plain JSON tree under a secret-looking name: a credential written into the configuration itself. */
+function findInlineSecret(value: unknown, path: string[] = []): string | null {
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            const found = findInlineSecret(item, path)
+            if (found) return found
+        }
+        return null
+    }
+    if (value !== null && typeof value === 'object') {
+        for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+            if (isSecretConfigEntry(key, inner)) return [...path, key].join('.')
+            const found = findInlineSecret(inner, [...path, key])
+            if (found) return found
+        }
+    }
+    return null
+}
+
+const MAX_PIAI_CONFIG_BYTES = 512 * 1024
+
+export type DshPiAiExtraction =
+    | { present: false }
+    | { present: true; repeatable: false; reason: string }
+    | { present: true; repeatable: true; config: Record<string, unknown>; providers: Record<string, Record<string, unknown>> }
+
+/**
+ * The machine's `llm-pi-ai` row out of a `--dump-config` print, for the hub to
+ * repeat in every launch plan it hands this machine (adding a route replaces
+ * the whole row, so the machine's own routes have to be in it).
+ *
+ * `repeatable` is false for anything the hub could not carry as it is: a YAML
+ * tag or an anchor (an expression, a shared node), a credential written into
+ * the row, a value that is not plain JSON, or a shape other than a map of
+ * routes. Such a machine is one whose dsh the hub leaves alone.
+ */
+export function extractDshPiAiConfig(dumpText: string): DshPiAiExtraction {
+    const notRepeatable = (reason: string): DshPiAiExtraction => ({ present: true, repeatable: false, reason })
+    let doc: ReturnType<typeof parseDocument>
+    try {
+        doc = parseDocument(dumpText, { strict: false })
+    } catch {
+        return notRepeatable('the configuration does not parse')
+    }
+    if (doc.errors.length > 0 || !isSeq(doc.contents)) return notRepeatable('the configuration does not parse')
+    for (const item of doc.contents.items) {
+        if (!isMap(item)) continue
+        if (item.get('id') !== DSH_PLUGIN_IDS.piAi) continue
+        const configNode = item.get('config', true) as Node | undefined
+        if (configNode === undefined) return { present: false }
+        const config = configNode.toJSON()
+        // No configuration at all (absent, empty or explicitly null) means there are no routes.
+        if (config === null || config === undefined || config === '') return { present: false }
+        if (!isPlainObject(config)) return notRepeatable('the configuration is not a mapping')
+        // The dormant form `{ providers: {} }` (or anything that names no route) is "no routes".
+        if (!isPlainObject(config.providers) || Object.keys(config.providers).length === 0) return { present: false }
+        const tags = new Set<string>()
+        collectNonStandardTags(configNode, tags)
+        if (tags.size > 0) return notRepeatable(`the routes carry what cannot be repeated (${[...tags].join(', ')})`)
+        if (carriesAnchorOrAlias(configNode)) return notRepeatable('the routes carry a YAML anchor or alias')
+        if (!isPlainJson(config)) return notRepeatable('the routes carry a value that is not plain data')
+        const inlineSecret = findInlineSecret(config)
+        if (inlineSecret) return notRepeatable(`the routes carry a credential written into them (${inlineSecret})`)
+        if (JSON.stringify(config).length > MAX_PIAI_CONFIG_BYTES) return notRepeatable('the routes are too large to repeat')
+        const providers: Record<string, Record<string, unknown>> = {}
+        for (const [routeId, provider] of Object.entries(config.providers as Record<string, unknown>)) {
+            if (!isPlainObject(provider)) return notRepeatable(`route ${routeId} is not a mapping`)
+            if (CATALOG_DSH_ROUTE_PATTERN.test(routeId)) return notRepeatable(`route ${routeId} uses a name the hub gives its own routes`)
+            providers[routeId] = provider
+        }
+        if (Object.keys(providers).length > MAX_PIAI_ROUTES) return notRepeatable('the machine has more routes than the hub repeats')
+        return { present: true, repeatable: true, config: config as Record<string, unknown>, providers }
+    }
+    return { present: false }
+}
+
+/** Most routes of one machine the hub repeats (the launch plan has room for 32 of the hub's own beside them). */
+export const MAX_PIAI_ROUTES = 64
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function readConfigOf(doc: ReturnType<typeof parseDocument>, id: string): { config: Record<string, unknown> | null; problem: string | null } {
