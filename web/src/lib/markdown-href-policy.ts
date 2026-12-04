@@ -28,6 +28,7 @@ const STATIC_SPA_PATHS = new Set([
     '/settings/voice/advanced',
     '/settings/machines',
     '/settings/models',
+    '/settings/models/advanced',
     '/settings/about',
     '/settings/storage',
     '/settings/usage',

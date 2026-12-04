@@ -1,461 +1,205 @@
-import { useEffect, useMemo, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type {
-    AgentModelConfigFlavor,
-    AgentModelConfigStatusResponse,
-    AgentModelProfile,
-    ClaudeModelConfig,
-    DshModelConfig,
-    UpdateAgentModelConfigRequest,
-} from '@hapi/protocol/agentModelConfig'
+import { useMemo, useState } from 'react'
+import { useNavigate } from '@tanstack/react-router'
+import type { ModelCatalogMachineStatus, ModelCatalogStatusResponse } from '@hapi/protocol/modelCatalog'
 import { useAppContext } from '@/lib/app-context'
-import { queryKeys } from '@/lib/query-keys'
 import { useTranslation } from '@/lib/use-translation'
-import {
-    FormErrorText,
-    INPUT_CLASS,
-    ClaudeFormFields,
-    DshFormFields,
-    cloneProfileForm,
-    emptyClaudeForm,
-    emptyDshForm,
-    emptyProfileForm,
-    profileFormFromConfig,
-    profileFormToConfig,
-    stableJson,
-    type ProfileForm,
-} from '@/components/settings/agentModelConfigForms'
-import {
-    InspectAgentModelConfigDialog,
-    PreviewAgentModelConfigDialog,
-} from '@/components/settings/AgentModelConfigDialogs'
-import { MachineModelSyncTable } from '@/components/settings/MachineModelSyncTable'
-import { SettingsChoiceGroup, SettingsFieldLabel, SettingsPageContent, SettingsSection, SettingsSwitch } from '@/components/settings/SettingsPrimitives'
+import { apiErrorMessage } from '@/api/client'
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { ModelCatalogList } from '@/components/settings/ModelCatalogList'
+import { ModelCatalogAddModelRow, ModelCatalogGatewayCard } from '@/components/settings/ModelCatalogGatewayCard'
+import { MachineAction, machinesNotReady, ModelCatalogMachines } from '@/components/settings/ModelCatalogMachines'
+import { ChevronRightIcon, SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
+import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
 
-type Panel = 'defaults' | 'overrides'
-type Suggested = { claude?: ClaudeModelConfig; dsh?: DshModelConfig }
-/** The agents one machine's override names. */
-type Flavors = { claude: boolean; dsh: boolean }
-const FLAVORS: readonly AgentModelConfigFlavor[] = ['claude', 'dsh']
-const NO_FLAVORS: Flavors = { claude: false, dsh: false }
-const flavorsOf = (profile: AgentModelProfile): Flavors => ({ claude: profile.claude !== undefined, dsh: profile.dsh !== undefined })
-
-const PRIMARY_BUTTON_CLASS = 'rounded-lg bg-[var(--app-button)] px-3 py-2 text-sm font-medium text-[var(--app-button-text)] disabled:opacity-50'
-const SECONDARY_BUTTON_CLASS = 'rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50'
 const HINT_CLASS = 'text-[var(--app-hint)]'
 
+/** The one line at the top: how many gateways, how many models are ticked, whether the machines follow. */
+function statusLine(
+    t: (key: string, params?: Record<string, string | number>) => string,
+    list: (names: readonly string[]) => string,
+    status: ModelCatalogStatusResponse
+): string | null {
+    const catalog = status.catalog
+    // Until the first machine has been read there is nothing to count; the card below says what is going on.
+    if (!catalog) return null
+    const gateways = catalog.sources.length
+    const shown = catalog.models.filter((model) => model.shownInPicker).length
+    const gatewayPart = t(gateways === 1 ? 'settings.models.status.gatewayCount.one' : 'settings.models.status.gatewayCount.other', { count: gateways })
+    const modelPart = t(shown === 1 ? 'settings.models.status.modelCount.one' : 'settings.models.status.modelCount.other', { count: shown })
+    let machinePart: string
+    if (status.machines.length === 0) {
+        machinePart = t('settings.models.status.noMachines')
+    } else {
+        const waiting = machinesNotReady(status.machines)
+        machinePart = waiting.length === 0
+            ? t('settings.models.status.machinesSynced')
+            : t('settings.models.status.machinesWaiting', { machines: list(waiting) })
+    }
+    return `${gatewayPart} · ${modelPart} · ${machinePart}`
+}
+
 export default function SettingsModelsPage() {
-    const { t } = useTranslation()
+    const { t, locale } = useTranslation()
     const { api } = useAppContext()
-    const queryClient = useQueryClient()
-    const [defaults, setDefaults] = useState<ProfileForm>(emptyProfileForm)
-    const [overrides, setOverrides] = useState<Record<string, ProfileForm>>({})
-    const [overrideFlavors, setOverrideFlavors] = useState<Record<string, Flavors>>({})
-    const [formRevision, setFormRevision] = useState<number | null>(null)
-    const [panel, setPanel] = useState<Panel>('defaults')
-    const [overrideMachineId, setOverrideMachineId] = useState('')
-    const [notice, setNotice] = useState<string | null>(null)
-    const [reapplyError, setReapplyError] = useState<{ machineId: string; message: string } | null>(null)
-    const [reapplyingId, setReapplyingId] = useState<string | null>(null)
-    const [previewOpen, setPreviewOpen] = useState(false)
-    const [inspectMachineId, setInspectMachineId] = useState<string | null>(null)
-
-    const query = useQuery({
-        queryKey: queryKeys.agentModelConfig,
-        queryFn: async () => {
-            if (!api) throw new Error('API unavailable')
-            return await api.getAgentModelConfig()
-        },
-        enabled: Boolean(api),
-        retry: false,
-        // Sync state lives in hub memory and changes with each runner heartbeat.
-        refetchInterval: 5_000,
-    })
-
-    // The forms follow the saved revision: a newer one replaces the fields,
-    // while edits made against the revision already loaded are kept.
-    const savedRevision = query.data?.config?.revision ?? null
-    useEffect(() => {
-        if (savedRevision === null || savedRevision === formRevision) return
-        const config = query.data?.config ?? null
-        setDefaults(profileFormFromConfig(config?.defaults))
-        setOverrides(Object.fromEntries(
-            Object.entries(config?.machineOverrides ?? {}).map(([machineId, profile]) => [machineId, profileFormFromConfig(profile)])
-        ))
-        setOverrideFlavors(Object.fromEntries(
-            Object.entries(config?.machineOverrides ?? {}).map(([machineId, profile]) => [machineId, flavorsOf(profile)])
-        ))
-        setFormRevision(savedRevision)
-    }, [savedRevision, formRevision, query.data?.config])
-
-    // What a save would send: the defaults, and for each machine the agents its
-    // override names. A named agent goes in even with nothing in it: that is how
-    // a machine stops following the default for it.
-    const built = useMemo(() => {
-        const defaultsResult = profileFormToConfig(defaults)
-        const errors = [...defaultsResult.errors]
-        const machineOverrides: NonNullable<UpdateAgentModelConfigRequest['machineOverrides']> = {}
-        for (const machineId of new Set([...Object.keys(overrides), ...Object.keys(overrideFlavors)])) {
-            const on = overrideFlavors[machineId] ?? NO_FLAVORS
-            if (!on.claude && !on.dsh) continue
-            const result = profileFormToConfig(overrides[machineId] ?? emptyProfileForm())
-            const profile: AgentModelProfile = {}
-            if (on.claude) profile.claude = result.profile.claude ?? {}
-            if (on.dsh) {
-                profile.dsh = result.profile.dsh ?? {}
-                errors.push(...result.errors)
-            }
-            machineOverrides[machineId] = profile
+    const navigate = useNavigate()
+    const query = useModelCatalog(api)
+    const mutations = useModelCatalogMutations(api)
+    const [disableOpen, setDisableOpen] = useState(false)
+    const [machineAction, setMachineAction] = useState<MachineAction | null>(null)
+    const [machineError, setMachineError] = useState<{ machineId: string; message: string } | null>(null)
+    // Machine names in the sentence of the page's own language ("Home and Company" / "家里和公司").
+    const listNames = useMemo(() => {
+        try {
+            const format = new Intl.ListFormat(locale, { style: 'long', type: 'conjunction' })
+            return (names: readonly string[]) => format.format(names)
+        } catch {
+            return (names: readonly string[]) => names.join(', ')
         }
-        const request: UpdateAgentModelConfigRequest = {
-            defaults: defaultsResult.profile,
-            ...(Object.keys(machineOverrides).length > 0 ? { machineOverrides } : {}),
-        }
-        return { request, errors }
-    }, [defaults, overrides, overrideFlavors])
+    }, [locale])
 
-    const previewMutation = useMutation({
-        mutationFn: async (payload: UpdateAgentModelConfigRequest) => {
-            if (!api) throw new Error('API unavailable')
-            return await api.previewAgentModelConfig(payload)
-        },
-    })
-    const saveMutation = useMutation({
-        mutationFn: async (payload: UpdateAgentModelConfigRequest) => {
-            if (!api) throw new Error('API unavailable')
-            return await api.updateAgentModelConfig(payload)
-        },
-        onSuccess: (response) => {
-            queryClient.setQueryData(queryKeys.agentModelConfig, response)
-            setNotice(null)
-        },
-    })
-    const reapplyMutation = useMutation({
-        mutationFn: async (machineId: string) => {
-            if (!api) throw new Error('API unavailable')
-            return await api.reapplyAgentModelConfig(machineId)
-        },
-        onMutate: (machineId) => {
-            setReapplyingId(machineId)
-            setReapplyError(null)
-        },
-        onSuccess: (response) => {
-            queryClient.setQueryData<AgentModelConfigStatusResponse>(queryKeys.agentModelConfig, (current) => (
-                current
-                    ? { ...current, machines: current.machines.map((machine) => (machine.machineId === response.machine.machineId ? response.machine : machine)) }
-                    : current
-            ))
-        },
-        onError: (error, machineId) => {
-            setReapplyError({ machineId, message: error instanceof Error ? error.message : t('settings.models.reapplyError') })
-        },
-        onSettled: () => {
-            setReapplyingId(null)
-            void queryClient.invalidateQueries({ queryKey: queryKeys.agentModelConfig })
-        },
-    })
-    const inspectMutation = useMutation({
-        mutationFn: async (machineId: string) => {
-            if (!api) throw new Error('API unavailable')
-            return await api.inspectAgentModelConfig(machineId)
-        },
-    })
+    const status = query.data ?? null
+    const catalog = status?.catalog ?? null
+    const machines: readonly ModelCatalogMachineStatus[] = status?.machines ?? []
+    const tickPending = mutations.setShown.isPending
+    const line = status ? statusLine(t, listNames, status) : null
 
-    const config = query.data?.config ?? null
-    const machines = query.data?.machines ?? []
-    const nameOf = (machineId: string) => machines.find((machine) => machine.machineId === machineId)?.name ?? machineId
-    // Every machine can get an override, also one that is away right now or whose override was set earlier.
-    const overrideTargets = Array.from(new Set([...machines.map((machine) => machine.machineId), ...Object.keys(overrides)]))
-    const selectedOverrideId = overrideTargets.includes(overrideMachineId) ? overrideMachineId : (overrideTargets[0] ?? '')
-    const selectedForm = selectedOverrideId ? (overrides[selectedOverrideId] ?? emptyProfileForm()) : null
-    const selectedOn: Flavors = selectedOverrideId ? (overrideFlavors[selectedOverrideId] ?? NO_FLAVORS) : NO_FLAVORS
-    const dirty = config
-        ? stableJson(built.request.defaults) !== stableJson(config.defaults)
-            || stableJson(built.request.machineOverrides ?? {}) !== stableJson(config.machineOverrides ?? {})
-        : Object.keys(built.request.defaults).length > 0 || Object.keys(built.request).some((key) => key === 'machineOverrides')
-    const working = saveMutation.isPending || previewMutation.isPending
-
-    // The dialog opens at once and shows the asking; the answer fills it in.
-    function startPreview() {
-        if (working) return
-        setPreviewOpen(true)
-        previewMutation.mutate(built.request)
-    }
-
-    function confirmSave() {
-        if (saveMutation.isPending) return
-        saveMutation.mutate(built.request, {
-            onSuccess: () => setPreviewOpen(false),
+    function runMachineAction(action: MachineAction) {
+        setMachineAction(action)
+        setMachineError(null)
+        const call = action.kind === 'recollect' ? mutations.recollect : mutations.probe
+        call.mutateAsync(action.machineId).catch((error: unknown) => {
+            setMachineError({ machineId: action.machineId, message: apiErrorMessage(error, t('modelCatalog.machine.actionFailed')) })
+        }).finally(() => {
+            setMachineAction((current) => (current === action ? null : current))
         })
     }
 
-    function closePreview() {
-        if (saveMutation.isPending) return
-        setPreviewOpen(false)
-        previewMutation.reset()
-    }
-
-    function takeValues(suggested: Suggested, where: 'defaults' | 'override') {
-        if (where === 'defaults') {
-            setDefaults(profileFormFromConfig(suggested))
-            setPanel('defaults')
-        } else if (inspectMachineId) {
-            // What the machine has now, for both agents: one it has nothing for
-            // is named with nothing in it, so the defaults do not reach it.
-            setOverrides((current) => ({ ...current, [inspectMachineId]: profileFormFromConfig(suggested) }))
-            setOverrideFlavors((current) => ({ ...current, [inspectMachineId]: { claude: true, dsh: true } }))
-            setOverrideMachineId(inspectMachineId)
-            setPanel('overrides')
-        }
-        setNotice(t('settings.models.valuesTaken'))
-        setInspectMachineId(null)
-        inspectMutation.reset()
-    }
-
-    const setDefaultForm = (patch: Partial<ProfileForm>) => setDefaults((current) => ({ ...current, ...patch }))
-    const setSelectedForm = (patch: Partial<ProfileForm>) => setOverrides((current) => (
-        selectedOverrideId ? { ...current, [selectedOverrideId]: { ...(current[selectedOverrideId] ?? emptyProfileForm()), ...patch } } : current
-    ))
-
-    // An agent is switched on with nothing in it, so switching it on changes no
-    // value on the machine by itself; switching it off drops what was in it.
-    function setSelectedFlavor(flavor: AgentModelConfigFlavor, on: boolean) {
-        if (!selectedOverrideId) return
-        const machineId = selectedOverrideId
-        const next = { ...(overrideFlavors[machineId] ?? NO_FLAVORS), [flavor]: on }
-        setOverrideFlavors((current) => {
-            const updated = { ...current }
-            if (next.claude || next.dsh) updated[machineId] = next
-            else delete updated[machineId]
-            return updated
-        })
-        if (!on) setSelectedForm(flavor === 'claude' ? { claude: emptyClaudeForm() } : { dsh: emptyDshForm() })
-    }
-
-    function removeSelectedOverride() {
-        if (!selectedOverrideId) return
-        setOverrides((current) => {
-            const next = { ...current }
-            delete next[selectedOverrideId]
-            return next
-        })
-        setOverrideFlavors((current) => {
-            const next = { ...current }
-            delete next[selectedOverrideId]
-            return next
-        })
-    }
+    const machinesSection = (
+        <ModelCatalogMachines
+            machines={machines}
+            busy={machineAction}
+            error={machineError}
+            onRecollect={(machineId) => runMachineAction({ machineId, kind: 'recollect' })}
+            onProbe={(machineId) => runMachineAction({ machineId, kind: 'probe' })}
+        />
+    )
 
     return (
         <SettingsPageContent description={t('settings.models.description')}>
-            {query.isLoading || query.error ? (
+            <div className="flex items-start justify-between gap-3">
+                <div role="status" className={`min-w-0 flex-1 text-sm leading-snug ${HINT_CLASS}`}>
+                    {line}
+                </div>
+                <button
+                    type="button"
+                    onClick={() => navigate({ to: '/settings/models/advanced' })}
+                    className="flex shrink-0 items-center gap-0.5 text-sm font-medium text-[var(--app-fg)] hover:text-[var(--app-link)]"
+                >
+                    {t('settings.models.advancedLink')}
+                    <ChevronRightIcon className="h-4 w-4 text-[var(--app-hint)]" />
+                </button>
+            </div>
+
+            {query.isLoading ? (
                 <SettingsSection>
-                    {query.isLoading ? (
-                        <div className={`px-3 py-3 text-sm ${HINT_CLASS}`}>{t('settings.models.loading')}</div>
-                    ) : null}
-                    {query.error ? (
-                        <div role="alert" className="px-3 py-3 text-sm text-red-600 dark:text-red-400">{t('settings.models.loadError')}</div>
-                    ) : null}
+                    <div className={`px-3 py-3 text-sm ${HINT_CLASS}`}>{t('modelCatalog.loading')}</div>
                 </SettingsSection>
             ) : null}
-            {query.data ? (
-                <>
-                    <div className="text-sm text-[var(--app-hint)]">
-                        {config
-                            ? t('settings.models.revision', { revision: config.revision })
-                            : t('settings.models.notConfigured')}
+
+            {query.error ? (
+                <SettingsSection>
+                    <div role="alert" className="px-3 py-3 text-sm text-red-600 dark:text-red-400">{t('modelCatalog.loadError')}</div>
+                    <div className="flex justify-end px-3 pb-3">
+                        <button
+                            type="button"
+                            disabled={query.isFetching}
+                            onClick={() => void query.refetch()}
+                            className="rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                        >
+                            {t('button.retry')}
+                        </button>
                     </div>
-
-                    <SettingsChoiceGroup<Panel>
-                        hideLabel
-                        label={t('settings.models.editWhat')}
-                        value={panel}
-                        columns={2}
-                        onChange={setPanel}
-                        options={[
-                            { value: 'defaults', label: t('settings.models.defaultsSection') },
-                            { value: 'overrides', label: t('settings.models.overridesSection') },
-                        ]}
-                    />
-
-                    {panel === 'defaults' ? (
-                        <SettingsSection description={t('settings.models.defaultsDescription')}>
-                            <form className="space-y-6 px-3 py-3" onSubmit={(event) => { event.preventDefault(); startPreview() }}>
-                                <div>
-                                    <h3 className="mb-3 text-sm font-semibold text-[var(--app-fg)]">{t('settings.models.claudeSection')}</h3>
-                                    <p className={`mb-3 text-xs leading-snug ${HINT_CLASS}`}>{t('settings.models.claudeDescription')}</p>
-                                    <ClaudeFormFields
-                                        form={defaults.claude}
-                                        disabled={working}
-                                        onChange={(claude) => setDefaultForm({ claude })}
-                                    />
-                                </div>
-                                <div>
-                                    <h3 className="mb-3 text-sm font-semibold text-[var(--app-fg)]">{t('settings.models.dshSection')}</h3>
-                                    <p className={`mb-3 text-xs leading-snug ${HINT_CLASS}`}>{t('settings.models.dshDescription')}</p>
-                                    <DshFormFields
-                                        form={defaults.dsh}
-                                        disabled={working}
-                                        errors={built.errors}
-                                        onChange={(dsh) => setDefaultForm({ dsh })}
-                                    />
-                                </div>
-                            </form>
-                        </SettingsSection>
-                    ) : (
-                        <SettingsSection description={t('settings.models.overridesDescription')}>
-                            <div className="px-3 py-3">
-                                {overrideTargets.length === 0 ? (
-                                    <div className={`text-sm ${HINT_CLASS}`}>{t('settings.models.overridesNone')}</div>
-                                ) : (
-                                    <>
-                                        <label className="block">
-                                            <SettingsFieldLabel>{t('settings.models.overridesPick')}</SettingsFieldLabel>
-                                            <select
-                                                value={selectedOverrideId}
-                                                onChange={(event) => setOverrideMachineId(event.target.value)}
-                                                className={INPUT_CLASS}
-                                            >
-                                                {overrideTargets.map((machineId) => (
-                                                    <option key={machineId} value={machineId}>{nameOf(machineId)}</option>
-                                                ))}
-                                            </select>
-                                        </label>
-                                        {selectedForm ? (
-                                            <>
-                                                {/* -mx-3: the switches run the full width of the section, like every other row. */}
-                                                <div className="-mx-3 mt-3 divide-y divide-[var(--app-border)]">
-                                                    {FLAVORS.map((flavor) => {
-                                                        const on = selectedOn[flavor]
-                                                        return (
-                                                            <div key={flavor}>
-                                                                <SettingsSwitch
-                                                                    label={t('settings.models.overrideFlavorOn', { flavor: t(`settings.models.flavor.${flavor}`) })}
-                                                                    description={on ? t('settings.models.overrideFlavorHint') : t('settings.models.overrideFlavorOff')}
-                                                                    checked={on}
-                                                                    disabled={working}
-                                                                    onChange={(next) => setSelectedFlavor(flavor, next)}
-                                                                />
-                                                                {on ? (
-                                                                    <div className="px-3 pb-3">
-                                                                        <div className="mb-3 flex justify-end">
-                                                                            <button
-                                                                                type="button"
-                                                                                disabled={working}
-                                                                                onClick={() => setSelectedForm(flavor === 'claude'
-                                                                                    ? { claude: cloneProfileForm(defaults).claude }
-                                                                                    : { dsh: cloneProfileForm(defaults).dsh })}
-                                                                                className={SECONDARY_BUTTON_CLASS}
-                                                                            >
-                                                                                {t('settings.models.overridesCopyDefaults')}
-                                                                            </button>
-                                                                        </div>
-                                                                        {flavor === 'claude' ? (
-                                                                            <ClaudeFormFields
-                                                                                form={selectedForm.claude}
-                                                                                disabled={working}
-                                                                                onChange={(claude) => setSelectedForm({ claude })}
-                                                                            />
-                                                                        ) : (
-                                                                            <DshFormFields
-                                                                                form={selectedForm.dsh}
-                                                                                disabled={working}
-                                                                                errors={built.errors}
-                                                                                emptyModelsText={t('settings.models.dshModelsUnset')}
-                                                                                onChange={(dsh) => setSelectedForm({ dsh })}
-                                                                            />
-                                                                        )}
-                                                                    </div>
-                                                                ) : null}
-                                                            </div>
-                                                        )
-                                                    })}
-                                                </div>
-                                                <div className="mt-4 flex justify-end">
-                                                    <button
-                                                        type="button"
-                                                        disabled={working || !(selectedOn.claude || selectedOn.dsh)}
-                                                        onClick={removeSelectedOverride}
-                                                        className={SECONDARY_BUTTON_CLASS}
-                                                    >
-                                                        {t('settings.models.overridesClear')}
-                                                    </button>
-                                                </div>
-                                            </>
-                                        ) : null}
-                                    </>
-                                )}
-                            </div>
-                        </SettingsSection>
-                    )}
-
-                    <SettingsSection>
-                        <div className="space-y-2 px-3 py-3">
-                            {built.errors.length > 0 ? (
-                                <FormErrorText>{t('settings.models.formErrors', { count: built.errors.length })}</FormErrorText>
-                            ) : null}
-                            {saveMutation.isError ? (
-                                <FormErrorText>{t('settings.models.saveError')}</FormErrorText>
-                            ) : null}
-                            <div className="text-xs leading-snug text-[var(--app-hint)]">
-                                {dirty ? t('settings.models.unsaved') : config ? t('settings.models.saved', { revision: config.revision }) : t('settings.models.saveHint')}
-                            </div>
-                            {notice ? <div role="status" className="text-xs leading-snug text-[var(--app-hint)]">{notice}</div> : null}
-                            <div className="flex justify-end">
-                                <button
-                                    type="button"
-                                    disabled={working || built.errors.length > 0 || !dirty}
-                                    onClick={startPreview}
-                                    className={PRIMARY_BUTTON_CLASS}
-                                >
-                                    {saveMutation.isPending ? t('settings.models.saving') : t('settings.models.save')}
-                                </button>
-                            </div>
-                        </div>
-                    </SettingsSection>
-
-                    <MachineModelSyncTable
-                        machines={machines}
-                        busyMachineId={reapplyingId}
-                        reapplyError={reapplyError}
-                        onReapply={(machineId) => reapplyMutation.mutate(machineId)}
-                        onInspect={(machineId) => {
-                            setInspectMachineId(machineId)
-                            inspectMutation.mutate(machineId)
-                        }}
-                        onAddOverride={(machineId) => {
-                            setOverrideMachineId(machineId)
-                            setPanel('overrides')
-                        }}
-                    />
-                </>
+                </SettingsSection>
             ) : null}
 
-            <PreviewAgentModelConfigDialog
-                isOpen={previewOpen}
-                loading={previewMutation.isPending}
-                error={previewMutation.isError
-                    ? (previewMutation.error instanceof Error ? previewMutation.error.message : t('settings.models.previewFailed'))
-                    : null}
-                result={previewMutation.data ?? null}
-                confirming={saveMutation.isPending}
-                onClose={closePreview}
-                onConfirm={confirmSave}
-            />
-            <InspectAgentModelConfigDialog
-                isOpen={inspectMachineId !== null}
-                machineName={inspectMachineId ? nameOf(inspectMachineId) : null}
-                loading={inspectMutation.isPending}
-                error={inspectMutation.isError
-                    ? (inspectMutation.error instanceof Error ? inspectMutation.error.message : t('settings.models.inspectError'))
-                    : null}
-                result={inspectMutation.data ?? null}
-                onClose={() => {
-                    setInspectMachineId(null)
-                    inspectMutation.reset()
+            {status && !catalog ? (
+                // Nothing read from any machine yet: say that it happens by itself, and what to do if it does not.
+                <SettingsSection>
+                    <div className="px-3 py-3">
+                        <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.empty.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.empty.body')}</div>
+                    </div>
+                </SettingsSection>
+            ) : null}
+
+            {catalog ? (
+                <>
+                    <ModelCatalogList
+                        sources={catalog.sources}
+                        models={catalog.models}
+                        machines={machines}
+                        disabled={tickPending}
+                        onToggleModel={(modelId, shownInPicker) => mutations.setShown.mutate({ ids: [modelId], shown: shownInPicker })}
+                        onToggleMany={(ids, shownInPicker) => mutations.setShown.mutate({ ids, shown: shownInPicker })}
+                        onRenameModel={(modelId, name) => mutations.updateModel.mutateAsync({ modelId, patch: { name } })}
+                        renderSourceHeaderExtra={(source) => (
+                            <ModelCatalogGatewayCard
+                                source={source}
+                                disabled={mutations.updateSource.isPending || mutations.discover.isPending}
+                                discovering={mutations.discover.isPending && mutations.discover.variables === source.id}
+                                onChange={(patch) => mutations.updateSource.mutateAsync({ sourceId: source.id, patch })}
+                                onDiscover={() => mutations.discover.mutateAsync(source.id)}
+                            />
+                        )}
+                        renderSourceFooter={(source) => (
+                            <ModelCatalogAddModelRow
+                                sourceName={source.name}
+                                disabled={mutations.addModel.isPending}
+                                onAdd={(model) => mutations.addModel.mutateAsync({ sourceId: source.id, model })}
+                            />
+                        )}
+                    />
+                    {mutations.setShown.isError ? (
+                        <div role="alert" className="text-sm text-red-600 dark:text-red-400">
+                            {apiErrorMessage(mutations.setShown.error, t('modelCatalog.saveError'))}
+                        </div>
+                    ) : null}
+
+                    {machinesSection}
+
+                    <SettingsSection>
+                        <div className="flex items-center justify-between gap-3 px-3 py-3">
+                            <div className="min-w-0">
+                                <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.disable.title')}</div>
+                                <div className={`mt-0.5 text-xs leading-snug ${HINT_CLASS}`}>{t('settings.models.disable.hint')}</div>
+                            </div>
+                            <button
+                                type="button"
+                                disabled={mutations.disable.isPending}
+                                onClick={() => setDisableOpen(true)}
+                                className="shrink-0 rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-600/90 disabled:opacity-50"
+                            >
+                                {t('settings.models.disable.button')}
+                            </button>
+                        </div>
+                    </SettingsSection>
+                </>
+            ) : status ? (
+                machinesSection
+            ) : null}
+
+            <ConfirmDialog
+                isOpen={disableOpen}
+                onClose={() => setDisableOpen(false)}
+                title={t('settings.models.disable.confirmTitle')}
+                description={t('settings.models.disable.confirmBody')}
+                confirmLabel={t('settings.models.disable.button')}
+                confirmingLabel={t('settings.models.disable.turningOff')}
+                isPending={mutations.disable.isPending}
+                destructive
+                onConfirm={async () => {
+                    await mutations.disable.mutateAsync()
                 }}
-                onUseDefaults={(suggested) => takeValues(suggested, 'defaults')}
-                onUseOverride={(suggested) => takeValues(suggested, 'override')}
             />
         </SettingsPageContent>
     )

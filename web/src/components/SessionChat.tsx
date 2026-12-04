@@ -1,6 +1,6 @@
 import { useSessionFilesPanel } from '@/components/SessionFilesPanel'
 import { BranchConversationDialog } from '@/components/BranchConversationDialog'
-import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useIsMutating, useQueryClient } from '@tanstack/react-query'
@@ -83,7 +83,11 @@ import {
 import type { MessageDeliveryMode } from '@hapi/protocol'
 import { hasActiveSteeringTurn, usesModelReasoningEffort } from '@hapi/protocol'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
-import { getClaudeCatalogOptions } from '@/components/AssistantChat/modelOptions'
+import { buildClaudeCatalogPickerOptions, buildDshCatalogPickerOptions } from '@/components/AssistantChat/modelOptions'
+import { ModelCatalogDialog } from '@/components/AssistantChat/ModelCatalogDialog'
+import { formatModelUnavailableReason, modelSwitchRefusalMessage } from '@/lib/modelCatalogLabels'
+import { AppContext } from '@/lib/app-context'
+import { getNamespaceFromToken } from '@/components/settings/SettingsNav'
 import { createAttachmentAdapter } from '@/lib/attachmentAdapter'
 import { rewindMessageWindow, type MessageWindowLoadStatus, type OlderLoadOutcome } from '@/lib/message-window-store'
 import { ShareSeedConsumer } from '@/components/ShareSeedConsumer'
@@ -1452,22 +1456,28 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
     // dsh exposes its catalog through ACP config options (Zed-style grouped
     // provider/model tuples flattened server-side into opaque value strings);
     // switching rides the generic session config rail like kimi/agy.
+    const [modelCatalogDialogOpen, setModelCatalogDialogOpen] = useState(false)
+    const sessionModelSourceId = props.session.metadata?.modelSourceId ?? null
+    // Ticking models is the hub owner's; anyone else gets the list as it is, without the way into it.
+    const appToken = useContext(AppContext)?.token
+    const canEditCatalog = Boolean(appToken) && getNamespaceFromToken(appToken ?? '') === 'default'
     const dshModelsState = useDshModelsForSession({
         api: props.api,
         sessionId: props.session.id,
         enabled: agentFlavor === 'dsh' && props.session.active
     })
     const dshModelOptions = useMemo(() => (
-        agentFlavor === 'dsh' && dshModelsState.availableModels.length > 0
-            ? [
-                { value: null, label: 'Default' },
-                ...dshModelsState.availableModels.map((model) => ({
-                    value: model.modelId,
-                    label: model.name ?? model.modelId
-                }))
-            ]
+        agentFlavor === 'dsh'
+            ? buildDshCatalogPickerOptions({
+                models: dshModelsState.availableModels,
+                catalogRevision: dshModelsState.catalogRevision,
+                currentModel: props.session.model,
+                currentSourceId: sessionModelSourceId,
+                showMoreLabel: canEditCatalog && dshModelsState.catalogRevision !== undefined ? t('composer.modelPicker.showMore') : undefined,
+                formatUnavailableReason: (reason) => formatModelUnavailableReason(t, reason),
+            })
             : undefined
-    ), [agentFlavor, dshModelsState.availableModels])
+    ), [agentFlavor, dshModelsState.availableModels, dshModelsState.catalogRevision, props.session.model, sessionModelSourceId, canEditCatalog, t])
     // dsh advertises its `reasoning_effort` config option (category
     // thought_level) through the session catalog. `effortOptions` is
     // undefined while discovery is pending or on a runner that predates the
@@ -1597,15 +1607,26 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
     // undefined and the composer keeps its built-in Claude presets.
     const claudeModelOptions = useMemo(() => (
         agentFlavor === 'claude' && claudeModelsState.availableModels.length > 0
-            ? getClaudeCatalogOptions(claudeModelsState.availableModels, t('misc.otherModels'))
+            ? buildClaudeCatalogPickerOptions({
+                models: claudeModelsState.availableModels,
+                catalogRevision: claudeModelsState.catalogRevision,
+                currentModel: props.session.model,
+                currentSourceId: sessionModelSourceId,
+                otherModelsLabel: t('misc.otherModels'),
+                showMoreLabel: canEditCatalog && claudeModelsState.catalogRevision !== undefined ? t('composer.modelPicker.showMore') : undefined,
+                formatUnavailableReason: (reason) => formatModelUnavailableReason(t, reason),
+            })
             : undefined
-    ), [agentFlavor, claudeModelsState.availableModels, t])
+    ), [agentFlavor, claudeModelsState.availableModels, claudeModelsState.catalogRevision, props.session.model, sessionModelSourceId, canEditCatalog, t])
     // Levels the current Claude model accepts; undefined when unknown (no
     // catalog, or a model it does not list), which keeps every level.
+    const claudeCurrentModelValue = claudeModelOptions?.find((option) => option.isCurrent && !option.isMoreRow)?.value
+        ?? props.session.model
+        ?? null
     const claudeEffortOptions = useMemo(() => (
-        getClaudeEffortLevelsForModel(props.session.model ?? null, claudeModelsState.availableModels)
+        getClaudeEffortLevelsForModel(claudeCurrentModelValue, claudeModelsState.availableModels)
             ?.map((level) => ({ value: level }))
-    ), [props.session.model, claudeModelsState.availableModels])
+    ), [claudeCurrentModelValue, claudeModelsState.availableModels])
     const piModelsState = usePiModels({
         api: props.api,
         sessionId: props.session.id,
@@ -2157,16 +2178,17 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
      * Says of a setting that the hub did not confirm its change: the hub's reason when it gave one, and
      * otherwise what the page says of a request it stopped waiting for or that could not be sent — with a
      * way to ask again. The session is asked for as well: a change whose answer was lost may have been made,
-     * and the picker is to show the model and the effort the session has.
+     * and the picker is to show the model and the effort the session has. `ownWords` lets the caller say a
+     * refusal in the page's words instead of the hub's, when it has words for that refusal.
      */
-    const reportChangeNotConfirmed = useCallback((error: unknown, tryAgain: () => Promise<unknown>) => {
+    const reportChangeNotConfirmed = useCallback((error: unknown, tryAgain: () => Promise<unknown>, ownWords?: (error: unknown) => string | null) => {
         addToast?.({
             title: t('session.configChange.unconfirmed'),
-            body: requestFailureMessage(error, t('dialog.error.default'), t),
+            body: ownWords?.(error) ?? requestFailureMessage(error, t('dialog.error.default'), t),
             action: {
                 label: t('button.retry'),
                 onClick: () => {
-                    void tryAgain().catch((againError: unknown) => reportChangeNotConfirmed(againError, tryAgain))
+                    void tryAgain().catch((againError: unknown) => reportChangeNotConfirmed(againError, tryAgain, ownWords))
                 },
             },
             sessionId: props.session.id,
@@ -2246,10 +2268,14 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
             })
             haptic.notification('success')
             props.onRefresh()
+            if (agentFlavor === 'dsh') {
+                void queryClient.invalidateQueries({ queryKey: queryKeys.sessionDshModels(props.session.id) })
+            }
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set model:', e)
-            reportChangeNotConfirmed(e, () => applyModelChange(model))
+            // A model the hub says this machine cannot use is said in the page's words, not the hub's.
+            reportChangeNotConfirmed(e, () => applyModelChange(model), (error) => modelSwitchRefusalMessage(t, error))
         }
     }, [
         agentFlavor,
@@ -2258,7 +2284,9 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
         agyChoices,
         agyCurrentEffort,
         props.session.effort,
+        props.session.id,
         props.session.modelReasoningEffort,
+        queryClient,
         setModelReasoningEffort,
         setModel,
         props.onRefresh,
@@ -3018,6 +3046,13 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                         }
                         piModels={piModels}
                         piSelectedModel={agentFlavor === 'pi' ? piSelectedModel : undefined}
+                        onShowMoreModels={
+                            canEditCatalog
+                            && ((agentFlavor === 'claude' && claudeModelsState.catalogRevision !== undefined)
+                                || (agentFlavor === 'dsh' && dshModelsState.catalogRevision !== undefined))
+                                ? () => setModelCatalogDialogOpen(true)
+                                : undefined
+                        }
                         availableModelReasoningEffortOptions={
                             agentFlavor === 'codex'
                                 ? codexReasoningEffortOptions
@@ -3216,6 +3251,16 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                 isPending={false}
                 onConfirm={async () => onRewindForkFallback()}
             />
+
+            {canEditCatalog && (agentFlavor === 'claude' || agentFlavor === 'dsh') ? (
+                <ModelCatalogDialog
+                    open={modelCatalogDialogOpen}
+                    onOpenChange={setModelCatalogDialogOpen}
+                    api={props.api}
+                    agent={agentFlavor}
+                    machineId={sessionMachineId}
+                />
+            ) : null}
         </div>
     )
 })

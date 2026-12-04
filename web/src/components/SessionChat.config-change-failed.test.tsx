@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
-import { ApiTimeoutError } from '@/api/client'
+import { ApiError, ApiTimeoutError } from '@/api/client'
 import type { Session } from '@/types/api'
 import { en } from '@/lib/locales'
 import { I18nProvider } from '@/lib/i18n-context'
@@ -136,5 +136,33 @@ describe('SessionChat when the hub did not confirm a change of model', () => {
 
         expect(await screen.findByText(en['session.configChange.unconfirmed'])).toBeInTheDocument()
         expect(screen.getByText('Session is inactive')).toBeInTheDocument()
+    })
+
+    // The hub answers 409 `model_unavailable` with a reason code when the session's machine cannot use the model.
+    const refused = (reasonCode: string) => new ApiError(
+        `HTTP 409: ${JSON.stringify({ code: 'model_unavailable', reasonCode })}`,
+        409,
+        'model_unavailable',
+        JSON.stringify({ error: 'Model glm-5.4 cannot be used on this machine', code: 'model_unavailable', reasonCode }),
+    )
+
+    it.each([
+        ['session-started-before-catalog', 'modelCatalog.reason.startedBeforeCatalog'],
+        ['http-401', 'modelCatalog.reason.badKey'],
+        ['network', 'modelCatalog.reason.unreachable'],
+        ['something-else', 'modelCatalog.reason.unavailable'],
+    ])('says a model the machine cannot use in the page\'s words, for reason %s', async (reasonCode, key) => {
+        vi.mocked(api.setModel).mockRejectedValueOnce(refused(reasonCode))
+        renderChat()
+        await waitFor(() => expect(state.captured?.onModelChange).toBeTypeOf('function'))
+
+        await act(async () => {
+            await state.captured!.onModelChange!('src_aaaaaaaa:glm-5.4')
+        })
+
+        expect(await screen.findByText(en['session.configChange.unconfirmed'])).toBeInTheDocument()
+        expect(screen.getByText((en as Record<string, string>)[key])).toBeInTheDocument()
+        // The hub's English sentence is for the console.
+        expect(screen.queryByText('Model glm-5.4 cannot be used on this machine')).not.toBeInTheDocument()
     })
 })

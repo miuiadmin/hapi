@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { getClaudeLaunchModelOptions, getModelOptionsForFlavor, getNextModelForFlavor } from './modelOptions'
+import {
+    MODEL_PICKER_SHOW_MORE_VALUE,
+    buildClaudeCatalogPickerOptions,
+    buildDshCatalogPickerOptions,
+    getClaudeCatalogOptions,
+    getClaudeLaunchModelOptions,
+    getModelOptionsForFlavor,
+    getNextModelForFlavor,
+} from './modelOptions'
 
 describe('getModelOptionsForFlavor', () => {
     it('never offers the unsupported default reset in an active AGY session', () => {
@@ -551,5 +559,168 @@ describe('getModelOptionsForFlavor — pi normalize filter', () => {
             { value: null, label: 'Default' },
             { value: 'custom-model', label: 'custom-model' }
         ])
+    })
+})
+
+// The hub's shared model catalog answers the picker lists with a gateway per row,
+// whether the machine can reach it, and which row the session is on.
+describe('picker options from the hub model catalog', () => {
+    const words = (code?: string) => code === 'http-401'
+        ? 'Wrong key'
+        : code === 'network' ? "This machine can't connect" : "This machine can't use it"
+
+    const claudeRows = [
+        { value: 'default', displayName: 'Default', sourceId: 'src_aaaaaaaa', sourceName: 'Home', available: true },
+        { value: 'src_aaaaaaaa:glm-5.4[1m]', displayName: 'glm-5.4', sourceId: 'src_aaaaaaaa', sourceName: 'Home', available: true },
+        { value: 'src_bbbbbbbb:qwen4-max', displayName: 'qwen4-max', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: true },
+        { value: 'src_bbbbbbbb:qwen4-ultra', displayName: 'qwen4-ultra', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: false, unavailableReason: 'http-401' },
+    ]
+
+    const claudeOptions = (overrides: Partial<Parameters<typeof buildClaudeCatalogPickerOptions>[0]> = {}) => buildClaudeCatalogPickerOptions({
+        models: claudeRows,
+        catalogRevision: 7,
+        otherModelsLabel: 'Other models',
+        showMoreLabel: 'Show more models…',
+        formatUnavailableReason: words,
+        ...overrides,
+    })
+
+    it('groups the rows by gateway, in the order the hub gave them', () => {
+        const options = claudeOptions()
+        expect(options.map((option) => [option.value, option.group])).toEqual([
+            [null, undefined],
+            ['src_aaaaaaaa:glm-5.4[1m]', 'Home'],
+            ['src_bbbbbbbb:qwen4-max', 'Company'],
+            ['src_bbbbbbbb:qwen4-ultra', 'Company'],
+            [MODEL_PICKER_SHOW_MORE_VALUE, undefined],
+        ])
+    })
+
+    it('greys out a row the machine cannot reach and says why', () => {
+        const far = claudeOptions().find((option) => option.value === 'src_bbbbbbbb:qwen4-ultra')
+        expect(far).toMatchObject({ disabled: true, disabledReason: 'Wrong key' })
+        expect(claudeOptions().find((option) => option.value === 'src_aaaaaaaa:glm-5.4[1m]')).not.toHaveProperty('disabled')
+    })
+
+    it('takes the row the hub marks as the current one', () => {
+        const options = claudeOptions({ models: claudeRows.map((row, index) => (index === 3 ? { ...row, isCurrent: true } : row)) })
+        expect(options.filter((option) => option.isCurrent)).toHaveLength(1)
+        expect(options.find((option) => option.isCurrent)?.value).toBe('src_bbbbbbbb:qwen4-ultra')
+    })
+
+    it('matches the current row by value when the hub marks none', () => {
+        const options = claudeOptions({ currentModel: 'src_bbbbbbbb:qwen4-max' })
+        expect(options.find((option) => option.isCurrent)?.value).toBe('src_bbbbbbbb:qwen4-max')
+        // No model on the session: the Default row is where it stands.
+        expect(claudeOptions({ currentModel: null }).find((option) => option.isCurrent)?.value).toBeNull()
+    })
+
+    it('matches by gateway and model when the session names the model without its gateway', () => {
+        const options = claudeOptions({ currentModel: 'qwen4-max', currentSourceId: 'src_bbbbbbbb' })
+        expect(options.find((option) => option.isCurrent)?.value).toBe('src_bbbbbbbb:qwen4-max')
+    })
+
+    it('keeps a current model the list does not have as a row of its own', () => {
+        const options = claudeOptions({ currentModel: 'glm-9', currentSourceId: 'src_aaaaaaaa' })
+        expect(options[1]).toEqual({ value: 'src_aaaaaaaa:glm-9', label: 'glm-9', sourceId: 'src_aaaaaaaa', isCurrent: true })
+    })
+
+    it('ends with the show-more row, and leaves it out when none is asked for', () => {
+        expect(claudeOptions().at(-1)).toMatchObject({ value: MODEL_PICKER_SHOW_MORE_VALUE, label: 'Show more models…', isMoreRow: true })
+        const without = claudeOptions({ showMoreLabel: undefined })
+        expect(without.some((option) => option.isMoreRow)).toBe(false)
+    })
+
+    it('is the old list, untouched, when the hub did not answer from the catalog', () => {
+        const rows = [
+            { value: 'opus', displayName: 'Opus 5.5' },
+            { value: 'claude-opus-4-7', displayName: 'Opus 4.7' },
+        ]
+        expect(buildClaudeCatalogPickerOptions({ models: rows, otherModelsLabel: 'Other models', showMoreLabel: 'Show more models…', formatUnavailableReason: words }))
+            .toEqual(getClaudeCatalogOptions(rows, 'Other models'))
+    })
+
+    it('hands a chosen model back exactly as the list gave it', () => {
+        const options = claudeOptions()
+        const shown = getModelOptionsForFlavor('claude', 'src_aaaaaaaa:glm-5.4[1m]', options)
+        expect(shown.map((option) => option.value)).toEqual(options.map((option) => option.value))
+        expect(shown.at(-1)?.isMoreRow).toBe(true)
+    })
+
+    it('skips the greyed rows and the show-more row when cycling', () => {
+        const options = claudeOptions({ currentModel: 'src_bbbbbbbb:qwen4-max' })
+        expect(getNextModelForFlavor('claude', 'src_bbbbbbbb:qwen4-max', options)).toBeNull()
+        expect(getNextModelForFlavor('claude', null, options)).toBe('src_aaaaaaaa:glm-5.4[1m]')
+        expect(getNextModelForFlavor('claude', 'src_aaaaaaaa:glm-5.4[1m]', options)).toBe('src_bbbbbbbb:qwen4-max')
+    })
+
+    it('cycles from the row the hub marks as current when the session names no row of the list', () => {
+        // The session says `qwen4-max`, which is not a value of the list; the hub says which row it is.
+        const options = claudeOptions({ models: claudeRows.map((row, index) => (index === 1 ? { ...row, isCurrent: true } : row)) })
+        expect(getNextModelForFlavor('claude', 'qwen4-max', options)).toBe('src_bbbbbbbb:qwen4-max')
+    })
+
+    const dshRows = [
+        { modelId: '["deepseek-official","glm-5.4"]', name: 'GLM-5.4', sourceId: 'src_aaaaaaaa', sourceName: 'Home', available: true },
+        { modelId: '["hapi-bbbbbbbb","qwen4-max"]', name: 'qwen4-max', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: true },
+        { modelId: '["hapi-bbbbbbbb","qwen4-ultra"]', name: 'qwen4-ultra', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: false, unavailableReason: 'network' },
+    ]
+
+    const dshOptions = (overrides: Partial<Parameters<typeof buildDshCatalogPickerOptions>[0]> = {}) => buildDshCatalogPickerOptions({
+        models: dshRows,
+        catalogRevision: 7,
+        showMoreLabel: 'Show more models…',
+        formatUnavailableReason: words,
+        ...overrides,
+    })
+
+    it('lists the DSH rows by gateway, greyed where the machine cannot connect, with show-more last', () => {
+        const options = dshOptions()!
+        expect(options).toHaveLength(5)
+        // No model on the session: the Default row is where it stands.
+        expect(options[0]).toEqual({ value: null, label: 'Default', isCurrent: true })
+        expect(options.slice(1, 4).map((option) => [option.value, option.group, option.disabled])).toEqual([
+            ['["deepseek-official","glm-5.4"]', 'Home', undefined],
+            ['["hapi-bbbbbbbb","qwen4-max"]', 'Company', undefined],
+            ['["hapi-bbbbbbbb","qwen4-ultra"]', 'Company', true],
+        ])
+        expect(options[3]?.disabledReason).toBe("This machine can't connect")
+        expect(options[4]).toMatchObject({ value: MODEL_PICKER_SHOW_MORE_VALUE, isMoreRow: true })
+    })
+
+    it('matches the current DSH row by its tuple, by gateway and model, or keeps it as its own row', () => {
+        expect(dshOptions({ currentModel: '["hapi-bbbbbbbb","qwen4-max"]' })!.find((option) => option.isCurrent)?.value)
+            .toBe('["hapi-bbbbbbbb","qwen4-max"]')
+        expect(dshOptions({ currentModel: '["some-other-route","qwen4-max"]', currentSourceId: 'src_bbbbbbbb' })!.find((option) => option.isCurrent)?.value)
+            .toBe('["hapi-bbbbbbbb","qwen4-max"]')
+        const kept = dshOptions({ currentModel: '["deepseek-official","glm-5.3"]', currentSourceId: 'src_aaaaaaaa' })
+        expect(kept?.[1]).toMatchObject({ value: '["deepseek-official","glm-5.3"]', label: 'glm-5.3', isCurrent: true })
+        expect(kept?.at(-1)?.isMoreRow).toBe(true)
+    })
+
+    it('is the old DSH list when the hub did not answer from the catalog', () => {
+        expect(buildDshCatalogPickerOptions({ models: dshRows, formatUnavailableReason: words })).toEqual([
+            { value: null, label: 'Default' },
+            { value: '["deepseek-official","glm-5.4"]', label: 'GLM-5.4' },
+            { value: '["hapi-bbbbbbbb","qwen4-max"]', label: 'qwen4-max' },
+            { value: '["hapi-bbbbbbbb","qwen4-ultra"]', label: 'qwen4-ultra' },
+        ])
+        expect(buildDshCatalogPickerOptions({ models: [], formatUnavailableReason: words })).toBeUndefined()
+    })
+
+    it('cycles DSH past the greyed row and the show-more row', () => {
+        const options = dshOptions()!
+        expect(getNextModelForFlavor('dsh', '["hapi-bbbbbbbb","qwen4-max"]', options)).toBeNull()
+        expect(getNextModelForFlavor('dsh', null, options)).toBe('["deepseek-official","glm-5.4"]')
+    })
+
+    it('gives the create form the same greyed rows, without a show-more row', () => {
+        const rows = claudeRows.slice(1)
+        const options = getClaudeLaunchModelOptions(rows, 'auto', 'no longer listed', 'Other models', { catalogRevision: 7, formatUnavailableReason: words })
+        expect(options).toHaveLength(4)
+        expect(options.map((option) => option.value)).toEqual([
+            'auto', 'src_aaaaaaaa:glm-5.4[1m]', 'src_bbbbbbbb:qwen4-max', 'src_bbbbbbbb:qwen4-ultra',
+        ])
+        expect(options[3]).toMatchObject({ group: 'Company', disabled: true, disabledReason: 'Wrong key' })
     })
 })

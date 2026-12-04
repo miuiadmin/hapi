@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest'
+import { ApiError } from '@/api/client'
+import { formatChipUnavailableReason, formatModelUnavailableReason, modelSwitchRefusalMessage } from './modelCatalogLabels'
+
+const t = (key: string) => key
+
+describe('model catalog reason codes in words', () => {
+    it('says a refused key, a machine that cannot connect, and otherwise a model the machine cannot use', () => {
+        expect(formatModelUnavailableReason(t, 'http-401')).toBe('modelCatalog.reason.badKey')
+        expect(formatModelUnavailableReason(t, 'http-403')).toBe('modelCatalog.reason.badKey')
+        expect(formatModelUnavailableReason(t, 'network')).toBe('modelCatalog.reason.unreachable')
+        expect(formatModelUnavailableReason(t, 'timeout')).toBe('modelCatalog.reason.unreachable')
+        expect(formatModelUnavailableReason(t, 'bad-response')).toBe('modelCatalog.reason.unavailable')
+        expect(formatModelUnavailableReason(t, undefined)).toBe('modelCatalog.reason.unavailable')
+    })
+
+    it('has shorter words for the chips, and names a missing key', () => {
+        expect(formatChipUnavailableReason(t, 'http-401')).toBe('modelCatalog.chip.badKey')
+        expect(formatChipUnavailableReason(t, 'timeout')).toBe('modelCatalog.chip.unreachable')
+        expect(formatChipUnavailableReason(t, 'no-key')).toBe('modelCatalog.chip.noKey')
+        expect(formatChipUnavailableReason(t, 'http-404')).toBe('modelCatalog.chip.unavailable')
+    })
+})
+
+describe('modelSwitchRefusalMessage', () => {
+    const refusal = (reasonCode: string) => new ApiError('HTTP 409', 409, 'model_unavailable', JSON.stringify({
+        error: 'Model x is not available on this machine',
+        code: 'model_unavailable',
+        reasonCode,
+    }))
+
+    it('says a refused model switch in the page\'s words, by the hub\'s reason', () => {
+        expect(modelSwitchRefusalMessage(t, refusal('http-401'))).toBe('modelCatalog.reason.badKey')
+        expect(modelSwitchRefusalMessage(t, refusal('network'))).toBe('modelCatalog.reason.unreachable')
+        expect(modelSwitchRefusalMessage(t, refusal('anything-else'))).toBe('modelCatalog.reason.unavailable')
+        expect(modelSwitchRefusalMessage(t, refusal('session-started-before-catalog'))).toBe('modelCatalog.reason.startedBeforeCatalog')
+    })
+
+    it('leaves every other error to the caller', () => {
+        expect(modelSwitchRefusalMessage(t, new ApiError('HTTP 500', 500, 'internal', '{"error":"boom"}'))).toBeNull()
+        // Not a hub answer at all: a line that failed, or a page that stopped waiting.
+        expect(modelSwitchRefusalMessage(t, new TypeError('Failed to fetch'))).toBeNull()
+        expect(modelSwitchRefusalMessage(t, new ApiError('HTTP 409', 409, 'model_unavailable', 'not json'))).toBe('modelCatalog.reason.unavailable')
+    })
+})

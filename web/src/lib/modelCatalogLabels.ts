@@ -1,0 +1,58 @@
+import { ApiError } from '@/api/client'
+
+type Translate = (key: string, params?: Record<string, string | number>) => string
+
+/**
+ * Turns a hub reachability / unavailability reason code into plain words for
+ * the model picker rows: a refused key, a machine that cannot connect, and
+ * anything else as a model this machine cannot use.
+ */
+export function formatModelUnavailableReason(t: Translate, reasonCode?: string): string {
+    if (reasonCode === 'http-401' || reasonCode === 'http-403') {
+        return t('modelCatalog.reason.badKey')
+    }
+    if (reasonCode === 'network' || reasonCode === 'timeout') {
+        return t('modelCatalog.reason.unreachable')
+    }
+    return t('modelCatalog.reason.unavailable')
+}
+
+/**
+ * Shorter reason text for per-machine chips next to a model row, where the
+ * machine name already sits beside the chip.
+ */
+export function formatChipUnavailableReason(t: Translate, reasonCode?: string): string {
+    if (reasonCode === 'http-401' || reasonCode === 'http-403') {
+        return t('modelCatalog.chip.badKey')
+    }
+    if (reasonCode === 'network' || reasonCode === 'timeout') {
+        return t('modelCatalog.chip.unreachable')
+    }
+    if (reasonCode === 'no-key') {
+        return t('modelCatalog.chip.noKey')
+    }
+    return t('modelCatalog.chip.unavailable')
+}
+
+/** The hub's code of a refused model switch: `POST /sessions/:id/model` answers 409 with it and a `reasonCode`. */
+const MODEL_UNAVAILABLE_CODE = 'model_unavailable'
+
+/**
+ * Why the hub refused to switch the session to a model, in the page's words;
+ * null when the error is not that refusal (the caller says its own words then).
+ */
+export function modelSwitchRefusalMessage(t: Translate, error: unknown): string | null {
+    if (!(error instanceof ApiError) || error.code !== MODEL_UNAVAILABLE_CODE) {
+        return null
+    }
+    let reasonCode: unknown
+    try {
+        reasonCode = (JSON.parse(error.body ?? '') as { reasonCode?: unknown }).reasonCode
+    } catch {
+        reasonCode = undefined
+    }
+    if (reasonCode === 'session-started-before-catalog') {
+        return t('modelCatalog.reason.startedBeforeCatalog')
+    }
+    return formatModelUnavailableReason(t, typeof reasonCode === 'string' ? reasonCode : undefined)
+}

@@ -1,11 +1,22 @@
-import { getAgyModelChoices, getAgyModelLabel, getClaudeModelChoices, getClaudeModelLabel } from '@hapi/protocol'
-import type { ClaudeModelSummary } from '@hapi/protocol/apiTypes'
+import {
+    claudeCatalogValue,
+    getAgyModelChoices,
+    getAgyModelLabel,
+    getClaudeModelChoices,
+    getClaudeModelLabel,
+    parseClaudeCatalogValue,
+    parseDshModelValue,
+    stripClaude1mSuffix,
+} from '@hapi/protocol'
+import type { ClaudeModelSummary, DshModelSummary } from '@hapi/protocol/apiTypes'
 import { MODEL_OPTIONS } from '@/components/NewSession/types'
 import { CURSOR_AUTO_MODEL_LABEL } from '@/lib/cursorModelOptions'
 import { getClaudeComposerModelOptions, getNextClaudeComposerModel } from './claudeModelOptions'
 import type { ClaudeComposerModelOption } from './claudeModelOptions'
 
 export type ModelOption = ClaudeComposerModelOption
+
+export const MODEL_PICKER_SHOW_MORE_VALUE = '__model_catalog_show_more__'
 
 function normalizeCurrentModel(model?: string | null): string | null {
     const trimmedModel = model?.trim()
@@ -54,24 +65,251 @@ function getClaudeModelOptions(currentModel?: string | null, customOptions?: Mod
         return getClaudeComposerModelOptions(currentModel)
     }
 
-    // The machine's catalog is the CLI's own /model list, so it replaces the
-    // built-in presets rather than extending them. A CLI that offers a 1M
-    // variant as a separate choice lists it as its own row (`opus[1m]`), so
-    // the built-in `[1m]` presets would only add choices the CLI does not
-    // offer. A saved model it does not list stays as the current model.
+    // The machine's catalog is the CLI's own /model list (or the hub's shared
+    // model catalog), so it replaces the built-in presets rather than extending
+    // them. A CLI that offers a 1M variant as a separate choice lists it as its
+    // own row (`opus[1m]`), so the built-in `[1m]` presets would only add
+    // choices the CLI does not offer. A saved model it does not list stays as
+    // the current model.
+    let defaultOption: ModelOption = { value: null, label: 'Default' }
     const listed: ModelOption[] = []
+    let moreRow: ModelOption | null = null
     for (const option of customOptions) {
+        if (option.isMoreRow) {
+            moreRow = option
+            continue
+        }
+        if (option.value === null) {
+            defaultOption = option
+            continue
+        }
         const value = normalizeCurrentModel(option.value)
         if (value && !listed.some((existing) => existing.value === value)) {
-            listed.push(option.group ? { value, label: option.label, group: option.group } : { value, label: option.label })
+            listed.push({
+                ...option,
+                value,
+            })
         }
     }
 
-    return withCurrentModelOption(
-        [{ value: null, label: 'Default' }, ...listed],
-        currentModel,
-        getClaudeModelLabel
-    )
+    const base: ModelOption[] = [defaultOption, ...listed]
+    const withCurrent = base.some((option) => option.isCurrent)
+        ? base
+        : withCurrentModelOption(base, currentModel, getClaudeModelLabel)
+    return moreRow ? [...withCurrent, moreRow] : withCurrent
+}
+
+/**
+ * Resolves the index of the currently active Claude catalog row when the hub
+ * did not mark one with `isCurrent`. Prefers an exact match on value, then
+ * matches `(sourceId, model)` using `session.metadata.modelSourceId`, then
+ * falls back to the first matching model id (the machine's own gateway is
+ * listed first).
+ */
+function findMatchingClaudeCatalogIndex(
+    options: readonly ModelOption[],
+    normalizedCurrent: string,
+    currentSourceId?: string | null
+): number {
+    const exact = options.findIndex((option) => option.value === normalizedCurrent)
+    if (exact >= 0) return exact
+
+    if (currentSourceId) {
+        const qualified = claudeCatalogValue(currentSourceId, normalizedCurrent)
+        const byQualified = options.findIndex((option) => option.value === qualified)
+        if (byQualified >= 0) return byQualified
+
+        const bySourceModel = options.findIndex((option) => {
+            if (option.sourceId !== currentSourceId || !option.value) return false
+            const parsed = parseClaudeCatalogValue(option.value)
+            return parsed?.model === normalizedCurrent
+        })
+        if (bySourceModel >= 0) return bySourceModel
+
+        const strippedCurrent = stripClaude1mSuffix(normalizedCurrent)
+        const bySourceStripped = options.findIndex((option) => {
+            if (option.sourceId !== currentSourceId || !option.value) return false
+            const parsed = parseClaudeCatalogValue(option.value)
+            return parsed !== null && stripClaude1mSuffix(parsed.model) === strippedCurrent
+        })
+        if (bySourceStripped >= 0) return bySourceStripped
+    }
+
+    const byModel = options.findIndex((option) => {
+        if (!option.value) return false
+        const parsed = parseClaudeCatalogValue(option.value)
+        return parsed?.model === normalizedCurrent
+    })
+    if (byModel >= 0) return byModel
+
+    const strippedCurrent = stripClaude1mSuffix(normalizedCurrent)
+    return options.findIndex((option) => {
+        if (!option.value) return false
+        const parsed = parseClaudeCatalogValue(option.value)
+        return parsed !== null && stripClaude1mSuffix(parsed.model) === strippedCurrent
+    })
+}
+
+/**
+ * Builds conversation picker options for a Claude Code session. When
+ * `catalogRevision` is absent this behaves identically to
+ * `getClaudeCatalogOptions`. When present, rows are grouped by gateway
+ * (`sourceName`), unreachable rows are disabled with a plain reason, the
+ * current model row is marked with `isCurrent`, and an optional trailing
+ * "Show more models…" row opens the catalog dialog.
+ */
+export function buildClaudeCatalogPickerOptions(args: {
+    models: readonly ClaudeModelSummary[]
+    catalogRevision?: number
+    currentModel?: string | null
+    currentSourceId?: string | null
+    otherModelsLabel: string
+    showMoreLabel?: string
+    formatUnavailableReason: (reasonCode?: string) => string
+}): ModelOption[] {
+    if (args.catalogRevision === undefined) {
+        return getClaudeCatalogOptions(args.models, args.otherModelsLabel)
+    }
+
+    const hubMarkedCurrent = args.models.some((row) => row.isCurrent === true)
+    const defaultRow = args.models.find((row) => row.value === 'default')
+    const options: ModelOption[] = [
+        {
+            value: null,
+            label: defaultRow?.displayName ?? 'Default',
+            ...(defaultRow?.isCurrent ? { isCurrent: true } : {}),
+        },
+        ...args.models
+            .filter((row) => row.value !== 'default')
+            .map((row): ModelOption => {
+                const disabled = row.available === false
+                return {
+                    value: row.value,
+                    label: row.displayName ?? row.value,
+                    ...(row.sourceName ? { group: row.sourceName } : {}),
+                    ...(row.sourceId ? { sourceId: row.sourceId } : {}),
+                    ...(disabled ? { disabled: true, disabledReason: args.formatUnavailableReason(row.unavailableReason) } : {}),
+                    ...(row.isCurrent ? { isCurrent: true } : {}),
+                }
+            })
+    ]
+
+    if (!hubMarkedCurrent) {
+        const normalizedCurrent = normalizeCurrentModel(args.currentModel)
+        if (normalizedCurrent === null) {
+            options[0] = { ...options[0], isCurrent: true }
+        } else {
+            const matchIdx = findMatchingClaudeCatalogIndex(options, normalizedCurrent, args.currentSourceId)
+            if (matchIdx >= 0) {
+                options[matchIdx] = { ...options[matchIdx], isCurrent: true }
+            } else {
+                const parsed = parseClaudeCatalogValue(normalizedCurrent)
+                const rawModel = parsed?.model ?? normalizedCurrent
+                const value = parsed
+                    ? normalizedCurrent
+                    : (args.currentSourceId ? claudeCatalogValue(args.currentSourceId, normalizedCurrent) : normalizedCurrent)
+                options.splice(1, 0, {
+                    value,
+                    label: getClaudeModelLabel(rawModel) ?? rawModel,
+                    ...(args.currentSourceId ? { sourceId: args.currentSourceId } : {}),
+                    isCurrent: true,
+                })
+            }
+        }
+    }
+
+    if (args.showMoreLabel) {
+        options.push({
+            value: MODEL_PICKER_SHOW_MORE_VALUE,
+            label: args.showMoreLabel,
+            isMoreRow: true,
+        })
+    }
+
+    return options
+}
+
+/**
+ * Builds conversation picker options for a DSH session. Preserves the hub's
+ * gateway ordering when `catalogRevision` is present, disables unreachable
+ * rows with a plain reason, marks the current row, and appends "Show more…"
+ * when requested.
+ */
+export function buildDshCatalogPickerOptions(args: {
+    models: readonly DshModelSummary[]
+    catalogRevision?: number
+    currentModel?: string | null
+    currentSourceId?: string | null
+    showMoreLabel?: string
+    formatUnavailableReason: (reasonCode?: string) => string
+}): ModelOption[] | undefined {
+    if (args.models.length === 0) {
+        return undefined
+    }
+
+    if (args.catalogRevision === undefined) {
+        return [
+            { value: null, label: 'Default' },
+            ...args.models.map((model) => ({
+                value: model.modelId,
+                label: model.name ?? model.modelId,
+            })),
+        ]
+    }
+
+    const hubMarkedCurrent = args.models.some((row) => row.isCurrent === true)
+    const options: ModelOption[] = [
+        { value: null, label: 'Default' },
+        ...args.models.map((row): ModelOption => {
+            const disabled = row.available === false
+            return {
+                value: row.modelId,
+                label: row.name ?? row.modelId,
+                ...(row.sourceName ? { group: row.sourceName } : {}),
+                ...(row.sourceId ? { sourceId: row.sourceId } : {}),
+                ...(disabled ? { disabled: true, disabledReason: args.formatUnavailableReason(row.unavailableReason) } : {}),
+                ...(row.isCurrent ? { isCurrent: true } : {}),
+            }
+        }),
+    ]
+
+    if (!hubMarkedCurrent) {
+        const normalizedCurrent = normalizeCurrentModel(args.currentModel)
+        if (normalizedCurrent === null) {
+            options[0] = { ...options[0], isCurrent: true }
+        } else {
+            const parsedCurrent = parseDshModelValue(normalizedCurrent)
+            let matchIdx = options.findIndex((option) => option.value === normalizedCurrent)
+            if (matchIdx < 0 && args.currentSourceId) {
+                const targetModelId = parsedCurrent?.modelId ?? normalizedCurrent
+                matchIdx = options.findIndex((option) => {
+                    if (option.sourceId !== args.currentSourceId || !option.value) return false
+                    const parsed = parseDshModelValue(option.value)
+                    return parsed?.modelId === targetModelId
+                })
+            }
+            if (matchIdx >= 0) {
+                options[matchIdx] = { ...options[matchIdx], isCurrent: true }
+            } else {
+                options.splice(1, 0, {
+                    value: normalizedCurrent,
+                    label: parsedCurrent?.modelId ?? normalizedCurrent,
+                    ...(args.currentSourceId ? { sourceId: args.currentSourceId } : {}),
+                    isCurrent: true,
+                })
+            }
+        }
+    }
+
+    if (args.showMoreLabel) {
+        options.push({
+            value: MODEL_PICKER_SHOW_MORE_VALUE,
+            label: args.showMoreLabel,
+            isMoreRow: true,
+        })
+    }
+
+    return options
 }
 
 /**
@@ -83,18 +321,40 @@ export function getClaudeLaunchModelOptions(
     catalog: readonly ClaudeModelSummary[],
     selectedModel: string,
     notListedSuffix: string,
-    otherModelsLabel: string
-): Array<{ value: string; label: string; group?: string }> {
-    const catalogOptions = getClaudeCatalogOptions(catalog, otherModelsLabel)
+    otherModelsLabel: string,
+    options?: {
+        catalogRevision?: number
+        formatUnavailableReason?: (reasonCode?: string) => string
+    }
+): Array<{ value: string; label: string; group?: string; disabled?: boolean; disabledReason?: string }> {
+    const catalogOptions: ModelOption[] = options?.catalogRevision !== undefined
+        ? catalog
+            .filter((row) => row.value !== 'default')
+            .map((row) => {
+                const disabled = row.available === false
+                return {
+                    value: row.value,
+                    label: row.displayName ?? row.value,
+                    ...(row.sourceName ? { group: row.sourceName } : {}),
+                    ...(row.sourceId ? { sourceId: row.sourceId } : {}),
+                    ...(disabled ? {
+                        disabled: true,
+                        disabledReason: options.formatUnavailableReason?.(row.unavailableReason),
+                    } : {}),
+                }
+            })
+        : getClaudeCatalogOptions(catalog, otherModelsLabel)
     const selected = normalizeCurrentModel(selectedModel)
     const isGone = catalog.length > 0
         && selected !== null
         && !catalogOptions.some((option) => option.value === selected)
 
     return getClaudeModelOptions(selectedModel, catalogOptions).map((option) => ({
-        ...option,
         value: option.value ?? 'auto',
-        label: isGone && option.value === selected ? `${option.label} (${notListedSuffix})` : option.label
+        label: isGone && option.value === selected ? `${option.label} (${notListedSuffix})` : option.label,
+        ...(option.group ? { group: option.group } : {}),
+        ...(option.disabled ? { disabled: true } : {}),
+        ...(option.disabledReason ? { disabledReason: option.disabledReason } : {}),
     }))
 }
 
@@ -162,6 +422,9 @@ export function getModelOptionsForFlavor(
             }
             return withCurrentModelOption(customOptions, currentModel)
         }
+        if (customOptions.some((option) => option.isCurrent)) {
+            return customOptions
+        }
         return withCurrentModelOption(customOptions, currentModel)
     }
     if (flavor === 'gemini') {
@@ -218,6 +481,43 @@ export function getModelOptionsForFlavor(
     return getClaudeModelOptions(currentModel)
 }
 
+function isCycleableOption(option: ModelOption): boolean {
+    return !option.disabled && !option.isMoreRow
+}
+
+function getNextSelectableModel(
+    options: readonly ModelOption[],
+    currentModel: string | null | undefined,
+    preferNonNullOnMiss: boolean
+): string | null {
+    const selectable = options.filter(isCycleableOption)
+    if (selectable.length === 0) {
+        return normalizeCurrentModel(currentModel)
+    }
+
+    const normalizedCurrent = normalizeCurrentModel(currentModel) ?? null
+    // Where the session stands: the row whose value it names, else the row the
+    // list itself marks (a session whose model is not a value of the list).
+    let currentIndex = options.findIndex((option) => !option.isMoreRow && option.value === normalizedCurrent)
+    if (currentIndex === -1) {
+        currentIndex = options.findIndex((option) => option.isCurrent && !option.isMoreRow)
+    }
+
+    if (currentIndex === -1) {
+        return preferNonNullOnMiss
+            ? (selectable.find((option) => option.value !== null)?.value ?? selectable[0]?.value ?? null)
+            : (selectable[0]?.value ?? null)
+    }
+
+    for (let offset = 1; offset <= options.length; offset += 1) {
+        const candidate = options[(currentIndex + offset) % options.length]
+        if (candidate && isCycleableOption(candidate)) {
+            return candidate.value
+        }
+    }
+    return normalizeCurrentModel(currentModel)
+}
+
 export function getNextModelForFlavor(
     flavor: string | undefined | null,
     currentModel?: string | null,
@@ -232,27 +532,15 @@ export function getNextModelForFlavor(
     }
     if (flavor === 'agy') {
         const options = getAgyModelOptions(currentModel, customOptions)
-        const currentIndex = options.findIndex((option) => option.value === (normalizeCurrentModel(currentModel) ?? null))
-        if (currentIndex === -1) {
-            return options.find((option) => option.value !== null)?.value ?? null
-        }
-        return options[(currentIndex + 1) % options.length]?.value ?? null
+        return getNextSelectableModel(options, currentModel, true)
     }
     if (flavor === 'claude') {
         const options = getClaudeModelOptions(currentModel, customOptions)
-        const currentIndex = options.findIndex((option) => option.value === (normalizeCurrentModel(currentModel) ?? null))
-        if (currentIndex === -1) {
-            return options[0]?.value ?? null
-        }
-        return options[(currentIndex + 1) % options.length]?.value ?? null
+        return getNextSelectableModel(options, currentModel, false)
     }
     if (customOptions && customOptions.length > 0) {
         const options = getModelOptionsForFlavor(flavor, currentModel, customOptions)
-        const currentIndex = options.findIndex((option) => option.value === (normalizeCurrentModel(currentModel) ?? null))
-        if (currentIndex === -1) {
-            return options.find((option) => option.value !== null)?.value ?? null
-        }
-        return options[(currentIndex + 1) % options.length]?.value ?? null
+        return getNextSelectableModel(options, currentModel, true)
     }
     if (flavor === 'gemini') {
         return getNextGeminiModel(currentModel)

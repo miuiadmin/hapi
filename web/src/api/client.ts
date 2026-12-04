@@ -28,6 +28,13 @@ import type {
     ReapplyAgentModelConfigResponse,
     UpdateAgentModelConfigRequest,
 } from '@hapi/protocol/agentModelConfig'
+import type {
+    AddModelCatalogModelRequest,
+    ModelCatalogStatusResponse,
+    SetModelCatalogModelsShownRequest,
+    UpdateModelCatalogModelRequest,
+    UpdateModelCatalogSourceRequest,
+} from '@hapi/protocol/modelCatalog'
 import type { BranchConversationRequest, BranchConversationResponse } from '@hapi/protocol/apiTypes'
 import { MESSAGES_PAGE_MAX } from '@hapi/protocol/apiTypes'
 import {
@@ -1991,6 +1998,93 @@ export class ApiClient {
             `/api/agent-model-config/machines/${encodeURIComponent(machineId)}/reapply`,
             { method: 'POST' }
         )
+    }
+
+    async getModelCatalog(): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog')
+    }
+
+    async updateModelCatalogSource(
+        sourceId: string,
+        payload: UpdateModelCatalogSourceRequest
+    ): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}`,
+            {
+                method: 'PATCH',
+                body: JSON.stringify(payload),
+            }
+        )
+    }
+
+    async addModelCatalogModel(payload: AddModelCatalogModelRequest): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog/models', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        })
+    }
+
+    async updateModelCatalogModel(
+        modelId: string,
+        payload: UpdateModelCatalogModelRequest
+    ): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/models/${encodeURIComponent(modelId)}`,
+            {
+                method: 'PATCH',
+                body: JSON.stringify(payload),
+            }
+        )
+    }
+
+    async setModelCatalogModelsShown(payload: SetModelCatalogModelsShownRequest): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog/models/shown', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        })
+    }
+
+    /** Reads a gateway's model list again; without `machineId` the hub picks a machine that can reach it. */
+    async discoverModelCatalogSource(
+        sourceId: string,
+        options?: { machineId?: string }
+    ): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}/discover`,
+            {
+                method: 'POST',
+                body: JSON.stringify(options ?? {}),
+                timeoutMs: 60_000,
+            }
+        )
+    }
+
+    async recollectModelCatalogMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/machines/${encodeURIComponent(machineId)}/collect`,
+            {
+                method: 'POST',
+                body: '{}',
+                timeoutMs: 65_000,
+            }
+        )
+    }
+
+    async probeModelCatalogMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/machines/${encodeURIComponent(machineId)}/probe`,
+            {
+                method: 'POST',
+                body: '{}',
+                timeoutMs: 60_000,
+            }
+        )
+    }
+
+    async deleteModelCatalog(): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog', {
+            method: 'DELETE',
+        })
     }
 
     async getUsageSummary(

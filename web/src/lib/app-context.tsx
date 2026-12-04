@@ -8,7 +8,8 @@ type AppContextValue = {
     titleSuggestionAvailable?: boolean
 }
 
-const AppContext = createContext<AppContextValue | null>(null)
+/** Exported for reading the context where it may be absent; `useAppContext` is for the components that need it. */
+export const AppContext = createContext<AppContextValue | null>(null)
 
 export function AppContextProvider(props: {
     value: AppContextValue

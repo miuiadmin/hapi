@@ -7,7 +7,7 @@ import { useAppContext } from '@/lib/app-context'
 import { settingsCategories } from '@/routes/settings/categories'
 import { ChevronRightIcon } from './SettingsPrimitives'
 
-const OWNER_ONLY_CATEGORIES = new Set(['models', 'storage', 'usage'])
+const OWNER_ONLY_CATEGORIES = new Set(['models', 'modelsAdvanced', 'storage', 'usage'])
 
 export function getNamespaceFromToken(token: string): string | null {
     try {
@@ -46,6 +46,8 @@ export function SettingsNav(props: { activeId?: string; mobile?: boolean }) {
         <nav aria-label={t('settings.title')} className={props.mobile ? 'divide-y divide-[var(--app-divider)]' : 'space-y-1 p-3'}>
             {visibleCategories.map((category) => {
                 const active = props.activeId === category.id
+                // A category marked `nested` is drawn indented under the one before it.
+                const nested = 'nested' in category && category.nested === true
                 return (
                     <button
                         key={category.id}
@@ -53,11 +55,11 @@ export function SettingsNav(props: { activeId?: string; mobile?: boolean }) {
                         onClick={() => navigate({ to: category.path })}
                         aria-current={active ? 'page' : undefined}
                         className={props.mobile
-                            ? 'flex min-h-16 w-full items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-[var(--app-subtle-bg)]'
-                            : `flex w-full items-center rounded-lg px-3 py-2.5 text-left transition-colors ${active ? 'bg-[var(--app-subtle-bg)] text-[var(--app-link)]' : 'text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)]'}`}
+                            ? `flex min-h-16 w-full items-center gap-3 py-3 text-left transition-colors hover:bg-[var(--app-subtle-bg)] ${nested ? 'pl-7 pr-3' : 'px-3'}`
+                            : `flex w-full items-center rounded-lg py-2.5 text-left transition-colors ${nested ? 'pl-5 pr-2' : 'px-3'} ${active ? 'bg-[var(--app-subtle-bg)] text-[var(--app-link)]' : 'text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)]'}`}
                     >
                         <span className="min-w-0 flex-1">
-                            <span className="block font-medium">{t(category.titleKey)}</span>
+                            <span className={`block ${nested ? 'text-sm' : 'font-medium'}`}>{t(category.titleKey)}</span>
                             {props.mobile && summaries[category.id] ? <span className="mt-0.5 block truncate text-sm text-[var(--app-hint)]">{summaries[category.id]}</span> : null}
                         </span>
                         {props.mobile ? <ChevronRightIcon className="h-4 w-4 text-[var(--app-hint)]" /> : null}

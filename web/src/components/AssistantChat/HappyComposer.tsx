@@ -64,6 +64,7 @@ import type { ScratchlistParkResult } from '@/lib/scratchlistAttachmentFlow'
 import { getCursorReasoningOptions } from '@/lib/cursorModelOptions'
 import { useTranslation } from '@/lib/use-translation'
 import { getModelOptionsForFlavor, getNextModelForFlavor } from './modelOptions'
+import type { ModelOption } from './modelOptions'
 import { getClaudeComposerEffortOptions } from './claudeEffortOptions'
 import { getCodexComposerReasoningEffortOptions } from './codexReasoningEffortOptions'
 import { getDisplayedCodexServiceTier } from './codexFastMode'
@@ -344,7 +345,9 @@ export function HappyComposer(props: {
     agentFlavor?: string | null
     /** Session machine, for the plan-quota readout in the status bar. */
     machineId?: string | null
-    availableModelOptions?: Array<{ value: string | null; label: string; group?: string }>
+    availableModelOptions?: ModelOption[]
+    /** Opens the hub's model catalog (the tick list) from the picker's "Show more models…" row. */
+    onShowMoreModels?: () => void
     /** Full Pi model data with thinkingLevelMap for provider grouping + thinking level filtering */
     piModels?: PiModelSummary[]
     /** Pi: provider-qualified selected model from metadata (survives reload;
@@ -538,6 +541,7 @@ export function HappyComposer(props: {
         pendingSendIntentRef,
         attachmentOrderRef: externalAttachmentOrderRef,
         resolveSessionMentionTooltip,
+        onShowMoreModels,
     } = props
 
     // Use ?? so missing values fall back to default (destructuring defaults only handle undefined)
@@ -1952,8 +1956,12 @@ export function HappyComposer(props: {
         const normalizedKey = agentFlavor === 'cursor'
             ? (!rawKey || rawKey === 'auto' || rawKey === 'default' || rawKey === 'default[]' ? 'auto' : rawKey)
             : (!rawKey || rawKey === 'auto' || rawKey === 'default' ? null : rawKey)
-        const option = modelOptions.find((candidate) => candidate.value === normalizedKey)
-        return option?.label ?? rawKey ?? undefined
+        const byValue = modelOptions.find((candidate) => !candidate.isMoreRow && candidate.value === normalizedKey)
+        if (byValue) return byValue.label
+        // A session whose model is not a value of the list stands on the row the list marks.
+        const currentFlagOption = modelOptions.find((candidate) => candidate.isCurrent && !candidate.isMoreRow)
+        if (currentFlagOption) return currentFlagOption.label
+        return rawKey ?? undefined
     }, [isNarrowViewport, onModelChange, agentFlavor, selectedPiModel, model, modelOptions, selectedModelBase])
     const effortValueLabel = useMemo(() => {
         if (isNarrowViewport) return undefined
@@ -2070,13 +2078,26 @@ export function HappyComposer(props: {
                                         </div>
                                     ))
                                     : modelOptions.map((option, index) => {
+                                        // The row whose value the session names; when none does (a model
+                                        // that is not a value of the list), the row the list marks.
+                                        const byValue = modelOptions.some((candidate) => !candidate.isMoreRow && candidate.value === model)
                                         const isSelected = selectedModelBase !== undefined
                                             ? selectedModelBase === option.value
-                                            : model === option.value
+                                            : byValue
+                                                ? model === option.value
+                                                : option.isCurrent === true
                                         const startsGroup = option.group !== undefined
                                             && option.group !== modelOptions[index - 1]?.group
+                                        // A model the session's machine cannot reach is listed but
+                                        // greyed out, with the reason beside it; "Show more models…"
+                                        // opens the catalog instead of switching.
+                                        const rowDisabled = modelEffortControlsDisabled || option.disabled === true
+                                        const isMoreRow = option.isMoreRow === true
                                         return (
-                                        <Fragment key={option.value ?? 'auto'}>
+                                        <Fragment key={isMoreRow ? '__show_more__' : `${option.group ?? ''}:${option.value ?? 'auto'}`}>
+                                        {isMoreRow ? (
+                                            <div className="mx-3 my-1 h-px bg-[var(--app-divider)]" />
+                                        ) : null}
                                         {startsGroup ? (
                                             <div className="px-3 pt-2 pb-0.5 text-xs font-medium text-[var(--app-hint)]">
                                                 {option.group}
@@ -2084,13 +2105,25 @@ export function HappyComposer(props: {
                                         ) : null}
                                         <button
                                             type="button"
-                                            disabled={modelEffortControlsDisabled}
+                                            disabled={rowDisabled}
+                                            title={option.disabledReason}
+                                            aria-disabled={option.disabled === true || undefined}
+                                            data-is-more-row={isMoreRow || undefined}
                                             className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm transition-colors ${
-                                                modelEffortControlsDisabled
+                                                rowDisabled
                                                     ? 'cursor-not-allowed opacity-50'
                                                     : 'cursor-pointer hover:bg-[var(--app-secondary-bg)]'
                                             }`}
                                             onClick={() => {
+                                                if (option.disabled === true) return
+                                                if (isMoreRow) {
+                                                    // The sheet gives way to the catalog dialog; without one it stays open.
+                                                    if (onShowMoreModels) {
+                                                        setShowSettings(false)
+                                                        onShowMoreModels()
+                                                    }
+                                                    return
+                                                }
                                                 if (resolveModelVariantsForBase) {
                                                     handleCursorModelRowClick(option.value)
                                                 } else {
@@ -2099,20 +2132,29 @@ export function HappyComposer(props: {
                                             }}
                                             onMouseDown={(e) => e.preventDefault()}
                                         >
-                                            <div
-                                                className={`flex h-4 w-4 items-center justify-center rounded-full border-2 ${
-                                                    isSelected
-                                                        ? 'border-[var(--app-link)]'
-                                                        : 'border-[var(--app-hint)]'
-                                                }`}
-                                            >
-                                                {isSelected && (
-                                                    <div className="h-2 w-2 rounded-full bg-[var(--app-link)]" />
-                                                )}
-                                            </div>
-                                            <span className={isSelected ? 'text-[var(--app-link)]' : ''}>
-                                                {option.label}
-                                            </span>
+                                            {isMoreRow ? (
+                                                <span className="text-[var(--app-link)]">{option.label}</span>
+                                            ) : (
+                                                <>
+                                                    <div
+                                                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 ${
+                                                            isSelected
+                                                                ? 'border-[var(--app-link)]'
+                                                                : 'border-[var(--app-hint)]'
+                                                        }`}
+                                                    >
+                                                        {isSelected && (
+                                                            <div className="h-2 w-2 rounded-full bg-[var(--app-link)]" />
+                                                        )}
+                                                    </div>
+                                                    <span className={`min-w-0 flex-1 ${isSelected ? 'text-[var(--app-link)]' : ''}`}>
+                                                        {option.label}
+                                                    </span>
+                                                    {option.disabledReason ? (
+                                                        <span className="shrink-0 text-xs text-[var(--app-hint)]">{option.disabledReason}</span>
+                                                    ) : null}
+                                                </>
+                                            )}
                                         </button>
                                         </Fragment>
                                         )
@@ -2462,6 +2504,7 @@ export function HappyComposer(props: {
         resolveModelVariantsForBase,
         handleSuggestionSelect,
         overlayPositionClass,
+        onShowMoreModels,
         t
     ])
 

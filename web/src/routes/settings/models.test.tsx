@@ -1,428 +1,502 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
-    AgentModelConfigMachineStatus,
-    AgentModelConfigStatusResponse,
-    PreviewAgentModelConfigResponse,
-} from '@hapi/protocol/agentModelConfig'
+    ModelCatalogMachineStatus,
+    ModelCatalogModel,
+    ModelCatalogSourceView,
+    ModelCatalogStatusResponse,
+} from '@hapi/protocol/modelCatalog'
 import { I18nProvider } from '@/lib/i18n-context'
+import { queryKeys } from '@/lib/query-keys'
 import SettingsModelsPage from './models'
 
-const getAgentModelConfig = vi.fn()
-const updateAgentModelConfig = vi.fn()
-const previewAgentModelConfig = vi.fn()
-const reapplyAgentModelConfig = vi.fn()
-const inspectAgentModelConfig = vi.fn()
+const getModelCatalog = vi.fn()
+const setModelCatalogModelsShown = vi.fn()
+const updateModelCatalogSource = vi.fn()
+const addModelCatalogModel = vi.fn()
+const updateModelCatalogModel = vi.fn()
+const discoverModelCatalogSource = vi.fn()
+const recollectModelCatalogMachine = vi.fn()
+const probeModelCatalogMachine = vi.fn()
+const deleteModelCatalog = vi.fn()
+const navigateMock = vi.fn()
 
 vi.mock('@/lib/app-context', () => ({
     useAppContext: () => ({
-        api: { getAgentModelConfig, updateAgentModelConfig, previewAgentModelConfig, reapplyAgentModelConfig, inspectAgentModelConfig },
+        api: {
+            getModelCatalog,
+            setModelCatalogModelsShown,
+            updateModelCatalogSource,
+            addModelCatalogModel,
+            updateModelCatalogModel,
+            discoverModelCatalogSource,
+            recollectModelCatalogMachine,
+            probeModelCatalogMachine,
+            deleteModelCatalog,
+        },
     }),
 }))
 
-function makeMachine(machineId: string, name: string, overrides: Partial<AgentModelConfigMachineStatus> = {}): AgentModelConfigMachineStatus {
+vi.mock('@tanstack/react-router', () => ({
+    useNavigate: () => navigateMock,
+}))
+
+const HOME: ModelCatalogSourceView = {
+    id: 'src_home001',
+    name: 'Home gateway',
+    baseUrl: 'https://home.example.com',
+    claudeKeyHint: '••••home',
+    dshKeyHint: '••••homed',
+    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true, keyEdited: false },
+    dsh: { keyEdited: false },
+    discoveredAt: 1000,
+}
+
+const WORK: ModelCatalogSourceView = {
+    id: 'src_work001',
+    name: 'Work gateway',
+    baseUrl: 'https://work.example.com',
+    claudeKeyHint: '••••work',
+    dshKeyHint: null,
+    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', fastModel: 'qwen4-flash', context1m: false, keyEdited: true },
+    discoveredAt: 1000,
+}
+
+function model(overrides: Partial<ModelCatalogModel> & Pick<ModelCatalogModel, 'id' | 'sourceId' | 'model'>): ModelCatalogModel {
+    return { agents: ['claude', 'dsh'], shownInPicker: true, origin: 'machine', ...overrides }
+}
+
+const MODELS: ModelCatalogModel[] = [
+    model({ id: 'm_glm54001', sourceId: 'src_home001', model: 'glm-5.4', name: 'GLM-5.4' }),
+    model({ id: 'm_glm53001', sourceId: 'src_home001', model: 'glm-5.3' }),
+    // Found on the gateway: listed, but not ticked until the owner ticks it.
+    model({ id: 'm_glm53f001', sourceId: 'src_home001', model: 'glm-5.3-flash', agents: ['dsh'], shownInPicker: false, origin: 'discovered' }),
+    model({ id: 'm_qwen00001', sourceId: 'src_work001', model: 'qwen4-max', agents: ['claude'] }),
+]
+
+const ok = { state: 'reachable', reasonCode: 'ok' } as const
+const unreachable = { state: 'unreachable', reasonCode: 'network' } as const
+const unauthorized = { state: 'unauthorized', reasonCode: 'http-401' } as const
+const noKey = { state: 'skipped', reasonCode: 'no-key' } as const
+
+const HOME_MAC: ModelCatalogMachineStatus = {
+    machineId: 'home-mac',
+    name: 'Home Mac',
+    online: true,
+    capable: true,
+    collectedAt: 1000,
+    claude: { status: 'managed' },
+    dsh: { status: 'managed' },
+    reachability: {
+        src_home001: { claude: ok, dsh: ok, checkedAt: 1000 },
+        // The company gateway is not to be reached from home.
+        src_work001: { claude: unreachable, dsh: noKey, checkedAt: 1000 },
+    },
+}
+
+const WORK_MAC: ModelCatalogMachineStatus = {
+    machineId: 'work-mac',
+    name: 'Company Mac',
+    online: true,
+    capable: true,
+    collectedAt: 1000,
+    claude: { status: 'managed' },
+    dsh: { status: 'unconfigured' },
+    reachability: {
+        // The home gateway refuses the company machine's key.
+        src_home001: { claude: unauthorized, dsh: noKey, checkedAt: 1000 },
+        src_work001: { claude: ok, dsh: noKey, checkedAt: 1000 },
+    },
+}
+
+function status(overrides: Partial<ModelCatalogStatusResponse> = {}): ModelCatalogStatusResponse {
     return {
-        machineId,
-        name,
-        host: `${machineId}.local`,
-        online: true,
-        capable: true,
-        state: 'synced',
-        appliedRevision: 1,
-        targetRevision: 1,
-        lastSyncAt: 1000,
-        lastError: null,
-        flavors: { claude: { state: 'synced' } },
+        catalog: { revision: 3, updatedAt: 1000, sources: [HOME, WORK], models: MODELS },
+        machines: [HOME_MAC, WORK_MAC],
         ...overrides,
     }
 }
 
-const SAVED: NonNullable<AgentModelConfigStatusResponse['config']> = {
-    revision: 1,
-    updatedAt: 1000,
-    defaults: {
-        claude: {
-            baseUrl: 'https://llm.example.com',
-            model: 'glm-5.4[1m]',
-            subagentModel: 'glm-5.4[1m]',
-            aliases: { opus: { model: 'glm-5.4[1m]', name: 'glm-5.4' } },
+/** What the hub answers a tick with: the same status with the ticked rows changed. */
+function statusAfterTick(args: { ids: string[]; shown: boolean }): ModelCatalogStatusResponse {
+    return status({
+        catalog: {
+            revision: 4,
+            updatedAt: 2000,
+            sources: [HOME, WORK],
+            models: MODELS.map((entry) => (args.ids.includes(entry.id) ? { ...entry, shownInPicker: args.shown } : entry)),
         },
-        dsh: {
-            baseUrl: 'https://llm.example.com',
-            defaultModel: 'glm-5.3',
-            models: [
-                { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 1000000, maxTokens: 131072 },
-                { id: 'glm-5.3', name: 'GLM-5.3', systemPromptUpdate: 'in-history' },
-            ],
-        },
-    },
-    machineOverrides: {
-        'm-work': { claude: { baseUrl: 'https://work.example.com' } },
-    },
-}
-
-const STATUS: AgentModelConfigStatusResponse = {
-    config: SAVED,
-    machines: [
-        makeMachine('m-home', 'Home Mac'),
-        makeMachine('m-work', 'Company Mac'),
-        makeMachine('m-old', 'Old runner', { capable: false, state: 'needs-upgrade', appliedRevision: null }),
-        makeMachine('m-away', 'Away', { online: false, state: 'offline' }),
-    ],
-}
-
-const PREVIEW: PreviewAgentModelConfigResponse = {
-    revision: 2,
-    machines: [
-        {
-            machineId: 'm-home', name: 'Home Mac', online: true, capable: true, outcome: 'previewed',
-            flavors: { claude: { flavor: 'claude', state: 'synced', changedKeys: ['ANTHROPIC_MODEL'], files: [] } },
-        },
-        { machineId: 'm-away', name: 'Away', online: false, capable: true, outcome: 'offline', flavors: {} },
-    ],
-}
-
-/** What a machine holds now, as the inspect endpoint reports it. */
-const INSPECTED = {
-    claude: {
-        filePath: '/home/me/.claude/settings.json',
-        exists: true,
-        managedEnv: { ANTHROPIC_BASE_URL: 'https://machine.example.com', ANTHROPIC_MODEL: 'machine-model' },
-        credentialPresent: true,
-    },
-    dsh: {
-        supported: true,
-        command: 'dsh',
-        args: ['--profile', 'acp'],
-        profile: 'acp',
-        overlayActive: false,
-        envBaseUrl: 'https://env.example.com',
-        provider: 'deepseek-official',
-        model: 'glm-machine',
-        models: [{ id: 'glm-machine', name: 'GLM machine' }],
-        baseURL: null,
-        ownProvider: 'deepseek-official',
-        ownModel: 'glm-machine',
-        ownModels: [{ id: 'glm-machine', name: 'GLM machine' }],
-        ownBaseURL: null,
-        uncarriableKeys: [],
-    },
+    })
 }
 
 function renderPage() {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    return render(
+    const view = render(
         <QueryClientProvider client={queryClient}>
             <I18nProvider>
                 <SettingsModelsPage />
             </I18nProvider>
         </QueryClientProvider>,
     )
+    return { queryClient, view }
 }
 
-const input = (label: string | RegExp) => screen.getByLabelText(label) as HTMLInputElement
-const saveButton = () => screen.getByRole('button', { name: /Preview and save/i })
-// The switch that names an agent for the machine shown in the overrides panel.
-const switchFor = (flavor: string) => screen.getByRole('checkbox', { name: `Set ${flavor} for this machine` })
-const lastOverrides = () => (previewAgentModelConfig.mock.calls[previewAgentModelConfig.mock.calls.length - 1]![0] as { machineOverrides: unknown }).machineOverrides
+/** The row of one machine: its name is the first thing in it. */
+const machineRow = (name: string) => screen.getByText(name).closest('div.flex.items-start') as HTMLElement
+const checkbox = (name: string) => screen.getByRole('checkbox', { name }) as HTMLInputElement
+const replaceKeyButtons = () => screen.getAllByRole('button', { name: 'Replace key' })
+const saveButtonOf = (field: HTMLElement) => within(field.closest('form') as HTMLElement).getByRole('button', { name: 'Save' })
 
-describe('SettingsModelsPage', () => {
+describe('SettingsModelsPage (the tick list)', () => {
     beforeEach(() => {
         vi.clearAllMocks()
-        getAgentModelConfig.mockResolvedValue(STATUS)
-        previewAgentModelConfig.mockResolvedValue(PREVIEW)
-        updateAgentModelConfig.mockResolvedValue({ config: { ...SAVED, revision: 2 }, machines: STATUS.machines })
+        getModelCatalog.mockResolvedValue(status())
+        setModelCatalogModelsShown.mockImplementation(async (args: { ids: string[]; shown: boolean }) => statusAfterTick(args))
+        updateModelCatalogSource.mockResolvedValue(status())
+        addModelCatalogModel.mockResolvedValue(status())
+        updateModelCatalogModel.mockResolvedValue(status())
+        discoverModelCatalogSource.mockResolvedValue(status())
+        recollectModelCatalogMachine.mockResolvedValue(status())
+        probeModelCatalogMachine.mockResolvedValue(status())
+        deleteModelCatalog.mockResolvedValue({ catalog: null, machines: [HOME_MAC, WORK_MAC] })
     })
 
     afterEach(cleanup)
 
-    it('says nothing is configured and offers nothing to save before the first save', async () => {
-        getAgentModelConfig.mockResolvedValue({ config: null, machines: [] })
-        renderPage()
-
-        expect(await screen.findByText(/Not configured yet/)).toBeInTheDocument()
-        expect(screen.getByText('No machines registered yet.')).toBeInTheDocument()
-        expect(saveButton()).toBeDisabled()
-        expect(screen.getByText('Nothing is pushed to any machine until the first save.')).toBeInTheDocument()
-        expect(screen.getByRole('radio', { name: 'Defaults (every machine)' })).toHaveAttribute('aria-checked', 'true')
-    })
-
-    it('fills both forms from the saved configuration and lists what each machine has', async () => {
-        renderPage()
-
-        expect(await screen.findByText('Revision v1')).toBeInTheDocument()
-        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('https://llm.example.com')
-        expect(input('Default model (ANTHROPIC_MODEL)').value).toBe('glm-5.4[1m]')
-        expect(input('opus Model ID').value).toBe('glm-5.4[1m]')
-        expect(screen.getAllByLabelText('Model ID').map((field) => (field as HTMLInputElement).value)).toEqual(['glm-5.4', 'glm-5.3'])
-        // A field the form does not edit is kept, and said to be kept.
-        expect(screen.getByText('Kept as it is: systemPromptUpdate')).toBeInTheDocument()
-
-        // Home, Company and Away have applied v1; the old runner never did.
-        expect(screen.getAllByText(/Applied v1/)).toHaveLength(3)
-        expect(screen.getByText('Home Mac')).toBeInTheDocument()
-        expect(screen.getAllByText('Synced').length).toBeGreaterThanOrEqual(2)
-        expect(screen.getByText('Needs upgrade')).toBeInTheDocument()
-        expect(screen.getByText('Offline')).toBeInTheDocument()
-        // Nothing is edited, so there is nothing to save.
-        expect(saveButton()).toBeDisabled()
-        expect(screen.getByText('Saved (v1)')).toBeInTheDocument()
-    })
-
-    it('names the keys that were changed on a machine and reapplies on request', async () => {
-        // Drifted when the page loads; in sync on every later read, after the reapply below.
-        getAgentModelConfig.mockResolvedValue({ config: SAVED, machines: [makeMachine('m-home', 'Home Mac')] })
-        getAgentModelConfig.mockResolvedValueOnce({
-            config: SAVED,
+    it('says the machines are read by themselves while nothing has come from them yet', async () => {
+        getModelCatalog.mockResolvedValue({
+            catalog: null,
             machines: [
-                makeMachine('m-home', 'Home Mac', {
-                    state: 'drifted',
-                    flavors: { claude: { state: 'drifted', driftedKeys: ['ANTHROPIC_BASE_URL'] } },
-                }),
-            ],
-        })
-        reapplyAgentModelConfig.mockResolvedValue({
-            machine: makeMachine('m-home', 'Home Mac'),
-            applyResult: { ok: true, revision: 1, appliedAt: 2000, flavors: {} },
-        })
-        renderPage()
-
-        // Once for the machine and once in its Claude line.
-        expect(await screen.findAllByText('Drifted')).toHaveLength(2)
-        // The Claude line says which key; it is its own span after the state.
-        expect(screen.getByText((content) => content.trim() === '— Changed locally: ANTHROPIC_BASE_URL')).toBeInTheDocument()
-
-        fireEvent.click(screen.getByRole('button', { name: 'Reapply' }))
-
-        await waitFor(() => expect(reapplyAgentModelConfig).toHaveBeenCalledWith('m-home'))
-        expect(await screen.findAllByText('Synced')).toHaveLength(2)
-        await waitFor(() => expect(screen.queryAllByText('Drifted')).toHaveLength(0))
-    })
-
-    it('withholds Reapply when the token was swapped together with the endpoint', async () => {
-        getAgentModelConfig.mockResolvedValue({
-            config: SAVED,
-            machines: [
-                makeMachine('m-home', 'Home Mac', {
-                    state: 'drifted',
-                    flavors: { claude: { state: 'drifted', driftedKeys: ['ANTHROPIC_BASE_URL'], credentialChanged: true } },
-                }),
+                { ...HOME_MAC, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
+                { ...WORK_MAC, online: false, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
             ],
         })
         renderPage()
 
-        expect(await screen.findByText(/API token also changed locally/)).toBeInTheDocument()
-        expect(screen.getByRole('button', { name: 'Reapply' })).toBeDisabled()
+        expect(await screen.findByText('Nothing has been read from your machines yet')).toBeInTheDocument()
+        expect(screen.getByText(/Each machine is read by itself as soon as it connects/)).toHaveTextContent('"Read again"')
+        // The machines are listed to be asked again; one that is away cannot be.
+        expect(screen.getAllByText('Claude Code · Not read yet')).toHaveLength(2)
+        expect(within(machineRow('Home Mac')).getByRole('button', { name: 'Read again' })).toBeEnabled()
+        expect(within(machineRow('Company Mac')).getByRole('button', { name: 'Read again' })).toBeDisabled()
+        expect(within(machineRow('Company Mac')).getByRole('button', { name: 'Test connection' })).toBeDisabled()
+        expect(within(machineRow('Company Mac')).getByText('offline')).toBeInTheDocument()
+        // Nothing is on, so there is nothing to turn off.
+        expect(screen.queryByRole('button', { name: 'Turn off' })).toBeNull()
     })
 
-    it('shows a flavor a machine cannot support, with the reason and without a Reapply that cannot help', async () => {
-        getAgentModelConfig.mockResolvedValue({
-            config: SAVED,
-            machines: [
-                makeMachine('m-home', 'Home Mac', {
-                    state: 'unsupported',
-                    flavors: {
-                        claude: { state: 'synced' },
-                        dsh: { state: 'unsupported', note: 'HAPI_DSH_ACP_COMMAND names a custom DSH server' },
-                    },
-                }),
-            ],
-        })
+    it('counts the gateways and the ticked models, and says whether the machines follow', async () => {
         renderPage()
-
-        expect(await screen.findAllByText('Not supported on this machine')).toHaveLength(2)
-        expect(screen.getByText((content) => content.trim() === '— HAPI_DSH_ACP_COMMAND names a custom DSH server')).toBeInTheDocument()
-        expect(screen.getByText('DSH', { selector: 'span.font-medium' })).toBeInTheDocument()
-        expect(screen.queryByRole('button', { name: 'Reapply' })).toBeNull()
+        expect(await screen.findByText('2 gateways · 3 models ticked · machines in sync')).toBeInTheDocument()
     })
 
-    it('asks before saving, shows what each machine would change, and saves only on confirmation', async () => {
+    it('names the machines that are still to be read', async () => {
+        getModelCatalog.mockResolvedValue(status({
+            machines: [HOME_MAC, { ...WORK_MAC, collectedAt: null }],
+        }))
         renderPage()
-        await screen.findByText('Revision v1')
-
-        fireEvent.change(input('Default model (ANTHROPIC_MODEL)'), { target: { value: 'glm-next[1m]' } })
-        expect(screen.getByText('There are unsaved changes.')).toBeInTheDocument()
-        expect(saveButton()).toBeEnabled()
-
-        fireEvent.click(saveButton())
-
-        const dialog = await screen.findByRole('dialog', { name: 'Before saving' })
-        expect(previewAgentModelConfig).toHaveBeenCalledTimes(1)
-        const request = previewAgentModelConfig.mock.calls[0]![0] as { defaults: { claude: { model: string } }; machineOverrides: Record<string, unknown> }
-        expect(request.defaults.claude.model).toBe('glm-next[1m]')
-        // An override that was saved earlier is sent back as it was.
-        expect(request.machineOverrides).toEqual(SAVED.machineOverrides)
-        expect(within(dialog).getByText('Home Mac')).toBeInTheDocument()
-        expect(within(dialog).getByText('ANTHROPIC_MODEL')).toBeInTheDocument()
-        expect(within(dialog).getByText('offline, catches up when it connects')).toBeInTheDocument()
-        expect(updateAgentModelConfig).not.toHaveBeenCalled()
-
-        fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
-
-        await waitFor(() => expect(updateAgentModelConfig).toHaveBeenCalledTimes(1))
-        expect((updateAgentModelConfig.mock.calls[0]![0] as { defaults: unknown }).defaults).toEqual(request.defaults)
-        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Before saving' })).toBeNull())
-        expect(await screen.findByText('Saved (v2)')).toBeInTheDocument()
+        expect(await screen.findByText('2 gateways · 3 models ticked · waiting for Company Mac')).toBeInTheDocument()
     })
 
-    it('keeps the form open when the preview fails and saves nothing', async () => {
-        previewAgentModelConfig.mockRejectedValue(new Error('HTTP 503'))
+    it('says one gateway and one model in the singular', async () => {
+        getModelCatalog.mockResolvedValue(status({
+            catalog: { revision: 3, updatedAt: 1000, sources: [WORK], models: [MODELS[3]!] },
+        }))
         renderPage()
-        await screen.findByText('Revision v1')
-
-        fireEvent.change(input(/Base URL \(ANTHROPIC_BASE_URL\)/), { target: { value: 'https://new.example.com' } })
-        fireEvent.click(saveButton())
-
-        const dialog = await screen.findByRole('dialog', { name: 'Before saving' })
-        expect(await within(dialog).findByRole('alert')).toHaveTextContent('The preview could not be completed · HTTP 503')
-        expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
-        expect(updateAgentModelConfig).not.toHaveBeenCalled()
+        expect(await screen.findByText('1 gateway · 1 model ticked · machines in sync')).toBeInTheDocument()
     })
 
-    it('refuses to save a DSH model whose numbers are not positive whole numbers', async () => {
+    it('shows one group per gateway, with its address, its keys, and the Claude Code extras', async () => {
         renderPage()
-        await screen.findByText('Revision v1')
+        await screen.findByRole('region', { name: 'Home gateway' })
 
-        fireEvent.click(screen.getByRole('button', { name: 'Add a model' }))
-        const ids = screen.getAllByLabelText('Model ID')
-        fireEvent.change(ids[2]!, { target: { value: 'glm-new' } })
-        fireEvent.change(screen.getAllByLabelText('Context window (tokens)')[2]!, { target: { value: 'abc' } })
-
-        expect(await screen.findByText('Context window and max output must be positive whole numbers, or blank.')).toBeInTheDocument()
-        expect(screen.getByText('Fix the 1 highlighted fields before saving.')).toBeInTheDocument()
-        expect(saveButton()).toBeDisabled()
+        expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
+        expect(screen.getByText('https://home.example.com')).toBeInTheDocument()
+        expect(screen.getByText('https://work.example.com')).toBeInTheDocument()
+        // Home holds a key for each agent, work only Claude Code's.
+        expect(screen.getAllByText('Claude Code key')).toHaveLength(2)
+        expect(screen.getByText('DSH key')).toBeInTheDocument()
+        expect(replaceKeyButtons()).toHaveLength(3)
+        expect(screen.getByText('••••home')).toBeInTheDocument()
+        expect(screen.getByText('••••homed')).toBeInTheDocument()
+        expect(screen.getByText('••••work')).toBeInTheDocument()
+        // Only what Claude Code has a key for gets the fast model and the 1M switch.
+        expect(screen.getAllByLabelText('Fast model')).toHaveLength(2)
+        expect(screen.getAllByRole('checkbox', { name: 'Use 1M context in Claude Code' })).toHaveLength(2)
+        expect(screen.getAllByRole('checkbox', { name: 'Use 1M context in Claude Code' })[0]).toBeChecked()
+        // The machine list follows the gateways, each with the two ways to ask it again.
+        expect(screen.getAllByRole('button', { name: 'Read again' })).toHaveLength(2)
+        expect(screen.getAllByRole('button', { name: 'Test connection' })).toHaveLength(2)
     })
 
-    it('says so when a model has no ID', async () => {
-        renderPage()
-        await screen.findByText('Revision v1')
+    it('ticks a model off, tells the hub, and refreshes what the pickers will show', async () => {
+        const { queryClient } = renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+        const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
 
-        fireEvent.click(screen.getByRole('button', { name: 'Add a model' }))
+        expect(checkbox('GLM-5.4')).toBeChecked()
+        fireEvent.click(checkbox('GLM-5.4'))
 
-        expect(await screen.findByText('Every model needs an ID.')).toBeInTheDocument()
-        expect(saveButton()).toBeDisabled()
+        await waitFor(() => expect(setModelCatalogModelsShown).toHaveBeenCalledWith({ ids: ['m_glm54001'], shown: false }))
+        await waitFor(() => expect(checkbox('GLM-5.4')).not.toBeChecked())
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ['machine-claude-models'] })
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ['machine-dsh-models'] })
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ['session-dsh-models'] })
+        expect(queryClient.getQueryData<ModelCatalogStatusResponse>(queryKeys.modelCatalog)?.catalog?.models[0]?.shownInPicker).toBe(false)
     })
 
-    it('edits one machine\'s override apart from the defaults', async () => {
+    it('follows the click at once and puts the tick back when the hub refuses', async () => {
+        let refuse!: (error: Error) => void
+        setModelCatalogModelsShown.mockImplementation(() => new Promise((_, reject) => { refuse = reject }))
         renderPage()
-        await screen.findByText('Revision v1')
+        await screen.findByRole('region', { name: 'Home gateway' })
 
-        fireEvent.click(screen.getByRole('radio', { name: 'Per-machine overrides' }))
+        fireEvent.click(checkbox('GLM-5.4'))
+        // Optimistic: the box is cleared before the hub has answered.
+        await waitFor(() => expect(checkbox('GLM-5.4')).not.toBeChecked())
+        expect(checkbox('GLM-5.4')).toBeDisabled()
 
-        const picker = screen.getByLabelText('Machine') as HTMLSelectElement
-        expect(Array.from(picker.options).map((option) => option.textContent)).toEqual(['Home Mac', 'Company Mac', 'Old runner', 'Away'])
-        // Home Mac has no override: both agents follow the defaults, and no form is open.
-        expect(screen.getAllByText('Uses the defaults.')).toHaveLength(2)
-        expect(screen.queryByLabelText(/Base URL \(ANTHROPIC_BASE_URL\)/)).toBeNull()
-
-        // Company Mac's saved override names Claude Code only; its DSH still follows the defaults.
-        fireEvent.change(picker, { target: { value: 'm-work' } })
-        expect(switchFor('Claude Code')).toBeChecked()
-        expect(switchFor('DSH')).not.toBeChecked()
-        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('https://work.example.com')
-        expect(screen.queryByLabelText(/Base URL \(baseURL\)/)).toBeNull()
-
-        // Switching an agent on opens a form with nothing in it: a blank field is
-        // not set on this machine, never the default's value in disguise.
-        fireEvent.change(picker, { target: { value: 'm-home' } })
-        fireEvent.click(switchFor('Claude Code'))
-        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('')
-        expect(input('Default model (ANTHROPIC_MODEL)').value).toBe('')
-        expect(input('Default model (ANTHROPIC_MODEL)').placeholder).toBe('e.g. glm-5.4[1m]')
-        fireEvent.change(input(/Base URL \(ANTHROPIC_BASE_URL\)/), { target: { value: 'https://home.example.com' } })
-
-        fireEvent.click(saveButton())
-        await screen.findByRole('dialog', { name: 'Before saving' })
-        expect(lastOverrides()).toEqual({
-            'm-work': { claude: { baseUrl: 'https://work.example.com' } },
-            'm-home': { claude: { baseUrl: 'https://home.example.com' } },
-        })
+        await act(async () => { refuse(new Error('The hub said no')) })
+        expect(await screen.findByRole('alert')).toHaveTextContent('The hub said no')
+        expect(checkbox('GLM-5.4')).toBeChecked()
+        expect(checkbox('GLM-5.4')).toBeEnabled()
     })
 
-    it('lets a machine set nothing for an agent the defaults configure', async () => {
+    it('ticks a model that was only listed, so it appears in the pickers', async () => {
         renderPage()
-        await screen.findByText('Revision v1')
-        fireEvent.click(screen.getByRole('radio', { name: 'Per-machine overrides' }))
+        await screen.findByRole('region', { name: 'Home gateway' })
 
-        // Company Mac talks to its own DSH: name the agent and set only the default
-        // model. The default gateway and model list must not reach it.
-        fireEvent.change(screen.getByLabelText('Machine'), { target: { value: 'm-work' } })
-        fireEvent.click(switchFor('DSH'))
-        expect(input(/Base URL \(baseURL\)/).value).toBe('')
-        expect(screen.getByText('The list is empty: this machine sets no list and keeps its own.')).toBeInTheDocument()
-        fireEvent.change(input('Default model'), { target: { value: 'deepseek-v4-flash' } })
+        expect(checkbox('glm-5.3-flash')).not.toBeChecked()
+        fireEvent.click(checkbox('glm-5.3-flash'))
 
-        fireEvent.click(saveButton())
-        await screen.findByRole('dialog', { name: 'Before saving' })
-        expect(lastOverrides()).toEqual({
-            'm-work': { claude: { baseUrl: 'https://work.example.com' }, dsh: { defaultModel: 'deepseek-v4-flash' } },
-        })
+        await waitFor(() => expect(setModelCatalogModelsShown).toHaveBeenCalledWith({ ids: ['m_glm53f001'], shown: true }))
+        await waitFor(() => expect(checkbox('glm-5.3-flash')).toBeChecked())
     })
 
-    it('sends an agent that is switched on and left empty as empty, and forgets it when switched off', async () => {
+    it('ticks and unticks a whole gateway at once', async () => {
         renderPage()
-        await screen.findByText('Revision v1')
-        fireEvent.click(screen.getByRole('radio', { name: 'Per-machine overrides' }))
-        fireEvent.change(screen.getByLabelText('Machine'), { target: { value: 'm-home' } })
+        const home = await screen.findByRole('region', { name: 'Home gateway' })
 
-        // Home Mac's DSH stays its own: nothing from the defaults, not even an empty default model.
-        fireEvent.click(switchFor('DSH'))
-        fireEvent.click(saveButton())
-        const dialog = await screen.findByRole('dialog', { name: 'Before saving' })
-        expect(lastOverrides()).toEqual({
-            'm-work': { claude: { baseUrl: 'https://work.example.com' } },
-            'm-home': { dsh: {} },
-        })
+        fireEvent.click(within(home).getByRole('button', { name: 'Tick all' }))
+        await waitFor(() => expect(setModelCatalogModelsShown).toHaveBeenCalledWith({ ids: ['m_glm53f001'], shown: true }))
+        await waitFor(() => expect(within(home).getByRole('button', { name: 'Untick all' })).toBeInTheDocument())
 
-        fireEvent.click(within(dialog).getByRole('button', { name: 'Keep editing' }))
-        // Switched off again, the override is gone and Home Mac follows the defaults: nothing is left to save.
-        fireEvent.click(switchFor('DSH'))
-        expect(switchFor('DSH')).not.toBeChecked()
-        expect(screen.queryByLabelText(/Base URL \(baseURL\)/)).toBeNull()
-        expect(saveButton()).toBeDisabled()
+        fireEvent.click(within(home).getByRole('button', { name: 'Untick all' }))
+        await waitFor(() => expect(setModelCatalogModelsShown).toHaveBeenLastCalledWith({
+            ids: ['m_glm54001', 'm_glm53001', 'm_glm53f001'],
+            shown: false,
+        }))
     })
 
-    it('takes a machine\'s current values into the form without saving', async () => {
-        inspectAgentModelConfig.mockResolvedValue(INSPECTED)
+    it('folds a gateway and unfolds it again', async () => {
         renderPage()
-        await screen.findByText('Revision v1')
+        await screen.findByRole('region', { name: 'Home gateway' })
 
-        fireEvent.click(screen.getAllByRole('button', { name: 'What this machine has now' })[0]!)
+        fireEvent.click(screen.getByRole('button', { name: /Home gateway/ }))
+        expect(screen.getByRole('button', { name: /Home gateway/ })).toHaveAttribute('aria-expanded', 'false')
+        expect(screen.queryByRole('checkbox', { name: 'GLM-5.4' })).toBeNull()
+        expect(screen.queryByText('https://home.example.com')).toBeNull()
 
-        const dialog = await screen.findByRole('dialog', { name: 'What Home Mac has now' })
-        expect(await within(dialog).findByText('https://machine.example.com')).toBeInTheDocument()
-        expect(within(dialog).getByText('API token: set (not shown)')).toBeInTheDocument()
-        expect(within(dialog).getByText('https://env.example.com (from DEEPSEEK_BASE_URL)')).toBeInTheDocument()
-
-        fireEvent.click(within(dialog).getByRole('button', { name: 'Use these values as the defaults' }))
-
-        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'What Home Mac has now' })).toBeNull())
-        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('https://machine.example.com')
-        expect(input(/Base URL \(baseURL\)/).value).toBe('https://env.example.com')
-        expect(screen.getAllByLabelText('Model ID').map((field) => (field as HTMLInputElement).value)).toEqual(['glm-machine'])
-        expect(screen.getByText('These values are in the form now. Nothing is saved yet.')).toBeInTheDocument()
-        expect(updateAgentModelConfig).not.toHaveBeenCalled()
+        fireEvent.click(screen.getByRole('button', { name: /Home gateway/ }))
+        expect(screen.getByRole('button', { name: /Home gateway/ })).toHaveAttribute('aria-expanded', 'true')
+        expect(screen.getByRole('checkbox', { name: 'GLM-5.4' })).toBeInTheDocument()
     })
 
-    it('takes a machine\'s current values into its override and names both agents', async () => {
-        inspectAgentModelConfig.mockResolvedValue(INSPECTED)
+    it('searches the models and leaves out the gateways with no hit', async () => {
         renderPage()
-        await screen.findByText('Revision v1')
+        await screen.findByRole('region', { name: 'Home gateway' })
+        const search = screen.getByRole('searchbox', { name: 'Search or type a model name…' })
 
-        fireEvent.click(screen.getAllByRole('button', { name: 'What this machine has now' })[1]!)
-        const dialog = await screen.findByRole('dialog', { name: 'What Company Mac has now' })
-        fireEvent.click(within(dialog).getByRole('button', { name: "Use these values for this machine's override" }))
+        fireEvent.change(search, { target: { value: 'qwen' } })
 
-        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'What Company Mac has now' })).toBeNull())
-        expect(screen.getByRole('radio', { name: 'Per-machine overrides' })).toHaveAttribute('aria-checked', 'true')
-        // The saved override named Claude Code only; taking the machine's values names DSH too.
-        expect(switchFor('Claude Code')).toBeChecked()
-        expect(switchFor('DSH')).toBeChecked()
-        expect(input(/Base URL \(ANTHROPIC_BASE_URL\)/).value).toBe('https://machine.example.com')
-        expect(input(/Base URL \(baseURL\)/).value).toBe('https://env.example.com')
-        expect(screen.getAllByLabelText('Model ID').map((field) => (field as HTMLInputElement).value)).toEqual(['glm-machine'])
-        expect(screen.getByText('These values are in the form now. Nothing is saved yet.')).toBeInTheDocument()
-        expect(updateAgentModelConfig).not.toHaveBeenCalled()
+        expect(screen.queryByRole('region', { name: 'Home gateway' })).toBeNull()
+        expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
+        expect(screen.getByRole('checkbox', { name: 'qwen4-max' })).toBeInTheDocument()
+
+        fireEvent.change(search, { target: { value: 'nothing like this' } })
+        expect(screen.getByText('No model matches.')).toBeInTheDocument()
+
+        // A search also finds the models by their id, and opens every group so a hit is never folded away.
+        fireEvent.change(search, { target: { value: '5.3' } })
+        expect(screen.getAllByRole('checkbox')).toHaveLength(3)
+        expect(screen.getByRole('checkbox', { name: 'glm-5.3-flash' })).toBeInTheDocument()
+    })
+
+    it('says next to each model which machines can use it', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        // glm-5.4 and glm-5.3: home reaches them; the home gateway refuses the company machine's key.
+        expect(screen.getAllByText('Home Mac ✓')).toHaveLength(3)
+        expect(screen.getAllByText('Company Mac ✗ wrong key')).toHaveLength(2)
+        // qwen4-max lives on the company gateway, which home cannot connect to.
+        expect(screen.getByText('Home Mac ✗ can\'t connect')).toBeInTheDocument()
+        expect(screen.getByText('Company Mac ✓')).toBeInTheDocument()
+        // glm-5.3-flash is for DSH only; the company machine holds no DSH key.
+        expect(screen.getByText('Company Mac ✗ no key')).toBeInTheDocument()
+        // An unticked model reads greyed but stays tickable.
+        const unticked = checkbox('glm-5.3-flash')
+        expect(unticked).toBeEnabled()
+        expect(unticked.closest('div.opacity-60')).not.toBeNull()
+    })
+
+    it('says a machine that was never asked from is yet to be checked', async () => {
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: {} }, WORK_MAC],
+        }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        expect(screen.getAllByText('Home Mac · not checked yet')).toHaveLength(4)
+    })
+
+    it('replaces a key and empties the field once the hub has it', async () => {
+        updateModelCatalogSource.mockResolvedValue(status({
+            catalog: { revision: 4, updatedAt: 2000, sources: [{ ...HOME, claudeKeyHint: '••••wkey' }, WORK], models: MODELS },
+        }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        fireEvent.click(replaceKeyButtons()[0]!)
+        const field = screen.getByLabelText('New key for Claude Code') as HTMLInputElement
+        expect(field.type).toBe('password')
+        fireEvent.change(field, { target: { value: 'sk-fake-new-key' } })
+        fireEvent.click(saveButtonOf(field))
+
+        await waitFor(() => expect(updateModelCatalogSource).toHaveBeenCalledWith('src_home001', { claudeKey: 'sk-fake-new-key' }))
+        await waitFor(() => expect(screen.getByText('••••wkey')).toBeInTheDocument())
+        // Gone from the page, field and all: the typed key is nowhere in the document any more.
+        await waitFor(() => expect(document.body.textContent).not.toContain('sk-fake-new-key'))
+        expect(screen.queryByLabelText('New key for Claude Code')).toBeNull()
+    })
+
+    it('empties the key field too when the hub will not take the key', async () => {
+        updateModelCatalogSource.mockRejectedValue(new Error('That key is not accepted'))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        fireEvent.click(replaceKeyButtons()[0]!)
+        const field = screen.getByLabelText('New key for Claude Code')
+        fireEvent.change(field, { target: { value: 'sk-fake-bad-key' } })
+        fireEvent.click(saveButtonOf(field))
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('That key is not accepted')
+        expect(document.body.textContent).not.toContain('sk-fake-bad-key')
+    })
+
+    it('saves the fast model and the 1M switch of a gateway', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const fastModel = screen.getAllByLabelText('Fast model')[0]!
+        fireEvent.change(fastModel, { target: { value: 'glm-5.3-flash' } })
+        fireEvent.click(saveButtonOf(fastModel))
+        await waitFor(() => expect(updateModelCatalogSource).toHaveBeenCalledWith('src_home001', { fastModel: 'glm-5.3-flash' }))
+
+        fireEvent.click(screen.getAllByRole('checkbox', { name: 'Use 1M context in Claude Code' })[0]!)
+        await waitFor(() => expect(updateModelCatalogSource).toHaveBeenCalledWith('src_home001', { context1m: false }))
+    })
+
+    it('renames a gateway', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        // The first Rename belongs to the gateway card; the others to the model rows.
+        fireEvent.click(screen.getAllByRole('button', { name: 'Rename' })[0]!)
+        const nameField = screen.getByLabelText('Gateway name')
+        fireEvent.change(nameField, { target: { value: 'My gateway' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        await waitFor(() => expect(updateModelCatalogSource).toHaveBeenCalledWith('src_home001', { name: 'My gateway' }))
+    })
+
+    it('gives a model a name of its own', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Rename' }))
+        const nameField = screen.getByLabelText('Display name')
+        fireEvent.change(nameField, { target: { value: 'GLM cheap' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        await waitFor(() => expect(updateModelCatalogModel).toHaveBeenCalledWith('m_glm53001', { name: 'GLM cheap' }))
+    })
+
+    it('adds a model the gateway did not list, by hand', async () => {
+        renderPage()
+        const home = await screen.findByRole('region', { name: 'Home gateway' })
+
+        fireEvent.change(within(home).getByRole('textbox', { name: 'Model to add' }), { target: { value: 'glm-9-preview' } })
+        fireEvent.click(within(home).getByRole('button', { name: 'Add' }))
+
+        await waitFor(() => expect(addModelCatalogModel).toHaveBeenCalledWith({ sourceId: 'src_home001', model: 'glm-9-preview' }))
+    })
+
+    it('reads a gateway model list again', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(screen.getAllByRole('button', { name: 'Read the gateway model list' })[1]!)
+
+        await waitFor(() => expect(discoverModelCatalogSource).toHaveBeenCalledWith('src_work001'))
+    })
+
+    it('asks a machine to be read again and to try its gateways', async () => {
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        expect(screen.getAllByText('Claude Code · Ready')).toHaveLength(2)
+        expect(screen.getByText('DSH · Not set up on this machine')).toBeInTheDocument()
+
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Read again' }))
+        await waitFor(() => expect(recollectModelCatalogMachine).toHaveBeenCalledWith('home-mac'))
+        await waitFor(() => expect(within(machineRow('Home Mac')).getByRole('button', { name: 'Read again' })).toBeEnabled())
+
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+        await waitFor(() => expect(probeModelCatalogMachine).toHaveBeenCalledWith('home-mac'))
+    })
+
+    it('says when asking a machine did not work', async () => {
+        probeModelCatalogMachine.mockRejectedValue(new Error('Machine went away'))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        fireEvent.click(screen.getAllByRole('button', { name: 'Test connection' })[0]!)
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('Machine went away')
+    })
+
+    it('turns the shared list off after asking, and the page is back to the start', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        fireEvent.click(screen.getByRole('button', { name: 'Turn off' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Turn off the shared model list?' })
+        expect(deleteModelCatalog).not.toHaveBeenCalled()
+
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }))
+        await waitFor(() => expect(deleteModelCatalog).toHaveBeenCalledTimes(1))
+        expect(await screen.findByText('Nothing has been read from your machines yet')).toBeInTheDocument()
+        expect(screen.queryByRole('region', { name: 'Home gateway' })).toBeNull()
+    })
+
+    it('leads to the advanced settings', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        fireEvent.click(screen.getByRole('button', { name: 'Advanced settings' }))
+        expect(navigateMock).toHaveBeenCalledWith({ to: '/settings/models/advanced' })
+    })
+
+    it('offers a way back when the list cannot be read', async () => {
+        getModelCatalog.mockRejectedValueOnce(new Error('hub down'))
+        renderPage()
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('Could not read the model list')
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+        expect(await screen.findByRole('region', { name: 'Home gateway' })).toBeInTheDocument()
     })
 })

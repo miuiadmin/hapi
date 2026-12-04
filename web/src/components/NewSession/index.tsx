@@ -14,6 +14,7 @@ import { useCursorModelsForMachine } from '@/hooks/queries/useCursorModelsForMac
 import { useAgyModels } from '@/hooks/queries/useAgyModels'
 import { useClaudeModels } from '@/hooks/queries/useClaudeModels'
 import { getClaudeLaunchModelOptions } from '@/components/AssistantChat/modelOptions'
+import { formatModelUnavailableReason } from '@/lib/modelCatalogLabels'
 import { getClaudeComposerEffortOptions } from '@/components/AssistantChat/claudeEffortOptions'
 import { useDshModelsForMachine } from '@/hooks/queries/useDshModels'
 import { useOpencodeModelsForCwd } from '@/hooks/queries/useOpencodeModelsForCwd'
@@ -942,9 +943,33 @@ export function NewSession(props: {
     })
     const claudeModelOptions = useMemo(() => (
         agent === 'claude'
-            ? getClaudeLaunchModelOptions(claudeModelsState.availableModels, model, t('newSession.claudeModel.notListed'), t('misc.otherModels'))
+            ? getClaudeLaunchModelOptions(
+                claudeModelsState.availableModels,
+                model,
+                t('newSession.claudeModel.notListed'),
+                t('misc.otherModels'),
+                {
+                    catalogRevision: claudeModelsState.catalogRevision,
+                    formatUnavailableReason: (reason) => formatModelUnavailableReason(t, reason),
+                }
+            )
             : undefined
-    ), [agent, claudeModelsState.availableModels, model, t])
+    ), [agent, claudeModelsState.availableModels, claudeModelsState.catalogRevision, model, t])
+    const dshModelOptions = useMemo(() => {
+        const fromCatalog = dshModelsState.catalogRevision !== undefined
+        return [
+            { value: 'auto', label: 'Default' },
+            ...dshModelsState.availableModels.map((entry) => ({
+                value: entry.modelId,
+                label: entry.name ?? entry.modelId,
+                ...(fromCatalog && entry.sourceName ? { group: entry.sourceName } : {}),
+                ...(fromCatalog && entry.available === false ? {
+                    disabled: true,
+                    disabledReason: formatModelUnavailableReason(t, entry.unavailableReason),
+                } : {}),
+            }))
+        ]
+    }, [dshModelsState.availableModels, dshModelsState.catalogRevision, t])
     const claudeEffortOptions = useMemo(() => {
         const levels = getClaudeEffortLevelsForModel(model === 'auto' ? null : model, claudeModelsState.availableModels)
         return levels
@@ -1065,8 +1090,8 @@ export function NewSession(props: {
             return
         }
         // Catalog changed under the open form; drop selections it no longer
-        // advertises (a stale tuple would be rejected by the ACP server).
-        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel)) {
+        // advertises (a stale tuple or unreachable model would be rejected).
+        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel && candidate.available !== false)) {
             setDshSelectedModel(null)
         }
     }, [
@@ -2725,13 +2750,7 @@ export function NewSession(props: {
                 <ModelSelector
                     agent={agent}
                     model={dshSelectedModel ?? 'auto'}
-                    options={[
-                        { value: 'auto', label: 'Default' },
-                        ...dshModelsState.availableModels.map((entry) => ({
-                            value: entry.modelId,
-                            label: entry.name ?? entry.modelId
-                        }))
-                    ]}
+                    options={dshModelOptions}
                     isDisabled={isFormDisabled}
                     isLoading={dshModelsState.isLoading}
                     error={dshModelsState.error

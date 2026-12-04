@@ -7,6 +7,7 @@ import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePic
 import type { ComposerSendIntent } from '@/lib/messageDelivery'
 import type { ComposerToolbarLayout } from '@/hooks/useComposerToolbarLayout'
 import { HappyComposer } from './HappyComposer'
+import { MODEL_PICKER_SHOW_MORE_VALUE } from './modelOptions'
 
 /**
  * Focused harness for the generic model/effort value buttons and the
@@ -627,4 +628,97 @@ describe('HappyComposer generic model/effort value buttons', () => {
         expect(screen.queryByText('Permission Mode')).toBeNull()
     })
 
+})
+
+// Rows of the hub's shared model catalog: grouped by gateway, greyed where the
+// machine cannot reach, with "Show more models…" last.
+describe('model picker rows from the hub catalog', () => {
+    const catalogOptions = [
+        { value: null, label: 'Default' },
+        { value: 'src_aaaaaaaa:glm-5.4[1m]', label: 'glm-5.4', group: 'Home', isCurrent: true },
+        { value: 'src_bbbbbbbb:qwen4-max', label: 'qwen4-max', group: 'Company' },
+        { value: 'src_bbbbbbbb:qwen4-ultra', label: 'qwen4-ultra', group: 'Company', disabled: true, disabledReason: "This machine can't connect" },
+        { value: MODEL_PICKER_SHOW_MORE_VALUE, label: 'Show more models…', isMoreRow: true },
+    ]
+    // The value button carries the label of the current row; it opens the picker.
+    const openPicker = (label = 'glm-5.4') => fireEvent.click(screen.getByRole('button', { name: label }))
+    /** The rows of the open list, in order; the value button shares its name with the current row. */
+    const pickerRows = () => screen.getAllByRole('button').filter((button) => button.getAttribute('data-is-more-row') !== null || button.querySelector('.h-4.w-4'))
+    const selectedDot = 'h-2 w-2 rounded-full bg-[var(--app-link)]'
+
+    afterEach(() => {
+        cleanup()
+        runtime.setSnapshot = null
+        runtime.narrowViewport = false
+        runtime.toolbarLayout = null
+        runtime.snapshot.thread.isRunning = false
+        runtime.snapshot.thread.isDisabled = false
+        runtime.cancelRun.mockClear()
+        runtime.sentIntents = []
+        localStorage.removeItem('hapi.fue.v1.rich-composer-mentions')
+    })
+
+    it('heads the rows with their gateway once each', () => {
+        renderComposer('claude', { model: 'src_aaaaaaaa:glm-5.4[1m]', availableModelOptions: catalogOptions })
+        openPicker()
+
+        expect(screen.getByText('Home')).toBeTruthy()
+        expect(screen.getAllByText('Company')).toHaveLength(1)
+        expect(pickerRows().map((row) => row.textContent)).toEqual([
+            'Default', 'glm-5.4', 'qwen4-max', "qwen4-ultraThis machine can't connect", 'Show more models…',
+        ])
+    })
+
+    it('greys out a model the machine cannot reach, says why, and does not switch to it', () => {
+        const onModelChange = vi.fn()
+        renderComposer('claude', { model: 'src_aaaaaaaa:glm-5.4[1m]', availableModelOptions: catalogOptions, onModelChange })
+        openPicker()
+
+        const far = screen.getByRole('button', { name: /qwen4-ultra/ })
+        expect(far).toBeDisabled()
+        expect(far).toHaveAttribute('title', "This machine can't connect")
+        expect(far).toHaveTextContent("This machine can't connect")
+        fireEvent.click(far)
+        expect(onModelChange).not.toHaveBeenCalled()
+    })
+
+    it('marks the row the hub says the session is on, when the session names no row of the list', () => {
+        renderComposer('claude', { model: 'qwen4-max', availableModelOptions: catalogOptions })
+        // The button reads the marked row, not the raw session value.
+        openPicker()
+
+        expect(pickerRows()[1]?.innerHTML).toContain(selectedDot)
+        expect(pickerRows()[2]?.innerHTML).not.toContain('h-2 w-2')
+    })
+
+    it('marks the row whose value the session names', () => {
+        renderComposer('claude', { model: 'src_bbbbbbbb:qwen4-max', availableModelOptions: catalogOptions })
+        openPicker('qwen4-max')
+
+        expect(pickerRows()[2]?.innerHTML).toContain(selectedDot)
+        expect(pickerRows()[1]?.innerHTML).not.toContain('h-2 w-2')
+    })
+
+    it('ends with the show-more row, which opens the catalog instead of switching', () => {
+        const onModelChange = vi.fn()
+        const onShowMoreModels = vi.fn()
+        renderComposer('claude', { model: 'src_aaaaaaaa:glm-5.4[1m]', availableModelOptions: catalogOptions, onModelChange, onShowMoreModels })
+        openPicker()
+
+        const more = screen.getByRole('button', { name: 'Show more models…' })
+        expect(pickerRows().at(-1)).toBe(more)
+        fireEvent.click(more)
+        expect(onShowMoreModels).toHaveBeenCalledTimes(1)
+        expect(onModelChange).not.toHaveBeenCalled()
+        // The sheet gives way to the catalog dialog.
+        expect(screen.queryByText('Model')).toBeNull()
+    })
+
+    it('keeps the sheet open and says nothing when no catalog is there to open', () => {
+        renderComposer('claude', { model: 'src_aaaaaaaa:glm-5.4[1m]', availableModelOptions: catalogOptions })
+        openPicker()
+
+        fireEvent.click(screen.getByRole('button', { name: 'Show more models…' }))
+        expect(screen.getByText('Model')).toBeTruthy()
+    })
 })

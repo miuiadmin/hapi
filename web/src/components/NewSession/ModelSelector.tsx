@@ -3,18 +3,26 @@ import { MODEL_OPTIONS } from './types'
 import { useTranslation } from '@/lib/use-translation'
 import { SelectControl } from '@/components/ui/select-control'
 
+export type ModelSelectorOption = {
+    value: string
+    label: string
+    group?: string
+    disabled?: boolean
+    disabledReason?: string
+}
+
 export function ModelSelector(props: {
     agent: AgentType
     model: string
     label?: string
-    options?: Array<{ value: string; label: string; group?: string }>
+    options?: Array<ModelSelectorOption>
     isDisabled: boolean
     isLoading?: boolean
     error?: string | null
     onModelChange: (value: string) => void
 }) {
     const { t } = useTranslation()
-    const options: Array<{ value: string; label: string; group?: string }> = props.options ?? MODEL_OPTIONS[props.agent]
+    const options: Array<ModelSelectorOption> = props.options ?? MODEL_OPTIONS[props.agent]
     if (options.length === 0) {
         return null
     }
@@ -26,6 +34,12 @@ export function ModelSelector(props: {
         ;(groups[group] ??= []).push(option)
         return groups
     }, {})
+
+    const renderOption = (option: ModelSelectorOption) => (
+        <option key={option.value} value={option.value} disabled={option.disabled}>
+            {option.disabled && option.disabledReason ? `${option.label} (${option.disabledReason})` : option.label}
+        </option>
+    )
 
     return (
         <div className="flex flex-col gap-1.5 px-3 py-3">
@@ -40,13 +54,9 @@ export function ModelSelector(props: {
             >
                 {Object.entries(groupedOptions).map(([group, grouped]) => group ? (
                     <optgroup key={group} label={group}>
-                        {grouped.map((option) => (
-                            <option key={option.value} value={option.value}>{option.label}</option>
-                        ))}
+                        {grouped.map(renderOption)}
                     </optgroup>
-                ) : grouped.map((option) => (
-                    <option key={option.value} value={option.value}>{option.label}</option>
-                )))}
+                ) : grouped.map(renderOption))}
             </SelectControl>
             {props.error ? (
                 <div className="text-xs text-red-600">

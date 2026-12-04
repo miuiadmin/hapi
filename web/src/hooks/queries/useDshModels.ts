@@ -5,6 +5,7 @@ import { queryKeys } from '@/lib/query-keys'
 
 export interface DshModelsState {
     availableModels: DshModelSummary[]
+    catalogRevision?: number
     currentModelId: string | null
     /** Session-scoped only: the live `reasoning_effort` config option of the
      * session's CURRENT model; the composer prefers these over its static
@@ -37,6 +38,7 @@ export function useDshModelsForMachine(args: {
 
     return {
         availableModels: query.data?.availableModels ?? [],
+        catalogRevision: query.data?.catalogRevision,
         currentModelId: query.data?.currentModelId ?? null,
         effortOptions: query.data?.effortOptions,
         currentEffortId: query.data?.currentEffortId ?? null,
@@ -69,6 +71,7 @@ export function useDshModelsForSession(args: {
 
     return {
         availableModels: query.data?.availableModels ?? [],
+        catalogRevision: query.data?.catalogRevision,
         currentModelId: query.data?.currentModelId ?? null,
         effortOptions: query.data?.effortOptions,
         currentEffortId: query.data?.currentEffortId ?? null,

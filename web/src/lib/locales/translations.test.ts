@@ -428,3 +428,79 @@ describe('waiting messages copy', () => {
         expect([...used].filter((key) => !(key in english)), 'keys used in source but missing from en').toEqual([])
     })
 })
+
+describe('model settings copy', () => {
+    const english: Record<string, string> = en
+    const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
+    const named = [
+        'settings.models.title', 'settings.models.summary', 'settings.models.description', 'settings.models.advancedLink',
+        'settings.models.advanced.title', 'settings.models.advanced.description', 'settings.models.advanced.back',
+        'composer.modelPicker.showMore',
+    ]
+    // Everything the simple model settings page and the catalog pickers say; the advanced page keeps its own older words.
+    const keys = Object.keys(english).filter((key) => key.startsWith('modelCatalog.')
+        || key.startsWith('settings.models.status.')
+        || key.startsWith('settings.models.empty.')
+        || key.startsWith('settings.models.disable.')
+        || named.includes(key))
+    const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort()
+
+    it('ships every key in every locale, with the same placeholders, translated rather than copied', () => {
+        // A missing key falls back to English silently; nothing else in the suite would notice.
+        expect(keys.length).toBeGreaterThanOrEqual(75)
+        for (const [locale, dict] of dictionaries) {
+            const missing = keys.filter((key) => !(key in dict))
+            expect(missing, `${locale} is missing keys`).toEqual([])
+            for (const key of keys) {
+                expect(placeholders(dict[key] ?? ''), `${locale} ${key}`).toEqual(placeholders(english[key] ?? ''))
+                expect(dict[key], `${locale} ${key}`).not.toBe(english[key])
+            }
+        }
+    })
+
+    it('says the picker row, the reasons and the page title in the words the owner asked for', () => {
+        expect(en['settings.models.title']).toBe('Model settings')
+        expect(zhCN['settings.models.title']).toBe('模型设置')
+        expect(en['composer.modelPicker.showMore']).toBe('Show more models…')
+        expect(zhCN['composer.modelPicker.showMore']).toBe('显示更多模型…')
+        expect(zhCN['modelCatalog.reason.badKey']).toBe('钥匙不对')
+        expect(zhCN['modelCatalog.reason.unreachable']).toBe('这台机器连不上')
+        expect(zhCN['modelCatalog.reason.unavailable']).toBe('这台机器用不了')
+        expect(zhCN['modelCatalog.gateway.replaceKey']).toBe('替换钥匙')
+        expect(zhCN['modelCatalog.gateway.fastModel']).toBe('快速模型')
+        expect(zhCN['modelCatalog.gateway.context1m']).toBe('Claude Code 用 1M 上下文')
+        expect(zhCN['modelCatalog.gateway.discover']).toBe('读取网关模型列表')
+        expect(zhCN['modelCatalog.machine.recollect']).toBe('重新读取')
+        expect(zhCN['modelCatalog.machine.probe']).toBe('测连通')
+        expect(zhCN['settings.models.disable.button']).toBe('停用')
+        expect(zhCN['settings.models.advancedLink']).toBe('高级设置')
+    })
+
+    it('speaks of gateways, models, machines and keys, never of the mechanism', () => {
+        const forbidden = ['环境变量', '默认值', '覆盖', '空跑', 'override', 'dry-run', 'environment variable', 'ANTHROPIC_', 'DEEPSEEK_']
+        for (const [locale, dict] of [['en', english], ...dictionaries] as Array<[string, Record<string, string>]>) {
+            for (const key of keys) {
+                for (const word of forbidden) {
+                    expect(dict[key], `${locale} ${key} must not say "${word}"`).not.toContain(word)
+                }
+            }
+        }
+    })
+
+    it('has a translation for every model catalog key the source asks for, including the machine statuses chosen by template', () => {
+        const used = new Set<string>()
+        for (const file of sourceFiles(SRC)) {
+            const text = readFileSync(file, 'utf8')
+            for (const match of text.matchAll(/\bt\(\s*'(modelCatalog\.[A-Za-z0-9_.-]*)'/g)) {
+                used.add(match[1])
+            }
+        }
+        expect(used.size).toBeGreaterThanOrEqual(40)
+        expect([...used].filter((key) => !(key in english)), 'keys used in source but missing from en').toEqual([])
+        for (const status of ['managed', 'legacy', 'unconfigured', 'unsupported', 'old-runner', 'not-collected']) {
+            const key = `modelCatalog.machine.agentStatus.${status}`
+            expect(english[key], `en should define ${key}`).toBeTruthy()
+            for (const [locale, dict] of dictionaries) expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+        }
+    })
+})

@@ -5,6 +5,16 @@ export type ClaudeComposerModelOption = {
     label: string
     /** Heading the option is listed under; ungrouped options come first. */
     group?: string
+    /** Gateway id when this option came from the hub's model catalog. */
+    sourceId?: string
+    /** True when the session's machine cannot reach this model's gateway. */
+    disabled?: boolean
+    /** Plain-language reason shown beside a disabled row. */
+    disabledReason?: string
+    /** True when the hub (or metadata fallback) marks this row as the active model. */
+    isCurrent?: boolean
+    /** True for the trailing "Show more models…" row that opens the catalog dialog. */
+    isMoreRow?: boolean
 }
 
 function normalizeClaudeComposerModel(model?: string | null): string | null {

@@ -1,0 +1,94 @@
+import type { ModelCatalogAgent, ModelCatalogMachineStatus } from '@hapi/protocol/modelCatalog'
+import { useTranslation } from '@/lib/use-translation'
+
+type Translate = (key: string, params?: Record<string, string | number>) => string
+
+const AGENTS: readonly ModelCatalogAgent[] = ['claude', 'dsh']
+
+/** What a machine does with an agent, in words; the hub's own note follows when it gave one. */
+export function agentStatusLine(t: Translate, agent: ModelCatalogAgent, status: ModelCatalogMachineStatus[ModelCatalogAgent]): string {
+    const note = status.note ? ` — ${status.note}` : ''
+    return `${t(`settings.models.flavor.${agent}`)} · ${t(`modelCatalog.machine.agentStatus.${status.status}`)}${note}`
+}
+
+/** Every machine that is not simply up to date, by name; empty when they all are. */
+export function machinesNotReady(machines: readonly ModelCatalogMachineStatus[]): string[] {
+    return machines
+        .filter((machine) => !machine.online || !machine.capable || machine.collectedAt === null)
+        .map((machine) => machine.name)
+}
+
+export type MachineAction = { machineId: string; kind: 'recollect' | 'probe' }
+
+/**
+ * One row per machine: whether it is online, what it does with each agent,
+ * and the two ways to ask it again (read its setup, try the gateways).
+ */
+export function ModelCatalogMachines(props: {
+    machines: readonly ModelCatalogMachineStatus[]
+    busy: MachineAction | null
+    error: { machineId: string; message: string } | null
+    onRecollect: (machineId: string) => void
+    onProbe: (machineId: string) => void
+}) {
+    const { t } = useTranslation()
+
+    return (
+        <section>
+            <h2 className="mb-2 text-base font-semibold text-[var(--app-fg)]">{t('modelCatalog.machine.section')}</h2>
+            <div className="divide-y divide-[var(--app-divider)] overflow-hidden rounded-xl border border-[var(--app-border)] bg-[var(--app-bg)] shadow-sm">
+                {props.machines.length === 0 ? (
+                    <div className="px-3 py-3 text-sm text-[var(--app-hint)]">{t('modelCatalog.machine.none')}</div>
+                ) : props.machines.map((machine) => {
+                    const busy = props.busy?.machineId === machine.machineId ? props.busy.kind : null
+                    const canAsk = machine.online && machine.capable
+                    return (
+                        <div key={machine.machineId} className="px-3 py-3">
+                            <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                        <span className="text-sm font-medium text-[var(--app-fg)]">{machine.name}</span>
+                                        {/* The dot says online the way the machine list does; grey when away. */}
+                                        <span
+                                            aria-hidden="true"
+                                            className={`inline-block h-2 w-2 shrink-0 rounded-full ${machine.online ? 'bg-emerald-500' : 'bg-[var(--app-border)]'}`}
+                                        />
+                                        <span className={`text-xs ${machine.online ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--app-hint)]'}`}>
+                                            {t(machine.online ? 'modelCatalog.machineStatus.online' : 'modelCatalog.machineStatus.offline')}
+                                        </span>
+                                    </div>
+                                    {AGENTS.map((agent) => (
+                                        <div key={agent} className="mt-1 text-xs leading-snug text-[var(--app-hint)]">
+                                            {agentStatusLine(t, agent, machine[agent])}
+                                        </div>
+                                    ))}
+                                </div>
+                                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                                    <button
+                                        type="button"
+                                        disabled={!canAsk || busy !== null}
+                                        onClick={() => props.onRecollect(machine.machineId)}
+                                        className="rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                                    >
+                                        {busy === 'recollect' ? t('modelCatalog.machine.recollecting') : t('modelCatalog.machine.recollect')}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={!canAsk || busy !== null}
+                                        onClick={() => props.onProbe(machine.machineId)}
+                                        className="rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                                    >
+                                        {busy === 'probe' ? t('modelCatalog.machine.probing') : t('modelCatalog.machine.probe')}
+                                    </button>
+                                </div>
+                            </div>
+                            {props.error?.machineId === machine.machineId ? (
+                                <div role="alert" className="mt-2 text-xs leading-snug text-red-600 dark:text-red-400">{props.error.message}</div>
+                            ) : null}
+                        </div>
+                    )
+                })}
+            </div>
+        </section>
+    )
+}
