@@ -180,7 +180,8 @@ class LocalImportSpecimenTest {
         val preview = box(text("Split JWT verification into a separate module and add tests.", substring = true))
         assertClose(323.dp, preview.top - dialog.top, "the last message: 2 under the title")
         assertClose(16.dp, preview.height(), "12/16")
-        val date = box(text("2026/12/4 18:26:40", substring = true))
+        // Found by its tag: the date is the moment in the device's own zone (18:26 where the reference was shot, 10:26 on a UTC runner).
+        val date = box(compose.onAllNodesWithTag("local-import-date", useUnmergedTree = true)[0])
         assertClose(341.dp, date.top - dialog.top, "the date: 2 under that")
         assertClose(15.dp, date.height(), "10/15")
         assertBox(rel(compose.onAllNodesWithTag("local-import-imported", useUnmergedTree = true)[0]), left = 238.6f, top = 373.9f, width = 42f, height = 18.3f, "the Imported pill: 8 after the title", slack = 20f)

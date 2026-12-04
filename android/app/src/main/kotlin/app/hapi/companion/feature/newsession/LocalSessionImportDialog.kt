@@ -396,6 +396,7 @@ private fun LocalSessionRow(
                 style = HapiTypography.wholeLines(TextStyle(fontSize = 10.sp, lineHeight = 15.sp, letterSpacing = 0.sp)),
                 color = tokens.hint,
                 maxLines = 1,
+                modifier = Modifier.testTag("local-import-date"),
             )
         }
     }
