@@ -234,6 +234,7 @@ Settings page; the hub writes them to `settings.json`.
 | `elevenLabsMaxDurationSeconds` | `1800` | See `ELEVENLABS_MAX_DURATION_SECONDS`. |
 | `vapidKeys` | Generated | Web Push keys. Do not edit. |
 | `modelCatalog` | – | The hub's model catalog — gateways with a key per agent and the models each offers — written by **Settings → Models**; absent until the first runner that can be read has connected. Holds keys. See below. |
+| `modelCatalogDisabled` | – | Set when the owner switches the model catalog off. It then stays off until a machine is read again from the page. See below. |
 | `agentModelConfig` | – | The hub-wide agent model configuration written by **Settings → Models → Advanced**; absent until the first save. See below. |
 
 ### Model catalog
@@ -244,6 +245,14 @@ the hub reads which gateways, keys and models that machine uses for Claude
 Code and DSH, tries every gateway from that machine, and reads the models
 each gateway offers. The keys are stored on the hub and shown only by their
 last four characters.
+
+Nothing is written on the machines. The hub hands each session what it needs
+for its gateway when the session starts or its model is switched; the
+session's own process keeps the gateway's address and key in memory and the
+agent is pointed at it through a loopback address with a one-off token. The
+configuration files you already have (`~/.claude/settings.json`, `~/.dsh/`)
+are read to learn what the machine uses, never changed, and nothing there
+has to be undone afterwards.
 
 - **The picker in a conversation** shows the same list on every machine,
   grouped by gateway, the machine's own gateway first. A model the machine
@@ -263,7 +272,10 @@ last four characters.
 - The catalog covers the hub's own namespace and the agents Claude Code and
   DSH.
 - To switch it off, use **Disable** on the page: every machine goes back to
-  what it had, and nothing on the machines has to be undone.
+  what it had, running sessions are not touched, and nothing on the machines
+  has to be undone. It stays off — a runner that restarts does not bring the
+  list back — until you read a machine again (**Read again** on the page),
+  which rebuilds the list.
 
 ### Agent model configuration (advanced)
 
@@ -272,6 +284,13 @@ last four characters.
 hub and pushes it to every runner that can apply it, so an agent's endpoint,
 model names and aliases are set once instead of on each machine. API keys are
 not part of it: every machine keeps its own.
+
+Unlike the model catalog, this configuration is written into each machine's
+own files (see the table below). While the model catalog exists it is not
+pushed on its own, and sessions hapi starts follow the catalog; saving here
+still writes the files, for the agents as run straight from a terminal. To
+have the catalog follow a change made here, read the machines again on the
+main **Settings → Models** page.
 
 | Agent | What the hub can set | Where the runner writes it |
 |-------|----------------------|----------------------------|
@@ -294,7 +313,9 @@ not part of it: every machine keeps its own.
   anything writes no file.
 - A runner too old to apply is listed as "needs upgrade" and is not called.
 - Backups of `settings.json` are kept in
-  `~/.hapi/agent-model-config/backups/claude/` (the latest five).
+  `~/.hapi/agent-model-config/backups/claude/` (the latest five), and the
+  file as it was before the first write is kept next to them for good (in
+  `first-write/`).
 - To undo, change the values on the page and save, or remove
   `agentModelConfig` from the hub's `settings.json`. To restore a machine's
   file by hand, copy a backup back.
