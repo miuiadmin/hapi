@@ -1505,6 +1505,8 @@ export type DshModelSummary = {
     sourceName?: string
     available?: boolean
     unavailableReason?: string
+    /** The model the session is on right now. */
+    isCurrent?: boolean
     /** This model's reasoning-effort levels, captured at probe time by
      * switching the throwaway probe session onto the model and reading its
      * `reasoning_effort` config option (category thought_level). Absent when
@@ -1745,6 +1747,8 @@ export type ClaudeModelSummary = {
     sourceName?: string
     available?: boolean
     unavailableReason?: string
+    /** The model the session is on right now. */
+    isCurrent?: boolean
     /** Effort levels the model accepts: `[]` = no effort control, undefined = unknown. */
     effortLevels?: string[]
 }
