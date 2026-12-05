@@ -1084,7 +1084,7 @@ class NewSessionViewModelTest {
         val browserPrefs = FakeBrowserPrefs(stored = true)
         val vm = buildViewModel(
             gateway,
-            FakeMachineStore(listOf(machine("m1", homeDir = "/home/dev"))),
+            FakeMachineStore(listOf(machine("m1", homeDir = "/home/dev", workspaceRoots = listOf("/home/dev")))),
             FakePrefs(),
             browserPrefs = browserPrefs,
         )
@@ -1438,7 +1438,11 @@ class NewSessionViewModelTest {
         assertEquals("/home/dev", homeVm.uiState.value.form.directory)
         homeVm.openDirectoryBrowser()
         advanceUntilIdle()
-        assertEquals(listOf("/home/dev"), homeVm.directoryBrowser.state.value.roots)
+        // The web's `/browse` lists workspace roots only: a machine that reports none (its home is the form's default all
+        // the same) is not browsable there.
+        assertTrue(homeVm.directoryBrowser.state.value.roots.isEmpty())
+        assertFalse(homeVm.directoryBrowser.state.value.hasRoots)
+        assertEquals("", homeVm.directoryBrowser.state.value.path)
     }
 
     @Test
@@ -1469,10 +1473,62 @@ class NewSessionViewModelTest {
         vm.directoryBrowser.navigateUp()
         advanceUntilIdle()
         assertEquals("/workspace", vm.directoryBrowser.state.value.path)
-        vm.selectBrowsedDirectory(vm.directoryBrowser.state.value.path)
+        vm.startFromBrowsedDirectory()
         advanceUntilIdle()
         assertFalse(vm.directoryBrowser.state.value.open)
         assertEquals("/workspace", vm.uiState.value.form.directory)
+        assertEquals("m1", vm.uiState.value.form.machineId)
+    }
+
+    /** The page's button is the web's `browse.startSession`: back on the form with the open folder, on the machine it is on. */
+    @Test
+    fun `the browse page takes the open folder back to the form on the machine it is on`() = runTest {
+        val gateway = FakeGateway().apply { entries = listOf(dir("repo")) }
+        val vm = buildViewModel(
+            gateway,
+            FakeMachineStore(listOf(machine("m1", workspaceRoots = listOf("/one")), machine("m2", workspaceRoots = listOf("/two/a", "/two/b")))),
+            FakePrefs(),
+        )
+        advanceUntilIdle()
+        assertEquals("m1", vm.uiState.value.form.machineId)
+
+        vm.openDirectoryBrowser()
+        advanceUntilIdle()
+        assertEquals("/one", vm.directoryBrowser.state.value.path)
+        assertEquals("m1" to "/one", gateway.listDirectoryCalls.last())
+
+        vm.directoryBrowser.selectMachine("m2")
+        advanceUntilIdle()
+        assertEquals("/two/a", vm.directoryBrowser.state.value.path)
+        assertEquals("m2" to "/two/a", gateway.listDirectoryCalls.last())
+        assertEquals("m1", vm.uiState.value.form.machineId, "the form does not follow until the page's button")
+
+        vm.directoryBrowser.navigateEntry("repo")
+        advanceUntilIdle()
+        vm.startFromBrowsedDirectory()
+        advanceUntilIdle()
+        assertFalse(vm.directoryBrowser.state.value.open)
+        assertEquals("m2", vm.uiState.value.form.machineId)
+        assertEquals("/two/a/repo", vm.uiState.value.form.directory)
+    }
+
+    /** A machine that reports no workspace root: the page says so and opens no folder (the web's `browse.noRoot*`); the form stays. */
+    @Test
+    fun `a machine without workspace roots opens the page with no folder`() = runTest {
+        val gateway = FakeGateway()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1", homeDir = "/home/dev"))), FakePrefs())
+        advanceUntilIdle()
+        val formBefore = vm.uiState.value.form
+        vm.openDirectoryBrowser()
+        advanceUntilIdle()
+        assertTrue(vm.directoryBrowser.state.value.open)
+        assertEquals("m1", vm.directoryBrowser.state.value.machineId)
+        assertFalse(vm.directoryBrowser.state.value.hasRoots)
+        assertEquals("", vm.directoryBrowser.state.value.path)
+        vm.startFromBrowsedDirectory()
+        advanceUntilIdle()
+        assertTrue(vm.directoryBrowser.state.value.open, "with no folder open the button has nothing to take back")
+        assertEquals(formBefore, vm.uiState.value.form)
     }
 
     @Test

@@ -4,7 +4,6 @@ import android.text.format.DateFormat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,16 +19,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
@@ -37,12 +31,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -54,9 +48,7 @@ import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
-import app.hapi.companion.ui.components.HapiDropdownMenu
-import app.hapi.companion.ui.components.HapiIcons
-import app.hapi.companion.ui.components.HapiMenuItem
+import app.hapi.companion.ui.components.HapiBareSelect
 import app.hapi.companion.ui.components.HapiTextField
 import app.hapi.companion.ui.components.HapiTextFieldSize
 import app.hapi.companion.ui.components.Text
@@ -208,12 +200,13 @@ fun LocalSessionImportDialog(
                 // `grid gap-2 sm:grid-cols-2`: one column on a phone (under 640) — the directory, then the search.
                 if (dialog.sessions.isNotEmpty()) {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DirectorySelect(
+                        HapiBareSelect(
                             selected = dialog.directory,
-                            options = directories,
-                            allLabel = words.allDirectories,
+                            options = directories.map { it to it },
+                            first = LocalImportLogic.ALL_DIRECTORIES to words.allDirectories,
                             enabled = !busy,
                             onSelect = onDirectoryChange,
+                            tag = "local-import-directory",
                         )
                         HapiTextField(
                             value = dialog.query,
@@ -285,56 +278,6 @@ fun LocalSessionImportDialog(
             }
         },
     )
-}
-
-/** Chrome's bare select (`SelectControl` with nothing added): the chosen row at 16/24 and a 16px chevron 12px from the end. */
-@Composable
-private fun DirectorySelect(
-    selected: String,
-    options: List<String>,
-    allLabel: String,
-    enabled: Boolean,
-    onSelect: (String) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val tokens = MaterialTheme.hapiTokens
-    Box(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(24.dp)
-                .clickable(enabled = enabled, role = Role.DropdownList) { expanded = true }
-                .testTag("local-import-directory"),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = if (selected == LocalImportLogic.ALL_DIRECTORIES) allLabel else selected,
-                style = MaterialTheme.typography.bodyLarge,
-                color = tokens.fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = HapiIcons.ChevronDown,
-                contentDescription = null,
-                tint = tokens.fg,
-                modifier = Modifier.padding(end = 12.dp).size(16.dp).alpha(if (enabled) 1f else 0.5f),
-            )
-        }
-        HapiDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-            (listOf(LocalImportLogic.ALL_DIRECTORIES) + options).forEach { option ->
-                HapiMenuItem(
-                    text = { Text(if (option == LocalImportLogic.ALL_DIRECTORIES) allLabel else option, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    onClick = {
-                        expanded = false
-                        onSelect(option)
-                    },
-                    checked = option == selected,
-                )
-            }
-        }
-    }
 }
 
 /** One row of the list (web `label.flex.cursor-pointer.items-start.gap-3.px-3.py-2`). */

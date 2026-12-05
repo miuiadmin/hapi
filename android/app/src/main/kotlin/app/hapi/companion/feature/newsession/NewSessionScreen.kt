@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -72,7 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Constraints
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.PageSpinner
-import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserSheet
+import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPage
 import app.hapi.companion.feature.sessions.SessionDirectoryGroups
 import app.hapi.companion.ui.components.AgentFlavorIcon
 import app.hapi.companion.ui.components.HapiButton
@@ -127,7 +128,14 @@ fun NewSessionScreen(
         viewModel.importNotices.collect { notice -> toasts.show(HapiToastWords(title = notice.title, body = notice.body)) }
     }
 
-    NewSessionPage(title = stringResource(R.string.new_session_title), onBack = onBack) {
+    // Under the directory browser page the form is left as it was — and not there to be reached through the page:
+    // Compose drops a node that a higher one covers whole, and its buttons at the end stick out from under the
+    // page's footer.
+    NewSessionPage(
+        title = stringResource(R.string.new_session_title),
+        onBack = onBack,
+        modifier = if (directoryBrowser.open) Modifier.clearAndSetSemantics { } else Modifier,
+    ) {
         NewSessionContent(
             state = state,
             onMachineSelected = viewModel::setMachine,
@@ -161,16 +169,20 @@ fun NewSessionScreen(
             onCancel = onBack,
         )
     }
+    // The web's Browse button goes to its `/browse` page and comes back with the folder; here that page stands over the
+    // form, which stays as it was under it.
     if (directoryBrowser.open) {
-        RemoteDirectoryBrowserSheet(
+        DirectoryBrowserPage(
             state = directoryBrowser,
-            onDismiss = viewModel.directoryBrowser::close,
+            onBack = viewModel.directoryBrowser::close,
+            onMachineSelected = viewModel.directoryBrowser::selectMachine,
+            onRootSelected = viewModel.directoryBrowser::selectRoot,
             onNavigate = viewModel.directoryBrowser::navigate,
             onNavigateEntry = viewModel.directoryBrowser::navigateEntry,
             onNavigateUp = viewModel.directoryBrowser::navigateUp,
             onRefresh = viewModel.directoryBrowser::refresh,
             onIncludeHiddenChange = viewModel.directoryBrowser::setIncludeHidden,
-            onSelect = viewModel::selectBrowsedDirectory,
+            onStart = viewModel::startFromBrowsedDirectory,
         )
     }
     if (codexImport.open) {

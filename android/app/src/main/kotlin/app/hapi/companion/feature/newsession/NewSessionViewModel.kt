@@ -667,6 +667,8 @@ class NewSessionViewModel(
             // keep a still-online selection; otherwise last-used, else first.
             launch {
                 machineStore.machines.collect { machines ->
+                    // The directory browser page shows every machine it is given while it is open (the web's `useMachines`).
+                    directoryBrowser.setMachines(machines)
                     if (machines.isEmpty()) return@collect
                     val current = form.value.machineId
                     if (current != null && machines.any { it.id == current }) {
@@ -795,17 +797,27 @@ class NewSessionViewModel(
 
     fun pickRecentPath(path: String) = pickPath(path)
 
+    /**
+     * The form's Browse button: the web goes to its `/browse` page with the form's machine as the one to start on. The
+     * page lists that machine's first workspace root — or says browsing is off for it when it reports none.
+     */
     fun openDirectoryBrowser() {
-        val machine = machineStore.machines.value.firstOrNull { it.id == form.value.machineId } ?: return
-        directoryBrowser.open(
-            machineId = machine.id,
-            roots = RemoteDirectoryPath.browseRoots(machine),
-            initialPath = form.value.trimmedDirectory,
-        )
+        directoryBrowser.open(machineStore.machines.value, initialMachineId = form.value.machineId)
     }
 
-    fun selectBrowsedDirectory(path: String) {
-        if (path.isNotBlank()) pickPath(path)
+    /**
+     * The page's button (web `browse.startSession`): back to the form with the folder that is open, on the machine it is
+     * on — the machine is switched first, as a machine's own default folder would otherwise replace the one chosen.
+     */
+    fun startFromBrowsedDirectory() {
+        val browsed = directoryBrowser.state.value
+        val path = browsed.path
+        if (path.isBlank()) return
+        val machineId = browsed.machineId
+        if (machineId != null && machineId != form.value.machineId && machineStore.machines.value.any { it.id == machineId }) {
+            setMachine(machineId)
+        }
+        pickPath(path)
         directoryBrowser.close()
     }
 

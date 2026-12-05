@@ -83,12 +83,7 @@
     <string name="new_session_directory">ディレクトリ</string>
     <string name="new_session_directory_placeholder">/path/to/project</string>
     <string name="new_session_browse">参照</string>
-    <string name="directory_browser_choose_directory">ディレクトリを選択</string>
-    <string name="directory_browser_up">親ディレクトリへ移動</string>
     <string name="directory_browser_refresh">更新</string>
-    <string name="directory_browser_show_hidden">隠しファイルを表示</string>
-    <string name="directory_browser_empty">サブディレクトリがありません</string>
-    <string name="directory_browser_select_current">現在のディレクトリを選択</string>
     <string name="new_session_recent_paths">最近のパス:</string>
     <string name="new_session_type">セッションの種類</string>
     <string name="new_session_type_simple">シンプル</string>
@@ -1157,4 +1152,15 @@
     <string name="dsh_import_error_active">より新しいネイティブ履歴をインポートする前に、アクティブな Hapi DSH セッションを停止してください。</string>
     <string name="dsh_import_error_too_large">この DSH セッションは大きすぎて一度にインポートできません（%1$s）。</string>
     <string name="dsh_import_error_unreadable">DSH セッションのログを読み取れませんでした（%1$s）。</string>
+
+    <!-- The directory browser page (batch 48; web `browse.*`). -->
+    <string name="browse_title">参照</string>
+    <string name="browse_go_up">上へ移動</string>
+    <string name="browse_empty">サブディレクトリが見つかりません</string>
+    <string name="browse_show_hidden">隠しファイルを表示</string>
+    <string name="browse_start_session">セッションを開始</string>
+    <string name="browse_no_root_title">ワークスペースの参照はオフです</string>
+    <string name="browse_no_root_hint">参照はオプトインです。1 つ以上のワークスペースルートを指定して runner を再起動すると、ファイルツリーのナビゲーションと、範囲を限定したセッションの起動が有効になります。</string>
+    <string name="browse_no_root_footer">「新規セッション」ページからセッションを作成することもできます。</string>
+    <string name="browse_no_machines_connected">CLI が接続されていません。マシンで `hapi runner start --workspace-root /path/a --workspace-root /path/b` を実行して開始してください。</string>
 </resources>
