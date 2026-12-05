@@ -25,6 +25,15 @@ import {
 } from '@/agentModelConfig/dshEnv'
 import { buildDshPromptContent } from './utils/dshPromptContent'
 import { DshReloadGate } from './utils/dshReloadGate'
+import {
+    classifyDshTurnFailure,
+    delayUnlessAborted,
+    DSH_DEFAULT_TURN_RETRIES,
+    describeDshTurnFailure,
+    DSH_TURN_RETRY_MAX_ATTEMPT_MS,
+    resolveDshTurnRetries,
+    turnRetryDelayMs
+} from './utils/dshTurnFailure'
 import type { DshSession } from './session'
 
 /**
@@ -114,6 +123,16 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
      * backend was started with (diagnostics only). */
     private pendingCatalogRevision: number | null = null
     private launchedCatalogRevision: number | null = null
+    /** How many times a turn that failed before issuing any tool call is sent
+     * again when the failure reads as transient (see utils/dshTurnFailure). */
+    private readonly turnRetries: number
+    private readonly waitBeforeTurnRetry: (ms: number, signal: AbortSignal) => Promise<void>
+    /** Clock for how long a prompt attempt ran (tests pass their own). */
+    private readonly now: () => number
+    /** A tool call went out during the prompt attempt in flight. A failed
+     * attempt that issued one did something in the world, so it is never sent
+     * again — only the model's own request is, and that is dsh's retry. */
+    private attemptIssuedToolCall = false
 
     constructor(
         private readonly session: DshSession,
@@ -128,6 +147,14 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             catalogOverlayPath?: string
             /** Catalog revision of that overlay. */
             catalogRevision?: number
+            /** Times a transiently failed turn is sent again (default
+             * DSH_DEFAULT_TURN_RETRIES, or HAPI_DSH_TURN_RETRIES; 0 = never). */
+            turnRetries?: number
+            /** The wait before each re-send (default: a timer that a stop cuts
+             * short through the signal). */
+            waitBeforeTurnRetry?: (ms: number, signal: AbortSignal) => Promise<void>
+            /** Clock for how long an attempt ran (default: Date.now). */
+            now?: () => number
             onModelRollback?: (model: string | null) => void
             onConfigDiscovered?: (model: string | null) => void
             /** A reasoning-effort switch failed (or the model exposes no
@@ -149,6 +176,9 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.catalogOverlayPath = opts.catalogOverlayPath ?? null
         this.pendingCatalogRevision = opts.catalogRevision ?? null
         if (opts.catalogOverlayPath !== undefined) this.catalogLaunchSeq = 1
+        this.turnRetries = opts.turnRetries ?? resolveDshTurnRetries(process.env.HAPI_DSH_TURN_RETRIES, DSH_DEFAULT_TURN_RETRIES)
+        this.waitBeforeTurnRetry = opts.waitBeforeTurnRetry ?? delayUnlessAborted
+        this.now = opts.now ?? Date.now
     }
 
     /**
@@ -769,70 +799,120 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
 
             this.messageBuffer.addMessage(batch.message, 'user')
             let failureMessage: string | null = null
-            try {
-                await backend.prompt(acpSessionId, prompt, (message) => this.handleAgentMessage(message))
-            } catch (error) {
-                const message = error instanceof Error ? error.message : String(error)
-                logger.warn('[dsh-acp] prompt failed', { message })
-                // isAcpIndeterminateError is the transport's own typed marker
-                // for failures whose request never reached a JSON-RPC outcome
-                // (child exited, transport closed, stdin write failed). For
-                // session/prompt — which carries an infinite timeout — that
-                // marker means exactly one thing: the dsh child process died
-                // and the closed transport would fail every later request the
-                // same way. Regular JSON-RPC rejections (unknown session,
-                // etc.) do not carry it and keep the surface-and-continue
-                // behavior.
-                if (isAcpIndeterminateError(error) && !this.shouldExit) {
-                    // Rebuild the backend, resume the pinned dshSessionId on a
-                    // fresh child, re-apply the live model, and retry THIS
-                    // batch exactly once; a failure here surfaces and falls
-                    // through — the loop stays alive and the next message
-                    // attempts a fresh respawn.
-                    let revived = false
-                    try {
-                        await this.respawnBackend()
-                        revived = true
-                    } catch (respawnError) {
-                        const reconnectMessage = respawnError instanceof Error ? respawnError.message : String(respawnError)
-                        logger.warn('[dsh-acp] reconnect failed', { message: reconnectMessage })
-                        failureMessage = `DSH reconnect failed: ${reconnectMessage}`
+            // The same turn may go out more than once. dsh retries the failures
+            // its own policy names inside the turn; the rest end the turn at
+            // once — a stream that dies mid-answer, a stop reason the adapter
+            // does not know, an upstream having a bad minute — and on a flaky
+            // gateway every re-send by hand fails the same way. So a transient
+            // failure is sent again here, a bounded number of times, as long as
+            // the failed attempt issued no tool call: nothing happened that a
+            // second run would repeat (utils/dshTurnFailure).
+            let turnRetriesUsed = 0
+            for (;;) {
+                this.attemptIssuedToolCall = false
+                // The controller this iteration started with, captured before its
+                // first await. A stop anywhere since aborted it for good — also one
+                // that landed while the failed attempt was still draining inside
+                // prompt() (a third of a second), by which time handleAbort has
+                // already swapped in a controller nothing will ever abort.
+                const stopped = () => signal.aborted || generationAtDequeue !== this.abortGeneration || this.shouldExit
+                const attemptStartedAt = this.now()
+                try {
+                    const sent = await backend.prompt(acpSessionId, prompt, (message) => this.handleAgentMessage(message), {
+                        // Asked again right before the request is written, after
+                        // prompt()'s own pre-send drain.
+                        shouldSend: () => !stopped()
+                    })
+                    if (sent === false) {
+                        // Stopped between the decision to send and the send itself:
+                        // the user already saw 'Session aborted'.
+                        this.messageBuffer.addMessage('Stopped before the DSH turn was sent; dropping the queued message', 'status')
+                        break
                     }
-                    if (revived) {
-                        if (generationAtDequeue !== this.abortGeneration) {
-                            // A user stop landed while the replacement backend
-                            // was being established: the user already saw
-                            // 'Session aborted' and the queue was reset, so
-                            // the retried batch must not run.
-                            this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; dropping the queued message', 'status')
+                } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error)
+                    logger.warn('[dsh-acp] prompt failed', { message })
+                    // isAcpIndeterminateError is the transport's own typed marker
+                    // for failures whose request never reached a JSON-RPC outcome
+                    // (child exited, transport closed, stdin write failed). For
+                    // session/prompt — which carries an infinite timeout — that
+                    // marker means exactly one thing: the dsh child process died
+                    // and the closed transport would fail every later request the
+                    // same way. Regular JSON-RPC rejections (unknown session,
+                    // etc.) do not carry it and keep the surface-and-continue
+                    // behavior.
+                    if (isAcpIndeterminateError(error) && !this.shouldExit) {
+                        // Rebuild the backend, resume the pinned dshSessionId on a
+                        // fresh child, re-apply the live model, and retry THIS
+                        // batch exactly once; a failure here surfaces and falls
+                        // through — the loop stays alive and the next message
+                        // attempts a fresh respawn.
+                        let revived = false
+                        try {
+                            await this.respawnBackend()
+                            revived = true
+                        } catch (respawnError) {
+                            const reconnectMessage = respawnError instanceof Error ? respawnError.message : String(respawnError)
+                            logger.warn('[dsh-acp] reconnect failed', { message: reconnectMessage })
+                            failureMessage = `DSH reconnect failed: ${reconnectMessage}`
+                        }
+                        if (revived) {
+                            if (generationAtDequeue !== this.abortGeneration) {
+                                // A user stop landed while the replacement backend
+                                // was being established: the user already saw
+                                // 'Session aborted' and the queue was reset, so
+                                // the retried batch must not run.
+                                this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; dropping the queued message', 'status')
+                            } else {
+                                try {
+                                    await this.backend!.prompt(this.acpSessionId!, prompt, (message) => this.handleAgentMessage(message))
+                                } catch (retryError) {
+                                    const retryMessage = retryError instanceof Error ? retryError.message : String(retryError)
+                                    logger.warn('[dsh-acp] prompt failed after reconnect', { message: retryMessage })
+                                    failureMessage = `DSH prompt failed after reconnect: ${retryMessage}`
+                                }
+                            }
+                        }
+                    } else if (this.cancelSinceEstablishment && isSessionGoneRejection(message)) {
+                        // Implicit session-end detection. The official dsh server
+                        // keeps the session alive across session/cancel, but
+                        // custom wrappers (HAPI_DSH_ACP_COMMAND) may CLOSE the
+                        // session on the notification without exiting — and in
+                        // standard cancel mode there is no event for that (the
+                        // close-path listener below never fires), so every later
+                        // prompt would fail forever on the dead session. The
+                        // terminal unknown/expired-session rejection IS the
+                        // observable signal: mark the session ended so the next
+                        // loop iteration re-enters the resume branch (resume the
+                        // stored id, or start fresh when it no longer resumes).
+                        this.acpSessionEnded = true
+                        this.messageBuffer.addMessage('DSH session ended by the earlier cancel; it will be restarted for the next message', 'status')
+                        failureMessage = `DSH prompt failed (session closed by the earlier cancel; restarting it for the next message): ${message}`
+                    } else {
+                        // A stop that landed while the failure was still on its way
+                        // here leaves the turn as it was: failed, reported, not
+                        // repeated.
+                        const delayMs = stopped() ? null : this.turnRetryDelay(message, turnRetriesUsed, this.now() - attemptStartedAt)
+                        if (delayMs === null) {
+                            failureMessage = `DSH prompt failed: ${message}`
                         } else {
-                            try {
-                                await this.backend!.prompt(this.acpSessionId!, prompt, (message) => this.handleAgentMessage(message))
-                            } catch (retryError) {
-                                const retryMessage = retryError instanceof Error ? retryError.message : String(retryError)
-                                logger.warn('[dsh-acp] prompt failed after reconnect', { message: retryMessage })
-                                failureMessage = `DSH prompt failed after reconnect: ${retryMessage}`
+                            turnRetriesUsed += 1
+                            const notice = `DSH turn failed (${describeDshTurnFailure(message)}); sending it again (${turnRetriesUsed}/${this.turnRetries})…`
+                            this.session.sendSessionEvent({ type: 'message', message: notice })
+                            this.messageBuffer.addMessage(notice, 'status')
+                            // The iteration's controller again: a stop that lands
+                            // in the wait aborts it and ends the wait early.
+                            await this.waitBeforeTurnRetry(delayMs, signal)
+                            // Stopped meanwhile: the user already saw 'Session
+                            // aborted', and a turn stopped before it was re-sent
+                            // must not run.
+                            if (!signal.aborted && !stopped()) {
+                                continue
                             }
                         }
                     }
-                } else if (this.cancelSinceEstablishment && isSessionGoneRejection(message)) {
-                    // Implicit session-end detection. The official dsh server
-                    // keeps the session alive across session/cancel, but
-                    // custom wrappers (HAPI_DSH_ACP_COMMAND) may CLOSE the
-                    // session on the notification without exiting — and in
-                    // standard cancel mode there is no event for that (the
-                    // close-path listener below never fires), so every later
-                    // prompt would fail forever on the dead session. The
-                    // terminal unknown/expired-session rejection IS the
-                    // observable signal: mark the session ended so the next
-                    // loop iteration re-enters the resume branch (resume the
-                    // stored id, or start fresh when it no longer resumes).
-                    this.acpSessionEnded = true
-                    this.messageBuffer.addMessage('DSH session ended by the earlier cancel; it will be restarted for the next message', 'status')
-                    failureMessage = `DSH prompt failed (session closed by the earlier cancel; restarting it for the next message): ${message}`
-                } else {
-                    failureMessage = `DSH prompt failed: ${message}`
                 }
+                break
             }
             if (failureMessage !== null) {
                 this.session.sendSessionEvent({ type: 'message', message: failureMessage })
@@ -1183,6 +1263,21 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         }
     }
 
+    /** How long to wait before sending the failed turn again, or null when it
+     * is not sent again: the budget is spent, the launcher is exiting, the
+     * attempt already issued a tool call, it already ran for minutes (a hung
+     * request dsh retried its full budget — not something to sit through twice
+     * more), or the failure does not read as transient (utils/dshTurnFailure).
+     * A stop is not checked here — the caller does, and a stop that lands in
+     * the wait cuts it short (see runMainLoop). */
+    private turnRetryDelay(failureText: string, retriesUsed: number, attemptMs: number): number | null {
+        if (retriesUsed >= this.turnRetries || this.shouldExit) return null
+        if (this.attemptIssuedToolCall) return null
+        if (attemptMs > DSH_TURN_RETRY_MAX_ATTEMPT_MS) return null
+        if (classifyDshTurnFailure(failureText).kind !== 'transient') return null
+        return turnRetryDelayMs(retriesUsed + 1)
+    }
+
     private handleAgentMessage(message: AgentMessage): void {
         const converted = convertAgentMessage(message)
         if (converted) this.session.sendAgentMessage(converted)
@@ -1222,10 +1317,15 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     this.messageBuffer.addMessage('Turn complete', 'status')
                 }
                 break
-            case 'usage':
-            case 'reasoning':
             case 'tool_call':
             case 'tool_result':
+                // Something went out into the world during this attempt: should
+                // it fail from here on, the turn is not sent again (see
+                // turnRetryDelay).
+                this.attemptIssuedToolCall = true
+                break
+            case 'usage':
+            case 'reasoning':
             case 'plan':
             case 'round_summary':
                 break
