@@ -79,13 +79,16 @@ internal fun taskFailureText(failure: TaskFailure?, fallback: Int): String? = wh
 
 /**
  * What the clock panel's task forms need from the chat (web `SessionTaskPickerBridge`):
- * the composer's text, the session's permission mode, and a way to make a task.
+ * the composer's text, the session's permission mode, a way to make a task, and — where the hub
+ * has the route — the runs of the session's tasks for the panel's History.
  */
 internal class TaskPickerBridge(
     val composerText: () -> String,
     val permissionMode: () -> String?,
     val modeLabel: () -> String?,
     val make: TaskMaker,
+    /** The runs of the session's tasks, for the panel's History; null where the hub has no such route. */
+    val history: TaskHistorySource? = null,
 )
 
 /**

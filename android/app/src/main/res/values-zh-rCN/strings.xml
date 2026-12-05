@@ -1619,4 +1619,24 @@
     <string name="tasks_hint_permission_mode">按会话当前的权限模式（%1\$s）运行，不会先征求确认。</string>
     <string name="tasks_hub_too_old">这个 hub 没有任务接口，请升级后再使用循环和队列任务。</string>
     <string name="tasks_gap_label">间隔</string>
+
+    <!-- The clock panel's History: the runs of the session's tasks (batch 52; web `tasks.history*`, `tasks.run.*`, `loading`). -->
+    <string name="tasks_history">历史</string>
+    <string name="tasks_history_empty">还没有执行记录。</string>
+    <string name="tasks_history_failed">历史加载失败。</string>
+    <string name="app_loading">加载中…</string>
+    <string name="tasks_run_numbered">%1\$s 第 %2\$d 条</string>
+    <string name="tasks_run_sent_waiting">已发送，等待处理</string>
+    <string name="tasks_run_taken_at">代理已接走 · %1\$s</string>
+    <string name="tasks_run_skipped">已跳过：上一条消息仍在等待</string>
+    <string name="tasks_run_outcome_failed">失败</string>
+    <string name="tasks_run_failed_with">失败：%1\$s</string>
+    <string name="tasks_run_cancelled">已取消</string>
+    <string name="tasks_run_failed_reason_machine_offline">机器离线</string>
+    <string name="tasks_run_failed_reason_session_unavailable">会话无法恢复</string>
+    <string name="tasks_run_failed_reason_session_archived">会话已归档</string>
+    <string name="tasks_run_failed_reason_prompt_indeterminate">无法确定代理是否已接走这条消息</string>
+    <string name="tasks_run_failed_reason_prompt_not_taken">代理未接走这条消息</string>
+    <string name="tasks_run_failed_reason_send_failed">发送失败</string>
+    <string name="tasks_cancel_unconfirmed">取消尚未确认</string>
 </resources>

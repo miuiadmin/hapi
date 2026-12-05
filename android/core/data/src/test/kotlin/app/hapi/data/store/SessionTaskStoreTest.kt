@@ -77,7 +77,12 @@ private class FakeHub(initial: List<SessionTask> = emptyList()) : SessionTasksAp
         return onCreate(request)
     }
 
-    override suspend fun listSessionTaskRuns(sessionId: String, limit: Int?) = app.hapi.protocol.wire.SessionTaskRunListResponse()
+    var onRuns: suspend (String, Int?) -> app.hapi.protocol.wire.SessionTaskRunListResponse = { _, _ -> app.hapi.protocol.wire.SessionTaskRunListResponse() }
+
+    override suspend fun listSessionTaskRuns(sessionId: String, limit: Int?): app.hapi.protocol.wire.SessionTaskRunListResponse {
+        calls += "runs:$limit"
+        return onRuns(sessionId, limit)
+    }
 
     suspend fun updateLikeTheHub(id: String, request: UpdateSessionTaskRequest): SessionTaskResponse {
         val paused = request.paused == true
@@ -232,6 +237,66 @@ class SessionTaskStoreTest {
         store.remove("s1")
         assertFalse(store.current("s1").loaded)
         assertEquals(0, store.state("s1").value.tasks.size)
+    }
+
+    // ----------------------------------------------------------------- the history --
+
+    private fun aRun(id: String, outcome: String) = app.hapi.protocol.wire.SessionTaskRun(id = id, sessionId = "s1", taskId = "t1", outcome = outcome)
+
+    @Test
+    fun `the history is the hub's runs, and an answer younger than a quarter of a minute is given again without asking`() = runTest {
+        val newest = aRun("b", "sent")
+        val older = aRun("a", "failed")
+        val hub = FakeHub().apply { onRuns = { _, _ -> app.hapi.protocol.wire.SessionTaskRunListResponse(listOf(newest, older)) } }
+        var clock = 1_000L
+        val store = SessionTaskStore(hub, eagerScope(), now = { clock })
+        assertEquals(TaskHistory.Runs(listOf(newest, older)), store.history("s1"))
+        assertEquals(listOf("runs:50"), hub.calls)
+        clock += 14_999
+        assertEquals(TaskHistory.Runs(listOf(newest, older)), store.history("s1"))
+        assertEquals(1, hub.calls.size)
+        clock += 1
+        store.history("s1")
+        assertEquals(2, hub.calls.size)
+    }
+
+    @Test
+    fun `a hub that fails the history is asked twice more, a second and then two seconds later, before it is said`() = runTest {
+        val hub = FakeHub().apply { onRuns = { _, _ -> throw ApiError(status = 500, body = """{"error":"EIO"}""") } }
+        val store = SessionTaskStore(hub, eagerScope())
+        val answer = store.history("s1")
+        assertTrue(answer is TaskHistory.Failed)
+        assertEquals(listOf("runs:50", "runs:50", "runs:50"), hub.calls)
+        assertEquals(3_000, testScheduler.currentTime)
+        // Nothing is kept of a failure: the next time it is opened, the hub is asked again — three times too.
+        assertTrue(store.history("s1") is TaskHistory.Failed)
+        assertEquals(List(2) { List(3) { "runs:50" } }.flatten(), hub.calls)
+        assertEquals(6_000, testScheduler.currentTime)
+    }
+
+    @Test
+    fun `a hub without the history route is remembered for the session and no run is asked for again`() = runTest {
+        val hub = FakeHub().apply { onRuns = { _, _ -> throw ApiError(status = 404, body = """{"error":"Not found"}""") } }
+        val store = SessionTaskStore(hub, eagerScope())
+        assertEquals(TaskHistory.Unsupported, store.history("s1"))
+        assertEquals(setOf("s1"), store.historyUnsupported.value)
+        assertEquals(listOf("runs:50"), hub.calls)
+        assertFalse("s2" in store.historyUnsupported.value)
+        // Another session asks too: the hub is asked for it before it is known.
+        store.history("s2")
+        assertEquals(setOf("s1", "s2"), store.historyUnsupported.value)
+    }
+
+    @Test
+    fun `a session taken away takes its kept runs with it`() = runTest {
+        val hub = FakeHub().apply { onRuns = { _, _ -> app.hapi.protocol.wire.SessionTaskRunListResponse(listOf(aRun("a", "sent"))) } }
+        val store = SessionTaskStore(hub, eagerScope())
+        store.history("s1")
+        store.history("s1")
+        assertEquals(1, hub.calls.size)
+        store.remove("s1")
+        store.history("s1")
+        assertEquals(2, hub.calls.size)
     }
 
     // ---------------------------------------------------------------- changes --

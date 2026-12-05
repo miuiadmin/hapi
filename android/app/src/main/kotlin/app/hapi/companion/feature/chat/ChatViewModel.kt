@@ -183,6 +183,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import app.hapi.protocol.wire.CreateSessionTaskRequest
 import app.hapi.protocol.wire.UpdateSessionTaskRequest
+import app.hapi.companion.feature.chat.tasks.TaskHistorySource
 
 /** Chat top-bar model: title cascade + status + meta line. */
 data class ChatHeaderUi(
@@ -1462,6 +1463,12 @@ class ChatViewModel(
      * can ask for. Null where this chat has no task store.
      */
     val sessionTaskList: StateFlow<SessionTasksState?> = sessionTasks?.state(sessionId) ?: MutableStateFlow(null)
+
+    /** The sessions whose hub has no history route: the clock panel's History stays hidden there. */
+    val taskHistoryBlind: StateFlow<Set<String>> = sessionTasks?.historyUnsupported ?: MutableStateFlow(emptySet())
+
+    /** Where the clock panel's History reads this session's runs; null where this chat has no task store. */
+    fun taskHistorySource(): TaskHistorySource? = sessionTasks?.let { store -> TaskHistorySource { store.history(sessionId) } }
 
     // The session's tasks (web `SessionTaskRow`): a change is asked of the store, which shows it
     // at once and puts it back if the hub refuses it; what came of it is said as the web's toasts.

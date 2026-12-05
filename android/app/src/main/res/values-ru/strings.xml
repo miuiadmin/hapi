@@ -1610,4 +1610,24 @@
     <string name="tasks_hint_permission_mode">Выполняется с режимом разрешений этой сессии (%1\$s), не спрашивая подтверждения.</string>
     <string name="tasks_hub_too_old">В этом hub нет API задач; обновите его, чтобы пользоваться повторами и очередями.</string>
     <string name="tasks_gap_label">Интервал</string>
+
+    <!-- The clock panel's History: the runs of the session's tasks (batch 52; web `tasks.history*`, `tasks.run.*`, `loading`). -->
+    <string name="tasks_history">История</string>
+    <string name="tasks_history_empty">Запусков пока не было.</string>
+    <string name="tasks_history_failed">Не удалось загрузить историю.</string>
+    <string name="app_loading">Загрузка…</string>
+    <string name="tasks_run_numbered">%1\$s №%2\$d</string>
+    <string name="tasks_run_sent_waiting">Отправлено, ждёт агента</string>
+    <string name="tasks_run_taken_at">Принято агентом · %1\$s</string>
+    <string name="tasks_run_skipped">Пропущено: предыдущее сообщение ещё ждёт</string>
+    <string name="tasks_run_outcome_failed">Не удалось</string>
+    <string name="tasks_run_failed_with">Не удалось: %1\$s</string>
+    <string name="tasks_run_cancelled">Отменено</string>
+    <string name="tasks_run_failed_reason_machine_offline">машина была офлайн</string>
+    <string name="tasks_run_failed_reason_session_unavailable">сессия не была возобновлена</string>
+    <string name="tasks_run_failed_reason_session_archived">сессия была в архиве</string>
+    <string name="tasks_run_failed_reason_prompt_indeterminate">неизвестно, принял ли сообщение агент</string>
+    <string name="tasks_run_failed_reason_prompt_not_taken">агент не принял сообщение</string>
+    <string name="tasks_run_failed_reason_send_failed">сообщение не было отправлено</string>
+    <string name="tasks_cancel_unconfirmed">Отмена ещё не подтверждена</string>
 </resources>

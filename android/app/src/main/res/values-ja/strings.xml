@@ -1270,4 +1270,24 @@
     <string name="tasks_hint_permission_mode">このセッションの権限モード（%1\$s）で実行され、確認を求めずに進みます。</string>
     <string name="tasks_hub_too_old">この hub にはタスクの API がありません。更新してから繰り返し・キューのタスクを使ってください。</string>
     <string name="tasks_gap_label">間隔</string>
+
+    <!-- The clock panel's History: the runs of the session's tasks (batch 52; web `tasks.history*`, `tasks.run.*`, `loading`). -->
+    <string name="tasks_history">履歴</string>
+    <string name="tasks_history_empty">実行履歴はまだありません。</string>
+    <string name="tasks_history_failed">履歴を読み込めませんでした。</string>
+    <string name="app_loading">読み込み中…</string>
+    <string name="tasks_run_numbered">%1\$s #%2\$d</string>
+    <string name="tasks_run_sent_waiting">送信済み、エージェントの処理待ち</string>
+    <string name="tasks_run_taken_at">エージェントが取り込み済み · %1\$s</string>
+    <string name="tasks_run_skipped">スキップ: 前のメッセージがまだ待機中</string>
+    <string name="tasks_run_outcome_failed">失敗</string>
+    <string name="tasks_run_failed_with">失敗: %1\$s</string>
+    <string name="tasks_run_cancelled">キャンセル済み</string>
+    <string name="tasks_run_failed_reason_machine_offline">マシンがオフラインでした</string>
+    <string name="tasks_run_failed_reason_session_unavailable">セッションを再開できませんでした</string>
+    <string name="tasks_run_failed_reason_session_archived">セッションがアーカイブされていました</string>
+    <string name="tasks_run_failed_reason_prompt_indeterminate">エージェントが取り込んだか不明でした</string>
+    <string name="tasks_run_failed_reason_prompt_not_taken">エージェントが取り込みませんでした</string>
+    <string name="tasks_run_failed_reason_send_failed">送信に失敗しました</string>
+    <string name="tasks_cancel_unconfirmed">キャンセル未確認</string>
 </resources>

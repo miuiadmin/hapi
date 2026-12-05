@@ -11,9 +11,12 @@ import app.hapi.protocol.wire.UpdateSessionTaskRequest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 /**
@@ -109,6 +112,7 @@ class SessionTaskStore(
     /** The session is gone: nothing of it is kept. */
     fun remove(sessionId: String) {
         states.remove(sessionId)
+        historyFresh.remove(sessionId)
     }
 
     private suspend fun read(sessionId: String) {
@@ -174,6 +178,41 @@ class SessionTaskStore(
         Result.failure<T>(e)
     }
 
+    /** The sessions whose hub answered the history route with 404: there the clock panel's History stays hidden. */
+    private val _historyUnsupported = MutableStateFlow<Set<String>>(emptySet())
+    val historyUnsupported: StateFlow<Set<String>> = _historyUnsupported
+
+    /** Each session's last runs and when they came; an answer younger than [HISTORY_FRESH_MS] is given again without asking. */
+    private val historyFresh = ConcurrentHashMap<String, Pair<Long, List<SessionTaskRun>>>()
+
+    /**
+     * The newest runs of a session's tasks, for the clock panel's History (web
+     * `useSessionTaskHistory`): the last [limit] of them. A hub that fails is asked
+     * twice more, a second and then two seconds later, before its failure is said; one
+     * that answers 404 has no history route, which is remembered for the session and
+     * told as [TaskHistory.Unsupported].
+     */
+    suspend fun history(sessionId: String, limit: Int = 50): TaskHistory {
+        historyFresh[sessionId]?.let { (at, runs) -> if (now() - at < HISTORY_FRESH_MS) return TaskHistory.Runs(runs) }
+        var failure: Throwable? = null
+        repeat(HISTORY_ASKS) { attempt ->
+            // Off the caller's thread: the panel asks from the composition's, and a main thread may not read a body of this size.
+            val result = withContext(Dispatchers.IO) { runs(sessionId, limit) }
+            result.getOrNull()?.let { runs ->
+                historyFresh[sessionId] = now() to runs
+                return TaskHistory.Runs(runs)
+            }
+            val cause = checkNotNull(result.exceptionOrNull())
+            if (isGone(cause)) {
+                _historyUnsupported.value = _historyUnsupported.value + sessionId
+                return TaskHistory.Unsupported
+            }
+            failure = cause
+            if (attempt < HISTORY_ASKS - 1) delay(HISTORY_RETRY_MS[attempt])
+        }
+        return TaskHistory.Failed(checkNotNull(failure))
+    }
+
     /** Sends the task's next prompt now; the row is active and due at once until the hub answers. */
     suspend fun runNow(sessionId: String, taskId: String): Result<SessionTask> = change(
         sessionId, taskId,
@@ -224,6 +263,12 @@ class SessionTaskStore(
 
     private fun isGone(e: Throwable?): Boolean = (e as? ApiError)?.status == 404
 }
+
+/** The history is asked at most this many times before a failure is said (web `shouldRetrySessionTasksQuery`). */
+private const val HISTORY_ASKS = 3
+private val HISTORY_RETRY_MS = longArrayOf(1_000L, 2_000L)
+/** An answer this young is given again without asking (web `staleTime`). */
+private const val HISTORY_FRESH_MS = 15_000L
 
 /**
  * Applies a change to the task as the hub will (web `applySessionTaskEdit`),

@@ -213,6 +213,7 @@ internal fun ChatScreen(
     val queuedRows = waiting.inPanel
     val taskList by viewModel.sessionTaskList.collectAsState()
     val taskConfig by viewModel.config.collectAsState()
+    val taskHistoryBlind by viewModel.taskHistoryBlind.collectAsState()
     // The notice of a stop, over the top of everything (web `ToastContainer`):
     // what it says is made here, from where the stop stands.
     val stopFacts by viewModel.stopNotice.collectAsState()
@@ -678,6 +679,7 @@ internal fun ChatScreen(
                                 permissionMode = { taskConfig.permissionMode },
                                 modeLabel = { taskConfig.permissionModes.firstOrNull { it.wireId == taskConfig.permissionMode }?.label },
                                 make = TaskMaker { request, text, onDone -> viewModel.createTask(request, text, onDone) },
+                                history = if (viewModel.sessionId in taskHistoryBlind) null else viewModel.taskHistorySource(),
                             ),
                             dictation = if (dictationAvailable) dictationState else null,
                             onDictationToggle = onDictationToggle,

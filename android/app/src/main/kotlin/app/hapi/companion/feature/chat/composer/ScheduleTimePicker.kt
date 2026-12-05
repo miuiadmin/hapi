@@ -44,6 +44,8 @@ import app.hapi.companion.feature.chat.tasks.EMPTY_REPEAT_DRAFT
 import app.hapi.companion.feature.chat.tasks.QueueTaskForm
 import app.hapi.companion.feature.chat.tasks.RepeatTaskForm
 import app.hapi.companion.feature.chat.tasks.TaskDraftsHolder
+import app.hapi.companion.feature.chat.TaskTextButton
+import app.hapi.companion.feature.chat.tasks.TaskHistoryView
 import app.hapi.companion.feature.chat.tasks.TaskFieldBox
 import app.hapi.companion.feature.chat.tasks.TaskPickerBridge
 import app.hapi.companion.feature.chat.tasks.TaskPrimaryButton
@@ -100,7 +102,7 @@ private val PickerBlue = Color(0xFF3B82F6)
  *   uploads on send.
  * - The web's `min`/`max` input attributes are browser affordances; the real
  *   gate is [ScheduleSend.validateSpecificDatetime], as on the web.
- * - Not yet: the header's History (the runs of the session's tasks).
+ * - The header's History (the runs of the session's tasks) is `TaskHistoryView`.
  */
 @Composable
 internal fun ScheduleTimePicker(
@@ -117,6 +119,8 @@ internal fun ScheduleTimePicker(
     onClose: () -> Unit = {},
 ) {
     var picked by rememberSaveable { mutableStateOf(ScheduleMode.Send) }
+    // The runs replace the forms while open; closing the panel forgets it (web `historyOpen`).
+    var historyOpen by remember { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(SchedulePickerTab.Relative) }
     var dateText by rememberSaveable { mutableStateOf("") }
     var timeText by rememberSaveable { mutableStateOf("") }
@@ -148,8 +152,12 @@ internal fun ScheduleTimePicker(
         // Header: the mode's name (and, on the web, History where the hub has it).
         Row(Modifier.padding(start = 12.dp, top = 12.dp, end = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(title, style = taskLineStyle.copy(fontWeight = FontWeight.SemiBold), color = tokens.hint, modifier = Modifier.weight(1f))
+            // The header's History (web `ScheduleTaskHistoryToggle`): where the hub has the route, until it says it has not.
+            tasks?.history?.let { history ->
+                TaskTextButton(stringResource(R.string.tasks_history), Color.Transparent, tokens.hint, onClick = { historyOpen = !historyOpen }, tag = "schedule-history")
+            }
         }
-        if (tasks != null) {
+        if (tasks != null && !historyOpen) {
             // Mode switch: scheduled send, or a task the hub keeps running.
             Row(Modifier.padding(start = 12.dp, end = 12.dp).padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TaskSegment(stringResource(R.string.tasks_mode_send), mode == ScheduleMode.Send, { picked = ScheduleMode.Send }, Modifier.weight(1f), tag = "schedule-mode-send")
@@ -157,7 +165,9 @@ internal fun ScheduleTimePicker(
                 TaskSegment(stringResource(R.string.tasks_mode_queue), mode == ScheduleMode.Queue, { picked = ScheduleMode.Queue }, Modifier.weight(1f), tag = "schedule-mode-queue")
             }
         }
-        when (mode) {
+        // The runs in place of the forms while History is open, fetched while shown, and shown alone (web `ScheduleTaskHistoryView`).
+        when (if (historyOpen && tasks?.history != null) null else mode) {
+            null -> tasks?.history?.let { history -> TaskHistoryView(history, onUnsupported = { historyOpen = false }) }
             ScheduleMode.Send -> {
                 Row(Modifier.padding(start = 12.dp, end = 12.dp).padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TaskSegment(stringResource(R.string.chat_schedule_relative_tab), tab == SchedulePickerTab.Relative, { tab = SchedulePickerTab.Relative }, Modifier.weight(1f), tag = "schedule-tab-relative")

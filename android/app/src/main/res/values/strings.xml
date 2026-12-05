@@ -1624,4 +1624,24 @@
     <string name="tasks_hint_permission_mode">Runs with this session\'s permission mode (%1\$s), which acts without asking first.</string>
     <string name="tasks_hub_too_old">This hub has no task routes; update it to use repeat and queue tasks.</string>
     <string name="tasks_gap_label">Gap</string>
+
+    <!-- The clock panel's History: the runs of the session's tasks (batch 52; web `tasks.history*`, `tasks.run.*`, `loading`). -->
+    <string name="tasks_history">History</string>
+    <string name="tasks_history_empty">No runs recorded yet.</string>
+    <string name="tasks_history_failed">The history could not be loaded.</string>
+    <string name="app_loading">Loading…</string>
+    <string name="tasks_run_numbered">%1\$s #%2\$d</string>
+    <string name="tasks_run_sent_waiting">Sent, waiting for the agent</string>
+    <string name="tasks_run_taken_at">Taken by the agent · %1\$s</string>
+    <string name="tasks_run_skipped">Skipped: the previous prompt was still waiting</string>
+    <string name="tasks_run_outcome_failed">Failed</string>
+    <string name="tasks_run_failed_with">Failed: %1\$s</string>
+    <string name="tasks_run_cancelled">Cancelled</string>
+    <string name="tasks_run_failed_reason_machine_offline">the machine was offline</string>
+    <string name="tasks_run_failed_reason_session_unavailable">the session could not be resumed</string>
+    <string name="tasks_run_failed_reason_session_archived">the session was archived</string>
+    <string name="tasks_run_failed_reason_prompt_indeterminate">whether the agent took the prompt is unknown</string>
+    <string name="tasks_run_failed_reason_prompt_not_taken">the agent did not take the prompt</string>
+    <string name="tasks_run_failed_reason_send_failed">the send failed</string>
+    <string name="tasks_cancel_unconfirmed">Cancel not confirmed yet</string>
 </resources>
