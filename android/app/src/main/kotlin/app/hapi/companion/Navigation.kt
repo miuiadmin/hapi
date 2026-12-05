@@ -1023,6 +1023,7 @@ private class ChatViewModelHolder(
         drafts = hubGraph.chatDrafts,
         scratchlist = hubGraph.scratchlistStore,
         abortedSends = hubGraph.abortedSends,
+        sessionTasks = hubGraph.sessionTasks,
     )
 
     /**

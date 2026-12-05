@@ -34,6 +34,7 @@ const hubSettingsFixture = {
     disablePeerTools: false,
     peerToolsBotsOnly: false,
     autoBridgeTransientModelErrors: false,
+    agentQuotaAutoRefresh: true,
     peerSpawnDefaults: {
         agent: 'claude' as const,
         permissionMode: 'bypassPermissions' as const,

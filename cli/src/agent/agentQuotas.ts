@@ -716,9 +716,20 @@ export function parseAgyCreditsCommandJson(stdout: string): number | null {
     return null
 }
 
-function runAgyHeadlessCommand(command: string, promptCommand: string, env: NodeJS.ProcessEnv): Promise<{ stdout: string; stderr: string }> {
+interface AgyCommandResult {
+    code: number | null
+    stdout: string
+    stderr: string
+}
+
+function runAgyCommand(
+    command: string,
+    args: string[],
+    env: NodeJS.ProcessEnv,
+    label: string
+): Promise<AgyCommandResult> {
     return new Promise((resolve, reject) => {
-        const child = spawn(command, ['-p', promptCommand, '--output-format', 'json'], {
+        const child = spawn(command, args, {
             cwd: homedir(),
             env: buildAgyAcpEnv(env),
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -739,7 +750,7 @@ function runAgyHeadlessCommand(command: string, promptCommand: string, env: Node
 
         const timer = setTimeout(() => {
             void killProcessByChildProcess(child, true).catch(() => undefined)
-            finish(() => reject(new Error(`Antigravity ${promptCommand} timed out`)))
+            finish(() => reject(new Error(`Antigravity ${label} timed out`)))
         }, AGY_PROBE_TIMEOUT_MS)
 
         child.stdout?.on('data', (chunk) => {
@@ -751,10 +762,35 @@ function runAgyHeadlessCommand(command: string, promptCommand: string, env: Node
         child.on('error', (error) => {
             finish(() => reject(error))
         })
-        child.on('close', () => {
-            finish(() => resolve({ stdout, stderr }))
+        child.on('close', (code) => {
+            finish(() => resolve({ code, stdout, stderr }))
         })
     })
+}
+
+function runAgyHeadlessCommand(command: string, promptCommand: string, env: NodeJS.ProcessEnv): Promise<AgyCommandResult> {
+    return runAgyCommand(command, ['-p', promptCommand, '--output-format', 'json'], env, promptCommand)
+}
+
+/**
+ * `agy usage` is the CLI's non-interactive account query: signed out it exits
+ * non-zero with "Please sign in…" instead of starting an OAuth flow. Print
+ * mode (`agy -p /usage`) has no such guard — it opens a browser for the
+ * interactive login when the stored token is gone or revoked. A background
+ * quota probe must never do that, so print mode only runs after this check
+ * reports the CLI as signed in.
+ */
+function runAgyUsageCheck(command: string, env: NodeJS.ProcessEnv): Promise<AgyCommandResult> {
+    return runAgyCommand(command, ['usage', '--output-format', 'json'], env, 'usage')
+}
+
+/** Pure decision seam for the non-interactive sign-in check (unit tested). */
+export function interpretAgyUsageProbe(
+    result: Pick<AgyCommandResult, 'code' | 'stdout' | 'stderr'>
+): 'signed-in' | 'unauthenticated' | 'error' {
+    const text = `${result.stdout}\n${result.stderr}`
+    if (parseAgyUsageCommandJson(text)?.unauthenticated) return 'unauthenticated'
+    return result.code === 0 ? 'signed-in' : 'error'
 }
 
 export async function probeAgyQuota(env: NodeJS.ProcessEnv = process.env): Promise<AgentQuotaAccount> {
@@ -772,9 +808,31 @@ export async function probeAgyQuota(env: NodeJS.ProcessEnv = process.env): Promi
 
     const executable = getAgentLaunchCommand('agy', env)
     try {
+        const signIn = interpretAgyUsageProbe(await runAgyUsageCheck(executable, env))
+        if (signIn === 'unauthenticated') {
+            return {
+                agent: 'agy',
+                available: true,
+                status: 'unauthenticated',
+                buckets: [],
+                note: 'Not signed in to Antigravity',
+                updatedAt
+            }
+        }
+        if (signIn === 'error') {
+            return {
+                agent: 'agy',
+                available: true,
+                status: 'error',
+                buckets: [],
+                note: 'Unable to confirm the Antigravity sign-in state',
+                updatedAt
+            }
+        }
+
         const [usageOut, creditsOut] = await Promise.all([
             runAgyHeadlessCommand(executable, '/usage', env),
-            runAgyHeadlessCommand(executable, '/credits', env).catch(() => ({ stdout: '', stderr: '' }))
+            runAgyHeadlessCommand(executable, '/credits', env).catch(() => ({ code: null, stdout: '', stderr: '' }))
         ])
 
         const parsedUsage = parseAgyUsageCommandJson(`${usageOut.stdout}\n${usageOut.stderr}`)

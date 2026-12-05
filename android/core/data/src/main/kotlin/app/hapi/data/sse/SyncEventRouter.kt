@@ -54,6 +54,14 @@ interface SyncTargets {
      * on open/machine switch, so the default is a no-op.
      */
     fun onAgyModelsUpdated(machineId: String) {}
+
+    /**
+     * `session-tasks-changed`: the session's repeat and queue tasks changed.
+     * The event names the session only — clients read
+     * `GET /api/sessions/:id/tasks` again (web `useSSE.ts`). Default no-op, as
+     * above: only a store that holds tasks does something.
+     */
+    fun onSessionTasksChanged(scope: SseSubscriptionKey, event: SyncEvent.SessionTasksChanged) {}
 }
 
 /**
@@ -98,6 +106,8 @@ class SyncEventRouter(private val targets: SyncTargets) {
             is SyncEvent.MachineUpdated -> targets.onMachineEvent(scope, event)
 
             is SyncEvent.AgyModelsUpdated -> targets.onAgyModelsUpdated(event.machineId)
+
+            is SyncEvent.SessionTasksChanged -> targets.onSessionTasksChanged(scope, event)
 
             is SyncEvent.Toast -> targets.onToast(event)
 

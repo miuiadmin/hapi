@@ -1,0 +1,228 @@
+package app.hapi.data.store
+
+import app.hapi.data.api.ApiError
+import app.hapi.data.api.SessionTasksApi
+import app.hapi.protocol.wire.SessionTask
+import app.hapi.protocol.wire.SessionTaskDeleteResponse
+import app.hapi.protocol.wire.UpdateSessionTaskRequest
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * What is known of one session's repeat and queue tasks (web `useSessionTasks`:
+ * `tasks`, `error`, `unsupported`).
+ */
+data class SessionTasksState(
+    val tasks: List<SessionTask> = emptyList(),
+    /** The hub has answered for the list at least once (a failed attempt counts). */
+    val loaded: Boolean = false,
+    /**
+     * The list could not be read on a hub that has the routes — the panel says
+     * so and offers a retry. It stays while the list is asked again: without
+     * that it blinked out on every refetch (web `useFailedWhileAsking`).
+     */
+    val error: String? = null,
+    /** The hub predates session tasks (it answers 404), so nothing of tasks is shown. */
+    val unsupported: Boolean = false,
+    /** The tasks a change is being asked of the hub for; their rows' buttons wait meanwhile. */
+    val busy: Set<String> = emptySet(),
+) {
+    fun isBusy(taskId: String): Boolean = taskId in busy
+
+    /** The task part of the pending panel has something to show: a row, or a failed read to retry (web `SessionTaskList`). */
+    val shown: Boolean get() = !unsupported && (tasks.isNotEmpty() || error != null)
+
+    /** A task is held up, or the list could not be read: worth a look (web `needsAttention`). */
+    val needsAttention: Boolean get() = !unsupported && (error != null || tasks.any { it.lastError != null })
+}
+
+/**
+ * The sessions' repeat and queue tasks, one [SessionTasksState] per session,
+ * for every chat of this hub (web `useSessionTasks` + `useSessionTaskMutations`).
+ *
+ * A change — pause, resume, run now, delete — is written to the list first, so
+ * the row shows it at once, and put back when the hub refuses it; except that a
+ * 404 for one task means it is gone: the row then stays removed instead of
+ * coming back with buttons that cannot work. After every change the list is
+ * read again, as on the web. The hub also says on the SSE stream when the tasks
+ * changed (`session-tasks-changed`, [onTasksChanged]).
+ */
+class SessionTaskStore(
+    private val api: SessionTasksApi,
+    private val scope: CoroutineScope,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private val states = ConcurrentHashMap<String, MutableStateFlow<SessionTasksState>>()
+    /** The sessions whose list is being read. */
+    private val reading = ConcurrentHashMap.newKeySet<String>()
+    /** Sessions asked for again while their list was being read: one more read follows that one. */
+    private val again = ConcurrentHashMap.newKeySet<String>()
+
+    fun state(sessionId: String): StateFlow<SessionTasksState> = flowOf(sessionId)
+
+    fun current(sessionId: String): SessionTasksState = flowOf(sessionId).value
+
+    private fun flowOf(sessionId: String): MutableStateFlow<SessionTasksState> =
+        states.getOrPut(sessionId) { MutableStateFlow(SessionTasksState()) }
+
+    /**
+     * Reads the list again in [scope]. Both SSE pipes name the same change, so
+     * a read that is already out is not started twice — the request is kept,
+     * and one read follows the one that is out.
+     */
+    fun refresh(sessionId: String) {
+        if (!reading.add(sessionId)) {
+            again.add(sessionId)
+            return
+        }
+        scope.launch {
+            try {
+                do {
+                    again.remove(sessionId)
+                    read(sessionId)
+                } while (again.remove(sessionId))
+            } finally {
+                reading.remove(sessionId)
+            }
+        }
+    }
+
+    /** Reads the list again and returns when it is answered. */
+    suspend fun refreshNow(sessionId: String) = read(sessionId)
+
+    /** `session-tasks-changed`: the event names the session only; the tasks are read again. */
+    fun onTasksChanged(sessionId: String) = refresh(sessionId)
+
+    /** Everything that is known of is read again (a `gap` handshake: the web's full refetch). */
+    fun refreshAll() {
+        states.keys.forEach(::refresh)
+    }
+
+    /** The session is gone: nothing of it is kept. */
+    fun remove(sessionId: String) {
+        states.remove(sessionId)
+    }
+
+    private suspend fun read(sessionId: String) {
+        val state = flowOf(sessionId)
+        try {
+            val answer = api.listSessionTasks(sessionId)
+            state.update { SessionTasksState(tasks = answer.tasks, loaded = true, busy = it.busy) }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (e: Exception) {
+            state.update { old ->
+                if (isGone(e)) {
+                    // A 404 stays known while a request is out after it (web `useUnsupportedOnceSeen`).
+                    SessionTasksState(loaded = true, unsupported = true, busy = old.busy)
+                } else {
+                    // The rows it had stay, as the web's query keeps its last data.
+                    old.copy(loaded = true, error = e.message ?: e::class.simpleName)
+                }
+            }
+        }
+    }
+
+    /** Pauses or resumes a task. The answer is the task as the hub has it. */
+    suspend fun setPaused(sessionId: String, taskId: String, paused: Boolean): Result<SessionTask> = change(
+        sessionId, taskId,
+        show = { tasks -> applySessionTaskPaused(tasks, taskId, paused) },
+        ask = { api.updateSessionTask(sessionId, taskId, UpdateSessionTaskRequest(paused = paused)).task },
+    )
+
+    /** Sends the task's next prompt now; the row is active and due at once until the hub answers. */
+    suspend fun runNow(sessionId: String, taskId: String): Result<SessionTask> = change(
+        sessionId, taskId,
+        show = { tasks -> applySessionTaskRunNow(tasks, taskId, now()) },
+        ask = { api.runSessionTaskNow(sessionId, taskId).task },
+    )
+
+    /** Deletes a task; the row leaves at once and comes back if the hub refuses. */
+    suspend fun delete(sessionId: String, taskId: String): Result<SessionTaskDeleteResponse> = change(
+        sessionId, taskId,
+        show = { tasks -> removeSessionTask(tasks, taskId) },
+        ask = { api.deleteSessionTask(sessionId, taskId) },
+    )
+
+    private suspend fun <T> change(
+        sessionId: String,
+        taskId: String,
+        show: (List<SessionTask>) -> List<SessionTask>,
+        ask: suspend () -> T,
+    ): Result<T> {
+        val state = flowOf(sessionId)
+        val before = state.value.tasks
+        state.update { it.copy(tasks = show(it.tasks), busy = it.busy + taskId) }
+        val outcome = try {
+            Result.success(ask())
+        } catch (cancellation: CancellationException) {
+            state.update { it.copy(tasks = before, busy = it.busy - taskId) }
+            throw cancellation
+        } catch (e: Exception) {
+            Result.failure<T>(e)
+        }
+        state.update { current ->
+            when {
+                outcome.isSuccess -> current.copy(
+                    tasks = (outcome.getOrNull() as? SessionTask)?.let { task -> upsertSessionTask(current.tasks, task) } ?: current.tasks,
+                    busy = current.busy - taskId,
+                )
+                // The task is gone: the row stays as the change left it — not there.
+                isGone(outcome.exceptionOrNull()) -> current.copy(tasks = removeSessionTask(current.tasks, taskId), busy = current.busy - taskId)
+                else -> current.copy(tasks = before, busy = current.busy - taskId)
+            }
+        }
+        refresh(sessionId)
+        return outcome
+    }
+
+    private fun isGone(e: Throwable?): Boolean = (e as? ApiError)?.status == 404
+}
+
+// ---- the list edits, apart from the store so they can be read on their own (web `applySessionTaskPaused`, …) ----
+
+/** The hub has no next run to show while the task is paused, and a resumed one's last error does not survive the resume. */
+internal fun applySessionTaskPaused(tasks: List<SessionTask>, taskId: String, paused: Boolean): List<SessionTask> {
+    val state = if (paused) SessionTask.STATE_PAUSED else SessionTask.STATE_ACTIVE
+    var changed = false
+    val next = tasks.map { task ->
+        if (task.id != taskId || task.state == state) {
+            task
+        } else {
+            changed = true
+            task.copy(
+                state = state,
+                nextRunAt = if (paused) null else task.nextRunAt,
+                lastError = if (paused) task.lastError else null,
+            )
+        }
+    }
+    return if (changed) next else tasks
+}
+
+/** "Run now" makes the task active and due at once, with its error cleared; the hub answers with the real task. */
+internal fun applySessionTaskRunNow(tasks: List<SessionTask>, taskId: String, now: Long): List<SessionTask> {
+    var changed = false
+    val next = tasks.map { task ->
+        if (task.id != taskId) {
+            task
+        } else if (task.state == SessionTask.STATE_ACTIVE && task.lastError == null && task.nextRunAt == now) {
+            task
+        } else {
+            changed = true
+            task.copy(state = SessionTask.STATE_ACTIVE, lastError = null, nextRunAt = now)
+        }
+    }
+    return if (changed) next else tasks
+}
+
+internal fun removeSessionTask(tasks: List<SessionTask>, taskId: String): List<SessionTask> =
+    if (tasks.any { it.id == taskId }) tasks.filterNot { it.id == taskId } else tasks
+
+internal fun upsertSessionTask(tasks: List<SessionTask>, task: SessionTask): List<SessionTask> =
+    if (tasks.any { it.id == task.id }) tasks.map { if (it.id == task.id) task else it } else tasks + task

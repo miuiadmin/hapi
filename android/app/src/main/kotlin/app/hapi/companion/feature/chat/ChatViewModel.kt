@@ -25,6 +25,8 @@ import app.hapi.companion.feature.chat.composer.SlashCommands
 import app.hapi.companion.feature.chat.composer.appendTranscript
 import app.hapi.companion.feature.chat.share.ShareTurnSessionInfo
 import app.hapi.companion.ui.markdown.MarkdownRenderCache
+import app.hapi.data.store.SessionTaskStore
+import app.hapi.data.store.SessionTasksState
 import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
@@ -110,6 +112,7 @@ import app.hapi.protocol.wire.SendMessageRequest
 import app.hapi.protocol.wire.Session
 import app.hapi.protocol.wire.SessionReadState
 import app.hapi.protocol.wire.SessionSummary
+import app.hapi.protocol.wire.SessionTaskLimits
 import app.hapi.protocol.wire.SkillSummary
 import app.hapi.protocol.wire.SlashCommand
 import app.hapi.protocol.wire.ScratchlistAttachment
@@ -550,6 +553,43 @@ sealed interface ChatNotice {
     /** `/clear` or `/new` did not clear the conversation; the text is back in the composer. */
     data class ClearConversationFailed(val detail: String?) : ChatNotice
 
+    // What is said of the session's tasks (web `SessionTaskRow`); each thing is said once, as the web's toasts.
+
+    /** Paused, but the prompt already in the queue could not be pulled back; it will still be sent (web `tasks.pausedPromptKept`). */
+    data object TaskPausedPromptKept : ChatNotice
+
+    /**
+     * Deleted. [prompt] is what became of a prompt the task had sent and the
+     * agent had not taken yet (`SessionTaskDeleteResponse.prompt`).
+     */
+    data class TaskDeleted(val prompt: String) : ChatNotice
+
+    /**
+     * The hub refused a change to a task (web `taskRequestErrorMessage`):
+     * [refusal] where the web has its own sentence for the hub's code, else
+     * [said] — the hub's own sentence for any other client error — under the
+     * web's sentence for what was tried.
+     */
+    data class TaskChangeFailed(val change: TaskChange, val refusal: TaskRefusal? = null, val said: String? = null) : ChatNotice
+
+    /** What was tried on a task. */
+    enum class TaskChange { PAUSE, RESUME, RUN_NOW, DELETE }
+
+    /** The hub's reasons for refusing a change to a task that the web words itself (`composer.taskTooManyActive` …). */
+    sealed interface TaskRefusal {
+        /** The session already has [count] active tasks (`too_many_tasks`). */
+        data class TooManyActive(val count: Int) : TaskRefusal
+
+        /** That change does not apply to this kind of task (`wrong_task_kind`). */
+        data object WrongKind : TaskRefusal
+
+        /** The run limit is below the number of runs already sent (`invalid_max_runs`). */
+        data object InvalidMaxRuns : TaskRefusal
+
+        /** A prompt of this task is still waiting for the agent (`prompt_pending`). */
+        data object PromptPending : TaskRefusal
+    }
+
     // What is said of a send the user stopped while it was on the wire, and of an edit of one
     // (web `queuedMessages.cancel*`, `queuedMessages.edit*`); each thing is said once.
 
@@ -750,6 +790,12 @@ class ChatViewModel(
      * pipeline); null ⇒ promote-to-composer skips attachment rehydration.
      */
     private val scratchlistPickPreparer: ScratchlistPromoter.PickPreparer? = null,
+    /**
+     * The session's repeat and queue tasks (web `useSessionTasks`): what the
+     * pending panel shows of them, and pause / resume / run now / delete.
+     * null ⇒ the panel has no task part (tests, previews without a store).
+     */
+    private val sessionTasks: SessionTaskStore? = null,
     /**
      * P2 display gates for the header subtitle segments (app-wide
      * `DisplayPrefs` flow; default = all visible, so tests and previews
@@ -1408,6 +1454,76 @@ class ChatViewModel(
         .map { it.inPanel }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    /**
+     * The session's repeat and queue tasks as the hub has them (web
+     * `useSessionTasks`): what the pending panel shows of them and what it
+     * can ask for. Null where this chat has no task store.
+     */
+    val sessionTaskList: StateFlow<SessionTasksState?> = sessionTasks?.state(sessionId) ?: MutableStateFlow(null)
+
+    // The session's tasks (web `SessionTaskRow`): a change is asked of the store, which shows it
+    // at once and puts it back if the hub refuses it; what came of it is said as the web's toasts.
+
+    /** Pauses or resumes a task. */
+    fun setTaskPaused(taskId: String, paused: Boolean) {
+        val tasks = sessionTasks ?: return
+        scope.launch {
+            tasks.setPaused(sessionId, taskId, paused)
+                // A pause tries to pull a waiting prompt back and may take a few seconds: with the
+                // prompt still pending it stays queued and will be sent, which is said (web `pausedPromptKept`).
+                .onSuccess { task -> if (paused && task.pending) notice(ChatNotice.TaskPausedPromptKept) }
+                .onFailure { error -> taskRefused(if (paused) ChatNotice.TaskChange.PAUSE else ChatNotice.TaskChange.RESUME, error) }
+        }
+    }
+
+    /** Sends the task's next prompt now. */
+    fun runTaskNow(taskId: String) {
+        val tasks = sessionTasks ?: return
+        scope.launch {
+            tasks.runNow(sessionId, taskId).onFailure { error -> taskRefused(ChatNotice.TaskChange.RUN_NOW, error) }
+        }
+    }
+
+    /** Deletes a task; what became of a prompt it had out is said, every time (web `confirmDelete`). */
+    fun deleteTask(taskId: String) {
+        val tasks = sessionTasks ?: return
+        scope.launch {
+            tasks.delete(sessionId, taskId)
+                .onSuccess { answer -> notice(ChatNotice.TaskDeleted(answer.prompt)) }
+                .onFailure { error -> taskRefused(ChatNotice.TaskChange.DELETE, error) }
+        }
+    }
+
+    /** The list could not be read: it is asked for again (web the Retry button). */
+    fun retryTaskList() {
+        sessionTasks?.refresh(sessionId)
+    }
+
+    /**
+     * The hub refused a change to a task (web `taskRequestErrorMessage`). A
+     * 404 means the task is gone, which its row shows by leaving: nothing is
+     * said (web `isSessionTaskGone`). Where the web has its own sentence for
+     * the hub's code, that is the toast; any other client error is said with
+     * the hub's own sentence under the web's.
+     */
+    private fun taskRefused(change: ChatNotice.TaskChange, error: Throwable) {
+        val refused = error as? ApiError ?: return notice(ChatNotice.TaskChangeFailed(change))
+        if (refused.status == 404) return
+        val refusal = when (refused.code) {
+            "too_many_tasks" -> ChatNotice.TaskRefusal.TooManyActive(SessionTaskLimits.MAX_ACTIVE_PER_SESSION)
+            "wrong_task_kind" -> ChatNotice.TaskRefusal.WrongKind
+            "invalid_max_runs" -> ChatNotice.TaskRefusal.InvalidMaxRuns
+            "prompt_pending" -> ChatNotice.TaskRefusal.PromptPending
+            else -> null
+        }
+        val said = if (refusal == null && refused.status in 400..499) hubSentence(refused.body) else null
+        notice(ChatNotice.TaskChangeFailed(change, refusal, said))
+    }
+
+    /** The hub's own sentence of an error body (`{error: string, code?}`), when it gave one. */
+    private fun hubSentence(body: String?): String? =
+        runCatching { HapiJson.parseToJsonElement(body.orEmpty()).objOrNull?.get("error").stringOrNull }.getOrNull()?.takeIf { it.isNotBlank() }
+
     /** Where the waiting rows are drawn, and which have been (web `placeWaitingMessages`). */
     private val waitingPlacement = WaitingPlacement()
 
@@ -1419,6 +1535,8 @@ class ChatViewModel(
 
     init {
         scope.launch { parkWhatTheAgentLeaves() }
+        // The tasks are read when the chat opens (web: the panel's query is enabled with the page).
+        sessionTasks?.refresh(sessionId)
         scope.launch { askForTheCodexModelsWhenTheSessionMayListThem() }
         // A file added, taken away or moved is a touch of the composer.
         scope.launch {

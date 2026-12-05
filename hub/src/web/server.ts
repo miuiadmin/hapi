@@ -441,7 +441,7 @@ export function createWebApp(options: {
     app.route('/api', createHubSettingsRoutes(configuration.dataDir, options.getSyncEngine, options.store))
     app.route('/api', createAgentModelConfigRoutes(configuration.dataDir, options.getSyncEngine))
     app.route('/api', createModelCatalogRoutes(options.getSyncEngine))
-    app.route('/api', createUsageRoutes(options.store, options.getSyncEngine))
+    app.route('/api', createUsageRoutes(options.store, options.getSyncEngine, configuration.dataDir))
     app.route('/api', createActivityRoutes(options.store))
     app.route('/api', createGitRoutes(options.getSyncEngine))
     // 中文注释：这里提供两类 Codex 辅助能力：扫描本地 transcript 以导入到 Hapi，以及按需重启 Codex Desktop 客户端。

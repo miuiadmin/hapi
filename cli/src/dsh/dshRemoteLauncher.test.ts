@@ -267,7 +267,7 @@ vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), warn: vi.fn() } }))
 
 import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport'
 import { DshRemoteLauncher } from './dshRemoteLauncher'
-import { delayUnlessAborted } from './utils/dshTurnFailure'
+import { delayUnlessAborted, dshTurnFailureHint } from './utils/dshTurnFailure'
 
 // The launcher fingerprints the DSH profile directory to tell whether the
 // child must be replaced before a message. By default that is the real
@@ -820,6 +820,9 @@ describe('DshRemoteLauncher', () => {
             type: 'message',
             message: 'DSH prompt failed (session closed by the earlier cancel; restarting it for the next message): Session not found: dsh-session-1'
         })
+        // hapi restarts the session by itself here, so no "open a new session" advice follows that line
+        expect(session.sendSessionEvent.mock.calls.map((call) => (call[0] as { message?: string }).message ?? ''))
+            .not.toContain(dshTurnFailureHint('Session not found: dsh-session-1'))
         // ...and 'third' re-entered the resume branch: the stored id is
         // resumed and the turn runs on it.
         expect(harness.resumeCalls).toEqual([{
@@ -2499,6 +2502,46 @@ describe('DshRemoteLauncher', () => {
                 expect(events.some((message) => message.startsWith('DSH turn failed'))).toBe(false)
                 expect(waits).toEqual([])
             }
+        })
+
+        it('follows a final failure with one line in plain words on what to do, when the cause is known', async () => {
+            const balance = 'Internal error: turn failed: Insufficient Balance'
+            harness.promptErrorQueue = [new Error(balance), null]
+            const made = launchWithRetry()
+            // Captured via the buffer listener: finalizeTerminal clears the buffer before launch() resolves.
+            const transcript = new Set<string>()
+            ;(made.launcher as unknown as {
+                messageBuffer: { onUpdate: (listener: (messages: Array<{ content: string }>) => void) => void }
+            }).messageBuffer.onUpdate((messages) => {
+                for (const message of messages) transcript.add(message.content)
+            })
+            const done = made.launcher.launch()
+            await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
+            made.queue.close()
+            await done
+
+            const events = eventsOf(made.session)
+            const at = events.indexOf(`DSH prompt failed: ${balance}`)
+            expect(at).toBeGreaterThanOrEqual(0)
+            expect(events[at + 1]).toBe(dshTurnFailureHint(balance))
+            expect(events).toHaveLength(at + 2)
+            // the same two lines reach the transcript
+            expect(transcript.has(`DSH prompt failed: ${balance}`)).toBe(true)
+            expect(transcript.has(dshTurnFailureHint(balance) ?? '')).toBe(true)
+        })
+
+        it('adds no such line after a failure with no known cause, nor after one that was sent again', async () => {
+            harness.promptErrorQueue = [new Error('Internal error: turn failed: 400 {"error":{"message":"bad"}}'), null]
+            const unknown = (await run(1)).session
+            const unknownEvents = eventsOf(unknown)
+            const failedAt = unknownEvents.findIndex((message) => message.startsWith('DSH prompt failed'))
+            expect(failedAt).toBeGreaterThanOrEqual(0)
+            expect(unknownEvents).toHaveLength(failedAt + 1)
+
+            harness.prompts = []
+            harness.promptErrorQueue = [new Error(TRANSIENT), null]
+            const transient = (await run(2)).session
+            expect(eventsOf(transient).filter((message) => message.startsWith('DSH prompt failed'))).toHaveLength(0)
         })
 
         it('is not sent again once the failed attempt had issued a tool call', async () => {

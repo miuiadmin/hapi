@@ -8773,6 +8773,17 @@ export class SyncEngine {
         return entry.fresh ? entry.value : { ...entry.value, fresh: false }
     }
 
+    /**
+     * Last agent-quota snapshot without an RPC. Used when the hub-wide
+     * automatic probe is off: a passive poll may show what the runner last
+     * reported, but it must not spawn a probe. `null` means nothing has been
+     * fetched since this hub process started.
+     */
+    peekAgentQuotas(machineId: string): AgentQuotasResponse | null {
+        const entry = this.agentQuotasCache.peek(machineId)
+        return entry ? { ...(entry.value as AgentQuotasResponse), fresh: false } : null
+    }
+
     async listMachineDirectory(machineId: string, path: string, includeHidden?: boolean): Promise<RpcListDirectoryResponse> {
         return await this.rpcGateway.listMachineDirectory(machineId, path, includeHidden)
     }
