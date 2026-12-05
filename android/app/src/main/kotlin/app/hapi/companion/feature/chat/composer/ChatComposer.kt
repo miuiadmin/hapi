@@ -301,7 +301,9 @@ internal fun ChatComposer(
                     // The task forms are taller than the presets. The strip is measured without a height to keep, so
                     // the panel is capped by the window itself: what is left above the header, the status line, the
                     // card and the keyboard; it scrolls inside that (the web's sheet has its 85dvh and scrolls too).
-                    modifier = Modifier.heightIn(max = panelMaxHeight.coerceAtLeast(160.dp)).padding(bottom = 6.dp),
+                    // Not under 240: the send's taller tab is 219 and must keep its button — in a window too short to
+                    // leave that much (a test's is 289) the panel has it and the header above goes without.
+                    modifier = Modifier.heightIn(max = panelMaxHeight.coerceAtLeast(240.dp)).padding(bottom = 6.dp),
                     tasks = tasks,
                     drafts = taskDrafts,
                     onClose = { schedulePickerOpen = false },

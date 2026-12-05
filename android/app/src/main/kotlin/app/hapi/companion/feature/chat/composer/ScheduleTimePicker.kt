@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,13 +26,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.tasks.EMPTY_QUEUE_DRAFT
@@ -45,7 +50,6 @@ import app.hapi.companion.feature.chat.tasks.TaskPrimaryButton
 import app.hapi.companion.feature.chat.tasks.TaskRed
 import app.hapi.companion.feature.chat.tasks.TaskSegment
 import app.hapi.companion.feature.chat.tasks.TaskMaker
-import app.hapi.companion.feature.chat.tasks.TaskText
 import app.hapi.companion.feature.chat.tasks.fieldTextStyle
 import app.hapi.companion.feature.chat.tasks.taskAlpha
 import app.hapi.companion.feature.chat.tasks.taskLineStyle
@@ -53,6 +57,8 @@ import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.hapiTokens
 import androidx.compose.ui.tooling.preview.Preview
 import java.time.ZoneId
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 
 /** What the clock panel shows (web `PickerMode`): the scheduled send, or a task the hub keeps running. */
 internal enum class ScheduleMode { Send, Repeat, Queue }
@@ -263,10 +269,10 @@ private fun SpecificFields(
         // Format hints, not prose — kept unlocalized like the web's datetime-local pattern (YYYY-MM-DDTHH:mm).
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TaskFieldBox(Modifier.weight(1.4f)) {
-                TaskText(dateText, onDateChange, placeholder = "YYYY-MM-DD", keyboard = KeyboardType.Number, tag = "schedule-date-input")
+                MaskedField(dateText, onDateChange, ScheduleSend::maskDateInput, "YYYY-MM-DD", tag = "schedule-date-input")
             }
             TaskFieldBox(Modifier.weight(1f)) {
-                TaskText(timeText, onTimeChange, placeholder = "HH:mm", keyboard = KeyboardType.Number, tag = "schedule-time-input")
+                MaskedField(timeText, onTimeChange, ScheduleSend::maskTimeInput, "HH:mm", tag = "schedule-time-input")
             }
         }
         Text(
@@ -281,6 +287,40 @@ private fun SpecificFields(
         )
         TaskPrimaryButton(stringResource(R.string.chat_schedule_send), onSubmit, Modifier.fillMaxWidth(), enabled = dateText.isNotBlank() && timeText.isNotBlank(), tag = "schedule-submit")
     }
+}
+
+/**
+ * One of the Specific tab's two fields. A number pad has no key for the date's `-` or the time's `:`, so what is typed is
+ * reshaped by [mask]; the caret then goes after the digit just typed ([ScheduleSend.caretAfterDigits]). The text is the
+ * caller's; the caret is kept here from the last change, and goes to the end when the text changes some other way.
+ */
+@Composable
+private fun MaskedField(value: String, onValueChange: (String) -> Unit, mask: (String) -> String, placeholder: String, tag: String) {
+    val tokens = MaterialTheme.hapiTokens
+    var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    SideEffect { if (field.text != value) field = TextFieldValue(value, TextRange(value.length)) }
+    BasicTextField(
+        value = field,
+        onValueChange = { typed ->
+            val shaped = mask(typed.text)
+            val before = typed.text.substring(0, typed.selection.min.coerceIn(0, typed.text.length)).count { it in '0'..'9' }
+            field = TextFieldValue(shaped, TextRange(ScheduleSend.caretAfterDigits(shaped, before)))
+            onValueChange(shaped)
+        },
+        textStyle = fieldTextStyle.copy(color = tokens.fg),
+        singleLine = true,
+        cursorBrush = SolidColor(tokens.fg),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier.fillMaxWidth().testTag(tag),
+        decorationBox = { inner ->
+            Box(contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) {
+                    Text(placeholder, style = fieldTextStyle, color = tokens.hint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                inner()
+            }
+        },
+    )
 }
 
 // -------------------------------------------------------------- previews --
