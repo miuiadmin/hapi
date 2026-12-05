@@ -12,9 +12,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +33,13 @@ enum class HapiButtonSize { Medium, Small }
  * strength while disabled. Filled with the button color, or with the
  * secondary one; outlined with a hairline; or red with white text for what
  * destroys. [leading] is drawn 8px before the label.
+ *
+ * Half strength is the web's `disabled:opacity-50`: the whole button, its
+ * ground included. That is one layer round everything, always there — only
+ * its alpha changes with [enabled]. It was `Modifier.alpha` put on and taken
+ * off inside the chain, under the ground: a disabled button kept its ground
+ * at full strength, and one that had just been enabled on screen lost its
+ * drawing altogether (2026-12-05: the history dialog's Import, on a device).
  */
 @Composable
 fun HapiButton(
@@ -50,7 +56,7 @@ fun HapiButton(
     Row(
         modifier = modifier
             .height(if (size == HapiButtonSize.Medium) 36.dp else 32.dp)
-            .clip(shape)
+            .graphicsLayer(alpha = if (enabled) 1f else 0.5f, shape = shape, clip = true)
             .let {
                 when (variant) {
                     HapiButtonVariant.Filled -> it.background(tokens.button)
@@ -61,7 +67,6 @@ fun HapiButton(
             }
             .let { if (variant == HapiButtonVariant.Outline) it.border(1.dp, tokens.border, shape) else it }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .let { if (enabled) it else it.alpha(0.5f) }
             .padding(horizontal = if (size == HapiButtonSize.Medium) 16.dp else 12.dp)
             .testTag("hapi-button"),
         verticalAlignment = Alignment.CenterVertically,

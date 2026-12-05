@@ -128,3 +128,39 @@ internal fun localImportStrings(context: Context, flavor: LocalImportFlavor): Lo
             errorUnreadable = context.getString(R.string.dsh_import_error_unreadable),
         )
 }
+
+/**
+ * Pi's words (`piImport.*`): the web's Pi dialog is the shared one in Pi's words — with the two labels only Pi's
+ * table has (`needsAttention`, `messages`). Pi's own controller keeps its sentences elsewhere; only what the shared
+ * dialog reads is here.
+ */
+internal fun Context.piImportStrings(): LocalImportStrings = LocalImportStrings(
+    inlineTitle = getString(R.string.pi_import_inline_title),
+    inlineDescription = getString(R.string.pi_import_inline_description),
+    inlineClear = getString(R.string.pi_import_inline_clear),
+    inlineChoose = getString(R.string.pi_import_inline_choose),
+    dialogTitle = getString(R.string.pi_import_dialog_title),
+    dialogDescription = getString(R.string.pi_import_dialog_description),
+    concurrentWarning = getString(R.string.pi_import_dialog_concurrent_warning),
+    loading = getString(R.string.pi_import_loading),
+    empty = getString(R.string.pi_import_empty),
+    // The web has one sentence for any count; Pi's resources keep a second form for one, which says the same.
+    selectedCount = getString(R.string.pi_import_selected_count_many),
+    selectedCountOne = getString(R.string.pi_import_selected_count_one),
+    clearAll = getString(R.string.pi_import_clear_all),
+    selectAll = getString(R.string.pi_import_select_all),
+    allDirectories = getString(R.string.pi_import_all_directories),
+    search = getString(R.string.pi_import_search),
+    imported = getString(R.string.pi_import_imported),
+    importing = getString(R.string.pi_import_importing),
+    confirm = getString(R.string.pi_import_confirm),
+    successTitle = getString(R.string.pi_import_success_title),
+    successBody = getString(R.string.pi_import_success_body_many),
+    failedTitle = getString(R.string.pi_import_failed_title),
+    failedBody = getString(R.string.pi_import_failed_body),
+    failedPartial = getString(R.string.pi_import_failed_partial),
+    errorDiverged = getString(R.string.pi_import_error_diverged),
+    errorActive = getString(R.string.pi_import_error_active),
+    needsAttention = getString(R.string.pi_import_needs_attention),
+    messages = getString(R.string.pi_import_messages),
+)

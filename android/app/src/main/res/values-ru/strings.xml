@@ -78,12 +78,7 @@
     <string name="new_session_directory">Каталог</string>
     <string name="new_session_directory_placeholder">/путь/к/проекту</string>
     <string name="new_session_browse">Обзор</string>
-    <string name="directory_browser_choose_directory">Выбрать каталог</string>
-    <string name="directory_browser_up">Перейти в родительский каталог</string>
     <string name="directory_browser_refresh">Обновить</string>
-    <string name="directory_browser_show_hidden">Показывать скрытые</string>
-    <string name="directory_browser_empty">Нет подкаталогов</string>
-    <string name="directory_browser_select_current">Выбрать текущий каталог</string>
     <string name="new_session_recent_paths">Недавние пути:</string>
     <string name="new_session_type">Тип сессии</string>
     <string name="new_session_type_simple">Обычная</string>
@@ -1497,4 +1492,15 @@
     <string name="dsh_import_error_active">Остановите запущенный сеанс Hapi DSH, прежде чем импортировать новую нативную историю.</string>
     <string name="dsh_import_error_too_large">Сеанс DSH слишком велик для импорта за один раз (%1$s).</string>
     <string name="dsh_import_error_unreadable">Не удалось прочитать журнал сеанса DSH (%1$s).</string>
+
+    <!-- The directory browser page (batch 48; web `browse.*`). -->
+    <string name="browse_title">Обзор</string>
+    <string name="browse_go_up">Наверх</string>
+    <string name="browse_empty">Подкаталоги не найдены</string>
+    <string name="browse_show_hidden">Показать скрытые</string>
+    <string name="browse_start_session">Запустить сессию</string>
+    <string name="browse_no_root_title">Обзор рабочего пространства выключен</string>
+    <string name="browse_no_root_hint">Обзор включается по желанию. Перезапустите раннер с одним или несколькими корнями рабочего пространства, чтобы включить навигацию по дереву файлов и ограниченный запуск сессий.</string>
+    <string name="browse_no_root_footer">Вы по-прежнему можете создавать сессии на странице «Новая сессия».</string>
+    <string name="browse_no_machines_connected">CLI не подключён. Выполните `hapi runner start --workspace-root /путь/а --workspace-root /путь/б` на машине, чтобы начать.</string>
 </resources>

@@ -71,6 +71,20 @@ internal fun DisableDialogWindowAnimation() {
 }
 
 /**
+ * The web's dialog overlay is `bg-black/50`; the platform's dialog window dims
+ * what is behind it at 60%. Brings the dim to the web's half (2026-12-05, measured
+ * against the web's shots: 127 over white there, 102 here). No-op under Robolectric
+ * where no dialog window exists.
+ */
+@Composable
+internal fun WebDialogScrim() {
+    val view = LocalView.current
+    SideEffect {
+        (view.parent as? DialogWindowProvider)?.window?.setDimAmount(0.5f)
+    }
+}
+
+/**
  * Springs a dialog or popup from [initialScale] to `1f` on first composition,
  * with full opacity throughout (no fade).
  */

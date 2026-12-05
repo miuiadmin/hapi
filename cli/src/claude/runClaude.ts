@@ -72,6 +72,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     const initialLaunch = await readSessionLaunchFromEnv();
     const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
     let sessionModelProxy: SessionModelProxy | null = null;
+    // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
+    onTurnAborted(() => { sessionModelProxy?.abortInFlight() });
     const resolveClaudeSettingsEnv = async (rawEnv: Record<string, string>): Promise<Record<string, string>> => {
         const upstream = extractClaudeProxyUpstream(rawEnv);
         if (!upstream) {
@@ -89,8 +91,6 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         ? await resolveClaudeSettingsEnv(initialClaudeLaunchRawEnv)
         : undefined;
     let currentLaunchRevision: number | undefined = initialLaunch?.claude ? 1 : undefined;
-    // A cancelled turn stops what the proxy is fetching for it too (see turnAbort).
-    onTurnAborted(() => { sessionModelProxy?.abortInFlight(); });
 
     // Validate runner spawn requirements
     if (startedBy === 'runner' && options.startingMode === 'local') {

@@ -56,6 +56,8 @@ export async function runDsh(opts: {
     // Read and immediately delete HAPI_MODEL_LAUNCH: the hub's plan (which carries no key) is not for children.
     const initialLaunch = await readSessionLaunchFromEnv()
     let sessionModelProxy: SessionModelProxy | null = null
+    // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
+    onTurnAborted(() => { sessionModelProxy?.abortInFlight() })
     let sessionOverlayPath: string | null = null
     let catalogOverlayPath: string | undefined
     let initialCatalogRevision: number | undefined
@@ -99,9 +101,6 @@ export async function runDsh(opts: {
         if (fixedRouteInUse) applyFixedRouteKeyToEnv(sessionModelProxy!.token)
         return written.path
     }
-
-    // A cancelled turn stops what the proxy is fetching for it too (see turnAbort).
-    onTurnAborted(() => { sessionModelProxy?.abortInFlight() })
 
     const initialState: AgentState = {
         controlledByUser: false,

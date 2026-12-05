@@ -4,7 +4,6 @@ import android.text.format.DateFormat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,16 +19,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
@@ -37,12 +31,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -54,9 +48,7 @@ import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
-import app.hapi.companion.ui.components.HapiDropdownMenu
-import app.hapi.companion.ui.components.HapiIcons
-import app.hapi.companion.ui.components.HapiMenuItem
+import app.hapi.companion.ui.components.HapiBareSelect
 import app.hapi.companion.ui.components.HapiTextField
 import app.hapi.companion.ui.components.HapiTextFieldSize
 import app.hapi.companion.ui.components.Text
@@ -120,7 +112,9 @@ internal fun LocalImportActions(
  * each, a 16px checkbox 4px down beside three lines: the title at 14/20 medium with the "Imported" pill
  * (10px on the subtle ground, 6px at the sides and 2 above and under, 4px corners) after it, then the last
  * message, the cwd or the id at 12/16, then the date at 10/15, the two in the hint colour, a hairline
- * between rows; and Cancel and Import at the end.
+ * between rows; and Cancel and Import at the end. Pi wraps the same dialog (web `PiSessionImportDialog`):
+ * its words add a red "Needs attention" after the pill where the local branch diverged or failed, and the
+ * message count after the date.
  *
  * The web says what a bulk import came to in toasts over the dialog; the app's toasts are under a dialog
  * window, so a failure that keeps the dialog open is also said in it, in red under the rows.
@@ -151,6 +145,8 @@ fun LocalSessionImportDialog(
 
     HapiAlertDialog(
         onDismissRequest = onDismiss,
+        // The web's dialog caps itself at `max-w-xl`: on a 412 phone it is the full `w-[calc(100vw-24px)]`, 388 wide.
+        edgeInset = 12.dp,
         headerAlignStart = true,
         title = { Text(words.dialogTitle, Modifier.testTag("local-import-title")) },
         text = { Text(words.dialogDescription, Modifier.testTag("local-import-description")) },
@@ -177,7 +173,7 @@ fun LocalSessionImportDialog(
                 // `flex items-center justify-between text-xs text-[var(--app-hint)]`
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = words.selectedCount.format(dialog.dialogSelection.size),
+                        text = (if (dialog.dialogSelection.size == 1) words.selectedCountOne else null) ?: words.selectedCount.format(dialog.dialogSelection.size),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.hapiTokens.hint,
                         modifier = Modifier.weight(1f).testTag("local-import-selected-count"),
@@ -204,12 +200,13 @@ fun LocalSessionImportDialog(
                 // `grid gap-2 sm:grid-cols-2`: one column on a phone (under 640) — the directory, then the search.
                 if (dialog.sessions.isNotEmpty()) {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DirectorySelect(
+                        HapiBareSelect(
                             selected = dialog.directory,
-                            options = directories,
-                            allLabel = words.allDirectories,
+                            options = directories.map { it to it },
+                            first = LocalImportLogic.ALL_DIRECTORIES to words.allDirectories,
                             enabled = !busy,
                             onSelect = onDirectoryChange,
+                            tag = "local-import-directory",
                         )
                         HapiTextField(
                             value = dialog.query,
@@ -283,56 +280,6 @@ fun LocalSessionImportDialog(
     )
 }
 
-/** Chrome's bare select (`SelectControl` with nothing added): the chosen row at 16/24 and a 16px chevron 12px from the end. */
-@Composable
-private fun DirectorySelect(
-    selected: String,
-    options: List<String>,
-    allLabel: String,
-    enabled: Boolean,
-    onSelect: (String) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val tokens = MaterialTheme.hapiTokens
-    Box(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(24.dp)
-                .clickable(enabled = enabled, role = Role.DropdownList) { expanded = true }
-                .testTag("local-import-directory"),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = if (selected == LocalImportLogic.ALL_DIRECTORIES) allLabel else selected,
-                style = MaterialTheme.typography.bodyLarge,
-                color = tokens.fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = HapiIcons.ChevronDown,
-                contentDescription = null,
-                tint = tokens.fg,
-                modifier = Modifier.padding(end = 12.dp).size(16.dp).alpha(if (enabled) 1f else 0.5f),
-            )
-        }
-        HapiDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-            (listOf(LocalImportLogic.ALL_DIRECTORIES) + options).forEach { option ->
-                HapiMenuItem(
-                    text = { Text(if (option == LocalImportLogic.ALL_DIRECTORIES) allLabel else option, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    onClick = {
-                        expanded = false
-                        onSelect(option)
-                    },
-                    checked = option == selected,
-                )
-            }
-        }
-    }
-}
-
 /** One row of the list (web `label.flex.cursor-pointer.items-start.gap-3.px-3.py-2`). */
 @Composable
 private fun LocalSessionRow(
@@ -371,8 +318,8 @@ private fun LocalSessionRow(
                 if (session.hapiSessionId != null) {
                     Text(
                         text = words.imported,
-                        // `text-[10px]` under a 14/20 line: 10/14.29, and 2px above and under.
-                        style = HapiTypography.wholeLines(TextStyle(fontSize = 10.sp, lineHeight = 14.3f.sp)),
+                        // `text-[10px]` under the medium 14/20 line it lies in: 10/14.29 at that weight, and 2px above and under.
+                        style = HapiTypography.wholeLines(TextStyle(fontSize = 10.sp, lineHeight = 14.3f.sp, fontWeight = FontWeight.Medium)),
                         color = tokens.hint,
                         maxLines = 1,
                         modifier = Modifier
@@ -380,6 +327,16 @@ private fun LocalSessionRow(
                             .clip(RoundedCornerShape(4.dp))
                             .background(tokens.subtleBg)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                // `labels.needsAttention ? <span className="text-[10px] text-red-600"> : null` — Pi alone has the label.
+                if (words.needsAttention != null && (session.importState == "diverged" || session.importState == "failed")) {
+                    Text(
+                        text = words.needsAttention,
+                        style = HapiTypography.wholeLines(TextStyle(fontSize = 10.sp, lineHeight = 14.3f.sp, fontWeight = FontWeight.Medium)),
+                        color = HapiPalette.red600,
+                        maxLines = 1,
+                        modifier = Modifier.testTag("local-import-needs-attention"),
                     )
                 }
             }
@@ -390,8 +347,10 @@ private fun LocalSessionRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            // ` · ${session.messageCount} ${labels.messages}` where the flavor has the word and a count came.
             Text(
-                text = dateFormat.format(Date(session.modifiedAt)),
+                text = dateFormat.format(Date(session.modifiedAt)) +
+                    (if (session.messageCount != null && words.messages != null) " · ${session.messageCount} ${words.messages}" else ""),
                 // `text-[10px]` under the 16/24 the label inherits: 10/15.
                 style = HapiTypography.wholeLines(TextStyle(fontSize = 10.sp, lineHeight = 15.sp, letterSpacing = 0.sp)),
                 color = tokens.hint,
@@ -414,7 +373,7 @@ private val Amber300 = Color(0xFFFFD230)
  * (2026-12-04): the arms' ends are at (3.4, 8.2) and (12.5, 3.4), their meeting point at (6.5, 9.9).
  */
 @Composable
-private fun WebCheckbox(checked: Boolean, modifier: Modifier = Modifier) {
+internal fun WebCheckbox(checked: Boolean, modifier: Modifier = Modifier) {
     val tokens = MaterialTheme.hapiTokens
     val dark = tokens.isDark
     val tick = if (dark) Color(0xFF3B3B3B) else Color.White

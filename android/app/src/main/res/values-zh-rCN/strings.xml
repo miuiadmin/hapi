@@ -85,12 +85,7 @@
     <string name="new_session_directory">目录</string>
     <string name="new_session_directory_placeholder">/path/to/project</string>
     <string name="new_session_browse">浏览</string>
-    <string name="directory_browser_choose_directory">选择目录</string>
-    <string name="directory_browser_up">前往上级目录</string>
     <string name="directory_browser_refresh">刷新</string>
-    <string name="directory_browser_show_hidden">显示隐藏目录</string>
-    <string name="directory_browser_empty">没有子目录</string>
-    <string name="directory_browser_select_current">选择当前目录</string>
     <string name="new_session_recent_paths">最近路径:</string>
     <string name="new_session_type">会话类型</string>
     <string name="new_session_type_simple">简单</string>
@@ -1506,4 +1501,15 @@
     <string name="dsh_import_error_active">请先停止正在运行的 Hapi DSH session，再导入新增的原生历史。</string>
     <string name="dsh_import_error_too_large">该 DSH 会话太大，无法一次导入（%1$s）。</string>
     <string name="dsh_import_error_unreadable">无法读取该 DSH 会话的日志（%1$s）。</string>
+
+    <!-- The directory browser page (batch 48; web `browse.*`). -->
+    <string name="browse_title">浏览</string>
+    <string name="browse_go_up">返回上层</string>
+    <string name="browse_empty">未找到子目录</string>
+    <string name="browse_show_hidden">显示隐藏项</string>
+    <string name="browse_start_session">启动会话</string>
+    <string name="browse_no_root_title">未启用 workspace 浏览</string>
+    <string name="browse_no_root_hint">浏览功能是可选的。带一个或多个 --workspace-root 参数重启 runner，即可启用文件树浏览和受限的会话启动。</string>
+    <string name="browse_no_root_footer">你仍然可以在「新建会话」页面直接创建会话。</string>
+    <string name="browse_no_machines_connected">没有已连接的 CLI。在某台机器上运行 `hapi runner start --workspace-root /path/a --workspace-root /path/b` 来开始。</string>
 </resources>

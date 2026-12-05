@@ -21,7 +21,8 @@ data class PiLocalSessionSummary(
     val model: String? = null,
     val thinkingLevel: String? = null,
     val leafEntryId: String? = null,
-    val messageCount: Long = 0L,
+    /** How many messages the scanner counted; absent where it counted none (web: shown after the date only where it came). */
+    val messageCount: Long? = null,
     /** Present once this local session was already imported into Hapi. */
     val hapiSessionId: String? = null,
     /**

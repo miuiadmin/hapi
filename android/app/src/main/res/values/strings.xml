@@ -78,12 +78,7 @@
     <string name="new_session_directory">Directory</string>
     <string name="new_session_directory_placeholder">/path/to/project</string>
     <string name="new_session_browse">Browse</string>
-    <string name="directory_browser_choose_directory">Choose directory</string>
-    <string name="directory_browser_up">Go to parent directory</string>
     <string name="directory_browser_refresh">Refresh</string>
-    <string name="directory_browser_show_hidden">Show hidden</string>
-    <string name="directory_browser_empty">No subdirectories</string>
-    <string name="directory_browser_select_current">Select current directory</string>
     <string name="new_session_recent_paths">Recent paths:</string>
     <string name="new_session_type">Session type</string>
     <string name="new_session_type_simple">Simple</string>
@@ -1511,4 +1506,15 @@
     <string name="dsh_import_error_active">Stop the running Hapi DSH session first, then import the new native history.</string>
     <string name="dsh_import_error_too_large">This DSH session is too large to import in one go (%1$s).</string>
     <string name="dsh_import_error_unreadable">The DSH session log could not be read (%1$s).</string>
+
+    <!-- The directory browser page (batch 48; web `browse.*`). -->
+    <string name="browse_title">Browse</string>
+    <string name="browse_go_up">Go up</string>
+    <string name="browse_empty">No subdirectories found</string>
+    <string name="browse_show_hidden">Show hidden</string>
+    <string name="browse_start_session">Start Session</string>
+    <string name="browse_no_root_title">Workspace browsing is off</string>
+    <string name="browse_no_root_hint">Browsing is opt-in. Restart the runner with one or more workspace roots to enable file-tree navigation and scoped session spawning.</string>
+    <string name="browse_no_root_footer">You can still create sessions from the “New Session” page.</string>
+    <string name="browse_no_machines_connected">No CLI connected. Run `hapi runner start --workspace-root /path/a --workspace-root /path/b` on a machine to get started.</string>
 </resources>

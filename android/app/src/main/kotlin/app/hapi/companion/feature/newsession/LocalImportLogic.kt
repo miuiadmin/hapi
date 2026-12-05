@@ -28,6 +28,8 @@ class LocalImportStrings(
     val empty: String,
     /** `selectedCount` with `%1$d`. */
     val selectedCount: String,
+    /** The same for one chosen, where the flavor's resources have a second form for it (Pi's languages do); null uses [selectedCount]. */
+    val selectedCountOne: String? = null,
     val clearAll: String,
     val selectAll: String,
     val allDirectories: String,
@@ -50,6 +52,12 @@ class LocalImportStrings(
     val errorUnreadable: String? = null,
     /** Cursor's: `cursorImport.error.<code>`, by code. */
     val errorsByCode: Map<String, String> = emptyMap(),
+    /**
+     * Pi's two, the only table that has them: the red "Needs attention" after the Imported pill where the local branch
+     * diverged or failed (`needsAttention`), and the word after the message count on the date line (`messages`).
+     */
+    val needsAttention: String? = null,
+    val messages: String? = null,
 ) {
     /**
      * Web `formatClaudeImportError` / `formatCursorImportError` / `formatOpencodeImportError` /
@@ -103,6 +111,36 @@ class LocalImportStrings(
             errorDiverged = "The local Claude transcript changed after the previous import. Review the session before continuing.",
             errorAlreadyImported = "This Claude session is already imported into HAPI and has no new messages to add.",
             errorActive = "Stop the active Hapi Claude session before importing newer native history.",
+        )
+
+        /** Pi's (`piImport.*`): the shared dialog in Pi's words, with the two labels only Pi's table has. */
+        fun pi() = LocalImportStrings(
+            inlineTitle = "Import Pi history",
+            inlineDescription = "Optional: choose an existing local Pi session to import and continue.",
+            inlineClear = "Clear",
+            inlineChoose = "Choose history",
+            dialogTitle = "Import Pi sessions",
+            dialogDescription = "Select local Pi histories. One selection is continued now; multiple selections are imported in the background.",
+            concurrentWarning = "Multiple processes can open the same Pi session, but avoid writing from stale copies. Before continuing in HAPI, reload or close any other Pi process to avoid an unintended branch.",
+            loading = "Scanning Pi sessions…",
+            empty = "No importable Pi sessions found.",
+            selectedCount = "%1\$d selected",
+            clearAll = "Clear all",
+            selectAll = "Select all",
+            allDirectories = "All directories",
+            search = "Search title, prompt, path, model, or ID",
+            imported = "Imported",
+            importing = "Importing…",
+            confirm = "Import",
+            successTitle = "Pi sessions imported",
+            successBody = "Imported %1\$d Pi sessions.",
+            failedTitle = "Pi import failed",
+            failedBody = "Failed to import Pi history.",
+            failedPartial = "%1\$d sessions failed: %2\$s",
+            errorDiverged = "The local Pi branch changed after the previous import. Review the session before continuing.",
+            errorActive = "Stop the active Hapi Pi session before importing newer native history.",
+            needsAttention = "Needs attention",
+            messages = "messages",
         )
 
         fun cursor() = LocalImportStrings(

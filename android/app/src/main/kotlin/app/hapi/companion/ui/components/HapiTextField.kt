@@ -46,7 +46,7 @@ import app.hapi.companion.ui.theme.hapiTokens
 /**
  * The web's three input heights: a dialog's form field (`py-2.5`, 46px, 16px text), the small one of the machines page and the create form's worktree name (`px-2 py-1`, 30px, 14px text), and the create form's directory (`p-2`, 38px, 14px text).
  */
-enum class HapiTextFieldSize { Field, Compact, Roomy }
+enum class HapiTextFieldSize { Field, Compact, Roomy, Small }
 
 /**
  * The web's text input — `pl-3 pr-12 py-2.5 text-base` in a dialog's form,
@@ -97,8 +97,9 @@ fun HapiTextField(
         focused -> tokens.link
         else -> tokens.border
     }
-    val inner = if (size == HapiTextFieldSize.Field) 10.dp else if (size == HapiTextFieldSize.Roomy) 8.dp else 4.dp
-    val textStyle = if (size == HapiTextFieldSize.Field) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium
+    // `h-8 px-2 text-xs` (the Codex history dialog's controls): 12/16 in a box 32 tall, 6 above and under inside its hairline.
+    val inner = if (size == HapiTextFieldSize.Field) 10.dp else if (size == HapiTextFieldSize.Roomy) 8.dp else if (size == HapiTextFieldSize.Small) 6.dp else 4.dp
+    val textStyle = if (size == HapiTextFieldSize.Field) MaterialTheme.typography.bodyLarge else if (size == HapiTextFieldSize.Small) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium
     // The box is one node — hairline included — to tests and to accessibility services; the field inside is another.
     Box(
         modifier = modifier

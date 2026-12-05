@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
@@ -474,5 +474,38 @@ describe('SessionModelProxy', () => {
         proxy.setFixedRoute(null)
         expect((await call('glm-5.4')).status).toBe(404)
         expect(seen).toHaveLength(2)
+    })
+
+    it('stops what it is fetching for the agent when asked, without closing: the agent\'s connection is cut and the gateway\'s request aborted; nothing else is disturbed', async () => {
+        let gatewayAborted = false
+        let releases = 0
+        const upstreamUrl = await startUpstream((_req, res) => {
+            releases += 1
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write('data: {"type":"message_start"}\n\n')
+            // The answer never finishes.
+            res.on('close', () => { gatewayAborted = true })
+        })
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: upstreamUrl, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sk-real-secret' },
+        })
+        proxies.push(proxy)
+        const response = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: JSON.stringify({ model: 'a-model', stream: true }),
+        })
+        const reader = response.body!.getReader()
+        await reader.read()
+        await vi.waitFor(() => { expect(releases).toBe(1) })
+
+        // Asked to stop: one request was in flight.
+        expect(proxy.abortInFlight()).toBe(1)
+        await vi.waitFor(() => { expect(gatewayAborted).toBe(true) })
+        // The agent's side is cut rather than ended like a finished answer.
+        await expect(reader.read()).rejects.toThrow()
+        // Nothing in flight any more: nothing to stop, and the proxy still answers.
+        expect(proxy.abortInFlight()).toBe(0)
+        expect(response.status).toBe(200)
     })
 })
