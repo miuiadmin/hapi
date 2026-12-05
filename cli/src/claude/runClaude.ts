@@ -12,6 +12,7 @@ import { isBotSession } from '@/modules/bot/replyVia';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings';
 import { filterClaudeLaunchEnv, readSessionLaunchFromEnv } from '@/agentModelConfig/sessionLaunch';
+import { onTurnAborted } from '@/agentModelConfig/turnAbort';
 import {
     SessionModelProxy,
     applyLoopbackNoProxyToEnv,
@@ -69,6 +70,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     const initialLaunch = readSessionLaunchFromEnv();
     const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
     let sessionModelProxy: SessionModelProxy | null = null;
+    // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
+    onTurnAborted(() => { sessionModelProxy?.abortInFlight() });
     const resolveClaudeSettingsEnv = async (rawEnv: Record<string, string>): Promise<Record<string, string>> => {
         const upstream = extractClaudeProxyUpstream(rawEnv);
         if (!upstream) {

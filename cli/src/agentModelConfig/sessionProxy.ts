@@ -312,6 +312,28 @@ export class SessionModelProxy {
         }))
     }
 
+    /**
+     * Stop every request this proxy is making to a gateway for the agent
+     * right now — what a cancelled turn is still waiting on. Says how many
+     * were stopped.
+     *
+     * This has to be asked for: the proxy runs on `node:http`, which under
+     * Bun stops reporting a client that gave up once the request's body has
+     * been read (measured 2026-12-05), so a cancel would otherwise never
+     * reach the gateway and the whole answer be pulled for nobody.
+     */
+    abortInFlight(): number {
+        let stopped = 0
+        for (const controller of this.activeAborts) {
+            controller.abort()
+            stopped += 1
+        }
+        this.activeAborts.clear()
+        // Says in the log that a cancel reached the gateway. Never says what was being fetched.
+        if (stopped > 0) logger.info(`[session-proxy] stopped ${stopped} request(s) of a cancelled turn`)
+        return stopped
+    }
+
     async close(): Promise<void> {
         if (this.closed) return
         this.closed = true

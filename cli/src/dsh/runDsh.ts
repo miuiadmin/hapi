@@ -13,6 +13,7 @@ import {
     writeCatalogDshOverlay,
 } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig/sessionProxy'
+import { onTurnAborted } from '@/agentModelConfig/turnAbort'
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
@@ -53,6 +54,8 @@ export async function runDsh(opts: {
     // Read and immediately delete HAPI_MODEL_LAUNCH so children never see the raw secret blob.
     const initialLaunch = readSessionLaunchFromEnv()
     let sessionModelProxy: SessionModelProxy | null = null
+    // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
+    onTurnAborted(() => { sessionModelProxy?.abortInFlight() })
     let sessionOverlayPath: string | null = null
     let catalogOverlayPath: string | undefined
     let initialCatalogRevision: number | undefined
