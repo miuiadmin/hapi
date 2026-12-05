@@ -96,11 +96,17 @@ describe('findLatestCompactSummary', () => {
         try {
             const filePath = join(dir, 's-1.jsonl');
             const sleeps: number[] = [];
+            // The lookup is under way and has found nothing yet (it is on its first wait): only now does the entry
+            // appear. Without waiting for that, a slow first attempt could read the file after it was written, and
+            // nothing would be waited for.
+            let firstWait: () => void = () => undefined;
+            const waiting = new Promise<void>((resolve) => { firstWait = resolve; });
             const pending = findLatestCompactSummary(filePath, {
                 attempts: 5,
                 intervalMs: 7,
-                sleep: async (ms) => { sleeps.push(ms); }
+                sleep: async (ms) => { sleeps.push(ms); firstWait(); }
             });
+            await waiting;
             await writeFile(filePath, entry('late summary') + '\n');
             await expect(pending).resolves.toBe('late summary');
             expect(sleeps.length).toBeGreaterThan(0);
