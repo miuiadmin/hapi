@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Hono } from 'hono'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
 import { Store } from '../../store'
@@ -117,6 +120,65 @@ describe('GET /api/usage/summary', () => {
             expect(body.machines[0]?.accounts[0]?.planLabel).toBe('Pro (Refreshed)')
         } finally {
             store.close()
+        }
+    })
+
+    it('serves the last snapshot without probing when automatic refresh is off', async () => {
+        const store = new Store(':memory:')
+        const dataDir = await mkdtemp(join(tmpdir(), 'hapi-usage-auto-refresh-'))
+        try {
+            await writeFile(join(dataDir, 'settings.json'), JSON.stringify({ agentQuotaAutoRefresh: false }))
+            let probes = 0
+            const snapshot = {
+                fetchedAt: 42,
+                accounts: [{
+                    agent: 'claude' as const,
+                    available: true,
+                    status: 'ok' as const,
+                    buckets: [],
+                    updatedAt: 42
+                }]
+            }
+            const fakeSyncEngine = {
+                getOnlineMachinesByNamespace: () => [{
+                    id: 'machine-1',
+                    active: true,
+                    metadata: {
+                        displayName: 'Dev Box',
+                        capabilities: [MACHINE_CAPABILITIES.AgentQuotas]
+                    }
+                }],
+                getAgentQuotas: async () => {
+                    probes += 1
+                    throw new Error('passive poll must not probe')
+                },
+                peekAgentQuotas: () => snapshot
+            }
+
+            const app = new Hono<WebAppEnv>()
+            app.use('*', async (c, next) => {
+                c.set('namespace', 'default')
+                await next()
+            })
+            app.route('/api', createUsageRoutes(store, () => fakeSyncEngine as never, dataDir))
+
+            const response = await app.request('/api/usage/quotas')
+            expect(response.status).toBe(200)
+            const body = await response.json() as {
+                machines: Array<{ fetchedAt: number | null; accounts: Array<{ agent: string }>; error?: string }>
+            }
+            expect(body.machines[0]?.fetchedAt).toBe(42)
+            expect(body.machines[0]?.accounts[0]?.agent).toBe('claude')
+            expect(body.machines[0]?.error).toBeUndefined()
+            expect(probes).toBe(0)
+
+            // An explicit refresh still reaches the runner.
+            const refreshed = await app.request('/api/usage/quotas?refresh=1')
+            expect(refreshed.status).toBe(200)
+            expect(probes).toBe(1)
+        } finally {
+            store.close()
+            await rm(dataDir, { recursive: true, force: true })
         }
     })
 })

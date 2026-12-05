@@ -214,6 +214,8 @@ describe('SendMessageRequestSchema deliveryMode', () => {
 describe('disablePeerTools hub setting wire shapes', () => {
     it('UpdateHubSettingsRequestSchema accepts a lone disablePeerTools payload but still rejects empty bodies', () => {
         expect(UpdateHubSettingsRequestSchema.safeParse({ disablePeerTools: true }).success).toBe(true)
+        expect(UpdateHubSettingsRequestSchema.safeParse({ agentQuotaAutoRefresh: false }).success).toBe(true)
+        expect(UpdateHubSettingsRequestSchema.safeParse({ agentQuotaAutoRefresh: 'no' }).success).toBe(false)
         // The bots-only exemption is its own setting, one field per request like the others.
         expect(UpdateHubSettingsRequestSchema.safeParse({ peerToolsBotsOnly: true }).success).toBe(true)
         expect(UpdateHubSettingsRequestSchema.safeParse({ peerToolsBotsOnly: 'yes' }).success).toBe(false)
@@ -230,12 +232,14 @@ describe('disablePeerTools hub setting wire shapes', () => {
             peerToolsBotsOnly: false,
             autoBridgeTransientModelErrors: false,
             translateInputByDefault: false,
+            agentQuotaAutoRefresh: true,
             telemetryLevel: 0,
             telemetryLevelSource: 'default',
             peerSpawnDefaults: { agent: 'cursor', permissionMode: 'default', models: {} }
         })
         expect(parsed.success).toBe(true)
         if (parsed.success) expect(parsed.data.disablePeerTools).toBe(true)
+        if (parsed.success) expect(parsed.data.agentQuotaAutoRefresh).toBe(true)
         expect(HubSettingsResponseSchema.safeParse({
             sessionSummaryContract: false,
             sessionSummaryInChat: false,

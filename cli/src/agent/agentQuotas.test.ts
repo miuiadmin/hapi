@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,6 +11,7 @@ import {
     extractClaudeUsageBuckets,
     extractCodexQuotaBuckets,
     getAgentQuotasResponse,
+    interpretAgyUsageProbe,
     parseAgyCreditsCommandJson,
     parseAgyUsageCommandJson,
     parseClaudeQuotaControlLine,
@@ -423,6 +424,97 @@ describe('agentQuotas parsers and probes', () => {
         const claude = await probeClaudeQuota({})
         expect(agy.status).toBe('unavailable')
         expect(claude.status).toBe('unavailable')
+    })
+
+    it('classifies the non-interactive agy sign-in probe', () => {
+        const usageJson = JSON.stringify({ command: { name: 'usage', data: { groups: [] } } })
+        expect(interpretAgyUsageProbe({ code: 0, stdout: usageJson, stderr: '' })).toBe('signed-in')
+        expect(interpretAgyUsageProbe({
+            code: 1,
+            stdout: '',
+            stderr: 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'
+        })).toBe('unauthenticated')
+        expect(interpretAgyUsageProbe({
+            code: 1,
+            stdout: '',
+            stderr: 'dial tcp: i/o timeout'
+        })).toBe('error')
+    })
+
+    it('never runs print mode when agy is signed out', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-agy-probe-'))
+        const log = join(dir, 'print-mode.log')
+        try {
+            const fakeAgy = join(dir, 'agy')
+            writeFileSync(fakeAgy, `#!/bin/sh
+if [ "$1" = "usage" ]; then
+  echo "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in." >&2
+  exit 1
+fi
+echo "$@" >> "${log}"
+exit 0
+`)
+            chmodSync(fakeAgy, 0o755)
+
+            const result = await probeAgyQuota({
+                PATH: `${dir}:/usr/bin:/bin`,
+                HOME: dir,
+                HAPI_HOME: dir
+            })
+
+            expect(result.status).toBe('unauthenticated')
+            expect(existsSync(log)).toBe(false)
+        } finally {
+            rmSync(dir, { recursive: true, force: true })
+        }
+    })
+
+    it('probes usage and credits only after agy reports a signed-in account', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-agy-probe-'))
+        const log = join(dir, 'print-mode.log')
+        const usageJson = JSON.stringify({
+            command: {
+                name: 'usage',
+                data: {
+                    groups: [{
+                        name: 'Gemini',
+                        buckets: [{ id: '5h', window: '5h', remaining_fraction: 0.5 }]
+                    }]
+                }
+            }
+        })
+        const creditsJson = JSON.stringify({
+            command: { name: 'credits', data: { remaining_credits: 7 } }
+        })
+        try {
+            const fakeAgy = join(dir, 'agy')
+            writeFileSync(fakeAgy, `#!/bin/sh
+if [ "$1" = "usage" ]; then
+  echo '${usageJson}'
+  exit 0
+fi
+echo "$*" >> "${log}"
+case "$2" in
+  /usage) echo '${usageJson}';;
+  /credits) echo '${creditsJson}';;
+esac
+exit 0
+`)
+            chmodSync(fakeAgy, 0o755)
+
+            const result = await probeAgyQuota({
+                PATH: `${dir}:/usr/bin:/bin`,
+                HOME: dir,
+                HAPI_HOME: dir
+            })
+
+            expect(result.status).toBe('ok')
+            expect(result.buckets[0]?.remainingPercent).toBe(50)
+            expect(result.creditsLabel).toContain('7')
+            expect(readFileSync(log, 'utf8')).toContain('/usage')
+        } finally {
+            rmSync(dir, { recursive: true, force: true })
+        }
     })
 
     it('shares live quota observations across process boundaries, isolates session credentials, and binds to the producing session account across switches', async () => {

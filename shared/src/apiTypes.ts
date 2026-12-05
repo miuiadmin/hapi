@@ -101,6 +101,12 @@ export const HubSettingsResponseSchema = z.object({
     autoBridgeTransientModelErrors: z.boolean(),
     /** Translate user prompts to English in sessions without an explicit per-session choice. */
     translateInputByDefault: z.boolean(),
+    /**
+     * Auto-query agent quotas for passive usage-panel polls. Off means only an
+     * explicit `refresh` probes the runners; background polls serve the last
+     * snapshot. Default on.
+     */
+    agentQuotaAutoRefresh: z.boolean(),
     /** Developer-mode telemetry level. 0 = off (DEFAULT, opt-in only) — users must explicitly enable sharing. */
     telemetryLevel: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
     /** Where the effective level came from: env pin / settings.json / built-in default. */
@@ -119,6 +125,8 @@ export const UpdateHubSettingsRequestSchema = z
         peerToolsBotsOnly: z.boolean().optional(),
         autoBridgeTransientModelErrors: z.boolean().optional(),
         translateInputByDefault: z.boolean().optional(),
+        /** Auto-query agent quotas for passive polls; off = only explicit refreshes probe. */
+        agentQuotaAutoRefresh: z.boolean().optional(),
         /** Developer-mode telemetry level (0 off / 1 metadata / 2 detailed / 3 debug, default 0). */
         telemetryLevel: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]).optional(),
         peerSpawnDefaults: PeerSpawnDefaultsSchema.optional()
@@ -132,6 +140,7 @@ export const UpdateHubSettingsRequestSchema = z
             || data.peerToolsBotsOnly !== undefined
             || data.autoBridgeTransientModelErrors !== undefined
             || data.translateInputByDefault !== undefined
+            || data.agentQuotaAutoRefresh !== undefined
             || data.telemetryLevel !== undefined
             || data.peerSpawnDefaults !== undefined,
         { message: 'At least one hub setting field is required' }
