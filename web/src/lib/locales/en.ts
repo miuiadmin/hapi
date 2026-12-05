@@ -1549,7 +1549,7 @@ export default {
   'modelCatalog.chip.ownSetup': 'keeps its own setup',
   'modelCatalog.machineStatus.online': 'online',
   'modelCatalog.machineStatus.offline': 'offline',
-  'modelCatalog.machineStatus.old-runner': 'needs a newer hapi',
+  'modelCatalog.machineStatus.old-runner': 'hapi needs an update',
   'modelCatalog.machine.section': 'Machines',
   'modelCatalog.machine.none': 'No machines yet.',
   'modelCatalog.machine.recollect': 'Read again',

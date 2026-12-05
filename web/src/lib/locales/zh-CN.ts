@@ -1547,7 +1547,7 @@ export default {
   'modelCatalog.chip.ownSetup': '保留原有配置',
   'modelCatalog.machineStatus.online': '在线',
   'modelCatalog.machineStatus.offline': '离线',
-  'modelCatalog.machineStatus.old-runner': '需要更新 hapi',
+  'modelCatalog.machineStatus.old-runner': 'hapi 要升级',
   'modelCatalog.machine.section': '机器',
   'modelCatalog.machine.none': '还没有机器。',
   'modelCatalog.machine.recollect': '重新读取',

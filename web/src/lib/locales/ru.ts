@@ -1372,7 +1372,7 @@ export default {
   'modelCatalog.chip.ownSetup': 'свои настройки',
   'modelCatalog.machineStatus.online': 'онлайн',
   'modelCatalog.machineStatus.offline': 'офлайн',
-  'modelCatalog.machineStatus.old-runner': 'нужен более новый hapi',
+  'modelCatalog.machineStatus.old-runner': 'нужно обновить hapi',
   'modelCatalog.machine.section': 'Машины',
   'modelCatalog.machine.none': 'Машин пока нет.',
   'modelCatalog.machine.recollect': 'Прочитать снова',
