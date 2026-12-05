@@ -120,6 +120,11 @@ import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.SkillSummary
 import app.hapi.protocol.wire.SlashCommand
 import kotlinx.coroutines.delay
+import app.hapi.companion.feature.chat.tasks.TaskPickerBridge
+import app.hapi.companion.feature.chat.tasks.TaskDraftsHolder
+import androidx.compose.ui.platform.LocalDensity
+import androidx.core.view.WindowInsetsCompat
+import androidx.compose.ui.platform.LocalView
 
 
 
@@ -143,7 +148,7 @@ import kotlinx.coroutines.delay
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ChatComposer(
+internal fun ChatComposer(
     state: ComposerUiState,
     /** User edit (text + live selection start/end) from the field's TextFieldValue, as one atomic report. */
     onTextChange: (String, Int, Int) -> Unit,
@@ -176,6 +181,15 @@ fun ChatComposer(
     pendingSchedule: PendingSchedule? = null,
     onScheduleSelected: (PendingSchedule) -> Unit = {},
     onClearSchedule: () -> Unit = {},
+    /** The clock panel's Repeat and Queue modes, which make a task (web `tasks`); null ⇒ the scheduled send only. */
+    tasks: TaskPickerBridge? = null,
+    /** What those two forms have typed; kept while the chat is open, so closing the panel loses nothing. */
+    taskDrafts: TaskDraftsHolder = remember { TaskDraftsHolder() },
+    /**
+     * How much of the window the keyboard covers, as the page knows it before it spends that inset
+     * on its padding; the clock panel keeps clear of it. 0 when no keyboard is up.
+     */
+    keyboardHeight: Dp = 0.dp,
     /** null ⇒ dictation unavailable (no controller wired) — mic button hidden. */
     dictation: DictationState? = null,
     /** The hub connection, for the status line above the card (web `StatusBar`). */
@@ -246,6 +260,14 @@ fun ChatComposer(
             field = TextFieldValue(state.text, TextRange(caret))
         }
     }
+    // What the clock panel may take: the window less the status bar, the header (64), the status line and the
+    // card with the strip's own margins (130), the keyboard, and 12 over it.
+    // (The keyboard's height is the page's to give: it spends the keyboard's inset on its own padding.)
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val windowHeight = with(density) { view.height.toDp() }
+    val bars = WindowInsetsCompat.toWindowInsetsCompat(view.rootWindowInsets).getInsets(WindowInsetsCompat.Type.systemBars())
+    val panelMaxHeight = windowHeight - with(density) { (bars.top + bars.bottom).toDp() } - keyboardHeight - 206.dp
     val gate = composerSendGate(state, attachments)
     val recording = dictation as? DictationState.Recording
     val dictationBusy = dictation is DictationState.Starting || dictation is DictationState.Transcribing
@@ -276,7 +298,13 @@ fun ChatComposer(
                         schedulePickerOpen = false
                         onScheduleSelected(it)
                     },
-                    modifier = Modifier.padding(bottom = 6.dp),
+                    // The task forms are taller than the presets. The strip is measured without a height to keep, so
+                    // the panel is capped by the window itself: what is left above the header, the status line, the
+                    // card and the keyboard; it scrolls inside that (the web's sheet has its 85dvh and scrolls too).
+                    modifier = Modifier.heightIn(max = panelMaxHeight.coerceAtLeast(160.dp)).padding(bottom = 6.dp),
+                    tasks = tasks,
+                    drafts = taskDrafts,
+                    onClose = { schedulePickerOpen = false },
                 )
             } else if (skillSuggestions.isNotEmpty()) {
                 SkillSuggestionDropdown(
@@ -288,16 +316,6 @@ fun ChatComposer(
                 MentionDropdown(
                     suggestions = mentionSuggestions,
                     onSelect = onMentionSelected,
-                    modifier = Modifier.padding(bottom = 6.dp),
-                )
-            }
-            if (schedulePickerOpen) {
-                ScheduleTimePicker(
-                    pendingSchedule = pendingSchedule,
-                    onSchedule = {
-                        schedulePickerOpen = false
-                        onScheduleSelected(it)
-                    },
                     modifier = Modifier.padding(bottom = 6.dp),
                 )
             }

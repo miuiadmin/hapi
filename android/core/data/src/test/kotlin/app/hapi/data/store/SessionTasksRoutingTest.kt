@@ -50,6 +50,11 @@ class SessionTasksRoutingTest {
         override suspend fun runSessionTaskNow(sessionId: String, taskId: String) = SessionTaskResponse(listSessionTasks(sessionId).tasks.first())
 
         override suspend fun deleteSessionTask(sessionId: String, taskId: String) = SessionTaskDeleteResponse()
+
+        override suspend fun createSessionTask(sessionId: String, request: app.hapi.protocol.wire.CreateSessionTaskRequest) =
+            error("not asked in this test")
+
+        override suspend fun listSessionTaskRuns(sessionId: String, limit: Int?) = app.hapi.protocol.wire.SessionTaskRunListResponse()
     }
 
     private fun sync(json: String) = EngineEvent.Sync(SyncEvents.parse(json))
@@ -98,6 +103,8 @@ class SessionTasksRoutingTest {
                 override suspend fun updateSessionTask(sessionId: String, taskId: String, request: UpdateSessionTaskRequest): SessionTaskResponse = error("not asked")
                 override suspend fun runSessionTaskNow(sessionId: String, taskId: String): SessionTaskResponse = error("not asked")
                 override suspend fun deleteSessionTask(sessionId: String, taskId: String): SessionTaskDeleteResponse = error("not asked")
+                override suspend fun createSessionTask(sessionId: String, request: app.hapi.protocol.wire.CreateSessionTaskRequest): SessionTaskResponse = error("not asked")
+                override suspend fun listSessionTaskRuns(sessionId: String, limit: Int?): app.hapi.protocol.wire.SessionTaskRunListResponse = error("not asked")
             },
             eagerScope(),
         )

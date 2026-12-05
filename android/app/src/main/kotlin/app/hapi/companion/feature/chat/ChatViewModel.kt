@@ -181,6 +181,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import app.hapi.protocol.wire.CreateSessionTaskRequest
+import app.hapi.protocol.wire.UpdateSessionTaskRequest
 
 /** Chat top-bar model: title cascade + status + meta line. */
 data class ChatHeaderUi(
@@ -1497,6 +1499,38 @@ class ChatViewModel(
     /** The list could not be read: it is asked for again (web the Retry button). */
     fun retryTaskList() {
         sessionTasks?.refresh(sessionId)
+    }
+
+    /**
+     * Makes a task (web `createTask`). The composer's text that became it is
+     * cleared once the task exists — only while the composer still holds it.
+     * The form is answered with null, or with what the hub said; the answer is
+     * given on the main thread, and still comes when the form is gone by then.
+     */
+    fun createTask(request: CreateSessionTaskRequest, madeFromComposer: String?, onDone: (Throwable?) -> Unit) {
+        val tasks = sessionTasks
+        if (tasks == null) {
+            onDone(null)
+            return
+        }
+        scope.launch {
+            val error = tasks.create(sessionId, request).exceptionOrNull()
+            if (error == null && madeFromComposer != null && composerText.value == madeFromComposer) setComposerText("")
+            withContext(Dispatchers.Main.immediate) { onDone(error) }
+        }
+    }
+
+    /** Sends a change to a task (web `updateTask`); the form is answered with null, or with what the hub said. */
+    fun saveTask(taskId: String, request: UpdateSessionTaskRequest, onDone: (Throwable?) -> Unit) {
+        val tasks = sessionTasks
+        if (tasks == null) {
+            onDone(null)
+            return
+        }
+        scope.launch {
+            val error = tasks.update(sessionId, taskId, request).exceptionOrNull()
+            withContext(Dispatchers.Main.immediate) { onDone(error) }
+        }
     }
 
     /**

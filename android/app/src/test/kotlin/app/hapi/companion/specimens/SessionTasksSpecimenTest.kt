@@ -155,17 +155,18 @@ class SessionTasksSpecimenTest {
         assertClose(168f.dp, textBox("间隔 10分钟").left, "the queue's gap", slack = 1.5f)
 
         // The prompt 16/24, two lines; the line under it 4 lower; the buttons on the card's first line.
-        assertBox(box("task-prompt", 0), left = 72f, top = 183f, width = 200f, height = 48f, what = "the prompt")
+        assertBox(box("task-prompt", 0), left = 72f, top = 183f, width = 162f, height = 48f, what = "the prompt: 162 wide, as the web's with four buttons")
         assertBox(box("task-status", 0), left = 72f, top = 235f, height = 16f, what = "when it runs next")
         assertEquals("下次 2分钟后", words(text("下次 2分钟后")))
         assertEquals("下次 6分钟后", words(text("下次 6分钟后")))
-        assertBox(box("task-prompt", 1), left = 72f, top = 289f, width = 200f, height = 48f, what = "the queue's next prompt: the one it did not send")
+        assertBox(box("task-prompt", 1), left = 72f, top = 289f, width = 162f, height = 48f, what = "the queue's next prompt: the one it did not send")
         assertBox(box("task-status", 1), left = 72f, top = 341f, height = 16f, what = "when the queue runs next")
         assertEquals("看看失败的和昨天比有没有新的", words(text("看看失败的和昨天比有没有新的")))
 
-        // Three 32px squares 6 apart, the last ending 12 inside the card.
-        assertBox(box("task-toggle", 0), left = 280f, top = 167f, width = 32f, height = 32f, what = "pause")
-        assertBox(box("task-run-now", 0), left = 318f, top = 167f, width = 32f, height = 32f, what = "run now")
+        // Four 32px squares 6 apart — pause, run now, edit, delete — the last ending 12 inside the card.
+        assertBox(box("task-toggle", 0), left = 242f, top = 167f, width = 32f, height = 32f, what = "pause")
+        assertBox(box("task-run-now", 0), left = 280f, top = 167f, width = 32f, height = 32f, what = "run now")
+        assertBox(box("task-edit", 0), left = 318f, top = 167f, width = 32f, height = 32f, what = "edit")
         val delete = box("task-delete", 0)
         assertBox(delete, left = 356f, top = 167f, width = 32f, height = 32f, what = "delete")
         assertEquals(388.dp, delete.right)

@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -145,6 +147,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.draw.clip
+import app.hapi.companion.feature.chat.tasks.TaskMaker
+import app.hapi.companion.feature.chat.tasks.TaskPickerBridge
+import app.hapi.companion.feature.chat.tasks.TaskSaver
 
 
 /** Pending camera capture across rotation/process death: uri + scratch path. */
@@ -207,6 +212,7 @@ internal fun ChatScreen(
     val waiting by viewModel.waiting.collectAsState()
     val queuedRows = waiting.inPanel
     val taskList by viewModel.sessionTaskList.collectAsState()
+    val taskConfig by viewModel.config.collectAsState()
     // The notice of a stop, over the top of everything (web `ToastContainer`):
     // what it says is made here, from where the stop stands.
     val stopFacts by viewModel.stopNotice.collectAsState()
@@ -581,6 +587,10 @@ internal fun ChatScreen(
                     // Edge-to-edge (enforced by targetSdk 35+): the bar owns its own
                     // system insets — nav-bar padding when the keyboard is closed,
                     // IME padding when open (inset consumption prevents doubling).
+                    // Read here, above the padding that spends it: how much of the window the keyboard covers.
+                    val density = LocalDensity.current
+                    val imeBottom = WindowInsets.ime.getBottom(density)
+                    val keyboardHeight = with(density) { imeBottom.toDp() }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -661,6 +671,14 @@ internal fun ChatScreen(
                             pendingSchedule = pendingSchedule,
                             onScheduleSelected = viewModel::setPendingSchedule,
                             onClearSchedule = { viewModel.setPendingSchedule(null) },
+                            keyboardHeight = keyboardHeight,
+                            // The clock panel's task modes where the hub has the routes (web: no bridge on a hub that answers 404).
+                            tasks = if (taskList?.unsupported == true) null else TaskPickerBridge(
+                                composerText = { composerState.text },
+                                permissionMode = { taskConfig.permissionMode },
+                                modeLabel = { taskConfig.permissionModes.firstOrNull { it.wireId == taskConfig.permissionMode }?.label },
+                                make = TaskMaker { request, text, onDone -> viewModel.createTask(request, text, onDone) },
+                            ),
                             dictation = if (dictationAvailable) dictationState else null,
                             onDictationToggle = onDictationToggle,
                             onDictationCancel = { dictation?.cancel() },
@@ -775,7 +793,10 @@ internal fun ChatScreen(
         rows = queuedRows,
         // The session's tasks as this chat knows them (web `useSessionTasks`); null where it has no task store.
         tasks = taskList?.let { state ->
-            SessionTasksUi(state, viewModel::setTaskPaused, viewModel::runTaskNow, viewModel::deleteTask, viewModel::retryTaskList)
+            SessionTasksUi(
+                state, viewModel::setTaskPaused, viewModel::runTaskNow, viewModel::deleteTask, viewModel::retryTaskList,
+                onSave = TaskSaver { taskId, request, onDone -> viewModel.saveTask(taskId, request, onDone) },
+            )
         },
         open = pendingOpen,
         onOpenChange = { open ->

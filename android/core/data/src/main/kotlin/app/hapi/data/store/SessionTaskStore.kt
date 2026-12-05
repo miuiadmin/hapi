@@ -2,8 +2,11 @@ package app.hapi.data.store
 
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.SessionTasksApi
+import app.hapi.protocol.wire.CreateSessionTaskRequest
 import app.hapi.protocol.wire.SessionTask
 import app.hapi.protocol.wire.SessionTaskDeleteResponse
+import app.hapi.protocol.wire.SessionTaskItem
+import app.hapi.protocol.wire.SessionTaskRun
 import app.hapi.protocol.wire.UpdateSessionTaskRequest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
@@ -112,7 +115,12 @@ class SessionTaskStore(
         val state = flowOf(sessionId)
         try {
             val answer = api.listSessionTasks(sessionId)
-            state.update { SessionTasksState(tasks = answer.tasks, loaded = true, busy = it.busy) }
+            state.update { current ->
+                // A task a change is out for keeps what was shown of it until that change settles: a read that lands
+                // meanwhile still holds what the hub had before it.
+                val shown = current.tasks.filter { it.id in current.busy }.associateBy { it.id }
+                SessionTasksState(tasks = answer.tasks.map { shown[it.id] ?: it }, loaded = true, busy = current.busy)
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (e: Exception) {
@@ -128,12 +136,43 @@ class SessionTaskStore(
         }
     }
 
+    /**
+     * Makes a task. It joins the list when the hub answers with it (nothing is
+     * shown before: there is no task yet to show).
+     */
+    suspend fun create(sessionId: String, request: CreateSessionTaskRequest): Result<SessionTask> {
+        val outcome = asked { api.createSessionTask(sessionId, request).task }
+        outcome.getOrNull()?.let { task -> flowOf(sessionId).update { it.copy(tasks = upsertSessionTask(it.tasks, task)) } }
+        refresh(sessionId)
+        return outcome
+    }
+
     /** Pauses or resumes a task. The answer is the task as the hub has it. */
-    suspend fun setPaused(sessionId: String, taskId: String, paused: Boolean): Result<SessionTask> = change(
+    suspend fun setPaused(sessionId: String, taskId: String, paused: Boolean): Result<SessionTask> =
+        update(sessionId, taskId, UpdateSessionTaskRequest(paused = paused))
+
+    /**
+     * Any change to a task (web `updateTask`): whether it is paused, what it
+     * sends, how often, its limit. The row shows the change as the hub will
+     * apply it ([applySessionTaskEdit]) and is put back if the hub refuses it.
+     */
+    suspend fun update(sessionId: String, taskId: String, request: UpdateSessionTaskRequest): Result<SessionTask> = change(
         sessionId, taskId,
-        show = { tasks -> applySessionTaskPaused(tasks, taskId, paused) },
-        ask = { api.updateSessionTask(sessionId, taskId, UpdateSessionTaskRequest(paused = paused)).task },
+        show = { tasks -> tasks.map { if (it.id == taskId) applySessionTaskEdit(it, request, now()) else it } },
+        ask = { api.updateSessionTask(sessionId, taskId, request).task },
     )
+
+    /** The newest runs of the session's tasks; asked for while the history is open, as on the web. */
+    suspend fun runs(sessionId: String, limit: Int = 50): Result<List<SessionTaskRun>> =
+        asked { api.listSessionTaskRuns(sessionId, limit).runs }
+
+    private suspend fun <T> asked(ask: suspend () -> T): Result<T> = try {
+        Result.success(ask())
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (e: Exception) {
+        Result.failure<T>(e)
+    }
 
     /** Sends the task's next prompt now; the row is active and due at once until the hub answers. */
     suspend fun runNow(sessionId: String, taskId: String): Result<SessionTask> = change(
@@ -156,12 +195,13 @@ class SessionTaskStore(
         ask: suspend () -> T,
     ): Result<T> {
         val state = flowOf(sessionId)
-        val before = state.value.tasks
+        // Only this task's row is put back: a change to another task may have been shown or settled meanwhile.
+        val before = state.value.tasks.firstOrNull { it.id == taskId }
         state.update { it.copy(tasks = show(it.tasks), busy = it.busy + taskId) }
         val outcome = try {
             Result.success(ask())
         } catch (cancellation: CancellationException) {
-            state.update { it.copy(tasks = before, busy = it.busy - taskId) }
+            state.update { current -> current.copy(tasks = current.tasks.map { if (it.id == taskId) before ?: it else it }, busy = current.busy - taskId) }
             throw cancellation
         } catch (e: Exception) {
             Result.failure<T>(e)
@@ -174,7 +214,8 @@ class SessionTaskStore(
                 )
                 // The task is gone: the row stays as the change left it — not there.
                 isGone(outcome.exceptionOrNull()) -> current.copy(tasks = removeSessionTask(current.tasks, taskId), busy = current.busy - taskId)
-                else -> current.copy(tasks = before, busy = current.busy - taskId)
+                // Refused: the row goes back to what it was; the rest stays as it is.
+                else -> current.copy(tasks = current.tasks.map { if (it.id == taskId) before ?: it else it }, busy = current.busy - taskId)
             }
         }
         refresh(sessionId)
@@ -182,6 +223,37 @@ class SessionTaskStore(
     }
 
     private fun isGone(e: Throwable?): Boolean = (e as? ApiError)?.status == 404
+}
+
+/**
+ * Applies a change to the task as the hub will (web `applySessionTaskEdit`),
+ * so the row updates before the answer arrives.
+ */
+internal fun applySessionTaskEdit(task: SessionTask, request: UpdateSessionTaskRequest, now: Long): SessionTask {
+    var next = task
+    val paused = request.paused
+    if (paused != null) {
+        // The hub has no next run to show while the task is paused; a resumed one reports it.
+        next = next.copy(
+            state = if (paused) SessionTask.STATE_PAUSED else SessionTask.STATE_ACTIVE,
+            nextRunAt = if (paused) null else next.nextRunAt,
+            lastError = if (paused) next.lastError else null,
+        )
+    }
+    val text = request.text
+    if (text != null && next.isRepeat) next = next.copy(items = listOf(SessionTaskItem(text)))
+    val items = request.items
+    if (items != null && next.isQueue) next = next.copy(items = next.items.take(next.runCount) + items)
+    val interval = request.intervalMs
+    if (interval != null) {
+        // A new interval re-anchors an active task with nothing pending to now + interval.
+        next = next.copy(
+            intervalMs = interval,
+            nextRunAt = if (next.state == SessionTask.STATE_ACTIVE && !next.pending && next.runCount > 0) now + interval else next.nextRunAt,
+        )
+    }
+    request.maxRuns?.let { next = next.copy(maxRuns = it.value) }
+    return next
 }
 
 // ---- the list edits, apart from the store so they can be read on their own (web `applySessionTaskPaused`, …) ----

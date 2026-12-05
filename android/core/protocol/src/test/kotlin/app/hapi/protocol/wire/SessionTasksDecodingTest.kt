@@ -59,10 +59,50 @@ class SessionTasksDecodingTest {
 
     @Test
     fun `a change carries only what changes`() {
-        assertEquals("""{"paused":true}""", HapiJson.encodeToString(UpdateSessionTaskRequest.serializer(), UpdateSessionTaskRequest(paused = true)))
-        assertEquals("""{"paused":false}""", HapiJson.encodeToString(UpdateSessionTaskRequest.serializer(), UpdateSessionTaskRequest(paused = false)))
+        assertEquals("""{"paused":true}""", UpdateSessionTaskRequest(paused = true).toJson().toString())
+        assertEquals("""{"paused":false}""", UpdateSessionTaskRequest(paused = false).toJson().toString())
         // Nothing to change is not sent as a null: the key is left out (the hub wants at least one field).
-        assertEquals("""{}""", HapiJson.encodeToString(UpdateSessionTaskRequest.serializer(), UpdateSessionTaskRequest()))
+        assertEquals("""{}""", UpdateSessionTaskRequest().toJson().toString())
+    }
+
+    @Test
+    fun `a run limit removed is a null on purpose and an untouched one is not sent`() {
+        val removed = UpdateSessionTaskRequest(maxRuns = RunLimit.NONE).toJson().toString()
+        assertEquals("""{"maxRuns":null}""", removed, "the app's JSON leaves nulls out; here it is the meaning")
+        assertEquals("""{"maxRuns":7}""", UpdateSessionTaskRequest(maxRuns = RunLimit(7)).toJson().toString())
+        assertEquals("""{}""", UpdateSessionTaskRequest(paused = null, text = null, items = null, intervalMs = null, maxRuns = null).toJson().toString())
+    }
+
+    @Test
+    fun `the whole of a change`() {
+        val queue = UpdateSessionTaskRequest(
+            text = "look", items = listOf(SessionTaskItem("first"), SessionTaskItem("second")),
+            intervalMs = 600_000L, maxRuns = RunLimit(3),
+        ).toJson().toString()
+        assertEquals("""{"text":"look","items":[{"text":"first"},{"text":"second"}],"intervalMs":600000,"maxRuns":3}""", queue)
+    }
+
+    @Test
+    fun `a task to make`() {
+        assertEquals(
+            """{"kind":"repeat","intervalMs":600000,"text":"look","maxRuns":5}""",
+            HapiJson.encodeToString(CreateSessionTaskRequest.serializer(), CreateSessionTaskRequest.repeat("look", 600_000L, maxRuns = 5)),
+        )
+        assertEquals(
+            """{"kind":"queue","intervalMs":600000,"items":[{"text":"a"},{"text":"b"}],"startAt":9}""",
+            HapiJson.encodeToString(CreateSessionTaskRequest.serializer(), CreateSessionTaskRequest.queue(listOf("a", "b"), 600_000L, startAt = 9)),
+        )
+    }
+
+    @Test
+    fun `a run of a task as the hub writes it`() {
+        val run = HapiJson.decodeFromString<SessionTaskRun>(
+            """{"id":"r1","sessionId":"s1","taskId":"t1","taskKind":"queue","runNumber":2,"outcome":"sent","scheduledFor":5,"recordedAt":6,"takenAt":null,"detail":null,"preview":"second"}""",
+        )
+        assertEquals("queue", run.taskKind)
+        assertEquals(2, run.runNumber)
+        assertEquals("sent", run.outcome)
+        assertEquals("second", run.preview)
     }
 
     @Test

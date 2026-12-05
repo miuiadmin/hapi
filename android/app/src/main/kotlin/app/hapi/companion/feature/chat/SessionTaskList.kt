@@ -54,6 +54,10 @@ import app.hapi.data.store.SessionTasksState
 import app.hapi.protocol.wire.SessionTask
 import app.hapi.protocol.wire.SessionTaskError
 import kotlin.math.floor
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import app.hapi.companion.feature.chat.tasks.SessionTaskInlineEditor
+import app.hapi.companion.feature.chat.tasks.TaskSaver
 
 /** What the task part of the pending panel has, and what a row can ask for (web `SessionTaskList` with `useSessionTaskMutations`). */
 internal class SessionTasksUi(
@@ -62,6 +66,8 @@ internal class SessionTasksUi(
     val onRunNow: (taskId: String) -> Unit,
     val onDelete: (taskId: String) -> Unit,
     val onRetry: () -> Unit,
+    /** Sends a change to a task and answers once the hub has (web `updateTask`); null ⇒ the row has no edit button. */
+    val onSave: TaskSaver? = null,
 )
 
 /**
@@ -84,6 +90,11 @@ internal fun SessionTaskList(ui: SessionTasksUi, now: Long, modifier: Modifier =
     val tokens = MaterialTheme.hapiTokens
     val tasks = state.tasks
     val hasRepeat = tasks.any { it.isRepeat }
+    // Only one editor is open at a time (web `editingTaskId`).
+    var editingId by rememberSaveable { mutableStateOf<String?>(null) }
+    // The task being edited can leave the list without its row's buttons (an edit that ended it, a delete on another
+    // device, a finish): the editor goes with its row, as on Cancel.
+    LaunchedEffect(tasks) { if (editingId != null && tasks.none { it.id == editingId }) editingId = null }
     Column(modifier.fillMaxWidth().testTag("session-tasks")) {
         // One child, laid out here: the web's margins between the error line, the list and the two rules are its own.
         PendingSection(stringResource(R.string.tasks_title), tasks.size, icon = HapiIcons.TaskRepeat) {
@@ -104,15 +115,21 @@ internal fun SessionTaskList(ui: SessionTasksUi, now: Long, modifier: Modifier =
                 // The list is not capped: the panel's body scrolls, and an editor opens inside the list under its row.
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     tasks.forEach { task ->
-                        key(task.id) { SessionTaskRow(task, state.isBusy(task.id), ui, now) }
+                        key(task.id) {
+                            SessionTaskRow(
+                                task, state.isBusy(task.id), ui, now,
+                                editing = editingId == task.id,
+                                onEditingChange = { editingId = if (it) task.id else null },
+                            )
+                        }
                     }
                 }
                 // The open editor carries these rules for the task being edited; the list's own lines would say them twice.
-                if (hasRepeat) {
+                if (editingId == null && hasRepeat) {
                     Spacer(Modifier.height(4.dp))
                     Text(stringResource(R.string.tasks_hint_skip), style = taskLineStyle, color = tokens.hint)
                 }
-                if (tasks.isNotEmpty()) {
+                if (editingId == null && tasks.isNotEmpty()) {
                     Spacer(Modifier.height(2.dp))
                     Text(stringResource(R.string.tasks_hint_wake), style = taskLineStyle, color = tokens.hint)
                 }
@@ -198,12 +215,21 @@ internal fun taskCadenceLabel(task: SessionTask): String {
  * and Delete. While one of its requests is out the row's buttons wait.
  */
 @Composable
-private fun SessionTaskRow(task: SessionTask, busy: Boolean, ui: SessionTasksUi, now: Long) {
+private fun SessionTaskRow(
+    task: SessionTask,
+    busy: Boolean,
+    ui: SessionTasksUi,
+    now: Long,
+    /** The row's editor is open under it; [onEditingChange] says which way the ✎ was pressed. */
+    editing: Boolean,
+    onEditingChange: (Boolean) -> Unit,
+) {
     val tokens = MaterialTheme.hapiTokens
     var confirming by remember(task.id) { mutableStateOf(false) }
     val question = stringResource(R.string.tasks_confirm_delete)
     val shape = RoundedCornerShape(8.dp)
-    Row(
+    // The web's `li`: the card, holding the row and — while the task is edited — the editor under it (`flex flex-col gap-1`).
+    Column(
         Modifier
             .fillMaxWidth()
             .shadow(1.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = CARD_SHADOW), spotColor = Color.Black.copy(alpha = CARD_SHADOW))
@@ -211,71 +237,86 @@ private fun SessionTaskRow(task: SessionTask, busy: Boolean, ui: SessionTasksUi,
             .background(tokens.secondaryBg)
             .testTag("task-row")
             .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Column(Modifier.weight(1f)) {
-            TaskMetaLine(task)
-            Text(
-                text = displayedSessionTaskPrompt(task),
-                style = HapiTypography.wholeLines(MaterialTheme.typography.bodyLarge),
-                color = tokens.fg,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.testTag("task-prompt"),
-            )
-            if (confirming) {
-                // The group's label carries the question for screen readers.
-                Text(question, style = taskLineStyle, color = tokens.fg, modifier = Modifier.padding(top = 4.dp).testTag("task-question"))
-            } else {
-                // The visible line counts down every minute.
-                val kind = taskStatusKind(task, now)
-                val text = when (kind) {
-                    TaskStatusKind.PAUSED -> stringResource(R.string.tasks_paused)
-                    TaskStatusKind.HELD_UP -> taskErrorText(task.lastError.orEmpty())
-                    TaskStatusKind.WAITING -> stringResource(R.string.tasks_sent_waiting)
-                    TaskStatusKind.STARTING -> stringResource(R.string.tasks_starting)
-                    TaskStatusKind.DUE_NOW -> stringResource(R.string.tasks_due_now)
-                    TaskStatusKind.NEXT_RUN -> stringResource(R.string.tasks_next_run, formatFutureRelativeTime(task.nextRunAt ?: now, now))
-                }
-                // A held-up line is the web's warning colour, a variable it never defines: it reads in the foreground colour.
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                TaskMetaLine(task)
                 Text(
-                    text = text,
-                    style = taskLineStyle,
-                    color = if (kind == TaskStatusKind.HELD_UP) tokens.fg else tokens.hint,
-                    // The tag inside the margin: the node is the line itself, not the 4 above it.
-                    modifier = Modifier.padding(top = 4.dp).testTag("task-status"),
+                    text = displayedSessionTaskPrompt(task),
+                    style = HapiTypography.wholeLines(MaterialTheme.typography.bodyLarge),
+                    color = tokens.fg,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("task-prompt"),
                 )
+                if (confirming) {
+                    // The group's label carries the question for screen readers.
+                    Text(question, style = taskLineStyle, color = tokens.fg, modifier = Modifier.padding(top = 4.dp).testTag("task-question"))
+                } else {
+                    // The visible line counts down every minute.
+                    val kind = taskStatusKind(task, now)
+                    val text = when (kind) {
+                        TaskStatusKind.PAUSED -> stringResource(R.string.tasks_paused)
+                        TaskStatusKind.HELD_UP -> taskErrorText(task.lastError.orEmpty())
+                        TaskStatusKind.WAITING -> stringResource(R.string.tasks_sent_waiting)
+                        TaskStatusKind.STARTING -> stringResource(R.string.tasks_starting)
+                        TaskStatusKind.DUE_NOW -> stringResource(R.string.tasks_due_now)
+                        TaskStatusKind.NEXT_RUN -> stringResource(R.string.tasks_next_run, formatFutureRelativeTime(task.nextRunAt ?: now, now))
+                    }
+                    // A held-up line is the web's warning colour, a variable it never defines: it reads in the foreground colour.
+                    Text(
+                        text = text,
+                        style = taskLineStyle,
+                        color = if (kind == TaskStatusKind.HELD_UP) tokens.fg else tokens.hint,
+                        // The tag inside the margin: the node is the line itself, not the 4 above it.
+                        modifier = Modifier.padding(top = 4.dp).testTag("task-status"),
+                    )
+                }
+            }
+            if (confirming) {
+                Row(
+                    Modifier.testTag("task-confirm").semantics { contentDescription = question },
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TaskTextButton(stringResource(R.string.tasks_keep_task), tokens.bg, tokens.fg, enabled = !busy, onClick = { confirming = false }, tag = "task-keep")
+                    TaskTextButton(stringResource(R.string.tasks_confirm_delete_button), DeleteRed, Color.White, enabled = !busy, onClick = { ui.onDelete(task.id) }, tag = "task-confirm-delete")
+                }
+            } else {
+                // At the top of the row, as on the web (`items-start`): the buttons stand on the task's first line.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val paused = task.isPaused
+                    TaskIconButton(
+                        label = stringResource(if (paused) R.string.tasks_resume else R.string.tasks_pause),
+                        enabled = !busy,
+                        onClick = { ui.onSetPaused(task.id, !paused) },
+                        tag = "task-toggle",
+                        icon = if (paused) TaskPlayIcon else TaskPauseIcon,
+                    )
+                    // A task with a prompt still waiting cannot run again: the hub keeps one prompt per task.
+                    TaskIconButton(
+                        label = stringResource(if (task.pending) R.string.tasks_prompt_pending else R.string.tasks_run_now),
+                        enabled = !busy && !task.pending,
+                        onClick = { ui.onRunNow(task.id) },
+                        tag = "task-run-now",
+                        icon = TaskRunNowIcon,
+                    )
+                    TaskIconButton(
+                        stringResource(R.string.tasks_edit), enabled = !busy,
+                        onClick = { onEditingChange(!editing) }, tag = "task-edit", icon = HapiIcons.QueueEdit,
+                    )
+                    TaskIconButton(
+                        stringResource(R.string.tasks_delete), enabled = !busy,
+                        onClick = {
+                            onEditingChange(false)
+                            confirming = true
+                        }, tag = "task-delete", icon = HapiIcons.QueueCross,
+                    )
+                }
             }
         }
-        if (confirming) {
-            Row(
-                Modifier.testTag("task-confirm").semantics { contentDescription = question },
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                TaskTextButton(stringResource(R.string.tasks_keep_task), tokens.bg, tokens.fg, enabled = !busy, onClick = { confirming = false }, tag = "task-keep")
-                TaskTextButton(stringResource(R.string.tasks_confirm_delete_button), DeleteRed, Color.White, enabled = !busy, onClick = { ui.onDelete(task.id) }, tag = "task-confirm-delete")
-            }
-        } else {
-            // At the top of the row, as on the web (`items-start`): the buttons stand on the task's first line.
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val paused = task.isPaused
-                TaskIconButton(
-                    label = stringResource(if (paused) R.string.tasks_resume else R.string.tasks_pause),
-                    enabled = !busy,
-                    onClick = { ui.onSetPaused(task.id, !paused) },
-                    tag = "task-toggle",
-                    icon = if (paused) TaskPlayIcon else TaskPauseIcon,
-                )
-                // A task with a prompt still waiting cannot run again: the hub keeps one prompt per task.
-                TaskIconButton(
-                    label = stringResource(if (task.pending) R.string.tasks_prompt_pending else R.string.tasks_run_now),
-                    enabled = !busy && !task.pending,
-                    onClick = { ui.onRunNow(task.id) },
-                    tag = "task-run-now",
-                    icon = TaskRunNowIcon,
-                )
-                TaskIconButton(stringResource(R.string.tasks_delete), enabled = !busy, onClick = { confirming = true }, tag = "task-delete", icon = HapiIcons.QueueCross)
-            }
+        if (editing) {
+            ui.onSave?.let { save -> SessionTaskInlineEditor(task, busy = busy, save = save, onCancel = { onEditingChange(false) }) }
         }
     }
 }
@@ -305,7 +346,7 @@ private fun TaskMetaLine(task: SessionTask) {
  * is 40% opaque.
  */
 @Composable
-private fun TaskIconButton(label: String, enabled: Boolean, onClick: () -> Unit, tag: String, icon: ImageVector) {
+internal fun TaskIconButton(label: String, enabled: Boolean, onClick: () -> Unit, tag: String, icon: ImageVector) {
     Box(
         Modifier
             // The web's `disabled:opacity-40`: a layer that is always there, so the button is drawn on a device either way.
@@ -326,7 +367,7 @@ private fun TaskIconButton(label: String, enabled: Boolean, onClick: () -> Unit,
  * text-xs font-medium`): 24px tall, in the colours it is given.
  */
 @Composable
-private fun TaskTextButton(text: String, background: Color, foreground: Color, enabled: Boolean = true, onClick: () -> Unit, tag: String) {
+internal fun TaskTextButton(text: String, background: Color, foreground: Color, enabled: Boolean = true, onClick: () -> Unit, tag: String) {
     Box(
         Modifier
             .taskAlpha(enabled)

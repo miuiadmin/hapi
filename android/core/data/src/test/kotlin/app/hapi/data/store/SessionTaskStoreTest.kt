@@ -2,6 +2,8 @@ package app.hapi.data.store
 
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.SessionTasksApi
+import app.hapi.protocol.wire.CreateSessionTaskRequest
+import app.hapi.protocol.wire.RunLimit
 import app.hapi.protocol.wire.SessionTask
 import app.hapi.protocol.wire.SessionTaskDeleteResponse
 import app.hapi.protocol.wire.SessionTaskError
@@ -48,6 +50,7 @@ private class FakeHub(initial: List<SessionTask> = emptyList()) : SessionTasksAp
     var onUpdate: suspend (String, UpdateSessionTaskRequest) -> SessionTaskResponse = { id, request -> updateLikeTheHub(id, request) }
     var onRun: suspend (String) -> SessionTaskResponse = { id -> runLikeTheHub(id) }
     var onDelete: suspend (String) -> SessionTaskDeleteResponse = { id -> deleteLikeTheHub(id) }
+    var onCreate: suspend (CreateSessionTaskRequest) -> SessionTaskResponse = { request -> makeLikeTheHub(request) }
 
     override suspend fun listSessionTasks(sessionId: String): SessionTaskListResponse {
         calls += "list"
@@ -69,6 +72,13 @@ private class FakeHub(initial: List<SessionTask> = emptyList()) : SessionTasksAp
         return onDelete(taskId)
     }
 
+    override suspend fun createSessionTask(sessionId: String, request: CreateSessionTaskRequest): SessionTaskResponse {
+        calls += "create:${request.kind}"
+        return onCreate(request)
+    }
+
+    override suspend fun listSessionTaskRuns(sessionId: String, limit: Int?) = app.hapi.protocol.wire.SessionTaskRunListResponse()
+
     suspend fun updateLikeTheHub(id: String, request: UpdateSessionTaskRequest): SessionTaskResponse {
         val paused = request.paused == true
         replace(id) { it.copy(state = if (paused) SessionTask.STATE_PAUSED else SessionTask.STATE_ACTIVE, nextRunAt = if (paused) null else it.nextRunAt, lastError = if (paused) it.lastError else null) }
@@ -77,6 +87,23 @@ private class FakeHub(initial: List<SessionTask> = emptyList()) : SessionTasksAp
 
     suspend fun runLikeTheHub(id: String): SessionTaskResponse {
         replace(id) { it.copy(state = SessionTask.STATE_ACTIVE, lastError = null, nextRunAt = 0L) }
+        return SessionTaskResponse(held.first { it.id == id })
+    }
+
+    /** As the hub makes one: the task with a new id, its first run at `startAt` or now. */
+    suspend fun makeLikeTheHub(request: CreateSessionTaskRequest, now: Long = 1_797_000_000_000L): SessionTaskResponse {
+        val made = SessionTask(
+            id = "n${held.size + 1}", sessionId = "s1", kind = request.kind, state = SessionTask.STATE_ACTIVE,
+            items = (if (request.kind == SessionTask.KIND_REPEAT) listOfNotNull(request.text) else request.items.orEmpty().map { it.text }).map { SessionTaskItem(it) },
+            intervalMs = request.intervalMs, maxRuns = request.maxRuns, nextRunAt = request.startAt ?: now, startAt = request.startAt ?: now, createdAt = now, updatedAt = now,
+        )
+        held += made
+        return SessionTaskResponse(made)
+    }
+
+    /** As the hub changes one: everything a change may carry. */
+    suspend fun changeLikeTheHub(id: String, request: UpdateSessionTaskRequest): SessionTaskResponse {
+        replace(id) { it.copy(items = request.items?.let { new -> it.items.take(it.runCount) + new } ?: request.text?.let { text -> listOf(SessionTaskItem(text)) } ?: it.items, intervalMs = request.intervalMs ?: it.intervalMs, maxRuns = request.maxRuns?.value ?: it.maxRuns) }
         return SessionTaskResponse(held.first { it.id == id })
     }
 
@@ -106,7 +133,10 @@ class SessionTaskStoreTest {
         nextRunAt: Long? = now + 60_000,
         pending: Boolean = false,
         lastError: String? = null,
-    ) = plain(id).copy(state = state, nextRunAt = nextRunAt, pending = pending, lastError = lastError)
+        kind: String = SessionTask.KIND_REPEAT,
+        items: List<String> = listOf("prompt $id"),
+        runCount: Int = 0,
+    ) = plain(id).copy(state = state, nextRunAt = nextRunAt, pending = pending, lastError = lastError, kind = kind, items = items.map { SessionTaskItem(it) }, runCount = runCount)
 
     private fun two() = listOf(task("a"), task("b"))
 
@@ -332,6 +362,108 @@ class SessionTaskStoreTest {
         status = 404
         assertTrue(store.delete("s1", "a").isFailure)
         assertEquals(listOf("b"), store.current("s1").tasks.map { it.id })
+    }
+
+    // -------------------------------------------------------------- making one --
+
+    @Test
+    fun `a made task joins the list when the hub answers with it`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val hub = FakeHub(two()).apply { onCreate = { request -> gate.await(); makeLikeTheHub(request) } }
+        val store = SessionTaskStore(hub, eagerScope())
+        store.refreshNow("s1")
+        val making = async { store.create("s1", CreateSessionTaskRequest.repeat("look", 600_000L, maxRuns = 5)) }
+        runCurrent()
+        // Nothing is shown before there is a task to show.
+        assertEquals(listOf("a", "b"), store.current("s1").tasks.map { it.id })
+
+        gate.complete(Unit)
+        val made = making.await().getOrThrow()
+        assertEquals("n3", made.id)
+        assertEquals(5, made.maxRuns)
+        assertEquals(listOf("a", "b", "n3"), store.current("s1").tasks.map { it.id })
+        assertEquals(listOf("create:repeat"), hub.calls.filter { it.startsWith("create") })
+        assertEquals(2, hub.reads)
+    }
+
+    @Test
+    fun `a task the hub would not make is not shown`() = runTest {
+        val hub = FakeHub(two()).apply { onCreate = { throw ApiError(status = 400, code = "too_many_tasks", body = """{"error":"too many","code":"too_many_tasks"}""") } }
+        val store = SessionTaskStore(hub, eagerScope())
+        store.refreshNow("s1")
+        val refused = store.create("s1", CreateSessionTaskRequest.queue(listOf("x"), 600_000L)).exceptionOrNull() as ApiError
+        assertEquals("too_many_tasks", refused.code)
+        assertEquals(listOf("a", "b"), store.current("s1").tasks.map { it.id })
+    }
+
+    // ---------------------------------------------------------------- editing one --
+
+    @Test
+    fun `a change shows as the hub will apply it and stays when the hub takes it`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val hub = FakeHub(two()).apply { onUpdate = { id, request -> gate.await(); changeLikeTheHub(id, request) } }
+        val store = SessionTaskStore(hub, eagerScope(), now = { now })
+        store.refreshNow("s1")
+        // "a" has run once, so its new interval re-anchors it.
+        hub.held[0] = hub.held[0].copy(runCount = 1)
+        store.refreshNow("s1")
+        val saving = async { store.update("s1", "a", UpdateSessionTaskRequest(text = "new words", intervalMs = 3_600_000L, maxRuns = RunLimit.NONE)) }
+        runCurrent()
+        val shown = store.current("s1").tasks.first { it.id == "a" }
+        assertEquals(listOf("new words"), shown.items.map { it.text })
+        assertEquals(3_600_000L, shown.intervalMs)
+        assertEquals(now + 3_600_000L, shown.nextRunAt, "a new interval re-anchors a task that has run")
+        assertTrue(store.current("s1").isBusy("a"))
+
+        gate.complete(Unit)
+        val saved = saving.await().getOrThrow()
+        assertEquals(listOf("new words"), saved.items.map { it.text })
+        assertEquals(3_600_000L, saved.intervalMs)
+        assertEquals(3, hub.reads)
+    }
+
+    @Test
+    fun `a change the hub refuses puts its own row back and leaves the others`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val hub = FakeHub(two()).apply {
+            onUpdate = { id, request ->
+                if (id != "a") throw ApiError(status = 400, code = "wrong_task_kind", body = """{"error":"no","code":"wrong_task_kind"}""")
+                gate.await()
+                changeLikeTheHub(id, request)
+            }
+        }
+        val store = SessionTaskStore(hub, eagerScope(), now = { now })
+        store.refreshNow("s1")
+        val toKeep = async { store.update("s1", "a", UpdateSessionTaskRequest(intervalMs = 3_600_000L)) }
+        runCurrent()
+        assertEquals(3_600_000L, store.current("s1").tasks[0].intervalMs, "shown at once, while its answer is out")
+        // "b" is refused meanwhile: its row goes back; "a", still out, stays as it was shown.
+        assertTrue(store.update("s1", "b", UpdateSessionTaskRequest(intervalMs = 3_600_000L)).isFailure)
+        assertEquals(600_000L, store.current("s1").tasks[1].intervalMs)
+        assertEquals(3_600_000L, store.current("s1").tasks[0].intervalMs)
+
+        gate.complete(Unit)
+        toKeep.await().getOrThrow()
+        assertEquals(3_600_000L, store.current("s1").tasks[0].intervalMs)
+    }
+
+    @Test
+    fun `the list edits as the hub makes them`() {
+        val queue = task("q", kind = SessionTask.KIND_QUEUE, runCount = 1, items = listOf("sent", "left one", "left two"))
+
+        // A repeat task's change: its one prompt; the limit set, or removed with a null on purpose; a paused task keeps its next time.
+        val repeat = task("r", nextRunAt = now + 60_000, runCount = 1)
+        val edited = applySessionTaskEdit(repeat, UpdateSessionTaskRequest(text = "new", maxRuns = RunLimit(4)), now)
+        assertEquals(listOf("new"), edited.items.map { it.text })
+        assertEquals(4, edited.maxRuns)
+        assertNull(applySessionTaskEdit(repeat, UpdateSessionTaskRequest(maxRuns = RunLimit.NONE), now).maxRuns)
+        assertEquals(repeat, applySessionTaskEdit(repeat, UpdateSessionTaskRequest(), now), "a change with nothing in it changes nothing")
+        // A queue's change replaces what it has not sent; what it sent stays.
+        assertEquals(listOf("sent", "x", "y"), applySessionTaskEdit(queue, UpdateSessionTaskRequest(items = listOf(SessionTaskItem("x"), SessionTaskItem("y"))), now).items.map { it.text })
+        // A new interval re-anchors an active task with nothing pending that has run; not one that never ran, nor a paused one.
+        assertEquals(now + 7_200_000L, applySessionTaskEdit(repeat, UpdateSessionTaskRequest(intervalMs = 7_200_000L), now).nextRunAt)
+        assertEquals(now + 60_000L, applySessionTaskEdit(repeat.copy(runCount = 0), UpdateSessionTaskRequest(intervalMs = 7_200_000L), now).nextRunAt)
+        assertEquals(now + 60_000L, applySessionTaskEdit(repeat.copy(state = SessionTask.STATE_PAUSED, nextRunAt = now + 60_000L), UpdateSessionTaskRequest(intervalMs = 7_200_000L), now).nextRunAt)
     }
 
     // ------------------------------------------------------------ the list edits --
