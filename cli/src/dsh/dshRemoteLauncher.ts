@@ -312,7 +312,6 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             }
 
             // Snapshot before any await in this iteration: a user stop that
-            // Snapshot before any await in this iteration: a user stop that
             // lands while the dequeued batch waits for a pending close (or for
             // the respawn) resets the queue, but a batch already removed by
             // waitForMessagesAndGetAsString cannot be discarded that way — the
