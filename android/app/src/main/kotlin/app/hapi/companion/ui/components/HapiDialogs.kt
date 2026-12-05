@@ -74,6 +74,12 @@ fun HapiAlertDialog(
     title: (@Composable () -> Unit)? = null,
     text: (@Composable () -> Unit)? = null,
     /**
+     * A header the dialog is given whole, in the place of [title] and [text] — for one whose title and
+     * description share their row with a button (the Codex history import's). It starts where the title
+     * would, and the body follows 16px under it (`mt-4`).
+     */
+    header: (@Composable () -> Unit)? = null,
+    /**
      * Something shown rather than said: the dialog's body under its header,
      * 12px below it (`mt-3`), in the foreground colour, at most three
      * quarters of the window high and scrolled inside
@@ -90,6 +96,13 @@ fun HapiAlertDialog(
      * button (`pr-12`) kept clear as ever — on a phone too, where the web's other headers are centred.
      */
     headerAlignStart: Boolean = false,
+    /**
+     * How far the dialog keeps from the screen's edges on a phone. The web's dialog is `w-[calc(100vw-24px)]`
+     * — 12px from each edge — under its own maximum; the ones that cap themselves at `max-w-sm` (the rename
+     * dialog, the confirmations) come to 384 wide on a 412 phone, 14px from each edge, and that is how every
+     * dialog of the app was drawn until 2026-12-05. The history-import dialogs have no such cap: 12px.
+     */
+    edgeInset: Dp = 14.dp,
 ) {
     val tokens = MaterialTheme.hapiTokens
     val hint = MaterialTheme.hapi.hint
@@ -103,13 +116,20 @@ fun HapiAlertDialog(
         lineHeight = if (headerAlignStart) 16.sp else titleLineHeight,
     )
     val bodyStyle = MaterialTheme.typography.bodyMedium
+    // `mt-4` under a whole header, `mt-3` under a title and a description, nothing above a body that has neither.
+    val bodyTop = when {
+        header != null -> 16.dp
+        title != null || text != null -> 12.dp
+        else -> 0.dp
+    }
     Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         DisableDialogWindowAnimation()
+        WebDialogScrim()
         val scale = rememberIosPopupScale(initialScale = 0.92f)
         Surface(
             modifier = modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp)
+                .padding(horizontal = edgeInset)
                 .widthIn(max = 512.dp)
                 .graphicsLayer {
                     scaleX = scale
@@ -128,6 +148,9 @@ fun HapiAlertDialog(
                             CompositionLocalProvider(LocalContentColor provides tokens.fg) { icon() }
                         }
                     }
+                    if (header != null) {
+                        Box(Modifier.fillMaxWidth()) { header() }
+                    }
                     if (title != null) {
                         // `min-h-6 px-10 text-center`: the title keeps clear of the close button.
                         Box(
@@ -142,12 +165,18 @@ fun HapiAlertDialog(
                     }
                     // `space-y-1.5` between a header's title and its description.
                     if (text != null) {
-                        Box(Modifier.padding(top = if (title != null) 6.dp else 0.dp)) {
+                        // A header at the left keeps the 48px before the close button clear under its description too
+                        // (the web's `DialogHeader` has `pr-12`): 308 wide, in a 388 dialog.
+                        Box(
+                            Modifier
+                                .padding(top = if (title != null) 6.dp else 0.dp)
+                                .then(if (headerAlignStart) Modifier.padding(end = 48.dp) else Modifier),
+                        ) {
                             CompositionLocalProvider(LocalTextStyle provides bodyStyle, LocalContentColor provides hint) { text() }
                         }
                     }
                     if (content != null) {
-                        BoxWithConstraints(modifier = Modifier.padding(top = if (title != null || text != null) 12.dp else 0.dp)) {
+                        BoxWithConstraints(modifier = Modifier.padding(top = bodyTop)) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()

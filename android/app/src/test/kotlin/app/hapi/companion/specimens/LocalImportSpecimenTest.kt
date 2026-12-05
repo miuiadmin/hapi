@@ -131,16 +131,16 @@ class LocalImportSpecimenTest {
      * hairline), three rows of 71 with a hairline between; and Cancel and Import 12 under the box, 36 tall, 8
      * apart, the last ending 16 inside.
      *
-     * The web's dialog is 388 wide, 12 from each edge (`w-[calc(100vw-24px)]`); the app's shared dialog is 384,
-     * 14 from each edge (measured so from an older reference), so what spans the dialog is 4 narrower here, and
-     * what stands at its end 2 further in. That 4 is the shared dialog's to settle, not this dialog's.
+     * The dialog is 388 wide, 12 from each edge, as the web's: `w-[calc(100vw-24px)]`, which `max-w-xl` does not
+     * cap on a 412 phone. (The web's `max-w-sm` dialogs — the rename one, the confirmations — are 384, 14 from
+     * each edge, and that is how every dialog of the app was drawn until 2026-12-05.)
      */
     @Test
     fun theDialogIsTheWebDialog() {
         showDialog(SpecimenTheme.Light, LocalImportFlavor.Claude, claudeDialog())
         val dialog = box(tag("hapi-dialog"))
-        assertClose(14.dp, dialog.left, "the shared dialog's place: 14px from the screen's edge (the web's here: 12)")
-        assertClose(384.dp, dialog.width(), "the screen less 28 (the web's here: less 24)")
+        assertClose(12.dp, dialog.left, "the web's place: 12px from the screen's edge")
+        assertClose(388.dp, dialog.width(), "the screen less 24")
         assertClose(573.dp, dialog.height(), "its height: 16 + 62 + 12 + 467 + 16")
         fun rel(node: SemanticsNode): DpRect = node.rect().let { DpRect(it.left - dialog.left, it.top - dialog.top, it.right - dialog.left, it.bottom - dialog.top) }
         fun rel(node: androidx.compose.ui.test.SemanticsNodeInteraction): DpRect = rel(node.fetchSemanticsNode())
@@ -148,28 +148,28 @@ class LocalImportSpecimenTest {
         val title = rel(tag("local-import-title"))
         assertBox(title, left = 16f, top = 16f, width = 147f, height = 16f, "the title: a 16px line at 16 and 16 (its width is its words')", slack = 60f)
         assertClose(16.dp, box(text("导入 Claude sessions")).left - dialog.left, "the title reads from the left")
-        assertBox(rel(tag("local-import-description")), left = 16f, top = 38f, width = 352f, height = 40f, "the description: 6 under the title, two lines")
-        assertBox(rel(tag("local-import-warning")), left = 16f, top = 90f, width = 352f, height = 66f, "the amber warning")
+        assertBox(rel(tag("local-import-description")), left = 16f, top = 38f, width = 308f, height = 40f, "the description: 6 under the title, two lines, 48 kept for the close button")
+        assertBox(rel(tag("local-import-warning")), left = 16f, top = 90f, width = 356f, height = 66f, "the amber warning")
 
         val count = box(text("已选择 1 个"))
         assertClose(16.dp, count.left - dialog.left, "the count reads from the left")
         assertClose(16.dp, count.height(), "a 12/16 line")
         val clearAll = rel(tag("local-import-clear-all"))
         val selectAll = rel(tag("local-import-select-all"))
-        assertBox(clearAll, left = 200f, top = 168f, width = 80f, height = 32f, "Clear all: a small secondary button")
-        assertBox(selectAll, left = 288f, top = 168f, width = 80f, height = 32f, "Select all")
+        assertBox(clearAll, left = 204f, top = 168f, width = 80f, height = 32f, "Clear all: a small secondary button")
+        assertBox(selectAll, left = 292f, top = 168f, width = 80f, height = 32f, "Select all")
         assertClose(8.dp, selectAll.left - clearAll.right, "8 apart")
-        assertClose(368.dp, selectAll.right, "the last ends 16 inside")
+        assertClose(372.dp, selectAll.right, "the last ends 16 inside")
         assertClose(clearAll.midY(), count.midY(), "the count is on the buttons' middle")
 
-        assertBox(rel(tag("local-import-directory")), left = 16f, top = 212f, width = 352f, height = 24f, "the directory: a bare 24px select")
+        assertBox(rel(tag("local-import-directory")), left = 16f, top = 212f, width = 356f, height = 24f, "the directory: a bare 24px select")
         assertClose(16.dp, box(text("全部目录")).left - dialog.left, "its text reads from the left")
-        assertBox(rel(tag("local-import-search")), left = 16f, top = 244f, width = 352f, height = 36f, "the search: 8 under the directory")
+        assertBox(rel(tag("local-import-search")), left = 16f, top = 244f, width = 356f, height = 36f, "the search: 8 under the directory")
 
-        assertBox(rel(tag("local-import-list")), left = 16f, top = 292f, width = 352f, height = 217f, "the box of rows: 12 under the search")
+        assertBox(rel(tag("local-import-list")), left = 16f, top = 292f, width = 356f, height = 217f, "the box of rows: 12 under the search")
         val rows = compose.onAllNodesWithTag("local-import-row", useUnmergedTree = true).fetchSemanticsNodes()
         assertEquals(3, rows.size)
-        assertBox(rel(rows[0]), left = 17f, top = 293f, width = 350f, height = 71f, "the first row: inside the box's hairline")
+        assertBox(rel(rows[0]), left = 17f, top = 293f, width = 354f, height = 71f, "the first row: inside the box's hairline")
         assertClose(72.dp, rel(rows[1]).top - rel(rows[0]).top, "the second row: 72 under the first, the hairline included")
         assertClose(215.dp, rel(rows[2]).bottom - rel(rows[0]).top, "the last row ends a hairline short of the box's bottom: 71 + 1 + 71 + 1 + 71")
         assertBox(rel(compose.onAllNodesWithTag("local-import-checkbox", useUnmergedTree = true)[0]), left = 29f, top = 305f, width = 16f, height = 16f, "the checkbox: 12 in, 4 down")
@@ -188,13 +188,13 @@ class LocalImportSpecimenTest {
 
         val cancel = rel(tag("local-import-cancel"))
         val confirm = rel(tag("local-import-confirm"))
-        assertBox(cancel, left = 240f, top = 521f, width = 60f, height = 36f, "Cancel: 12 under the box")
-        assertBox(confirm, left = 308f, top = 521f, width = 60f, height = 36f, "Import")
+        assertBox(cancel, left = 244f, top = 521f, width = 60f, height = 36f, "Cancel: 12 under the box")
+        assertBox(confirm, left = 312f, top = 521f, width = 60f, height = 36f, "Import")
         assertClose(8.dp, confirm.left - cancel.right, "8 apart")
-        assertClose(368.dp, confirm.right, "the last ends 16 inside")
+        assertClose(372.dp, confirm.right, "the last ends 16 inside")
         assertClose(16.dp, dialog.bottom - confirm.bottom, "and 16 above the bottom")
         val close = rel(tag("hapi-dialog-close"))
-        assertBox(close, left = 340f, top = 12f, width = 32f, height = 32f, "the close button: 12 inside the edge")
+        assertBox(close, left = 344f, top = 12f, width = 32f, height = 32f, "the close button: 12 inside the edge")
     }
 
     /**
@@ -209,10 +209,10 @@ class LocalImportSpecimenTest {
         assertClose(423.dp, dialog.height(), "16 + 62 + 12 + 317 + 16")
         fun rel(node: SemanticsNode): DpRect = node.rect().let { DpRect(it.left - dialog.left, it.top - dialog.top, it.right - dialog.left, it.bottom - dialog.top) }
         fun rel(node: androidx.compose.ui.test.SemanticsNodeInteraction): DpRect = rel(node.fetchSemanticsNode())
-        assertBox(rel(tag("local-import-select-all")), left = 288f, top = 90f, width = 80f, height = 32f, "the count row 12 under the header")
+        assertBox(rel(tag("local-import-select-all")), left = 292f, top = 90f, width = 80f, height = 32f, "the count row 12 under the header")
         // The page's directory field behind the dialog says the same: the dialog's is the last one.
         assertEquals("/data/github/hapi", compose.onAllNodesWithText("/data/github/hapi", useUnmergedTree = true).onLast().fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].first().text, "the filter is the form's directory")
-        assertBox(rel(tag("local-import-list")), left = 16f, top = 214f, width = 352f, height = 145f, "two rows and the hairline between")
+        assertBox(rel(tag("local-import-list")), left = 16f, top = 214f, width = 356f, height = 145f, "two rows and the hairline between")
         assertEquals(2, compose.onAllNodesWithTag("local-import-row", useUnmergedTree = true).fetchSemanticsNodes().size)
         assertEquals("已选择 0 个", text("已选择 0 个").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].first().text)
     }
@@ -225,10 +225,10 @@ class LocalImportSpecimenTest {
         assertClose(362.dp, dialog.height(), "16 + 62 + 12 + 256 + 16")
         fun rel(node: SemanticsNode): DpRect = node.rect().let { DpRect(it.left - dialog.left, it.top - dialog.top, it.right - dialog.left, it.bottom - dialog.top) }
         fun rel(node: androidx.compose.ui.test.SemanticsNodeInteraction): DpRect = rel(node.fetchSemanticsNode())
-        assertBox(rel(tag("local-import-list")), left = 16f, top = 212f, width = 352f, height = 86f, "the box: 32 + 20 + 32 and its hairline")
+        assertBox(rel(tag("local-import-list")), left = 16f, top = 212f, width = 356f, height = 86f, "the box: 32 + 20 + 32 and its hairline")
         assertEquals("没有找到可导入的 Claude session。", text("没有找到可导入的 Claude session。").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].first().text)
         assertEquals(0, compose.onAllNodesWithTag("local-import-directory", useUnmergedTree = true).fetchSemanticsNodes().size, "no directory and no search without a list")
-        assertBox(rel(tag("local-import-confirm")), left = 308f, top = 310f, width = 60f, height = 36f, "Import: 12 under the box")
+        assertBox(rel(tag("local-import-confirm")), left = 312f, top = 310f, width = 60f, height = 36f, "Import: 12 under the box")
         assertEquals(0, compose.onAllNodesWithTag("local-import-select-all", useUnmergedTree = true).fetchSemanticsNodes().count { !it.config.contains(SemanticsProperties.Disabled) }, "Select all takes no press with nothing to select")
     }
 
