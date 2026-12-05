@@ -911,6 +911,48 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect((await h.service.listDshModels('m-home'))!.availableModels!.find((row) => row.sourceId === gptId && row.modelId.includes('"gpt-6.1-sol"'))).toMatchObject({ available: true })
     }, SLOW)
 
+    it('a pick of another machine\'s gateway that comes right after the session opened waits for its process to say what it can do, instead of refusing it', async () => {
+        const { dir, engine, calls } = make()
+        await engine.getModelCatalog().collectMachine('m-work')
+        await engine.getModelCatalog().collectMachine('m-home')
+        const catalog = await read(dir)
+        const shadowId = catalog.sources.find((source) => source.name === 'Gateway B')!.id
+        const pick = dshModelValue(`hapi-${shadowId.slice(4)}`, 'sonnet-x')
+        // The session is active; its process has not said yet what it can do (it does so a moment after).
+        const created = engine.getOrCreateSession('routes-just-opened', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
+        const stored = engine.getSession(created.id)!
+        stored.active = true
+        expect(stored.metadata?.capabilities).toBeUndefined()
+        setTimeout(() => {
+            const current = engine.getSession(created.id) as { metadata: { capabilities?: unknown } } | undefined
+            if (current) current.metadata = { ...current.metadata, capabilities: { modelCatalogLaunch: true, modelRelay: true } }
+        }, 300)
+
+        const startedAt = Date.now()
+        await engine.applySessionConfig(created.id, { model: pick })
+        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(250)
+        const configured = calls.configured.at(-1)!
+        expect(configured.config).toEqual({ model: pick })
+        const extra = configured.extra as { respawn: boolean; launch: { dsh: { routes: Array<{ route: string; sourceId: string }> }; relay: { token: string; sources: string[] } } }
+        expect(extra.respawn).toBe(true)
+        expect(extra.launch.dsh.routes.find((route) => route.sourceId === shadowId)?.route).toBe(`hapi-${shadowId.slice(4)}`)
+        expect(extra.launch.relay.sources).toContain(shadowId)
+        expect(engine.getSession(created.id)?.metadata?.modelSourceId).toBe(shadowId)
+    }, SLOW)
+
+    it('a pick that comes for a session whose process said it cannot is refused at once, not after the wait', async () => {
+        const { dir, engine, calls } = make()
+        await engine.getModelCatalog().collectMachine('m-work')
+        await engine.getModelCatalog().collectMachine('m-home')
+        const catalog = await read(dir)
+        const shadowId = catalog.sources.find((source) => source.name === 'Gateway B')!.id
+        const old = session(engine, 'routes-said-no', 'm-home', { modelCatalogLaunch: true })
+        const startedAt = Date.now()
+        await expect(engine.applySessionConfig(old.id, { model: dshModelValue(`hapi-${shadowId.slice(4)}`, 'sonnet-x') })).rejects.toThrow('session-started-before-catalog')
+        expect(Date.now() - startedAt).toBeLessThan(1000)
+        expect(calls.configured).toHaveLength(0)
+    }, SLOW)
+
     it('withdraws the token of a session when the session is deleted', async () => {
         const { dir, engine, calls } = make()
         await engine.getModelCatalog().collectMachine('m-work')
