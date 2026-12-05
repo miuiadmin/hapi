@@ -78,6 +78,13 @@ export interface Settings {
      */
     translateInputByDefault?: boolean
     /**
+     * When true (default), passive quota requests may probe the runners.
+     * When false, only an explicit `refresh` probes; background polling serves
+     * the last snapshot. Stops unattended CLI quota probes — e.g. a signed-out
+     * Antigravity CLI opening a login page — from running on their own.
+     */
+    agentQuotaAutoRefresh?: boolean
+    /**
      * Hub-side provider API keys / endpoints managed from Settings.
      * Env vars still win when set at process start (ops override).
      */

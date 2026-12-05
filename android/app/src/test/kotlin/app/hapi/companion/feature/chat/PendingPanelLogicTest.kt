@@ -1,6 +1,9 @@
 package app.hapi.companion.feature.chat
 
 import androidx.compose.ui.unit.dp
+import app.hapi.protocol.wire.SessionTask
+import app.hapi.protocol.wire.SessionTaskError
+import app.hapi.protocol.wire.SessionTaskItem
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
@@ -35,7 +38,7 @@ class PendingPanelLogicTest {
         assertEquals(listOf("sent", "past"), summary.waiting.map { it.id })
         assertEquals(listOf("sooner", "ahead"), summary.scheduled.map { it.id })
         assertEquals(4, summary.count)
-        assertEquals(now + 5 * minute, summary.nextAt)
+        assertEquals(now + 5 * minute, summary.nextAt(now))
         assertTrue(summary.visible)
     }
 
@@ -43,10 +46,10 @@ class PendingPanelLogicTest {
     fun `nothing waiting means no tab and no next time`() {
         val summary = PendingSummary.of(emptyList(), now)
         assertEquals(0, summary.count)
-        assertNull(summary.nextAt)
+        assertNull(summary.nextAt(now))
         assertFalse(summary.visible)
         // Messages sent now have no time to show.
-        assertNull(PendingSummary.of(listOf(row("sent")), now).nextAt)
+        assertNull(PendingSummary.of(listOf(row("sent")), now).nextAt(now))
     }
 
     @Test
@@ -85,5 +88,60 @@ class PendingPanelLogicTest {
         assertEquals(384.dp, threadSidePanelWidth(800.dp))
         // Narrower than the strip: no sheet to show, and no negative width.
         assertEquals(0.dp, threadSidePanelWidth(40.dp))
+    }
+
+    // ---- the session's tasks on the tab (web `summarizePendingPanel` with `tasks` and `tasksFailed`) ----
+
+    private fun task(id: String, state: String = SessionTask.STATE_ACTIVE, nextRunAt: Long? = now + 2 * hour, lastError: String? = null) = SessionTask(
+        id = id, sessionId = "s", kind = SessionTask.KIND_REPEAT, state = state,
+        items = listOf(SessionTaskItem(id)), intervalMs = 600_000, nextRunAt = nextRunAt, lastError = lastError,
+    )
+
+    @Test
+    fun `the tasks count on the tab and the soonest of their next runs and the scheduled sends is next`() {
+        val summary = PendingSummary.of(
+            listOf(row("ahead", scheduledAt = now + hour)),
+            now,
+            listOf(task("later"), task("sooner", nextRunAt = now + 5 * minute)),
+        )
+        assertEquals(3, summary.count)
+        assertEquals(now + 5 * minute, summary.nextAt(now))
+        assertFalse(summary.needsAttention)
+        // The scheduled send is the sooner one.
+        assertEquals(
+            now + hour,
+            PendingSummary.of(listOf(row("ahead", scheduledAt = now + hour)), now, listOf(task("later", nextRunAt = now + 3 * hour))).nextAt(now),
+        )
+    }
+
+    @Test
+    fun `a paused task or one that is due has no next time to show`() {
+        val summary = PendingSummary.of(
+            emptyList(), now,
+            listOf(task("paused", state = SessionTask.STATE_PAUSED, nextRunAt = null), task("due", nextRunAt = now - 1000), task("soon", nextRunAt = now + minute)),
+        )
+        assertEquals(3, summary.count)
+        assertEquals(now + minute, summary.nextAt(now))
+        // A paused task keeps a next time on the hub only by oversight; it is not shown as one.
+        assertNull(PendingSummary.of(emptyList(), now, listOf(task("paused", state = SessionTask.STATE_PAUSED, nextRunAt = now + hour))).nextAt(now))
+    }
+
+    @Test
+    fun `a held-up task or a list that could not be read asks for a look`() {
+        assertFalse(PendingSummary.of(emptyList(), now, listOf(task("a"))).needsAttention)
+        val heldUp = PendingSummary.of(emptyList(), now, listOf(task("a"), task("b", lastError = SessionTaskError.MACHINE_OFFLINE)))
+        assertTrue(heldUp.needsAttention)
+        assertEquals(2, heldUp.count)
+        // Paused or not, a task the hub holds a reason for is one to look at (web: `lastError !== null`).
+        assertTrue(PendingSummary.of(emptyList(), now, listOf(task("a", state = SessionTask.STATE_PAUSED, lastError = SessionTaskError.SEND_FAILED))).needsAttention)
+    }
+
+    @Test
+    fun `a failed read of the tasks is something to show and to look at`() {
+        val summary = PendingSummary.of(emptyList(), now, tasksFailed = true)
+        assertEquals(0, summary.count)
+        assertNull(summary.nextAt(now))
+        assertTrue(summary.visible)
+        assertTrue(summary.needsAttention)
     }
 }

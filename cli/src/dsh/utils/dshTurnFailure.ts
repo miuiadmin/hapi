@@ -161,6 +161,62 @@ export function describeDshTurnFailure(message: string): string {
     return text.length > REASON_TEXT_LIMIT ? `${text.slice(0, REASON_TEXT_LIMIT - 1)}…` : text
 }
 
+/** The provider turned down reasoning effort `off` (sent as `none`). */
+const EFFORT_OFF = /['"]none['"]\s+is not supported|unsupported value:\s*['"]none['"]/i
+/** A route's request count for a period is used up, as the Kiro proxy words it. */
+const REQUEST_COUNT_CAP = /\b(?:monthly|weekly|daily|annual)[_\s-]*(?:request[_\s-]*)?(?:count|limit|quota)s?\b/i
+/** A request whose `max_tokens` the gateway refused. */
+const OUTPUT_TOO_LARGE = /\[1210\]|max_tokens/i
+/** 402 as the adapters quote a status; a number anywhere else is not one. */
+const PAYMENT_STATUS = /(?:^|\bHTTP |\bstatus |\(|:)402(?!\w|-)/i
+
+/**
+ * What to do about a turn that failed for good, in one line of plain words — or null
+ * when there is nothing useful to add: the turn is sent again, or the cause is not one
+ * this file recognises.
+ *
+ * The failure line it follows is the provider's own text, a JSON blob in English with
+ * the reason buried in it. Over four days on one machine its 36 final failures came
+ * down to six causes, each with one fix; none of them was visible from that text.
+ * The verdict is `classifyDshTurnFailure`'s: a transient failure gets no line here,
+ * whichever words it contains.
+ */
+export function dshTurnFailureHint(message: string): string | null {
+    if (classifyDshTurnFailure(message).kind !== 'final') return null
+    const text = failureText(message)
+    // Ordered by how specific the advice is, not by the class the text was filed under:
+    // a failed compaction on a route that is out of budget reads as "context" but is fixed by the route.
+    const matches = (index: number): boolean => (FINAL_RULES[index]?.[0] as RegExp | undefined)?.test(text) ?? false
+    if (REQUEST_COUNT_CAP.test(text)) {
+        return '这条路由的请求次数额度用完了,要等它重置:现在想继续就换一条路由。'
+    }
+    if (EFFORT_OFF.test(text)) {
+        return '这个模型不接受「关推理(off)」这一档:把推理档位换成 low / medium / high 再发一次。'
+    }
+    if (matches(1) || PAYMENT_STATUS.test(text)) {
+        return '这条路由余额不足:充值,或者换一条路由(模型)再发。'
+    }
+    if (matches(3)) {
+        return '对话已超过这个模型的上下文上限,自动压缩没能救回来:开一个新会话接着做,或换一个上下文更大的模型。'
+    }
+    if (matches(4)) {
+        return '供应商以内容安全为由拦下了这条请求:换个说法再发,或换一家供应商的模型。'
+    }
+    if (matches(0)) {
+        return '这条路由的钥匙被拒了:检查它的 API 钥匙。'
+    }
+    if (matches(5)) {
+        return 'DSH 那边的会话已经不在了:这条消息发不过去,开一个新会话继续。'
+    }
+    if (matches(2)) {
+        return '这条路由被限流了:稍等一会儿再发,或者换一条路由。'
+    }
+    if (OUTPUT_TOO_LARGE.test(text)) {
+        return '网关不接受这么大的「最大输出」(max_tokens):把这个模型的 maxTokens 调小再发。'
+    }
+    return null
+}
+
 /** How many times a transiently failed turn is sent again unless `HAPI_DSH_TURN_RETRIES`
  * (or the launcher's `turnRetries` option) says otherwise. */
 export const DSH_DEFAULT_TURN_RETRIES = 2

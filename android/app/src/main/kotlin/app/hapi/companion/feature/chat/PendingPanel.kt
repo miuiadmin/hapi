@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -34,6 +35,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -55,6 +57,8 @@ import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.data.store.SessionTasksState
+import app.hapi.protocol.wire.SessionTask
 import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
@@ -64,19 +68,39 @@ import kotlin.math.ceil
 
 /**
  * What waits behind the conversation's pending tab (web `summarizePendingPanel`):
- * the messages sent while the agent was working, and the sends scheduled for
- * a time still ahead. The web's tab counts the session's tasks too; the app has none.
+ * the messages sent while the agent was working, the sends scheduled for
+ * a time still ahead, and the session's repeat and queue tasks.
  */
 internal data class PendingSummary(
     val waiting: List<QueuedRowUi>,
     val scheduled: List<QueuedRowUi>,
+    val tasks: List<SessionTask> = emptyList(),
+    /** The task list could not be read on a hub that has the routes: worth a look, and shown with its retry. */
+    val tasksFailed: Boolean = false,
 ) {
-    val count: Int get() = waiting.size + scheduled.size
+    /** The messages waiting, the scheduled sends and the tasks. */
+    val count: Int get() = waiting.size + scheduled.size + tasks.size
 
-    /** Web `nextScheduledRelease`: the earliest moment something here goes out by itself; null when nothing is due ahead. */
-    val nextAt: Long? get() = scheduled.mapNotNull { it.scheduledAt }.minOrNull()
+    /**
+     * Web `nextAt`: the earliest moment something here goes out by itself;
+     * null when nothing is due ahead.
+     */
+    fun nextAt(now: Long): Long? {
+        var next = scheduled.mapNotNull { it.scheduledAt }.minOrNull()
+        for (task in tasks) {
+            // A paused task runs at nothing, and one that is due has no next time to show.
+            val at = task.nextRunAt ?: continue
+            if (task.isPaused || at <= now) continue
+            if (next == null || at < next) next = at
+        }
+        return next
+    }
 
-    val visible: Boolean get() = count > 0
+    /** A task is held up, or the task list could not be read: worth a look. */
+    val needsAttention: Boolean get() = tasksFailed || tasks.any { it.lastError != null }
+
+    /** There is something to show: a row, or a failed load to retry. */
+    val visible: Boolean get() = count > 0 || tasksFailed
 
     companion object {
         /**
@@ -84,10 +108,17 @@ internal data class PendingSummary(
          * passed waits for the agent like any other message, so it is one of the
          * waiting rows, not one of the scheduled.
          */
-        fun of(rows: List<QueuedRowUi>, now: Long): PendingSummary = PendingSummary(
+        fun of(
+            rows: List<QueuedRowUi>,
+            now: Long,
+            tasks: List<SessionTask> = emptyList(),
+            tasksFailed: Boolean = false,
+        ): PendingSummary = PendingSummary(
             waiting = rows.filterNot { it.isScheduledLater(now) },
             // Soonest first, as they go out.
             scheduled = rows.filter { it.isScheduledLater(now) }.sortedBy { it.scheduledAt },
+            tasks = tasks,
+            tasksFailed = tasksFailed,
         )
     }
 }
@@ -145,8 +176,9 @@ internal fun pendingTabTime(at: Long, now: Long, zone: ZoneId = ZoneId.systemDef
 /**
  * What is still ahead of the conversation, behind a tab on its right edge
  * (web `PendingPanelHost`): the messages sent while the agent was working,
- * which wait for their turn, and the messages scheduled for a time still
- * ahead. None of it takes room from the conversation.
+ * which wait for their turn, the messages scheduled for a time still ahead,
+ * and the session's repeat and queue tasks. None of it takes room from the
+ * conversation.
  *
  * The tab says how many things wait there and, when one goes out by itself,
  * when. It is not drawn while there is nothing to show. A press opens the
@@ -161,7 +193,10 @@ internal fun pendingTabTime(at: Long, now: Long, zone: ZoneId = ZoneId.systemDef
  * with what stands above it): the tab is centred in the thread alone. The
  * sheet covers both.
  *
- * [now] is the clock the tab, the header and the two lists are read against;
+ * [tasks] is the session's tasks as the chat knows them, and what a task's
+ * buttons ask for (web `SessionTaskList`); null ⇒ the panel has no task part.
+ *
+ * [now] is the clock the tab, the header and the lists are read against;
  * tests pass a fixed one.
  *
  * The panel closes on its scrim, its ✕ and the back key, and when the last
@@ -170,6 +205,7 @@ internal fun pendingTabTime(at: Long, now: Long, zone: ZoneId = ZoneId.systemDef
 @Composable
 internal fun PendingPanelHost(
     rows: List<QueuedRowUi>,
+    tasks: SessionTasksUi? = null,
     open: Boolean,
     onOpenChange: (Boolean) -> Unit,
     onSteer: (messageId: String) -> Unit,
@@ -181,9 +217,14 @@ internal fun PendingPanelHost(
     modifier: Modifier = Modifier,
     now: () -> Long = System::currentTimeMillis,
 ) {
+    // The session's tasks as far as this chat knows them: none where it has no task store.
+    val taskState = tasks?.state ?: SessionTasksState()
     // When something goes out by itself the tab and the header read the clock against it.
-    val now = minuteClock(ticks = rows.any { it.scheduledAt != null }, clock = now)
-    val summary = remember(rows, now) { PendingSummary.of(rows, now) }
+    val now = minuteClock(ticks = rows.any { it.scheduledAt != null } || taskState.tasks.isNotEmpty() || taskState.error != null, clock = now)
+    val summary = remember(rows, taskState.tasks, taskState.error, taskState.unsupported, now) {
+        // A hub without the task routes answers 404, which is no failure: there the panel is the waiting and scheduled rows' alone.
+        PendingSummary.of(rows, now, taskState.tasks, tasksFailed = taskState.error != null && !taskState.unsupported)
+    }
 
     // Nothing left to show: the panel goes with it.
     LaunchedEffect(open, summary.visible) {
@@ -195,7 +236,7 @@ internal fun PendingPanelHost(
     Box(modifier) {
         if (open) {
             BackHandler { close() }
-            val nextAt = summary.nextAt
+            val nextAt = summary.nextAt(now)
             val title = stringResource(R.string.pending_title)
             val whenText = nextAt?.let { formatScheduledFireLabel(it, now) }
             ThreadSidePanel(
@@ -253,18 +294,25 @@ internal fun PendingPanelHost(
                             }
                         }
                     }
+                    // Nothing is drawn before the hub's first answer, nor once the last task is gone (web `SessionTaskList`).
+                    if (tasks != null) {
+                        SessionTaskList(tasks, now)
+                    }
                 }
             }
         } else {
-            val nextAt = summary.nextAt
-            val label = when (nextAt) {
+            val nextAt = summary.nextAt(now)
+            var label = when (nextAt) {
                 null -> stringResource(R.string.pending_tab_label, summary.count)
                 else -> stringResource(R.string.pending_tab_label_next, summary.count, formatFutureRelativeTime(nextAt, now))
             }
+            // The tab carries a mark, and says so, when a task needs a look (web `needsAttention`).
+            if (summary.needsAttention) label += ". " + stringResource(R.string.pending_tab_attention)
             PendingTab(
                 count = summary.count,
                 time = nextAt?.let { pendingTabTime(it, now) },
                 label = label,
+                attention = summary.needsAttention,
                 onClick = { onOpenChange(true) },
                 // The thread is the space above the composer: the tab is centred in that.
                 modifier = Modifier.align(Alignment.CenterEnd).offset(y = -composerHeight / 2),
@@ -313,36 +361,61 @@ internal fun formatFutureRelativeTime(at: Long, now: Long): String = when (val d
  * something to show (web `TAB_CLASS`).
  */
 @Composable
-internal fun PendingTab(count: Int, time: String?, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun PendingTab(
+    count: Int,
+    time: String?,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    /** A task needs a look: the same 8px amber mark the session list gives a turn that failed, at the tab's top right. */
+    attention: Boolean = false,
+) {
     val tokens = MaterialTheme.hapiTokens
     val shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp)
-    Column(
-        modifier
-            .shadow(1.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = CARD_SHADOW), spotColor = Color.Black.copy(alpha = CARD_SHADOW))
-            .clip(shape)
-            .background(tokens.bg.copy(alpha = 0.9f))
-            // The web's border runs along the top, the left and the bottom only
-            // (`border-r-0`), and is part of the tab's 25×44.
-            .drawBehind { drawTabBorder(tokens.border) }
-            .clickable(onClick = onClick, role = Role.Button)
-            .testTag("pending-tab")
-            .semantics(mergeDescendants = true) { contentDescription = label; role = Role.Button }
-            .padding(start = 5.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Icon(HapiIcons.QueueClock, contentDescription = null, tint = tokens.fg, modifier = Modifier.size(16.dp))
-        Text(
-            text = count.toString(),
-            style = tabular(fontSize = 12.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold),
-            color = tokens.fg,
-            maxLines = 1,
-        )
-        if (time != null) {
-            Text(text = time, style = tabular(fontSize = 10.sp, lineHeight = 10.sp), color = tokens.hint, maxLines = 1)
+    Box(modifier) {
+        Column(
+            Modifier
+                .shadow(1.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = CARD_SHADOW), spotColor = Color.Black.copy(alpha = CARD_SHADOW))
+                .clip(shape)
+                .background(tokens.bg.copy(alpha = 0.9f))
+                // The web's border runs along the top, the left and the bottom only
+                // (`border-r-0`), and is part of the tab's 25×44.
+                .drawBehind { drawTabBorder(tokens.border) }
+                .clickable(onClick = onClick, role = Role.Button)
+                .testTag("pending-tab")
+                .semantics(mergeDescendants = true) { contentDescription = label; role = Role.Button }
+                .padding(start = 5.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(HapiIcons.QueueClock, contentDescription = null, tint = tokens.fg, modifier = Modifier.size(16.dp))
+            Text(
+                text = count.toString(),
+                style = tabular(fontSize = 12.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold),
+                color = tokens.fg,
+                maxLines = 1,
+            )
+            if (time != null) {
+                Text(text = time, style = tabular(fontSize = 10.sp, lineHeight = 10.sp), color = tokens.hint, maxLines = 1)
+            }
+        }
+        // Web `absolute right-1 top-1 h-2 w-2 rounded-full bg-amber-500`: 8px, 4 from the
+        // tab's right edge and 5 from its top (the 1px border counts), over the clock's corner.
+        if (attention) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = (-4).dp, y = 5.dp)
+                    .size(8.dp)
+                    .testTag("pending-tab-attention")
+                    .background(TabAttentionAmber, CircleShape),
+            )
         }
     }
 }
+
+/** The web's `bg-amber-500`. */
+private val TabAttentionAmber = Color(0xFFF59E0B)
 
 /** The web's `text-xs` line, 12px of text in a 16px box: what the panel's small print is written in. */
 private val lineStyle: TextStyle = HapiTypography.wholeLines(HapiTypography.caption)
@@ -372,7 +445,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTabBorder(color
 
 /** One part of the panel under its heading, with how many rows it holds (web `PendingSection`). */
 @Composable
-internal fun PendingSection(title: String, count: Int, content: @Composable () -> Unit) {
+internal fun PendingSection(title: String, count: Int, icon: ImageVector = HapiIcons.QueueClock, content: @Composable () -> Unit) {
     val tokens = MaterialTheme.hapiTokens
     Column(Modifier.fillMaxWidth().testTag("pending-section")) {
         Row(
@@ -380,7 +453,7 @@ internal fun PendingSection(title: String, count: Int, content: @Composable () -
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(HapiIcons.QueueClock, contentDescription = null, tint = tokens.hint, modifier = Modifier.size(14.dp))
+            Icon(icon, contentDescription = null, tint = tokens.hint, modifier = Modifier.size(14.dp))
             Text(title, style = lineStyle.copy(fontWeight = FontWeight.Medium), color = tokens.hint)
             if (count > 0) {
                 Text("· $count", style = lineStyle.copy(fontFeatureSettings = "tnum"), color = tokens.hint.copy(alpha = 0.7f))

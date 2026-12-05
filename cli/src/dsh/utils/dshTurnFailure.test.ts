@@ -3,6 +3,7 @@ import {
     classifyDshTurnFailure,
     delayUnlessAborted,
     describeDshTurnFailure,
+    dshTurnFailureHint,
     resolveDshTurnRetries,
     turnRetryDelayMs
 } from './dshTurnFailure'
@@ -214,6 +215,54 @@ describe('describeDshTurnFailure', () => {
         const text = describeDshTurnFailure('Internal error: turn failed: ' + 'x'.repeat(400))
         expect(text).toHaveLength(160)
         expect(text.endsWith('…')).toBe(true)
+    })
+})
+
+describe('dshTurnFailureHint', () => {
+    const EFFORT_OFF = P + `gateway-copy-3 API error (400): {"error":{"message":"Unsupported value: 'none' is not supported with the 'gpt-6.1-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
+
+    it('says in one line what to do about a failure whose cause is known', () => {
+        const cases: Array<[string, RegExp]> = [
+            [EFFORT_OFF, /推理档位.*(low|medium|high)/],
+            [P + 'Insufficient Balance (request_id: 7c3b1e62)', /余额不足.*(充值|换一条路由)/],
+            // the compaction that failed here was a request to a route that is out of budget
+            [P + 'Cannot switch to gateway-copy-3/gpt-6.1-sol: context compaction failed: lab API error (402): {"message":"You have reached the limit."}', /余额不足/],
+            [P + '{"error":{"message":"kiro upstream HTTP 402: {"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"}}', /请求次数.*用完.*换一条路由/],
+            [P + '429 {"error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit"}}', /限流/],
+            [P + 'invalid_request_error: litellm.ContextWindowExceededError … Your input exceeds the context window of this model', /上下文上限.*新会话/],
+            [P + 'pi-ai detected context overflow for model "gpt-6.1-sol"', /上下文上限.*新会话/],
+            [P + 'Cannot switch to gateway-copy-3/gpt-6.1-sol: context compaction failed: no safe compaction range', /上下文上限.*新会话/],
+            [P + 'Response incomplete: content_filter', /内容安全.*(换个说法|换一家)/],
+            [P + 'Provider stopped with: PROHIBITED_CONTENT', /内容安全/],
+            [P + '401 authentication_error: invalid x-api-key', /钥匙/],
+            [P + 'Session not found: dsh-session-1', /新会话/],
+            [P + '[1210] max_tokens 参数非法', /最大输出.*调小/]
+        ]
+        for (const [text, shape] of cases) {
+            const hint = dshTurnFailureHint(text)
+            expect(hint, text).not.toBeNull()
+            expect(hint, text).toMatch(shape)
+            expect(hint, text).not.toMatch(/\n/)
+            expect(hint!.length, text).toBeLessThan(80)
+        }
+    })
+
+    it('does not read a word inside the model\'s own text as a cause', () => {
+        // tool arguments quoting "insufficient balance" are a transient shape, not a route out of budget
+        expect(dshTurnFailureHint(P + `Tool call "bash": Expected ':' after property name in JSON at position 12 (line 1 column 13) in "insufficient balance"`)).toBeNull()
+    })
+
+    it('says nothing when there is nothing useful to add', () => {
+        for (const text of [
+            P + 'Unhandled stop reason: MALFORMED_RESPONSE',
+            P + 'server_error: The server had an error while processing your request.',
+            P + '400 {"type":"error","error":{"type":"invalid_request_error","message":"bad"}}',
+            P + 'something went wrong',
+            '',
+            '   '
+        ]) {
+            expect(dshTurnFailureHint(text), JSON.stringify(text)).toBeNull()
+        }
     })
 })
 
