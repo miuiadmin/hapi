@@ -107,8 +107,10 @@ class CodexPiImportSpecimenTest {
         assertEquals(3, dates.size)
         assertClose(413.dp, rel(dates[1]).top, "the second row's date: 2 under its last message")
         assertClose(485.dp, rel(dates[2]).top, "the third row's date: 2 under its cwd")
-        assertEquals("2026/12/4 15:40:00 · 7 条消息", words(dates[1]), "the message count after the date")
-        assertEquals("2026/12/4 12:53:20", words(dates[2]), "and none where the scanner counted none")
+        // The moment in the device's own zone, as the dialog writes it (15:40 where the reference was shot, 07:40 on a UTC runner).
+        val clock = java.text.SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(java.util.Locale.CHINA, "yMdHms"), java.util.Locale.CHINA)
+        assertEquals(clock.format(java.util.Date(1796370000000L)) + " · 7 条消息", words(dates[1]), "the message count after the date")
+        assertEquals(clock.format(java.util.Date(1796360000000L)), words(dates[2]), "and none where the scanner counted none")
         assertBox(rel(tag("local-import-cancel")), left = 244f, top = 521f, width = 60f, height = 36f, "Cancel")
         assertBox(rel(tag("local-import-confirm")), left = 312f, top = 521f, width = 60f, height = 36f, "Import: filled, as the shared dialog's is")
         assertClose(372.dp, rel(tag("local-import-confirm")).right, "the last ends 16 inside")
