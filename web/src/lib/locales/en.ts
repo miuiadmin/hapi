@@ -1381,7 +1381,7 @@ export default {
   'settings.storage.title': 'Storage',
   'settings.models.title': 'Model settings',
   'settings.models.summary': 'One model list for every machine',
-  'settings.models.description': 'Tick which models each machine can use; every change takes effect at once, so there is nothing to save. Keys are read from your machines by themselves, so there is usually nothing to enter. These settings only apply to sessions hapi starts: the Claude / DSH configuration files on your computers are never changed, and turning this off returns everything to how it was.',
+  'settings.models.description': 'Tick which models each machine can use; every change takes effect at once, so there is nothing to save. Keys stay on the machines they belong to: there is nothing to enter here. These settings only apply to sessions hapi starts: the Claude / DSH configuration files on your computers are never changed, and turning this off returns everything to how it was.',
   'settings.models.loading': 'Loading model configuration…',
   'settings.models.loadError': 'Unable to load model configuration',
   'settings.models.notConfigured': 'Not configured yet. Runners will not modify local agent files until you save here.',
