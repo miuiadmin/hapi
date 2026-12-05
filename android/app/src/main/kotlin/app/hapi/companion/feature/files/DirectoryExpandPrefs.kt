@@ -53,15 +53,18 @@ class DirectoryExpandPrefs(private val dataStore: DataStore<Preferences>) {
         fun encode(paths: Set<String>): String =
             JsonArray(paths.map { JsonPrimitive(it) }).toString()
 
-        /** Non-array or non-string payloads degrade to the default (web `readExpanded`). */
+        /** The web's default: only the root open (`readExpanded` returns `new Set([''])`) — never written, or not a list of strings. */
+        val DEFAULT: Set<String> = setOf("")
+
+        /** Never written, or a payload that is not a list of strings: the default (web `readExpanded`). An empty list is kept: the root was folded on purpose. */
         fun decode(raw: String?): Set<String> {
-            if (raw == null) return emptySet()
+            if (raw == null) return DEFAULT
             val array = try {
                 Json.parseToJsonElement(raw)
             } catch (_: Exception) {
-                return emptySet()
+                return DEFAULT
             }
-            if (array !is JsonArray) return emptySet()
+            if (array !is JsonArray) return DEFAULT
             val paths = array.mapNotNull { element ->
                 (element as? JsonPrimitive)?.takeIf { it.isString }?.content
             }

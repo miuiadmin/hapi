@@ -898,26 +898,23 @@
     <string name="files_refresh">Обновить</string>
     <string name="files_tab_changes">Изменения</string>
     <string name="files_tab_browse">Обзор</string>
-    <string name="files_tab_search">Поиск</string>
-    <string name="files_git_unavailable">Статус Git недоступен для этой сессии</string>
-    <string name="files_detached_head">Отсоединённый HEAD</string>
-    <string name="files_staged_unstaged">%1$d в индексе · %2$d вне индекса</string>
-    <string name="files_no_changes">В рабочем дереве нет изменений</string>
-    <string name="files_staged_header">В индексе (%1$d)</string>
-    <string name="files_unstaged_header">Вне индекса (%1$d)</string>
-    <string name="files_project_root">Корень проекта</string>
-    <string name="files_show_hidden">Показывать скрытые файлы</string>
+    <string name="files_git_unavailable">Статус Git недоступен. Используйте «Каталоги» для просмотра всех файлов или поиск.</string>
+    <string name="files_detached_head">отделённый HEAD</string>
+    <string name="files_staged_unstaged">%1\$d индексировано, %2\$d не индексировано</string>
+    <string name="files_no_changes">Изменений не обнаружено. Используйте «Каталоги» для просмотра всех файлов или поиск.</string>
+    <string name="files_staged_header">Индексированные изменения (%1\$d)</string>
+    <string name="files_unstaged_header">Неиндексированные изменения (%1\$d)</string>
+    <string name="files_project_root">корень проекта</string>
     <string name="files_collapse">Свернуть</string>
     <string name="files_expand">Развернуть</string>
-    <string name="files_search_placeholder">Поиск файлов…</string>
-    <string name="files_search_hint">Начните вводить текст для поиска файлов в каталоге сессии</string>
-    <string name="files_search_no_match">Файлы не найдены</string>
-    <string name="files_error_git_status">Статус Git недоступен</string>
-    <string name="files_error_unstaged_diff">Диф вне индекса недоступен: %1$s</string>
-    <string name="files_error_staged_diff">Диф в индексе недоступен: %1$s</string>
+    <string name="files_search_placeholder">Поиск файлов</string>
+    <string name="files_search_no_match">Нет файлов, соответствующих поиску.</string>
+    <string name="files_error_git_status">Статус Git недоступен.</string>
+    <string name="files_error_unstaged_diff">Неиндексированные изменения недоступны: %1\$s</string>
+    <string name="files_error_staged_diff">Индексированные изменения недоступны: %1\$s</string>
     <string name="files_error_unknown">неизвестная ошибка</string>
-    <string name="files_error_list">Не удалось получить список каталога</string>
-    <string name="files_error_search">Не удалось выполнить поиск файлов</string>
+    <string name="files_error_list">Не удалось получить список каталога.</string>
+    <string name="files_error_search">Не удалось выполнить поиск файлов.</string>
     <string name="files_error_load_diff">Не удалось загрузить диф</string>
     <string name="files_error_read_file">Не удалось прочитать файл</string>
     <string name="files_viewer_copied">Скопировано</string>
@@ -1503,4 +1500,14 @@
     <string name="browse_no_root_hint">Обзор включается по желанию. Перезапустите раннер с одним или несколькими корнями рабочего пространства, чтобы включить навигацию по дереву файлов и ограниченный запуск сессий.</string>
     <string name="browse_no_root_footer">Вы по-прежнему можете создавать сессии на странице «Новая сессия».</string>
     <string name="browse_no_machines_connected">CLI не подключён. Выполните `hapi runner start --workspace-root /путь/а --workspace-root /путь/б` на машине, чтобы начать.</string>
+
+    <!-- The files page (batch 49; web `files.*`, `file.*`, `sessions.search.clear`, `session.view.returnToChat`). -->
+    <string name="files_error_git_status_detail">Статус Git недоступен: %1\$s</string>
+    <string name="files_error_list_detail">Не удалось получить список каталога: %1\$s</string>
+    <string name="files_error_search_detail">Не удалось выполнить поиск файлов: %1\$s</string>
+    <string name="files_search_no_match_path">No files match your search in this path.</string>
+    <string name="files_directory_empty">Пустой каталог.</string>
+    <string name="files_search_clear">Очистить поиск</string>
+    <string name="files_refresh_view">Обновить вид файловой системы</string>
+    <string name="files_return_to_chat">Вернуться к диалогу</string>
 </resources>

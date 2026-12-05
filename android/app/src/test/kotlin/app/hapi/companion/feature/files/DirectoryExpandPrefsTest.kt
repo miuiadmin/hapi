@@ -39,11 +39,12 @@ class DirectoryExpandPrefsTest {
     }
 
     @Test
-    fun `decode degrades non-array payloads to the default`() {
-        assertEquals(emptySet(), DirectoryExpandPrefs.decode(null))
-        assertEquals(emptySet(), DirectoryExpandPrefs.decode("not json at all"))
-        assertEquals(emptySet(), DirectoryExpandPrefs.decode("""{"paths":["src"]}"""))
-        assertEquals(emptySet(), DirectoryExpandPrefs.decode("42"))
+    fun `decode degrades non-array payloads to the default, the root open`() {
+        assertEquals(setOf(""), DirectoryExpandPrefs.decode(null), "never written: the web opens the root")
+        assertEquals(setOf(""), DirectoryExpandPrefs.decode("not json at all"))
+        assertEquals(setOf(""), DirectoryExpandPrefs.decode("""{"paths":["src"]}"""))
+        assertEquals(setOf(""), DirectoryExpandPrefs.decode("42"))
+        assertEquals(emptySet(), DirectoryExpandPrefs.decode("[]"), "written empty: the root was folded on purpose")
         // Non-string array elements drop out; string ones survive.
         assertEquals(setOf("src"), DirectoryExpandPrefs.decode("""["src",7,null,true]"""))
         // Duplicates collapse (a set never re-expands them).
@@ -57,15 +58,15 @@ class DirectoryExpandPrefsTest {
         val firstScope = newScope()
         try {
             val prefs = DirectoryExpandPrefs(PreferenceDataStoreFactory.create(scope = firstScope) { file })
-            assertEquals(emptySet(), prefs.expandedPaths("https://a.example", "s1").first())
+            assertEquals(setOf(""), prefs.expandedPaths("https://a.example", "s1").first())
 
             prefs.setExpandedPaths("https://a.example", "s1", setOf("", "src"))
             assertEquals(setOf("", "src"), prefs.expandedPaths("https://a.example", "s1").first())
 
             // Another hub or session on the same store stays untouched
             // (Android pairs several hubs; web keys by session only).
-            assertEquals(emptySet(), prefs.expandedPaths("https://b.example", "s1").first())
-            assertEquals(emptySet(), prefs.expandedPaths("https://a.example", "s2").first())
+            assertEquals(setOf(""), prefs.expandedPaths("https://b.example", "s1").first())
+            assertEquals(setOf(""), prefs.expandedPaths("https://a.example", "s2").first())
             prefs.setExpandedPaths("https://b.example", "s2", setOf("docs"))
         } finally {
             firstScope.coroutineContext[Job]?.cancelAndJoin()

@@ -57,12 +57,30 @@ sealed interface BrowseRow {
 
     /** Inline listing failure for one directory (web `DirectoryErrorRow`). */
     data class Error(val parentPath: String, override val depth: Int, val message: String) : BrowseRow
+
+    /** A folder that is open and has nothing in it (web `files.directories.empty`). */
+    data class Empty(val parentPath: String, override val depth: Int) : BrowseRow
 }
 
 data class BrowseUiState(
     val rows: List<BrowseRow> = emptyList(),
-    val showHidden: Boolean = false,
 )
+
+/** The page's two tabs (web `FilesTab`; kept in localStorage `hapi-files-tab`, `changes` first). */
+enum class FilesTab {
+    CHANGES,
+    DIRECTORIES;
+
+    val storageKey: String get() = if (this == CHANGES) "changes" else "directories"
+
+    companion object {
+        fun fromStorageKey(value: String?): FilesTab? = when (value) {
+            "changes" -> CHANGES
+            "directories" -> DIRECTORIES
+            else -> null
+        }
+    }
+}
 
 /** Search tab (debounced `GET /files?query=`). */
 data class SearchUiState(
@@ -70,6 +88,8 @@ data class SearchUiState(
     val loading: Boolean = false,
     val results: List<FileSearchItem> = emptyList(),
     val error: String? = null,
+    /** Web `pathSearch`: what was searched for is a path; says which empty sentence applies. */
+    val pathSearch: Boolean = false,
     /** True once a search for the current query completed (drives the empty state). */
     val searched: Boolean = false,
 )
@@ -91,12 +111,15 @@ data class DownloadsUiState(
  * banners are `%1$s`-formatted with the failure detail.
  */
 class FilesStrings(
-    val gitStatusUnavailable: String = "Git status unavailable",
+    val gitStatusUnavailable: String = "Git status unavailable.",
+    val gitStatusUnavailableWithDetail: String = "Git status unavailable: %1\$s",
     val unstagedDiffUnavailable: String = "Unstaged diff unavailable: %1\$s",
     val stagedDiffUnavailable: String = "Staged diff unavailable: %1\$s",
     val unknownError: String = "unknown error",
-    val listDirectoryFailed: String = "Failed to list directory",
-    val searchFailed: String = "Failed to search files",
+    val listDirectoryFailed: String = "Failed to list directory.",
+    val listDirectoryFailedWithDetail: String = "Failed to list directory: %1\$s",
+    val searchFailed: String = "Failed to search files.",
+    val searchFailedWithDetail: String = "Failed to search files: %1\$s",
     val downloadFailedTitle: String = "Download failed",
     val downloadFailedDefault: String = "Failed to download file.",
 )
@@ -106,7 +129,7 @@ class FilesStrings(
  * endpoints. Changes ports `useGitStatusFiles` (status + both numstat sides
  * merged in `:core:protocol`'s `GitStatusParser.buildGitStatusFiles`); Browse
  * is a lazily-expanded directory tree flattened to rows (dirs-first name sort
- * like web `directory-sort.ts`, plus an Android-only hidden-file toggle);
+ * like web `directory-sort.ts`; dot entries are listed as the web lists them);
  * Search debounces the ripgrep-backed `/files` query.
  */
 class FilesViewModel(
@@ -127,6 +150,10 @@ class FilesViewModel(
     private val onExpandedChanged: suspend (Set<String>) -> Unit = {},
     /** Session summaries for the workspace root (absolute-path copies). */
     private val sessions: Flow<List<SessionSummary>> = emptyFlow(),
+    /** Persisted tab (web localStorage `hapi-files-tab`); applied until the user picks one. */
+    private val tabSource: Flow<FilesTab> = emptyFlow(),
+    /** Persistence hook invoked on user-driven tab changes. */
+    private val onTabChanged: suspend (FilesTab) -> Unit = {},
 ) {
     private val changesState = MutableStateFlow(ChangesUiState())
     val changes: StateFlow<ChangesUiState> = changesState.asStateFlow()
@@ -144,6 +171,11 @@ class FilesViewModel(
     private val downloadsState = MutableStateFlow(DownloadsUiState())
     val downloads: StateFlow<DownloadsUiState> = downloadsState.asStateFlow()
 
+    private val tabState = MutableStateFlow(FilesTab.CHANGES)
+    /** The tab the page is on (web `activeTab`). */
+    val tab: StateFlow<FilesTab> = tabState.asStateFlow()
+    private var tabOverridden = false
+
     private val workspacePathState = MutableStateFlow<String?>(null)
     /**
      * The session's working directory (`session.metadata.path`), resolving the
@@ -157,7 +189,8 @@ class FilesViewModel(
     }
 
     private val nodes = MutableStateFlow<Map<String, DirNode>>(emptyMap())
-    private val expanded = MutableStateFlow<Set<String>>(emptySet())
+    // Web `readExpanded`: a session never remembered starts with the root open.
+    private val expanded = MutableStateFlow<Set<String>>(setOf(ROOT))
     private val queryInput = MutableStateFlow("")
     /** Latest raw search results, re-sorted in place when the sort changes. */
     private var latestResults: List<FileSearchItem> = emptyList()
@@ -202,9 +235,17 @@ class FilesViewModel(
             }
         }
         scope.launch {
+            tabSource.collect { stored ->
+                if (!tabOverridden && stored != tabState.value) tabState.value = stored
+            }
+        }
+        scope.launch {
             sessions.collect { summaries ->
                 val path = summaries.firstOrNull { it.id == sessionId }?.metadata?.path
-                if (path != workspacePathState.value) workspacePathState.value = path
+                if (path != workspacePathState.value) {
+                    workspacePathState.value = path
+                    rebuildBrowse() // the root row is named by the session's path
+                }
             }
         }
     }
@@ -218,24 +259,17 @@ class FilesViewModel(
     private suspend fun loadChanges() {
         changesState.update { it.copy(loading = true, error = null) }
 
+        // Web `useGitStatusFiles`: a status that did not come is an error and no list; the words are `formatGitStatusError`'s.
         val statusResult = try {
             gateway.gitStatus(sessionId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            changesState.value = ChangesUiState(
-                loading = false,
-                status = null,
-                error = e.message ?: strings.gitStatusUnavailable,
-            )
+            changesState.value = ChangesUiState(loading = false, status = null, error = formatGitStatusError(e.message, strings))
             return
         }
         if (!statusResult.success) {
-            changesState.value = ChangesUiState(
-                loading = false,
-                status = null,
-                error = statusResult.error ?: statusResult.stderr ?: strings.gitStatusUnavailable,
-            )
+            changesState.value = ChangesUiState(loading = false, status = null, error = formatGitStatusError(statusResult.error ?: statusResult.stderr, strings))
             return
         }
 
@@ -291,9 +325,21 @@ class FilesViewModel(
         }
     }
 
-    fun setShowHidden(showHidden: Boolean) {
-        browseState.update { it.copy(showHidden = showHidden) }
-        rebuildBrowse()
+    /** Web `handleTabChange`: the tab is remembered with the pick. */
+    fun setTab(tab: FilesTab) {
+        tabOverridden = true
+        if (tab == tabState.value) return
+        tabState.value = tab
+        scope.launch { onTabChanged(tab) }
+    }
+
+    /** The page's refresh (web `handleRefresh`): the search when there is a query, else the open tab's own list. */
+    fun refresh() {
+        when {
+            queryInput.value.isNotBlank() -> refreshSearch()
+            tabState.value == FilesTab.DIRECTORIES -> refreshBrowse()
+            else -> refreshChanges()
+        }
     }
 
     /** User-driven sort change (menu tap): applies immediately and persists. */
@@ -312,9 +358,8 @@ class FilesViewModel(
         }
     }
 
-    /** Re-lists the root and every expanded directory. */
+    /** Re-lists every folder that is open — the root too when it is, for it is listed like any other (it was asked for twice before). */
     fun refreshBrowse() {
-        loadDirectory(ROOT)
         for (path in expanded.value) loadDirectory(path)
     }
 
@@ -327,12 +372,12 @@ class FilesViewModel(
                 if (response.success) {
                     DirNode(entries = response.entries.orEmpty())
                 } else {
-                    DirNode(error = response.error ?: strings.listDirectoryFailed)
+                    DirNode(error = formatDirectoryError(response.error, strings))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                DirNode(error = e.message ?: strings.listDirectoryFailed)
+                DirNode(error = formatDirectoryError(e.message, strings))
             }
             nodes.update { it + (path to node) }
             rebuildBrowse()
@@ -341,8 +386,16 @@ class FilesViewModel(
 
     private fun rebuildBrowse() {
         val rows = mutableListOf<BrowseRow>()
-        appendChildren(ROOT, 0, rows)
+        val rootOpen = ROOT in expanded.value
+        rows += BrowseRow.Dir(ROOT, rootLabel(), depth = 0, expanded = rootOpen)
+        if (rootOpen) appendChildren(ROOT, 1, rows)
         browseState.update { it.copy(rows = rows) }
+    }
+
+    /** Web `rootLabel`: the last name of the session's path (`/Users/me/code/hapi` → `hapi`); the session's id when there is no path. */
+    internal fun rootLabel(): String {
+        val base = workspacePathState.value ?: sessionId
+        return base.split('/', '\\').filter { it.isNotEmpty() }.lastOrNull() ?: base
     }
 
     private fun appendChildren(path: String, depth: Int, out: MutableList<BrowseRow>) {
@@ -351,10 +404,10 @@ class FilesViewModel(
             node == null || node.loading -> out += BrowseRow.Loading(path, depth)
             node.error != null -> out += BrowseRow.Error(path, depth, node.error)
             else -> {
-                val showHidden = browseState.value.showHidden
                 val visible = node.entries.orEmpty()
-                    .filter { showHidden || !it.name.startsWith(".") }
                     .sortedWith(DirectorySortLogic.entriesComparator(sortState.value))
+                // Web: an open folder with no folder and no file in it says so, at the children's indent.
+                if (visible.isEmpty()) out += BrowseRow.Empty(path, depth)
                 for (entry in visible) {
                     val childPath = if (path.isEmpty()) entry.name else "$path/${entry.name}"
                     when (entry.type) {
@@ -396,6 +449,7 @@ class FilesViewModel(
                         results = DirectorySortLogic.sortSearchItems(latestResults, sortState.value),
                         error = null,
                         searched = true,
+                        pathSearch = response.pathSearch == true,
                     )
                 }
             } else {
@@ -404,7 +458,7 @@ class FilesViewModel(
                     it.copy(
                         loading = false,
                         results = emptyList(),
-                        error = response.error ?: strings.searchFailed,
+                        error = formatFileSearchError(response.error, strings),
                         searched = true,
                     )
                 }
@@ -417,7 +471,7 @@ class FilesViewModel(
                 it.copy(
                     loading = false,
                     results = emptyList(),
-                    error = e.message ?: strings.searchFailed,
+                    error = formatFileSearchError(e.message, strings),
                     searched = true,
                 )
             }

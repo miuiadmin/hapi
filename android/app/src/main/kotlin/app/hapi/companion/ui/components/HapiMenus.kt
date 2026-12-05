@@ -158,8 +158,11 @@ fun HapiMenuSurface(kind: HapiMenuKind, modifier: Modifier = Modifier, content: 
 /** What a menu is centered on: the composable that opens it, or a point of the window (a long-press). */
 sealed interface HapiMenuAnchor {
     data object Here : HapiMenuAnchor
-    /** Pixels, in the window's coordinates. */
-    data class Point(val x: Int, val y: Int) : HapiMenuAnchor
+    /**
+     * Pixels, in the window's coordinates. [startAligned]: the menu's left edge starts at the point, as the web's
+     * `useAnchoredMenu` does with `align: 'start'` for a pointer; otherwise it is centered on the point.
+     */
+    data class Point(val x: Int, val y: Int, val startAligned: Boolean = false) : HapiMenuAnchor
 }
 
 /**
@@ -181,12 +184,14 @@ internal class HapiMenuPositionProvider(
             HapiMenuAnchor.Here -> anchorBounds.center.x to anchorBounds.bottom
             is HapiMenuAnchor.Point -> anchor.x to anchor.y
         }
+        val startAligned = anchor is HapiMenuAnchor.Point && anchor.startAligned
         val spaceBelow = windowSize.height - anchorY
         val spaceAbove = anchorY
         val openAbove = spaceBelow < popupContentSize.height + gap && spaceAbove > spaceBelow
         val top = if (openAbove) anchorY - popupContentSize.height - gap else anchorY + gap
         return IntOffset(
-            x = (anchorX - popupContentSize.width / 2).coerceIn(margin, max(margin, windowSize.width - popupContentSize.width - margin)),
+            x = (if (startAligned) anchorX else anchorX - popupContentSize.width / 2)
+                .coerceIn(margin, max(margin, windowSize.width - popupContentSize.width - margin)),
             y = top.coerceIn(margin, max(margin, windowSize.height - popupContentSize.height - margin)),
         )
     }
