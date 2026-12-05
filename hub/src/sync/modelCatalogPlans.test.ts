@@ -526,6 +526,22 @@ describe('model catalog plans', () => {
         expect(companyPlan(c)).toEqual({ sourceId: null, ownGateway: false })
     })
 
+    it("keeps the model a dsh session is on under the gateway it is on — greyed, with the reason, while that gateway's key holder is away — instead of listing it under the machine's own gateway as usable", () => {
+        const pick = dshModelValue('hapi-cccccccc', 'deepseek-reasoner')
+        const away = dshPickerRows(catalog(), 'm-home', online('m-home'), { model: pick, modelSourceId: DS })
+        // The machine's own gateway lists its own models only; none is the session's.
+        expect(away.filter((row) => (JSON.parse(row.modelId) as string[])[0] === 'deepseek-official').map((row) => [row.modelId, row.isCurrent === true])).toEqual([
+            ['["deepseek-official","glm-5.4"]', false],
+            ['["deepseek-official","glm-5.3-flash"]', false],
+            ['["deepseek-official","glm-5.3"]', false],
+        ])
+        // The session's model (unticked, and its gateway out of reach) stays listed where it is: greyed, current.
+        expect(away.filter((row) => row.isCurrent)).toEqual([{ modelId: pick, name: 'deepseek-reasoner', sourceId: DS, sourceName: 'DeepSeek', available: false, unavailableReason: 'machine-offline', isCurrent: true }])
+        // With the holder back, it is the current row and it can be used.
+        const back = dshPickerRows(catalog(), 'm-home', allOnline, { model: pick, modelSourceId: DS })
+        expect(back.filter((row) => row.isCurrent)).toEqual([{ modelId: pick, name: 'deepseek-reasoner', sourceId: DS, sourceName: 'DeepSeek', available: true, isCurrent: true }])
+    })
+
     it("lists for dsh on a machine whose routes another tool wrote: each of its own routes whole and usable, then the ticked models under the pointed fixed route, greyed when their gateway cannot be used", () => {
         const c = withCompany(catalog())
         c.models.push(row('m_00000013', HOME, 'deepseek-v4-flash', ['dsh'], true))

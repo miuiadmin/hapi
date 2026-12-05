@@ -725,7 +725,11 @@ export function dshPickerRows(
         modelSourceId: current?.modelSourceId ?? null,
         online,
     })
-    const currentSourceId = plan.sourceId
+    // The gateway the session's model is on is the one its stored value names, when it names one — also when that
+    // gateway cannot be used just now: the plan would move the session elsewhere when it next starts, but the list
+    // shows where the model is (greyed, with the reason), not under the machine's own gateway as if it were usable.
+    const namedSourceId = parsed ? sourceIdOfCatalogRoute(parsed.route) : null
+    const currentSourceId = namedSourceId ?? plan.sourceId
     const currentModelId = parsed?.modelId
     const isCurrent = (sourceId: string | null | undefined, modelId: string): { isCurrent?: true } =>
         sourceId === currentSourceId && modelId === currentModelId ? { isCurrent: true } : {}
