@@ -43,6 +43,12 @@ class StoreSyncTargets(
     private val onHandshakeEvent: (SseSubscriptionKey, String?) -> Unit = { _, _ -> },
     /** Resync lifecycle hook (true = started, false = finished) — feeds the Syncing banner. */
     private val onResyncEvent: (Boolean) -> Unit = {},
+    /**
+     * The sessions' repeat and queue tasks (web `useSessionTasks`): read again on
+     * `session-tasks-changed` and after a gap, dropped with a removed session. null ⇒ no
+     * task UI (tests without a store).
+     */
+    private val tasks: SessionTaskStore? = null,
 ) : SyncTargets {
 
     private val windowEvents: Channel<Pair<SseSubscriptionKey, SyncEvent>>? =
@@ -71,11 +77,17 @@ class StoreSyncTargets(
         sessions.applySessionEvent(scope, event)
         if (event is SyncEvent.SessionRemoved) {
             windowEvents?.trySend(scope to event)
+            tasks?.remove(event.sessionId)
         }
     }
 
     override fun onMachineEvent(scope: SseSubscriptionKey, event: SyncEvent.MachineUpdated) {
         machines.applyMachineEvent(event)
+    }
+
+    /** Both pipes deliver the same event; the store reads the list once for a burst (`refresh`). */
+    override fun onSessionTasksChanged(scope: SseSubscriptionKey, event: SyncEvent.SessionTasksChanged) {
+        tasks?.onTasksChanged(event.sessionId)
     }
 
     override fun onMessageEvent(scope: SseSubscriptionKey, event: SyncEvent) {
@@ -125,6 +137,8 @@ class StoreSyncTargets(
                     throw cancellation
                 } catch (_: Exception) {
                 }
+                // What is known of the sessions' tasks is read again too (web: the task queries go with the rest).
+                tasks?.refreshAll()
                 // A session-pipe gap means that window's replay is unproven:
                 // run the window's gap recovery (web
                 // `recoverWindowAfterGapResume`: cursor catch-up + latest-page

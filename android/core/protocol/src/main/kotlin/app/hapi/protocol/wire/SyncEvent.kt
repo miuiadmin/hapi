@@ -48,6 +48,17 @@ sealed interface SyncEvent {
         val message: DecryptedMessage,
     ) : SyncEvent
 
+    /**
+     * The session's repeat and queue tasks changed (`session-tasks-changed`).
+     * It names the session only — the tasks themselves are read again
+     * (web `useSSE.ts` invalidates `queryKeys.sessionTasks`).
+     */
+    @Serializable
+    data class SessionTasksChanged(
+        override val namespace: String? = null,
+        val sessionId: String,
+    ) : SyncEvent
+
     /** History changed structurally (rewind/fork/import/clear): drop the window, tail-sync. */
     @Serializable
     data class MessagesInvalidated(
@@ -213,6 +224,7 @@ object SyncEvents {
             "session-ended" -> SyncEvent.SessionEnded.serializer()
             "machine-updated" -> return parseMachineUpdated(obj)
             "machine-agy-models-updated" -> SyncEvent.AgyModelsUpdated.serializer()
+            "session-tasks-changed" -> SyncEvent.SessionTasksChanged.serializer()
             "toast" -> SyncEvent.Toast.serializer()
             "messages-consumed" -> SyncEvent.MessagesConsumed.serializer()
             "messages-indeterminate" -> SyncEvent.MessagesIndeterminate.serializer()

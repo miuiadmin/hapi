@@ -118,6 +118,7 @@ import app.hapi.protocol.chat.ConversationOutlineItem
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.buildMessageMetadataLabels
 import app.hapi.protocol.chat.messageMetadataForBlock
+import app.hapi.protocol.wire.SessionTaskDeleteResponse
 import java.io.File
 
 import java.util.Locale
@@ -205,6 +206,7 @@ internal fun ChatScreen(
     // Read once, for the thread and the pending panel alike (web `useWaitingPlacement`): they never disagree about a row.
     val waiting by viewModel.waiting.collectAsState()
     val queuedRows = waiting.inPanel
+    val taskList by viewModel.sessionTaskList.collectAsState()
     // The notice of a stop, over the top of everything (web `ToastContainer`):
     // what it says is made here, from where the stop stands.
     val stopFacts by viewModel.stopNotice.collectAsState()
@@ -771,6 +773,10 @@ internal fun ChatScreen(
     // over the thread and the composer together, from under the header's notices.
     PendingPanelHost(
         rows = queuedRows,
+        // The session's tasks as this chat knows them (web `useSessionTasks`); null where it has no task store.
+        tasks = taskList?.let { state ->
+            SessionTasksUi(state, viewModel::setTaskPaused, viewModel::runTaskNow, viewModel::deleteTask, viewModel::retryTaskList)
+        },
         open = pendingOpen,
         onOpenChange = { open ->
             pendingOpen = open
@@ -1364,7 +1370,37 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         ChatNotice.SendEditBusyNotRestored -> says(R.string.chat_notice_send_edit_busy_not_restored)
         ChatNotice.SendEditKeptAsUnsent -> says(R.string.chat_notice_send_edit_kept_as_unsent)
         ChatNotice.SendEditNotReachedKept -> says(R.string.chat_notice_send_edit_not_reached_kept)
+        // The session's tasks (web `SessionTaskRow`'s toasts).
+        ChatNotice.TaskPausedPromptKept -> says(R.string.tasks_paused_prompt_kept)
+        is ChatNotice.TaskDeleted -> when (notice.prompt) {
+            SessionTaskDeleteResponse.PROMPT_CANCELLED -> says(R.string.tasks_deleted_prompt_cancelled)
+            SessionTaskDeleteResponse.PROMPT_UNCONFIRMED -> says(R.string.tasks_deleted_unconfirmed)
+            SessionTaskDeleteResponse.PROMPT_TAKEN -> says(R.string.tasks_deleted_prompt_taken)
+            else -> says(R.string.tasks_deleted)
+        }
+        // Web `taskRequestErrorMessage`: the web's sentence for the hub's code, else its own sentence
+        // for what was tried, with the hub's under it.
+        is ChatNotice.TaskChangeFailed -> HapiToastWords(
+            title = notice.refusal?.let { it.words(context) } ?: context.getString(notice.change.words()),
+            body = notice.said.orEmpty(),
+        )
     }
+}
+
+/** The web's sentence for a change to a task that was tried (`tasks.pauseFailed` …). */
+private fun ChatNotice.TaskChange.words(): Int = when (this) {
+    ChatNotice.TaskChange.PAUSE -> R.string.tasks_pause_failed
+    ChatNotice.TaskChange.RESUME -> R.string.tasks_resume_failed
+    ChatNotice.TaskChange.RUN_NOW -> R.string.tasks_run_failed
+    ChatNotice.TaskChange.DELETE -> R.string.tasks_delete_failed
+}
+
+/** The web's own sentence for a reason the hub gives by its code (`composer.taskTooManyActive` …). */
+private fun ChatNotice.TaskRefusal.words(context: Context): String = when (this) {
+    is ChatNotice.TaskRefusal.TooManyActive -> context.getString(R.string.tasks_too_many_active, count)
+    ChatNotice.TaskRefusal.WrongKind -> context.getString(R.string.tasks_wrong_kind)
+    ChatNotice.TaskRefusal.InvalidMaxRuns -> context.getString(R.string.tasks_invalid_max_runs)
+    ChatNotice.TaskRefusal.PromptPending -> context.getString(R.string.tasks_prompt_pending)
 }
 
 /**

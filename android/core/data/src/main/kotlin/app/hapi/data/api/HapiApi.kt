@@ -66,6 +66,10 @@ import app.hapi.protocol.wire.PasskeyOptionsRequest
 import app.hapi.protocol.wire.PasskeyRegisterVerifyRequest
 import app.hapi.protocol.wire.QueuedStateRequest
 import app.hapi.protocol.wire.QueuedStateResponse
+import app.hapi.protocol.wire.SessionTaskDeleteResponse
+import app.hapi.protocol.wire.SessionTaskListResponse
+import app.hapi.protocol.wire.SessionTaskResponse
+import app.hapi.protocol.wire.UpdateSessionTaskRequest
 import app.hapi.protocol.wire.RegisterDeviceRequest
 import app.hapi.protocol.wire.RenameMachineRequest
 import app.hapi.protocol.wire.RenameSessionRequest
@@ -174,7 +178,7 @@ class HapiApi internal constructor(
     private val client: OkHttpClient,
     private val imageClient: OkHttpClient = client,
     private val authClient: OkHttpClient = client,
-) : ChatSessionApi {
+) : ChatSessionApi, SessionTasksApi {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
         hubUrl: String,
@@ -456,6 +460,24 @@ class HapiApi internal constructor(
             url("api", "sessions", sessionId, "messages", "queued-state").build(),
             QueuedStateRequest(localIds).toJsonBody(),
         )
+
+    // ------------------------------------------------------ session tasks --
+    // The session's repeat and queue tasks (`SessionTasksApi`); the web's `listSessionTasks` … `deleteSessionTask`.
+    // A hub without the routes answers 404, which [app.hapi.data.store.SessionTaskStore] tells from a failed read.
+
+    override suspend fun listSessionTasks(sessionId: String): SessionTaskListResponse =
+        request("GET", url("api", "sessions", sessionId, "tasks").build())
+
+    // (`body`, not the interface's `request`: the name is the transport's here.)
+    override suspend fun updateSessionTask(sessionId: String, taskId: String, body: UpdateSessionTaskRequest): SessionTaskResponse =
+        request("PATCH", url("api", "sessions", sessionId, "tasks", taskId).build(), body.toJsonBody())
+
+    /** Sends the task's next prompt now. The hub answers 409 `prompt_pending` while one of its prompts waits. */
+    override suspend fun runSessionTaskNow(sessionId: String, taskId: String): SessionTaskResponse =
+        request("POST", url("api", "sessions", sessionId, "tasks", taskId, "run").build(), EMPTY_JSON)
+
+    override suspend fun deleteSessionTask(sessionId: String, taskId: String): SessionTaskDeleteResponse =
+        request("DELETE", url("api", "sessions", sessionId, "tasks", taskId).build())
 
     /** `POST /api/sessions/:id/clear` — shared sessions; returns an independent root. */
     override suspend fun clearConversation(sessionId: String): ResumeSessionResponse =

@@ -27,6 +27,7 @@ import app.hapi.data.send.AbortedSends
 import app.hapi.data.store.MessageWindowStores
 import app.hapi.data.store.ScratchlistStore
 import app.hapi.data.store.SessionStore
+import app.hapi.data.store.SessionTaskStore
 import app.hapi.data.store.StoreSyncTargets
 import app.hapi.data.store.WindowSnapshots
 import app.hapi.protocol.wire.SyncEvent
@@ -173,6 +174,13 @@ class HubGraph(
             scope = scope,
         )
 
+    /**
+     * The sessions' repeat and queue tasks (web `useSessionTasks`), one state per
+     * session for every chat of this hub: read again when the hub says they
+     * changed and after a gap ([syncTargets]).
+     */
+    val sessionTasks: SessionTaskStore = SessionTaskStore(api = session.api, scope = scope)
+
     val syncTargets: SyncTargets = StoreSyncTargets(
         sessions = sessionStore,
         machines = machineStore,
@@ -181,6 +189,7 @@ class HubGraph(
         onToastEvent = { mutableToasts.tryEmit(it) },
         onHandshakeEvent = visibilityReporter::onHandshake,
         onResyncEvent = connectionChrome::onResyncEvent,
+        tasks = sessionTasks,
     )
 
     val syncEventRouter: SyncEventRouter = SyncEventRouter(syncTargets)
