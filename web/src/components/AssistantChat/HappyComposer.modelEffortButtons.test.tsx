@@ -842,6 +842,20 @@ describe('model picker rows from the hub catalog', () => {
         expect(onModelChange).not.toHaveBeenCalled()
     })
 
+    it('opens the gateway whose row the session names when two gateways offer a model of the same name and the hub marks both', () => {
+        // "m-one-2" and "m-four-2" are the same model on two gateways: the hub marks each row the session could be on.
+        const options = manyOptions.map((option) => ({ ...option, isCurrent: option.label === 'm-one-2' || option.label === 'm-four-2' }))
+        renderComposer('claude', { model: 'hapi-four:m-2', availableModelOptions: options })
+        openPicker('m-four-2')
+
+        expect(heading('Gateway One')).toHaveAttribute('aria-expanded', 'false')
+        expect(heading('Gateway Four')).toHaveAttribute('aria-expanded', 'true')
+        expect(screen.queryByRole('button', { name: 'm-one-2' })).toBeNull()
+        // Only the row the session is on is the selected one.
+        expect(pickerRows().map((row) => row.textContent)).toEqual(['Default', 'm-four-1', 'm-four-2', 'm-four-3', 'm-four-4', 'Show more models…'])
+        expect(pickerRows().filter((row) => row.innerHTML.includes(selectedDot)).map((row) => row.textContent)).toEqual(['m-four-2'])
+    })
+
     it('gives a short list no filter and plain headings', () => {
         renderComposer('claude', { model: 'src_aaaaaaaa:glm-5.4[1m]', availableModelOptions: catalogOptions })
         openPicker()
