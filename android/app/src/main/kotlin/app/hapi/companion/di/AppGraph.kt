@@ -85,8 +85,8 @@ data class AuthTerminal(
     val reason: AuthTerminalReason,
 )
 
-/** Process-wide Preferences DataStore (hub roster + future app settings). */
-private val Context.hapiDataStore by preferencesDataStore(name = "hapi_prefs")
+/** Process-wide Preferences DataStore (hub roster + app settings + the files page's remembered tab and sort). */
+internal val Context.hapiDataStore by preferencesDataStore(name = "hapi_prefs")
 
 /**
  * Process-singleton graph, hand-rolled (no Hilt by design — see plan track B).

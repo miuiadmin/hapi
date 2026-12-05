@@ -883,26 +883,23 @@
     <string name="files_refresh">刷新</string>
     <string name="files_tab_changes">变更</string>
     <string name="files_tab_browse">目录</string>
-    <string name="files_tab_search">搜索</string>
-    <string name="files_git_unavailable">此会话的 Git 状态不可用</string>
+    <string name="files_git_unavailable">Git 状态不可用。请使用“目录”浏览全部文件，或直接搜索。</string>
     <string name="files_detached_head">游离 HEAD</string>
-    <string name="files_staged_unstaged">%1$d 个已暂存 · %2$d 个未暂存</string>
-    <string name="files_no_changes">工作区没有变更</string>
-    <string name="files_staged_header">已暂存（%1$d）</string>
-    <string name="files_unstaged_header">未暂存（%1$d）</string>
+    <string name="files_staged_unstaged">%1\$d 个已暂存，%2\$d 个未暂存</string>
+    <string name="files_no_changes">未检测到变更。请使用“目录”浏览全部文件，或直接搜索。</string>
+    <string name="files_staged_header">已暂存变更（%1\$d）</string>
+    <string name="files_unstaged_header">未暂存变更（%1\$d）</string>
     <string name="files_project_root">项目根目录</string>
-    <string name="files_show_hidden">显示隐藏文件</string>
     <string name="files_collapse">收起</string>
     <string name="files_expand">展开</string>
-    <string name="files_search_placeholder">搜索文件…</string>
-    <string name="files_search_hint">输入以在会话目录中搜索文件</string>
-    <string name="files_search_no_match">没有匹配的文件</string>
-    <string name="files_error_git_status">Git 状态不可用</string>
-    <string name="files_error_unstaged_diff">未暂存 Diff 不可用：%1$s</string>
-    <string name="files_error_staged_diff">已暂存 Diff 不可用：%1$s</string>
+    <string name="files_search_placeholder">搜索文件</string>
+    <string name="files_search_no_match">没有匹配搜索的文件。</string>
+    <string name="files_error_git_status">Git 状态不可用。</string>
+    <string name="files_error_unstaged_diff">未暂存 Diff 不可用：%1\$s</string>
+    <string name="files_error_staged_diff">已暂存 Diff 不可用：%1\$s</string>
     <string name="files_error_unknown">未知错误</string>
-    <string name="files_error_list">加载目录失败</string>
-    <string name="files_error_search">搜索文件失败</string>
+    <string name="files_error_list">加载目录失败。</string>
+    <string name="files_error_search">搜索文件失败。</string>
     <string name="files_error_load_diff">加载 Diff 失败</string>
     <string name="files_error_read_file">读取文件失败</string>
     <string name="files_viewer_copied">已复制</string>
@@ -1512,4 +1509,14 @@
     <string name="browse_no_root_hint">浏览功能是可选的。带一个或多个 --workspace-root 参数重启 runner，即可启用文件树浏览和受限的会话启动。</string>
     <string name="browse_no_root_footer">你仍然可以在「新建会话」页面直接创建会话。</string>
     <string name="browse_no_machines_connected">没有已连接的 CLI。在某台机器上运行 `hapi runner start --workspace-root /path/a --workspace-root /path/b` 来开始。</string>
+
+    <!-- The files page (batch 49; web `files.*`, `file.*`, `sessions.search.clear`, `session.view.returnToChat`). -->
+    <string name="files_error_git_status_detail">Git 状态不可用：%1\$s</string>
+    <string name="files_error_list_detail">加载目录失败：%1\$s</string>
+    <string name="files_error_search_detail">搜索文件失败：%1\$s</string>
+    <string name="files_search_no_match_path">该路径下没有匹配搜索的文件。</string>
+    <string name="files_directory_empty">空目录。</string>
+    <string name="files_search_clear">清除搜索</string>
+    <string name="files_refresh_view">刷新文件系统视图</string>
+    <string name="files_return_to_chat">返回会话</string>
 </resources>

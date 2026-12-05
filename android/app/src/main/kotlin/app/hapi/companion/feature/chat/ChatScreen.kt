@@ -136,6 +136,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -1087,7 +1088,7 @@ internal fun ChatHeader(
 }
 
 /** What the header pads its actions by on top of the bar's own 4dp: the web's `p-3` is 12. */
-private val HeaderActionsEnd = 8.dp
+internal val HeaderActionsEnd = 8.dp
 
 /**
  * A header button (web: `h-8 w-8 rounded-full text-[var(--app-hint)]`): an
@@ -1100,7 +1101,10 @@ internal fun HeaderAction(
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Web `headerToggleClass(true)`: the button of the view that is open — the button color under, its text color for the glyph. */
+    active: Boolean = false,
 ) {
+    val tokens = MaterialTheme.hapiTokens
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -1112,13 +1116,14 @@ internal fun HeaderAction(
             modifier = Modifier
                 .size(32.dp)
                 .clip(CircleShape)
+                .background(if (active) tokens.button else Color.Transparent, CircleShape)
                 .clickable(onClick = onClick)
                 .semantics(mergeDescendants = true) {
                     this.contentDescription = contentDescription
                     role = Role.Button
                 },
         ) {
-            Icon(icon, contentDescription = null, tint = MaterialTheme.hapi.hint, modifier = Modifier.size(18.dp))
+            Icon(icon, contentDescription = null, tint = if (active) tokens.buttonText else MaterialTheme.hapi.hint, modifier = Modifier.size(18.dp))
         }
     }
 }

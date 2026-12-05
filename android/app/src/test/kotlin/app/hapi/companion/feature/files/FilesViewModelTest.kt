@@ -46,10 +46,12 @@ internal class FakeFilesGateway : FilesGateway {
     val searchCalls = mutableListOf<Pair<String, Int>>()
     val listDirectoryCalls = mutableListOf<String?>()
     val numstatCalls = mutableListOf<Boolean>()
+    val statusCalls = mutableListOf<String>()
     val readFileCalls = mutableListOf<String>()
 
     override suspend fun gitStatus(sessionId: String): GitCommandResponse {
         throwOnStatus?.let { throw it }
+        statusCalls += sessionId
         return statusResult
     }
 
@@ -86,9 +88,11 @@ class FilesViewModelTest {
         initialSort: DirectorySort = DirectorySort.DEFAULT,
         sortSource: Flow<DirectorySort> = MutableStateFlow(initialSort),
         onSortChanged: suspend (DirectorySort) -> Unit = {},
-        expandedSource: Flow<Set<String>> = MutableStateFlow(emptySet()),
+        expandedSource: Flow<Set<String>> = MutableStateFlow(setOf("")),
         onExpandedChanged: suspend (Set<String>) -> Unit = {},
         sessions: Flow<List<SessionSummary>> = MutableStateFlow(emptyList()),
+        tabSource: Flow<FilesTab> = MutableStateFlow(FilesTab.CHANGES),
+        onTabChanged: suspend (FilesTab) -> Unit = {},
     ): FilesViewModel =
         FilesViewModel(
             sessionId = "s1",
@@ -100,6 +104,8 @@ class FilesViewModelTest {
             expandedSource = expandedSource,
             onExpandedChanged = onExpandedChanged,
             sessions = sessions,
+            tabSource = tabSource,
+            onTabChanged = onTabChanged,
         )
 
     // ------------------------------------------------------------- changes --
@@ -142,6 +148,7 @@ class FilesViewModelTest {
         assertEquals(GitFileChange.UNTRACKED, status.unstagedFiles[2].status)
     }
 
+    /** Web `formatGitStatusError`: the hub's own sentence is given under the short one. */
     @Test
     fun `status failure surfaces error with no status`() = runTest {
         val gateway = FakeFilesGateway().apply {
@@ -153,7 +160,7 @@ class FilesViewModelTest {
 
         val state = viewModel.changes.value
         assertNull(state.status)
-        assertEquals("Session path not available", state.error)
+        assertEquals("Git status unavailable: Session path not available", state.error)
         assertTrue(gateway.numstatCalls.isEmpty())
     }
 
@@ -183,7 +190,22 @@ class FilesViewModelTest {
         advanceUntilIdle()
 
         assertNull(viewModel.changes.value.status)
-        assertEquals("offline", viewModel.changes.value.error)
+        assertEquals("Git status unavailable: offline", viewModel.changes.value.error)
+    }
+
+    /** Web `formatGitStatusError` and its two neighbours: the hub's stock lines become the short sentence, anything else is quoted. */
+    @Test
+    fun `errors are worded as the web words them`() {
+        val strings = FilesStrings()
+        assertEquals("Git status unavailable.", formatGitStatusError(null, strings))
+        assertEquals("Git status unavailable.", formatGitStatusError("  ", strings))
+        assertEquals("Git status unavailable.", formatGitStatusError("Session unavailable", strings))
+        assertEquals("Git status unavailable.", formatGitStatusError("Git status unavailable", strings))
+        assertEquals("Git status unavailable: not a git repository", formatGitStatusError(" not a git repository ", strings))
+        assertEquals("Failed to list directory.", formatDirectoryError("Failed to list directory", strings))
+        assertEquals("Failed to list directory: denied", formatDirectoryError("denied", strings))
+        assertEquals("Failed to search files.", formatFileSearchError("Session unavailable", strings))
+        assertEquals("Failed to search files: ripgrep missing", formatFileSearchError("ripgrep missing", strings))
     }
 
     // -------------------------------------------------------------- browse --
@@ -191,8 +213,9 @@ class FilesViewModelTest {
     private fun dir(name: String) = DirectoryEntry(name = name, type = "directory")
     private fun file(name: String, size: Long? = null) = DirectoryEntry(name = name, type = "file", size = size)
 
+    /** The tree starts with the session's folder as its root row, open; under it folders, then files — dot entries listed, as the web lists them. */
     @Test
-    fun `root listing sorts dirs first and hides dot entries by default`() = runTest {
+    fun `root listing puts the session folder first then folders then files`() = runTest {
         val gateway = FakeFilesGateway().apply {
             directories[null] = ListDirectoryResponse(
                 success = true,
@@ -211,14 +234,50 @@ class FilesViewModelTest {
         advanceUntilIdle()
 
         val rows = viewModel.browse.value.rows
-        assertEquals(listOf("src", "Alpha.md", "zeta.txt"), rows.map { rowName(it) })
-        assertTrue(rows[0] is BrowseRow.Dir)
+        assertEquals(listOf("s1", ".git", "src", ".env", "Alpha.md", "zeta.txt"), rows.map { rowName(it) })
+        val root = rows[0] as BrowseRow.Dir
+        assertEquals("", root.path)
+        assertEquals(0, root.depth)
+        assertTrue(root.expanded)
+        assertEquals(1, rows[1].depth)
+        assertTrue(rows.all { it !is BrowseRow.File || it.name != "weird-socket" }, "entries that are neither a folder nor a file are not listed")
+    }
 
-        viewModel.setShowHidden(true)
-        assertEquals(
-            listOf(".git", "src", ".env", "Alpha.md", "zeta.txt"),
-            viewModel.browse.value.rows.map { rowName(it) },
-        )
+    /** The root row carries the last name of the session's path (web `rootLabel`); without a path, the session's id. */
+    @Test
+    fun `the root row is named by the session's path`() = runTest {
+        val gateway = FakeFilesGateway().apply { directories[null] = ListDirectoryResponse(success = true, entries = emptyList()) }
+        val sessions = MutableStateFlow(emptyList<SessionSummary>())
+        val viewModel = buildViewModel(gateway, sessions = sessions)
+        viewModel.start()
+        advanceUntilIdle()
+        assertEquals("s1", (viewModel.browse.value.rows[0] as BrowseRow.Dir).name)
+
+        sessions.value = listOf(SessionSummary(id = "s1", active = true, metadata = SessionSummaryMetadata(path = "/Users/me/code/hapi")))
+        advanceUntilIdle()
+        assertEquals("hapi", (viewModel.browse.value.rows[0] as BrowseRow.Dir).name)
+    }
+
+    /** Web: a folder that is open and has nothing in it says so, at the children's indent. */
+    @Test
+    fun `an open folder with nothing in it has an empty row`() = runTest {
+        val gateway = FakeFilesGateway().apply {
+            directories[null] = ListDirectoryResponse(success = true, entries = listOf(dir("docs")))
+            directories["docs"] = ListDirectoryResponse(success = true, entries = emptyList())
+        }
+        val viewModel = buildViewModel(gateway)
+        viewModel.start()
+        advanceUntilIdle()
+        assertEquals(listOf("s1", "docs"), viewModel.browse.value.rows.map { rowName(it) }, "closed, nothing is said")
+
+        viewModel.toggleDirectory("docs")
+        advanceUntilIdle()
+        assertEquals(listOf("s1", "docs", "<empty>"), viewModel.browse.value.rows.map { rowName(it) })
+        assertEquals(2, (viewModel.browse.value.rows[2] as BrowseRow.Empty).depth)
+
+        viewModel.toggleDirectory("docs")
+        advanceUntilIdle()
+        assertEquals(listOf("s1", "docs"), viewModel.browse.value.rows.map { rowName(it) })
     }
 
     @Test
@@ -235,16 +294,16 @@ class FilesViewModelTest {
         advanceUntilIdle()
 
         var rows = viewModel.browse.value.rows
-        assertEquals(listOf("src", "app.ts"), rows.map { rowName(it) })
-        assertEquals(1, (rows[1] as BrowseRow.File).depth)
-        assertEquals("src/app.ts", (rows[1] as BrowseRow.File).path)
+        assertEquals(listOf("s1", "src", "app.ts"), rows.map { rowName(it) })
+        assertEquals(2, (rows[2] as BrowseRow.File).depth)
+        assertEquals("src/app.ts", (rows[2] as BrowseRow.File).path)
 
         // Collapse and re-expand: entries come from the cache, no second call.
         viewModel.toggleDirectory("src")
         viewModel.toggleDirectory("src")
         advanceUntilIdle()
         rows = viewModel.browse.value.rows
-        assertEquals(listOf("src", "app.ts"), rows.map { rowName(it) })
+        assertEquals(listOf("s1", "src", "app.ts"), rows.map { rowName(it) })
         assertEquals(listOf(null, "src"), gateway.listDirectoryCalls)
     }
 
@@ -257,8 +316,9 @@ class FilesViewModelTest {
         viewModel.start()
         advanceUntilIdle()
 
-        val row = viewModel.browse.value.rows.single() as BrowseRow.Error
-        assertEquals("denied", row.message)
+        val row = viewModel.browse.value.rows[1] as BrowseRow.Error
+        assertEquals("Failed to list directory: denied", row.message)
+        assertEquals(1, row.depth)
     }
 
     private fun rowName(row: BrowseRow): String = when (row) {
@@ -266,6 +326,7 @@ class FilesViewModelTest {
         is BrowseRow.File -> row.name
         is BrowseRow.Loading -> "<loading>"
         is BrowseRow.Error -> "<error>"
+        is BrowseRow.Empty -> "<empty>"
     }
 
     // -------------------------------------------------------------- search --
@@ -328,8 +389,87 @@ class FilesViewModelTest {
         viewModel.setSearchQuery("x")
         advanceUntilIdle()
 
-        assertEquals("ripgrep missing", viewModel.search.value.error)
+        assertEquals("Failed to search files: ripgrep missing", viewModel.search.value.error)
         assertTrue(viewModel.search.value.results.isEmpty())
+    }
+
+    /** Web `searchResults.isPathSearch` picks the empty sentence for a path; it is read off the answer and reset with the next search. */
+    @Test
+    fun `a search that named a path says so`() = runTest {
+        val gateway = FakeFilesGateway().apply { searchResult = FileSearchResponse(success = true, files = emptyList(), pathSearch = true) }
+        val viewModel = buildViewModel(gateway)
+        viewModel.start()
+        advanceUntilIdle()
+
+        viewModel.setSearchQuery("src/")
+        advanceUntilIdle()
+        assertTrue(viewModel.search.value.pathSearch)
+        assertTrue(viewModel.search.value.searched)
+
+        gateway.searchResult = FileSearchResponse(success = true, files = emptyList())
+        viewModel.setSearchQuery("nothing")
+        advanceUntilIdle()
+        assertEquals(false, viewModel.search.value.pathSearch)
+    }
+
+    /** Web `hapi-files-tab`: the tab that was last open opens again, a pick is kept, and the first pick ends the stored one's say. */
+    @Test
+    fun `the tab is remembered and follows the stored one until it is picked`() = runTest {
+        val stored = MutableStateFlow(FilesTab.DIRECTORIES)
+        val picked = mutableListOf<FilesTab>()
+        val gateway = FakeFilesGateway()
+        val viewModel = buildViewModel(gateway, tabSource = stored, onTabChanged = { picked += it })
+        assertEquals(FilesTab.CHANGES, viewModel.tab.value)
+        viewModel.start()
+        advanceUntilIdle()
+        assertEquals(FilesTab.DIRECTORIES, viewModel.tab.value)
+        assertTrue(picked.isEmpty())
+
+        viewModel.setTab(FilesTab.CHANGES)
+        advanceUntilIdle()
+        assertEquals(listOf(FilesTab.CHANGES), picked)
+
+        stored.value = FilesTab.DIRECTORIES
+        advanceUntilIdle()
+        assertEquals(FilesTab.CHANGES, viewModel.tab.value, "a pick of the user's is not undone by the stored one")
+
+        viewModel.setTab(FilesTab.CHANGES)
+        advanceUntilIdle()
+        assertEquals(1, picked.size, "picking the open tab writes nothing")
+    }
+
+    /** Web `handleRefresh`: the search while there is a query, else the open tab's own list. */
+    @Test
+    fun `the page refresh asks again for what is showing`() = runTest {
+        val gateway = FakeFilesGateway().apply {
+            statusResult = GitCommandResponse(success = true, stdout = porcelain)
+            unstagedNumstat = GitCommandResponse(success = true)
+            stagedNumstat = GitCommandResponse(success = true)
+            directories[null] = ListDirectoryResponse(success = true, entries = listOf(dir("src")))
+        }
+        val viewModel = buildViewModel(gateway)
+        viewModel.start()
+        advanceUntilIdle()
+        assertEquals(1, gateway.statusCalls.size)
+
+        viewModel.refresh()
+        advanceUntilIdle()
+        assertEquals(2, gateway.statusCalls.size, "the 变更 tab asks git again")
+
+        viewModel.setTab(FilesTab.DIRECTORIES)
+        advanceUntilIdle()
+        viewModel.refresh()
+        advanceUntilIdle()
+        assertEquals(2, gateway.statusCalls.size)
+        assertEquals(2, gateway.listDirectoryCalls.count { it == null }, "the 目录 tab asks the folder again")
+
+        viewModel.setSearchQuery("app")
+        advanceUntilIdle()
+        val searches = gateway.searchCalls.size
+        viewModel.refresh()
+        advanceUntilIdle()
+        assertEquals(searches + 1, gateway.searchCalls.size, "with a query, the search runs again")
+        assertEquals(2, gateway.statusCalls.size)
     }
 
     // ---------------------------------------------------------------- sort --
@@ -351,14 +491,14 @@ class FilesViewModelTest {
         val viewModel = buildViewModel(gateway, onSortChanged = { persisted += it })
         viewModel.start()
         advanceUntilIdle()
-        assertEquals(listOf("src", "big.bin", "mid.md", "small.txt"), viewModel.browse.value.rows.map { rowName(it) })
+        assertEquals(listOf("s1", "src", "big.bin", "mid.md", "small.txt"), viewModel.browse.value.rows.map { rowName(it) })
 
         viewModel.setSort(DirectorySort(DirectorySortField.SIZE, DirectorySortDirection.DESC))
         advanceUntilIdle()
 
         // Dirs stay first regardless of field; files follow the size sort.
         assertEquals(
-            listOf("src", "small.txt", "mid.md", "big.bin"),
+            listOf("s1", "src", "small.txt", "mid.md", "big.bin"),
             viewModel.browse.value.rows.map { rowName(it) },
         )
         assertEquals(
@@ -435,18 +575,18 @@ class FilesViewModelTest {
         viewModel.toggleDirectory("src")
         advanceUntilIdle()
         assertTrue(viewModel.browse.value.rows.map { rowName(it) }.contains("nested.txt"))
-        assertEquals(listOf<Set<String>>(setOf("src")), persisted)
+        assertEquals(listOf<Set<String>>(setOf("", "src")), persisted)
 
         viewModel.toggleDirectory("src")
         advanceUntilIdle()
         assertFalse(viewModel.browse.value.rows.map { rowName(it) }.contains("nested.txt"))
         // Web writes on every expand AND collapse (`writeExpanded` both branches).
-        assertEquals(listOf<Set<String>>(setOf("src"), emptySet()), persisted)
+        assertEquals(listOf<Set<String>>(setOf("", "src"), setOf("")), persisted)
     }
 
     @Test
     fun `expanded source restores the tree until the user toggles`() = runTest {
-        val source = MutableStateFlow<Set<String>>(emptySet())
+        val source = MutableStateFlow<Set<String>>(setOf(""))
         val gateway = FakeFilesGateway().apply {
             directories[null] = ListDirectoryResponse(
                 success = true,
@@ -464,10 +604,10 @@ class FilesViewModelTest {
         val viewModel = buildViewModel(gateway, expandedSource = source)
         viewModel.start()
         advanceUntilIdle()
-        assertEquals(listOf("docs", "src"), viewModel.browse.value.rows.map { rowName(it) })
+        assertEquals(listOf("s1", "docs", "src"), viewModel.browse.value.rows.map { rowName(it) })
 
-        // A persisted set applies on arrival and loads the restored directory.
-        source.value = setOf("src")
+        // A persisted set applies on arrival and loads the restored directories.
+        source.value = setOf("", "src")
         advanceUntilIdle()
         assertTrue(viewModel.browse.value.rows.map { rowName(it) }.contains("nested.txt"))
         assertTrue(gateway.listDirectoryCalls.contains("src"))
@@ -476,9 +616,16 @@ class FilesViewModelTest {
         viewModel.toggleDirectory("src")
         advanceUntilIdle()
         assertFalse(viewModel.browse.value.rows.map { rowName(it) }.contains("nested.txt"))
-        source.value = setOf("src", "docs")
+        source.value = setOf("", "src", "docs")
         advanceUntilIdle()
         assertFalse(viewModel.browse.value.rows.map { rowName(it) }.contains("guide.md"))
+
+        // A persisted set without the root: the tree starts folded (web reads what was last written).
+        val folded = buildViewModel(gateway, expandedSource = MutableStateFlow(emptySet()))
+        folded.start()
+        advanceUntilIdle()
+        assertEquals(listOf("s1"), folded.browse.value.rows.map { rowName(it) })
+        assertFalse((folded.browse.value.rows[0] as BrowseRow.Dir).expanded)
     }
 
     @Test
@@ -496,7 +643,7 @@ class FilesViewModelTest {
         viewModel.start()
         advanceUntilIdle()
 
-        assertEquals(listOf("src", "b.txt", "a.txt"), viewModel.browse.value.rows.map { rowName(it) })
+        assertEquals(listOf("s1", "src", "b.txt", "a.txt"), viewModel.browse.value.rows.map { rowName(it) })
     }
 
     // ------------------------------------------------------------ download --

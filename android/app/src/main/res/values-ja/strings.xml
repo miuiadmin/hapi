@@ -763,26 +763,23 @@
     <string name="files_refresh">更新</string>
     <string name="files_tab_changes">変更</string>
     <string name="files_tab_browse">参照</string>
-    <string name="files_tab_search">検索</string>
-    <string name="files_git_unavailable">このセッションでは Git ステータスを利用できません</string>
-    <string name="files_detached_head">HEAD 分離状態</string>
-    <string name="files_staged_unstaged">ステージ済み %1$d 件 · 未ステージ %2$d 件</string>
-    <string name="files_no_changes">作業ツリーに変更はありません</string>
-    <string name="files_staged_header">ステージ済み（%1$d）</string>
-    <string name="files_unstaged_header">未ステージ（%1$d）</string>
+    <string name="files_git_unavailable">Git のステータスを取得できません。「ディレクトリ」ですべてのファイルを参照するか、検索してください。</string>
+    <string name="files_detached_head">detached HEAD</string>
+    <string name="files_staged_unstaged">ステージ済み %1\$d 件、未ステージ %2\$d 件</string>
+    <string name="files_no_changes">変更は検出されませんでした。「ディレクトリ」ですべてのファイルを参照するか、検索してください。</string>
+    <string name="files_staged_header">ステージ済みの変更（%1\$d）</string>
+    <string name="files_unstaged_header">未ステージの変更（%1\$d）</string>
     <string name="files_project_root">プロジェクトルート</string>
-    <string name="files_show_hidden">隠しファイルを表示</string>
     <string name="files_collapse">折りたたむ</string>
     <string name="files_expand">展開</string>
-    <string name="files_search_placeholder">ファイルを検索…</string>
-    <string name="files_search_hint">入力してセッションのディレクトリ内のファイルを検索</string>
-    <string name="files_search_no_match">一致するファイルがありません</string>
-    <string name="files_error_git_status">Git ステータスを利用できません</string>
-    <string name="files_error_unstaged_diff">未ステージの差分を利用できません: %1$s</string>
-    <string name="files_error_staged_diff">ステージ済みの差分を利用できません: %1$s</string>
+    <string name="files_search_placeholder">ファイルを検索</string>
+    <string name="files_search_no_match">検索に一致するファイルはありません。</string>
+    <string name="files_error_git_status">Git のステータスを取得できません。</string>
+    <string name="files_error_unstaged_diff">未ステージの差分を取得できません：%1\$s</string>
+    <string name="files_error_staged_diff">ステージ済みの差分を取得できません：%1\$s</string>
     <string name="files_error_unknown">不明なエラー</string>
-    <string name="files_error_list">ディレクトリの一覧取得に失敗しました</string>
-    <string name="files_error_search">ファイルの検索に失敗しました</string>
+    <string name="files_error_list">ディレクトリの一覧を取得できませんでした。</string>
+    <string name="files_error_search">ファイルの検索に失敗しました。</string>
     <string name="files_error_load_diff">差分の読み込みに失敗しました</string>
     <string name="files_error_read_file">ファイルの読み取りに失敗しました</string>
     <string name="files_viewer_copied">コピーしました</string>
@@ -1163,4 +1160,14 @@
     <string name="browse_no_root_hint">参照はオプトインです。1 つ以上のワークスペースルートを指定して runner を再起動すると、ファイルツリーのナビゲーションと、範囲を限定したセッションの起動が有効になります。</string>
     <string name="browse_no_root_footer">「新規セッション」ページからセッションを作成することもできます。</string>
     <string name="browse_no_machines_connected">CLI が接続されていません。マシンで `hapi runner start --workspace-root /path/a --workspace-root /path/b` を実行して開始してください。</string>
+
+    <!-- The files page (batch 49; web `files.*`, `file.*`, `sessions.search.clear`, `session.view.returnToChat`). -->
+    <string name="files_error_git_status_detail">Git のステータスを取得できません：%1\$s</string>
+    <string name="files_error_list_detail">ディレクトリの一覧を取得できませんでした：%1\$s</string>
+    <string name="files_error_search_detail">ファイルの検索に失敗しました：%1\$s</string>
+    <string name="files_search_no_match_path">このパスに検索に一致するファイルはありません。</string>
+    <string name="files_directory_empty">ディレクトリは空です。</string>
+    <string name="files_search_clear">検索をクリア</string>
+    <string name="files_refresh_view">ファイルシステムの表示を更新</string>
+    <string name="files_return_to_chat">会話に戻る</string>
 </resources>

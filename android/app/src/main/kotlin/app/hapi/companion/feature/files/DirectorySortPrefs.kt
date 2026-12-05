@@ -44,3 +44,23 @@ class DirectorySortPrefs(private val dataStore: DataStore<Preferences>) {
         val DIRECTION_KEY: Preferences.Key<String> = stringPreferencesKey("directory_sort_direction")
     }
 }
+
+/**
+ * The files page's tab, remembered app-wide — the Android twin of web localStorage key `hapi-files-tab` (web
+ * `files.tsx` `readFilesTab` validates and falls back to `changes`; `persistFilesTab` writes on every pick).
+ */
+class FilesTabPrefs(private val dataStore: DataStore<Preferences>) {
+
+    val tab: Flow<FilesTab> = dataStore.data
+        .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
+        .map { prefs -> FilesTab.fromStorageKey(prefs[TAB_KEY]) ?: FilesTab.CHANGES }
+        .distinctUntilChanged()
+
+    suspend fun setTab(tab: FilesTab) {
+        dataStore.edit { it[TAB_KEY] = tab.storageKey }
+    }
+
+    companion object {
+        val TAB_KEY: Preferences.Key<String> = stringPreferencesKey("files_tab")
+    }
+}

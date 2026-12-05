@@ -7,6 +7,7 @@ import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -53,11 +54,16 @@ import app.hapi.companion.feature.settings.MachinesViewModel
 import app.hapi.companion.feature.settings.SettingsChatScreen
 import app.hapi.companion.feature.chat.composer.MediaRecorderDictation
 import app.hapi.companion.feature.files.ApiFilesGateway
+import app.hapi.companion.di.hapiDataStore
+import app.hapi.companion.feature.files.DirectoryExpandPrefs
+import app.hapi.companion.feature.files.DirectorySortPrefs
 import app.hapi.companion.feature.files.FileViewerScreen
 import app.hapi.companion.feature.files.FileViewerStrings
 import app.hapi.companion.feature.files.FileViewerViewModel
 import app.hapi.companion.feature.files.FilesScreen
 import app.hapi.companion.feature.files.FilesStrings
+import app.hapi.companion.feature.files.FilesTabPrefs
+import app.hapi.companion.feature.files.filesDirExpandDataStore
 import app.hapi.companion.feature.files.FilesViewModel
 import app.hapi.companion.feature.files.ViewerMode
 import app.hapi.companion.feature.home.HomeScreen
@@ -617,14 +623,44 @@ fun HapiNavigation() {
             val sessionId = entry.arguments?.getString("sessionId") ?: return@composable
             val hubGraph = activeHubGraph ?: return@composable
             val filesContext = LocalContext.current
+            val appContext = filesContext.applicationContext
+            val sortPrefs = remember(hubGraph) { DirectorySortPrefs(filesContext.hapiDataStore) }
+            val tabPrefs = remember(hubGraph) { FilesTabPrefs(filesContext.hapiDataStore) }
+            val expandPrefs = remember(hubGraph) { DirectoryExpandPrefs(filesContext.filesDirExpandDataStore) }
             val holder = viewModel<FilesViewModelHolder>(
                 key = "files:${hubGraph.hubUrl}:$sessionId",
                 factory = viewModelFactory {
-                    FilesViewModelHolder(hubGraph, sessionId, filesStrings(filesContext))
+                    FilesViewModelHolder(hubGraph, sessionId, filesStrings(filesContext), sortPrefs, tabPrefs, expandPrefs)
                 },
             )
+            // The page's header is the conversation's own (web `SessionHeader` on the files route), and "add to composer"
+            // drops into the live composer: both come from the chat ViewModel of the entry below this route (the
+            // scratchlist route's way: same holder key, the chat entry as owner). Only when that entry is this
+            // session's; without it the page has a plain header and no such menu item.
+            val chatHolder = remember(entry, sessionId) {
+                runCatching { navController.getBackStackEntry(Routes.CHAT) }.getOrNull()
+                    ?.takeIf { it.arguments?.getString("sessionId") == sessionId }
+            }?.let { owner ->
+                viewModel<ChatViewModelHolder>(
+                    viewModelStoreOwner = owner,
+                    key = "chat:${hubGraph.hubUrl}:$sessionId",
+                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, sessionId, appContext) },
+                )
+            }
+            // Only the header of the conversation is read, not its whole state: the conversation may be streaming
+            // under this page, and a token should not recompose a list of files.
+            val chatModel = chatHolder?.viewModel
+            val chatHeader by remember(chatModel) { derivedStateOf { chatModel?.uiState?.value?.header } }
             FilesScreen(
                 viewModel = holder.viewModel,
+                header = chatHeader,
+                onAddFileToComposer = chatModel?.let { model ->
+                    { path ->
+                        // The page hands the reference as the web writes it (`formatFileReference`: the path in backticks).
+                        model.insertComposerText(path)
+                        navController.popBackStack()
+                    }
+                },
                 onBack = { navController.popBackStack() },
                 onOpenFile = { path, staged ->
                     navController.navigate(Routes.fileViewer(sessionId, path, staged = staged))
@@ -1015,6 +1051,11 @@ private class FilesViewModelHolder(
     hubGraph: HubGraph,
     sessionId: String,
     strings: FilesStrings,
+    // What the web keeps in localStorage (`hapi-directory-sort`, `hapi-files-tab`) and in sessionStorage
+    // (`hapi-dir-expanded-<session>`): the page reads them on start and writes on every change.
+    sortPrefs: DirectorySortPrefs,
+    tabPrefs: FilesTabPrefs,
+    expandPrefs: DirectoryExpandPrefs,
 ) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1023,6 +1064,14 @@ private class FilesViewModelHolder(
         gateway = ApiFilesGateway(hubGraph.session.api),
         scope = scope,
         strings = strings,
+        sortSource = sortPrefs.sort,
+        onSortChanged = sortPrefs::setSort,
+        tabSource = tabPrefs.tab,
+        onTabChanged = tabPrefs::setTab,
+        expandedSource = expandPrefs.expandedPaths(hubGraph.hubUrl, sessionId),
+        // The session's own path names the tree's root row and prefixes the absolute path a row can be copied as.
+        sessions = hubGraph.sessionStore.sessions,
+        onExpandedChanged = { expanded -> expandPrefs.setExpandedPaths(hubGraph.hubUrl, sessionId, expanded) },
     )
 
     override fun onCleared() {
@@ -1329,7 +1378,10 @@ private fun filesStrings(context: Context) = FilesStrings(
     stagedDiffUnavailable = context.getString(R.string.files_error_staged_diff),
     unknownError = context.getString(R.string.files_error_unknown),
     listDirectoryFailed = context.getString(R.string.files_error_list),
+    listDirectoryFailedWithDetail = context.getString(R.string.files_error_list_detail),
     searchFailed = context.getString(R.string.files_error_search),
+    searchFailedWithDetail = context.getString(R.string.files_error_search_detail),
+    gitStatusUnavailableWithDetail = context.getString(R.string.files_error_git_status_detail),
 )
 
 /** Resource-resolved [FileViewerStrings] (B-M5a Strings seam). */

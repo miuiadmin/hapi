@@ -886,26 +886,23 @@
     <string name="files_refresh">Refresh</string>
     <string name="files_tab_changes">Changes</string>
     <string name="files_tab_browse">Browse</string>
-    <string name="files_tab_search">Search</string>
-    <string name="files_git_unavailable">Git status unavailable for this session</string>
-    <string name="files_detached_head">Detached HEAD</string>
-    <string name="files_staged_unstaged">%1$d staged · %2$d unstaged</string>
-    <string name="files_no_changes">No changes in the working tree</string>
-    <string name="files_staged_header">Staged (%1$d)</string>
-    <string name="files_unstaged_header">Unstaged (%1$d)</string>
-    <string name="files_project_root">Project root</string>
-    <string name="files_show_hidden">Show hidden files</string>
+    <string name="files_git_unavailable">Git status unavailable. Use Directories to browse all files, or search.</string>
+    <string name="files_detached_head">detached HEAD</string>
+    <string name="files_staged_unstaged">%1\$d staged, %2\$d unstaged</string>
+    <string name="files_no_changes">No changes detected. Use Directories to browse all files, or search.</string>
+    <string name="files_staged_header">Staged Changes (%1\$d)</string>
+    <string name="files_unstaged_header">Unstaged Changes (%1\$d)</string>
+    <string name="files_project_root">project root</string>
     <string name="files_collapse">Collapse</string>
     <string name="files_expand">Expand</string>
-    <string name="files_search_placeholder">Search files…</string>
-    <string name="files_search_hint">Type to search files in the session directory</string>
-    <string name="files_search_no_match">No files matched</string>
-    <string name="files_error_git_status">Git status unavailable</string>
-    <string name="files_error_unstaged_diff">Unstaged diff unavailable: %1$s</string>
-    <string name="files_error_staged_diff">Staged diff unavailable: %1$s</string>
+    <string name="files_search_placeholder">Search files</string>
+    <string name="files_search_no_match">No files match your search.</string>
+    <string name="files_error_git_status">Git status unavailable.</string>
+    <string name="files_error_unstaged_diff">Unstaged diff unavailable: %1\$s</string>
+    <string name="files_error_staged_diff">Staged diff unavailable: %1\$s</string>
     <string name="files_error_unknown">unknown error</string>
-    <string name="files_error_list">Failed to list directory</string>
-    <string name="files_error_search">Failed to search files</string>
+    <string name="files_error_list">Failed to list directory.</string>
+    <string name="files_error_search">Failed to search files.</string>
     <string name="files_error_load_diff">Failed to load diff</string>
     <string name="files_error_read_file">Failed to read file</string>
     <string name="files_viewer_copied">Copied</string>
@@ -1517,4 +1514,14 @@
     <string name="browse_no_root_hint">Browsing is opt-in. Restart the runner with one or more workspace roots to enable file-tree navigation and scoped session spawning.</string>
     <string name="browse_no_root_footer">You can still create sessions from the “New Session” page.</string>
     <string name="browse_no_machines_connected">No CLI connected. Run `hapi runner start --workspace-root /path/a --workspace-root /path/b` on a machine to get started.</string>
+
+    <!-- The files page (batch 49; web `files.*`, `file.*`, `sessions.search.clear`, `session.view.returnToChat`). -->
+    <string name="files_error_git_status_detail">Git status unavailable: %1\$s</string>
+    <string name="files_error_list_detail">Failed to list directory: %1\$s</string>
+    <string name="files_error_search_detail">Failed to search files: %1\$s</string>
+    <string name="files_search_no_match_path">No files match your search in this path.</string>
+    <string name="files_directory_empty">Empty directory.</string>
+    <string name="files_search_clear">Clear search</string>
+    <string name="files_refresh_view">Refresh filesystem view</string>
+    <string name="files_return_to_chat">Return to conversation</string>
 </resources>
