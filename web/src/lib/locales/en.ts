@@ -1567,7 +1567,7 @@ export default {
   'modelCatalog.machine.agentStatus.legacy': 'Keeps its own setup',
   'modelCatalog.machine.agentStatus.unconfigured': 'Not set up on this machine',
   'modelCatalog.machine.agentStatus.unsupported': 'Not available on this machine',
-  'modelCatalog.machine.agentStatus.old-runner': 'Needs a newer hapi',
+  'modelCatalog.machine.agentStatus.old-runner': 'hapi needs an update',
   'modelCatalog.machine.agentStatus.not-collected': 'Not read yet',
   'modelCatalog.gateway.nameLabel': 'Gateway name',
   'modelCatalog.gateway.keyOn': '{agent} key is on',

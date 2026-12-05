@@ -1390,7 +1390,7 @@ export default {
   'modelCatalog.machine.agentStatus.legacy': 'Свои настройки',
   'modelCatalog.machine.agentStatus.unconfigured': 'На этой машине не настроено',
   'modelCatalog.machine.agentStatus.unsupported': 'На этой машине недоступно',
-  'modelCatalog.machine.agentStatus.old-runner': 'Нужен более новый hapi',
+  'modelCatalog.machine.agentStatus.old-runner': 'нужно обновить hapi',
   'modelCatalog.machine.agentStatus.not-collected': 'Ещё не прочитано',
   'modelCatalog.gateway.nameLabel': 'Имя шлюза',
   'modelCatalog.gateway.keyOn': 'Ключ {agent} находится на',
