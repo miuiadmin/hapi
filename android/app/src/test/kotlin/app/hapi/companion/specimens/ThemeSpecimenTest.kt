@@ -1,5 +1,7 @@
 package app.hapi.companion.specimens
 
+import android.view.View
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
@@ -44,8 +46,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.feature.chat.blocks.UserTextBlockView
 import app.hapi.companion.feature.home.HomeTopBar
 import app.hapi.companion.feature.sessions.SessionSectionKind
@@ -53,10 +62,15 @@ import app.hapi.companion.feature.sessions.SessionSectionUi
 import app.hapi.companion.feature.sessions.SessionRows
 import app.hapi.companion.feature.sessions.previewRow
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.theme.HapiTokensLight
 import app.hapi.protocol.chat.ChatAttachment
 import app.hapi.protocol.chat.UserTextBlock
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -92,6 +106,60 @@ class ThemeSpecimenTest {
     @Test fun dialogLight() = dialog(SpecimenTheme.Light)
     @Test fun dialogDark() = dialog(SpecimenTheme.Dark)
     @Test fun dialogOled() = dialog(SpecimenTheme.Oled)
+
+    /**
+     * Half strength is the web's `disabled:opacity-50` — the whole button, its ground included — and it follows
+     * `enabled` on a button already on screen: one layer that is always there, only its alpha changing. (2026-12-05:
+     * the ground used to stay at full strength outside the layer, and on a device a button that had just been
+     * enabled lost its drawing altogether.) The ground is read where the button's node says its right padding is,
+     * clear of the label; the half is taken from the canvas as measured next to it. (The second half of the old
+     * defect — a button that had just been enabled not drawn — only ever showed on a device; the JVM draws the old
+     * code right, so that half is for the walk on the emulator.)
+     */
+    @Test
+    fun aDisabledButtonIsAtHalfStrengthAsAWhole() {
+        var enabled by mutableStateOf(true)
+        var variant by mutableStateOf(HapiButtonVariant.Filled)
+        var view: View? = null
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                view = LocalView.current
+                Box(Modifier.size(240.dp, 80.dp).background(MaterialTheme.colorScheme.background).testTag("probe")) {
+                    HapiButton("Import", onClick = {}, enabled = enabled, variant = variant)
+                }
+            }
+        }
+        fun node(tag: String) = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode()
+        fun sheet() = compose.pixelsOf(view!!, "probe")
+        fun ground(): Color {
+            val probe = node("probe")
+            val button = node("hapi-button")
+            val x = (button.positionInRoot.x + button.size.width - probe.positionInRoot.x - 6).roundToInt()
+            val y = (button.positionInRoot.y + button.size.height / 2 - probe.positionInRoot.y).roundToInt()
+            return Color(sheet().getPixel(x, y))
+        }
+        fun assertNear(expected: Color, what: String) {
+            val actual = ground()
+            val worst = maxOf(abs(expected.red - actual.red), abs(expected.green - actual.green), abs(expected.blue - actual.blue))
+            // The software renderer rounds the half: (135,138,146) here, the exact (136,140,147) on a device. What this
+            // test guards against — a ground left at full strength, a button not drawn at all — is more than 100 away.
+            assertTrue(worst <= 3f / 255f, "$what: expected $expected, was $actual")
+        }
+        fun half(over: Color, under: Color) = Color((over.red + under.red) / 2, (over.green + under.green) / 2, (over.blue + under.blue) / 2)
+
+        val canvas = Color(sheet().getPixel(sheet().width - 6, sheet().height / 2))
+        val filled = ground()
+        assertEquals(HapiTokensLight.button, filled, "an enabled button is filled with the button color")
+        enabled = false
+        assertNear(half(filled, canvas), "disabled: the ground itself at half strength")
+        enabled = true
+        assertEquals(filled, ground(), "enabled again on the same button")
+        variant = HapiButtonVariant.Secondary
+        val secondary = ground()
+        assertEquals(HapiTokensLight.secondaryBg, secondary, "a secondary button")
+        enabled = false
+        assertNear(half(secondary, canvas), "a disabled secondary button")
+    }
 
     private fun bubble(theme: SpecimenTheme) {
         compose.setContent {
