@@ -4,8 +4,9 @@
  * When a turn is cancelled, the agent is told to stop — and whatever the
  * session's proxy is still fetching from a gateway for that turn is stopped
  * too. That second part has to be said explicitly: the proxy runs on
- * `node:http`, which under Bun stops reporting a client that gave up once the
- * request's body has been read (measured 2026-12-05), so a cancel would
+ * `node:http`, which under Bun 1.3.14 on macOS — where hapi's
+ * runners run — stops reporting a client that gave up once the request's body
+ * has been read (measured 2026-12-05; other builds of Bun report it), so a cancel would
  * otherwise never reach the gateway and the whole answer be pulled for nobody.
  *
  * One wrapper process hosts one session, so one action is enough.

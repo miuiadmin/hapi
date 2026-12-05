@@ -318,9 +318,10 @@ export class SessionModelProxy {
      * were stopped.
      *
      * This has to be asked for: the proxy runs on `node:http`, which under
-     * Bun stops reporting a client that gave up once the request's body has
-     * been read (measured 2026-12-05), so a cancel would otherwise never
-     * reach the gateway and the whole answer be pulled for nobody.
+     * Bun 1.3.14 on macOS (where hapi's runners run) is not told that its
+     * client gave up once the request's body has been read (measured
+     * 2026-12-05; other builds of Bun are told), so a cancel would otherwise
+     * never reach the gateway and the whole answer be pulled for nobody.
      */
     abortInFlight(): number {
         let stopped = 0
