@@ -435,7 +435,7 @@ describe('model settings copy', () => {
     const named = [
         'settings.models.title', 'settings.models.summary', 'settings.models.description',
         'composer.modelPicker.showMore', 'composer.modelPicker.groupUnreachable', 'composer.modelPicker.groupUnreachableReason',
-        'composer.modelPicker.filterPlaceholder', 'composer.modelPicker.filterEmpty',
+        'composer.modelPicker.filterPlaceholder', 'composer.modelPicker.filterEmpty', 'composer.modelPicker.gatewayModels',
     ]
     // Everything the model settings page and the catalog pickers say.
     const keys = Object.keys(english).filter((key) => key.startsWith('modelCatalog.')

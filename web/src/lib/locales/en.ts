@@ -1485,6 +1485,7 @@ export default {
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count}',
   'composer.modelPicker.filterPlaceholder': 'Filter models or gateways…',
   'composer.modelPicker.filterEmpty': 'No model or gateway matches',
+  'composer.modelPicker.gatewayModels': '{count} models',
   'modelCatalog.calls.section': 'Recent calls',
   'modelCatalog.calls.description': 'Calls that went through this hub because the gateway\'s key is on another machine: the ones this machine asked for and the ones it made for other machines. No key is recorded, nor anything that was said.',
   'modelCatalog.calls.retained': 'Records are kept for {days} days.',

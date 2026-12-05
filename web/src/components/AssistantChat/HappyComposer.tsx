@@ -674,10 +674,11 @@ export function HappyComposer(props: {
     // Anchored settings sheet: the model/effort value buttons open only their
     // own section; the gear (null) opens the full sheet.
     const [settingsSection, setSettingsSection] = useState<'model' | 'effort' | null>(null)
-    // What is typed into the model list's filter, and the gateways whose rows are folded up.
-    // Both last as long as the sheet is open.
+    // What is typed into the model list's filter, and the gateways whose rows were opened or closed by hand.
+    // All of it lasts as long as the sheet is open.
     const [modelFilter, setModelFilter] = useState('')
-    const [foldedModelGroups, setFoldedModelGroups] = useState<ReadonlySet<string>>(() => new Set())
+    const [gatewaysOpened, setGatewaysOpened] = useState<ReadonlySet<string>>(() => new Set())
+    const [gatewaysClosed, setGatewaysClosed] = useState<ReadonlySet<string>>(() => new Set())
     const isAborting = props.isAborting ?? false
     const [isSwitching, setIsSwitching] = useState(false)
     const [showContinueHint, setShowContinueHint] = useState(false)
@@ -1149,15 +1150,34 @@ export function HappyComposer(props: {
     // name, with why; the list stays about the models that can be used. A name opens its group.
     const unreachableGroups = useMemo(() => unreachableModelGroups(modelOptions), [modelOptions])
     const [unfoldedModelGroups, setUnfoldedModelGroups] = useState<ReadonlySet<string>>(() => new Set())
-    // A long list (more than two gateways, or more than a dozen models) gets a filter and gateways that fold up:
-    // eight gateways with fifty models cannot be told apart in a sheet one has to scroll blind.
+    // A long list (more than two gateways, or more than a dozen models) gets a filter, and its gateways can be
+    // folded up from their headings. With more than a dozen models every gateway but the one the session is on
+    // starts folded to its name: eight gateways with fifty models cannot be told apart otherwise, and the sheet
+    // read as "only the first gateway".
     const filteringModels = modelFilter.trim().length > 0
     const shownModelOptions = useMemo(() => filterModelOptions(modelOptions, modelFilter), [modelOptions, modelFilter])
-    const modelListIsLong = useMemo(() => {
+    const modelList = useMemo(() => {
         const rows = modelOptions.filter((option) => !option.isMoreRow)
-        const gateways = new Set(rows.map((option) => option.group).filter((group): group is string => group !== undefined))
-        return gateways.size > 2 || rows.length > 12
+        const sizes = new Map<string, number>()
+        for (const row of rows) {
+            if (row.group !== undefined) sizes.set(row.group, (sizes.get(row.group) ?? 0) + 1)
+        }
+        return { rows: rows.length, gateways: sizes.size, sizes }
     }, [modelOptions])
+    const modelListIsLong = modelList.gateways > 2 || modelList.rows > 12
+    const foldGatewaysByDefault = modelList.rows > 12
+    // The gateway the session's model is on is the one that starts open when the others start folded.
+    const currentModelGateway = modelOptions.find((option) => option.isCurrent && !option.isMoreRow)?.group
+    // A heading opens its gateway's rows when they are folded, and folds them when they are open.
+    const toggleGateway = (gateway: string, foldedNow: boolean): void => {
+        if (foldedNow) {
+            setGatewaysOpened((current) => new Set(current).add(gateway))
+            setGatewaysClosed((current) => { const next = new Set(current); next.delete(gateway); return next })
+        } else {
+            setGatewaysClosed((current) => new Set(current).add(gateway))
+            setGatewaysOpened((current) => { const next = new Set(current); next.delete(gateway); return next })
+        }
+    }
 
     // Cursor dual picker: after choosing a multi-variant base, drill into variant
     // rows in-place (picker stays open). Variant pick dismisses; back returns to
@@ -1656,7 +1676,8 @@ export function HappyComposer(props: {
         setSettingsSection(section)
         // Each opening starts from the whole list.
         setModelFilter('')
-        setFoldedModelGroups(new Set())
+        setGatewaysOpened(new Set())
+        setGatewaysClosed(new Set())
         setShowSettings(true)
     }, [haptic, showSettings, settingsSection])
 
@@ -2128,9 +2149,14 @@ export function HappyComposer(props: {
                                             && option.group !== shownModelOptions[index - 1]?.group
                                         const groupName = option.group
                                         const folded = groupName !== undefined ? unreachableGroups.get(groupName) : undefined
+                                        // Folded to its name: closed by hand, or by default on a long list unless opened by hand.
+                                        // The gateway the session is on is never folded by default, and nothing is while a filter is typed.
+                                        const gatewayFolded = groupName !== undefined && modelListIsLong && !filteringModels
+                                            && (gatewaysClosed.has(groupName)
+                                                || (foldGatewaysByDefault && groupName !== currentModelGateway && !gatewaysOpened.has(groupName)))
+                                        // A gateway that cannot be reached has its own folding (by its name, which says why).
                                         const hiddenByFold = (groupName !== undefined && folded !== undefined && !unfoldedModelGroups.has(groupName))
-                                            // A gateway folded up by hand opens again while something is typed into the filter.
-                                            || (groupName !== undefined && modelListIsLong && !filteringModels && foldedModelGroups.has(groupName))
+                                            || (folded === undefined && gatewayFolded)
                                         // A model the session's machine cannot reach is listed but
                                         // greyed out, with the reason beside it; "Show more models…"
                                         // opens the catalog instead of switching.
@@ -2180,19 +2206,20 @@ export function HappyComposer(props: {
                                                     aria-expanded={!hiddenByFold}
                                                     data-testid="model-picker-gateway"
                                                     className="sticky top-0 z-10 flex w-full items-center justify-between gap-2 bg-[var(--app-bg)] px-3 pt-2 pb-0.5 text-left text-xs font-medium text-[var(--app-hint)] hover:text-[var(--app-fg)]"
-                                                    onClick={() => setFoldedModelGroups((current) => {
-                                                        const next = new Set(current)
-                                                        if (next.has(groupName!)) next.delete(groupName!)
-                                                        else next.add(groupName!)
-                                                        return next
-                                                    })}
+                                                    onClick={() => toggleGateway(groupName!, Boolean(hiddenByFold))}
                                                     onMouseDown={(e) => e.preventDefault()}
                                                 >
-                                                    <span className="truncate">{groupName}</span>
+                                                    <span className="flex min-w-0 items-center gap-2">
+                                                        <span className="truncate">{groupName}</span>
+                                                        {/* How many models are under the name, so that a folded gateway says what it holds. */}
+                                                        <span className="shrink-0 font-normal">
+                                                            {t('composer.modelPicker.gatewayModels', { count: modelList.sizes.get(groupName ?? '') ?? 0 })}
+                                                        </span>
+                                                    </span>
                                                     <svg
                                                         aria-hidden="true"
                                                         viewBox="0 0 16 16"
-                                                        className={`h-3.5 w-3.5 transition-transform ${hiddenByFold ? '' : 'rotate-90'}`}
+                                                        className={`h-3.5 w-3.5 shrink-0 transition-transform ${hiddenByFold ? '' : 'rotate-90'}`}
                                                         fill="none"
                                                         stroke="currentColor"
                                                         strokeWidth="1.5"

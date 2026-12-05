@@ -771,8 +771,9 @@ describe('model picker rows from the hub catalog', () => {
         }))),
         { value: MODEL_PICKER_SHOW_MORE_VALUE, label: 'Show more models…', isMoreRow: true },
     ]
-    const headings = () => screen.getAllByTestId('model-picker-gateway').map((button) => button.textContent)
-    const heading = (name: string) => screen.getAllByTestId('model-picker-gateway').find((button) => button.textContent === name)!
+    const gatewayName = (button: HTMLElement) => button.querySelector('span.truncate')?.textContent ?? ''
+    const headings = () => screen.getAllByTestId('model-picker-gateway').map(gatewayName)
+    const heading = (name: string) => screen.getAllByTestId('model-picker-gateway').find((button) => gatewayName(button) === name)!
     const typeIntoFilter = (text: string) => fireEvent.change(screen.getByTestId('model-picker-filter'), { target: { value: text } })
 
     it('gives a long list a filter: what is typed leaves the models and gateways that match, and "Show more models…" stays', () => {
@@ -803,32 +804,41 @@ describe('model picker rows from the hub catalog', () => {
         expect(headings()).toEqual(['Gateway One', 'Gateway Two', 'Gateway Three', 'Gateway Four'])
     })
 
-    it('folds a gateway up from its heading and opens it again; the filter shows what matches even there', () => {
+    it('shows every gateway as a name that says how many models it holds, opens only the one the session is on, and opens and closes a gateway from its name', () => {
         const onModelChange = vi.fn()
         renderComposer('claude', { model: 'hapi-three:m-2', availableModelOptions: manyOptions, onModelChange })
         openPicker('m-three-2')
-        expect(heading('Gateway One')).toHaveAttribute('aria-expanded', 'true')
 
-        fireEvent.click(heading('Gateway One'))
+        // Every gateway is on the sheet as a name; only the one the session is on has its models under it.
+        expect(headings()).toEqual(['Gateway One', 'Gateway Two', 'Gateway Three', 'Gateway Four'])
         expect(heading('Gateway One')).toHaveAttribute('aria-expanded', 'false')
-        expect(screen.queryByRole('button', { name: 'm-one-1' })).toBeNull()
+        expect(heading('Gateway One')).toHaveTextContent('4 models')
+        expect(heading('Gateway Three')).toHaveAttribute('aria-expanded', 'true')
+        expect(pickerRows().map((row) => row.textContent)).toEqual(['Default', 'm-three-1', 'm-three-2', 'm-three-3', 'm-three-4', 'Show more models…'])
+
+        // A name opens its gateway, beside the one that is open; its name folds it again.
+        fireEvent.click(heading('Gateway One'))
+        expect(heading('Gateway One')).toHaveAttribute('aria-expanded', 'true')
         expect(pickerRows().map((row) => row.textContent)).toEqual([
-            'Default',
-            'm-two-1', 'm-two-2', 'm-two-3', 'm-two-4',
+            'Default', 'm-one-1', 'm-one-2', 'm-one-3', 'm-one-4',
             'm-three-1', 'm-three-2', 'm-three-3', 'm-three-4',
-            'm-four-1', 'm-four-2', 'm-four-3', 'm-four-4',
             'Show more models…',
         ])
-
-        // While something is typed, a gateway folded up by hand shows what matches.
-        typeIntoFilter('one-2')
-        expect(pickerRows().map((row) => row.textContent)).toEqual(['m-one-2', 'Show more models…'])
-        typeIntoFilter('')
+        fireEvent.click(heading('Gateway One'))
         expect(screen.queryByRole('button', { name: 'm-one-1' })).toBeNull()
 
-        fireEvent.click(heading('Gateway One'))
-        expect(screen.getByRole('button', { name: 'm-one-1' })).toBeTruthy()
-        // A heading is no model: clicking it switches nothing.
+        // While something is typed, a gateway folded to its name shows what matches.
+        typeIntoFilter('two-2')
+        expect(pickerRows().map((row) => row.textContent)).toEqual(['m-two-2', 'Show more models…'])
+        typeIntoFilter('')
+        expect(screen.queryByRole('button', { name: 'm-two-1' })).toBeNull()
+
+        // The name of the gateway the session is on folds it too, and opens it again.
+        fireEvent.click(heading('Gateway Three'))
+        expect(screen.queryByRole('button', { name: 'm-three-1' })).toBeNull()
+        fireEvent.click(heading('Gateway Three'))
+        expect(screen.getByRole('button', { name: 'm-three-1' })).toBeTruthy()
+        // A name is no model: clicking it switches nothing.
         expect(onModelChange).not.toHaveBeenCalled()
     })
 
@@ -841,11 +851,12 @@ describe('model picker rows from the hub catalog', () => {
         expect(screen.getByText('Home')).toBeTruthy()
     })
 
-    it('starts a long list over each time the sheet opens: nothing typed, nothing folded', () => {
+    it('starts a long list over each time the sheet opens: nothing typed, only the gateway the session is on open', () => {
         renderComposer('claude', { model: 'hapi-three:m-2', availableModelOptions: manyOptions })
         openPicker('m-three-2')
         typeIntoFilter('four')
         fireEvent.click(heading('Gateway Four'))
+        expect(heading('Gateway Four')).toHaveAttribute('aria-expanded', 'true')
 
         // Closed by its own value button, and opened again.
         fireEvent.click(screen.getAllByRole('button', { name: 'm-three-2' }).at(-1)!)
@@ -853,7 +864,8 @@ describe('model picker rows from the hub catalog', () => {
         openPicker('m-three-2')
         expect((screen.getByTestId('model-picker-filter') as HTMLInputElement).value).toBe('')
         expect(headings()).toEqual(['Gateway One', 'Gateway Two', 'Gateway Three', 'Gateway Four'])
-        expect(heading('Gateway Four')).toHaveAttribute('aria-expanded', 'true')
-        expect(pickerRows()[0]?.textContent).toBe('Default')
+        expect(heading('Gateway Four')).toHaveAttribute('aria-expanded', 'false')
+        expect(heading('Gateway Three')).toHaveAttribute('aria-expanded', 'true')
+        expect(pickerRows().map((row) => row.textContent)).toEqual(['Default', 'm-three-1', 'm-three-2', 'm-three-3', 'm-three-4', 'Show more models…'])
     })
 })

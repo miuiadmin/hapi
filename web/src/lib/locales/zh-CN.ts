@@ -1483,6 +1483,7 @@ export default {
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count} 个',
   'composer.modelPicker.filterPlaceholder': '筛选模型或渠道…',
   'composer.modelPicker.filterEmpty': '没有匹配的模型或渠道',
+  'composer.modelPicker.gatewayModels': '{count} 个模型',
   'modelCatalog.calls.section': '最近的调用',
   'modelCatalog.calls.description': '一把钥匙在别的机器上时，用它的调用要先经过这个 hub；这里记的就是这些调用：这台机器发起的，和它替别的机器发的。不记钥匙，也不记内容。',
   'modelCatalog.calls.retained': '记录保留 {days} 天。',
