@@ -41,10 +41,10 @@ export const MACHINE_CAPABILITIES = {
     LocalSessionImport: 'local-session-import',
     /** Apply hub-centralized non-secret agent model configuration on this runner. */
     AgentModelConfig: RPC_METHODS.ApplyAgentModelConfig,
-    /** Read this machine's gateways, keys and models, probe gateways from it, and start sessions from a launch plan. */
+    /** Read this machine's gateways and models, probe gateways from it, and start sessions from a launch plan (a runner of the previous build sends keys in its answers). */
     ModelCatalog: RPC_METHODS.CollectModelSetup,
-    /** Also carries a machine's own dsh routes in a launch plan, and routes of every dsh protocol: the plan then has fields only these runners know. */
-    ModelCatalogRoutes: 'model-catalog-routes',
+    /** The runner holds its machine's keys itself: it answers the keyless read, probes with its own keys, starts sessions from a keyless launch plan, and answers other machines' sessions through its relay socket. */
+    ModelRelay: 'model-relay',
 } as const
 
 export type MachineCapability =
@@ -62,7 +62,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.LocalSessionImport,
     MACHINE_CAPABILITIES.AgentModelConfig,
     MACHINE_CAPABILITIES.ModelCatalog,
-    MACHINE_CAPABILITIES.ModelCatalogRoutes,
+    MACHINE_CAPABILITIES.ModelRelay,
 ]
 
 /**

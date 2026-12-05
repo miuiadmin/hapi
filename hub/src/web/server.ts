@@ -47,6 +47,9 @@ import { createVoiceRoutes } from './routes/voice'
 import { createHubSettingsRoutes } from './routes/hubSettings'
 import { createAgentModelConfigRoutes } from './routes/agentModelConfig'
 import { createModelCatalogRoutes } from './routes/modelCatalog'
+import { createModelCallRoutes } from './routes/modelRelay'
+import { MODEL_RELAY_RUNNER_PATH } from '@hapi/protocol/modelCatalog'
+import type { ModelRelayService } from '../relay/modelRelay'
 import { createWorkGraphRoutes } from './routes/workGraph'
 import { createTelemetryRoutes } from './routes/telemetry'
 import { createPerfTimingMiddleware } from './perfTimingMiddleware'
@@ -327,6 +330,8 @@ export function createWebApp(options: {
     distDir?: string
     relayMode?: boolean
     officialWebUrl?: string
+    /** Calls between runners: the entry sessions' proxies call, and each runner's relay socket. */
+    modelRelay?: ModelRelayService | null
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
@@ -401,6 +406,10 @@ export function createWebApp(options: {
         }
     }))
 
+    // Calls between runners: the entry a session's proxy calls. Before the other `/cli` routes:
+    // those ask for the hub's own token in `Authorization`, while the entry takes a session's token
+    // wherever the caller's protocol keeps its key, and checks it itself.
+    if (options.modelRelay) app.route('/cli', createModelCallRoutes(options.modelRelay))
     app.route('/cli', createCliRoutes(options.getSyncEngine))
 
     app.route('/api', createAuthRoutes(options.jwtSecret, options.store))
@@ -617,6 +626,8 @@ export async function startWebServer(options: {
     corsOrigins?: string[]
     relayMode?: boolean
     officialWebUrl?: string
+    /** Calls between runners: the entry sessions' proxies call, and each runner's relay socket. */
+    modelRelay?: ModelRelayService | null
 }): Promise<BunServer<WebSocketData>> {
     const isCompiled = isBunCompiled()
     const embeddedAssetMap = isCompiled ? await loadEmbeddedAssetMap() : null
@@ -630,7 +641,8 @@ export async function startWebServer(options: {
         corsOrigins: options.corsOrigins,
         embeddedAssetMap,
         relayMode: options.relayMode,
-        officialWebUrl: options.officialWebUrl
+        officialWebUrl: options.officialWebUrl,
+        modelRelay: options.modelRelay
     })
 
     const configuration = getConfiguration()
@@ -656,8 +668,11 @@ export async function startWebServer(options: {
             perMessageDeflate: true,
             open(ws: unknown) {
                 applyDefaultWsCompression(ws as ServerWebSocket<unknown>)
-                const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean }>
-                if (wsAny.data?._geminiProxy) {
+                const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
+                if (wsAny.data?.relay === true) {
+                    // A runner's relay socket (calls between runners).
+                    options.modelRelay?.onOpen(wsAny as never)
+                } else if (wsAny.data?._geminiProxy) {
                     geminiProxyHandler.open(wsAny)
                 } else if (wsAny.data?._qwenProxy) {
                     qwenProxyHandler.open(wsAny)
@@ -666,8 +681,10 @@ export async function startWebServer(options: {
                 }
             },
             message(ws: unknown, message: unknown) {
-                const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean }>
-                if (wsAny.data?._geminiProxy) {
+                const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
+                if (wsAny.data?.relay === true) {
+                    options.modelRelay?.onMessage(wsAny as never, message as string | ArrayBuffer | Uint8Array)
+                } else if (wsAny.data?._geminiProxy) {
                     geminiProxyHandler.message(wsAny, message as string)
                 } else if (wsAny.data?._qwenProxy) {
                     qwenProxyHandler.message(wsAny, message as string)
@@ -676,8 +693,10 @@ export async function startWebServer(options: {
                 }
             },
             close(ws: unknown, code: number, reason: string) {
-                const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean }>
-                if (wsAny.data?._geminiProxy) {
+                const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
+                if (wsAny.data?.relay === true) {
+                    options.modelRelay?.onClose(wsAny as never, code, reason)
+                } else if (wsAny.data?._geminiProxy) {
                     geminiProxyHandler.close(wsAny, code, reason)
                 } else if (wsAny.data?._qwenProxy) {
                     qwenProxyHandler.close(wsAny, code, reason)
@@ -690,6 +709,11 @@ export async function startWebServer(options: {
             const url = new URL(req.url)
             if (url.pathname.startsWith('/socket.io/')) {
                 return socketHandler.fetch(req, server as never)
+            }
+
+            // A runner's relay socket (calls between runners). `undefined` means the connection was upgraded.
+            if (options.modelRelay && url.pathname === MODEL_RELAY_RUNNER_PATH) {
+                return options.modelRelay.upgrade(req, server as never, url) ?? (undefined as unknown as Response)
             }
 
             // Voice WebSocket proxies — require JWT auth via query param

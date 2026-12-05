@@ -1,13 +1,27 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { ProbeModelSourcesResponseSchema } from '@hapi/protocol/modelCatalog'
+import { DSH_BASE_DUMP, fakeDsh } from '@/test/fakeDsh'
+import { MachineKeyStore, type HeldKey } from '@/modelRelay/machineKeys'
 import { probeModelSources } from './probe'
 
 type RouteHandler = (req: IncomingMessage, res: ServerResponse, body: string) => void | Promise<void>
 
+/** A key store that already knows what the machine holds: what `MachineKeyStore.held()` would answer, without reading anything. */
+const holding = (...held: HeldKey[]): MachineKeyStore => ({ held: async () => held }) as unknown as MachineKeyStore
+
+/** Claude Code's key for a gateway (it always speaks the Anthropic protocol to it). */
+const claudeKey = (baseUrl: string, value: string): HeldKey => ({ agent: 'claude', protocol: 'anthropic-messages', baseUrl, value })
+/** dsh's key for a gateway, under the protocol it speaks there. */
+const dshKey = (baseUrl: string, value: string, protocol: HeldKey['protocol'] = 'anthropic-messages'): HeldKey => ({ agent: 'dsh', protocol, baseUrl, value })
+
 describe('probeModelSources', () => {
     const servers: Server[] = []
+    const dirs: string[] = []
 
     async function startServer(handler: RouteHandler): Promise<{ url: string; server: Server }> {
         const server = createServer((req, res) => {
@@ -31,9 +45,12 @@ describe('probeModelSources', () => {
             const server = servers.pop()!
             await new Promise<void>((resolve) => server.close(() => resolve()))
         }
+        while (dirs.length > 0) {
+            rmSync(dirs.pop()!, { recursive: true, force: true })
+        }
     })
 
-    it('probes /v1/models with both auth headers, lists models, and skips missing agent keys', async () => {
+    it('probes /v1/models with both auth headers of the Anthropic protocol, lists models, and skips the agent this machine holds no key for', async () => {
         const seenHeaders: Array<{ auth?: string; xApiKey?: string; url?: string }> = []
         const { url } = await startServer((req, res) => {
             seenHeaders.push({
@@ -47,13 +64,10 @@ describe('probeModelSources', () => {
             }))
         })
 
+        // The request names the gateway; the key is this machine's own, matched to the gateway by its address (slash or no slash).
         const response = await probeModelSources({
-            sources: [{
-                id: 'src_aaaaaaaa',
-                baseUrl: `${url}/`,
-                claudeKey: 'sk-claude-fake',
-            }],
-        })
+            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/` }],
+        }, { keys: holding(claudeKey(url, 'sk-claude-fake')) })
 
         expect(ProbeModelSourcesResponseSchema.parse(response)).toEqual(response)
         expect(seenHeaders).toEqual([{
@@ -68,6 +82,74 @@ describe('probeModelSources', () => {
             listedModelIds: ['glm-5.4', 'glm-5.3'],
         })
         expect(response.results[0].dsh).toEqual({ state: 'skipped', reasonCode: 'no-key' })
+        expect(JSON.stringify(response)).not.toContain('sk-claude-fake')
+    })
+
+    it('a gateway this machine holds no key for is skipped, by agent and protocol, and nothing is asked of it', async () => {
+        let asked = 0
+        const { url } = await startServer((_req, res) => {
+            asked += 1
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{"data":[{"id":"m"}]}')
+        })
+
+        // No keys at all.
+        const nothing = await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: url }] }, { keys: holding() })
+        expect(nothing.results[0]).toEqual({
+            id: 'src_aaaaaaaa',
+            claude: { state: 'skipped', reasonCode: 'no-key' },
+            dsh: { state: 'skipped', reasonCode: 'no-key' },
+        })
+
+        // Keys of other gateways, other agents, other protocols: none is for this gateway as asked.
+        const elsewhere = await probeModelSources(
+            { sources: [
+                { id: 'src_aaaaaaaa', baseUrl: `${url}/anthropic`, protocol: 'anthropic-messages' },
+                { id: 'src_bbbbbbbb', baseUrl: `${url}/v1`, protocol: 'openai-responses' },
+            ] },
+            { keys: holding(claudeKey('https://elsewhere.example.com', 'k-elsewhere'), dshKey(`${url}/v1`, 'k-anthropic-for-v1')) }
+        )
+        expect(elsewhere.results[0]).toEqual({
+            id: 'src_aaaaaaaa',
+            claude: { state: 'skipped', reasonCode: 'no-key' },
+            dsh: { state: 'skipped', reasonCode: 'no-key' },
+        })
+        // dsh's key is held under the Anthropic protocol; this source is asked for in the OpenAI Responses protocol.
+        expect(elsewhere.results[1]).toEqual({
+            id: 'src_bbbbbbbb',
+            claude: { state: 'skipped', reasonCode: 'no-key' },
+            dsh: { state: 'skipped', reasonCode: 'no-key' },
+        })
+        expect(asked).toBe(0)
+    })
+
+    it('each agent is probed with its own key for the gateway: one held by Claude Code alone probes Claude alone', async () => {
+        const seen: Array<{ path: string; auth?: string; xApiKey?: string; goog?: string }> = []
+        const { url } = await startServer((req, res) => {
+            seen.push({ path: req.url ?? '', auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined, goog: req.headers['x-goog-api-key'] as string | undefined })
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{"data":[{"id":"m"}]}')
+        })
+
+        const onlyDsh = await probeModelSources(
+            { sources: [{ id: 'src_aaaaaaaa', baseUrl: url }] },
+            { keys: holding(dshKey(url, 'sk-dsh-only')) }
+        )
+        expect(onlyDsh.results[0].claude).toEqual({ state: 'skipped', reasonCode: 'no-key' })
+        expect(onlyDsh.results[0].dsh).toMatchObject({ state: 'reachable', reasonCode: 'ok' })
+
+        const onlyClaude = await probeModelSources(
+            { sources: [{ id: 'src_bbbbbbbb', baseUrl: url }] },
+            { keys: holding(claudeKey(url, 'sk-claude-only')) }
+        )
+        expect(onlyClaude.results[0].dsh).toEqual({ state: 'skipped', reasonCode: 'no-key' })
+        expect(onlyClaude.results[0].claude).toMatchObject({ state: 'reachable', reasonCode: 'ok' })
+
+        // The same two header forms for each, as the Anthropic protocol carries its key.
+        expect(seen).toEqual([
+            { path: '/v1/models', auth: 'Bearer sk-dsh-only', xApiKey: 'sk-dsh-only', goog: undefined },
+            { path: '/v1/models', auth: 'Bearer sk-claude-only', xApiKey: 'sk-claude-only', goog: undefined },
+        ])
     })
 
     it('falls back from 404 /v1/models to /models and extracts models[].id|name', async () => {
@@ -86,12 +168,8 @@ describe('probeModelSources', () => {
         })
 
         const response = await probeModelSources({
-            sources: [{
-                id: 'src_bbbbbbbb',
-                baseUrl: url,
-                dshKey: 'sk-dsh-fake',
-            }],
-        })
+            sources: [{ id: 'src_bbbbbbbb', baseUrl: url }],
+        }, { keys: holding(dshKey(url, 'sk-dsh-fake')) })
 
         expect(paths).toEqual(['/v1/models', '/models'])
         expect(response.results[0].dsh).toMatchObject({
@@ -131,14 +209,8 @@ describe('probeModelSources', () => {
         })
 
         const response = await probeModelSources({
-            sources: [{
-                id: 'src_cccccccc',
-                baseUrl: url,
-                claudeKey: 'sk-good-key',
-                dshKey: 'sk-bad-key',
-                probeModel: 'glm-5.4',
-            }],
-        })
+            sources: [{ id: 'src_cccccccc', baseUrl: url, probeModel: 'glm-5.4' }],
+        }, { keys: holding(claudeKey(url, 'sk-good-key'), dshKey(url, 'sk-bad-key')) })
 
         expect(response.results[0].claude).toMatchObject({ state: 'reachable', reasonCode: 'ok', httpStatus: 200 })
         expect(response.results[0].dsh).toMatchObject({ state: 'unauthorized', reasonCode: 'http-401', httpStatus: 401 })
@@ -174,17 +246,16 @@ describe('probeModelSources', () => {
             res.end(secretEcho)
         })
 
+        const sources = [
+            { id: 'src_11111111', baseUrl: `${url}/unauth` },
+            { id: 'src_22222222', baseUrl: `${url}/html` },
+            { id: 'src_33333333', baseUrl: `${url}/slow` },
+            { id: 'src_44444444', baseUrl: `${url}/err` },
+            { id: 'src_55555555', baseUrl: 'http://127.0.0.1:1' },
+        ]
         const response = await probeModelSources(
-            {
-                sources: [
-                    { id: 'src_11111111', baseUrl: `${url}/unauth`, claudeKey: 'sk-1' },
-                    { id: 'src_22222222', baseUrl: `${url}/html`, claudeKey: 'sk-2' },
-                    { id: 'src_33333333', baseUrl: `${url}/slow`, claudeKey: 'sk-3' },
-                    { id: 'src_44444444', baseUrl: `${url}/err`, claudeKey: 'sk-4' },
-                    { id: 'src_55555555', baseUrl: 'http://127.0.0.1:1', claudeKey: 'sk-5' },
-                ],
-            },
-            { timeoutMs: 80 }
+            { sources },
+            { keys: holding(...sources.map((source, index) => claudeKey(source.baseUrl, `sk-${index + 1}`))), timeoutMs: 80 }
         )
 
         expect(JSON.stringify(response)).not.toContain(secretEcho)
@@ -204,8 +275,8 @@ describe('probeModelSources', () => {
         })
 
         const response = await probeModelSources({
-            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1beta`, dshKey: 'goog-route-key', protocol: 'google-generative-ai' }],
-        })
+            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1beta`, protocol: 'google-generative-ai' }],
+        }, { keys: holding(dshKey(`${url}/v1beta`, 'goog-route-key', 'google-generative-ai')) })
 
         expect(seen).toEqual([{ url: '/v1beta/models', goog: 'goog-route-key', xApiKey: undefined, auth: 'Bearer goog-route-key' }])
         expect(response.results[0]?.dsh).toMatchObject({ state: 'reachable', reasonCode: 'ok', listedModelIds: ['gemini-4-neon', 'gemini-3.1-flash'] })
@@ -225,8 +296,8 @@ describe('probeModelSources', () => {
         })
 
         const response = await probeModelSources({
-            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1beta`, dshKey: 'goog-route-key', protocol: 'google-generative-ai', probeModel: 'gemini-4-neon' }],
-        })
+            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1beta`, protocol: 'google-generative-ai', probeModel: 'gemini-4-neon' }],
+        }, { keys: holding(dshKey(`${url}/v1beta`, 'goog-route-key', 'google-generative-ai')) })
 
         expect(seen).toEqual([{
             method: 'POST',
@@ -255,7 +326,8 @@ describe('probeModelSources', () => {
             })
             servers.push(server)
 
-            const listed = await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url0(server)}/v1`, dshKey: 'openai-route-key', protocol }] })
+            const root = `${url0(server)}/v1`
+            const listed = await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: root, protocol }] }, { keys: holding(dshKey(root, 'openai-route-key', protocol)) })
             expect(listed.results[0]?.dsh, protocol).toMatchObject({ state: 'reachable', reasonCode: 'ok', listedModelIds: ['gpt-x'] })
             expect(seen.map((s) => `${s.method} ${s.url}`), protocol).toEqual(['GET /v1/models'])
             expect(seen[0]?.auth, protocol).toBe('Bearer openai-route-key')
@@ -272,7 +344,8 @@ describe('probeModelSources', () => {
                 res.end()
             })
             servers.push(noList.server)
-            const one = await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url0(noList.server)}/v1`, dshKey: 'openai-route-key', protocol, probeModel: 'gpt-x' }] })
+            const noListRoot = `${url0(noList.server)}/v1`
+            const one = await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: noListRoot, protocol, probeModel: 'gpt-x' }] }, { keys: holding(dshKey(noListRoot, 'openai-route-key', protocol)) })
             expect(one.results[0]?.dsh, protocol).toMatchObject({ state: 'unauthorized', reasonCode: 'http-401' })
             expect(seen[seen.length - 1], protocol).toMatchObject({ method: 'POST', url: path, auth: 'Bearer openai-route-key', body: expectedBody })
         }
@@ -285,9 +358,14 @@ describe('probeModelSources', () => {
             res.writeHead(404)
             res.end()
         })
-        await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/v1`, dshKey: 'k', protocol: 'anthropic-messages', probeModel: 'm' }] })
+        const root = `${url}/v1`
+        await probeModelSources({ sources: [{ id: 'src_aaaaaaaa', baseUrl: root, protocol: 'anthropic-messages', probeModel: 'm' }] }, { keys: holding(dshKey(root, 'k')) })
         expect(seen.map((s) => s.url)).toEqual(['/v1/models', '/v1/v1/models', '/v1/v1/messages'])
         expect(seen[0]).toMatchObject({ auth: 'Bearer k', xApiKey: 'k' })
+
+        // No protocol named: the one dsh speaks unless told otherwise, so the Anthropic key is used.
+        await probeModelSources({ sources: [{ id: 'src_bbbbbbbb', baseUrl: root, probeModel: 'm' }] }, { keys: holding(dshKey(root, 'k')) })
+        expect(seen[3]).toMatchObject({ url: '/v1/models', auth: 'Bearer k', xApiKey: 'k' })
     })
 
     it('caps concurrent requests at 4', async () => {
@@ -304,30 +382,38 @@ describe('probeModelSources', () => {
             })
         }) as unknown as typeof globalThis.fetch
 
-        const sources = Array.from({ length: 6 }, (_, index) => ({
-            id: `src_0000000${index}`,
-            baseUrl: `https://gw-${index}.example.com`,
-            claudeKey: `sk-c-${index}`,
-            dshKey: `sk-d-${index}`,
-        }))
+        const sources = Array.from({ length: 6 }, (_, index) => ({ id: `src_0000000${index}`, baseUrl: `https://gw-${index}.example.com` }))
+        const held = sources.flatMap((source) => [claudeKey(source.baseUrl, `sk-c-${source.id}`), dshKey(source.baseUrl, `sk-d-${source.id}`)])
 
-        const response = await probeModelSources({ sources }, { fetch: fakeFetch })
+        const response = await probeModelSources({ sources }, { fetch: fakeFetch, keys: holding(...held) })
         expect(response.results).toHaveLength(6)
+        for (const result of response.results) {
+            expect(result.claude).toMatchObject({ state: 'reachable', reasonCode: 'ok' })
+            expect(result.dsh).toMatchObject({ state: 'reachable', reasonCode: 'ok' })
+        }
         expect(maxInFlight).toBeLessThanOrEqual(4)
         expect(maxInFlight).toBeGreaterThan(1)
     })
 
-    it('rejects invalid requests without leaking secrets in the error', async () => {
+    it('rejects invalid requests without leaking secrets in the error, and a request that carries a key is not a request', async () => {
         const secret = 'sk-never-leak-in-zod-error'
-        let thrown: unknown
-        try {
-            await probeModelSources({ sources: [{ id: 'bad', baseUrl: 'not-a-url', claudeKey: secret }] })
-        } catch (error) {
-            thrown = error
+        for (const request of [
+            { sources: [{ id: 'bad', baseUrl: 'not-a-url', claudeKey: secret }] },
+            // A key of either agent, as a hub of the previous build sent it.
+            { sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', claudeKey: secret }] },
+            { sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', dshKey: secret }] },
+            { sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com' }], extra: secret },
+        ]) {
+            let thrown: unknown
+            try {
+                await probeModelSources(request)
+            } catch (error) {
+                thrown = error
+            }
+            expect(thrown).toBeInstanceOf(Error)
+            expect((thrown as Error).message).toBe('Invalid probe-model-sources request')
+            expect((thrown as Error).message).not.toContain(secret)
         }
-        expect(thrown).toBeInstanceOf(Error)
-        expect((thrown as Error).message).toBe('Invalid probe-model-sources request')
-        expect((thrown as Error).message).not.toContain(secret)
     })
 
     it('strips compat path suffixes (like /anthropic), sends User-Agent, and filters new-api non-chat models', async () => {
@@ -353,12 +439,8 @@ describe('probeModelSources', () => {
         })
 
         const response = await probeModelSources({
-            sources: [{
-                id: 'src_aaaaaaaa',
-                baseUrl: `${url}/anthropic`,
-                dshKey: 'sk-deepseek-key',
-            }],
-        })
+            sources: [{ id: 'src_aaaaaaaa', baseUrl: `${url}/anthropic` }],
+        }, { keys: holding(dshKey(`${url}/anthropic`, 'sk-deepseek-key')) })
 
         expect(seenUserAgent).toBe('hapi-model-probe')
         expect(seenPaths).toEqual(['/anthropic/v1/models', '/anthropic/models', '/v1/models'])
@@ -367,5 +449,53 @@ describe('probeModelSources', () => {
             reasonCode: 'ok',
             listedModelIds: ['deepseek-chat', 'plain-model'],
         })
+    })
+
+    it('takes the keys from this machine\'s key store: what Claude Code and dsh read here is what the gateways are asked with', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-probe-keys-'))
+        dirs.push(dir)
+        const claudeSettingsPath = join(dir, 'settings.json')
+        writeFileSync(claudeSettingsPath, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://gw-claude.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-read-from-claude-settings' } }), { mode: 0o600 })
+        const dshHome = join(dir, 'dsh')
+        const store = new MachineKeyStore({
+            claudeSettingsPath,
+            dshHome,
+            runDsh: fakeDsh({ baseDump: DSH_BASE_DUMP.replace('config:\n    models:', 'config:\n    baseURL: https://gw-dsh.example.com\n    models:') }),
+            env: { DEEPSEEK_API_KEY: 'sk-read-from-dsh-env', HOME: dir },
+        })
+
+        const seen: Array<{ auth?: string; xApiKey?: string; path: string }> = []
+        const claudeGw = await startServer((req, res) => {
+            seen.push({ path: `claude ${req.url}`, auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined })
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{"data":[{"id":"claude-model"}]}')
+        })
+        const dshGw = await startServer((req, res) => {
+            seen.push({ path: `dsh ${req.url}`, auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined })
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{"data":[{"id":"dsh-model"}]}')
+        })
+
+        // The gateways stand in for the addresses the machine's tools name.
+        const gateways = { 'https://gw-claude.example.com': url0(claudeGw.server), 'https://gw-dsh.example.com': url0(dshGw.server) }
+        const held = await store.held()
+        const standingIn = holding(...held.map((key) => ({ ...key, baseUrl: gateways[key.baseUrl as keyof typeof gateways] })))
+
+        const response = await probeModelSources(
+            { sources: [{ id: 'src_aaaaaaaa', baseUrl: url0(claudeGw.server) }, { id: 'src_bbbbbbbb', baseUrl: url0(dshGw.server) }] },
+            { keys: standingIn }
+        )
+        expect(held.map((key) => [key.agent, key.baseUrl, key.value])).toEqual([
+            ['claude', 'https://gw-claude.example.com', 'sk-read-from-claude-settings'],
+            ['dsh', 'https://gw-dsh.example.com', 'sk-read-from-dsh-env'],
+        ])
+        expect(response.results[0]).toMatchObject({ claude: { state: 'reachable', reasonCode: 'ok', listedModelIds: ['claude-model'] }, dsh: { state: 'skipped', reasonCode: 'no-key' } })
+        expect(response.results[1]).toMatchObject({ claude: { state: 'skipped', reasonCode: 'no-key' }, dsh: { state: 'reachable', reasonCode: 'ok', listedModelIds: ['dsh-model'] } })
+        expect(seen).toEqual([
+            { path: 'claude /v1/models', auth: 'Bearer sk-read-from-claude-settings', xApiKey: 'sk-read-from-claude-settings' },
+            { path: 'dsh /v1/models', auth: 'Bearer sk-read-from-dsh-env', xApiKey: 'sk-read-from-dsh-env' },
+        ])
+        expect(JSON.stringify(response)).not.toContain('sk-read-from-claude-settings')
+        expect(JSON.stringify(response)).not.toContain('sk-read-from-dsh-env')
     })
 })

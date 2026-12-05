@@ -12,12 +12,14 @@ import { isBotSession } from '@/modules/bot/replyVia';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings';
 import { filterClaudeLaunchEnv, readSessionLaunchFromEnv } from '@/agentModelConfig/sessionLaunch';
+import { onTurnAborted } from '@/agentModelConfig/turnAbort';
 import {
     SessionModelProxy,
     applyLoopbackNoProxyToEnv,
     extractClaudeProxyUpstream,
 } from '@/agentModelConfig/sessionProxy';
-import { SessionLaunchPlanSchema } from '@hapi/protocol/modelCatalog';
+import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog';
+import { resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution';
 import { forwardClaudeAutoCompactionStart } from './utils/autoCompactionHook';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
 import type { Session } from './session';
@@ -65,8 +67,9 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     logger.debugLargeJson('[START] HAPI process started', getEnvironmentInfo());
     logger.debug(`[START] Options: startedBy=${startedBy}, startingMode=${options.startingMode}`);
 
-    // Read and immediately remove HAPI_MODEL_LAUNCH before any child is spawned.
-    const initialLaunch = readSessionLaunchFromEnv();
+    // Read and immediately remove HAPI_MODEL_LAUNCH before any child is spawned. The hub's plan carries no key;
+    // the one thing it may need of this machine (Claude Code's own key) is read into this process's memory here.
+    const initialLaunch = await readSessionLaunchFromEnv();
     const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
     let sessionModelProxy: SessionModelProxy | null = null;
     const resolveClaudeSettingsEnv = async (rawEnv: Record<string, string>): Promise<Record<string, string>> => {
@@ -86,6 +89,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         ? await resolveClaudeSettingsEnv(initialClaudeLaunchRawEnv)
         : undefined;
     let currentLaunchRevision: number | undefined = initialLaunch?.claude ? 1 : undefined;
+    // A cancelled turn stops what the proxy is fetching for it too (see turnAbort).
+    onTurnAborted(() => { sessionModelProxy?.abortInFlight(); });
 
     // Validate runner spawn requirements
     if (startedBy === 'runner' && options.startingMode === 'local') {
@@ -125,7 +130,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     // spreads what is there, so the flag stays.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true }
     }));
 
     const currentSessionRef: { current: Session | null } = { current: null };
@@ -1242,12 +1247,17 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
         let nextClaudeLaunchEnv: Record<string, string> | null = null;
         if (config.launch !== undefined) {
-            const parsedLaunch = SessionLaunchPlanSchema.safeParse(config.launch);
-            if (!parsedLaunch.success) {
-                throw new Error('Invalid session launch plan');
+            // The hub's plan carries no key; what it needs of this machine (Claude Code's own key, when the
+            // session is to use a gateway this machine holds it for) is read here. A plan that cannot be
+            // started as asked is refused, in words that name no secret.
+            let launch: SessionLaunchPlan;
+            try {
+                launch = await resolveLaunchForThisWrapper(config.launch);
+            } catch (error) {
+                throw new Error(error instanceof Error ? error.message : 'Invalid session launch plan');
             }
-            if (parsedLaunch.data.claude) {
-                nextClaudeLaunchEnv = filterClaudeLaunchEnv(parsedLaunch.data.claude.env);
+            if (launch.claude) {
+                nextClaudeLaunchEnv = filterClaudeLaunchEnv(launch.claude.env);
             }
         }
         if (config.respawn !== undefined && typeof config.respawn !== 'boolean') {

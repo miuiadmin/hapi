@@ -7,12 +7,15 @@ import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc'
 import { bootstrapExistingSession, bootstrapSession } from '@/agent/sessionFactory'
 import {
     applyCatalogRouteKeysToEnv,
+    applyFixedRouteKeyToEnv,
     cleanupCatalogDshOverlay,
     perSessionCatalogDshOverlayPath,
     readSessionLaunchFromEnv,
+    recordFixedRoute,
     writeCatalogDshOverlay,
 } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig/sessionProxy'
+import { onTurnAborted } from '@/agentModelConfig/turnAbort'
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
@@ -50,23 +53,37 @@ export async function runDsh(opts: {
     const startedBy = opts.startedBy ?? 'terminal'
     const startingMode = 'remote' as const
 
-    // Read and immediately delete HAPI_MODEL_LAUNCH so children never see the raw secret blob.
-    const initialLaunch = readSessionLaunchFromEnv()
+    // Read and immediately delete HAPI_MODEL_LAUNCH: the hub's plan (which carries no key) is not for children.
+    const initialLaunch = await readSessionLaunchFromEnv()
     let sessionModelProxy: SessionModelProxy | null = null
     let sessionOverlayPath: string | null = null
     let catalogOverlayPath: string | undefined
     let initialCatalogRevision: number | undefined
 
     const applyDshCatalogLaunch = async (dshLaunch: NonNullable<SessionLaunchPlan['dsh']>): Promise<string> => {
-        if (dshLaunch.routes.length > 0) {
+        // A machine whose fixed route another setting left in place keeps it: the door is only in use while a plan says so.
+        let fixedRouteInUse = false
+        if (dshLaunch.fixed) {
+            fixedRouteInUse = true
+            // Before anything is changed: what the machine's own route is, and the way back.
+            const record = await recordFixedRoute({
+                sessionId: sessionInfo.id,
+                original: dshLaunch.fixed.original,
+                models: dshLaunch.fixed.models.map((entry) => ({ sourceId: entry.sourceId, modelId: entry.model.id })),
+            })
+            logger.info(`[model-launch] fixed route pointed at the session proxy for this session; the machine's own route ${record.changed ? 'recorded at' : 'is already recorded at'} ${record.path}; hapi writes nothing of the machine's own`)
+        }
+        if (dshLaunch.routes.length > 0 || dshLaunch.fixed) {
             if (!sessionModelProxy) {
-                sessionModelProxy = await SessionModelProxy.start({ dshRoutes: dshLaunch.routes })
+                sessionModelProxy = await SessionModelProxy.start(dshLaunch.routes.length > 0 ? { dshRoutes: dshLaunch.routes } : {})
             } else {
                 sessionModelProxy.setDshRoutes(dshLaunch.routes)
             }
+            sessionModelProxy.setFixedRoute(dshLaunch.fixed ? new Map(dshLaunch.fixed.models.map((entry) => [entry.model.id, { baseUrl: entry.entry, apiKey: entry.apiKey }])) : null)
             applyLoopbackNoProxyToEnv()
         } else if (sessionModelProxy) {
             sessionModelProxy.setDshRoutes([])
+            sessionModelProxy.setFixedRoute(null)
         }
         const routesForChild = sessionModelProxy && dshLaunch.routes.length > 0
             ? sessionModelProxy.dshProxyRoutes(dshLaunch.routes)
@@ -75,24 +92,16 @@ export async function runDsh(opts: {
         const written = await writeCatalogDshOverlay(routesForChild, {
             overlayPath: sessionOverlayPath,
             own: dshLaunch.own,
+            fixed: fixedRouteInUse ? dshLaunch.fixed : undefined,
+            fixedRouteBaseUrl: sessionModelProxy?.fixedRouteBaseUrl,
         })
         applyCatalogRouteKeysToEnv(routesForChild)
+        if (fixedRouteInUse) applyFixedRouteKeyToEnv(sessionModelProxy!.token)
         return written.path
     }
 
-    if (initialLaunch?.dsh) {
-        try {
-            catalogOverlayPath = await applyDshCatalogLaunch(initialLaunch.dsh)
-            initialCatalogRevision = initialLaunch.catalogRevision
-        } catch (error) {
-            // Without the route table the session still runs on the machine's
-            // own route; the hub's catalog models then fail to switch and roll
-            // back, which is better than not starting the session at all.
-            logger.warn('[dsh] could not write the model catalog routes; starting without them', {
-                message: error instanceof Error ? error.message : String(error),
-            })
-        }
-    }
+    // A cancelled turn stops what the proxy is fetching for it too (see turnAbort).
+    onTurnAborted(() => { sessionModelProxy?.abortInFlight() })
 
     const initialState: AgentState = {
         controlledByUser: false,
@@ -118,13 +127,29 @@ export async function runDsh(opts: {
     const { api, session, sessionInfo } = bootstrap
     setControlledByUser(session, startingMode)
 
+    // After the session is known: the record of a fixed route about to be pointed names the session.
+    if (initialLaunch?.dsh) {
+        try {
+            catalogOverlayPath = await applyDshCatalogLaunch(initialLaunch.dsh)
+            initialCatalogRevision = initialLaunch.catalogRevision
+        } catch (error) {
+            // Without the route table the session still runs on the machine's
+            // own route; the hub's catalog models then fail to switch and roll
+            // back, which is better than not starting the session at all.
+            logger.warn('[dsh] could not write the model catalog routes; starting without them', {
+                message: error instanceof Error ? error.message : String(error),
+            })
+        }
+    }
+
     // This wrapper can start dsh from the hub's launch plan (extra routes and
-    // their keys), so the hub may attach one to a model change; a wrapper of an
+    // their keys, the machine's own routes carried whole, routes of every
+    // protocol), so the hub may attach one to a model change; a wrapper of an
     // older CLI generation cannot and would switch the model on the machine's
     // own gateway. No other write here rebuilds `capabilities`.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))

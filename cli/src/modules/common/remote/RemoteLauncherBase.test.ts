@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+import { onTurnAborted } from '@/agentModelConfig/turnAbort'
 import type { ReactElement } from 'react'
 import { RemoteLauncherBase, type LaunchOutcome } from './RemoteLauncherBase'
 
@@ -192,6 +193,18 @@ describe('RemoteLauncherBase abort barrier', () => {
             onAbort, () => controller.abort(), restore)
         return { launcher, handlers, restore, signal: () => controller.signal }
     }
+
+    it('stops what the session\'s model proxy is still fetching the moment the hub asks for the turn to be aborted — before any teardown, and even when the teardown throws', async () => {
+        const stop = vi.fn()
+        onTurnAborted(stop)
+        try {
+            const { handlers } = wired(async () => { throw new Error('cancel failed') })
+            await expect(handlers.get(RPC_METHODS.Abort)!({})).rejects.toThrow('cancel failed')
+            expect(stop).toHaveBeenCalledTimes(1)
+        } finally {
+            onTurnAborted(null)
+        }
+    })
 
     it('restores the dequeue signal and rethrows to the Abort caller when the teardown rejects', async () => {
         const { launcher, handlers, restore, signal } = wired(async () => { throw new Error('cancel failed') })

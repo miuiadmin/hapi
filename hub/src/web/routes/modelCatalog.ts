@@ -32,7 +32,7 @@ async function parseBody<S extends z.ZodTypeAny>(c: Context<WebAppEnv>, schema: 
     return parsed.data
 }
 
-/** Runs one change and answers with the catalog as it is now. A key arrives only in the request body of a key change. */
+/** Runs one change and answers with the catalog as it is now. No key arrives in any of them: there is none to change. */
 async function run(c: Context<WebAppEnv>, engine: SyncEngine, work: () => Promise<unknown>): Promise<Response> {
     c.header('Cache-Control', 'no-store')
     try {
@@ -44,6 +44,7 @@ async function run(c: Context<WebAppEnv>, engine: SyncEngine, work: () => Promis
 }
 
 const DiscoverRequestSchema = z.object({ machineId: z.string().trim().min(1).max(128).optional() }).strict()
+const CallsQuerySchema = z.object({ machineId: z.string().trim().min(1).max(128).optional() }).strict()
 
 export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
@@ -53,6 +54,16 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
         if (engine instanceof Response) return engine
         c.header('Cache-Control', 'no-store')
         return c.json(await engine.getModelCatalog().status())
+    })
+
+    /** The hub's record of the calls that went through its entry — of one machine when `machineId` names it. Never a key, a token, or content. */
+    app.get('/model-catalog/calls', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        c.header('Cache-Control', 'no-store')
+        const query = CallsQuerySchema.safeParse({ machineId: c.req.query('machineId') })
+        if (!query.success) return c.json({ error: 'Invalid request' }, 400)
+        return c.json(await engine.getModelCatalog().calls(query.data.machineId))
     })
 
     app.patch('/model-catalog/sources/:id', async (c) => {

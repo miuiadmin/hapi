@@ -56,6 +56,8 @@ const SessionCapabilitiesSchema = z.object({
     terminal: z.boolean().optional(),
     /** This session's agent process can be started from what the hub's model catalog says (a wrapper of a CLI that knows launch plans). */
     modelCatalogLaunch: z.boolean().optional(),
+    /** The wrapper's session proxy talks to the hub's entry for gateways whose key is on another machine, and reads framed answers (a wrapper of a CLI started from a keyless launch plan). */
+    modelRelay: z.boolean().optional(),
     conversationHistory: ConversationHistoryCapabilitiesSchema.optional()
 })
 

@@ -3,24 +3,32 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { dirname, join } from 'node:path'
 import {
     CLAUDE_LAUNCH_ENV_KEY_SET,
-    SessionLaunchPlanSchema,
+    findInlineSecret,
     type SessionLaunchPlan,
 } from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
 import { logger } from '@/ui/logger'
 import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
 import { DSH_PLUGIN_IDS, serializeDshOverlay } from './dshConfig'
+import { resolveLaunchForThisWrapper } from './launchResolution'
 
 export const HAPI_MODEL_LAUNCH_ENV = 'HAPI_MODEL_LAUNCH'
 
 export type CatalogDshRoute = NonNullable<SessionLaunchPlan['dsh']>['routes'][number]
 
+export const HAPI_HUB_ENTRY_ENV = 'HAPI_HUB_ENTRY'
+
 /**
- * Read the hub's session launch plan from the wrapper's environment, validate
- * it, and immediately delete the variable so child processes never inherit the
- * serialized secret payload.
+ * Read the hub's session launch plan from the wrapper's environment and
+ * immediately delete the variable so child processes never inherit it.
+ *
+ * The hub's plan carries no key. What it needs of this machine — Claude Code's
+ * key, when the session is to use a gateway this machine holds the key for —
+ * is read here, into this process's memory. A plan that cannot be started on
+ * this machine as asked, or that is not a plan, means no plan: the session
+ * then runs on what the machine has.
  */
-export function readSessionLaunchFromEnv(env: NodeJS.ProcessEnv = process.env): SessionLaunchPlan | null {
+export async function readSessionLaunchFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<SessionLaunchPlan | null> {
     const raw = env[HAPI_MODEL_LAUNCH_ENV]
     delete env[HAPI_MODEL_LAUNCH_ENV]
     if (typeof raw !== 'string' || raw.trim().length === 0) {
@@ -30,15 +38,15 @@ export function readSessionLaunchFromEnv(env: NodeJS.ProcessEnv = process.env): 
     try {
         parsedJson = JSON.parse(raw)
     } catch {
-        logger.debug('[model-launch] Ignoring unparseable HAPI_MODEL_LAUNCH payload')
+        logger.warn('[model-launch] Starting without the hub\'s launch plan: it could not be read')
         return null
     }
-    const parsed = SessionLaunchPlanSchema.safeParse(parsedJson)
-    if (!parsed.success) {
-        logger.debug('[model-launch] Ignoring invalid HAPI_MODEL_LAUNCH payload')
+    try {
+        return await resolveLaunchForThisWrapper(parsedJson, env)
+    } catch (error) {
+        logger.warn(`[model-launch] Starting without the hub\'s launch plan: ${error instanceof Error ? error.message : String(error)}`)
         return null
     }
-    return parsed.data
 }
 
 /**
@@ -59,6 +67,17 @@ export function filterClaudeLaunchEnv(env: Record<string, string>): Record<strin
 
 /** What the hub says the machine's own dsh route lists: its configuration as the machine has it, with every model of the catalog. */
 export type CatalogDshOwn = NonNullable<SessionLaunchPlan['dsh']>['own']
+/** The machine's fixed dsh route as the hub has it pointed at the session's proxy (a machine whose own routes another tool wrote). */
+export type CatalogDshFixed = NonNullable<SessionLaunchPlan['dsh']>['fixed']
+/** The environment variable the pointed fixed route reads its key from: this session's proxy token, as for a route of the catalog. */
+export const CATALOG_FIXED_ROUTE_KEY_ENV = 'HAPI_DSH_KEY_FIXED'
+/** Fields of the fixed route that pointing it elsewhere replaces; everything else the route said stays as the machine has it. */
+const FIXED_ROUTE_FIELDS_REPLACED: ReadonlySet<string> = new Set(['baseURL', 'apiKeyEnv', 'models', 'model'])
+
+/** Where the record of the fixed route is kept between sessions (the machine's own route as dsh composes it, and how to put it back). */
+export function fixedRouteRecordPath(baseDir: string = join(configuration.happyHomeDir, 'agent-model-config')): string {
+    return join(baseDir, 'fixed-route-record.json')
+}
 
 /** Where the shared model catalog DSH route overlay lives under the runner state dir. */
 export function catalogDshOverlayPath(baseDir: string = join(configuration.happyHomeDir, 'agent-model-config')): string {
@@ -113,34 +132,142 @@ function dshPiAiEntryOf(entry: DshModelEntry): Record<string, unknown> {
     return copy
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** An error that names what was wrong with a route table, never anything in it. */
+class RouteTableRefusedError extends Error {}
+
+/** A catalog route says something besides its address, key and models (or a model's definition does) that could be a credential: it is not written anywhere. */
+function refuseSecrets(where: 'provider' | 'models' | 'fixedRoute', value: unknown): void {
+    const secret = findInlineSecret(value)
+    if (secret) throw new RouteTableRefusedError(`A dsh route of the launch plan carries a credential (${where}.${secret}); the plan is not used`)
+}
+
 /**
- * Serialize the catalog's DSH overlay: the machine's own route with the
- * catalog's models (its configuration repeated, since a patch replaces it
- * whole) and the extra gateways as one `llm-pi-ai` entry. Only environment
- * variable names (`apiKeyEnv`) appear in the file; secret key values are
- * never written to disk.
+ * One catalog route as the `llm-pi-ai` plugin takes it: spoken to the way the
+ * machine whose route filed the gateway speaks to it, with what that route
+ * said besides, and each model as that route defined it (the list's own
+ * entry, with just the id, when the model was read from a gateway's list).
  */
-export function buildCatalogDshOverlayYaml(routes: readonly CatalogDshRoute[], own?: CatalogDshOwn): string {
+function dshProviderOfRoute(route: CatalogDshRoute): Record<string, unknown> {
+    refuseSecrets('provider', route.provider ?? {})
+    const models = route.models.map((entry) => {
+        const defined = route.rawModels?.[entry.id]
+        if (!isPlainRecord(defined) || defined.id !== entry.id) return dshPiAiEntryOf(entry)
+        refuseSecrets('models', defined)
+        return defined
+    })
+    return {
+        ...route.provider,
+        displayName: route.displayName,
+        api: route.api ?? 'anthropic-messages',
+        baseURL: route.baseUrl,
+        apiKeyEnv: route.apiKeyEnv,
+        models,
+    }
+}
+
+/**
+ * Serialize the catalog's DSH overlay.
+ *   · The `llm-pi-ai` row holds the catalog's routes alone (and says `providers: {}`
+ *     when there are none) — only ever written for a machine whose own `llm-pi-ai`
+ *     is empty, one hapi manages the dsh of; a machine whose routes another tool
+ *     wrote gets no such row.
+ *   · The fixed route: with `own` (a machine hapi manages), the machine's own
+ *     configuration repeated with every model of the catalog; with `fixed` (a
+ *     machine whose own routes another tool wrote), the route pointed at the
+ *     session's proxy — its address replaced, its key read from a variable that
+ *     holds the proxy's token, and the models of the gateways reached through
+ *     the hub under it. A patch replaces a row whole.
+ * Only environment variable names (`apiKeyEnv`) appear in the file: secret key
+ * values are never written to disk, and a plan that carries one is refused
+ * before anything is written.
+ */
+export function buildCatalogDshOverlayYaml(
+    routes: readonly CatalogDshRoute[],
+    own?: CatalogDshOwn,
+    fixed?: { original: Record<string, unknown>; baseURL?: string; models: DshModelEntry[] },
+): string {
     const providers: Record<string, Record<string, unknown>> = {}
     for (const route of routes) {
-        providers[route.route] = {
-            displayName: route.displayName,
-            api: 'anthropic-messages',
-            baseURL: route.baseUrl,
-            apiKeyEnv: route.apiKeyEnv,
-            models: route.models.map(dshPiAiEntryOf),
-        }
+        providers[route.route] = dshProviderOfRoute(route)
     }
     const entries: Parameters<typeof serializeDshOverlay>[0] = []
-    // Own route first: the machine's overlays are applied before this file, so
-    // this row is the last word on the machine's own route.
     if (own) {
+        // The machine's own route first: the machine's overlays are applied before this file, so
+        // this row is the last word on the machine's own route.
         entries.push({ id: DSH_PLUGIN_IDS.llm, config: { ...own.config, models: own.models.map(dshOwnEntryOf) } })
     }
-    if (routes.length > 0 || !own) {
+    if (fixed) {
+        refuseSecrets('fixedRoute', fixed.original)
+        // With nowhere to point it at, the route is left out of the file: the session runs on the machine's own.
+        if (fixed.baseURL) {
+            const config: Record<string, unknown> = {}
+            for (const [key, value] of Object.entries(fixed.original)) {
+                if (!FIXED_ROUTE_FIELDS_REPLACED.has(key)) config[key] = value
+            }
+            entries.push({ id: DSH_PLUGIN_IDS.llm, config: { ...config, baseURL: fixed.baseURL, apiKeyEnv: CATALOG_FIXED_ROUTE_KEY_ENV, models: fixed.models.map(dshOwnEntryOf) } })
+        }
+    }
+    // The `llm-pi-ai` row: with the catalog's routes, or empty on a machine whose dsh the hub
+    // fills (`own`, or nothing of its own). Never on a machine whose own routes another tool
+    // wrote (`fixed`): a patch replaces the row whole, so writing it — empty or not — would
+    // take that machine's own routes out of the session. Such a machine gets no row at all
+    // unless the catalog has routes for it, which it never does.
+    if (routes.length > 0 || (!own && !fixed)) {
         entries.push({ id: DSH_PLUGIN_IDS.piAi, config: { providers } })
     }
     return serializeDshOverlay(entries) + '\n'
+}
+
+/**
+ * Put on the machine what was about to be changed, and how to put it back —
+ * before it is changed. hapi never writes the machine's own dsh files: the
+ * pointed route lives only in the session's overlay. So this is the machine's
+ * own fixed route as dsh composes it (nothing secret in it), what the session's
+ * route looks like instead, and the way back. Written atomically, for the
+ * machine's owner only, and only when it changed.
+ */
+export async function recordFixedRoute(
+    record: { sessionId: string; original: Record<string, unknown>; models: Array<{ sourceId: string; modelId: string }> },
+    options: { recordPath?: string; baseDir?: string } = {},
+): Promise<{ path: string; changed: boolean }> {
+    const targetPath = options.recordPath ?? fixedRouteRecordPath(options.baseDir)
+    const next: Record<string, unknown> = {
+        version: 1,
+        sessionId: record.sessionId,
+        /** The machine's own fixed route, as dsh composes it without any patch of hapi's. */
+        original: record.original,
+        /** What a session of hapi's has instead: the models of the gateways reached through the hub, each with its gateway. */
+        pointedAt: { apiKeyEnv: CATALOG_FIXED_ROUTE_KEY_ENV, models: record.models },
+        rollback: [
+            'Nothing on this machine was changed: hapi does not write the machine\'s own dsh files. The pointed route lives only in the patch file of a session hapi started.',
+            'A dsh started outside hapi, or a session started after the hub\'s model catalog was switched off, runs on the machine\'s own route again.',
+            'To check: `dsh --profile acp --dump-config` shows the machine\'s own route (its address and models as recorded under "original").',
+        ],
+    }
+    const nextText = JSON.stringify(next, null, 2) + '\n'
+    try {
+        const existingText = await readFile(targetPath, 'utf8')
+        // The session id differs from session to session; the rest is what matters.
+        if (JSON.stringify({ ...next, sessionId: '' }) === JSON.stringify({ ...JSON.parse(existingText), sessionId: '' })) return { path: targetPath, changed: false }
+    } catch {
+        // No record yet (or none that can be read): written below.
+    }
+    const dir = dirname(targetPath)
+    const tmpPath = `${targetPath}.tmp-${randomUUID()}`
+    try {
+        await mkdir(dir, { recursive: true, mode: 0o700 })
+        await writeFile(tmpPath, nextText, { encoding: 'utf8', mode: 0o600 })
+        await chmod(tmpPath, 0o600)
+        await rename(tmpPath, targetPath)
+    } catch (error) {
+        await unlink(tmpPath).catch(() => undefined)
+        throw overlayWriteError('write', error)
+    }
+    return { path: targetPath, changed: true }
 }
 
 /** An error that names only the operation and the OS error code, never file contents. */
@@ -155,10 +282,14 @@ function overlayWriteError(what: 'read' | 'write', error: unknown): Error {
  */
 export async function writeCatalogDshOverlay(
     routes: readonly CatalogDshRoute[],
-    options: { overlayPath?: string; baseDir?: string; own?: CatalogDshOwn } = {}
+    options: { overlayPath?: string; baseDir?: string; own?: CatalogDshOwn; fixed?: CatalogDshFixed; fixedRouteBaseUrl?: string } = {},
 ): Promise<{ path: string; changed: boolean }> {
     const targetPath = options.overlayPath ?? catalogDshOverlayPath(options.baseDir)
-    const nextText = buildCatalogDshOverlayYaml(routes, options.own)
+    const nextText = buildCatalogDshOverlayYaml(
+        routes,
+        options.own,
+        options.fixed ? { original: options.fixed.original, baseURL: options.fixedRouteBaseUrl, models: options.fixed.models.map((entry) => entry.model) } : undefined,
+    )
 
     try {
         const existingText = await readFile(targetPath, 'utf8')
@@ -194,4 +325,9 @@ export function applyCatalogRouteKeysToEnv(
     for (const route of routes) {
         env[route.apiKeyEnv] = route.apiKey
     }
+}
+
+/** The pointed fixed route reads its key from its own variable: this session's proxy token. */
+export function applyFixedRouteKeyToEnv(token: string, env: NodeJS.ProcessEnv = process.env): void {
+    env[CATALOG_FIXED_ROUTE_KEY_ENV] = token
 }

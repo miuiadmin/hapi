@@ -12,8 +12,13 @@ import { DshModelEntrySchema } from './agentModelConfig'
  * conversation then offer the same list on every machine, with the models a
  * machine cannot reach shown but greyed out.
  *
- * API keys live in the catalog and travel only inside the hub-to-runner
- * payloads marked SECRET below. Every other schema here never carries one.
+ * No key is in the catalog and none travels through the hub: a key stays on
+ * the machine that owns it, in that machine's runner. A session on another
+ * machine reaches such a gateway through the hub's entry with a session token
+ * (a `ModelLaunchPlan` carries that token, never a key); the hub hands the
+ * call to the machine that holds the key. No schema here carries a key. The
+ * one answer that still may is what an older runner gives to
+ * `collect-model-setup`: of it the hub keeps only whether there is a key.
  *
  * This module must stay importable from the web app: no Node built-ins here.
  */
@@ -34,6 +39,63 @@ export type DshProtocol = z.infer<typeof DshProtocolSchema>
 export const DSH_DEFAULT_PROTOCOL: DshProtocol = 'anthropic-messages'
 
 export const ModelCatalogAgentSchema = z.enum(['claude', 'dsh'])
+
+/**
+ * What a runner's answer about its machine can hold. A machine record read
+ * from an answer of an older shape is read again, once, when a runner that
+ * can give the current shape registers.
+ */
+export const MODEL_CATALOG_READ_VERSION = 3
+
+const SECRET_KEY_PATTERN = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i
+/** A key that only names where a secret lives (`apiKeyEnv`) is not a secret itself. */
+const SECRET_REFERENCE_PATTERN = /(ENV|VAR|REF|NAME|PATH|FILE)$/i
+
+export function isSecretValueKey(key: string): boolean {
+    return SECRET_KEY_PATTERN.test(key) && !SECRET_REFERENCE_PATTERN.test(key)
+}
+
+/**
+ * Whether a name looks like it could hold a secret — `…_KEY`, `…TOKEN`, `…AUTH`… — including names
+ * that only say where one lives. Used to keep such variables out of a child's environment, where
+ * even the name of a key's variable is not the child's business.
+ */
+export function hasSecretLookingName(key: string): boolean {
+    return SECRET_KEY_PATTERN.test(key)
+}
+
+/**
+ * A configuration entry that could hold a secret: a secret-looking name with
+ * a string (or missing) value. A number or a flag under such a name is a
+ * setting, not a key — `llm-deepseek`'s `maxTokens` is one.
+ */
+export function isSecretConfigEntry(key: string, value: unknown): boolean {
+    return isSecretValueKey(key) && (value === null || value === undefined || typeof value === 'string')
+}
+
+/**
+ * A credential written into a plain configuration tree: the path of the first
+ * entry whose name looks like a secret and whose value is a string, or `null`
+ * when there is none. The runner and the hub both ask this about a machine's
+ * dsh routes; a route with one in it is a route neither repeats.
+ */
+export function findInlineSecret(value: unknown, path: readonly string[] = []): string | null {
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            const found = findInlineSecret(item, path)
+            if (found) return found
+        }
+        return null
+    }
+    if (value !== null && typeof value === 'object') {
+        for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+            if (isSecretConfigEntry(key, inner)) return [...path, key].join('.')
+            const found = findInlineSecret(inner, [...path, key])
+            if (found) return found
+        }
+    }
+    return null
+}
 
 /**
  * What a machine itself holds for an agent, as the runner reports it.
@@ -70,17 +132,17 @@ export const gatewayUrl = z.string().trim().min(1).max(2048).refine((raw) => {
 // Stored on the hub, under `modelCatalog` in its settings
 // ---------------------------------------------------------------------------
 
-/** One agent's key for a gateway. `keyEdited` is set once the owner replaced the key on the hub, so that reading the machine again leaves it alone. */
-export const ModelCatalogSourceKeySchema = z.object({
-    apiKey: z.string().min(1).max(4096),
-    keyEdited: z.boolean(),
-})
-
+/**
+ * A gateway. Which machines hold a key for it is not written here: it follows
+ * from the machine records — each names the gateway it uses itself for an
+ * agent only when its runner read a key for it (see `keyHoldersOf`).
+ */
 export const ModelCatalogSourceSchema = z.object({
     id: z.string().regex(MODEL_SOURCE_ID_PATTERN),
     name: z.string().trim().min(1).max(64),
     baseUrl: gatewayUrl,
-    claude: ModelCatalogSourceKeySchema.extend({
+    /** Set once a machine was read that holds a Claude Code key for this gateway. */
+    claude: z.object({
         /** Which environment variable Claude Code reads the key from on the machines that use this gateway. */
         authEnvName: z.enum(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']),
         /** The model Claude Code's small background work runs on (its "haiku" seat). */
@@ -88,10 +150,11 @@ export const ModelCatalogSourceSchema = z.object({
         /** Append `[1m]` to the model names Claude Code is started with (Claude Code turns it into the 1M-context request header). */
         context1m: z.boolean(),
     }).optional(),
-    dsh: ModelCatalogSourceKeySchema.extend({
+    /** Set once a machine was read that holds a dsh key for this gateway. */
+    dsh: z.object({
         /** The protocol dsh talks to this gateway with; absent means `anthropic-messages`. */
         protocol: DshProtocolSchema.optional(),
-        /** What the route said besides its address, key and models (for example `reasoning`), kept as it was. */
+        /** What the route that filed this gateway said besides its address, key and models (for example `reasoning`), kept as it was. */
         provider: z.record(z.string(), z.unknown()).optional(),
     }).optional(),
     discoveredAt: z.number().int().nullable(),
@@ -122,13 +185,23 @@ export type ModelCatalogModel = z.infer<typeof ModelCatalogModelSchema>
 export const ModelCatalogMachineAgentSchema = z.object({
     status: ModelCatalogAgentStatusSchema,
     note: optionalTrimmedString(256),
-    /** The catalog source this machine itself uses for this agent. */
+    /**
+     * The catalog gateway this machine itself uses for this agent. Named only
+     * when the machine's runner read a key for it on the machine — which is
+     * what makes this machine one of that gateway's key holders.
+     */
     ownSourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN).optional(),
 })
 
 export const ModelCatalogMachineSchema = z.object({
     name: z.string().max(128),
     collectedAt: z.number().int(),
+    /**
+     * What shape of runner's answer this record was read from: `MODEL_CATALOG_READ_VERSION`
+     * for a runner that can tell about dsh routes, one less for an older one; absent for a
+     * record read before there were routes.
+     */
+    readWith: z.number().int().optional(),
     /**
      * Of the files that hold the machine's setup, as last reported by the runner's
      * heartbeat. Learned from the heartbeat (the collect answer keeps the shape an older
@@ -142,10 +215,17 @@ export const ModelCatalogMachineSchema = z.object({
     dsh: ModelCatalogMachineAgentSchema.extend({
         /** The model a new dsh session on this machine starts with (`null` = dsh's own default). */
         defaultModelId: z.string().max(256).nullable(),
-        /** The machine's `llm-pi-ai` providers as dsh composes them, without anything secret: repeated in every launch plan, since adding a route replaces the whole row. */
-        ownPiAi: z.record(z.string(), z.unknown()).optional(),
-        /** The machine's own routes that are gateways of the catalog: route id to source id. */
-        routeSources: z.record(z.string().min(1).max(128), z.string().regex(MODEL_SOURCE_ID_PATTERN)).optional(),
+        /**
+         * The machine's own `llm-pi-ai` routes as its picker lists them — a name and a list of models each,
+         * never a route's configuration. `sourceId` is the catalog gateway a route was filed under: only a
+         * route whose key the runner read, and which does not name this machine itself, is one for others.
+         */
+        ownRoutes: z.array(z.object({
+            routeId: z.string().min(1).max(128),
+            displayName: z.string().max(128),
+            sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN).optional(),
+            models: z.array(DshModelEntrySchema).max(512),
+        }).strict()).max(64).optional(),
         /** The machine's own `llm-deepseek` configuration as dsh composes it today, without anything secret: repeated when the catalog adds models to that route, since a patch replaces the whole config. */
         ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
         /** The machine's own model entries with everything dsh was told about them. */
@@ -171,6 +251,11 @@ export type ModelCatalog = z.infer<typeof ModelCatalogSchema>
 
 export const CollectModelSetupRequestSchema = z.object({
     agents: z.array(ModelCatalogAgentSchema).optional(),
+    /**
+     * `2`: the answer of the shape that carries no key value (`hasKey` says whether there is one).
+     * Only a runner with the `model-relay` capability understands it, so the hub asks only such a runner.
+     */
+    shape: z.literal(2).optional(),
 }).strict()
 
 export type CollectModelSetupRequest = z.infer<typeof CollectModelSetupRequestSchema>
@@ -213,12 +298,61 @@ export const CollectModelSetupResponseSchema = z.object({
 
 export type CollectModelSetupResponse = z.infer<typeof CollectModelSetupResponseSchema>
 
+/**
+ * The answer of a runner asked with `shape: 2`: the same picture with no key
+ * value in it, and the machine's own dsh routes reduced to what the hub may
+ * keep — no key, and not even the name of the variable a key lives in.
+ */
+export const CollectModelSetupV2ResponseSchema = z.object({
+    claude: z.object({
+        status: ModelCatalogAgentStatusSchema,
+        note: optionalTrimmedString(256),
+        baseUrl: gatewayUrl.optional(),
+        authEnvName: z.enum(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']).optional(),
+        /** Whether the runner read a key for that address on its machine. */
+        hasKey: z.boolean(),
+        seats: z.record(z.string(), z.string()),
+        models: z.array(z.object({ value: z.string().min(1).max(256), displayName: z.string().max(128).optional() }).strict()).max(64).optional(),
+    }).strict().optional(),
+    dsh: z.object({
+        status: ModelCatalogAgentStatusSchema,
+        note: optionalTrimmedString(256),
+        /** The gateway of the fixed route; `null` when that route names no address. */
+        baseUrl: gatewayUrl.nullable(),
+        /** Whether the runner read the key of the fixed route. */
+        hasKey: z.boolean(),
+        defaultModelId: z.string().max(256).nullable(),
+        models: z.array(DshModelEntrySchema).max(512),
+        /** The `llm-deepseek` configuration as dsh composes it on this machine, without anything secret. */
+        ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
+        /** The machine's own `llm-pi-ai` routes, one entry each. */
+        routes: z.array(z.object({
+            routeId: z.string().min(1).max(128),
+            displayName: z.string().max(64),
+            /** The protocol of the route (its `api`); one the catalog does not know stays the machine's own. */
+            api: z.string().min(1).max(64),
+            baseUrl: gatewayUrl.optional(),
+            /** What the route said besides its address, key and models (for example `reasoning`), as it was. */
+            provider: z.record(z.string(), z.unknown()).optional(),
+            /** The route's model definitions as it has them. */
+            models: z.array(z.record(z.string(), z.unknown())).max(512),
+            /** Whether the runner read the route's key. */
+            hasKey: z.boolean(),
+            /** The route names this machine itself: it cannot work from anywhere else. */
+            machineLocal: z.boolean(),
+        }).strict()).max(64).optional(),
+    }).strict().optional(),
+}).strict()
+
+export type CollectModelSetupV2Response = z.infer<typeof CollectModelSetupV2ResponseSchema>
+
 // ---------------------------------------------------------------------------
-// Hub -> runner: try each gateway from one machine. The request carries SECRETS.
+// Hub -> runner: try gateways from one machine. The request carries NO KEY: the runner tries, with the key
+// it holds on its machine, the gateways it holds one for, and answers `skipped` for the others.
 // ---------------------------------------------------------------------------
 
 export const ProbeModelSourceResultSchema = z.object({
-    /** `skipped`: the catalog holds no key of this agent for the gateway. */
+    /** `skipped`: this machine holds no key of this agent for the gateway, so there is nothing to try with. */
     state: z.enum(['reachable', 'unauthorized', 'unreachable', 'skipped']),
     /** A short code the page puts into words: `ok`, `no-key`, `http-401`, `http-403`, `http-404`, `network`, `timeout`, `bad-response`. */
     reasonCode: z.string().min(1).max(64),
@@ -234,8 +368,7 @@ export const ProbeModelSourcesRequestSchema = z.object({
     sources: z.array(z.object({
         id: z.string().regex(MODEL_SOURCE_ID_PATTERN),
         baseUrl: gatewayUrl,
-        claudeKey: z.string().min(1).max(4096).optional(),
-        dshKey: z.string().min(1).max(4096).optional(),
+
         /** The protocol dsh uses with this gateway; it decides how the gateway is asked. Absent means `anthropic-messages`. */
         protocol: DshProtocolSchema.optional(),
         /** A model of this gateway, for the one-token request used when the gateway lists nothing. */
@@ -255,10 +388,18 @@ export const ProbeModelSourcesResponseSchema = z.object({
 
 export type ProbeModelSourcesResponse = z.infer<typeof ProbeModelSourcesResponseSchema>
 
-// ---------------------------------------------------------------------------
-// Hub -> runner: what one session is started with. Carries SECRETS.
-// ---------------------------------------------------------------------------
+/** One model listed under a repointed fixed route: the gateway it is on is named with it, since one route now leads to several. */
+const FixedRouteModelSchema = z.object({
+    sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
+    model: DshModelEntrySchema,
+}).strict()
 
+// ---------------------------------------------------------------------------
+// Hub -> runner: what a session is to be started with. Carries NO KEY. A
+// gateway whose key is on this machine is marked `keyHere`, and the runner
+// fills the key in from its own memory; every other gateway is reached through
+// the hub's entry with the session token in `relay`, which the runner puts
+// where that gateway's key would be.
 /** The environment keys a launch plan may set for Claude Code (including empty-string blankers for conflicting user settings). */
 export const CLAUDE_LAUNCH_ENV_KEYS = [
     'ANTHROPIC_BASE_URL',
@@ -300,29 +441,96 @@ export const CLAUDE_LAUNCH_BLANK_ENV_KEYS = [
     'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
 ] as const
 
+// ---------------------------------------------------------------------------
+
+export const ModelLaunchPlanSchema = z.object({
+    catalogRevision: z.number().int().min(1),
+    claude: z.object({
+        sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
+        /** The gateway's address: where the session's proxy talks when the key is on this machine. */
+        baseUrl: gatewayUrl,
+        /** The models Claude Code is started with. No address and no key: the runner adds both. */
+        env: z.record(z.string().min(1).max(128), z.string().max(4096)),
+        /** This machine holds a key for the gateway: the session's proxy talks to the gateway itself. */
+        keyHere: z.boolean(),
+    }).strict().optional(),
+    dsh: z.object({
+        /** The machine's fixed route, spoken to as the machine itself does; its key stays where the machine keeps it. */
+        own: z.object({
+            config: z.record(z.string(), z.unknown()),
+            models: z.array(DshModelEntrySchema).max(2000),
+        }).strict().optional(),
+        routes: z.array(z.object({
+            route: z.string().regex(CATALOG_DSH_ROUTE_PATTERN),
+            displayName: z.string().trim().min(1).max(64),
+            sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
+            baseUrl: gatewayUrl,
+            apiKeyEnv: z.string().regex(CATALOG_DSH_KEY_ENV_PATTERN),
+            /** The protocol of this route; absent means `anthropic-messages`. */
+            api: DshProtocolSchema.optional(),
+            /** What the route that filed the gateway said besides these fields (for example `reasoning`), written as it was. */
+            provider: z.record(z.string(), z.unknown()).optional(),
+            models: z.array(DshModelEntrySchema).max(2000),
+            /** The definitions of the models as the machine's route has them, by id: written as they are in place of the typed entry. */
+            rawModels: z.record(z.string(), z.unknown()).optional(),
+            /** This machine holds a key for the gateway. */
+            keyHere: z.boolean(),
+        }).strict()).max(32),
+        /**
+         * A machine whose own dsh routes another tool wrote: that row is left
+         * alone, and the fixed route is pointed at the session's proxy with
+         * these under it — the models of gateways that are reached through the
+         * hub. `original` is the machine's own fixed route as dsh composes it
+         * (nothing secret in it): what the route is back to once this is off.
+         */
+        fixed: z.object({
+            models: z.array(FixedRouteModelSchema).max(500),
+            original: z.record(z.string(), z.unknown()),
+        }).strict().optional(),
+    }).strict().optional(),
+    /**
+     * The session's token for the gateways that are not on this machine: the
+     * runner points each of them at the hub's entry and puts the token where
+     * the key would be. The hub keeps only its hash; nobody writes it down.
+     */
+    relay: z.object({
+        token: z.string().min(16).max(256),
+        /** The gateways the token is good for. */
+        sources: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).min(1).max(64),
+    }).strict().optional(),
+}).strict()
+
+export type ModelLaunchPlan = z.infer<typeof ModelLaunchPlanSchema>
+
+// ---------------------------------------------------------------------------
+// Runner -> wrapper process: what the session's proxy is given. The one place
+// outside the machine's own configuration files where a key value is: in the
+// wrapper's memory, handed over in its environment and dropped from there as
+// soon as it is read — never written anywhere. A gateway that is not on this
+// machine has the hub's entry for its address and the session's token where
+// its key would be, with `framed` set: the entry's answer comes in frames.
+// ---------------------------------------------------------------------------
+
 export const SessionLaunchPlanSchema = z.object({
     catalogRevision: z.number().int().min(1),
-    /** Claude Code: goes into the settings file (or per-session loopback proxy) the session is started with. Empty values explicitly blank conflicting keys in ~/.claude/settings.json. */
+    /** Claude Code: goes into the settings file the session is started with. Empty values explicitly blank conflicting keys in ~/.claude/settings.json. */
     claude: z.object({
         sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
         env: z.record(z.string().min(1).max(128), z.string().max(4096)),
+        /** The address in `env` is the hub's entry and the key in it a session token: the answer comes in frames. */
+        framed: z.literal(true).optional(),
     }).strict().optional(),
     /**
-     * dsh: the machine's own route gets every model the catalog holds for its
-     * gateway (its configuration repeated, since a patch replaces it whole),
-     * and one extra route per other gateway, whose key is put into the
-     * process environment under `apiKeyEnv`.
+     * dsh: the machine's fixed route gets every model the plan lists for it
+     * (its configuration repeated, since a patch replaces it whole), and one
+     * extra route per other gateway, whose key is put into the process
+     * environment under `apiKeyEnv`.
      */
     dsh: z.object({
         own: z.object({
             config: z.record(z.string(), z.unknown()),
             models: z.array(DshModelEntrySchema).max(2000),
         }).strict().optional(),
-        /**
-         * The machine's own `llm-pi-ai` providers, as they are. Their keys stay
-         * names dsh resolves on the machine; nothing secret is in here.
-         */
-        ownPiAi: z.record(z.string(), z.unknown()).optional(),
         routes: z.array(z.object({
             route: z.string().regex(CATALOG_DSH_ROUTE_PATTERN),
             displayName: z.string().trim().min(1).max(64),
@@ -336,7 +544,19 @@ export const SessionLaunchPlanSchema = z.object({
             models: z.array(DshModelEntrySchema).max(2000),
             /** The definitions of the models as the machine's route has them, by id: written as they are in place of the typed entry. */
             rawModels: z.record(z.string(), z.unknown()).optional(),
+            /** The address is the hub's entry and the key a session token: the answer comes in frames. */
+            framed: z.literal(true).optional(),
         }).strict()).max(32),
+        /** The fixed route as the wrapper takes it: each model with the hub's entry and the session's token to reach its gateway with. */
+        fixed: z.object({
+            original: z.record(z.string(), z.unknown()),
+            models: z.array(z.object({
+                sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN),
+                entry: gatewayUrl,
+                apiKey: z.string().min(1).max(4096),
+                model: DshModelEntrySchema,
+            }).strict()).max(500),
+        }).strict().optional(),
     }).strict().optional(),
 }).strict()
 
@@ -346,21 +566,8 @@ export type SessionLaunchPlan = z.infer<typeof SessionLaunchPlanSchema>
 // Pickers and the settings page. Never carry a key.
 // ---------------------------------------------------------------------------
 
-export const ModelCatalogSourceViewSchema = ModelCatalogSourceSchema.omit({ claude: true, dsh: true }).extend({
-    /** `••••` and the last four characters of each key the catalog holds. */
-    claudeKeyHint: z.string().nullable(),
-    dshKeyHint: z.string().nullable(),
-    claude: z.object({
-        authEnvName: z.enum(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']),
-        fastModel: optionalTrimmedString(256),
-        context1m: z.boolean(),
-        keyEdited: z.boolean(),
-    }).strict().optional(),
-    dsh: z.object({
-        keyEdited: z.boolean(),
-        protocol: DshProtocolSchema.optional(),
-    }).strict().optional(),
-})
+/** A gateway as the settings page shows it: the stored one, in which nothing is a secret. Which machines hold a key for it is in each machine's status (`holds`). */
+export const ModelCatalogSourceViewSchema = ModelCatalogSourceSchema
 
 export type ModelCatalogSourceView = z.infer<typeof ModelCatalogSourceViewSchema>
 
@@ -386,6 +593,11 @@ export const ModelCatalogMachineStatusSchema = z.object({
     dsh: ModelCatalogMachineAgentViewSchema,
     /** Per catalog source, as probed from this machine. Absent = never probed. */
     reachability: z.record(z.string().regex(MODEL_SOURCE_ID_PATTERN), ModelCatalogReachabilityViewSchema),
+    /** The gateways this machine holds a key for, as it was read: the one Claude Code uses, and those its dsh routes were filed under. */
+    holds: z.object({
+        claude: z.string().regex(MODEL_SOURCE_ID_PATTERN).nullable(),
+        dsh: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)),
+    }),
 })
 
 export type ModelCatalogMachineStatus = z.infer<typeof ModelCatalogMachineStatusSchema>
@@ -409,10 +621,41 @@ export const ModelCatalogStatusResponseSchema = z.object({
 
 export type ModelCatalogStatusResponse = z.infer<typeof ModelCatalogStatusResponseSchema>
 
+// ---------------------------------------------------------------------------
+// The hub's record of the calls that went through its entry: shown on the
+// settings page. Never a key, a token, or anything that was said.
+// ---------------------------------------------------------------------------
+
+export const ModelCallAuditRowSchema = z.object({
+    at: z.number().int(),
+    /** The session that asked; `null` for a call refused before its token said which session it was. */
+    sessionId: z.string().max(128).nullable(),
+    /** The machine whose session asked. */
+    caller: z.string().max(128).nullable(),
+    /** The machine that holds the gateway's key and made the call. */
+    provider: z.string().max(128).nullable(),
+    gateway: z.string().max(128),
+    model: z.string().max(256).nullable(),
+    end: z.enum(['ok', 'cancelled', 'error', 'refused']),
+    /** Why it did not end well, in a few words that name no secret. */
+    reason: z.string().max(256).nullable(),
+    bytesIn: z.number().int(),
+    bytesOut: z.number().int(),
+    ms: z.number().int(),
+}).strict()
+
+export type ModelCallAuditRow = z.infer<typeof ModelCallAuditRowSchema>
+
+export const ModelCallAuditResponseSchema = z.object({
+    /** How long the hub keeps these records. */
+    retainedDays: z.number().int(),
+    calls: z.array(ModelCallAuditRowSchema).max(500),
+}).strict()
+
+export type ModelCallAuditResponse = z.infer<typeof ModelCallAuditResponseSchema>
+
 export const UpdateModelCatalogSourceRequestSchema = z.object({
     name: optionalTrimmedString(64),
-    claudeKey: optionalTrimmedString(4096),
-    dshKey: optionalTrimmedString(4096),
     fastModel: z.preprocess(
         (value) => (typeof value === 'string' && value.trim() === '' ? null : value),
         z.string().trim().min(1).max(256).nullable().optional()
@@ -524,11 +767,29 @@ export function claudeModelString(source: ModelCatalogSource, model: ModelCatalo
     return source.claude?.context1m ? `${bare}[1m]` : model.model
 }
 
-/** `••••` and the last four characters; a key is never shown whole. */
-export function maskKey(key: string): string {
-    const trimmed = key.trim()
-    return trimmed.length <= 4 ? '••••' : `••••${trimmed.slice(-4)}`
-}
+// ---------------------------------------------------------------------------
+// Calls between runners: frames of the answer a session's proxy gets from the hub's entry.
+// The hub's server closes anything that stays silent for 30 s, and a stream that is cut must never
+// pass for a finished one — so the answer is framed rather than passed through raw. The runner ↔ hub
+// socket carries the same DATA payloads, each binary frame in front of its stream id (4 bytes).
+// ---------------------------------------------------------------------------
+export const MODEL_RELAY_FRAME = { HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5 } as const
+/** How often the hub says "still here" on a stream that has nothing to deliver yet. */
+export const MODEL_RELAY_KEEP_ALIVE_MS = 10_000
+/** How often the hub pings each runner's relay socket. */
+export const MODEL_RELAY_PING_MS = 15_000
+/** Where a runner keeps its relay socket to the hub. */
+export const MODEL_RELAY_RUNNER_PATH = '/api/runner-relay'
+/** Where a session's calls go: the hub's entry, then the gateway's id, then the gateway's own path. */
+export const MODEL_CALL_PREFIX = '/cli/model-call/'
+/** How long a call may last in all; the wait for a first byte is not limited (keep-alives cover it). */
+export const MODEL_RELAY_MAX_CALL_MS = 30 * 60_000
+/** A session token nobody has used for this long is dead. */
+export const MODEL_RELAY_TOKEN_IDLE_MS = 12 * 60 * 60_000
+/** The largest request body the entry takes. */
+export const MODEL_RELAY_MAX_BODY_BYTES = 32 * 1024 * 1024
+/** How long the hub keeps its record of calls. */
+export const MODEL_RELAY_AUDIT_DAYS = 7
 
 /** A dsh model value on the `deepseek-official` route names a model of the machine's own gateway. */
 export const DSH_OWN_ROUTE = 'deepseek-official'

@@ -1,19 +1,31 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
-import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import type { ModelLaunchPlan, SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { configuration } from '@/configuration'
 import { withCatalogDshOverlayEnv } from './dshEnv'
 import {
+    HAPI_HUB_ENTRY_ENV,
     HAPI_MODEL_LAUNCH_ENV,
+    CATALOG_FIXED_ROUTE_KEY_ENV,
     applyCatalogRouteKeysToEnv,
+    applyFixedRouteKeyToEnv,
     buildCatalogDshOverlayYaml,
     catalogDshOverlayPath,
     filterClaudeLaunchEnv,
+    fixedRouteRecordPath,
     readSessionLaunchFromEnv,
+    recordFixedRoute,
     writeCatalogDshOverlay,
 } from './sessionLaunch'
+
+const log = vi.hoisted(() => ({ warn: vi.fn(), debug: vi.fn(), info: vi.fn() }))
+
+vi.mock('@/ui/logger', () => ({
+    logger: log,
+}))
 
 describe('sessionLaunch', () => {
     const dirs: string[] = []
@@ -24,12 +36,17 @@ describe('sessionLaunch', () => {
         return dir
     }
 
+    beforeEach(() => {
+        log.warn.mockClear()
+    })
+
     afterEach(() => {
         while (dirs.length > 0) {
             rmSync(dirs.pop()!, { recursive: true, force: true })
         }
     })
 
+    /** What a hub of the previous build sends: the wrapper's own shape, keys in it. */
     const samplePlan: SessionLaunchPlan = {
         catalogRevision: 3,
         claude: {
@@ -52,28 +69,227 @@ describe('sessionLaunch', () => {
         },
     }
 
-    it('reads, validates, and deletes HAPI_MODEL_LAUNCH from the environment', () => {
+    /** A session token the hub put into a plan of this build. */
+    const TOKEN = 'sess-token-0123456789abcdef'
+
+    /** A machine whose Claude Code reads its key from `CLAUDE_CONFIG_DIR/settings.json`. */
+    function machineWithClaudeKey(key: string | null, baseUrl = 'https://gw.example.com'): string {
+        const configDir = createTempDir()
+        writeFileSync(join(configDir, 'settings.json'), JSON.stringify({
+            env: key === null ? {} : { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: key },
+        }), { mode: 0o600 })
+        return configDir
+    }
+
+    it('reads, validates, and deletes HAPI_MODEL_LAUNCH from the environment', async () => {
         const env: NodeJS.ProcessEnv = {
             [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(samplePlan),
             OTHER: 'keep',
         }
-        const plan = readSessionLaunchFromEnv(env)
+        const plan = await readSessionLaunchFromEnv(env)
         expect(plan).toEqual(samplePlan)
         expect(HAPI_MODEL_LAUNCH_ENV in env).toBe(false)
         expect(env.OTHER).toBe('keep')
+        expect(log.warn).not.toHaveBeenCalled()
     })
 
-    it('deletes invalid or unparseable HAPI_MODEL_LAUNCH and returns null', () => {
-        const badJsonEnv: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_ENV]: '{bad' }
-        expect(readSessionLaunchFromEnv(badJsonEnv)).toBeNull()
+    it('deletes invalid or unparseable HAPI_MODEL_LAUNCH, returns null, and says so without quoting it', async () => {
+        const secret = 'sk-in-a-plan-that-is-no-plan'
+        const badJsonEnv: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_ENV]: `{bad ${secret}` }
+        expect(await readSessionLaunchFromEnv(badJsonEnv)).toBeNull()
         expect(HAPI_MODEL_LAUNCH_ENV in badJsonEnv).toBe(false)
 
-        const badSchemaEnv: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({ catalogRevision: 0 }) }
-        expect(readSessionLaunchFromEnv(badSchemaEnv)).toBeNull()
+        const badSchemaEnv: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({ catalogRevision: 0, claude: { env: { ANTHROPIC_AUTH_TOKEN: secret } } }) }
+        expect(await readSessionLaunchFromEnv(badSchemaEnv)).toBeNull()
         expect(HAPI_MODEL_LAUNCH_ENV in badSchemaEnv).toBe(false)
 
         const emptyEnv: NodeJS.ProcessEnv = {}
-        expect(readSessionLaunchFromEnv(emptyEnv)).toBeNull()
+        expect(await readSessionLaunchFromEnv(emptyEnv)).toBeNull()
+
+        expect(log.warn).toHaveBeenCalledTimes(2)
+        for (const call of log.warn.mock.calls) {
+            expect(String(call[0])).toMatch(/^\[model-launch\] Starting without the hub's launch plan: /)
+            expect(String(call[0])).not.toContain(secret)
+        }
+        expect(String(log.warn.mock.calls[0]![0])).toMatch(/could not be read$/)
+        expect(String(log.warn.mock.calls[1]![0])).toMatch(/Invalid session launch plan$/)
+    })
+
+    it('resolves the hub\'s plan for a Claude gateway this machine holds the key for: the key comes from Claude Code\'s own settings here', async () => {
+        const configDir = machineWithClaudeKey('sk-read-on-this-machine', 'https://gw.example.com/')
+        const env: NodeJS.ProcessEnv = {
+            CLAUDE_CONFIG_DIR: configDir,
+            [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com',
+            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
+                catalogRevision: 5,
+                claude: {
+                    sourceId: 'src_aaaaaaaa',
+                    baseUrl: 'https://gw.example.com',
+                    env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]', CLAUDE_CODE_USE_BEDROCK: '' },
+                    keyHere: true,
+                },
+            } satisfies ModelLaunchPlan),
+        }
+
+        const plan = await readSessionLaunchFromEnv(env)
+        expect(plan).toEqual({
+            catalogRevision: 5,
+            claude: {
+                sourceId: 'src_aaaaaaaa',
+                // The gateway's own address, the key where this machine's Claude Code reads it; nothing is framed.
+                env: {
+                    ANTHROPIC_API_KEY: '',
+                    ANTHROPIC_MODEL: 'glm-5.4[1m]',
+                    CLAUDE_CODE_USE_BEDROCK: '',
+                    ANTHROPIC_BASE_URL: 'https://gw.example.com',
+                    ANTHROPIC_AUTH_TOKEN: 'sk-read-on-this-machine',
+                },
+            },
+        })
+        expect(HAPI_MODEL_LAUNCH_ENV in env).toBe(false)
+        // The entry is not a secret: children may read it.
+        expect(env[HAPI_HUB_ENTRY_ENV]).toBe('https://hub.example.com')
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('resolves the hub\'s plan for a gateway whose key is elsewhere: the hub\'s entry from HAPI_HUB_ENTRY, the session token as the key, framed', async () => {
+        const env: NodeJS.ProcessEnv = {
+            [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com/',
+            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
+                catalogRevision: 5,
+                claude: {
+                    sourceId: 'src_aaaaaaaa',
+                    baseUrl: 'https://gw.example.com',
+                    env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]' },
+                    keyHere: false,
+                },
+                relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
+            } satisfies ModelLaunchPlan),
+        }
+
+        const plan = await readSessionLaunchFromEnv(env)
+        expect(plan).toEqual({
+            catalogRevision: 5,
+            claude: {
+                sourceId: 'src_aaaaaaaa',
+                framed: true,
+                env: {
+                    ANTHROPIC_API_KEY: '',
+                    ANTHROPIC_MODEL: 'glm-5.4[1m]',
+                    ANTHROPIC_BASE_URL: 'https://hub.example.com/cli/model-call/claude/src_aaaaaaaa',
+                    ANTHROPIC_AUTH_TOKEN: TOKEN,
+                },
+            },
+        })
+        // Nothing of the machine was read for a key: there is none to find (no settings dir is named, which would otherwise be refused under vitest).
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('without HAPI_HUB_ENTRY the entry is the hub the CLI is configured with', async () => {
+        const env: NodeJS.ProcessEnv = {
+            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
+                catalogRevision: 5,
+                claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', env: { ANTHROPIC_MODEL: 'm' }, keyHere: false },
+                relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
+            } satisfies ModelLaunchPlan),
+        }
+        const plan = await readSessionLaunchFromEnv(env)
+        expect(plan?.claude?.env.ANTHROPIC_BASE_URL).toBe(`${configuration.apiUrl.replace(/\/+$/, '')}/cli/model-call/claude/src_aaaaaaaa`)
+        expect(plan?.claude?.framed).toBe(true)
+    })
+
+    it('resolves the hub\'s dsh routes: the hub\'s entry for dsh, the session token as each key, framed; the own route as it was', async () => {
+        const env: NodeJS.ProcessEnv = {
+            [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com',
+            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
+                catalogRevision: 7,
+                dsh: {
+                    own: { config: { baseURL: 'https://home.example.com', maxTokens: 256000 }, models: [{ id: 'own-1' }] },
+                    routes: [{
+                        route: 'hapi-bbbbbbbb',
+                        displayName: 'Other Gateway',
+                        sourceId: 'src_bbbbbbbb',
+                        baseUrl: 'https://other.example.com/v1',
+                        apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                        api: 'openai-responses',
+                        models: [{ id: 'm1' }],
+                        keyHere: false,
+                    }],
+                },
+                relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
+            } satisfies ModelLaunchPlan),
+        }
+
+        const plan = await readSessionLaunchFromEnv(env)
+        expect(plan).toEqual({
+            catalogRevision: 7,
+            dsh: {
+                own: { config: { baseURL: 'https://home.example.com', maxTokens: 256000 }, models: [{ id: 'own-1' }] },
+                routes: [{
+                    route: 'hapi-bbbbbbbb',
+                    displayName: 'Other Gateway',
+                    baseUrl: 'https://hub.example.com/cli/model-call/dsh/src_bbbbbbbb',
+                    apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                    apiKey: TOKEN,
+                    api: 'openai-responses',
+                    models: [{ id: 'm1' }],
+                    framed: true,
+                }],
+            },
+        })
+
+        // What is written for dsh names the entry and the variable, never the token.
+        const yaml = buildCatalogDshOverlayYaml(plan!.dsh!.routes, plan!.dsh!.own)
+        expect(yaml).toContain('baseURL: https://hub.example.com/cli/model-call/dsh/src_bbbbbbbb')
+        expect(yaml).toContain('apiKeyEnv: HAPI_DSH_KEY_bbbbbbbb')
+        expect(yaml).not.toContain(TOKEN)
+        const childEnv: NodeJS.ProcessEnv = {}
+        applyCatalogRouteKeysToEnv(plan!.dsh!.routes, childEnv)
+        expect(childEnv).toEqual({ HAPI_DSH_KEY_bbbbbbbb: TOKEN })
+    })
+
+    it('a plan this machine cannot start as asked means no plan: a warning says why, naming no key or token', async () => {
+        // What Claude Code's settings on this machine hold, the plan, and what the warning says.
+        const cases: Array<[string, string | null, ModelLaunchPlan, RegExp]> = [
+            // Claude Code's gateway is said to be on this machine, but this machine holds no key.
+            ['no key on this machine', null, {
+                catalogRevision: 5,
+                claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', env: { ANTHROPIC_MODEL: 'm' }, keyHere: true },
+            }, /holds no key for the gateway Claude Code is to use/],
+            // The key on this machine is for another gateway.
+            ['a key for another gateway', 'sk-read-on-this-machine', {
+                catalogRevision: 5,
+                claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://elsewhere.example.com', env: { ANTHROPIC_MODEL: 'm' }, keyHere: true },
+            }, /holds no key for the gateway Claude Code is to use/],
+            // A gateway neither here nor covered by the relay.
+            ['no way to the gateway', 'sk-read-on-this-machine', {
+                catalogRevision: 5,
+                claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', env: { ANTHROPIC_MODEL: 'm' }, keyHere: false },
+            }, /named no way to the gateway Claude Code is to use/],
+            // A dsh route to a gateway this machine holds the key for.
+            ['an own dsh gateway as a catalog route', 'sk-read-on-this-machine', {
+                catalogRevision: 7,
+                dsh: { routes: [{ route: 'hapi-bbbbbbbb', displayName: 'Other Gateway', sourceId: 'src_bbbbbbbb', baseUrl: 'https://gw.example.com', apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb', models: [{ id: 'm1' }], keyHere: true }] },
+                relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
+            }, /"Other Gateway" is one of this machine's own dsh gateways/],
+        ]
+
+        for (const [what, machineKey, hubPlan, why] of cases) {
+            log.warn.mockClear()
+            const env: NodeJS.ProcessEnv = {
+                CLAUDE_CONFIG_DIR: machineWithClaudeKey(machineKey),
+                [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com',
+                [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(hubPlan),
+            }
+            expect(await readSessionLaunchFromEnv(env), what).toBeNull()
+            expect(HAPI_MODEL_LAUNCH_ENV in env, what).toBe(false)
+            expect(log.warn, what).toHaveBeenCalledOnce()
+            const warning = String(log.warn.mock.calls[0]![0])
+            expect(warning, what).toMatch(/^\[model-launch\] Starting without the hub's launch plan: /)
+            expect(warning, what).toMatch(why)
+            expect(warning, what).not.toContain(TOKEN)
+            expect(warning, what).not.toContain('sk-read-on-this-machine')
+        }
     })
 
     it('filters Claude launch env to whitelisted keys only', () => {
@@ -185,6 +401,13 @@ describe('catalog DSH overlay: the machine\'s own route', () => {
         models: [{ id: 'old-only', name: 'Old', contextWindow: 1000000 }, { id: 'newly-ticked' }],
     }
 
+    const dirs: string[] = []
+    afterEach(() => {
+        while (dirs.length > 0) {
+            rmSync(dirs.pop()!, { recursive: true, force: true })
+        }
+    })
+
     it('repeats the own configuration whole with the catalog\'s models in place of the list, before the extra routes', () => {
         const entries = parseYaml(buildCatalogDshOverlayYaml([route], own)) as Array<{ id: string; config: Record<string, unknown> }>
         expect(entries.map((entry) => entry.id)).toEqual(['llm-deepseek', 'llm-pi-ai'])
@@ -203,23 +426,148 @@ describe('catalog DSH overlay: the machine\'s own route', () => {
         expect(entries.map((entry) => entry.id)).toEqual(['llm-pi-ai'])
     })
 
+    it('a route table that carries a credential is refused before anything is written, and the refusal names the place, never the value', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-session-launch-refused-'))
+        dirs.push(dir)
+        const path = join(dir, 'catalog-dsh-overlay.yml')
+        const secret = 'sk-written-into-the-plan'
+        const defined = { id: 'b-m1', name: 'B M1', maxTokens: 128000 }
+        await expect(writeCatalogDshOverlay([{ ...route, provider: { apiKey: secret } }], { overlayPath: path })).rejects.toThrow(/^A dsh route of the launch plan carries a credential \(provider\.apiKey\); the plan is not used$/)
+        await expect(writeCatalogDshOverlay([{ ...route, rawModels: { 'b-m1': { ...defined, headers: { Authorization: `Bearer ${secret}` } } } }], { overlayPath: path })).rejects.toThrow(/credential \(models\.headers\.Authorization\)/)
+        await expect(writeCatalogDshOverlay([{ ...route, provider: { apiKey: secret } }], { overlayPath: path, own })).rejects.toThrow(/credential \(provider\.apiKey\)/)
+        expect(existsSync(path)).toBe(false)
+    })
+
     it('writes it (no key on disk) and rewrites when the hub adds a model', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'hapi-session-launch-own-'))
-        try {
-            const path = join(dir, 'catalog-dsh-overlay.yml')
-            const first = await writeCatalogDshOverlay([route], { overlayPath: path, own })
-            expect(first.changed).toBe(true)
-            expect(statSync(path).mode & 0o777).toBe(0o600)
-            expect(readFileSync(path, 'utf8')).not.toContain('sk-route-key-never-on-disk')
-            expect(readFileSync(path, 'utf8')).toContain('newly-ticked')
+        dirs.push(dir)
+        const path = join(dir, 'catalog-dsh-overlay.yml')
+        const first = await writeCatalogDshOverlay([route], { overlayPath: path, own })
+        expect(first.changed).toBe(true)
+        expect(statSync(path).mode & 0o777).toBe(0o600)
+        expect(readFileSync(path, 'utf8')).not.toContain('sk-route-key-never-on-disk')
+        expect(readFileSync(path, 'utf8')).toContain('newly-ticked')
 
-            const again = await writeCatalogDshOverlay([route], { overlayPath: path, own })
-            expect(again.changed).toBe(false)
-            const grown = await writeCatalogDshOverlay([route], { overlayPath: path, own: { ...own, models: [...own.models, { id: 'later' }] } })
-            expect(grown.changed).toBe(true)
-            expect(readFileSync(path, 'utf8')).toContain('id: later')
-        } finally {
-            rmSync(dir, { recursive: true, force: true })
+        const again = await writeCatalogDshOverlay([route], { overlayPath: path, own })
+        expect(again.changed).toBe(false)
+        const grown = await writeCatalogDshOverlay([route], { overlayPath: path, own: { ...own, models: [...own.models, { id: 'later' }] } })
+        expect(grown.changed).toBe(true)
+        expect(readFileSync(path, 'utf8')).toContain('id: later')
+    })
+})
+
+describe('catalog DSH overlay: the fixed route of a machine whose own routes another tool wrote', () => {
+    const TOKEN = 'sess-token-0123456789abcdef'
+    const PROXY = 'http://127.0.0.1:43123/fixed'
+    /** The machine's own fixed route as its runner told the hub: nothing secret in it. */
+    const original = { maxTokens: 128000, thinking: 'enabled', models: [{ id: 'deepseek-v4-flash' }], model: 'deepseek-v4-flash' }
+    const models = [
+        { sourceId: 'src_aaaaaaaa', entry: 'https://hub.example.com/cli/model-call/dsh/src_aaaaaaaa', apiKey: TOKEN, model: { id: 'glm-5.4', name: 'GLM 5.4', contextWindow: 200000 } },
+        { sourceId: 'src_cccccccc', entry: 'https://hub.example.com/cli/model-call/dsh/src_cccccccc', apiKey: TOKEN, model: { id: 'claude-x' } },
+    ]
+    const fixed = { original, models }
+
+    const dirs: string[] = []
+    afterEach(() => {
+        while (dirs.length > 0) {
+            rmSync(dirs.pop()!, { recursive: true, force: true })
         }
+    })
+
+    it('holds the pointed route, and no `llm-pi-ai` row: that row is the machine\'s own, and a patch replaces a row whole', () => {
+        const raw = buildCatalogDshOverlayYaml([], undefined, { original, baseURL: PROXY, models: models.map((entry) => entry.model) })
+        const entries = parseYaml(raw) as Array<{ id: string; config: Record<string, unknown> }>
+        expect(entries.map((entry) => entry.id)).toEqual(['llm-deepseek'])
+        expect(entries[0]?.config).toEqual({
+            // What the machine's own route said besides the fields pointing it elsewhere replaces.
+            maxTokens: 128000,
+            thinking: 'enabled',
+            baseURL: PROXY,
+            apiKeyEnv: 'HAPI_DSH_KEY_FIXED',
+            models: [{ id: 'glm-5.4', name: 'GLM 5.4', contextWindow: 200000 }, { id: 'claude-x' }],
+        })
+        // The token and the hub's address are in the proxy's memory only.
+        expect(raw).not.toContain(TOKEN)
+        expect(raw).not.toContain('hub.example.com')
+        expect(raw).not.toContain('deepseek-v4-flash')
+    })
+
+    it('still writes the `llm-pi-ai` row for a machine whose dsh the hub fills, and none at all for one with a fixed route', () => {
+        const ids = (yaml: string) => (parseYaml(yaml) as Array<{ id: string }>).map((entry) => entry.id)
+        // A machine with no dsh setup of its own, with no route to give it yet: an empty row.
+        expect(ids(buildCatalogDshOverlayYaml([]))).toEqual(['llm-pi-ai'])
+        // A machine whose own fixed route is repeated: its `llm-pi-ai` row is empty to begin with, so none is written.
+        expect(ids(buildCatalogDshOverlayYaml([], { config: {}, models: [] }))).toEqual(['llm-deepseek'])
+        expect(ids(buildCatalogDshOverlayYaml([{ route: 'hapi-bbbbbbbb', displayName: 'B', baseUrl: 'https://b.example.com', apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb', apiKey: TOKEN, models: [] }]))).toEqual(['llm-pi-ai'])
+        // With nowhere to point it at, the fixed route is left out — and the machine's own row is still not written.
+        expect(ids(buildCatalogDshOverlayYaml([], undefined, { original, models: [] }))).toEqual([])
+    })
+
+    it('writes the pointed route without the token; a machine route that carries a credential is refused before anything is written', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-session-launch-fixed-'))
+        dirs.push(dir)
+        const path = join(dir, 'catalog-dsh-overlay.yml')
+        await expect(writeCatalogDshOverlay([], { overlayPath: path, fixed: { ...fixed, original: { ...original, apiKey: 'sk-written-into-it' } }, fixedRouteBaseUrl: PROXY })).rejects.toThrow(/^A dsh route of the launch plan carries a credential \(fixedRoute\.apiKey\); the plan is not used$/)
+        expect(existsSync(path)).toBe(false)
+
+        const written = await writeCatalogDshOverlay([], { overlayPath: path, fixed, fixedRouteBaseUrl: PROXY })
+        expect(written).toEqual({ path, changed: true })
+        expect(statSync(path).mode & 0o777).toBe(0o600)
+        const text = readFileSync(path, 'utf8')
+        expect(text).toContain(`baseURL: ${PROXY}`)
+        expect(text).toContain('id: glm-5.4')
+        expect(text).not.toContain(TOKEN)
+        expect(text).not.toContain('hub.example.com')
+
+        // The same again: not rewritten. The hub adds a model under the route: rewritten.
+        expect(await writeCatalogDshOverlay([], { overlayPath: path, fixed, fixedRouteBaseUrl: PROXY })).toEqual({ path, changed: false })
+        const grown = await writeCatalogDshOverlay([], { overlayPath: path, fixed: { ...fixed, models: [...models, { ...models[1]!, model: { id: 'later' } }] }, fixedRouteBaseUrl: PROXY })
+        expect(grown.changed).toBe(true)
+        expect(readFileSync(path, 'utf8')).toContain('id: later')
+        // A proxy address that moved (another session): rewritten.
+        expect((await writeCatalogDshOverlay([], { overlayPath: path, fixed, fixedRouteBaseUrl: 'http://127.0.0.1:43124/fixed' })).changed).toBe(true)
+    })
+
+    it('records the machine\'s own fixed route and the way back before anything is pointed: for the machine\'s owner only, and only when it changes', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-session-launch-record-'))
+        dirs.push(dir)
+        const path = join(dir, 'agent-model-config', 'fixed-route-record.json')
+        expect(fixedRouteRecordPath(join(dir, 'agent-model-config'))).toBe(path)
+        const under = [{ sourceId: 'src_aaaaaaaa', modelId: 'glm-5.4' }]
+
+        const first = await recordFixedRoute({ sessionId: 'session-1', original, models: under }, { recordPath: path })
+        expect(first).toEqual({ path, changed: true })
+        expect(statSync(path).mode & 0o777).toBe(0o600)
+        const record = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+        expect(record).toEqual({
+            version: 1,
+            sessionId: 'session-1',
+            original,
+            pointedAt: { apiKeyEnv: CATALOG_FIXED_ROUTE_KEY_ENV, models: under },
+            rollback: [expect.any(String), expect.any(String), expect.any(String)],
+        })
+        // What it says about the way back: nothing of the machine's own was changed, a dsh outside hapi runs on the machine's own route, and how to look.
+        const rollback = record.rollback as string[]
+        expect(rollback[0]).toMatch(/does not write the machine's own dsh files/)
+        expect(rollback[1]).toMatch(/switched off/)
+        expect(rollback[2]).toMatch(/--dump-config/)
+        // No token, no proxy address, no key.
+        const text = readFileSync(path, 'utf8')
+        expect(text).not.toContain(TOKEN)
+        expect(text).not.toContain('127.0.0.1')
+
+        // Another session of the same shape: not rewritten.
+        expect(await recordFixedRoute({ sessionId: 'session-2', original, models: under }, { recordPath: path })).toEqual({ path, changed: false })
+        expect((JSON.parse(readFileSync(path, 'utf8')) as { sessionId: string }).sessionId).toBe('session-1')
+        // The hub changes what is under the route: rewritten.
+        expect(await recordFixedRoute({ sessionId: 'session-3', original, models: [...under, { sourceId: 'src_cccccccc', modelId: 'claude-x' }] }, { recordPath: path })).toEqual({ path, changed: true })
+        expect((JSON.parse(readFileSync(path, 'utf8')) as { sessionId: string }).sessionId).toBe('session-3')
+    })
+
+    it('the pointed route reads its key from its own variable, which holds the session proxy\'s token', () => {
+        const env: NodeJS.ProcessEnv = {}
+        applyFixedRouteKeyToEnv('hapi-proxy-0123456789abcdef', env)
+        expect(env).toEqual({ HAPI_DSH_KEY_FIXED: 'hapi-proxy-0123456789abcdef' })
+        expect(CATALOG_FIXED_ROUTE_KEY_ENV).toBe('HAPI_DSH_KEY_FIXED')
     })
 })

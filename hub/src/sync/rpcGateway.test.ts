@@ -400,9 +400,10 @@ describe('RpcGateway machine RPC namespace', () => {
 })
 
 describe('RpcGateway with the model catalog', () => {
+    // What the catalog says a session starts with: a gateway named, whether this machine holds its key, the models — never a key.
     const launch = {
         catalogRevision: 2,
-        claude: { sourceId: 'src_aaaaaaaa', env: { ANTHROPIC_BASE_URL: 'https://gw.example.com', ANTHROPIC_AUTH_TOKEN: 'fake-key-0001', ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
+        claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', env: { ANTHROPIC_MODEL: 'glm-5.4[1m]' }, keyHere: true },
     }
 
     it('starts a Claude Code or dsh session with what the catalog says, and with the model string the catalog names', async () => {
@@ -446,8 +447,14 @@ describe('RpcGateway with the model catalog', () => {
         expect(JSON.parse(calls[calls.length - 1]!.params)).toEqual({ effort: 'low', respawn: true })
     })
 
-    it('reads a machine strictly, giving it a minute', async () => {
-        const answer = {
+    it('reads a machine strictly, giving it a minute: the keyless answer of a runner of this build, else the answer of an earlier one', async () => {
+        // A runner of this build says whether it read a key, never what it is.
+        const current = {
+            claude: { status: 'managed', baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
+            dsh: { status: 'unconfigured', baseUrl: null, hasKey: false, defaultModelId: null, models: [] },
+        }
+        // A runner of the previous build still sends the values; the gateway passes the answer on as it is, and the catalog keeps only whether there is a key.
+        const earlier = {
             claude: { status: 'managed', baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'fake-key-0001', seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
             dsh: { status: 'unconfigured', baseUrl: null, apiKey: null, defaultModelId: null, models: [] },
         }
@@ -465,21 +472,36 @@ describe('RpcGateway with the model catalog', () => {
             return { gateway, timeouts, calls }
         }
 
-        const good = make(() => answer)
-        expect(JSON.parse(JSON.stringify(await good.gateway.collectModelSetup('machine-1')))).toEqual(answer)
+        const good = make(() => current)
+        expect(JSON.parse(JSON.stringify(await good.gateway.collectModelSetup('machine-1')))).toEqual(current)
         expect(good.calls[0]).toEqual({ method: 'machine-1:collect-model-setup', params: '{}' })
         expect(good.timeouts[0]).toBe(60_000)
+        // Asked for the keyless shape, the request goes out as it was given.
+        const shaped = make(() => current)
+        await shaped.gateway.collectModelSetup('machine-1', { shape: 2 })
+        expect(JSON.parse(shaped.calls[0]!.params)).toEqual({ shape: 2 })
+        expect(shaped.timeouts[0]).toBe(60_000)
 
-        // An answer that carries more than the contract says is refused, not passed on.
-        const extra = make(() => ({ ...answer, extra: true }))
+        // An answer of an earlier build is read as it is.
+        const old = make(() => earlier)
+        expect(JSON.parse(JSON.stringify(await old.gateway.collectModelSetup('machine-1')))).toEqual(earlier)
+
+        // An answer that carries more than the contract says is refused, not passed on, whichever shape it claims.
+        const extra = make(() => ({ ...current, extra: true }))
         await expect(extra.gateway.collectModelSetup('machine-1')).rejects.toThrow()
-        const stray = make(() => ({ ...answer, claude: { ...answer.claude, token: 'x' } }))
+        const stray = make(() => ({ ...current, claude: { ...current.claude, token: 'x' } }))
         await expect(stray.gateway.collectModelSetup('machine-1')).rejects.toThrow()
+        const mixed = make(() => ({ ...current, claude: { ...current.claude, apiKey: 'x' } }))
+        await expect(mixed.gateway.collectModelSetup('machine-1')).rejects.toThrow()
+        const both = make(() => ({ ...earlier, claude: { ...earlier.claude, hasKey: true } }))
+        await expect(both.gateway.collectModelSetup('machine-1')).rejects.toThrow()
 
-        const request = { sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', claudeKey: 'fake-key-0001' }] }
+        // A probe names the gateways and how to ask them; the key stays on the machine that tries them.
+        const request = { sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', protocol: 'openai-responses' as const, probeModel: 'gpt-x' }] }
         const probes = make(() => ({ results: [{ id: 'src_aaaaaaaa', claude: { state: 'reachable', reasonCode: 'ok' }, dsh: { state: 'skipped', reasonCode: 'no-key' } }] }))
         expect((await probes.gateway.probeModelSources('machine-1', request)).results[0]?.claude.state).toBe('reachable')
         expect(JSON.parse(probes.calls[0]!.params)).toEqual(request)
+        expect(JSON.stringify(request)).not.toContain('Key')
         expect(probes.timeouts[0]).toBe(60_000)
     })
 })

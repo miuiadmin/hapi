@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import { logger } from '@/ui/logger'
 import type { CatalogDshRoute } from './sessionLaunch'
+import { deframingFetch } from './relayFrames'
 
 export type ClaudeProxyUpstream = {
     baseUrl: string
@@ -38,7 +39,18 @@ const HOP_BY_HOP_REQUEST_HEADERS: ReadonlySet<string> = new Set([
     'content-length',
     'authorization',
     'x-api-key',
+    'x-goog-api-key',
 ])
+
+/**
+ * Where a client carried the session token. Each wire protocol dsh speaks
+ * puts a route's key in its own place (`Authorization: Bearer` for the OpenAI
+ * protocols, `x-api-key` for anthropic-messages, `x-goog-api-key` for
+ * google-generative-ai), and the gateway's real key goes back into the place
+ * the request used.
+ */
+export type IncomingAuthStyle = 'bearer' | 'x-api-key' | 'x-goog-api-key'
+
 
 // `fetch()` transparently decompresses gzip/br/zstd response bodies, so
 // forwarding the upstream `content-encoding` / `content-length` would make the
@@ -87,13 +99,21 @@ function isSelfUpstream(baseUrl: string, proxyPort: number): boolean {
     }
 }
 
-function writeJsonError(res: ServerResponse, status: number, type: string, message: string): void {
+/** Where the agent is told its fixed dsh route lives once the hub points it at this proxy; a model id decides where each request goes on. */
+const FIXED_ROUTE_PATH = '/fixed'
+
+/** On the one answer that is the proxy's own and not the gateway's (the gateway could not be reached), so that a caller can tell the two apart. */
+export const PROXY_OWN_FAILURE_HEADER = 'x-hapi-session-proxy'
+export const PROXY_OWN_FAILURE = 'upstream-failed'
+
+function writeJsonError(res: ServerResponse, status: number, type: string, message: string, extraHeaders: Record<string, string> = {}): void {
     if (res.headersSent || res.writableEnded) return
     const body = Buffer.from(JSON.stringify({ type: 'error', error: { type, message } }), 'utf8')
     res.writeHead(status, {
         'content-type': 'application/json; charset=utf-8',
         'content-length': String(body.length),
         'cache-control': 'no-store',
+        ...extraHeaders,
     })
     res.end(body)
 }
@@ -116,21 +136,34 @@ async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<
     return chunks.length > 0 ? Buffer.concat(chunks, total) : Buffer.alloc(0)
 }
 
-function extractIncomingAuth(req: IncomingMessage): { style: 'bearer' | 'x-api-key'; token: string } | null {
-    const authHeader = req.headers.authorization
+/** A request's headers as either server hands them over. */
+type IncomingHeaders = Record<string, string | string[] | undefined>
+
+function extractIncomingAuth(headers: IncomingHeaders): { style: IncomingAuthStyle; token: string } | null {
+    const authHeader = headers.authorization
     if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
         return { style: 'bearer', token: authHeader.slice(7).trim() }
     }
-    const apiKeyHeader = req.headers['x-api-key']
+    const apiKeyHeader = headers['x-api-key']
     if (typeof apiKeyHeader === 'string' && apiKeyHeader.trim().length > 0) {
         return { style: 'x-api-key', token: apiKeyHeader.trim() }
+    }
+    const googKeyHeader = headers['x-goog-api-key']
+    if (typeof googKeyHeader === 'string' && googKeyHeader.trim().length > 0) {
+        return { style: 'x-goog-api-key', token: googKeyHeader.trim() }
     }
     return null
 }
 
-function copyRequestHeaders(req: IncomingMessage): Record<string, string> {
+/** The header a gateway is asked with, and what it holds: the same place the request carried the token in. */
+export function upstreamAuth(style: IncomingAuthStyle, apiKey: string): { authHeaderName: 'Authorization' | 'x-api-key' | 'x-goog-api-key'; authHeaderValue: string } {
+    const authHeaderName = style === 'bearer' ? 'Authorization' : style
+    return { authHeaderName, authHeaderValue: authHeaderName === 'Authorization' ? `Bearer ${apiKey}` : apiKey }
+}
+
+function copyRequestHeaders(headers: IncomingHeaders): Record<string, string> {
     const out: Record<string, string> = {}
-    for (const [rawKey, rawValue] of Object.entries(req.headers)) {
+    for (const [rawKey, rawValue] of Object.entries(headers)) {
         const key = rawKey.toLowerCase()
         if (HOP_BY_HOP_REQUEST_HEADERS.has(key)) continue
         if (rawValue === undefined) continue
@@ -205,6 +238,8 @@ export class SessionModelProxy {
     private readonly activeAborts = new Set<AbortController>()
     private claudeUpstream: ClaudeProxyUpstream | null
     private dshUpstreams = new Map<string, DshProxyUpstream>()
+    /** The fixed route as pointed at this proxy: model id → where the request goes on (the hub's entry of that model's gateway, with the session's token). */
+    private fixedModels: Map<string, { baseUrl: string; apiKey: string }> | null = null
     private closed = false
 
     private constructor(
@@ -216,7 +251,8 @@ export class SessionModelProxy {
         this.server = server
         this.port = port
         this.token = token
-        this.fetchImpl = options.fetch ?? globalThis.fetch
+        // Understands the hub's framed answer too; any other response passes as it is.
+        this.fetchImpl = deframingFetch(options.fetch ?? globalThis.fetch)
         this.maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
         this.claudeUpstream = options.claude ? { ...options.claude } : null
         if (options.dshRoutes) {
@@ -259,12 +295,40 @@ export class SessionModelProxy {
         return instance
     }
 
+    /**
+     * Stop every request this proxy has in flight to a gateway: the session's
+     * turn was cancelled. Says how many were stopped.
+     */
+    abortInFlight(): number {
+        let stopped = 0
+        for (const controller of this.activeAborts) {
+            controller.abort()
+            stopped += 1
+        }
+        this.activeAborts.clear()
+        return stopped
+    }
+
     get claudeBaseUrl(): string {
         return `http://127.0.0.1:${this.port}/claude`
     }
 
     dshRouteBaseUrl(route: string): string {
         return `http://127.0.0.1:${this.port}/dsh/${encodeURIComponent(route)}`
+    }
+
+    /** Where the agent is told its fixed route lives: one door for every model the route lists. */
+    get fixedRouteBaseUrl(): string {
+        return `http://127.0.0.1:${this.port}${FIXED_ROUTE_PATH}`
+    }
+
+    /**
+     * Point the fixed route at this proxy: a request on that door goes on to
+     * the gateway of the model it names (each with its own address and token,
+     * as for a route of the catalog). `null` puts the door out of use.
+     */
+    setFixedRoute(models: ReadonlyMap<string, { baseUrl: string; apiKey: string }> | null): void {
+        this.fixedModels = models ? new Map(models) : null
     }
 
     /** Hot-swap the Claude upstream gateway & key in memory (no file rewrite required for the key itself). */
@@ -327,9 +391,9 @@ export class SessionModelProxy {
         })
     }
 
-    private resolveUpstream(pathname: string, incomingAuthStyle: 'bearer' | 'x-api-key'): {
+    private resolveUpstream(pathname: string, incomingAuthStyle: IncomingAuthStyle): {
         upstreamUrl: string
-        authHeaderName: 'Authorization' | 'x-api-key'
+        authHeaderName: 'Authorization' | 'x-api-key' | 'x-goog-api-key'
         authHeaderValue: string
     } | { errorStatus: number; errorType: string; errorMessage: string } {
         if (pathname === '/claude' || pathname.startsWith('/claude/')) {
@@ -368,16 +432,39 @@ export class SessionModelProxy {
             if (isSelfUpstream(upstream.baseUrl, this.port)) {
                 return { errorStatus: 502, errorType: 'api_error', errorMessage: 'Refusing to forward session proxy back to itself' }
             }
-            const authHeaderName = incomingAuthStyle === 'bearer' ? 'Authorization' : 'x-api-key'
-            const authHeaderValue = authHeaderName === 'Authorization' ? `Bearer ${upstream.apiKey}` : upstream.apiKey
             return {
                 upstreamUrl: `${normalizeRoot(upstream.baseUrl)}${rest}`,
-                authHeaderName,
-                authHeaderValue,
+                ...upstreamAuth(incomingAuthStyle, upstream.apiKey),
             }
         }
 
         return { errorStatus: 404, errorType: 'not_found_error', errorMessage: 'Unknown session proxy path' }
+    }
+
+    /**
+     * Where a request on the fixed route goes: to the hub's entry of the
+     * gateway its model is on, with the session's token where the request
+     * carried this proxy's token.
+     */
+    private fixedRouteUpstream(rest: string, style: IncomingAuthStyle, body: Buffer | null): ReturnType<SessionModelProxy['resolveUpstream']> {
+        let model: string | null = null
+        if (body && body.length > 0) {
+            try {
+                const parsed = JSON.parse(body.toString('utf8')) as { model?: unknown }
+                if (typeof parsed.model === 'string') model = parsed.model
+            } catch {
+                // A body that is not JSON names no model.
+            }
+        }
+        const target = model ? this.fixedModels?.get(model) : undefined
+        if (!target) {
+            // The model's name is the agent's own input and no secret; it is cut, never echoed whole.
+            return model
+                ? { errorStatus: 404, errorType: 'not_found_error', errorMessage: `The fixed route of this session does not list the model "${model.slice(0, 100)}"` }
+                : { errorStatus: 404, errorType: 'not_found_error', errorMessage: 'The fixed route of this session is not in use' }
+        }
+        const auth = upstreamAuth(style, target.apiKey)
+        return { upstreamUrl: `${target.baseUrl}${rest}`, authHeaderName: auth.authHeaderName, authHeaderValue: auth.authHeaderValue }
     }
 
     private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -387,7 +474,7 @@ export class SessionModelProxy {
             return
         }
 
-        const incomingAuth = extractIncomingAuth(req)
+        const incomingAuth = extractIncomingAuth(req.headers)
         if (!incomingAuth || !safeTokenEquals(incomingAuth.token, this.token)) {
             writeJsonError(res, 401, 'authentication_error', 'Invalid session proxy token')
             return
@@ -398,12 +485,6 @@ export class SessionModelProxy {
         const pathname = queryIdx === -1 ? rawUrl : rawUrl.slice(0, queryIdx)
         const search = queryIdx === -1 ? '' : rawUrl.slice(queryIdx)
 
-        const resolved = this.resolveUpstream(pathname, incomingAuth.style)
-        if ('errorStatus' in resolved) {
-            writeJsonError(res, resolved.errorStatus, resolved.errorType, resolved.errorMessage)
-            return
-        }
-
         let body: Buffer | null
         try {
             body = await readRequestBody(req, this.maxRequestBodyBytes)
@@ -413,17 +494,38 @@ export class SessionModelProxy {
             return
         }
 
-        const headers = copyRequestHeaders(req)
+        // The fixed route is one door for several gateways: which one is said by the model in the body just read.
+        const onFixedRoute = pathname === FIXED_ROUTE_PATH || pathname.startsWith(`${FIXED_ROUTE_PATH}/`)
+        const resolved = onFixedRoute
+            ? this.fixedRouteUpstream(pathname.slice(FIXED_ROUTE_PATH.length), incomingAuth.style, body)
+            : this.resolveUpstream(pathname, incomingAuth.style)
+        if ('errorStatus' in resolved) {
+            writeJsonError(res, resolved.errorStatus, resolved.errorType, resolved.errorMessage)
+            return
+        }
+
+        const headers = copyRequestHeaders(req.headers)
         headers[resolved.authHeaderName] = resolved.authHeaderValue
 
         const abortController = new AbortController()
         this.activeAborts.add(abortController)
-        const onClientClose = () => {
+        const onClientGone = () => {
             if (!res.writableEnded) {
                 abortController.abort()
             }
         }
-        res.on('close', onClientClose)
+        // Node reports a client that gave up as "close" on the response. Bun's node:http does not once
+        // the request's body has been read: nothing fires and writes keep succeeding (measured
+        // 2026-12-05), so these tell of a client that gave up only under Node. Under Bun the wrapper
+        // says so itself when the turn is cancelled (`abortInFlight`).
+        res.on('close', onClientGone)
+        req.on('aborted', onClientGone)
+        req.socket.on('close', onClientGone)
+        // A connection an agent keeps using must not collect one listener per call.
+        const forgetClient = () => {
+            req.off('aborted', onClientGone)
+            req.socket.off('close', onClientGone)
+        }
 
         try {
             const targetUrl = `${resolved.upstreamUrl}${search}`
@@ -494,12 +596,13 @@ export class SessionModelProxy {
             const code = (error as { code?: unknown } | null)?.code
             logger.debug(`[session-proxy] Upstream request failed (${pathname}${typeof code === 'string' ? ` ${code}` : ''})`)
             if (!res.headersSent) {
-                writeJsonError(res, 502, 'api_error', 'Upstream model gateway request failed')
+                writeJsonError(res, 502, 'api_error', 'Upstream model gateway request failed', { [PROXY_OWN_FAILURE_HEADER]: PROXY_OWN_FAILURE })
             } else if (!res.writableEnded) {
                 res.destroy()
             }
         } finally {
-            res.off('close', onClientClose)
+            forgetClient()
+            res.off('close', onClientGone)
             this.activeAborts.delete(abortController)
         }
     }

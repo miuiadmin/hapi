@@ -43,6 +43,10 @@ import type {
 import { DSH_DEFAULT_ACP_COMMAND, resolveDshAcpCommand } from '@/dsh/utils/dshBackend'
 import { sha256Hex } from './atomicFile'
 
+import { findInlineSecret, hasSecretLookingName, isSecretConfigEntry } from '@hapi/protocol/modelCatalog'
+// The same predicates for the modules that have always taken them from here.
+export { findInlineSecret, hasSecretLookingName, isSecretConfigEntry, isSecretValueKey } from '@hapi/protocol/modelCatalog'
+
 export const DSH_PLUGIN_IDS = {
     llm: 'llm-deepseek',
     acp: 'acp',
@@ -57,22 +61,6 @@ export const DSH_STOCK_ACP_MODEL = 'deepseek-v4-flash'
 export const DSH_STOCK_AGENT_DEFAULT_MODEL = 'deepseek-flash'
 
 const DUMP_CONFIG_TIMEOUT_MS = 20_000
-const SECRET_KEY_PATTERN = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i
-/** A key that only names where a secret lives (`apiKeyEnv`) is not a secret itself. */
-const SECRET_REFERENCE_PATTERN = /(ENV|VAR|REF|NAME|PATH|FILE)$/i
-
-export function isSecretValueKey(key: string): boolean {
-    return SECRET_KEY_PATTERN.test(key) && !SECRET_REFERENCE_PATTERN.test(key)
-}
-
-/**
- * A configuration entry that could hold a secret: a secret-looking name with
- * a string (or missing) value. A number or a flag under such a name is a
- * setting, not a key — `llm-deepseek`'s `maxTokens` is one.
- */
-export function isSecretConfigEntry(key: string, value: unknown): boolean {
-    return isSecretValueKey(key) && (value === null || value === undefined || typeof value === 'string')
-}
 const STANDARD_TAGS = new Set([
     'tag:yaml.org,2002:map',
     'tag:yaml.org,2002:seq',
@@ -202,7 +190,7 @@ export function dshPatchFiles(env: NodeJS.ProcessEnv, launch: DshLaunch): string
 /** The environment for the `--dump-config` child: dsh needs paths, never a credential. */
 export function envWithoutSecrets(env: NodeJS.ProcessEnv): Record<string, string> {
     return Object.fromEntries(
-        Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SECRET_KEY_PATTERN.test(entry[0]))
+        Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !hasSecretLookingName(entry[0]))
     )
 }
 
@@ -269,24 +257,6 @@ function carriesAnchorOrAlias(node: Node | undefined): boolean {
     return false
 }
 
-/** A value anywhere in a plain JSON tree under a secret-looking name: a credential written into the configuration itself. */
-function findInlineSecret(value: unknown, path: string[] = []): string | null {
-    if (Array.isArray(value)) {
-        for (const item of value) {
-            const found = findInlineSecret(item, path)
-            if (found) return found
-        }
-        return null
-    }
-    if (value !== null && typeof value === 'object') {
-        for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
-            if (isSecretConfigEntry(key, inner)) return [...path, key].join('.')
-            const found = findInlineSecret(inner, [...path, key])
-            if (found) return found
-        }
-    }
-    return null
-}
 
 const MAX_PIAI_CONFIG_BYTES = 512 * 1024
 

@@ -103,11 +103,14 @@ import { AgentModelConfigService } from '@/agentModelConfig/service'
 import { collectModelSetup } from '@/agentModelConfig/collect'
 import { probeModelSources } from '@/agentModelConfig/probe'
 import { currentSetupFingerprint, setupFiles, startSetupFingerprintWatcher } from '@/agentModelConfig/setupFingerprint'
+import { startRunnerRelay } from '@/modelRelay/runnerRelay'
+import { MachineKeyStore } from '@/modelRelay/machineKeys'
+import { isLaunchPlan } from '@/agentModelConfig/launchResolution'
 import type { InspectAgentModelConfigResponse, MachineAgentModelConfigReport } from '@hapi/protocol/agentModelConfig'
 import {
-    SessionLaunchPlanSchema,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
+    type CollectModelSetupV2Response,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
@@ -210,6 +213,16 @@ export class ApiMachineClient {
 
     private readonly pathPolicy: MachinePathPolicy
 
+    /** This machine's keys, in memory: to try gateways from here, and to answer other machines' sessions. */
+    private readonly keyStore = new MachineKeyStore()
+    /** The socket to the hub over which this runner answers, for sessions elsewhere, calls to gateways this machine holds keys for. */
+    private relay: { stop: () => Promise<void> } | null = null
+
+    /** The hub entry this runner's own socket is on just now: the primary, or a fallback it rotated to. */
+    currentHubEntry(): string {
+        return this.hubEntries[this.activeEntryIndex] ?? configuration.apiUrl
+    }
+
     constructor(
         private readonly token: string,
         private readonly machine: Machine,
@@ -218,7 +231,7 @@ export class ApiMachineClient {
         private readonly onSessionWake?: (sessionId: string) => void,
         deps: {
             agentModelConfigService?: AgentModelConfigService
-            collectModelSetup?: (params: unknown) => Promise<CollectModelSetupResponse>
+            collectModelSetup?: (params: unknown) => Promise<CollectModelSetupV2Response | CollectModelSetupResponse>
             probeModelSources?: (params: unknown) => Promise<ProbeModelSourcesResponse>
         } = {}
     ) {
@@ -274,7 +287,7 @@ export class ApiMachineClient {
             }
         )
 
-        this.rpcHandlerManager.registerHandler<CollectModelSetupRequest | undefined, CollectModelSetupResponse>(
+        this.rpcHandlerManager.registerHandler<CollectModelSetupRequest | undefined, CollectModelSetupV2Response | CollectModelSetupResponse>(
             RPC_METHODS.CollectModelSetup,
             async (params) => {
                 if (deps.collectModelSetup) {
@@ -290,12 +303,15 @@ export class ApiMachineClient {
                 if (deps.probeModelSources) {
                     return await deps.probeModelSources(params)
                 }
-                return await probeModelSources(params)
+                    return await probeModelSources(params, { keys: this.keyStore })
             }
         )
 
         // The fingerprint of this machine's setup files, recomputed in the background (the heartbeat never waits on the disk).
         startSetupFingerprintWatcher(setupFiles())
+        // Calls between runners: this runner answers, for sessions elsewhere, calls to the gateways its
+        // own machine holds keys for. The keys stay in this process.
+        this.relay = startRunnerRelay({ machineId: this.machine.id, keys: this.keyStore, hubEntry: () => this.currentHubEntry() })
 
         this.rpcHandlerManager.registerHandler(
             RPC_METHODS.UsageQueryGetSettings,
@@ -719,11 +735,12 @@ export class ApiMachineClient {
 
             let launch: SpawnSessionOptions['launch'] = undefined
             if (rawLaunch !== undefined) {
-                const parsedLaunch = SessionLaunchPlanSchema.safeParse(rawLaunch)
-                if (!parsedLaunch.success) {
+                // The hub's plan carries no key, and none is added here: the session's own process takes it from
+                // this point and adds what is on this machine. A plan of the shape a hub of the previous build sends is passed on as it is.
+                if (!isLaunchPlan(rawLaunch)) {
                     throw new Error('Invalid session launch plan')
                 }
-                launch = parsedLaunch.data
+                launch = rawLaunch
             }
 
             const resolvedDirectory = await this.pathPolicy.resolveForCheck(directory)
@@ -768,6 +785,7 @@ export class ApiMachineClient {
                 forkSession: forkSession === true,
                 resumeSessionAt: typeof resumeSessionAt === 'string' ? resumeSessionAt : undefined,
                 launch,
+                hubEntry: launch ? this.currentHubEntry() : undefined,
                 validateDirectory: async (path) => await this.pathPolicy.allowsSpawn(path),
             })
 
@@ -1201,6 +1219,7 @@ export class ApiMachineClient {
     }
 
     shutdown(): void {
+        void this.relay?.stop().catch(() => undefined)
         this.stopKeepAlive()
         this.clearPrimaryEntryRetryTimer()
         // The listener holds this client, and the socket is about to close.

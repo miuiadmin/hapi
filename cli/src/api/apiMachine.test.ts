@@ -50,11 +50,23 @@ vi.mock('../modules/common/opencodeSessions', () => ({
     listLocalOpencodeSessionsWithMessagesByIds: vi.fn().mockResolvedValue([])
 }))
 
+// The relay socket to the hub: every client starts one, which in a test would open a real socket and look at this machine's key files.
+const startRunnerRelayMock = vi.hoisted(() => vi.fn((_deps: unknown) => ({ connected: () => false, stop: async () => {} })))
+vi.mock('@/modelRelay/runnerRelay', () => ({
+    startRunnerRelay: startRunnerRelayMock
+}))
+// Probing gateways reads this machine's keys: the handler is what is under test, not the probing.
+const probeModelSourcesMock = vi.hoisted(() => vi.fn())
+vi.mock('@/agentModelConfig/probe', () => ({
+    probeModelSources: probeModelSourcesMock
+}))
+
 import { ApiMachineClient, normalizeWindowsDriveRoot } from './apiMachine'
 import { registerLocalSessionSource } from '../modules/common/localSessions/registry'
 import { codexLocalSessionSource } from '../modules/common/localSessions/sources/codex'
 import type { Machine } from './types'
 import { AgentModelConfigService } from '@/agentModelConfig/service'
+import { MachineKeyStore } from '@/modelRelay/machineKeys'
 
 function makeMachine(id: string): Machine {
     return {
@@ -1233,12 +1245,25 @@ describe('ApiMachineClient child-exit notices', () => {
 })
 
 describe('ApiMachineClient model catalog RPCs', () => {
-    it('registers collect-model-setup and probe-model-sources and forwards launch in spawn-happy-session', async () => {
+    const managerOf = (client: ApiMachineClient) => (client as unknown as {
+        rpcHandlerManager: { handleRequest: (req: { method: string; params: string }) => Promise<string> }
+    }).rpcHandlerManager
+
+    beforeEach(() => {
+        startRunnerRelayMock.mockClear()
+        probeModelSourcesMock.mockReset()
+    })
+
+    it('answers collect-model-setup in the shape that was asked for, as read, and probe-model-sources as probed', async () => {
         const machine = makeMachine('catalog-machine')
         const workspaceRoot = mkdtempSync(join(tmpdir(), 'hapi-catalog-rpc-'))
-        const collectSpy = vi.fn(async () => ({
-            claude: { status: 'unconfigured' as const, seats: {} },
-        }))
+        // What the reading answers, per shape: no key in either, `hasKey` in the one of this build.
+        const collectSpy = vi.fn(async (raw: unknown) => {
+            const params = raw as { agents?: string[]; shape?: 2 }
+            return params.shape === 2
+                ? { claude: { status: 'managed' as const, baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN' as const, hasKey: true, seats: {} } }
+                : { claude: { status: 'managed' as const, baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN' as const, seats: {} } }
+        })
         const probeSpy = vi.fn(async () => ({
             results: [{
                 id: 'src_aaaaaaaa',
@@ -1257,27 +1282,57 @@ describe('ApiMachineClient model catalog RPCs', () => {
             stopSession: async () => 'stopped',
             requestShutdown: () => {},
         })
-
-        const manager = (client as unknown as {
-            rpcHandlerManager: { handleRequest: (req: { method: string; params: string }) => Promise<string> }
-        }).rpcHandlerManager
+        const manager = managerOf(client)
 
         try {
+            // A hub of the previous build asks without a shape, and gets the answer of that shape.
             const collected = JSON.parse(await manager.handleRequest({
                 method: `${machine.id}:collect-model-setup`,
                 params: JSON.stringify({ agents: ['claude'] }),
             }))
             expect(collectSpy).toHaveBeenCalledWith({ agents: ['claude'] })
-            expect(collected).toEqual({ claude: { status: 'unconfigured', seats: {} } })
+            expect(collected).toEqual({ claude: { status: 'managed', baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', seats: {} } })
+
+            // One of this build asks with `shape: 2`; the request and the answer pass as they are.
+            const collectedV2 = JSON.parse(await manager.handleRequest({
+                method: `${machine.id}:collect-model-setup`,
+                params: JSON.stringify({ agents: ['claude'], shape: 2 }),
+            }))
+            expect(collectSpy).toHaveBeenLastCalledWith({ agents: ['claude'], shape: 2 })
+            expect(collectedV2).toEqual({ claude: { status: 'managed', baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: {} } })
 
             const probed = JSON.parse(await manager.handleRequest({
                 method: `${machine.id}:probe-model-sources`,
                 params: JSON.stringify({ sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com' }] }),
             }))
             expect(probeSpy).toHaveBeenCalledOnce()
+            expect(probeSpy).toHaveBeenCalledWith({ sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com' }] })
             expect(probed.results[0].id).toBe('src_aaaaaaaa')
+        } finally {
+            client.shutdown()
+            rmSync(workspaceRoot, { recursive: true, force: true })
+        }
+    })
 
-            const launch = {
+    it('forwards a launch plan of either shape to spawnSession as it is, with the hub entry the runner is on, and refuses what is not a plan', async () => {
+        const machine = makeMachine('catalog-machine')
+        const workspaceRoot = mkdtempSync(join(tmpdir(), 'hapi-catalog-rpc-'))
+        const spawnSpy = vi.fn(async () => ({ type: 'success' as const, sessionId: 'sess-1' }))
+
+        const client = new ApiMachineClient('cli-token', machine, [workspaceRoot], undefined, undefined, {
+            collectModelSetup: async () => ({}),
+            probeModelSources: async () => ({ results: [] }),
+        })
+        client.setRPCHandlers({
+            spawnSession: spawnSpy,
+            stopSession: async () => 'stopped',
+            requestShutdown: () => {},
+        })
+        const manager = managerOf(client)
+
+        try {
+            // What a hub of the previous build sends: the wrapper's own shape, keys in it. Nothing is changed on the way.
+            const launchOfPreviousBuild = {
                 catalogRevision: 4,
                 claude: {
                     sourceId: 'src_aaaaaaaa',
@@ -1286,28 +1341,127 @@ describe('ApiMachineClient model catalog RPCs', () => {
                         ANTHROPIC_AUTH_TOKEN: 'sk-spawn-secret',
                     },
                 },
+                dsh: {
+                    routes: [{
+                        route: 'hapi-bbbbbbbb',
+                        displayName: 'Gateway B',
+                        baseUrl: 'https://gw-b.example.com',
+                        apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                        apiKey: 'sk-dsh-spawn-secret',
+                        models: [{ id: 'm1' }],
+                    }],
+                },
             }
             const spawned = JSON.parse(await manager.handleRequest({
                 method: `${machine.id}:spawn-happy-session`,
-                params: JSON.stringify({ directory: workspaceRoot, agent: 'claude', launch }),
+                params: JSON.stringify({ directory: workspaceRoot, agent: 'claude', launch: launchOfPreviousBuild }),
             }))
             expect(spawned).toEqual({ type: 'success', sessionId: 'sess-1' })
-            expect(spawnSpy).toHaveBeenCalledWith(expect.objectContaining({
+            expect(spawnSpy).toHaveBeenLastCalledWith(expect.objectContaining({
                 directory: workspaceRoot,
                 agent: 'claude',
-                launch,
+                launch: launchOfPreviousBuild,
+                // The session's calls to the hub's entry go to the entry this runner is on.
+                hubEntry: client.currentHubEntry(),
             }))
 
-            const badSpawn = JSON.parse(await manager.handleRequest({
+            // What a hub of this build sends: no key, `keyHere`, and the session token in `relay`. Passed on as it is: no key is
+            // added here (the session's own process adds what is on this machine), and the token is untouched.
+            const launchOfThisBuild = {
+                catalogRevision: 5,
+                claude: {
+                    sourceId: 'src_aaaaaaaa',
+                    baseUrl: 'https://gw.example.com',
+                    env: { ANTHROPIC_MODEL: 'glm-5.4[1m]', ANTHROPIC_API_KEY: '' },
+                    keyHere: true,
+                },
+                dsh: {
+                    routes: [{
+                        route: 'hapi-bbbbbbbb',
+                        displayName: 'Gateway B',
+                        sourceId: 'src_bbbbbbbb',
+                        baseUrl: 'https://gw-b.example.com',
+                        apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                        models: [{ id: 'm1' }],
+                        keyHere: false,
+                    }],
+                },
+                relay: { token: 'sess-token-0123456789abcdef', sources: ['src_bbbbbbbb'] },
+            }
+            const spawnedV2 = JSON.parse(await manager.handleRequest({
                 method: `${machine.id}:spawn-happy-session`,
-                params: JSON.stringify({
-                    directory: workspaceRoot,
-                    agent: 'claude',
-                    launch: { catalogRevision: 0, claude: { sourceId: 'bad', env: { ANTHROPIC_AUTH_TOKEN: 'sk-do-not-leak' } } },
-                }),
+                params: JSON.stringify({ directory: workspaceRoot, agent: 'claude', launch: launchOfThisBuild }),
             }))
-            expect(badSpawn).toEqual({ error: 'Invalid session launch plan' })
-            expect(JSON.stringify(badSpawn)).not.toContain('sk-do-not-leak')
+            expect(spawnedV2).toEqual({ type: 'success', sessionId: 'sess-1' })
+            expect(spawnSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+                directory: workspaceRoot,
+                agent: 'claude',
+                launch: launchOfThisBuild,
+                hubEntry: client.currentHubEntry(),
+            }))
+            expect(startRunnerRelayMock).toHaveBeenCalledWith(expect.objectContaining({ machineId: machine.id }))
+
+            // No plan: no entry either.
+            await manager.handleRequest({
+                method: `${machine.id}:spawn-happy-session`,
+                params: JSON.stringify({ directory: workspaceRoot, agent: 'claude' }),
+            })
+            expect(spawnSpy).toHaveBeenLastCalledWith(expect.objectContaining({ launch: undefined, hubEntry: undefined }))
+
+            // What is not a plan of either shape is refused before anything is spawned, in words that name nothing in it.
+            for (const launch of [
+                { catalogRevision: 0, claude: { sourceId: 'bad', env: { ANTHROPIC_AUTH_TOKEN: 'sk-do-not-leak' } } },
+                { ...launchOfThisBuild, relay: { token: 'sk-do-not-leak', sources: [] } },
+            ]) {
+                const badSpawn = JSON.parse(await manager.handleRequest({
+                    method: `${machine.id}:spawn-happy-session`,
+                    params: JSON.stringify({ directory: workspaceRoot, agent: 'claude', launch }),
+                }))
+                expect(badSpawn).toEqual({ error: 'Invalid session launch plan' })
+                expect(JSON.stringify(badSpawn)).not.toContain('sk-do-not-leak')
+            }
+            expect(spawnSpy).toHaveBeenCalledTimes(3)
+        } finally {
+            client.shutdown()
+            rmSync(workspaceRoot, { recursive: true, force: true })
+        }
+    })
+
+    it('probes gateways with the runner\'s own key store — the one it answers other machines\' sessions from — and starts its relay on the hub entry it is on', async () => {
+        const machine = makeMachine('catalog-machine-keys')
+        const workspaceRoot = mkdtempSync(join(tmpdir(), 'hapi-catalog-keys-'))
+        const answer = { results: [{ id: 'src_aaaaaaaa', claude: { state: 'reachable' as const, reasonCode: 'ok' }, dsh: { state: 'skipped' as const, reasonCode: 'no-key' } }] }
+        probeModelSourcesMock.mockResolvedValue(answer)
+
+        // No probe of its own: the handler reads this machine's keys through the key store it was built with.
+        const client = new ApiMachineClient('cli-token', machine, [workspaceRoot], undefined, undefined, {
+            collectModelSetup: async () => ({}),
+        })
+        client.setRPCHandlers({
+            spawnSession: vi.fn(async () => ({ type: 'success' as const, sessionId: 'sess-1' })),
+            stopSession: async () => 'stopped',
+            requestShutdown: () => {},
+        })
+        const manager = managerOf(client)
+
+        try {
+            const request = { sources: [{ id: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com' }] }
+            const probed = JSON.parse(await manager.handleRequest({
+                method: `${machine.id}:probe-model-sources`,
+                params: JSON.stringify(request),
+            }))
+            expect(probed).toEqual(answer)
+            expect(probeModelSourcesMock).toHaveBeenCalledOnce()
+            const [params, deps] = probeModelSourcesMock.mock.calls[0] as [unknown, { keys: MachineKeyStore }]
+            expect(params).toEqual(request)
+            expect(deps.keys).toBeInstanceOf(MachineKeyStore)
+
+            // The relay was started at once for this machine, with the same key store, and told where the runner is.
+            expect(startRunnerRelayMock).toHaveBeenCalledOnce()
+            const relayDeps = startRunnerRelayMock.mock.calls[0]![0] as { machineId: string; keys: MachineKeyStore; hubEntry: () => string }
+            expect(relayDeps.machineId).toBe(machine.id)
+            expect(relayDeps.keys).toBe(deps.keys)
+            expect(relayDeps.hubEntry()).toBe(client.currentHubEntry())
         } finally {
             client.shutdown()
             rmSync(workspaceRoot, { recursive: true, force: true })

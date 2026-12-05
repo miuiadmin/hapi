@@ -8,11 +8,15 @@ import {
     CLAUDE_LAUNCH_ENV_KEYS,
     CollectModelSetupRequestSchema,
     gatewayUrl,
+    CollectModelSetupResponseSchema,
+    CollectModelSetupV2ResponseSchema,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
+    type CollectModelSetupV2Response,
     type ModelCatalogAgent,
     type ModelCatalogAgentStatus,
 } from '@hapi/protocol/modelCatalog'
+import type { ClaudeKeyOnThisMachine } from './launchResolution'
 import { getClaudeSettingsPath } from '@/claude/utils/claudeSettings'
 import { configuration } from '@/configuration'
 import { listClaudeModels, type ListClaudeModelsResponse } from '@/modules/common/claudeModels'
@@ -120,9 +124,18 @@ function fileExists(path: string): boolean {
 
 type ClaudeKeyEnvName = 'ANTHROPIC_AUTH_TOKEN' | 'ANTHROPIC_API_KEY'
 
-async function collectClaudeSetup(
-    deps: CollectModelSetupDeps
-): Promise<NonNullable<CollectModelSetupResponse['claude']>> {
+/** What this machine uses for Claude Code, as read. `key` is in memory only: it is never reported, only the fact that there is one. */
+export interface ClaudeSetup {
+    status: ModelCatalogAgentStatus
+    note?: string
+    baseUrl?: string
+    authEnvName?: ClaudeKeyEnvName
+    key: string | null
+    seats: Record<string, string>
+    models?: Array<{ value: string; displayName?: string }>
+}
+
+async function collectClaudeSetup(deps: CollectModelSetupDeps, listModels: boolean): Promise<ClaudeSetup> {
     const env = deps.env ?? process.env
     const settingsPath = deps.claudeSettingsPath
         ?? (deps.env?.CLAUDE_CONFIG_DIR ? getClaudeSettingsPath(deps.env) : (() => {
@@ -244,7 +257,7 @@ async function collectClaudeSetup(
     }
 
     let models: Array<{ value: string; displayName?: string }> | undefined
-    const listModelsFn = deps.listClaudeModels ?? (process.env.VITEST ? undefined : listClaudeModels)
+    const listModelsFn = listModels ? (deps.listClaudeModels ?? (process.env.VITEST ? undefined : listClaudeModels)) : undefined
     if (listModelsFn) {
         const timeoutMs = deps.claudeModelsTimeoutMs ?? DEFAULT_CLAUDE_MODELS_TIMEOUT_MS
         const probeResult = await withTimeout(listModelsFn(), timeoutMs)
@@ -270,7 +283,8 @@ async function collectClaudeSetup(
         status,
         ...(note ? { note } : {}),
         ...(baseUrl ? { baseUrl } : {}),
-        ...(authEnvName && apiKey ? { authEnvName, apiKey } : {}),
+        ...(authEnvName ? { authEnvName } : {}),
+        key: apiKey ?? null,
         seats,
         ...(models ? { models } : {}),
     }
@@ -360,9 +374,41 @@ function sanitizeDshModels(rawModels: readonly Record<string, unknown>[]): DshMo
     return out
 }
 
-async function collectDshSetup(
-    deps: CollectModelSetupDeps
-): Promise<NonNullable<CollectModelSetupResponse['dsh']>> {
+/** One of the machine's own dsh routes (`llm-pi-ai`), as read. The name of the variable its key lives in and the key itself stay on this machine. */
+export interface OwnRoute {
+    routeId: string
+    displayName: string
+    /** The protocol of the route (its `api`); one the catalog does not know stays the machine's own. */
+    api: string
+    baseUrl?: string
+    /** What the route said besides its address, key and models (for example `reasoning`), as it was. */
+    provider?: Record<string, unknown>
+    /** The route's model definitions as it has them. */
+    models: Record<string, unknown>[]
+    apiKeyEnv: string | null
+    key: string | null
+    /** The route names this machine itself: it cannot work from anywhere else. */
+    machineLocal: boolean
+}
+
+/** What this machine uses for dsh, as read. Keys are in memory only: they are never reported, only whether there is one. */
+export interface DshSetup {
+    status: ModelCatalogAgentStatus
+    note?: string
+    baseUrl: string | null
+    /** The name of the variable the fixed route's key lives in: stays on this machine. */
+    apiKeyEnv: string
+    key: string | null
+    defaultModelId: string | null
+    models: DshModelEntry[]
+    ownLlmConfig?: Record<string, unknown>
+    routes: OwnRoute[]
+}
+
+/** Fields of a route that are not repeated: its address and the name of the variable its key lives in. */
+const ROUTE_FIELDS_KEPT_APART = new Set(['displayName', 'api', 'baseURL', 'apiKeyEnv', 'apiKey', 'models'])
+
+async function collectDshSetup(deps: CollectModelSetupDeps): Promise<DshSetup> {
     const env = deps.env ?? process.env
     const runDsh = deps.runDsh ?? (() => {
         if (process.env.VITEST) {
@@ -382,9 +428,11 @@ async function collectDshSetup(
         status: 'unsupported' as const,
         ...(note ? { note: note.slice(0, 256) } : {}),
         baseUrl: null,
-        apiKey: null,
+        apiKeyEnv: DSH_DEFAULT_API_KEY_ENV,
+        key: null,
         defaultModelId: null,
         models: [] as DshModelEntry[],
+        routes: [],
     })
 
     const safeEnv = envWithoutSecrets(env)
@@ -450,16 +498,17 @@ async function collectDshSetup(
 
     const apiKeyEnv = details.apiKeyEnv ?? DSH_DEFAULT_API_KEY_ENV
     const envKey = nonEmptyString(env[apiKeyEnv])
-    let apiKey: string | null = envKey && envKey.length <= MAX_KEY_LENGTH ? envKey : null
+    const keyFromEnv: string | null = envKey && envKey.length <= MAX_KEY_LENGTH ? envKey : null
     // The machine's own dsh routes (`llm-pi-ai`), when it has any: what the hub has to repeat in every launch plan.
     const piAi = details.piAiConfigured ? extractDshPiAiConfig(dumpStdout) : ({ present: false } as const)
     const piAiRepeatable = piAi.present && piAi.repeatable
-    const credentials = apiKey === null || piAiRepeatable
-        ? await readDshCredentialsRefs(dshHome)
-        : { exists: false, ownerOnly: false, refs: {}, hasAccountRecord: false }
-    if (apiKey === null) {
-        apiKey = referencedKey(credentials, apiKeyEnv)
-    }
+    // dsh looks a key up by its variable name in its credentials file first and in the environment second —
+    // a value the owner stored in the product wins — so the key read here is the file's when it has one.
+    // A credentials file this runner may not read (not owner-only) still wins for dsh: the environment's value
+    // is then not known to be the one in use, and no key is reported rather than one that may be another's.
+    const credentials = await readDshCredentialsRefs(dshHome)
+    const storedOutOfSight = credentials.exists && !credentials.ownerOnly
+    const apiKey: string | null = referencedKey(credentials, apiKeyEnv) ?? (storedOutOfSight ? null : keyFromEnv)
 
     // What a new ACP session on this machine starts with is `acp.model`;
     // `agent-default-model` (headless only) is the fallback.
@@ -533,18 +582,25 @@ async function collectDshSetup(
     // secret. The hub repeats it when it adds models to that route (a patch
     // replaces the whole config), so a configuration it could not repeat is
     // one it must leave alone.
+    // What dsh composes for the fixed route today, without anything secret. On a `managed` machine
+    // the hub repeats it when it adds models to that route (a patch replaces the whole config), and
+    // leaves the machine alone when it cannot; on a `routes` machine it is what that route is
+    // built from and put back to when the hub points it elsewhere — and the machine's routes are
+    // its own either way, so nothing is left alone when it cannot be read: the route just is not
+    // pointed anywhere. A fixed route whose configuration holds what looks like a credential
+    // written into it is not repeated either way.
     let ownLlmConfig: Record<string, unknown> | undefined
-    if (status === 'managed' && baseUrl) {
+    if ((status === 'managed' || status === 'routes') && baseUrl && details.llmSecretKeys.length === 0) {
         let llm: Record<string, unknown> | null = null
         try {
             llm = extractModelPlugins(dumps[dumps.length - 1] ?? '').plugins.llm
         } catch {
             llm = null
         }
-        if (!llm) {
+        if (!llm && status === 'managed') {
             status = 'legacy'
             note = 'DSH configuration holds something the hub cannot repeat; leaving DSH unmanaged'
-        } else {
+        } else if (llm) {
             const config: Record<string, unknown> = {}
             for (const [key, value] of Object.entries(llm)) {
                 if (!isSecretConfigEntry(key, value)) config[key] = value
@@ -554,20 +610,40 @@ async function collectDshSetup(
         }
     }
 
-    // For each of the machine's routes: the value of the key its `apiKeyEnv` names, and whether the
-    // route can only work on this machine (it points at this machine itself).
-    let piAiReport: NonNullable<NonNullable<CollectModelSetupResponse['dsh']>['piAi']> | undefined
+    // Each of the machine's routes, reduced here to what may leave this machine: no key value, and not
+    // the name of the variable a key lives in. The key and that name are kept apart for this machine's own use.
+    const routes: OwnRoute[] = []
     if (piAiRepeatable) {
-        const keys: Record<string, { apiKey: string | null; machineLocal: boolean }> = {}
-        for (const [routeId, provider] of Object.entries(piAi.providers)) {
+        for (const [routeId, provider] of Object.entries(piAi.providers).slice(0, 64)) {
+            if (!isPlainObject(provider) || routeId.length === 0 || routeId.length > 128) continue
             const routeKeyEnv = nonEmptyString(provider.apiKeyEnv)
             const fromEnv = routeKeyEnv ? nonEmptyString(env[routeKeyEnv]) : undefined
-            const routeKey = fromEnv && fromEnv.length <= MAX_KEY_LENGTH
-                ? fromEnv
-                : (routeKeyEnv ? referencedKey(credentials, routeKeyEnv) : null)
-            keys[routeId] = { apiKey: routeKey, machineLocal: isLoopbackUrl(provider.baseURL) }
+            const envKey = fromEnv && fromEnv.length <= MAX_KEY_LENGTH ? fromEnv : null
+            // As dsh resolves it: the stored value, else the environment's (not taken for the one in use when
+            // a credentials file this runner may not read holds values).
+            const routeKey = (routeKeyEnv ? referencedKey(credentials, routeKeyEnv) : null) ?? (storedOutOfSight ? null : envKey)
+            const baseUrlRaw = trimmedString(provider.baseURL)
+            const baseUrl = baseUrlRaw && gatewayUrl.safeParse(baseUrlRaw).success ? baseUrlRaw : undefined
+            const rest: Record<string, unknown> = {}
+            for (const [name, value] of Object.entries(provider)) {
+                if (!ROUTE_FIELDS_KEPT_APART.has(name)) rest[name] = value
+            }
+            const definitions: Record<string, unknown>[] = []
+            for (const model of Array.isArray(provider.models) ? provider.models.slice(0, 512) : []) {
+                if (isPlainObject(model)) definitions.push(model)
+            }
+            routes.push({
+                routeId,
+                displayName: (trimmedString(provider.displayName) ?? routeId).slice(0, 64),
+                api: (trimmedString(provider.api) ?? 'unknown').slice(0, 64),
+                ...(baseUrl ? { baseUrl } : {}),
+                ...(Object.keys(rest).length > 0 ? { provider: rest } : {}),
+                models: definitions,
+                apiKeyEnv: routeKeyEnv ?? null,
+                key: routeKey,
+                machineLocal: isLoopbackUrl(provider.baseURL),
+            })
         }
-        piAiReport = { providers: piAi.providers, keys }
     }
 
     const notes = [
@@ -578,11 +654,12 @@ async function collectDshSetup(
         status,
         ...(notes.length > 0 ? { note: clipNote(notes) } : {}),
         baseUrl,
-        apiKey,
+        apiKeyEnv,
+        key: apiKey,
         defaultModelId,
         models,
         ...(ownLlmConfig ? { ownLlmConfig } : {}),
-        ...(piAiReport ? { piAi: piAiReport } : {}),
+        routes,
     }
 }
 
@@ -598,23 +675,93 @@ function isLoopbackUrl(raw: unknown): boolean {
 }
 
 /**
- * Read which gateways, keys and models this machine uses right now for Claude
- * Code and dsh. The returned keys travel only back to the hub over the
- * authenticated RPC channel and are never logged.
+ * Claude Code's key on this machine, for a session of this machine's own use:
+ * read where Claude Code keeps it, and returned to nobody but this process.
+ * `null` when there is none the runner can read.
+ */
+export async function claudeKeyOnThisMachine(deps: CollectModelSetupDeps = {}): Promise<ClaudeKeyOnThisMachine | null> {
+    const claude = await collectClaudeSetup(deps, false)
+    if (claude.status !== 'managed' || !claude.baseUrl || !claude.authEnvName || !claude.key) return null
+    return { baseUrl: claude.baseUrl, authEnvName: claude.authEnvName, value: claude.key }
+}
+
+/** What this machine uses for both agents, as read — keys included, in memory only. */
+export interface MachineSetup {
+    claude?: ClaudeSetup
+    dsh?: DshSetup
+}
+
+/**
+ * Read what this machine uses right now for Claude Code and dsh, keys
+ * included. The keys are for this machine's own use — its sessions, and the
+ * sessions elsewhere that its runner answers for — and are never reported.
  *
  * `status`: `managed` = address and key could be read; `routes` = dsh has
- * routes of its own that the catalog repeats as they are (their keys are read
- * by the names they give); `legacy` = the agent is set up in a way the catalog
- * cannot hand out or repeat (or its key cannot be read), so the hub leaves its
- * sessions alone; `unconfigured` = nothing of its own; `unsupported` = dsh
- * cannot be asked here.
+ * routes of its own (another tool wrote them; their keys are read by the
+ * names they give); `legacy` = the agent is set up in a way the catalog
+ * cannot hand out (or its key cannot be read), so the hub leaves its sessions
+ * alone; `unconfigured` = nothing of its own; `unsupported` = dsh cannot be
+ * asked here.
+ */
+export async function readMachineSetup(
+    deps: CollectModelSetupDeps = {},
+    options: { agents?: readonly ModelCatalogAgent[]; listModels?: boolean } = {}
+): Promise<MachineSetup> {
+    const agents = options.agents ?? ['claude', 'dsh']
+    const setup: MachineSetup = {}
+    if (agents.includes('claude')) setup.claude = await collectClaudeSetup(deps, options.listModels !== false)
+    if (agents.includes('dsh')) setup.dsh = await collectDshSetup(deps)
+    return setup
+}
+
+/**
+ * The answer for the hub, in the shape it asked for. No key value is in it,
+ * whichever shape:
+ *   · shape 2 (a hub of this build): `hasKey` says whether there is one, and
+ *     the machine's dsh routes are reduced to what the hub may keep;
+ *   · shape 1 (a hub of the previous build, which expects keys): the same
+ *     picture with every key simply absent — such a hub then reads the
+ *     machine as one without keys and leaves its sessions alone.
+ */
+export function keylessAnswerOf(setup: MachineSetup, shape: 1 | 2): CollectModelSetupV2Response | CollectModelSetupResponse {
+    const answer: Record<string, unknown> = {}
+    if (setup.claude) {
+        const { key, ...rest } = setup.claude
+        answer.claude = shape === 2 ? { ...rest, hasKey: key !== null } : rest
+    }
+    if (setup.dsh) {
+        // The name of the variable the fixed route key lives in stays on this machine, like the key.
+        const { key, apiKeyEnv: fixedKeyName, routes, ...rest } = setup.dsh
+        if (shape === 2) {
+            answer.dsh = {
+                ...rest,
+                hasKey: key !== null,
+                routes: routes.map((route) => {
+                    // The name of the variable a key lives in is not the hub's to know either.
+                    const { apiKeyEnv: _name, key: routeKey, ...said } = route
+                    return { ...said, hasKey: routeKey !== null }
+                }),
+            }
+        } else {
+            answer.dsh = { ...rest, apiKey: null }
+        }
+    }
+    return answer as CollectModelSetupV2Response | CollectModelSetupResponse
+}
+
+/**
+ * Read which gateways and models this machine uses and holds keys for. The
+ * answer says whether a key is there, never what it is: it travels back to
+ * the hub over the authenticated RPC channel and is checked against the
+ * shape's schema before it leaves.
  */
 export async function collectModelSetup(
     request?: CollectModelSetupRequest | unknown,
     deps: CollectModelSetupDeps = {}
-): Promise<CollectModelSetupResponse> {
+): Promise<CollectModelSetupV2Response | CollectModelSetupResponse> {
     let agents: readonly ModelCatalogAgent[] = ['claude', 'dsh']
-    // An RPC sent without parameters arrives as null; that means "both agents".
+    let shape: 1 | 2 = 1
+    // An RPC sent without parameters arrives as null; that means "both agents", in the shape an older hub reads.
     if (request !== undefined && request !== null) {
         const parsed = CollectModelSetupRequestSchema.safeParse(request)
         if (!parsed.success) {
@@ -623,16 +770,14 @@ export async function collectModelSetup(
         if (parsed.data.agents !== undefined) {
             agents = parsed.data.agents
         }
+        if (parsed.data.shape === 2) shape = 2
     }
-
-    // The answer keeps the shape an older hub can read (its checks reject what it does not
-    // know): the fingerprint of the machine's setup files travels with the heartbeat instead.
-    const response: CollectModelSetupResponse = {}
-    if (agents.includes('claude')) {
-        response.claude = await collectClaudeSetup(deps)
+    const answer = keylessAnswerOf(await readMachineSetup(deps, { agents }), shape)
+    const checked = shape === 2 ? CollectModelSetupV2ResponseSchema.safeParse(answer) : CollectModelSetupResponseSchema.safeParse(answer)
+    if (!checked.success) {
+        // Which fields are wrong, never what they hold.
+        const wrong = checked.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('; ')
+        throw new Error(`What was read about this machine does not have the shape the hub expects (${wrong})`)
     }
-    if (agents.includes('dsh')) {
-        response.dsh = await collectDshSetup(deps)
-    }
-    return response
+    return checked.data
 }

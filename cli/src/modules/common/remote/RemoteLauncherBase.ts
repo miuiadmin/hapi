@@ -39,6 +39,8 @@ type RpcHandlerManagerLike = {
     ): void;
 };
 
+import { notifyTurnAborted } from '@/agentModelConfig/turnAbort'
+
 export abstract class RemoteLauncherBase {
     protected readonly messageBuffer: MessageBuffer;
     protected readonly logPath?: string;
@@ -199,6 +201,8 @@ export abstract class RemoteLauncherBase {
         onAbortRejected?: () => void
     ): void {
         rpcHandlerManager.registerHandler(RPC_METHODS.Abort, async () => {
+            // The turn is over: what the session's model proxy is still fetching for it is stopped first.
+            notifyTurnAborted();
             // Serialize Abort teardowns and hold the loop's next dequeue until
             // the in-flight teardown completes. Without this, cancelPrompt can
             // settle the active prompt while handleAbort is still awaiting

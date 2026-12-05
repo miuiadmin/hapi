@@ -1,0 +1,722 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import type { DshProtocol } from '@hapi/protocol/modelCatalog'
+import { configuration } from '@/configuration'
+import type { HeldKey, MachineKeyStore } from './machineKeys'
+import { relaySocketUrlFor, startRunnerRelay, type RunnerRelayDeps } from './runnerRelay'
+
+const log = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() }))
+
+vi.mock('@/ui/logger', () => ({
+    logger: log,
+}))
+
+const HUB_TOKEN = 'cli-token-for-the-relay-tests'
+
+/** A stand-in for the hub's end of the relay socket: what the runner sends is kept, what the hub sends is the test's to say. */
+class FakeSocket {
+    readyState = 0
+    binaryType = ''
+    onopen: (() => void) | null = null
+    onmessage: ((event: { data: string | ArrayBuffer | Uint8Array }) => void) | null = null
+    onclose: ((event: { code: number; reason: string }) => void) | null = null
+    onerror: ((event: unknown) => void) | null = null
+    readonly sent: Array<string | Uint8Array> = []
+    closeCalls = 0
+
+    constructor(
+        readonly url: string,
+        readonly headers: Record<string, string>,
+    ) {}
+
+    send(data: string | ArrayBuffer | Uint8Array): void {
+        this.sent.push(typeof data === 'string' ? data : new Uint8Array(data as ArrayBuffer | Uint8Array).slice())
+    }
+
+    close(): void {
+        this.closeCalls += 1
+        this.readyState = 3
+    }
+
+    // ---- what the hub does
+    open(): void {
+        this.readyState = 1
+        this.onopen?.()
+    }
+    receiveText(text: string): void {
+        this.onmessage?.({ data: text })
+    }
+    /** A binary frame as a browser hands it over with `binaryType = "arraybuffer"`. */
+    receiveBinary(bytes: Uint8Array): void {
+        this.onmessage?.({ data: bytes.slice().buffer })
+    }
+    closeFromServer(code = 1000, reason = ''): void {
+        this.readyState = 3
+        this.onclose?.({ code, reason })
+    }
+
+    // ---- what the runner said
+    textFrames(): Array<Record<string, unknown>> {
+        return this.sent.filter((frame): frame is string => typeof frame === 'string').map((frame) => JSON.parse(frame) as Record<string, unknown>)
+    }
+    binaryFrames(): Array<{ id: number; bytes: Uint8Array }> {
+        return this.sent
+            .filter((frame): frame is Uint8Array => typeof frame !== 'string')
+            .map((bytes) => ({
+                id: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0),
+                bytes: bytes.slice(4),
+            }))
+    }
+    payloadOf(id: number): Uint8Array {
+        const parts = this.binaryFrames().filter((frame) => frame.id === id).map((frame) => frame.bytes)
+        const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0))
+        let at = 0
+        for (const part of parts) {
+            out.set(part, at)
+            at += part.byteLength
+        }
+        return out
+    }
+}
+
+/** A gateway as the hub names it in its frames. */
+const gateway = (id: string, agent: 'claude' | 'dsh', protocol: DshProtocol, gatewayBase: string) => ({ id, agent, protocol, gatewayBase })
+
+/** This machine's keys, as `MachineKeyStore` would answer: changeable from the test. */
+function keyStore(initial: HeldKey[], initialStamp = 'stamp-1') {
+    const state = { held: initial, stamp: initialStamp, fail: false }
+    const store = {
+        state,
+        held: vi.fn(async () => {
+            if (state.fail) throw new Error('Could not read DSH configuration')
+            return state.held
+        }),
+        stamp: vi.fn(async () => state.stamp),
+    }
+    return store as unknown as MachineKeyStore & typeof store
+}
+
+const dshKey = (baseUrl: string, value: string, protocol: DshProtocol = 'anthropic-messages'): HeldKey => ({ agent: 'dsh', protocol, baseUrl, value })
+const claudeKey = (baseUrl: string, value: string): HeldKey => ({ agent: 'claude', protocol: 'anthropic-messages', baseUrl, value })
+
+/** A binary frame as the hub sends a call's body: the stream id (4 bytes, big-endian), then the bytes. */
+const bodyFrame = (id: number, body: Uint8Array | string): Uint8Array => {
+    const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body
+    const out = new Uint8Array(4 + bytes.byteLength)
+    new DataView(out.buffer).setUint32(0, id)
+    out.set(bytes, 4)
+    return out
+}
+const cut = (bytes: Uint8Array, at: number): [Uint8Array, Uint8Array] => [bytes.slice(0, at), bytes.slice(at)]
+
+type Gateway = {
+    baseUrl: string
+    seen: Array<{ method?: string; url: string; authorization?: string; xApiKey?: string; googKey?: string; anthropicBeta?: string; contentType?: string; body: string }>
+    /** Set by a handler that wants to know when the runner let go of its request. */
+    closed: Promise<void>
+}
+
+describe('startRunnerRelay', () => {
+    const servers: Server[] = []
+    const relays: Array<{ stop: () => Promise<void> }> = []
+    const sockets: FakeSocket[] = []
+    let previousToken: string
+    let hubEntry = 'https://hub.example.com'
+
+    /** A stand-in gateway on a loopback port that records what it is asked and answers as `handler` says. */
+    async function startGateway(handler: (req: IncomingMessage, res: ServerResponse, body: string, closed: () => void) => void): Promise<Gateway> {
+        const seen: Gateway['seen'] = []
+        let markClosed!: () => void
+        const closed = new Promise<void>((resolve) => { markClosed = resolve })
+        const server = createServer((req, res) => {
+            const chunks: Buffer[] = []
+            req.on('data', (chunk: Buffer) => chunks.push(chunk))
+            req.on('close', markClosed)
+            res.on('close', markClosed)
+            req.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8')
+                seen.push({
+                    method: req.method,
+                    url: req.url ?? '',
+                    authorization: req.headers.authorization,
+                    xApiKey: req.headers['x-api-key'] as string | undefined,
+                    googKey: req.headers['x-goog-api-key'] as string | undefined,
+                    anthropicBeta: req.headers['anthropic-beta'] as string | undefined,
+                    contentType: req.headers['content-type'] as string | undefined,
+                    body,
+                })
+                handler(req, res, body, markClosed)
+            })
+        })
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+        servers.push(server)
+        const address = server.address() as AddressInfo
+        return { baseUrl: `http://127.0.0.1:${address.port}`, seen, closed }
+    }
+
+    function startRelay(keys: MachineKeyStore, machineId = 'machine-1') {
+        const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+            const socket = new FakeSocket(url, headers)
+            sockets.push(socket)
+            return socket as unknown as WebSocket
+        }
+        const relay = startRunnerRelay({ machineId, keys, hubEntry: () => hubEntry, socketFactory })
+        relays.push(relay)
+        return { relay, socket: sockets[sockets.length - 1]! }
+    }
+
+    /** Every audit line so far, as the JSON the runner wrote after its marker. */
+    function audits(): Array<Record<string, unknown>> {
+        return log.info.mock.calls.map((call) => {
+            const line = String(call[0])
+            expect(line.startsWith('[model-relay] ')).toBe(true)
+            return JSON.parse(line.slice('[model-relay] '.length)) as Record<string, unknown>
+        })
+    }
+
+    async function waitForAudit(event: string, nth = 0): Promise<Record<string, unknown>> {
+        return vi.waitFor(() => {
+            const found = audits().filter((audit) => audit.event === event)
+            expect(found.length, `audit "${event}"`).toBeGreaterThan(nth)
+            return found[nth]!
+        }, { timeout: 5000, interval: 10 })
+    }
+
+    /** Wait until the runner's answer to stream `id` is complete (`end` or `error` frame). */
+    async function waitForEndOf(socket: FakeSocket, id: number): Promise<Record<string, unknown>> {
+        return vi.waitFor(() => {
+            const last = socket.textFrames().filter((frame) => frame.id === id && (frame.t === 'end' || frame.t === 'error'))
+            expect(last, `end of stream ${id}`).toHaveLength(1)
+            return last[0]!
+        }, { timeout: 5000, interval: 10 })
+    }
+
+    beforeEach(() => {
+        log.info.mockClear()
+        sockets.length = 0
+        hubEntry = 'https://hub.example.com'
+        previousToken = configuration.cliApiToken
+        configuration._setCliApiToken(HUB_TOKEN)
+    })
+
+    afterEach(async () => {
+        while (relays.length > 0) await relays.pop()!.stop()
+        while (servers.length > 0) {
+            const server = servers.pop()!
+            await new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+        configuration._setCliApiToken(previousToken)
+        vi.restoreAllMocks()
+    })
+
+    describe('relaySocketUrlFor', () => {
+        it('is the hub\'s relay path on the entry the runner is on, over WebSocket, naming the machine', () => {
+            expect(relaySocketUrlFor('https://hub.example.com', 'machine-1')).toBe('wss://hub.example.com/api/runner-relay?machineId=machine-1')
+            expect(relaySocketUrlFor('http://127.0.0.1:3006/', 'machine-1')).toBe('ws://127.0.0.1:3006/api/runner-relay?machineId=machine-1')
+            // A machine id is escaped.
+            expect(relaySocketUrlFor('https://hub.example.com', 'machine id')).toBe('wss://hub.example.com/api/runner-relay?machineId=machine+id')
+        })
+
+        it('keeps a path prefix of the hub entry, as the runner\'s other URLs to the hub do', () => {
+            expect(relaySocketUrlFor('https://example.com/hapi///', 'machine-1')).toBe('wss://example.com/hapi/api/runner-relay?machineId=machine-1')
+        })
+    })
+
+    describe('the socket to the hub', () => {
+        it('needs the hub\'s token, and refuses to start without it', () => {
+            configuration._setCliApiToken('')
+            expect(() => startRunnerRelay({ machineId: 'machine-1', keys: keyStore([]), hubEntry: () => hubEntry, socketFactory: (() => new FakeSocket('', {})) as unknown as NonNullable<RunnerRelayDeps['socketFactory']> }))
+                .toThrow("The relay socket needs the hub's token (CLI_API_TOKEN)")
+        })
+
+        it('connects to the hub with the runner\'s token, and audits that it did without the token', async () => {
+            const keys = keyStore([claudeKey('https://gw-a.example.com', 'sk-claude-for-gw-a')])
+            const { relay, socket } = startRelay(keys)
+
+            // One socket, to the hub's relay path, bearing the runner's token as the hub's CLI is asked to.
+            expect(sockets).toHaveLength(1)
+            expect(socket.url).toBe('wss://hub.example.com/api/runner-relay?machineId=machine-1')
+            expect(socket.headers).toEqual({ authorization: `Bearer ${HUB_TOKEN}` })
+            expect(socket.binaryType).toBe('arraybuffer')
+            expect(relay.connected()).toBe(false)
+
+            // The keys were read at once, and only their number is said.
+            expect(await waitForAudit('keys-read')).toEqual({ event: 'keys-read', gateways: 1 })
+
+            socket.open()
+            expect(relay.connected()).toBe(true)
+            expect(await waitForAudit('connected')).toEqual({ event: 'connected' })
+
+            const lines = log.info.mock.calls.map((call) => String(call[0]))
+            expect(lines).toHaveLength(2)
+            for (const line of lines) {
+                expect(line.startsWith('[model-relay] ')).toBe(true)
+                expect(line).not.toContain(HUB_TOKEN)
+                expect(line).not.toContain('sk-claude-for-gw-a')
+            }
+        })
+
+        it('a reading of the keys that fails is audited as no keys, not a crash', async () => {
+            const keys = keyStore([])
+            keys.state.fail = true
+            startRelay(keys)
+            expect(await waitForAudit('keys-read')).toEqual({ event: 'keys-read', gateways: 0 })
+        })
+
+        it('when the hub closes the socket, calls under way are cut, and the runner connects again, to the entry it is on by then', async () => {
+            let hang!: () => void
+            const gw = await startGateway((_req, res) => {
+                res.writeHead(200, { 'content-type': 'text/event-stream' })
+                res.write('event: message_start\n')
+                // Never ends: the hub goes away first.
+                hang = () => res.destroy()
+            })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            await vi.waitFor(() => expect(socket.binaryFrames().filter((frame) => frame.id === 1)).toHaveLength(1))
+
+            // The hub drops the connection.
+            socket.closeFromServer(1006, 'abnormal closure')
+            expect(await waitForAudit('disconnected')).toEqual({ event: 'disconnected', code: 1006, reason: 'abnormal closure' })
+            // The call that was under way is cut at once, and said to be the connection's doing.
+            await gw.closed
+            expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', end: 'error', reason: 'the connection to the hub dropped' })
+            expect(socket.textFrames().some((frame) => frame.t === 'end' && frame.id === 1)).toBe(false)
+            hang()
+
+            // The runner's entry moved while it was away (a failover): the new socket goes there.
+            hubEntry = 'https://fallback.example.com/'
+            await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
+            expect(sockets[1]!.url).toBe('wss://fallback.example.com/api/runner-relay?machineId=machine-1')
+            expect(sockets[1]!.headers).toEqual({ authorization: `Bearer ${HUB_TOKEN}` })
+        })
+
+        it('stop() closes the socket, ends the reconnects, forgets every admitted token, and cuts calls under way', async () => {
+            let hang!: () => void
+            const gw = await startGateway((_req, res) => {
+                res.writeHead(200, { 'content-type': 'text/event-stream' })
+                res.write('event: message_start\n')
+                // Never ends: the runner stops first.
+                hang = () => res.destroy()
+            })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-2', tokenHash: 'hash-2', sources: [source] }))
+            await waitForAudit('session-admitted', 1)
+            socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            await vi.waitFor(() => expect(socket.binaryFrames().filter((frame) => frame.id === 1)).toHaveLength(1))
+
+            const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+            await relay.stop()
+            expect(socket.closeCalls).toBe(1)
+            // The call under way is let go at once, and said to be the runner's stopping.
+            await gw.closed
+            expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', end: 'error', reason: 'this runner stopped' })
+            hang()
+
+            // The hub's side of the closing arrives afterwards: no reconnect follows a stopped relay.
+            socket.closeFromServer(1000, '')
+            const reconnects = setTimeoutSpy.mock.calls.filter((call) => /^function connect\(/.test(String(call[0])))
+            expect(reconnects).toHaveLength(0)
+            expect(sockets).toHaveLength(1)
+            // What was admitted is forgotten with it.
+            expect(relay.connected()).toBe(false)
+        })
+    })
+
+    describe('register', () => {
+        it('admits a session\'s token for the gateways this machine holds a key for — by agent, protocol and address — and refuses the others', async () => {
+            const gwA = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const gwB = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([
+                claudeKey(gwA.baseUrl, 'sk-claude-for-gw-a'),
+                dshKey(gwB.baseUrl, 'sk-dsh-openai-for-gw-b', 'openai-responses'),
+            ])
+            const { socket } = startRelay(keys)
+            socket.open()
+            socket.receiveText(JSON.stringify({
+                t: 'register',
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                sources: [
+                    gateway('src_aaaaaaaa', 'claude', 'anthropic-messages', gwA.baseUrl),
+                    gateway('src_bbbbbbbb', 'dsh', 'openai-responses', gwB.baseUrl),
+                    // The address of a key, but for another agent / another protocol / another address.
+                    gateway('src_cccccccc', 'dsh', 'anthropic-messages', gwA.baseUrl),
+                    gateway('src_dddddddd', 'dsh', 'anthropic-messages', gwB.baseUrl),
+                    gateway('src_eeeeeeee', 'dsh', 'openai-responses', 'https://elsewhere.example.com/v1'),
+                ],
+            }))
+
+            expect(await waitForAudit('session-admitted')).toEqual({
+                event: 'session-admitted',
+                session: 'sess-1',
+                gateways: ['src_aaaaaaaa', 'src_bbbbbbbb'],
+                refused: ['src_cccccccc', 'src_dddddddd', 'src_eeeeeeee'],
+            })
+            expect(keys.held).toHaveBeenCalled()
+        })
+
+        it('a machine that holds no key for any of the token\'s gateways admits it with nothing, and its calls are refused without a gateway being asked', async () => {
+            const keys = keyStore([])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_aaaaaaaa', 'claude', 'anthropic-messages', 'https://gw-a.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            expect(await waitForAudit('session-admitted')).toEqual({ event: 'session-admitted', session: 'sess-1', gateways: [], refused: ['src_aaaaaaaa'] })
+
+            socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'error', id: 1, message: 'this machine holds no key for that gateway (src_aaaaaaaa)' })
+            expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_aaaaaaaa', end: 'error', reasonCode: 'no-key', status: 0 })
+        })
+
+        it('the key in use follows the machine: once its key for the gateway is replaced, the next call is made with the new key, and nothing else changes', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-first')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            const open = (id: number) => socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            open(1)
+            await waitForEndOf(socket, 1)
+            expect(gw.seen[0]?.xApiKey).toBe('sk-first')
+
+            // The machine's key for the gateway was replaced (the key files changed): no word from the hub is needed.
+            keys.state.held = [dshKey(gw.baseUrl, 'sk-rotated')]
+            keys.state.stamp = 'stamp-2'
+            open(2)
+            await waitForEndOf(socket, 2)
+            expect(gw.seen[1]?.xApiKey).toBe('sk-rotated')
+            // The gateway that the machine no longer holds a key for is refused from then on.
+            keys.state.held = []
+            open(3)
+            await waitForEndOf(socket, 3)
+            expect(socket.textFrames().find((frame) => frame.id === 3)).toMatchObject({ t: 'error' })
+            expect(gw.seen).toHaveLength(2)
+            expect(JSON.stringify(socket.textFrames())).not.toContain('sk-rotated')
+            expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-rotated')
+        })
+
+        it('a call that arrives while its token is still being registered waits for that, and is then served', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            // Reading the keys takes a moment, as it does on a machine: the registration is still under way when the call comes.
+            let letGo!: () => void
+            const gate = new Promise<void>((resolve) => { letGo = resolve })
+            const held = keys.held.getMockImplementation()!
+            keys.held.mockImplementation(async () => { await gate; return held() })
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            // The hub sends the call right behind the registration.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 2, authStyle: 'x-api-key' }))
+            socket.receiveBinary(bodyFrame(1, '{}'))
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            expect(socket.textFrames().some((frame) => frame.id === 1 && frame.t === 'error')).toBe(false)
+
+            letGo()
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'end', id: 1 })
+            expect(gw.seen).toHaveLength(1)
+            expect(gw.seen[0]?.body).toBe('{}')
+        })
+    })
+
+    describe('open', () => {
+        it('makes the call to the gateway itself with the machine\'s key in the place the caller\'s protocol keeps it, and streams the gateway\'s answer back as head, data, end', async () => {
+            const gw = await startGateway((req, res) => {
+                if (req.url?.startsWith('/v1/messages')) {
+                    res.writeHead(200, { 'content-type': 'application/json', 'request-id': 'req_gw' })
+                    res.write('{"id":"msg_1",')
+                    setTimeout(() => res.end('"content":[]}'), 10)
+                    return
+                }
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end(JSON.stringify({ ok: true, path: req.url }))
+            })
+            const keys = keyStore([
+                dshKey(gw.baseUrl, 'sk-anthropic-for-gw'),
+                dshKey(gw.baseUrl, 'sk-openai-for-gw', 'openai-responses'),
+                dshKey(gw.baseUrl, 'sk-goog-for-gw', 'google-generative-ai'),
+            ])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const anthropic = gateway('src_aaaaaaaa', 'dsh', 'anthropic-messages', gw.baseUrl)
+            const openai = gateway('src_bbbbbbbb', 'dsh', 'openai-responses', gw.baseUrl)
+            const google = gateway('src_cccccccc', 'dsh', 'google-generative-ai', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [anthropic, openai, google] }))
+            await waitForAudit('session-admitted')
+
+            const openFrame = (id: number, source: ReturnType<typeof gateway>, path: string, authStyle: string, headers: Record<string, string>, body: string) => {
+                socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path, headers, bodyBytes: new TextEncoder().encode(body).byteLength, authStyle }))
+                socket.receiveBinary(bodyFrame(id, body))
+            }
+
+            // anthropic-messages: the key in x-api-key.
+            const claudeStyleBody = JSON.stringify({ model: 'glm-5.4', max_tokens: 8 })
+            openFrame(1, anthropic, '/v1/messages', 'x-api-key', { 'content-type': 'application/json', 'anthropic-beta': 'context-1m-2025-08-07' }, claudeStyleBody)
+            // openai-responses: the key as a bearer token.
+            const openaiBody = JSON.stringify({ model: 'gpt-x', input: 'hi' })
+            openFrame(2, openai, '/v1/responses', 'bearer', { 'content-type': 'application/json' }, openaiBody)
+            // google-generative-ai: the key in x-goog-api-key; the model is named in the path.
+            const googleBody = JSON.stringify({ contents: [] })
+            openFrame(3, google, '/models/gemini-4-neon:streamGenerateContent?alt=sse', 'x-goog-api-key', { 'content-type': 'application/json' }, googleBody)
+
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'end', id: 1 })
+            expect(await waitForEndOf(socket, 2)).toEqual({ t: 'end', id: 2 })
+            expect(await waitForEndOf(socket, 3)).toEqual({ t: 'end', id: 3 })
+
+            // Each gateway saw its key where its protocol keeps it, the caller's other headers, path and body — and never the relay's token.
+            expect(gw.seen).toEqual([
+                { method: 'POST', url: '/v1/messages', authorization: undefined, xApiKey: 'sk-anthropic-for-gw', googKey: undefined, anthropicBeta: 'context-1m-2025-08-07', contentType: 'application/json', body: claudeStyleBody },
+                { method: 'POST', url: '/v1/responses', authorization: 'Bearer sk-openai-for-gw', xApiKey: undefined, googKey: undefined, anthropicBeta: undefined, contentType: 'application/json', body: openaiBody },
+                { method: 'POST', url: '/models/gemini-4-neon:streamGenerateContent?alt=sse', authorization: undefined, xApiKey: undefined, googKey: 'sk-goog-for-gw', anthropicBeta: undefined, contentType: 'application/json', body: googleBody },
+            ])
+
+            // The head carries the gateway's status and what it said about the answer; the data is the gateway's bytes in order.
+            // What the gateway said about the answer, as it said it; the transport's own headers and the encoding the fetch undid are not repeated.
+            expect(socket.textFrames().find((frame) => frame.t === 'head' && frame.id === 1)).toMatchObject({
+                t: 'head', id: 1, status: 200, headers: { 'content-type': 'application/json', 'request-id': 'req_gw' },
+            })
+            expect(new TextDecoder().decode(socket.payloadOf(1))).toBe('{"id":"msg_1","content":[]}')
+            expect(new TextDecoder().decode(socket.payloadOf(2))).toBe(JSON.stringify({ ok: true, path: '/v1/responses' }))
+            expect(new TextDecoder().decode(socket.payloadOf(3))).toBe(JSON.stringify({ ok: true, path: '/models/gemini-4-neon:streamGenerateContent?alt=sse' }))
+            const secondHead = socket.textFrames().find((frame) => frame.t === 'head' && frame.id === 2)
+            expect(secondHead).toMatchObject({ t: 'head', id: 2, status: 200, headers: { 'content-type': 'application/json' } })
+            expect(secondHead?.headers).not.toHaveProperty('request-id')
+            expect(secondHead?.headers).not.toHaveProperty('content-length')
+
+            // One audit line per call: who, which gateway and model, how it ended, how much — never a key, the proxy's token, the token's hash, or what was said.
+            // (The lines come in the order the calls ended, which is the gateways' to decide.)
+            const calls = audits().filter((audit) => audit.event === 'call')
+            expect(calls).toHaveLength(3)
+            const byGateway = Object.fromEntries(calls.map((audit) => [audit.gateway, audit]))
+            expect(byGateway['src_aaaaaaaa']).toMatchObject({ session: 'sess-1', model: 'glm-5.4', status: 200, end: 'ok', reason: null, bytesIn: claudeStyleBody.length, bytesOut: '{"id":"msg_1","content":[]}'.length })
+            expect(byGateway['src_bbbbbbbb']).toMatchObject({ session: 'sess-1', model: 'gpt-x', status: 200, end: 'ok', bytesIn: openaiBody.length })
+            expect(byGateway['src_cccccccc']).toMatchObject({ session: 'sess-1', model: 'gemini-4-neon', status: 200, end: 'ok', bytesIn: googleBody.length })
+            expect(typeof byGateway['src_aaaaaaaa']?.ms).toBe('number')
+            const said = log.info.mock.calls.map(String).join('\n')
+            for (const secret of ['sk-anthropic-for-gw', 'sk-openai-for-gw', 'sk-goog-for-gw', 'hash-1', 'hapi-proxy-', claudeStyleBody, 'msg_1']) expect(said).not.toContain(secret)
+        })
+
+        it('a call whose body comes in pieces is made once, whole, when the last piece is in', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            const body = new TextEncoder().encode(JSON.stringify({ model: 'glm-5.4', messages: [{ role: 'user', content: 'x'.repeat(2000) }] }))
+            socket.receiveText(JSON.stringify({ t: 'open', id: 5, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: body.byteLength, authStyle: 'bearer' }))
+            const [first, second] = cut(body, 1000)
+            const [secondA, secondB] = cut(second, 600)
+            socket.receiveBinary(bodyFrame(5, first))
+            socket.receiveBinary(bodyFrame(5, secondA))
+            // Not all of it yet: the gateway is not asked.
+            await new Promise((resolve) => setTimeout(resolve, 30))
+            expect(gw.seen).toEqual([])
+            expect(socket.textFrames()).toEqual([])
+
+            socket.receiveBinary(bodyFrame(5, secondB))
+            expect(await waitForEndOf(socket, 5)).toEqual({ t: 'end', id: 5 })
+            expect(gw.seen).toHaveLength(1)
+            expect(gw.seen[0]?.body).toBe(new TextDecoder().decode(body))
+            expect(gw.seen[0]?.authorization).toBe('Bearer sk-dsh-real')
+        })
+
+        it('an unknown token, a token of another session, or a gateway that was refused is answered with an error frame at once, and no gateway is asked', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const admitted = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            const refused = gateway('src_cccccccc', 'dsh', 'openai-responses', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [admitted, refused] }))
+            await waitForAudit('session-admitted')
+
+            const open = (id: number, tokenHash: string, session: string, source: ReturnType<typeof gateway>, bodyBytes = 0) =>
+                socket.receiveText(JSON.stringify({ t: 'open', id, session, tokenHash, source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes, authStyle: 'x-api-key' }))
+
+            open(1, 'not-a-known-hash', 'sess-1', admitted)
+            open(2, 'hash-1', 'sess-other', admitted)
+            open(3, 'hash-1', 'sess-1', refused)
+            // A body announced for a call that is refused is dropped with it.
+            open(4, 'hash-1', 'sess-1', refused, 10)
+            socket.receiveBinary(bodyFrame(4, '0123456789'))
+
+            await vi.waitFor(() => expect(audits().filter((audit) => audit.event === 'call')).toHaveLength(4))
+            expect(socket.textFrames()).toEqual([
+                { t: 'error', id: 1, message: 'not a token this machine admitted for that session' },
+                { t: 'error', id: 2, message: 'not a token this machine admitted for that session' },
+                { t: 'error', id: 3, message: 'this machine holds no key for that gateway (src_cccccccc)' },
+                { t: 'error', id: 4, message: 'this machine holds no key for that gateway (src_cccccccc)' },
+            ])
+            expect(gw.seen).toEqual([])
+            expect(socket.sent.filter((frame) => typeof frame !== 'string')).toEqual([])
+            const refusals = audits().filter((audit) => audit.event === 'call')
+            expect(refusals.map((audit) => [audit.gateway, audit.reasonCode, audit.session, audit.bytesIn])).toEqual([
+                ['src_bbbbbbbb', 'not-admitted', 'sess-1', 0],
+                ['src_bbbbbbbb', 'not-admitted', 'sess-other', 0],
+                ['src_cccccccc', 'no-key', 'sess-1', 0],
+                ['src_cccccccc', 'no-key', 'sess-1', 10],
+            ])
+            for (const audit of refusals) expect(audit).toMatchObject({ model: null, status: 0, end: 'error', bytesOut: 0, ms: 0 })
+        })
+
+        it('a gateway that cannot be reached from this machine is answered with an error frame naming the failure, never the key', async () => {
+            const nowhere = 'http://127.0.0.1:1'
+            const keys = keyStore([dshKey(nowhere, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', nowhere)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            socket.receiveText(JSON.stringify({ t: 'open', id: 9, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 2, authStyle: 'x-api-key' }))
+            socket.receiveBinary(bodyFrame(9, '{}'))
+
+            const last = await waitForEndOf(socket, 9)
+            expect(last.t).toBe('error')
+            expect(String(last.message)).toMatch(/^the gateway could not be reached from this machine: /)
+            expect(String(last.message)).not.toContain('sk-dsh-real')
+            expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', status: 0, end: 'error' })
+            expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-dsh-real')
+        })
+
+        it('a gateway\'s failure status is the caller\'s to see: the head says what the gateway said', async () => {
+            const gw = await startGateway((_req, res) => {
+                res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' })
+                res.end('{"error":{"type":"rate_limit_error","message":"slow down"}}')
+            })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            socket.receiveText(JSON.stringify({ t: 'open', id: 3, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
+            expect(await waitForEndOf(socket, 3)).toEqual({ t: 'end', id: 3 })
+            // The status is passed on as it was; the call itself went well.
+            expect(socket.textFrames().find((frame) => frame.t === 'head' && frame.id === 3)).toMatchObject({ status: 429 })
+            expect(new TextDecoder().decode(socket.payloadOf(3))).toBe('{"error":{"type":"rate_limit_error","message":"slow down"}}')
+            expect(await waitForAudit('call')).toMatchObject({ status: 429, end: 'ok', reason: null })
+        })
+
+        it('abort cuts the call under way: the gateway stops being asked, nothing more is sent for it, and the record says who cut it', async () => {
+            const gw = await startGateway((_req, res) => {
+                res.writeHead(200, { 'content-type': 'text/event-stream' })
+                res.write('event: message_start\ndata: {}\n\n')
+                // A long answer that never finishes.
+            })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            socket.receiveText(JSON.stringify({ t: 'open', id: 11, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            await vi.waitFor(() => expect(socket.binaryFrames().filter((frame) => frame.id === 11)).toHaveLength(1))
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 11, reason: 'cancelled by the session' }))
+
+            // The runner lets go of the gateway at once.
+            await gw.closed
+            expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', status: 200, end: 'cancelled', reason: 'cancelled by the session' })
+            const afterAbort = socket.textFrames().length
+            await new Promise((resolve) => setTimeout(resolve, 30))
+            // No `end` or `error` follows: the hub knows, it asked.
+            expect(socket.textFrames()).toHaveLength(afterAbort)
+            expect(socket.textFrames().some((frame) => frame.id === 11 && (frame.t === 'end' || frame.t === 'error'))).toBe(false)
+
+            // Cut by the hub without a reason said: recorded as the hub's cut.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 12, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            await vi.waitFor(() => expect(socket.binaryFrames().filter((frame) => frame.id === 12)).toHaveLength(1))
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 12 }))
+            expect(await waitForAudit('call', 1)).toMatchObject({ end: 'error', reason: 'cut by the hub' })
+        })
+    })
+
+    describe('revoke', () => {
+        it('drops a session\'s admitted tokens — one when its hash is named — and refuses their calls from then on', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-2', sources: [source] }))
+            await waitForAudit('session-admitted', 1)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-2', tokenHash: 'hash-3', sources: [source] }))
+            await waitForAudit('session-admitted', 2)
+
+            const open = (id: number, tokenHash: string, session: string) =>
+                socket.receiveText(JSON.stringify({ t: 'open', id, session, tokenHash, source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+
+            // Only the token named.
+            socket.receiveText(JSON.stringify({ t: 'revoke', session: 'sess-1', tokenHash: 'hash-1' }))
+            expect(await waitForAudit('session-revoked')).toEqual({ event: 'session-revoked', session: 'sess-1', withdrawn: 1 })
+            open(1, 'hash-1', 'sess-1')
+            await waitForEndOf(socket, 1)
+            expect(socket.textFrames().find((frame) => frame.id === 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session' })
+            // The session's other token still works.
+            open(2, 'hash-2', 'sess-1')
+            expect(await waitForEndOf(socket, 2)).toEqual({ t: 'end', id: 2 })
+
+            // The whole session.
+            socket.receiveText(JSON.stringify({ t: 'revoke', session: 'sess-1' }))
+            expect(await waitForAudit('session-revoked', 1)).toEqual({ event: 'session-revoked', session: 'sess-1', withdrawn: 1 })
+            open(3, 'hash-2', 'sess-1')
+            await waitForEndOf(socket, 3)
+            expect(socket.textFrames().find((frame) => frame.id === 3)).toMatchObject({ t: 'error' })
+
+            // Another session's token is not touched, and revoking what is not admitted says nothing.
+            open(4, 'hash-3', 'sess-2')
+            expect(await waitForEndOf(socket, 4)).toEqual({ t: 'end', id: 4 })
+            const before = audits().filter((audit) => audit.event === 'session-revoked').length
+            socket.receiveText(JSON.stringify({ t: 'revoke', session: 'sess-nobody' }))
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            expect(audits().filter((audit) => audit.event === 'session-revoked')).toHaveLength(before)
+        })
+    })
+
+    describe('frames that cannot be read', () => {
+        it('are dropped, and the runner goes on', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText('not json')
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 99 }))
+            socket.receiveBinary(new Uint8Array(3))
+            socket.receiveBinary(bodyFrame(99, 'nobody asked for this'))
+            await new Promise((resolve) => setTimeout(resolve, 20))
+
+            // Nothing answered, nothing crashed: the token is still admitted and served.
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'end', id: 1 })
+            expect(socket.textFrames().filter((frame) => frame.id === 99)).toEqual([])
+            expect(gw.seen).toHaveLength(1)
+        })
+    })
+})

@@ -83,11 +83,14 @@ import type {
 } from '@hapi/protocol/apiTypes'
 import {
     CollectModelSetupResponseSchema,
+    CollectModelSetupV2ResponseSchema,
     ProbeModelSourcesResponseSchema,
+    type CollectModelSetupRequest,
     type CollectModelSetupResponse,
+    type CollectModelSetupV2Response,
+    type ModelLaunchPlan,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
-    type SessionLaunchPlan,
 } from '@hapi/protocol/modelCatalog'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
@@ -124,7 +127,7 @@ export type SpawnLaunchPlanner = (context: {
     agent: AgentFlavor
     model?: string | null
     sessionId?: string
-}) => Promise<{ launch?: SessionLaunchPlan; model?: string | null } | null>
+}) => Promise<{ launch?: ModelLaunchPlan; model?: string | null } | null>
 
 export class RpcTargetMissingError extends Error {
     readonly code: 'handler-not-registered' | 'socket-disconnected' | 'foreign-namespace'
@@ -314,8 +317,8 @@ export class RpcGateway {
             copilotAgentMode?: CopilotAgentMode
             autoBridgeTransientModelErrors?: boolean
         },
-        /** What the hub's model catalog says the session's agent should run on from now on (carries keys). */
-        extra?: { launch?: SessionLaunchPlan; respawn?: boolean }
+        /** What the hub's model catalog says the session's agent should run on from now on (no key in it). */
+        extra?: { launch?: ModelLaunchPlan; respawn?: boolean }
     ): Promise<unknown> {
         return await this.sessionRpc(sessionId, RPC_METHODS.SetSessionConfig, {
             ...config,
@@ -414,9 +417,14 @@ export class RpcGateway {
         this.spawnLaunchPlanner = planner
     }
 
-    async collectModelSetup(machineId: string): Promise<CollectModelSetupResponse> {
-        const result = await this.machineRpc(machineId, RPC_METHODS.CollectModelSetup, {}, MODEL_CATALOG_RPC_TIMEOUT_MS)
-        return CollectModelSetupResponseSchema.parse(result)
+    /**
+     * Read what a machine uses. Asked with `{ shape: 2 }` a runner of this build answers without any
+     * key value; the answer of a runner of an earlier build (which still holds keys) is read as it is.
+     */
+    async collectModelSetup(machineId: string, request: CollectModelSetupRequest = {}): Promise<CollectModelSetupV2Response | CollectModelSetupResponse> {
+        const result = await this.machineRpc(machineId, RPC_METHODS.CollectModelSetup, request, MODEL_CATALOG_RPC_TIMEOUT_MS)
+        const current = CollectModelSetupV2ResponseSchema.safeParse(result)
+        return current.success ? current.data : CollectModelSetupResponseSchema.parse(result)
     }
 
     async probeModelSources(machineId: string, request: ProbeModelSourcesRequest): Promise<ProbeModelSourcesResponse> {
@@ -461,7 +469,7 @@ export class RpcGateway {
         }
     > {
         try {
-            let launch: SessionLaunchPlan | undefined
+            let launch: ModelLaunchPlan | undefined
             if (this.spawnLaunchPlanner && (agent === 'claude' || agent === 'dsh')) {
                 // The catalog only ever narrows what a session runs on. When it cannot
                 // answer, the session starts as it would have without it.

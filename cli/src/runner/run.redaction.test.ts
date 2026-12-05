@@ -59,4 +59,47 @@ describe('redactSpawnOptionsForLog', () => {
         }
         expect(redactSpawnOptionsForLog(options)).toEqual(options)
     })
+
+    it('redacts a plan of this build the same way, and the session token in its relay with it', () => {
+        const secretToken = 'oauth-secret-token-xyz'
+        const sessionToken = 'sess-token-0123456789abcdef-fedcba'
+
+        const options: SpawnSessionOptions = {
+            directory: '/tmp/project',
+            agent: 'dsh',
+            model: '["hapi-bbbbbbbb","m1"]',
+            token: secretToken,
+            hubEntry: 'https://hub.example.com',
+            launch: {
+                catalogRevision: 7,
+                claude: {
+                    sourceId: 'src_aaaaaaaa',
+                    baseUrl: 'https://gw.example.com',
+                    env: { ANTHROPIC_MODEL: 'glm-5.4[1m]' },
+                    keyHere: true,
+                },
+                dsh: {
+                    routes: [
+                        { route: 'hapi-bbbbbbbb', displayName: 'Gateway B', sourceId: 'src_bbbbbbbb', baseUrl: 'https://gw-b.example.com', apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb', models: [{ id: 'm1' }], keyHere: false },
+                        { route: 'hapi-cccccccc', displayName: 'Gateway C', sourceId: 'src_cccccccc', baseUrl: 'https://gw-c.example.com', apiKeyEnv: 'HAPI_DSH_KEY_cccccccc', models: [{ id: 'm2' }], keyHere: false },
+                    ],
+                },
+                relay: { token: sessionToken, sources: ['src_bbbbbbbb', 'src_cccccccc'] },
+            },
+        }
+
+        const redacted = redactSpawnOptionsForLog(options)
+        const serialized = JSON.stringify(redacted)
+
+        expect(serialized).not.toContain(secretToken)
+        expect(serialized).not.toContain(sessionToken)
+        expect(redacted.hubEntry).toBe('https://hub.example.com')
+        expect(redacted.launch).toEqual({
+            catalogRevision: 7,
+            claude: { sourceId: 'src_aaaaaaaa', env: '[redacted]' },
+            dsh: { routesCount: 2 },
+            // What the token is good for is said as a count; the token itself never.
+            relay: { sources: 2 },
+        })
+    })
 })

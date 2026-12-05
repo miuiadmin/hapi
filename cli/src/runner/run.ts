@@ -53,7 +53,7 @@ import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewar
 import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
-import { HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch';
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch';
 
 /**
  * Strip secret material (`token` and model-catalog `launch` keys) from spawn
@@ -72,6 +72,10 @@ export function redactSpawnOptionsForLog(options: SpawnSessionOptions): Record<s
         : {}),
       ...(options.launch.dsh
         ? { dsh: { routesCount: options.launch.dsh.routes.length } }
+        : {}),
+      // The session's token for the hub's entry is in the plan of this build: it is not logged either.
+      ...('relay' in options.launch && options.launch.relay
+        ? { relay: { sources: options.launch.relay.sources.length } }
         : {})
     };
   }
@@ -920,7 +924,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         if (options.launch) {
           extraEnv = {
             ...extraEnv,
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(options.launch)
+            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(options.launch),
+            // Where the session's calls to the hub's entry go: the entry this runner is on.
+            ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {})
           };
         }
 

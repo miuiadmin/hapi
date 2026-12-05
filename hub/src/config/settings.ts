@@ -102,7 +102,7 @@ export interface Settings {
     agentModelConfig?: import('@hapi/protocol/agentModelConfig').HubAgentModelConfig
     /**
      * One model list for every machine: the gateways with a key per agent and
-     * the models each offers. Holds secrets; absent until the first runner
+     * the models each offers. Holds no key; absent until the first runner
      * that can be read has been read.
      */
     modelCatalog?: import('@hapi/protocol/modelCatalog').ModelCatalog

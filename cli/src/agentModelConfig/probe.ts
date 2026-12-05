@@ -6,6 +6,7 @@ import {
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
+import { MachineKeyStore, keyFor } from '@/modelRelay/machineKeys'
 
 const DEFAULT_TIMEOUT_MS = 8_000
 const DEFAULT_CONCURRENCY = 4
@@ -41,6 +42,8 @@ export type ProbeModelSourcesDeps = {
     fetch?: typeof globalThis.fetch
     timeoutMs?: number
     concurrency?: number
+    /** This machine's keys, as its runner holds them; read from the machine when not given. */
+    keys?: MachineKeyStore
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
@@ -370,8 +373,10 @@ async function runWithConcurrency<T>(tasks: ReadonlyArray<() => Promise<T>>, con
 }
 
 /**
- * Probe each catalog gateway from this machine with each agent's key and return
- * reachability + discovered model ids. Never returns response bodies or keys.
+ * Try gateways from this machine — with this machine's own keys, which the
+ * request does not carry — and return reachability + discovered model ids. A
+ * gateway this machine holds no key for is `skipped`. Never returns response
+ * bodies or keys.
  */
 export async function probeModelSources(
     request: ProbeModelSourcesRequest | unknown,
@@ -386,6 +391,7 @@ export async function probeModelSources(
     const fetchImpl = deps.fetch ?? globalThis.fetch
     const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const concurrency = deps.concurrency ?? DEFAULT_CONCURRENCY
+    const held = await (deps.keys ?? new MachineKeyStore()).held()
 
     type Slot = { sourceIndex: number; agent: 'claude' | 'dsh' }
     const slots: Slot[] = []
@@ -393,11 +399,13 @@ export async function probeModelSources(
 
     for (let i = 0; i < parsed.data.sources.length; i += 1) {
         const source = parsed.data.sources[i]
+        const claudeKey = keyFor(held, 'claude', 'anthropic-messages', source.baseUrl)?.value
+        const dshKey = keyFor(held, 'dsh', source.protocol ?? DSH_DEFAULT_PROTOCOL, source.baseUrl)?.value
         slots.push({ sourceIndex: i, agent: 'claude' })
-        tasks.push(() => probeSingleKey(source.baseUrl, source.claudeKey, source.probeModel, fetchImpl, timeoutMs))
+        tasks.push(() => probeSingleKey(source.baseUrl, claudeKey, source.probeModel, fetchImpl, timeoutMs))
 
         slots.push({ sourceIndex: i, agent: 'dsh' })
-        tasks.push(() => probeSingleKey(source.baseUrl, source.dshKey, source.probeModel, fetchImpl, timeoutMs, source.protocol))
+        tasks.push(() => probeSingleKey(source.baseUrl, dshKey, source.probeModel, fetchImpl, timeoutMs, source.protocol))
     }
 
     const flatResults = await runWithConcurrency(tasks, concurrency)

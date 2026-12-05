@@ -1,4 +1,4 @@
-import type { AgentFlavor, CopilotAgentMode, SessionLaunchPlan } from '@hapi/protocol'
+import type { AgentFlavor, CopilotAgentMode, ModelLaunchPlan, SessionLaunchPlan } from '@hapi/protocol'
 
 export interface SpawnSessionOptions {
     machineId?: string
@@ -30,7 +30,10 @@ export interface SpawnSessionOptions {
     resumeSessionAt?: string
     /** What the hub's model catalog says this session starts with (gateway,
      * keys, models). Carries secrets: never log it. */
-    launch?: SessionLaunchPlan
+    /** The hub's plan for the session: without a key (this build), or — from a hub of the previous build — the wrapper's own shape with keys in it. */
+    launch?: ModelLaunchPlan | SessionLaunchPlan
+    /** The hub entry the runner is on (its session's calls to the hub's entry go there too). */
+    hubEntry?: string
     /** Runner-internal post-create containment revalidation. Never serialized. */
     validateDirectory?: (path: string) => Promise<boolean>
 }

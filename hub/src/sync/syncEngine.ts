@@ -26,7 +26,8 @@ import { readAutoTitlePerTurnEnabled } from '../config/autoTitlePerTurn'
 import { readAgentModelConfig, writeAgentModelConfig } from '../config/agentModelConfig'
 import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
 import { ModelCatalogService, ModelUnavailableError } from './modelCatalogService'
-import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import type { ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
+import type { ModelRelayService } from '../relay/modelRelay'
 import type {
     AgentModelConfigMachineStatus,
     AgentModelConfigStatusResponse,
@@ -551,12 +552,22 @@ export class SyncEngine {
         return this.agentModelConfigCoordinator
     }
     private modelCatalogService: ModelCatalogService | null = null
+    private modelRelay: ModelRelayService | null = null
+    /** Calls between runners: the hub's entry and the runners' relay sockets. The catalog tells it its gateways; sessions' tokens are its to give and withdraw. */
+    setModelRelay(relay: ModelRelayService): void {
+        this.modelRelay = relay
+        this.modelCatalogService?.setRelay(relay)
+    }
+    getModelRelay(): ModelRelayService | null {
+        return this.modelRelay
+    }
     /** One model list for every machine: reads each runner's gateways, keys and models, answers its pickers and says what its sessions start with. */
     private get modelCatalog(): ModelCatalogService {
         if (!this.modelCatalogService) {
             this.modelCatalogService = new ModelCatalogService({
                 dataDir: () => this.resolveSettingsDataDir(),
-                collect: (machineId) => this.rpcGateway.collectModelSetup(machineId),
+                collect: (machineId, request) => this.rpcGateway.collectModelSetup(machineId, request),
+                relay: this.modelRelay ?? undefined,
                 probe: (machineId, request) => this.rpcGateway.probeModelSources(machineId, request),
                 listMachines: () => this.machineCache.getMachinesByNamespace('default'),
                 getMachine: (machineId) => this.machineCache.getMachine(machineId),
@@ -3365,12 +3376,17 @@ export class SyncEngine {
         health?: unknown
         aliveSessions?: string[]
         agentModelConfig?: MachineAgentModelConfigReport
+        /** Of the files that hold the machine's setup, as its runner sees them now (a runner that can carry dsh routes sends it). */
+        modelSetup?: { fingerprint?: unknown }
     }): void {
         const wasActive = this.machineCache.getMachine(payload.machineId)?.active === true
         this.machineCache.handleMachineAlive(payload)
         const machine = this.machineCache.getMachine(payload.machineId)
         const nowActive = machine?.active === true
-        this.modelCatalog.handleMachineAlive(payload.machineId, nowActive)
+        const setupFingerprint = typeof payload.modelSetup?.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(payload.modelSetup.fingerprint)
+            ? payload.modelSetup.fingerprint
+            : undefined
+        this.modelCatalog.handleMachineAlive(payload.machineId, nowActive, setupFingerprint)
         if (!wasActive && nowActive) {
             // Runner recovery: requeue wakes whose rapid-retry budget expired.
             this.requeuePendingJobTerminalWakes()
@@ -3652,6 +3668,8 @@ export class SyncEngine {
             deliveryMode?: MessageDeliveryMode
         }
     ): Promise<{ cancelledBeforeArrival: true } | void> {
+        // The session is in use: the token it reaches other machines' gateways with is not idle.
+        this.modelRelay?.touch(sessionId)
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
@@ -5751,6 +5769,8 @@ export class SyncEngine {
 
     async archiveSession(sessionId: string): Promise<void> {
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
+        // The session is over: what it was given to reach other machines' gateways is withdrawn.
+        this.modelRelay?.revokeSession(sessionId)
         const existing = this.archiveRequests.get(sessionId)
         if (existing) return existing
         const operation = this.archiveSessionOnce(sessionId)
@@ -6235,6 +6255,7 @@ export class SyncEngine {
             throw new Error('Archived fork is pending; reconcile it before deleting the source')
         }
         await this.sessionCache.deleteSession(sessionId)
+        this.modelRelay?.revokeSession(sessionId)
         this.titleTurnCompletedIds.delete(sessionId)
         this.automaticTitleSuggestionService.forgetSession(sessionId)
         this.releaseSessionEnumerations(sessionId)
@@ -6254,7 +6275,7 @@ export class SyncEngine {
             autoBridgeTransientModelErrors?: boolean
         },
         /** Set by callers that are not a model pick from the catalog. */
-        extra?: { launch?: SessionLaunchPlan; respawn?: boolean }
+        extra?: { launch?: ModelLaunchPlan; respawn?: boolean }
     ): Promise<void> {
         const session = this.sessionCache.getSession(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
@@ -6326,7 +6347,7 @@ export class SyncEngine {
         sessionId: string,
         session: Session | undefined,
         config: { model?: unknown }
-    ): Promise<{ model?: string | null; launch?: SessionLaunchPlan; sourceId: string | null } | null> {
+    ): Promise<{ model?: string | null; launch?: ModelLaunchPlan; sourceId: string | null } | null> {
         const machineId = session?.metadata?.machineId
         if (config.model === undefined || !machineId) return null
         const agent = session.metadata?.flavor ?? 'claude'
@@ -6334,10 +6355,11 @@ export class SyncEngine {
         const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId, purpose: 'switch' })
         if (!plan) return null
         if (plan.unavailable) throw new ModelUnavailableError(plan.unavailable)
-        if (session.metadata?.capabilities?.modelCatalogLaunch !== true) {
-            // The session's agent process was started by a CLI from before the
-            // catalog: it cannot be told which gateway to run on. A model of the
-            // machine's own gateway still works; one of another gateway is refused.
+        // The session's agent process was started by a CLI from before the
+        // catalog could hand it gateways whose key is on another machine: it
+        // cannot be given such a plan. A model of the machine's own gateway
+        // still works; one of another gateway is refused.
+        if (session.metadata?.capabilities?.modelRelay !== true) {
             if (!plan.ownGateway) {
                 throw new ModelUnavailableError(
                     { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: 'session-started-before-catalog' },
@@ -8986,6 +9008,7 @@ export class SyncEngine {
             const fromCatalog = await this.modelCatalog.listDshModels(machineId, {
                 model: session.model,
                 modelSourceId: session.metadata?.modelSourceId,
+                canRelay: session.metadata?.capabilities?.modelRelay === true,
             })
             if (fromCatalog) {
                 // The live process alone knows which model the session is on right now and which reasoning efforts it offers.

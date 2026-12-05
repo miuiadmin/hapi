@@ -3,28 +3,50 @@ import {
     CATALOG_DSH_KEY_ENV_PATTERN,
     CATALOG_DSH_ROUTE_PATTERN,
     CLAUDE_LAUNCH_ENV_KEY_SET,
+    CollectModelSetupRequestSchema,
     CollectModelSetupResponseSchema,
-    DSH_PROTOCOLS,
+    CollectModelSetupV2ResponseSchema,
     DSH_DEFAULT_PROTOCOL,
+    DSH_PROTOCOLS,
+    MODEL_CALL_PREFIX,
+    MODEL_CATALOG_READ_VERSION,
+    MODEL_RELAY_AUDIT_DAYS,
+    MODEL_RELAY_FRAME,
+    MODEL_RELAY_MAX_BODY_BYTES,
+    MODEL_RELAY_MAX_CALL_MS,
+    MODEL_RELAY_TOKEN_IDLE_MS,
+    ModelCallAuditResponseSchema,
+    ModelCallAuditRowSchema,
+    ModelCatalogMachineStatusSchema,
     ModelCatalogSchema,
+    ModelCatalogSourceSchema,
+    ModelCatalogSourceViewSchema,
+    ModelLaunchPlanSchema,
     ProbeModelSourcesRequestSchema,
     ProbeModelSourcesResponseSchema,
     SessionLaunchPlanSchema,
+    UpdateModelCatalogSourceRequestSchema,
     catalogKeyEnvName,
     catalogRouteName,
     claudeCatalogValue,
     claudeModelString,
     dshModelValue,
-    maskKey,
+    findInlineSecret,
+    isSecretConfigEntry,
     parseClaudeCatalogValue,
     parseDshModelValue,
     sourceIdOfCatalogRoute,
     stripClaude1mSuffix,
 } from './modelCatalog'
+import { MetadataSchema } from './schemas'
 import { CURRENT_MACHINE_CAPABILITIES, MACHINE_CAPABILITIES, REQUIRED_MACHINE_CAPABILITIES } from './runnerCapabilities'
 import { RPC_METHODS } from './rpcMethods'
 
 const SOURCE_ID = 'src_1a2b3c4d'
+const OTHER_ID = 'src_9f8e7d6c'
+const URL_ = 'https://gw.example.com'
+/** A made-up key: what a runner of the previous build still sends, and what no schema here may keep. */
+const OLD_KEY = 'k-not-a-real-key-0001'
 
 describe('model catalog contract', () => {
     it('names the dsh route and the key variable of a source, and finds the source again', () => {
@@ -59,18 +81,13 @@ describe('model catalog contract', () => {
         expect(stripClaude1mSuffix('glm-5.4[1m]')).toBe('glm-5.4')
         expect(stripClaude1mSuffix('glm-5.4[1M]')).toBe('glm-5.4')
         expect(stripClaude1mSuffix('glm-5.4')).toBe('glm-5.4')
-        const source = { id: SOURCE_ID, name: 'home', baseUrl: 'https://gw.example.com', claude: { apiKey: 'k', keyEdited: false, authEnvName: 'ANTHROPIC_AUTH_TOKEN' as const, context1m: true }, dsh: { apiKey: 'k', keyEdited: false }, discoveredAt: null }
+        const source = { id: SOURCE_ID, name: 'home', baseUrl: URL_, claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN' as const, context1m: true }, dsh: {}, discoveredAt: null }
         const model = { id: 'm_00000001', sourceId: SOURCE_ID, model: 'glm-5.4', shownInPicker: true, origin: 'machine' as const, agents: ['claude', 'dsh'] as Array<'claude' | 'dsh'> }
         expect(claudeModelString(source, model)).toBe('glm-5.4[1m]')
-        expect(claudeModelString({ ...source, claude: { ...source.claude!, context1m: false } }, model)).toBe('glm-5.4')
+        expect(claudeModelString({ ...source, claude: { ...source.claude, context1m: false } }, model)).toBe('glm-5.4')
         expect(claudeModelString({ ...source, claude: undefined }, { ...model, claudeModel: 'glm-5.4-thinking' })).toBe('glm-5.4-thinking')
         // Uppercase [1M] stored from a machine config is normalized to lowercase [1m].
         expect(claudeModelString(source, { ...model, claudeModel: 'deepseek-v4-flash-aipm[1M]' })).toBe('deepseek-v4-flash-aipm[1m]')
-    })
-
-    it('shows a key only by its last four characters', () => {
-        expect(maskKey('sk-abcdef1234')).toBe('••••1234')
-        expect(maskKey('sk-a')).toBe('••••')
     })
 
     it('limits a Claude launch plan to the environment keys the catalog may set', () => {
@@ -81,116 +98,238 @@ describe('model catalog contract', () => {
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('PATH')).toBe(false)
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.has('HAPI_API_URL')).toBe(false)
         expect(CLAUDE_LAUNCH_ENV_KEY_SET.size).toBe(21)
-        // Empty-string blankers are allowed so `--settings` suppresses conflicting user env keys.
-        expect(() => SessionLaunchPlanSchema.parse({
-            catalogRevision: 1,
-            claude: { sourceId: SOURCE_ID, env: { ANTHROPIC_BASE_URL: 'https://gw.example.com', ANTHROPIC_AUTH_TOKEN: 'k', ANTHROPIC_API_KEY: '', CLAUDE_CODE_USE_BEDROCK: '' } },
-        })).not.toThrow()
     })
 
-    it('accepts a catalog with two keys on one gateway and rejects a key on any view or picker answer', () => {
-        const catalog = ModelCatalogSchema.parse({
+    it('keeps no key in a stored gateway, and drops the keys and route tables an earlier version stored', () => {
+        const source = ModelCatalogSourceSchema.parse({
+            id: SOURCE_ID, name: 'home', baseUrl: URL_,
+            claude: { apiKey: OLD_KEY, keyEdited: true, authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true },
+            dsh: { apiKey: OLD_KEY, keyEdited: false, protocol: 'openai-responses', provider: { reasoning: 'high' } },
+            discoveredAt: null,
+        })
+        expect(source.claude).toEqual({ authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true })
+        expect(source.dsh).toEqual({ protocol: 'openai-responses', provider: { reasoning: 'high' } })
+        expect(JSON.stringify(source)).not.toContain(OLD_KEY)
+        // The page shows the stored gateway as it is: there is nothing in it that is a secret.
+        expect(ModelCatalogSourceViewSchema).toBe(ModelCatalogSourceSchema)
+
+        const stored = {
             revision: 1,
             updatedAt: 1,
-            sources: [{ id: SOURCE_ID, name: 'home', baseUrl: 'https://gw.example.com', claude: { apiKey: 'k1', keyEdited: false, authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true }, dsh: { apiKey: 'k2', keyEdited: true }, discoveredAt: null }],
+            sources: [{ id: SOURCE_ID, name: 'home', baseUrl: URL_, claude: { apiKey: OLD_KEY, keyEdited: false, authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true }, dsh: { apiKey: OLD_KEY, keyEdited: true }, discoveredAt: null }],
             models: [{ id: 'm_00000001', sourceId: SOURCE_ID, model: 'glm-5.4', agents: ['claude', 'dsh'], shownInPicker: true, origin: 'machine' }],
-            machines: { m1: { name: 'home', collectedAt: 1, claude: { status: 'managed', ownSourceId: SOURCE_ID, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } }, dsh: { status: 'legacy', defaultModelId: null } } },
-        })
-        expect(catalog.sources[0]?.dsh?.apiKey).toBe('k2')
-        // An address with a password in it is not a gateway.
+            machines: {
+                m1: {
+                    name: 'work', collectedAt: 1, readWith: 2,
+                    claude: { status: 'managed', ownSourceId: SOURCE_ID, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
+                    dsh: { status: 'routes', defaultModelId: null, ownPiAi: { shadow: { apiKey: OLD_KEY, api: 'anthropic-messages' } }, routeSources: { shadow: SOURCE_ID } },
+                },
+            },
+        }
+        const catalog = ModelCatalogSchema.parse(stored)
+        expect(JSON.stringify(catalog)).not.toContain(OLD_KEY)
+        expect(catalog.machines.m1?.dsh?.ownPiAi).toBeUndefined()
+        expect(catalog.machines.m1?.dsh?.routeSources).toBeUndefined()
+        // An address with a password in it is not a gateway; neither is another scheme.
         expect(() => ModelCatalogSchema.parse({ ...catalog, sources: [{ ...catalog.sources[0]!, baseUrl: 'https://user:pw@gw.example.com' }] })).toThrow()
         expect(() => ModelCatalogSchema.parse({ ...catalog, sources: [{ ...catalog.sources[0]!, baseUrl: 'ftp://gw.example.com' }] })).toThrow()
         // A model must say which agents can reach it.
         expect(() => ModelCatalogSchema.parse({ ...catalog, models: [{ ...catalog.models[0]!, agents: [] }] })).toThrow()
+        expect(() => ModelCatalogSchema.parse({ ...catalog, sources: [{ ...catalog.sources[0]!, dsh: { protocol: 'grpc' } }] })).toThrow()
     })
 
-    it('reads what a runner reports about its machine, strictly', () => {
-        const report = {
-            claude: { status: 'managed', baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'k', seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' }, models: [{ value: 'opus', displayName: 'glm-5.4' }] },
-            dsh: { status: 'unconfigured', baseUrl: null, apiKey: null, defaultModelId: null, models: [] },
+    it('keeps of a machine, per agent, the gateway it holds a key for and of its dsh routes only names and models', () => {
+        const machine = {
+            name: 'work', collectedAt: 1, readWith: MODEL_CATALOG_READ_VERSION,
+            claude: { status: 'managed', ownSourceId: SOURCE_ID, seats: {} },
+            dsh: {
+                status: 'routes', defaultModelId: null,
+                ownRoutes: [
+                    { routeId: 'shadow', displayName: 'Shadow', sourceId: SOURCE_ID, models: [{ id: 'sonnet-x', name: 'Sonnet X' }] },
+                    { routeId: 'proxy', displayName: 'A proxy here', models: [{ id: 'kiro-1' }] },
+                ],
+            },
         }
-        expect(CollectModelSetupResponseSchema.parse(report)).toEqual(report)
-        expect(() => CollectModelSetupResponseSchema.parse({ ...report, extra: true })).toThrow()
-        expect(() => CollectModelSetupResponseSchema.parse({ claude: { ...report.claude, unexpected: 1 } })).toThrow()
-    })
-
-    it('reads probe answers and launch plans, strictly', () => {
-        const probes = { results: [{ id: SOURCE_ID, claude: { state: 'reachable', reasonCode: 'ok', httpStatus: 200, latencyMs: 12, listedModelIds: ['a', 'b'] }, dsh: { state: 'skipped', reasonCode: 'no-key' } }] }
-        expect(ProbeModelSourcesResponseSchema.parse(probes)).toEqual(probes)
-        expect(() => ProbeModelSourcesResponseSchema.parse({ results: [{ ...probes.results[0]!, claude: { state: 'reachable', reasonCode: 'ok', apiKey: 'leak' } }] })).toThrow()
-
-        const plan = {
-            catalogRevision: 3,
-            claude: { sourceId: SOURCE_ID, env: { ANTHROPIC_BASE_URL: 'https://gw.example.com', ANTHROPIC_AUTH_TOKEN: 'k', ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
-            dsh: { routes: [{ route: 'hapi-1a2b3c4d', displayName: 'home', baseUrl: 'https://gw.example.com', apiKeyEnv: 'HAPI_DSH_KEY_1a2b3c4d', apiKey: 'k', models: [{ id: 'glm-5.4', name: 'GLM 5.4' }] }] },
+        const catalog = ModelCatalogSchema.parse({ revision: 1, updatedAt: 1, sources: [{ id: SOURCE_ID, name: 'home', baseUrl: URL_, discoveredAt: null }], models: [], machines: { m1: machine } })
+        expect(catalog.machines.m1?.dsh?.ownRoutes).toEqual(machine.dsh.ownRoutes)
+        expect(MODEL_CATALOG_READ_VERSION).toBe(3)
+        // A route's configuration is never a part of the record: not its key, not the name of the variable one lives in.
+        for (const extra of [{ apiKey: OLD_KEY }, { apiKeyEnv: 'SHADOW_KEY' }, { api: 'anthropic-messages' }, { baseURL: URL_ }]) {
+            expect(() => ModelCatalogSchema.parse({ ...catalog, machines: { m1: { ...machine, dsh: { ...machine.dsh, ownRoutes: [{ ...machine.dsh.ownRoutes[0], ...extra }] } } } })).toThrow()
         }
-        expect(SessionLaunchPlanSchema.parse(plan)).toEqual(plan)
-        // A route's key variable is always the one the catalog names for its source.
-        expect(() => SessionLaunchPlanSchema.parse({ ...plan, dsh: { routes: [{ ...plan.dsh.routes[0]!, apiKeyEnv: 'DEEPSEEK_API_KEY' }] } })).toThrow()
-        expect(() => SessionLaunchPlanSchema.parse({ ...plan, dsh: { routes: [{ ...plan.dsh.routes[0]!, route: 'deepseek-official' }] } })).toThrow()
-        expect(() => SessionLaunchPlanSchema.parse({ ...plan, claude: { ...plan.claude, env: { PATH: '/tmp' } } })).toBeInstanceOf(Object)
+        expect(() => ModelCatalogSchema.parse({ ...catalog, machines: { m1: { ...machine, dsh: { ...machine.dsh, ownRoutes: [{ ...machine.dsh.ownRoutes[0], sourceId: 'not-a-source' }] } } } })).toThrow()
+        expect(() => ModelCatalogSchema.parse({ ...catalog, machines: { m1: { ...machine, claude: { ...machine.claude, ownSourceId: 'nope' } } } })).toThrow()
     })
 
-    it('is advertised by this CLI generation as a machine capability that is not required', () => {
-        expect(MACHINE_CAPABILITIES.ModelCatalog).toBe(RPC_METHODS.CollectModelSetup)
-        expect(CURRENT_MACHINE_CAPABILITIES).toContain(MACHINE_CAPABILITIES.ModelCatalog)
-    })
+    it('asks for the keyless shape of a read only as `shape: 2`, and names no key in a probe', () => {
+        expect(CollectModelSetupRequestSchema.parse({ agents: ['claude'], shape: 2 })).toEqual({ agents: ['claude'], shape: 2 })
+        expect(CollectModelSetupRequestSchema.parse({})).toEqual({})
+        expect(CollectModelSetupRequestSchema.safeParse({ shape: 1 }).success).toBe(false)
+        expect(CollectModelSetupRequestSchema.safeParse({ claudeKey: OLD_KEY }).success).toBe(false)
 
-    it('reads the dsh routes of a machine, with every protocol, strictly', () => {
-        expect(DSH_PROTOCOLS).toEqual(['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'])
-        expect(DSH_DEFAULT_PROTOCOL).toBe('anthropic-messages')
-        const route = { api: 'anthropic-messages', baseURL: 'https://gw.example.com', apiKeyEnv: 'SHADOW_KEY', models: [{ id: 'm1', name: 'M1', contextWindow: 200000, reasoningEfforts: { off: null, high: 'high' } }] }
-        const report = { dsh: { status: 'routes', baseUrl: null, apiKey: null, defaultModelId: null, models: [], piAi: { providers: { shadow: route }, keys: { shadow: { apiKey: 'ks', machineLocal: false } } } } }
-        // Taken as it is, whatever else the route says.
-        expect(CollectModelSetupResponseSchema.parse(report)).toEqual(report)
-        // The answer keeps nothing an older hub does not know: its strict check would refuse the whole machine.
-        expect(CollectModelSetupResponseSchema.safeParse({ ...report, setupFingerprint: 'ab'.repeat(32) }).success).toBe(false)
-        // A route's key is reported as a value with a flag, never as a bare string.
-        expect(CollectModelSetupResponseSchema.safeParse({ dsh: { ...report.dsh, piAi: { providers: { shadow: route }, keys: { shadow: 'ks' } } } }).success).toBe(false)
-        expect(CollectModelSetupResponseSchema.safeParse({ dsh: { ...report.dsh, piAi: { providers: { shadow: route }, keys: { shadow: { apiKey: 'ks' } } } } }).success).toBe(false)
-
-        const probe = { sources: [{ id: SOURCE_ID, baseUrl: 'https://gw.example.com/v1', dshKey: 'k', protocol: 'openai-responses' }] }
+        const probe = { sources: [{ id: SOURCE_ID, baseUrl: `${URL_}/v1`, protocol: 'openai-responses', probeModel: 'gpt-x' }] }
         expect(ProbeModelSourcesRequestSchema.parse(probe)).toEqual(probe)
         expect(() => ProbeModelSourcesRequestSchema.parse({ sources: [{ ...probe.sources[0], protocol: 'grpc' }] })).toThrow()
+        // The request names a gateway and how to ask it; the key stays on the machine that tries it.
+        expect(() => ProbeModelSourcesRequestSchema.parse({ sources: [{ ...probe.sources[0], claudeKey: OLD_KEY }] })).toThrow()
+        expect(() => ProbeModelSourcesRequestSchema.parse({ sources: [{ ...probe.sources[0], dshKey: OLD_KEY }] })).toThrow()
     })
 
-    it('carries a machine\'s own routes beside the catalog\'s, each catalog route with its protocol and the models as they were defined', () => {
-        const plan = {
-            catalogRevision: 4,
+    it('reads the keyless answer of a runner of this build, strictly: a key is a yes or no, a route carries no key and no key variable', () => {
+        const report = {
+            claude: { status: 'managed', baseUrl: URL_, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' }, models: [{ value: 'opus', displayName: 'glm-5.4' }] },
             dsh: {
-                ownPiAi: { shadow: { api: 'anthropic-messages', baseURL: 'https://gw.example.com', apiKeyEnv: 'SHADOW_KEY', models: [{ id: 'm1' }] } },
+                status: 'routes', baseUrl: null, hasKey: false, defaultModelId: null, models: [],
                 routes: [{
-                    route: 'hapi-1a2b3c4d', displayName: 'Vendor', baseUrl: 'https://gw.example.com/v1', apiKeyEnv: 'HAPI_DSH_KEY_1a2b3c4d', apiKey: 'k',
-                    api: 'openai-responses', provider: { reasoning: 'high' },
-                    models: [{ id: 'gpt-x' }], rawModels: { 'gpt-x': { id: 'gpt-x', name: 'GPT X', maxTokens: 128000, input: ['text', 'image'] } },
+                    routeId: 'gateway', displayName: 'Gateway A', api: 'openai-responses', baseUrl: `${URL_}/v1`, provider: { reasoning: 'high' },
+                    models: [{ id: 'gpt-x', name: 'GPT X', maxTokens: 128000 }], hasKey: true, machineLocal: false,
                 }],
             },
         }
-        expect(SessionLaunchPlanSchema.parse(plan)).toEqual(plan)
-        expect(() => SessionLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], api: 'grpc' }] } })).toThrow()
-        // A route is a catalog route: a machine's own route id is refused there.
-        expect(() => SessionLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], route: 'shadow' }] } })).toThrow()
+        expect(CollectModelSetupV2ResponseSchema.parse(report)).toEqual(report)
+        expect(() => CollectModelSetupV2ResponseSchema.parse({ ...report, extra: true })).toThrow()
+        // Whether there is a key is said; what it is has no place.
+        expect(() => CollectModelSetupV2ResponseSchema.parse({ ...report, claude: { ...report.claude, apiKey: OLD_KEY } })).toThrow()
+        expect(() => CollectModelSetupV2ResponseSchema.parse({ dsh: { ...report.dsh, apiKey: OLD_KEY } })).toThrow()
+        expect(CollectModelSetupV2ResponseSchema.safeParse({ ...report, claude: { ...report.claude, hasKey: undefined } }).success).toBe(false)
+        const route = report.dsh.routes[0]
+        for (const extra of [{ apiKey: OLD_KEY }, { apiKeyEnv: 'GW_A_DSH_KEY' }, { machineLocal: undefined }, { hasKey: undefined }]) {
+            expect(CollectModelSetupV2ResponseSchema.safeParse({ dsh: { ...report.dsh, routes: [{ ...route, ...extra }] } }).success).toBe(false)
+        }
+        // A model definition is plain data here too: a credential written into one is a field like any other, kept or refused by the hub, not by this schema.
+        expect(CollectModelSetupV2ResponseSchema.parse({ dsh: { ...report.dsh, routes: [{ ...route, models: [{ id: 'a', apiKey: OLD_KEY }] }] } })).toBeInstanceOf(Object)
     })
 
-    it('stores a gateway\'s dsh protocol, a model\'s definition as the machine had it, and what a machine\'s routes became', () => {
-        const catalog = ModelCatalogSchema.parse({
-            revision: 1,
-            updatedAt: 1,
-            sources: [{ id: SOURCE_ID, name: 'Vendor', baseUrl: 'https://gw.example.com/v1', dsh: { apiKey: 'k2', keyEdited: false, protocol: 'openai-responses', provider: { reasoning: 'high' } }, discoveredAt: null }],
-            models: [{ id: 'm_00000001', sourceId: SOURCE_ID, model: 'gpt-x', agents: ['dsh'], shownInPicker: true, origin: 'machine', dshModel: { id: 'gpt-x', name: 'GPT X', maxTokens: 128000 } }],
-            machines: { m1: { name: 'work', collectedAt: 1, setupFingerprint: 'ab'.repeat(32), dsh: { status: 'routes', defaultModelId: null, ownPiAi: { vendor: { api: 'openai-responses' } }, routeSources: { vendor: SOURCE_ID } } } },
-        })
-        expect(catalog.machines.m1?.dsh?.routeSources).toEqual({ vendor: SOURCE_ID })
-        expect(() => ModelCatalogSchema.parse({ ...catalog, sources: [{ ...catalog.sources[0], dsh: { ...catalog.sources[0]!.dsh!, protocol: 'grpc' } }] })).toThrow()
-        expect(() => ModelCatalogSchema.parse({ ...catalog, machines: { m1: { ...catalog.machines.m1!, setupFingerprint: 'not-a-fingerprint' } } })).toThrow()
-        expect(() => ModelCatalogSchema.parse({ ...catalog, machines: { m1: { ...catalog.machines.m1!, dsh: { ...catalog.machines.m1!.dsh!, routeSources: { vendor: 'not-a-source' } } } } })).toThrow()
-        // A gateway without a Claude key never reaches Claude Code: nothing to give.
-        expect(catalog.sources[0]?.claude).toBeUndefined()
+    it('still reads the answer of a runner of the previous build, which carries key values; each shape refuses the other', () => {
+        const old = {
+            claude: { status: 'managed', baseUrl: URL_, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: OLD_KEY, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
+            dsh: { status: 'unconfigured', baseUrl: null, apiKey: null, defaultModelId: null, models: [] },
+        }
+        expect(CollectModelSetupResponseSchema.parse(old)).toEqual(old)
+        expect(() => CollectModelSetupResponseSchema.parse({ ...old, extra: true })).toThrow()
+        // The two shapes are told apart by what they say about a key.
+        expect(CollectModelSetupResponseSchema.safeParse({ ...old, claude: { ...old.claude, hasKey: true } }).success).toBe(false)
+        expect(CollectModelSetupV2ResponseSchema.safeParse(old).success).toBe(false)
     })
 
-    it('names the capability of a runner that can carry its machine\'s own routes; it is not required', () => {
-        expect(MACHINE_CAPABILITIES.ModelCatalogRoutes).toBe('model-catalog-routes')
-        expect(CURRENT_MACHINE_CAPABILITIES).toContain(MACHINE_CAPABILITIES.ModelCatalogRoutes)
-        expect(REQUIRED_MACHINE_CAPABILITIES).not.toContain(MACHINE_CAPABILITIES.ModelCatalogRoutes)
+    it('reads probe answers strictly, with room for a gateway to say it was not tried', () => {
+        const probes = { results: [{ id: SOURCE_ID, claude: { state: 'reachable', reasonCode: 'ok', httpStatus: 200, latencyMs: 12, listedModelIds: ['a', 'b'] }, dsh: { state: 'skipped', reasonCode: 'no-key' } }] }
+        expect(ProbeModelSourcesResponseSchema.parse(probes)).toEqual(probes)
+        expect(() => ProbeModelSourcesResponseSchema.parse({ results: [{ ...probes.results[0]!, claude: { state: 'reachable', reasonCode: 'ok', apiKey: OLD_KEY } }] })).toThrow()
+    })
+
+    it('carries no key in the plan the hub gives a runner: a gateway is named, and whether this machine holds its key', () => {
+        const plan = {
+            catalogRevision: 3,
+            claude: { sourceId: SOURCE_ID, baseUrl: URL_, env: { ANTHROPIC_MODEL: 'glm-5.4[1m]', ANTHROPIC_API_KEY: '' }, keyHere: false },
+            dsh: {
+                own: { config: { maxTokens: 256000 }, models: [{ id: 'glm-5.3', name: 'GLM 5.3' }] },
+                routes: [{
+                    route: 'hapi-1a2b3c4d', displayName: 'home', sourceId: SOURCE_ID, baseUrl: URL_, apiKeyEnv: 'HAPI_DSH_KEY_1a2b3c4d',
+                    api: 'openai-responses', provider: { reasoning: 'high' },
+                    models: [{ id: 'gpt-x' }], rawModels: { 'gpt-x': { id: 'gpt-x', name: 'GPT X', maxTokens: 128000 } },
+                    keyHere: true,
+                }],
+            },
+            relay: { token: 'a-session-token-of-32-chars', sources: [OTHER_ID] },
+        }
+        expect(ModelLaunchPlanSchema.parse(plan)).toEqual(plan)
+        // A route's key variable is always the one the catalog names for its source, and a route is a catalog route.
+        expect(() => ModelLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], apiKeyEnv: 'DEEPSEEK_API_KEY' }] } })).toThrow()
+        expect(() => ModelLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], route: 'deepseek-official' }] } })).toThrow()
+        expect(() => ModelLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], api: 'grpc' }] } })).toThrow()
+        // No key value, and no "framed" mark: that one is for the wrapper, not the runner.
+        expect(() => ModelLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], apiKey: OLD_KEY }] } })).toThrow()
+        expect(() => ModelLaunchPlanSchema.parse({ ...plan, claude: { ...plan.claude, framed: true } })).toThrow()
+        expect(() => ModelLaunchPlanSchema.parse({ ...plan, dsh: { ...plan.dsh, routes: [{ ...plan.dsh.routes[0], framed: true }] } })).toThrow()
+        // The address, the env and `keyHere` are all said; the token is at least 16 characters and good for at least one gateway.
+        const { baseUrl: _baseUrl, ...claudeWithoutAddress } = plan.claude
+        expect(ModelLaunchPlanSchema.safeParse({ ...plan, claude: claudeWithoutAddress }).success).toBe(false)
+        const { keyHere: _keyHere, ...claudeWithoutKeyHere } = plan.claude
+        expect(ModelLaunchPlanSchema.safeParse({ ...plan, claude: claudeWithoutKeyHere }).success).toBe(false)
+        expect(ModelLaunchPlanSchema.safeParse({ ...plan, relay: { token: 'short', sources: [OTHER_ID] } }).success).toBe(false)
+        expect(ModelLaunchPlanSchema.safeParse({ ...plan, relay: { token: plan.relay.token, sources: [] } }).success).toBe(false)
+        expect(ModelLaunchPlanSchema.safeParse({ ...plan, relay: { token: plan.relay.token, sources: ['nope'] } }).success).toBe(false)
+    })
+
+    it('gives the wrapper process the previous shape, with the key in the place of each gateway and a "framed" mark where that key is a session token', () => {
+        const session = {
+            catalogRevision: 3,
+            claude: { sourceId: SOURCE_ID, env: { ANTHROPIC_BASE_URL: 'https://hub.example.com/cli', ANTHROPIC_AUTH_TOKEN: 'a-session-token', ANTHROPIC_MODEL: 'glm-5.4[1m]' }, framed: true },
+            dsh: { routes: [{ route: 'hapi-1a2b3c4d', displayName: 'home', baseUrl: 'https://hub.example.com/cli', apiKeyEnv: 'HAPI_DSH_KEY_1a2b3c4d', apiKey: 'a-session-token', models: [{ id: 'glm-5.4', name: 'GLM 5.4' }], framed: true }] },
+        }
+        expect(SessionLaunchPlanSchema.parse(session)).toEqual(session)
+        // Without the mark: a gateway the machine holds the key of, started the way it always was.
+        expect(() => SessionLaunchPlanSchema.parse({ catalogRevision: 3, claude: { sourceId: SOURCE_ID, env: { ANTHROPIC_BASE_URL: URL_, ANTHROPIC_AUTH_TOKEN: 'k', ANTHROPIC_API_KEY: '', CLAUDE_CODE_USE_BEDROCK: '' } } })).not.toThrow()
+        expect(() => SessionLaunchPlanSchema.parse({ ...session, claude: { ...session.claude, framed: false } })).toThrow()
+        expect(() => SessionLaunchPlanSchema.parse({ ...session, dsh: { routes: [{ ...session.dsh.routes[0], route: 'deepseek-official' }] } })).toThrow()
+        expect(SessionLaunchPlanSchema.safeParse({ catalogRevision: 3, dsh: { routes: [{ ...session.dsh.routes[0], apiKey: undefined }] } }).success).toBe(false)
+    })
+
+    it('says on the page which gateways a machine holds a key for, takes no key in a change, and shows the record of calls', () => {
+        const row = { machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: 1, claude: { status: 'managed' }, dsh: { status: 'old-runner' }, reachability: {}, holds: { claude: SOURCE_ID, dsh: [SOURCE_ID, OTHER_ID] } }
+        expect(ModelCatalogMachineStatusSchema.parse(row)).toEqual(row)
+        expect(ModelCatalogMachineStatusSchema.safeParse({ ...row, holds: { claude: SOURCE_ID, dsh: ['nope'] } }).success).toBe(false)
+        expect(ModelCatalogMachineStatusSchema.safeParse({ machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} }).success).toBe(false)
+
+        expect(UpdateModelCatalogSourceRequestSchema.parse({ name: 'Mine', fastModel: null, context1m: true })).toEqual({ name: 'Mine', fastModel: null, context1m: true })
+        expect(UpdateModelCatalogSourceRequestSchema.safeParse({}).success).toBe(true)
+        expect(UpdateModelCatalogSourceRequestSchema.safeParse({ claudeKey: OLD_KEY }).success).toBe(false)
+        expect(UpdateModelCatalogSourceRequestSchema.safeParse({ dshKey: OLD_KEY }).success).toBe(false)
+
+        const call = { at: 1, sessionId: 's1', caller: 'm1', provider: 'm2', gateway: SOURCE_ID, model: 'glm-5.4', end: 'ok', reason: null, bytesIn: 10, bytesOut: 20, ms: 5 }
+        expect(ModelCallAuditRowSchema.parse(call)).toEqual(call)
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, token: 'a-session-token' }).success).toBe(false)
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, end: 'done' }).success).toBe(false)
+        const refused = { ...call, sessionId: null, caller: null, provider: null, model: null, end: 'refused', reason: 'no session token', bytesIn: 0, bytesOut: 0, ms: 0 }
+        expect(ModelCallAuditResponseSchema.parse({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [call, refused] })).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [call, refused] })
+        expect(ModelCallAuditResponseSchema.safeParse({ retainedDays: 7, calls: Array.from({ length: 501 }, () => call) }).success).toBe(false)
+    })
+
+    it('names the entry a session calls, the frames of its answer, and the limits of a call', () => {
+        expect(MODEL_CALL_PREFIX).toBe('/cli/model-call/')
+        expect(MODEL_RELAY_FRAME).toEqual({ HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5 })
+        expect(MODEL_RELAY_MAX_CALL_MS).toBe(30 * 60_000)
+        expect(MODEL_RELAY_TOKEN_IDLE_MS).toBe(12 * 60 * 60_000)
+        expect(MODEL_RELAY_MAX_BODY_BYTES).toBe(32 * 1024 * 1024)
+        expect(MODEL_RELAY_AUDIT_DAYS).toBe(7)
+    })
+
+    it('is advertised by this CLI generation as a machine capability that is not required, under the name of the relay', () => {
+        expect(MACHINE_CAPABILITIES.ModelCatalog).toBe(RPC_METHODS.CollectModelSetup)
+        expect(MACHINE_CAPABILITIES.ModelRelay).toBe('model-relay')
+        expect(CURRENT_MACHINE_CAPABILITIES).toContain(MACHINE_CAPABILITIES.ModelRelay)
+        expect(REQUIRED_MACHINE_CAPABILITIES).not.toContain(MACHINE_CAPABILITIES.ModelRelay)
+        // The capability of the design that was not taken is gone.
+        expect('ModelCatalogRoutes' in MACHINE_CAPABILITIES).toBe(false)
+        // The wrapper says of a session that its proxy can talk to the hub's entry; what it said under the old name is not kept.
+        const metadata = MetadataSchema.parse({ path: '/tmp', host: 'h', capabilities: { modelRelay: true, modelCatalogLaunch: true, modelCatalogRoutes: true } })
+        expect(metadata.capabilities).toEqual({ modelRelay: true, modelCatalogLaunch: true })
+    })
+
+    it('reads the dsh routes of a machine with every protocol, and tells the wire protocols apart', () => {
+        expect(DSH_PROTOCOLS).toEqual(['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'])
+        expect(DSH_DEFAULT_PROTOCOL).toBe('anthropic-messages')
+        const route = { api: 'anthropic-messages', baseURL: URL_, apiKeyEnv: 'SHADOW_KEY', models: [{ id: 'm1', name: 'M1', contextWindow: 200000, reasoningEfforts: { off: null, high: 'high' } }] }
+        const report = { dsh: { status: 'routes', baseUrl: null, apiKey: null, defaultModelId: null, models: [], piAi: { providers: { shadow: route }, keys: { shadow: { apiKey: OLD_KEY, machineLocal: false } } } } }
+        // An older runner's answer is taken as it is, whatever else the route says.
+        expect(CollectModelSetupResponseSchema.parse(report)).toEqual(report)
+        expect(CollectModelSetupResponseSchema.safeParse({ ...report, setupFingerprint: 'ab'.repeat(32) }).success).toBe(false)
+        // A route's key is reported as a value with a flag, never as a bare string.
+        expect(CollectModelSetupResponseSchema.safeParse({ dsh: { ...report.dsh, piAi: { providers: { shadow: route }, keys: { shadow: OLD_KEY } } } }).success).toBe(false)
+        expect(CollectModelSetupResponseSchema.safeParse({ dsh: { ...report.dsh, piAi: { providers: { shadow: route }, keys: { shadow: { apiKey: OLD_KEY } } } } }).success).toBe(false)
+    })
+
+    it('finds a credential written into plain configuration, and nothing that only looks like one', () => {
+        // The runner and the hub ask this of a machine's dsh routes; a route with one in it is repeated by neither.
+        expect(findInlineSecret({ apiKeyEnv: 'GW_DSH_KEY', maxTokens: 8192, models: [{ id: 'm', apiKey: 'sk-written-into-it' }] })).toBe('models.apiKey')
+        expect(findInlineSecret({ r: { models: [{ id: 'm', headers: { Authorization: 'Bearer sk-written-into-it' } }] } })).toBe('r.models.headers.Authorization')
+        expect(findInlineSecret({ token: null })).toBe('token')
+        // A name that only says where a key lives, a number under a secret-looking name, and plain settings are not credentials.
+        expect(findInlineSecret({ apiKeyEnv: 'GW_DSH_KEY', maxTokens: 8192, token: 4096, models: [{ id: 'm', input: ['text', 'image'], reasoningEfforts: { off: null, high: 'high' } }], compat: { thinkingFormat: 'qwen' } })).toBeNull()
+        expect(isSecretConfigEntry('maxTokens', 8192)).toBe(false)
+        expect(isSecretConfigEntry('apiKeyEnv', 'GW_DSH_KEY')).toBe(false)
+        expect(isSecretConfigEntry('apiKey', 'k')).toBe(true)
+        expect(MODEL_CATALOG_READ_VERSION).toBe(3)
     })
 })

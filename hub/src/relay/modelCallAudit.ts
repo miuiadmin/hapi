@@ -1,0 +1,85 @@
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { MODEL_RELAY_AUDIT_DAYS, ModelCallAuditRowSchema, type ModelCallAuditRow } from '@hapi/protocol/modelCatalog'
+
+/** How many rows are kept in memory for the settings page. */
+const KEPT_IN_MEMORY = 500
+const DAY_MS = 24 * 60 * 60_000
+
+/**
+ * The hub's record of the calls that went through its entry: one line of JSON
+ * per call and per refusal, in one file, kept for `MODEL_RELAY_AUDIT_DAYS`
+ * days. A row names a session, machines, a gateway, a model and sizes — never
+ * a key, a token, or anything that was said. Without a file nothing is kept
+ * beyond what fits in memory.
+ */
+export class ModelCallAudit {
+    private rows: ModelCallAuditRow[] = []
+    private warned = false
+
+    constructor(
+        private readonly file: string | undefined,
+        private readonly now: () => number = Date.now
+    ) {}
+
+    /** At start: drop what has aged out, and take the newest rows into memory for the page. */
+    start(): void {
+        this.prune()
+    }
+
+    add(row: ModelCallAuditRow): void {
+        this.rows.push(row)
+        if (this.rows.length > KEPT_IN_MEMORY) this.rows.splice(0, this.rows.length - KEPT_IN_MEMORY)
+        if (!this.file) return
+        try {
+            appendFileSync(this.file, `${JSON.stringify(row)}\n`, { mode: 0o600 })
+        } catch (error) {
+            this.warn(error)
+        }
+    }
+
+    /** The newest `limit` rows, newest first; only those of one machine when `machine` is named (the one that asked or the one that answered). */
+    recent(limit = 200, machine?: string): ModelCallAuditRow[] {
+        const rows = machine ? this.rows.filter((row) => row.caller === machine || row.provider === machine) : this.rows
+        return rows.slice(-limit).reverse()
+    }
+
+    /** Rewrite the file without what has aged out. */
+    prune(): void {
+        if (!this.file) return
+        try {
+            let text = ''
+            try {
+                text = readFileSync(this.file, 'utf8')
+            } catch {
+                return // nothing was written yet
+            }
+            const cutoff = this.now() - MODEL_RELAY_AUDIT_DAYS * DAY_MS
+            const kept: ModelCallAuditRow[] = []
+            for (const line of text.split('\n')) {
+                if (!line) continue
+                let row: ModelCallAuditRow | null = null
+                try {
+                    const parsed = ModelCallAuditRowSchema.safeParse(JSON.parse(line))
+                    if (parsed.success) row = parsed.data
+                } catch {
+                    row = null // a line cut short by a crash: dropped
+                }
+                if (row && row.at >= cutoff) kept.push(row)
+            }
+            mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
+            const temporary = `${this.file}.tmp`
+            writeFileSync(temporary, kept.map((row) => `${JSON.stringify(row)}\n`).join(''), { mode: 0o600 })
+            renameSync(temporary, this.file)
+            this.rows = kept.slice(-KEPT_IN_MEMORY)
+        } catch (error) {
+            this.warn(error)
+        }
+    }
+
+    private warn(error: unknown): void {
+        if (this.warned) return
+        this.warned = true
+        console.warn(`[MODEL RELAY] could not keep the record of calls: ${error instanceof Error ? error.message : String(error)}`)
+    }
+}

@@ -55,10 +55,12 @@ export function withDshManagedModelConfigEnv(
  * dsh applies `--patch` files in order and each one replaces whole plugin
  * rows, so the two overlays are appended one after the other: the machine's
  * own (`dsh-overlay.yml`: `llm-deepseek`, `acp`, `agent-default-model`) as
- * {@link withDshManagedModelConfigEnv} would add it, then the catalog's
- * (`catalog-dsh-overlay.yml`: `llm-pi-ai` only). They touch different rows, so
- * the machine's own route stays exactly what it is today. A file that does not
- * exist is left out.
+ * {@link withDshManagedModelConfigEnv} would add it, then the catalog's.
+ * The catalog's holds the `llm-pi-ai` row (never on a machine whose own
+ * routes another tool wrote), and the `llm` row when it repeats the
+ * machine's own fixed route with more models, or points that route at the
+ * session's proxy: the catalog's row is then the last word on it. A file
+ * that does not exist is left out.
  */
 export function withCatalogDshOverlayEnv(
     baseEnv: NodeJS.ProcessEnv,

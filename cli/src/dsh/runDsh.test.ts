@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { parse as parseYaml } from 'yaml'
 import { RPC_METHODS } from '@hapi/protocol'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
-import { HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
+import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
 
 const harness = vi.hoisted(() => {
     const session = {
@@ -40,7 +42,8 @@ const harness = vi.hoisted(() => {
         registerSessionConfigRpc: vi.fn(),
         launcherLaunch: vi.fn(async () => {}),
         launcherConstructor: vi.fn(),
-        launcherUpdateCatalogLaunch: vi.fn()
+        launcherUpdateCatalogLaunch: vi.fn(),
+        warns: [] as unknown[][]
     }
 })
 
@@ -61,7 +64,11 @@ vi.mock('@/agent/sessionConfigRpc', () => ({
 vi.mock('@/ui/logger', () => ({
     logger: {
         getLogPath: vi.fn(() => '/tmp/dsh-test/hapi.log'),
-        debug: vi.fn()
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn((...args: unknown[]) => {
+            harness.warns.push(args)
+        })
     }
 }))
 vi.mock('./dshRemoteLauncher', () => ({
@@ -98,9 +105,12 @@ describe('runDsh', () => {
         harness.launcherLaunch.mockClear()
         harness.launcherConstructor.mockClear()
         harness.launcherUpdateCatalogLaunch.mockClear()
+        harness.warns.length = 0
         delete process.env[HAPI_MODEL_LAUNCH_ENV]
+        delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
+        delete process.env.HAPI_DSH_KEY_FIXED
         harness.bootstrapExistingSession.mockResolvedValue({
             api: {},
             session: harness.session,
@@ -194,6 +204,7 @@ describe('runDsh', () => {
 
     afterEach(() => {
         delete process.env[HAPI_MODEL_LAUNCH_ENV]
+        delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
     })
@@ -305,7 +316,7 @@ describe('runDsh', () => {
         delete process.env.HAPI_DSH_KEY_cccccccc
     })
 
-    it('advertises modelCatalogLaunch in the session capabilities, keeping the other flags', async () => {
+    it('advertises modelCatalogLaunch and modelRelay in the session capabilities, keeping the other flags', async () => {
         harness.session.updateMetadata.mockClear()
         await launchFresh()
 
@@ -313,8 +324,161 @@ describe('runDsh', () => {
         expect(mutators.length).toBeGreaterThan(0)
         const next = mutators[0]({ capabilities: { terminal: true }, flavor: 'dsh' })
         expect(next).toEqual({
-            capabilities: { terminal: true, modelCatalogLaunch: true },
+            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
             flavor: 'dsh',
         })
+    })
+
+    it('resolves a plan of this build (no key in it): each route goes to the hub\'s entry with the session token, and neither the token nor the entry reaches dsh or the disk', async () => {
+        const TOKEN = 'sess-token-0123456789abcdef'
+        const startCalls: SessionModelProxyOptions[] = []
+        const realStart = SessionModelProxy.start.bind(SessionModelProxy)
+        const startSpy = vi.spyOn(SessionModelProxy, 'start').mockImplementation(async (options) => {
+            startCalls.push(options ?? {})
+            return await realStart(options)
+        })
+        try {
+            process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify({
+                catalogRevision: 1,
+                dsh: {
+                    routes: [{
+                        route: 'hapi-bbbbbbbb',
+                        displayName: 'Gateway B',
+                        sourceId: 'src_bbbbbbbb',
+                        baseUrl: 'https://gw-b.example.com/v1',
+                        apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                        api: 'openai-responses',
+                        models: [{ id: 'm1' }],
+                        keyHere: false,
+                    }],
+                },
+                relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
+            })
+            process.env[HAPI_HUB_ENTRY_ENV] = 'https://hub.example.com/'
+
+            let resolveLaunch!: () => void
+            harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
+                resolveLaunch = resolve
+            }))
+            harness.bootstrapSession.mockResolvedValue({
+                api: {},
+                session: harness.session,
+                sessionInfo: { id: 'hapi-session-dsh', metadata: {} },
+                metadata: {},
+            })
+            const runPromise = runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project' })
+            await vi.waitFor(() => {
+                expect(harness.launcherConstructor).toHaveBeenCalled()
+            })
+
+            // The proxy holds what the plan became on this machine: the hub's entry for dsh, the session token as the key, marked framed.
+            expect(startCalls).toHaveLength(1)
+            expect(startCalls[0].dshRoutes).toEqual([{
+                route: 'hapi-bbbbbbbb',
+                displayName: 'Gateway B',
+                baseUrl: 'https://hub.example.com/cli/model-call/dsh/src_bbbbbbbb',
+                apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                apiKey: TOKEN,
+                api: 'openai-responses',
+                models: [{ id: 'm1' }],
+                framed: true,
+            }])
+            expect(startCalls[0].claude ?? null).toBeNull()
+
+            // dsh gets the loopback proxy and the proxy's one-off token, never the entry or the session token.
+            const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as { catalogOverlayPath?: string; catalogRevision?: number }
+            expect(launcherOpts.catalogRevision).toBe(1)
+            const overlay = readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')
+            expect(overlay).toMatch(/baseURL: '?http:\/\/127\.0\.0\.1:\d+\/dsh\/hapi-bbbbbbbb'?/)
+            expect(overlay).toContain('api: openai-responses')
+            expect(overlay).not.toContain('hub.example.com')
+            expect(overlay).not.toContain(TOKEN)
+            const routeKey = process.env.HAPI_DSH_KEY_bbbbbbbb
+            expect(routeKey).toMatch(/^hapi-proxy-[a-f0-9]{48}$/)
+            expect(routeKey).not.toBe(TOKEN)
+            // The plan is gone from the environment; the entry (no secret) stays for later plans.
+            expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
+            expect(process.env[HAPI_HUB_ENTRY_ENV]).toBe('https://hub.example.com/')
+
+            resolveLaunch()
+            await runPromise
+        } finally {
+            startSpy.mockRestore()
+            delete process.env.HAPI_DSH_KEY_bbbbbbbb
+        }
+    })
+
+    it('resolves a plan that points this machine\'s fixed route at the session proxy (a machine whose own dsh routes another tool wrote): the route table holds that route and no `llm-pi-ai` row, the machine\'s own route is recorded with the way back, and no token or entry reaches dsh or the disk', async () => {
+        const TOKEN = 'sess-token-0123456789abcdef'
+        const recordPath = fixedRouteRecordPath()
+        try {
+            process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify({
+                catalogRevision: 2,
+                dsh: {
+                    routes: [],
+                    fixed: { original: { maxTokens: 128000, models: [{ id: 'deepseek-v4-flash' }] }, models: [{ sourceId: 'src_aaaaaaaa', model: { id: 'glm-5.4', name: 'GLM 5.4' } }] },
+                },
+                relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
+            })
+            process.env[HAPI_HUB_ENTRY_ENV] = 'https://hub.example.com'
+
+            let resolveLaunch!: () => void
+            harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
+                resolveLaunch = resolve
+            }))
+            harness.bootstrapSession.mockResolvedValue({
+                api: {},
+                session: harness.session,
+                sessionInfo: { id: 'hapi-session-dsh', metadata: {} },
+                metadata: {},
+            })
+            const runPromise = runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project' })
+            await vi.waitFor(() => {
+                expect(harness.launcherConstructor).toHaveBeenCalled()
+            })
+            // Nothing went wrong on the way (a route table that could not be written would be said here, and left out).
+            expect(harness.warns).toEqual([])
+
+            // dsh's route table: the fixed route pointed at the proxy — and no `llm-pi-ai` row, so the machine's own routes stay as they are.
+            const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as { catalogOverlayPath?: string; catalogRevision?: number }
+            expect(launcherOpts.catalogRevision).toBe(2)
+            const overlay = readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')
+            const entries = parseYaml(overlay) as Array<{ id: string; config: Record<string, unknown> }>
+            expect(entries.map((entry) => entry.id)).toEqual(['llm-deepseek'])
+            expect(entries[0]?.config).toEqual({
+                maxTokens: 128000,
+                baseURL: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/fixed$/),
+                apiKeyEnv: 'HAPI_DSH_KEY_FIXED',
+                models: [{ id: 'glm-5.4', name: 'GLM 5.4' }],
+            })
+            expect(overlay).not.toContain('hub.example.com')
+            expect(overlay).not.toContain(TOKEN)
+            // The key of the pointed route, as dsh reads it: the proxy's one-off token.
+            const routeKey = process.env.HAPI_DSH_KEY_FIXED
+            expect(routeKey).toMatch(/^hapi-proxy-[a-f0-9]{48}$/)
+            expect(routeKey).not.toBe(TOKEN)
+
+            // Before anything was pointed: the machine's own route and the way back, for the machine's owner only.
+            expect(recordPath).toMatch(/agent-model-config\/fixed-route-record\.json$/)
+            expect(existsSync(recordPath)).toBe(true)
+            expect(statSync(recordPath).mode & 0o777).toBe(0o600)
+            const recordText = readFileSync(recordPath, 'utf8')
+            const record = JSON.parse(recordText) as { sessionId: string; original: unknown; pointedAt: { models: Array<{ sourceId: string; modelId: string }> }; rollback: string[] }
+            expect(record.sessionId).toBe('hapi-session-dsh')
+            expect(record.original).toEqual({ maxTokens: 128000, models: [{ id: 'deepseek-v4-flash' }] })
+            expect(record.pointedAt.models).toEqual([{ sourceId: 'src_aaaaaaaa', modelId: 'glm-5.4' }])
+            expect(record.rollback).toHaveLength(3)
+            expect(recordText).not.toContain(TOKEN)
+            expect(recordText).not.toContain(routeKey!)
+            expect(recordText).not.toContain('hub.example.com')
+            // The plan is gone from the environment.
+            expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
+
+            resolveLaunch()
+            await runPromise
+        } finally {
+            delete process.env.HAPI_DSH_KEY_FIXED
+            rmSync(recordPath, { force: true })
+        }
     })
 })

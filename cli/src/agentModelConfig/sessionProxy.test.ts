@@ -1,11 +1,29 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
 import {
     SessionModelProxy,
     extractClaudeProxyUpstream,
     mergeLoopbackNoProxy,
 } from './sessionProxy'
+
+/** One frame of the hub's entry, as it writes it: a type byte, the payload's length (4 bytes, big-endian), the payload. */
+function relayFrame(type: number, payload: string | Uint8Array): Buffer {
+    const bytes = typeof payload === 'string' ? new TextEncoder().encode(payload) : payload
+    const out = Buffer.alloc(5 + bytes.byteLength)
+    out[0] = type
+    out.writeUInt32BE(bytes.byteLength, 1)
+    out.set(bytes, 5)
+    return out
+}
+const relayHead = (status: number, headers: Record<string, string>): Buffer => relayFrame(MODEL_RELAY_FRAME.HEAD, JSON.stringify({ status, headers }))
+const relayData = (text: string): Buffer => relayFrame(MODEL_RELAY_FRAME.DATA, text)
+const relayKeepAlive = (): Buffer => relayFrame(MODEL_RELAY_FRAME.KEEP_ALIVE, '{}')
+const relayEnd = (): Buffer => relayFrame(MODEL_RELAY_FRAME.END, '')
+const relayFailure = (message: string): Buffer => relayFrame(MODEL_RELAY_FRAME.ERROR, JSON.stringify({ message }))
+/** The hub's entry answers with this content type: the gateway's answer in frames. */
+const FRAMED = 'application/vnd.hapi.model-relay'
 
 describe('SessionModelProxy', () => {
     const servers: Server[] = []
@@ -201,6 +219,151 @@ describe('SessionModelProxy', () => {
         ])
     })
 
+    it('puts the gateway key back where each protocol carries it: x-goog-api-key for google-generative-ai, Bearer for the OpenAI protocols', async () => {
+        const seen: Array<{ goog?: string; auth?: string; xApiKey?: string; url: string }> = []
+        const gw = await startUpstream((req, res) => {
+            seen.push({ goog: req.headers['x-goog-api-key'] as string | undefined, auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined, url: req.url ?? '' })
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{}')
+        })
+        const rawRoutes = [
+            { route: 'hapi-33333333', displayName: 'Gemini protocol', baseUrl: gw, apiKeyEnv: 'HAPI_DSH_KEY_33333333', apiKey: 'sk-goog-real-key', api: 'google-generative-ai' as const, models: [{ id: 'gemini-4-neon' }] },
+            { route: 'hapi-44444444', displayName: 'Completions', baseUrl: gw, apiKeyEnv: 'HAPI_DSH_KEY_44444444', apiKey: 'sk-openai-real-key', api: 'openai-completions' as const, models: [{ id: 'mimo-1' }] },
+        ]
+        const proxy = await SessionModelProxy.start({ dshRoutes: rawRoutes })
+        proxies.push(proxy)
+        const [gemini, completions] = proxy.dshProxyRoutes(rawRoutes)
+        // What the route says besides its address and key is kept, for the session's route table.
+        expect(gemini.api).toBe('google-generative-ai')
+
+        const r1 = await fetch(`${gemini.baseUrl}/models/gemini-4-neon:streamGenerateContent?alt=sse`, {
+            method: 'POST',
+            headers: { 'x-goog-api-key': gemini.apiKey, 'content-type': 'application/json' },
+            body: '{}',
+        })
+        expect(r1.status).toBe(200)
+        const r2 = await fetch(`${completions.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${completions.apiKey}`, 'content-type': 'application/json' },
+            body: '{}',
+        })
+        expect(r2.status).toBe(200)
+        expect(seen).toEqual([
+            { goog: 'sk-goog-real-key', auth: undefined, xApiKey: undefined, url: '/models/gemini-4-neon:streamGenerateContent?alt=sse' },
+            { goog: undefined, auth: 'Bearer sk-openai-real-key', xApiKey: undefined, url: '/chat/completions' },
+        ])
+    })
+
+    it('serves a gateway reached through the hub\'s entry: the session token goes where the key would be, and the framed answer comes back as the gateway\'s own', async () => {
+        const seen: Array<{ path: string; auth?: string; xApiKey?: string; body: string }> = []
+        // A stand-in for the hub's entry: it answers with frames, not the gateway's bytes as they are.
+        const hub = await startUpstream((req, res, body) => {
+            seen.push({ path: req.url ?? '', auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined, body })
+            res.writeHead(200, { 'content-type': FRAMED, 'cache-control': 'no-cache' })
+            res.write(relayHead(201, { 'content-type': 'text/event-stream', 'request-id': 'req_1' }))
+            res.write(relayData('event: message_start\ndata: {"type":"message_start"}\n\n'))
+            setTimeout(() => {
+                res.write(relayKeepAlive())
+                res.write(relayData('event: message_stop\ndata: {"type":"message_stop"}\n\n'))
+                res.write(relayEnd())
+                res.end()
+            }, 15)
+        })
+        // Claude Code's gateway is not on this machine: the plan gave the hub's entry and a session token.
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: `${hub}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sess-token-0123456789abcdef' },
+            dshRoutes: [{ route: 'hapi-11111111', displayName: 'Elsewhere', baseUrl: `${hub}/cli/model-call/dsh/src_bbbbbbbb`, apiKeyEnv: 'HAPI_DSH_KEY_11111111', apiKey: 'sess-token-fedcba9876543210', models: [{ id: 'm1' }] }],
+        })
+        proxies.push(proxy)
+
+        const claude = await fetch(`${proxy.claudeBaseUrl}/v1/messages?beta=true`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'glm-5.4' }),
+        })
+        // The gateway's status and headers are the agent's, not the ones that described the framing.
+        expect(claude.status).toBe(201)
+        expect(claude.headers.get('content-type')).toBe('text/event-stream')
+        expect(claude.headers.get('request-id')).toBe('req_1')
+        expect(claude.headers.get('cache-control')).toBeNull()
+        const text = await claude.text()
+        expect(text).toBe('event: message_start\ndata: {"type":"message_start"}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n')
+        expect(text).not.toContain(FRAMED)
+
+        // A dsh route through the entry, asked with x-api-key: the token travels in the same place.
+        const [route] = proxy.dshProxyRoutes([{ route: 'hapi-11111111', displayName: 'Elsewhere', baseUrl: `${hub}/cli/model-call/dsh/src_bbbbbbbb`, apiKeyEnv: 'HAPI_DSH_KEY_11111111', apiKey: 'sess-token-fedcba9876543210', models: [{ id: 'm1' }] }])
+        const dsh = await fetch(`${route.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'x-api-key': route.apiKey, 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'm1' }),
+        })
+        expect(dsh.status).toBe(201)
+        expect(await dsh.text()).toContain('message_stop')
+
+        expect(seen).toEqual([
+            {
+                path: '/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true',
+                auth: 'Bearer sess-token-0123456789abcdef',
+                xApiKey: undefined,
+                body: JSON.stringify({ model: 'glm-5.4' }),
+            },
+            {
+                path: '/cli/model-call/dsh/src_bbbbbbbb/v1/messages',
+                auth: undefined,
+                xApiKey: 'sess-token-fedcba9876543210',
+                body: JSON.stringify({ model: 'm1' }),
+            },
+        ])
+    })
+
+    it('a failure the hub frames before any answer began reaches the agent as an ordinary 502, saying what happened and no token', async () => {
+        const hub = await startUpstream((req, res) => {
+            res.writeHead(200, { 'content-type': FRAMED })
+            res.end(relayFailure("the machine holding this gateway's key went away"))
+        })
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: hub, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sess-token-0123456789abcdef' },
+        })
+        proxies.push(proxy)
+
+        const res = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        // The proxy's own "upstream request failed" is not what the agent gets: the hub's reason is.
+        expect(res.status).toBe(502)
+        const text = await res.text()
+        expect(JSON.parse(text)).toEqual({
+            type: 'error',
+            error: { type: 'api_error', message: "the gateway could not be reached through the hub: the machine holding this gateway's key went away" },
+        })
+        expect(text).not.toContain('sess-token-0123456789abcdef')
+        expect(text).not.toContain(proxy.token)
+    })
+
+    it('a framed answer cut before its end breaks the agent\'s connection rather than ending like a finished answer', async () => {
+        const hub = await startUpstream((req, res) => {
+            res.writeHead(200, { 'content-type': FRAMED })
+            res.write(relayHead(200, { 'content-type': 'text/event-stream' }))
+            res.write(relayData('event: message_start\n'))
+            // The hub goes away mid-answer: no END frame.
+            setTimeout(() => res.destroy(), 15)
+        })
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: hub, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sess-token-0123456789abcdef' },
+        })
+        proxies.push(proxy)
+
+        const res = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(res.status).toBe(200)
+        await expect(res.text()).rejects.toThrow()
+    })
+
     it('blocks self-forwarding loops (502) and never leaks keys in 502 error bodies', async () => {
         const proxy = await SessionModelProxy.start()
         proxies.push(proxy)
@@ -259,5 +422,57 @@ describe('SessionModelProxy', () => {
 
         expect(mergeLoopbackNoProxy(undefined)).toBe('127.0.0.1,localhost,::1')
         expect(mergeLoopbackNoProxy('internal.corp,LOCALHOST')).toBe('internal.corp,LOCALHOST,127.0.0.1,::1')
+    })
+    it('serves the fixed route as pointed at this proxy: a request goes on to the hub\'s entry of the gateway its model is on, with the session token where the key would be', async () => {
+        const seen: Array<{ path: string; xApiKey?: string; auth?: string; body: string }> = []
+        // A stand-in for the hub's entry.
+        const hub = await startUpstream((req, res, body) => {
+            seen.push({ path: req.url ?? '', xApiKey: req.headers['x-api-key'] as string | undefined, auth: req.headers.authorization, body })
+            res.writeHead(200, { 'content-type': FRAMED })
+            res.write(relayHead(200, { 'content-type': 'application/json' }))
+            res.write(relayData(body))
+            res.write(relayEnd())
+            res.end()
+        })
+        const proxy = await SessionModelProxy.start({})
+        proxies.push(proxy)
+        const door = proxy.fixedRouteBaseUrl
+        expect(door).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/fixed$/)
+        const call = (model?: string, token: string = proxy.token) => fetch(`${door}/v1/messages`, {
+            method: 'POST',
+            // The fixed route's plugin sends its key as x-api-key.
+            headers: { 'x-api-key': token, 'content-type': 'application/json' },
+            body: JSON.stringify({ model, messages: [] }),
+        })
+
+        // Not pointed: the door is not in use.
+        expect((await call('glm-5.4')).status).toBe(404)
+
+        proxy.setFixedRoute(new Map([
+            ['glm-5.4', { baseUrl: `${hub}/cli/model-call/dsh/src_aaaaaaaa`, apiKey: 'sess-token-0123456789abcdef' }],
+            ['claude-x', { baseUrl: `${hub}/cli/model-call/dsh/src_cccccccc`, apiKey: 'sess-token-fedcba9876543210' }],
+        ]))
+        expect(await (await call('glm-5.4')).json()).toEqual({ model: 'glm-5.4', messages: [] })
+        expect(await (await call('claude-x')).json()).toEqual({ model: 'claude-x', messages: [] })
+        expect(seen.map((row) => [row.path, row.xApiKey, row.auth])).toEqual([
+            ['/cli/model-call/dsh/src_aaaaaaaa/v1/messages', 'sess-token-0123456789abcdef', undefined],
+            ['/cli/model-call/dsh/src_cccccccc/v1/messages', 'sess-token-fedcba9876543210', undefined],
+        ])
+
+        // A model the pointed route does not list, or a body that names none: refused here, and nothing goes on.
+        const unknown = await call('not-listed')
+        expect(unknown.status).toBe(404)
+        expect(await unknown.json()).toMatchObject({ error: { message: 'The fixed route of this session does not list the model "not-listed"' } })
+        expect((await call()).status).toBe(404)
+        expect(seen).toHaveLength(2)
+
+        // The door asks for the proxy's token like every other.
+        expect((await call('glm-5.4', 'wrong-token')).status).toBe(401)
+        expect(seen).toHaveLength(2)
+
+        // Out of use again.
+        proxy.setFixedRoute(null)
+        expect((await call('glm-5.4')).status).toBe(404)
+        expect(seen).toHaveLength(2)
     })
 })

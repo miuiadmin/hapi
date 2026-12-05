@@ -1,9 +1,10 @@
 import { isPermissionModeAllowedForFlavor, type AgentFlavor } from '@hapi/protocol'
-import { SessionLaunchPlanSchema, type SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { PermissionModeSchema } from '@hapi/protocol/schemas'
 import type { PermissionMode } from '@hapi/protocol/types'
 import type { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager'
+import { resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution'
 
 type SessionConfigState<TPermissionMode extends PermissionMode = PermissionMode> = {
     permissionMode?: TPermissionMode
@@ -121,12 +122,14 @@ export function registerSessionConfigRpc<TPermissionMode extends PermissionMode>
         }
 
         if (config.launch !== undefined) {
-            const parsedLaunch = SessionLaunchPlanSchema.safeParse(config.launch)
-            if (!parsedLaunch.success) {
-                throw new Error('Invalid session launch plan')
+            // The hub's plan carries no key; what it needs of this machine is read here. A plan that cannot be
+            // started on this machine as asked is refused, in words that name no secret. The plan is applied
+            // locally and never echoed back in `applied`.
+            try {
+                next.launch = await resolveLaunchForThisWrapper(config.launch)
+            } catch (error) {
+                throw new Error(error instanceof Error && error.message !== 'Invalid session launch plan' ? error.message : 'Invalid session launch plan')
             }
-            // Secret-bearing launch plans are applied locally and never echoed back in `applied`.
-            next.launch = parsedLaunch.data
         }
 
         if (config.respawn !== undefined) {

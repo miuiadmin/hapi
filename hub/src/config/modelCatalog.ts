@@ -1,10 +1,19 @@
 import { randomBytes } from 'node:crypto'
+import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
 import {
+    DSH_DEFAULT_PROTOCOL,
+    DshProtocolSchema,
+    MODEL_CATALOG_READ_VERSION,
     ModelCatalogSchema,
+    findInlineSecret,
+    gatewayUrl,
     stripClaude1mSuffix,
     type CollectModelSetupResponse,
+    type CollectModelSetupV2Response,
+    type DshProtocol,
     type ModelCatalog,
     type ModelCatalogAgent,
+    type ModelCatalogAgentStatus,
     type ModelCatalogMachine,
     type ModelCatalogModel,
     type ModelCatalogSource,
@@ -12,10 +21,11 @@ import {
 import { getSettingsFile, readSettingsOrThrowCached, updateSettings, type Settings } from './settings'
 
 /**
- * The model catalog on disk: `modelCatalog` in the hub's settings file. It
- * holds the gateways with a key per agent, so it lives where the hub's other
- * secrets do (the settings file is written 0600 under a lock). Nothing here
- * logs; callers pass ids around, never keys.
+ * The model catalog on disk: `modelCatalog` in the hub's settings file — the
+ * gateways, their models, and what each machine uses. No key is in it: a key
+ * stays on the machine that owns it. Nothing here logs; callers pass ids
+ * around. `takeStoredKeysOutOfCatalog` is what a file written by an earlier
+ * version needs, once.
  */
 
 export function newSourceId(): string {
@@ -30,6 +40,52 @@ export function readModelCatalogFromSettings(settings: Settings): ModelCatalog |
     if (settings.modelCatalog === undefined) return null
     const parsed = ModelCatalogSchema.safeParse(settings.modelCatalog)
     return parsed.success ? parsed.data : null
+}
+
+/**
+ * Take the keys out of a catalog an earlier version of the hub stored — it
+ * kept a key per agent on every gateway — and rewrite the file without them.
+ * Meant for the hub's first start after that version: afterwards there is no
+ * key left in it to take. Names, models and ticks stay as they were. A
+ * machine that used a gateway then is one that holds its key now (its record
+ * only named a gateway when the runner had read a key for it). Says how many
+ * keys it took out; nothing of a key is kept, logged or returned.
+ */
+export async function takeStoredKeysOutOfCatalog(dataDir: string): Promise<number> {
+    return await updateSettings<number>(getSettingsFile(dataDir), (current) => {
+        const catalog: unknown = current.modelCatalog === undefined ? undefined : structuredClone(current.modelCatalog)
+        const taken = stripStoredKeys(catalog)
+        if (taken === 0) return { settings: current, result: 0, write: false }
+        const settings: Settings = { ...current }
+        if (catalog === undefined) delete settings.modelCatalog
+        else settings.modelCatalog = catalog as Settings['modelCatalog']
+        return { settings, result: taken, write: true }
+    })
+}
+
+function stripStoredKeys(value: unknown): number {
+    if (!isRecord(value) || !Array.isArray(value.sources)) return 0
+    let taken = 0
+    for (const source of value.sources) {
+        if (!isRecord(source)) continue
+        for (const agent of ['claude', 'dsh'] as const) {
+            const part = source[agent]
+            if (!isRecord(part)) continue
+            if ('apiKey' in part) taken += 1
+            delete part.apiKey
+            delete part.keyEdited
+        }
+    }
+    // Records of a shape that was never released: the machine's whole route table.
+    if (isRecord(value.machines)) {
+        for (const machine of Object.values(value.machines)) {
+            if (isRecord(machine) && isRecord(machine.dsh)) {
+                delete machine.dsh.ownPiAi
+                delete machine.dsh.routeSources
+            }
+        }
+    }
+    return taken
 }
 
 /** Cached read for hot paths (every spawn and every model list). The cache is refreshed on write. */
@@ -69,13 +125,13 @@ function stableStringify(value: unknown): string {
     })
 }
 
-/** A catalog without the stamps nobody switches on: the revision, and when a machine was last read. */
+/** A catalog without the stamps nobody switches on: the revision, when a machine was last read, from which answer, and how its files stood then. */
 function body(catalog: ModelCatalog | null): unknown {
     if (!catalog) return null
     return {
         sources: catalog.sources,
         models: catalog.models,
-        machines: Object.fromEntries(Object.entries(catalog.machines).map(([machineId, machine]) => [machineId, { ...machine, collectedAt: 0 }])),
+        machines: Object.fromEntries(Object.entries(catalog.machines).map(([machineId, machine]) => [machineId, { ...machine, collectedAt: 0, readWith: undefined, setupFingerprint: undefined }])),
     }
 }
 
@@ -150,6 +206,23 @@ export function normalizeGatewayUrl(baseUrl: string): string {
     return baseUrl.trim().replace(/\/+$/, '')
 }
 
+/** The name a machine gave one of its dsh routes, made unique among the gateways. */
+function routeName(catalog: ModelCatalog, displayName: string): string {
+    const base = displayName.trim().slice(0, 64) || 'Gateway'
+    const taken = new Set(catalog.sources.map((source) => source.name))
+    if (!taken.has(base)) return base
+    for (let n = 2; ; n += 1) {
+        const suffix = ` (${n})`
+        const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`
+        if (!taken.has(candidate)) return candidate
+    }
+}
+
+/** How dsh talks to a gateway. A gateway without a protocol is one the fixed route reaches. */
+export function dshProtocolOf(source: ModelCatalogSource): DshProtocol {
+    return source.dsh?.protocol ?? DSH_DEFAULT_PROTOCOL
+}
+
 /** A name for a gateway nobody has named yet: "<machine>'s gateway" while that is unambiguous, then its host name. */
 function nameForNewGateway(catalog: ModelCatalog, baseUrl: string, machineName: string): string {
     const hostname = (() => {
@@ -172,51 +245,83 @@ export interface UpsertSourceOptions {
     context1m?: boolean
     /** The model Claude Code's small background work runs on, as the machine has it. */
     fastModel?: string
+    /**
+     * The gateway this machine's dsh gateway was filed under when the machine
+     * was read before. It is kept as long as it still is this gateway (the
+     * same address, spoken to with the same protocol).
+     */
+    knownSourceId?: string
+    /** dsh: the gateway is reached the way one of the machine's own routes says, not the way the fixed route does. */
+    route?: {
+        /** The name the machine's route shows. */
+        displayName?: string
+        /** What the route said besides its address, key and models (for example `reasoning`), kept as it was. */
+        extras?: Record<string, unknown>
+    }
+    /** dsh: the protocol of the route being filed; the fixed route's when absent. */
+    protocol?: DshProtocol
 }
 
 /**
- * The catalog source for a gateway address, created when this is the first
- * machine seen on it. A key is filled in when the source has none for the
- * agent; a key the owner replaced on the hub (`keyEdited`) is left alone,
- * while one that was merely read from a machine follows the machine.
+ * The catalog source for a gateway, created when this is the first machine
+ * seen on it. For Claude Code a gateway is an address. For dsh it is an
+ * address spoken to with one protocol: the same address with another protocol
+ * is another gateway. Which machines hold a key for it is in their records.
+ * Throws when the catalog is full and the gateway is not in it yet.
  */
 export function upsertSource(
     catalog: ModelCatalog,
     baseUrl: string,
     agent: ModelCatalogAgent,
-    apiKey: string,
     options: UpsertSourceOptions
 ): ModelCatalogSource {
     const normalized = normalizeGatewayUrl(baseUrl)
-    let source = catalog.sources.find((candidate) => normalizeGatewayUrl(candidate.baseUrl) === normalized)
+    const protocol = options.protocol ?? DSH_DEFAULT_PROTOCOL
+    const sameAddress = catalog.sources.filter((candidate) => normalizeGatewayUrl(candidate.baseUrl) === normalized)
+    let source: ModelCatalogSource | undefined
+    if (options.knownSourceId) {
+        const known = catalog.sources.find((candidate) => candidate.id === options.knownSourceId)
+        if (known && sameAddress.includes(known) && (agent !== 'dsh' || dshProtocolOf(known) === protocol)) source = known
+    }
     if (!source) {
+        source = agent === 'dsh'
+            ? sameAddress.find((candidate) => candidate.dsh && dshProtocolOf(candidate) === protocol) ?? sameAddress.find((candidate) => !candidate.dsh)
+            : sameAddress[0]
+    }
+    if (!source) {
+        if (catalog.sources.length >= MAX_CATALOG_SOURCES) throw new Error('the catalog holds as many gateways as it can')
         source = {
             id: newSourceId(),
-            name: nameForNewGateway(catalog, normalized, options.machineName),
+            name: options.route?.displayName ? routeName(catalog, options.route.displayName) : nameForNewGateway(catalog, normalized, options.machineName),
             baseUrl: normalized,
             discoveredAt: null,
         }
         catalog.sources.push(source)
     }
-    const existing = source[agent]
-    if (!existing) {
+    if (!source[agent]) {
         if (agent === 'claude') {
             source.claude = {
-                apiKey,
-                keyEdited: false,
                 authEnvName: options.authEnvName ?? 'ANTHROPIC_AUTH_TOKEN',
                 context1m: options.context1m === true,
                 ...(options.fastModel ? { fastModel: options.fastModel } : {}),
             }
         } else {
-            source.dsh = { apiKey, keyEdited: false }
+            source.dsh = {}
         }
-    } else if (!existing.keyEdited && existing.apiKey !== apiKey) {
-        if (agent === 'claude' && source.claude) source.claude = { ...source.claude, apiKey }
-        if (agent === 'dsh' && source.dsh) source.dsh = { ...source.dsh, apiKey }
     }
     if (agent === 'claude' && options.fastModel && source.claude && !source.claude.fastModel) {
         source.claude = { ...source.claude, fastModel: options.fastModel }
+    }
+    if (source.dsh) {
+        const dsh = { ...source.dsh }
+        // How the gateway is spoken to is the gateway's, route or no route.
+        if (protocol === DSH_DEFAULT_PROTOCOL) delete dsh.protocol
+        else dsh.protocol = protocol
+        if (options.route) {
+            if (options.route.extras && Object.keys(options.route.extras).length > 0) dsh.provider = options.route.extras
+            else delete dsh.provider
+        }
+        source.dsh = dsh
     }
     return source
 }
@@ -225,11 +330,18 @@ export interface UpsertModelOptions {
     shownInPicker: boolean
     origin: ModelCatalogModel['origin']
     claudeModel?: string
+    /** dsh: the model as the machine's own route defines it (limits, efforts, compat…), kept as it was. */
+    dshModel?: Record<string, unknown>
 }
+
+/** The catalog holds at most this many gateways and models; what does not fit is left out, since a list beyond the limits could not be read back. */
+export const MAX_CATALOG_SOURCES = 64
+export const MAX_CATALOG_MODELS = 4000
 
 /**
  * The catalog row of one gateway model. A row is shown in the pickers once
- * anything has marked it shown; reading a machine again never unticks.
+ * anything has marked it shown; reading a machine again never unticks. Null
+ * when the catalog is full and the model is not in it yet.
  */
 export function upsertModel(
     catalog: ModelCatalog,
@@ -237,9 +349,10 @@ export function upsertModel(
     model: string,
     agent: ModelCatalogAgent,
     options: UpsertModelOptions
-): ModelCatalogModel {
+): ModelCatalogModel | null {
     let row = catalog.models.find((candidate) => candidate.sourceId === sourceId && candidate.model === model)
     if (!row) {
+        if (catalog.models.length >= MAX_CATALOG_MODELS) return null
         row = {
             id: newCatalogModelId(),
             sourceId,
@@ -248,6 +361,7 @@ export function upsertModel(
             shownInPicker: options.shownInPicker,
             origin: options.origin,
             ...(options.claudeModel ? { claudeModel: options.claudeModel } : {}),
+            ...(options.dshModel ? { dshModel: options.dshModel } : {}),
         }
         catalog.models.push(row)
         return row
@@ -257,7 +371,88 @@ export function upsertModel(
     }
     if (options.shownInPicker) row.shownInPicker = true
     if (options.claudeModel && !row.claudeModel) row.claudeModel = options.claudeModel
+    if (options.dshModel) row.dshModel = options.dshModel
     return row
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+const MAX_OWN_ROUTES_BYTES = 512 * 1024
+
+type CatalogOwnRoute = NonNullable<NonNullable<ModelCatalogMachine['dsh']>['ownRoutes']>[number]
+
+interface OwnRoutesOutcome {
+    /** Why the machine's routes are left alone, when they are. */
+    held?: string
+    ownRoutes: CatalogOwnRoute[]
+}
+
+/** Whether a route can be a gateway for other machines: the hub knows its protocol, and it names an address. */
+function gatewayOfRoute(route: OwnRouteReport): { baseUrl: string; protocol: DshProtocol } | null {
+    const protocol = DshProtocolSchema.safeParse(route.api)
+    const baseUrl = route.baseUrl ? gatewayUrl.safeParse(route.baseUrl) : null
+    if (!protocol.success || !baseUrl?.success) return null
+    return { baseUrl: baseUrl.data, protocol: protocol.data }
+}
+
+/**
+ * Files the dsh routes a machine reported. Every route stays the machine's
+ * own, as it is: the catalog keeps of it only what the picker needs — its name
+ * and its models. A route whose key the runner read also becomes a gateway the
+ * other machines can use through this one — also one that names this machine
+ * itself, since it is this machine that would make the call — with the
+ * complete definition of each of its models. The
+ * runner has already reduced the routes to what may be kept; the hub asks of
+ * what arrived that nothing in it is a credential and that it is plain data
+ * of a size it can carry. When that does not hold the routes are left alone
+ * whole.
+ */
+function mergeOwnRoutes(
+    catalog: ModelCatalog,
+    machineName: string,
+    routes: OwnRouteReport[] | undefined,
+    known: CatalogOwnRoute[] | undefined
+): OwnRoutesOutcome {
+    if (!routes) return { ownRoutes: [], held: 'cannot be repeated (the runner said nothing about them)' }
+    if (JSON.stringify(routes).length > MAX_OWN_ROUTES_BYTES) return { ownRoutes: [], held: 'are too large to carry' }
+    const secret = findInlineSecret(routes)
+    if (secret) return { ownRoutes: [], held: `carry a credential written into them (${secret})` }
+
+    const knownSource = new Map((known ?? []).map((route) => [route.routeId, route.sourceId] as const))
+    const ownRoutes: CatalogOwnRoute[] = []
+    for (const route of routes) {
+        // A route whose name is too long for a record stays the machine's own, like one with no readable key.
+        if (route.routeId.length === 0 || route.routeId.length > 128) continue
+        const displayName = route.displayName.trim().slice(0, 128) || route.routeId
+        const definitions: Record<string, Record<string, unknown>> = {}
+        const models: DshModelEntry[] = []
+        for (const model of route.models) {
+            if (!isRecord(model) || typeof model.id !== 'string') continue
+            const id = model.id.trim()
+            if (!id || id.length > 256) continue
+            definitions[id] = model
+            models.push({ id, ...(typeof model.name === 'string' && model.name.trim() ? { name: model.name.trim().slice(0, 256) } : {}) })
+        }
+        let sourceId: string | undefined
+        const gateway = route.hasKey ? gatewayOfRoute(route) : null
+        const previousId = knownSource.get(route.routeId)
+        if (gateway && (catalog.sources.length < MAX_CATALOG_SOURCES || catalog.sources.some((source) => source.id === previousId))) {
+            const source = upsertSource(catalog, gateway.baseUrl, 'dsh', {
+                machineName,
+                protocol: gateway.protocol,
+                ...(previousId ? { knownSourceId: previousId } : {}),
+                route: { displayName, extras: route.provider },
+            })
+            for (const [id, definition] of Object.entries(definitions)) {
+                upsertModel(catalog, source.id, id, 'dsh', { shownInPicker: true, origin: 'machine', dshModel: definition })
+            }
+            sourceId = source.id
+        }
+        ownRoutes.push({ routeId: route.routeId, displayName, models, ...(sourceId ? { sourceId } : {}) })
+    }
+    return { ownRoutes }
 }
 
 const CLAUDE_ALIAS_VALUES: ReadonlySet<string> = new Set(['default', 'auto', 'opus', 'sonnet', 'haiku', 'fable', 'opusplan'])
@@ -295,70 +490,227 @@ function inferContext1m(seats: Record<string, string>): boolean {
     return marked > 0 && plain === 0
 }
 
+/** What a runner said about its machine, whichever shape it answered in. */
+export interface MachineReport {
+    claude?: {
+        status: ModelCatalogAgentStatus
+        note?: string
+        baseUrl?: string
+        authEnvName?: 'ANTHROPIC_AUTH_TOKEN' | 'ANTHROPIC_API_KEY'
+        /** The runner read a key for that address on its machine. */
+        hasKey: boolean
+        seats: Record<string, string>
+    }
+    dsh?: {
+        status: ModelCatalogAgentStatus
+        note?: string
+        baseUrl: string | null
+        /** The runner read the key of the fixed route. */
+        hasKey: boolean
+        defaultModelId: string | null
+        models: DshModelEntry[]
+        ownLlmConfig?: Record<string, unknown>
+        /** The machine's own `llm-pi-ai` routes; absent when the runner said nothing about them. */
+        routes?: OwnRouteReport[]
+    }
+}
+
+/** One of the machine's own dsh routes as the hub may hear of it: no key value, and not the name of the variable a key lives in. */
+export interface OwnRouteReport {
+    routeId: string
+    displayName: string
+    /** The protocol of the route; one the catalog does not know leaves the route the machine's own. */
+    api: string
+    baseUrl?: string
+    /** What the route said besides its address, key and models, as it was. */
+    provider?: Record<string, unknown>
+    /** The route's model definitions as it has them. */
+    models: Record<string, unknown>[]
+    hasKey: boolean
+    machineLocal: boolean
+}
+
+/** Fields of a `llm-pi-ai` provider that are not repeated: the route's address and the name of the variable its key lives in. */
+const ROUTE_FIELDS_KEPT_APART = new Set(['displayName', 'api', 'baseURL', 'apiKeyEnv', 'apiKey', 'models'])
+
 /**
- * Fold what a machine reported into the catalog: its gateways (matched by
- * address, keys kept per agent), the models it uses, and the record of what
- * it uses itself. The models a machine runs on today are shown in the
- * pickers from the start; nothing else is until the owner ticks it.
+ * The routes of a runner of the earlier shape, which still sent its routes as
+ * the whole row plus, per route, the value of its key: reduced here to what
+ * the current shape sends. The key values are dropped on the spot.
+ */
+function ownRoutesOfRow(piAi: { providers: Record<string, unknown>; keys: Record<string, { apiKey: string | null; machineLocal: boolean }> }): OwnRouteReport[] {
+    const out: OwnRouteReport[] = []
+    for (const [routeId, raw] of Object.entries(piAi.providers).slice(0, 64)) {
+        if (!isRecord(raw)) continue
+        const key = piAi.keys[routeId]
+        const provider: Record<string, unknown> = {}
+        for (const [name, value] of Object.entries(raw)) {
+            if (!ROUTE_FIELDS_KEPT_APART.has(name)) provider[name] = value
+        }
+        out.push({
+            routeId,
+            displayName: typeof raw.displayName === 'string' ? raw.displayName.slice(0, 64) : '',
+            api: typeof raw.api === 'string' ? raw.api : '',
+            ...(typeof raw.baseURL === 'string' ? { baseUrl: raw.baseURL } : {}),
+            ...(Object.keys(provider).length > 0 ? { provider } : {}),
+            models: (Array.isArray(raw.models) ? raw.models : []).filter(isRecord),
+            hasKey: Boolean(key?.apiKey),
+            machineLocal: key?.machineLocal === true,
+        })
+    }
+    return out
+}
+
+/**
+ * A runner's answer as one picture. A runner of the earlier shape (it still
+ * sends key values) is read the same way: of a key only the fact that there is
+ * one is kept — the value is dropped here and goes no further.
+ */
+export function machineReportOf(answer: CollectModelSetupResponse | CollectModelSetupV2Response): MachineReport {
+    const report: MachineReport = {}
+    if (answer.claude) {
+        const claude = answer.claude
+        const entry: NonNullable<MachineReport['claude']> = {
+            status: claude.status,
+            hasKey: 'hasKey' in claude ? claude.hasKey : Boolean(claude.apiKey),
+            seats: claude.seats,
+        }
+        if (claude.note) entry.note = claude.note
+        if (claude.baseUrl) entry.baseUrl = claude.baseUrl
+        if (claude.authEnvName) entry.authEnvName = claude.authEnvName
+        report.claude = entry
+    }
+    if (answer.dsh) {
+        const dsh = answer.dsh
+        const entry: NonNullable<MachineReport['dsh']> = {
+            status: dsh.status,
+            baseUrl: dsh.baseUrl,
+            hasKey: 'hasKey' in dsh ? dsh.hasKey : Boolean(dsh.apiKey),
+            defaultModelId: dsh.defaultModelId,
+            models: dsh.models,
+        }
+        if (dsh.note) entry.note = dsh.note
+        if (dsh.ownLlmConfig) entry.ownLlmConfig = dsh.ownLlmConfig
+        if ('piAi' in dsh && dsh.piAi) entry.routes = ownRoutesOfRow(dsh.piAi)
+        else if ('routes' in dsh && dsh.routes) entry.routes = dsh.routes
+        report.dsh = entry
+    }
+    return report
+}
+
+/**
+ * Read a machine into the catalog. What the machine itself uses, and has a key
+ * for on the machine, is filed under a gateway of the catalog with the machine
+ * as that gateway's key holder; its models are ticked (they are what the
+ * machine runs on). A machine whose own dsh routes the hub cannot keep is left
+ * alone: its dsh is `legacy` then, as before the catalog.
  */
 export function mergeCollectedSetup(
     current: ModelCatalog | null,
     machineId: string,
     machineName: string,
-    report: CollectModelSetupResponse,
-    now: number
+    report: MachineReport,
+    now: number,
+    /** How the machine's setup files stood when it was read, and what shape of runner answer it was read from. */
+    stamps: { setupFingerprint?: string; readWith?: number } = {}
 ): ModelCatalog {
     const catalog: ModelCatalog = current
         ? { ...current, sources: current.sources.map((source) => ({ ...source })), models: current.models.map((model) => ({ ...model })), machines: { ...current.machines } }
         : { revision: 1, updatedAt: now, sources: [], models: [], machines: {} }
     const previous = catalog.machines[machineId]
-    const machine = { name: machineName || previous?.name || machineId, collectedAt: now }
+    const machine: { name: string; collectedAt: number; setupFingerprint?: string; readWith?: number } = { name: machineName || previous?.name || machineId, collectedAt: now }
+    const notes: string[] = []
+    // A gateway the catalog has no room for: said in the note, and the machine keeps using it as it does.
+    const file = (baseUrl: string, agent: ModelCatalogAgent, options: UpsertSourceOptions): ModelCatalogSource | null => {
+        try {
+            return upsertSource(catalog, baseUrl, agent, options)
+        } catch (error) {
+            notes.push(error instanceof Error ? error.message : String(error))
+            return null
+        }
+    }
 
     if (report.claude) {
         const claude = report.claude
         const entry: NonNullable<ModelCatalogMachine['claude']> = { status: claude.status, seats: claude.seats }
         if (claude.note) entry.note = claude.note
-        if (claude.status === 'managed' && claude.baseUrl && claude.apiKey && claude.authEnvName) {
+        if (claude.status === 'managed' && claude.baseUrl && claude.hasKey && claude.authEnvName) {
             const context1m = inferContext1m(claude.seats)
             const haikuSeat = claude.seats.ANTHROPIC_DEFAULT_HAIKU_MODEL
             const fastModel = haikuSeat && !CLAUDE_ALIAS_VALUES.has(haikuSeat) ? stripClaude1mSuffix(haikuSeat) : undefined
-            const source = upsertSource(catalog, claude.baseUrl, 'claude', claude.apiKey, {
+            const source = file(claude.baseUrl, 'claude', {
                 machineName: machine.name,
                 authEnvName: claude.authEnvName,
                 context1m,
                 ...(fastModel ? { fastModel } : {}),
             })
-            for (const gatewayModel of claudeModelsInUse(claude.seats)) {
-                upsertModel(catalog, source.id, gatewayModel, 'claude', { shownInPicker: true, origin: 'machine' })
+            if (source) {
+                for (const gatewayModel of claudeModelsInUse(claude.seats)) {
+                    upsertModel(catalog, source.id, gatewayModel, 'claude', { shownInPicker: true, origin: 'machine' })
+                }
+                entry.ownSourceId = source.id
             }
-            entry.ownSourceId = source.id
         }
+        if (notes.length > 0) entry.note = notes.join('; ').slice(0, 256)
         Object.assign(machine, { claude: entry })
     }
 
     if (report.dsh) {
         const dsh = report.dsh
         const entry: NonNullable<ModelCatalogMachine['dsh']> = { status: dsh.status, defaultModelId: dsh.defaultModelId }
-        if (dsh.note) entry.note = dsh.note
-        if (dsh.status === 'managed' && dsh.baseUrl && dsh.apiKey) {
-            const source = upsertSource(catalog, dsh.baseUrl, 'dsh', dsh.apiKey, { machineName: machine.name })
-            for (const model of dsh.models) {
-                upsertModel(catalog, source.id, model.id, 'dsh', { shownInPicker: model.id === dsh.defaultModelId, origin: 'machine' })
+        notes.length = 0
+        let note = dsh.note
+
+        // The machine's own dsh routes. When the hub cannot keep what the runner said of them, the machine is one whose dsh it leaves alone.
+        const ownRoutes = dsh.status === 'routes' ? mergeOwnRoutes(catalog, machine.name, dsh.routes, previous?.dsh?.ownRoutes) : undefined
+        if (ownRoutes?.held) {
+            entry.status = 'legacy'
+            // The note has a length the record can hold; the path in it is cut, never the words around it.
+            note = `DSH routes of this machine ${ownRoutes.held.slice(0, 180)}; leaving DSH unmanaged`.slice(0, 256)
+        } else {
+            if (ownRoutes) entry.ownRoutes = ownRoutes.ownRoutes
+            // The gateway of the fixed route, when the machine reaches one and the runner read its key.
+            if ((dsh.status === 'managed' || dsh.status === 'routes') && dsh.baseUrl && dsh.hasKey) {
+                const source = file(dsh.baseUrl, 'dsh', { machineName: machine.name, ...(previous?.dsh?.ownSourceId ? { knownSourceId: previous.dsh.ownSourceId } : {}) })
+                if (source) {
+                    for (const model of dsh.models) {
+                        upsertModel(catalog, source.id, model.id, 'dsh', { shownInPicker: model.id === dsh.defaultModelId, origin: 'machine' })
+                    }
+                    if (dsh.defaultModelId && !dsh.models.some((model) => model.id === dsh.defaultModelId)) {
+                        upsertModel(catalog, source.id, dsh.defaultModelId, 'dsh', { shownInPicker: true, origin: 'machine' })
+                    }
+                    entry.ownSourceId = source.id
+                }
             }
-            if (dsh.defaultModelId && !dsh.models.some((model) => model.id === dsh.defaultModelId)) {
-                upsertModel(catalog, source.id, dsh.defaultModelId, 'dsh', { shownInPicker: true, origin: 'machine' })
-            }
-            entry.ownSourceId = source.id
+            // What dsh was told about the machine's own fixed route: repeated whole when the
+            // catalog adds models to that route, since a patch replaces its config — and, on a machine
+            // whose own routes another tool wrote, what that route is built from and put back to.
+            if ((dsh.status === 'managed' || dsh.status === 'routes') && dsh.ownLlmConfig) entry.ownLlmConfig = dsh.ownLlmConfig
+            if (dsh.status === 'managed' || dsh.status === 'routes') entry.ownModels = dsh.models
+            if (notes.length > 0) note = [note, ...notes].filter(Boolean).join('; ').slice(0, 256)
         }
-        // What dsh was told about the machine's own route: repeated whole when the
-        // catalog adds models to that route, since a patch replaces its config.
-        if (dsh.status === 'managed' && dsh.ownLlmConfig) entry.ownLlmConfig = dsh.ownLlmConfig
-        if (dsh.status === 'managed') entry.ownModels = dsh.models
+        if (note) entry.note = note
         Object.assign(machine, { dsh: entry })
     }
 
+    // How the machine's files stood: as its runner just said, else as last known (no heartbeat carried one since the hub started).
+    machine.setupFingerprint = stamps.setupFingerprint ?? previous?.setupFingerprint
+    machine.readWith = stamps.readWith ?? MODEL_CATALOG_READ_VERSION
     catalog.machines = { ...catalog.machines, [machineId]: machine as ModelCatalog['machines'][string] }
     return catalog
+}
+
+/** The machines that hold a key for a gateway for an agent: those read with the gateway as their own. */
+export function keyHoldersOf(catalog: ModelCatalog, sourceId: string, agent: ModelCatalogAgent): string[] {
+    const out: string[] = []
+    for (const [machineId, machine] of Object.entries(catalog.machines)) {
+        if (agent === 'claude') {
+            if (machine.claude?.ownSourceId === sourceId) out.push(machineId)
+        } else if (machine.dsh?.ownSourceId === sourceId || machine.dsh?.ownRoutes?.some((route) => route.sourceId === sourceId)) {
+            out.push(machineId)
+        }
+    }
+    return out
 }
 
 /**

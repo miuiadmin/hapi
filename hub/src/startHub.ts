@@ -5,6 +5,8 @@ import { NotificationHub } from './notifications/notificationHub'
 import type { NotificationChannel } from './notifications/notificationTypes'
 import { HappyBot } from './telegram/bot'
 import { startWebServer } from './web/server'
+import { ModelRelayService } from './relay/modelRelay'
+import { takeStoredKeysOutOfCatalog } from './config/modelCatalog'
 import { getOrCreateJwtSecret } from './config/jwtSecret'
 import { getOrCreateOwnerId } from './config/ownerId'
 import { createSocketServer } from './socket/server'
@@ -217,6 +219,17 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         onMessagesConsumed: (sessionId) => syncEngine?.clearQueuedThinkingGrace(sessionId)
     })
 
+    // A catalog stored by an earlier version of the hub holds keys. They are taken out here, once,
+    // before anything reads the catalog: a key stays on the machine that holds it.
+    if (config.dataDir) {
+        try {
+            const taken = await takeStoredKeysOutOfCatalog(config.dataDir)
+            if (taken > 0) console.log(`[MODEL CATALOG] took ${taken} stored key(s) out of the catalog; keys stay on the machines that hold them`)
+        } catch (error) {
+            console.warn(`[MODEL CATALOG] could not take the stored keys out of the catalog: ${error instanceof Error ? error.message : String(error)}`)
+        }
+    }
+
     syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
     // Accountable principal for A2A work-graph notify ingest (P3).
     syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
@@ -287,7 +300,15 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     notificationHub = new NotificationHub(syncEngine, notificationChannels)
 
     // Start HTTP service first (before tunnel, so tunnel has something to forward to)
+    // Calls between runners: the entry sessions' proxies call, and each runner's relay socket.
+    const modelRelay = new ModelRelayService({
+        isKnownMachine: (machineId) => Boolean(syncEngine?.getMachine(machineId)),
+        ...(config.dataDir ? { dataDir: config.dataDir } : {}),
+    })
+    syncEngine.setModelRelay(modelRelay)
+    modelRelay.startTimers()
     webServer = await startWebServer({
+        modelRelay,
         getSyncEngine: () => syncEngine,
         getSseManager: () => sseManager,
         getVisibilityTracker: () => visibilityTracker,

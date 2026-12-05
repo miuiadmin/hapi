@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
-import { HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
+import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
 import { generateHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings'
 import { runClaude } from './runClaude'
 import { Session } from './session'
@@ -144,6 +145,8 @@ vi.mock('@/modules/common/hooks/generateHookSettings', async (importOriginal) =>
 describe('runClaude model catalog launch plan', () => {
     const dirs: string[] = []
     let previousLoopCount = 0
+    let previousConfigDir: string | undefined
+    let previousHubEntry: string | undefined
 
     beforeEach(() => {
         harness.rpcHandlers.clear()
@@ -155,11 +158,18 @@ describe('runClaude model catalog launch plan', () => {
         previousLoopCount = harness.loopOpts.length
         harness.runError = null
         delete process.env[HAPI_MODEL_LAUNCH_ENV]
+        previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+        previousHubEntry = process.env[HAPI_HUB_ENTRY_ENV]
         vi.mocked(rewriteHookSettingsEnv).mockClear()
     })
 
     afterEach(async () => {
         delete process.env[HAPI_MODEL_LAUNCH_ENV]
+        delete process.env[HAPI_HUB_ENTRY_ENV]
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
+        if (previousHubEntry === undefined) delete process.env[HAPI_HUB_ENTRY_ENV]
+        else process.env[HAPI_HUB_ENTRY_ENV] = previousHubEntry
         while (dirs.length > 0) {
             rmSync(dirs.pop()!, { recursive: true, force: true })
         }
@@ -332,7 +342,7 @@ describe('runClaude model catalog launch plan', () => {
         expect(loopOpts.messageQueue.queue[1].mode).not.toHaveProperty('launchRevision')
     })
 
-    it('advertises modelCatalogLaunch in the session capabilities before any turn, keeping the other flags', async () => {
+    it('advertises modelCatalogLaunch and modelRelay in the session capabilities before any turn, keeping the other flags', async () => {
         const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-cap-'))
         dirs.push(workDir)
 
@@ -342,17 +352,122 @@ describe('runClaude model catalog launch plan', () => {
             startingMode: 'remote',
         })
 
-        // The very first metadata write carries the flag, before the loop (and so
+        // The very first metadata write carries the flags, before the loop (and so
         // before the SetSessionConfig handler) exists.
         const first = harness.metadataWrites[0] as { capabilities: Record<string, unknown> }
         expect(first.capabilities.modelCatalogLaunch).toBe(true)
+        expect(first.capabilities.modelRelay).toBe(true)
         expect(first.capabilities.terminal).toBe(true)
 
         // The later startup write (version probe -> conversationHistory) spreads
         // the existing capabilities instead of rebuilding them.
         const last = harness.state.metadata as { capabilities: Record<string, unknown> }
         expect(last.capabilities.modelCatalogLaunch).toBe(true)
+        expect(last.capabilities.modelRelay).toBe(true)
         expect(last.capabilities.terminal).toBe(true)
         expect(last.capabilities.conversationHistory).toBeDefined()
+    })
+
+    describe('a plan of this build (no key in it)', () => {
+        const TOKEN = 'sess-token-0123456789abcdef'
+
+        /** Starts the wrapper with `plan` in HAPI_MODEL_LAUNCH; returns what the session proxy was started with and what each hook settings file says. */
+        async function startWithPlan(plan: unknown) {
+            const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-launch-'))
+            dirs.push(workDir)
+            process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify(plan)
+            const startCalls: SessionModelProxyOptions[] = []
+            const realStart = SessionModelProxy.start.bind(SessionModelProxy)
+            const startSpy = vi.spyOn(SessionModelProxy, 'start').mockImplementation(async (options) => {
+                startCalls.push(options ?? {})
+                return await realStart(options)
+            })
+            try {
+                await startWrapper({ workingDirectory: workDir, startedBy: 'runner', startingMode: 'remote', model: 'glm-5.4[1m]' })
+            } finally {
+                startSpy.mockRestore()
+            }
+            expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
+            return {
+                startCalls,
+                hookFiles: harness.generatedCalls.map((call) => readFileSync(call.path, 'utf8')),
+                hookEnvs: harness.generatedCalls.map((call) => (JSON.parse(readFileSync(call.path, 'utf8')).env ?? undefined) as Record<string, string> | undefined),
+            }
+        }
+
+        it('a Claude gateway this machine holds the key for: the key is read from Claude Code\'s own settings here into the proxy\'s memory, and never written or given to a child', async () => {
+            const configDir = mkdtempSync(join(tmpdir(), 'hapi-claude-config-'))
+            dirs.push(configDir)
+            writeFileSync(join(configDir, 'settings.json'), JSON.stringify({
+                env: { ANTHROPIC_BASE_URL: 'https://gw-a.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-read-on-this-machine' },
+            }), { mode: 0o600 })
+            process.env.CLAUDE_CONFIG_DIR = configDir
+
+            const { startCalls, hookFiles, hookEnvs } = await startWithPlan({
+                catalogRevision: 1,
+                claude: {
+                    sourceId: 'src_aaaaaaaa',
+                    baseUrl: 'https://gw-a.example.com',
+                    env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]', CLAUDE_CODE_USE_BEDROCK: '' },
+                    keyHere: true,
+                },
+            })
+
+            // The proxy talks to the gateway itself, with this machine's key where Claude Code reads it.
+            expect(startCalls).toHaveLength(1)
+            expect(startCalls[0].claude).toEqual({ baseUrl: 'https://gw-a.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sk-read-on-this-machine' })
+            // Claude Code gets the loopback proxy and its one-off token; the blank is kept. The key is in no file.
+            expect(hookEnvs).toHaveLength(2)
+            for (const env of hookEnvs) {
+                expect(env).toMatchObject({ ANTHROPIC_AUTH_TOKEN: expect.stringMatching(/^hapi-proxy-[a-f0-9]{48}$/), ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]', CLAUDE_CODE_USE_BEDROCK: '' })
+                expect(env!.ANTHROPIC_BASE_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/claude$/)
+            }
+            for (const file of hookFiles) expect(file).not.toContain('sk-read-on-this-machine')
+            expect(JSON.stringify(process.env)).not.toContain('sk-read-on-this-machine')
+        })
+
+        it('a gateway whose key is elsewhere: the proxy talks to the hub\'s entry with the session token, which reaches neither the files nor the environment', async () => {
+            process.env[HAPI_HUB_ENTRY_ENV] = 'https://hub.example.com/'
+
+            const { startCalls, hookFiles, hookEnvs } = await startWithPlan({
+                catalogRevision: 1,
+                claude: {
+                    sourceId: 'src_aaaaaaaa',
+                    baseUrl: 'https://gw-a.example.com',
+                    env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]' },
+                    keyHere: false,
+                },
+                relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
+            })
+
+            expect(startCalls).toHaveLength(1)
+            expect(startCalls[0].claude).toEqual({ baseUrl: 'https://hub.example.com/cli/model-call/claude/src_aaaaaaaa', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN })
+            for (const env of hookEnvs) {
+                expect(env).toMatchObject({ ANTHROPIC_AUTH_TOKEN: expect.stringMatching(/^hapi-proxy-[a-f0-9]{48}$/), ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]' })
+            }
+            for (const file of hookFiles) {
+                expect(file).not.toContain(TOKEN)
+                expect(file).not.toContain('hub.example.com')
+            }
+            expect(JSON.stringify(process.env)).not.toContain(TOKEN)
+            // The entry is no secret and stays for the plans a model switch brings.
+            expect(process.env[HAPI_HUB_ENTRY_ENV]).toBe('https://hub.example.com/')
+        })
+
+        it('a plan this machine cannot start as asked means no plan: the session runs on what the machine has, with no env block at all', async () => {
+            const configDir = mkdtempSync(join(tmpdir(), 'hapi-claude-config-'))
+            dirs.push(configDir)
+            writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: {} }), { mode: 0o600 })
+            process.env.CLAUDE_CONFIG_DIR = configDir
+
+            const { startCalls, hookEnvs } = await startWithPlan({
+                catalogRevision: 1,
+                claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw-a.example.com', env: { ANTHROPIC_MODEL: 'glm-5.4[1m]' }, keyHere: true },
+            })
+
+            expect(startCalls).toEqual([])
+            expect(hookEnvs).toHaveLength(2)
+            for (const env of hookEnvs) expect(env).toBeUndefined()
+        })
     })
 })

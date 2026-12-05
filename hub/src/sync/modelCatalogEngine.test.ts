@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
-import { dshModelValue, type CollectModelSetupResponse, type ProbeModelSourcesRequest } from '@hapi/protocol/modelCatalog'
-import { __resetSettingsReadCacheForTests } from '../config/settings'
+import { dshModelValue, type CollectModelSetupV2Response, type ModelLaunchPlan, type ProbeModelSourcesRequest } from '@hapi/protocol/modelCatalog'
+import { __resetSettingsReadCacheForTests, getSettingsFile } from '../config/settings'
 import { readModelCatalog } from '../config/modelCatalog'
+import { ModelRelayService } from '../relay/modelRelay'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { Store } from '../store'
 import { ModelUnavailableError } from './modelCatalogService'
@@ -14,19 +15,25 @@ import { SyncEngine } from './syncEngine'
 
 const HOME = 'https://home.example.com'
 const WORK = 'https://work.example.com'
-const report: CollectModelSetupResponse = {
-    claude: { status: 'managed', baseUrl: HOME, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'fake-claude-key', seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'glm-5.3-flash[1m]' } },
-    dsh: { status: 'managed', baseUrl: HOME, apiKey: 'fake-dsh-key', defaultModelId: 'glm-5.3', models: [{ id: 'glm-5.3' }] },
+/** Runners of this build: they say whether they read a key, never what it is. */
+const report: CollectModelSetupV2Response = {
+    claude: { status: 'managed', baseUrl: HOME, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'glm-5.3-flash[1m]' } },
+    dsh: { status: 'managed', baseUrl: HOME, hasKey: true, defaultModelId: 'glm-5.3', models: [{ id: 'glm-5.3' }] },
 }
-const workReport: CollectModelSetupResponse = {
-    claude: { status: 'managed', baseUrl: WORK, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'fake-work-key', seats: { ANTHROPIC_MODEL: 'qwen4-max' } },
-    dsh: { status: 'managed', baseUrl: WORK, apiKey: 'fake-work-dsh-key', defaultModelId: 'qwen4-max', models: [{ id: 'qwen4-max' }] },
+const workReport: CollectModelSetupV2Response = {
+    claude: { status: 'managed', baseUrl: WORK, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: 'qwen4-max' } },
+    dsh: { status: 'managed', baseUrl: WORK, hasKey: true, defaultModelId: 'qwen4-max', models: [{ id: 'qwen4-max' }] },
 }
+const RELAY_RUNNER = [MACHINE_CAPABILITIES.ModelCatalog, MACHINE_CAPABILITIES.ModelRelay]
+/** A runner of the build before: it can be asked for its machine, but its answer would hold keys, so the hub does not ask. */
+const OLD_RUNNER = [MACHINE_CAPABILITIES.ModelCatalog, MACHINE_CAPABILITIES.AgentModelConfig]
+const WRAPPER_OF_THIS_BUILD = { modelCatalogLaunch: true, modelRelay: true }
 
 /**
  * The catalog as the hub's engine uses it: a runner registers, is read, its
- * pickers are answered by the hub, and a model picked from the list reaches
- * the session as a launch plan. Keys below are made up.
+ * pickers are answered by the hub, and a model picked from the list reaches the
+ * session as a launch plan without a key in it; a gateway whose key is on
+ * another machine comes with a token for the hub's entry.
  */
 describe('SyncEngine with the model catalog', () => {
     const dirs: string[] = []
@@ -43,21 +50,15 @@ describe('SyncEngine with the model catalog', () => {
         const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
         engine.stop()
         engine.setSettingsDataDirForTests(dir)
+        engine.setModelRelay(new ModelRelayService({ dataDir: dir }))
         const gateway = engine as unknown as { rpcGateway: RpcGateway }
-        const calls = { listed: 0, configured: [] as Array<{ config: unknown; extra: unknown }>, spawned: [] as unknown[] }
-        gateway.rpcGateway.collectModelSetup = async (machineId: string) => (machineId === 'm-work' ? workReport : report) as never
-        gateway.rpcGateway.probeModelSources = async (machineId: string, request: ProbeModelSourcesRequest) => ({
+        const calls = { listed: 0, configured: [] as Array<{ config: unknown; extra: unknown }> }
+        gateway.rpcGateway.collectModelSetup = async (machineId: string) => structuredClone(machineId === 'm-work' ? workReport : report) as never
+        gateway.rpcGateway.probeModelSources = async (_machineId: string, request: ProbeModelSourcesRequest) => ({
             results: request.sources.map((source) => ({
                 id: source.id,
-                // The home machine cannot reach the company gateway.
-                claude: machineId === 'm-home' && source.baseUrl === WORK
-                    ? { state: 'unreachable', reasonCode: 'network' }
-                    : { state: 'reachable', reasonCode: 'ok' },
-                dsh: !source.dshKey
-                    ? { state: 'skipped', reasonCode: 'no-key' }
-                    : machineId === 'm-home' && source.baseUrl === WORK
-                        ? { state: 'unreachable', reasonCode: 'network' }
-                        : { state: 'reachable', reasonCode: 'ok' },
+                claude: { state: 'reachable', reasonCode: 'ok' },
+                dsh: { state: 'reachable', reasonCode: 'ok' },
             })),
         }) as never
         gateway.rpcGateway.listClaudeModelsForMachine = (async () => {
@@ -73,16 +74,18 @@ describe('SyncEngine with the model catalog', () => {
             calls.configured.push({ config, extra })
             return { applied: { model: (config as { model?: unknown }).model } }
         }) as never
-        gateway.rpcGateway.spawnSession = (async (...args: unknown[]) => {
-            calls.spawned.push(args)
-            return { type: 'success', sessionId: 'spawned' }
-        }) as never
         const addMachine = (machineId: string, capabilities: string[]): void => {
             store.machines.getOrCreateMachine(machineId, { host: `${machineId}.local`, platform: 'darwin', happyCliVersion: '0.36.7', displayName: machineId, workspaceRoots: ['/tmp'], capabilities }, null, 'default')
             engine.handleMachineAlive({ machineId, time: Date.now() })
         }
-        addMachine('m-home', [MACHINE_CAPABILITIES.ModelCatalog])
-        return { dir, store, engine, gateway, calls, addMachine }
+        addMachine('m-home', RELAY_RUNNER)
+        const session = (key: string, machineId: string, flavor: 'claude' | 'dsh', capabilities: Record<string, boolean>) => {
+            const created = engine.getOrCreateSession(key, { path: '/tmp/project', host: `${machineId}.local`, flavor, machineId, capabilities }, { requests: {}, completedRequests: {} }, 'default')
+            ;(engine.getSession(created.id) as { active: boolean }).active = true
+            return engine.getSession(created.id)!
+        }
+        const sourceAt = async (baseUrl: string): Promise<string> => (await readModelCatalog(dir))!.sources.find((source) => source.baseUrl === baseUrl)!.id
+        return { dir, store, engine, gateway, calls, addMachine, session, sourceAt }
     }
 
     it('answers a machine\'s pickers from the catalog once it was read, without asking the runner', async () => {
@@ -94,9 +97,10 @@ describe('SyncEngine with the model catalog', () => {
         await engine.getModelCatalog().collectMachine('m-home')
         const stored = await readModelCatalog(dir)
         const homeId = stored?.sources[0]?.id ?? ''
-        // It is on disk, with the key, under the hub's other secrets.
-        expect(stored?.sources[0]?.claude?.apiKey).toBe('fake-claude-key')
+        // It is on disk, under the hub's other secrets, with no key in it: the machine's record says it holds the gateway's.
+        expect(stored?.sources[0]?.claude).toEqual({ authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true, fastModel: 'glm-5.3-flash' })
         expect(stored?.machines['m-home']?.claude?.ownSourceId).toBe(homeId)
+        expect(readFileSync(getSettingsFile(dir), 'utf8')).not.toMatch(/"apiKey"/)
 
         const claude = await engine.listClaudeModelsForMachine('m-home')
         expect(claude.catalogRevision).toBe(stored?.revision)
@@ -110,124 +114,162 @@ describe('SyncEngine with the model catalog', () => {
         expect(dsh.availableModels?.map((row) => row.modelId)).toEqual([dshModelValue('deepseek-official', 'glm-5.3')])
     })
 
-    it('moves a session to a model picked from the list: the agent gets its own model string and what to run on, the session remembers the gateway', async () => {
-        const { store, engine, gateway, calls } = make()
+    it('moves a session to a model of its machine\'s own gateway: the agent gets its own model string and a plan with no key in it, and the session remembers the gateway', async () => {
+        const { store, engine, calls, session, sourceAt } = make()
         await engine.getModelCatalog().collectMachine('m-home')
-        const homeId = (await engine.getModelCatalog().status()).catalog!.sources[0]!.id
+        const homeId = await sourceAt(HOME)
 
-        const session = engine.getOrCreateSession('catalog-claude', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
-        ;(engine.getSession(session.id) as { active: boolean }).active = true
-
-        await engine.applySessionConfig(session.id, { model: `${homeId}:glm-5.4[1m]` })
+        const active = session('catalog-claude', 'm-home', 'claude', WRAPPER_OF_THIS_BUILD)
+        await engine.applySessionConfig(active.id, { model: `${homeId}:glm-5.4[1m]` })
         expect(calls.configured).toHaveLength(1)
         expect(calls.configured[0]?.config).toEqual({ model: 'glm-5.4[1m]' })
-        const extra = calls.configured[0]?.extra as { respawn: boolean; launch: { catalogRevision: number; claude: { sourceId: string; env: Record<string, string> } } }
+        const extra = calls.configured[0]?.extra as { respawn: boolean; launch: ModelLaunchPlan }
         expect(extra.respawn).toBe(true)
-        expect(extra.launch.claude.sourceId).toBe(homeId)
-        expect(extra.launch.claude.env).toMatchObject({
-            ANTHROPIC_BASE_URL: HOME,
-            ANTHROPIC_AUTH_TOKEN: 'fake-claude-key',
-            ANTHROPIC_MODEL: 'glm-5.4[1m]',
-            ANTHROPIC_DEFAULT_HAIKU_MODEL: 'glm-5.3-flash[1m]',
+        expect(extra.launch.claude).toMatchObject({
+            sourceId: homeId,
+            baseUrl: HOME,
+            keyHere: true,
+            env: { ANTHROPIC_MODEL: 'glm-5.4[1m]', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'glm-5.3-flash[1m]' },
         })
+        // The runner has the key and adds the address: neither is in the plan, and no token is needed for the machine's own gateway.
+        expect(extra.launch.claude?.env).not.toHaveProperty('ANTHROPIC_BASE_URL')
+        expect(extra.launch.claude?.env).not.toHaveProperty('ANTHROPIC_AUTH_TOKEN')
+        expect(extra.launch.relay).toBeUndefined()
 
-        const after = engine.getSession(session.id)
+        const after = engine.getSession(active.id)
         expect(after?.model).toBe('glm-5.4[1m]')
         expect(after?.metadata?.modelSourceId).toBe(homeId)
         // Survives a hub restart.
         const restarted = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
         restarted.stop()
-        expect(restarted.getSession(session.id)?.metadata?.modelSourceId).toBe(homeId)
-        void gateway
+        expect(restarted.getSession(active.id)?.metadata?.modelSourceId).toBe(homeId)
     })
 
-    it('refuses a model whose gateway the machine cannot reach, and tells the runner nothing', async () => {
-        const { engine, calls, addMachine } = make()
+    it('lets a session reach another machine\'s gateway through the hub: the plan names it with its key elsewhere, and carries a token the relay knows', async () => {
+        const { engine, calls, addMachine, session, sourceAt } = make()
         await engine.getModelCatalog().collectMachine('m-home')
-        addMachine('m-work', [MACHINE_CAPABILITIES.ModelCatalog])
+        addMachine('m-work', RELAY_RUNNER)
         await engine.getModelCatalog().collectMachine('m-work')
-        const workId = (await engine.getModelCatalog().status()).catalog!.sources.find((source) => source.baseUrl === WORK)!.id
+        const workId = await sourceAt(WORK)
 
-        const session = engine.getOrCreateSession('catalog-refused', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
-        ;(engine.getSession(session.id) as { active: boolean }).active = true
-        await expect(engine.applySessionConfig(session.id, { model: `${workId}:qwen4-max` })).rejects.toBeInstanceOf(ModelUnavailableError)
+        const active = session('catalog-relayed', 'm-home', 'claude', WRAPPER_OF_THIS_BUILD)
+        await engine.applySessionConfig(active.id, { model: `${workId}:qwen4-max` })
+        expect(calls.configured).toHaveLength(1)
+        expect(calls.configured[0]?.config).toEqual({ model: 'qwen4-max' })
+        const extra = calls.configured[0]?.extra as { respawn: boolean; launch: ModelLaunchPlan }
+        expect(extra.launch.claude).toMatchObject({ sourceId: workId, baseUrl: WORK, keyHere: false, env: { ANTHROPIC_MODEL: 'qwen4-max' } })
+        expect(extra.launch.relay).toEqual({ token: expect.stringMatching(/^[A-Za-z0-9_-]{16,}$/), sources: [workId] })
+        expect(JSON.stringify(extra)).not.toMatch(/"apiKey"/)
+        expect(engine.getSession(active.id)?.metadata?.modelSourceId).toBe(workId)
+
+        // The token is the relay's to check: with it the call is one of a live session (nothing holds the key online here, so that is what the entry says).
+        const token = extra.launch.relay!.token
+        const answer = await engine.getModelRelay()!.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}' }), 'claude', workId, '/v1/messages')
+        expect(answer.status).toBe(503)
+        const refused = await engine.getModelRelay()!.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: 'Bearer not-a-token-anyone-was-given' }, body: '{}' }), 'claude', workId, '/v1/messages')
+        expect(refused.status).toBe(401)
+    })
+
+    it('refuses a model whose gateway\'s key holder is offline, and tells the runner nothing; once it is back the pick goes through', async () => {
+        const { engine, calls, addMachine, session, sourceAt } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        addMachine('m-work', RELAY_RUNNER)
+        await engine.getModelCatalog().collectMachine('m-work')
+        // The company machine went away.
+        ;(engine as unknown as { machineCache: { expireInactive: (now: number) => void } }).machineCache.expireInactive(Date.now() + 60_000)
+        expect((await engine.getModelCatalog().status()).machines.find((row) => row.machineId === 'm-work')?.online).toBe(false)
+        const workId = await sourceAt(WORK)
+
+        const active = session('catalog-refused', 'm-home', 'claude', WRAPPER_OF_THIS_BUILD)
+        await expect(engine.applySessionConfig(active.id, { model: `${workId}:qwen4-max` })).rejects.toMatchObject({ reasonCode: 'machine-offline' })
         expect(calls.configured).toHaveLength(0)
-        // The company gateway's models are greyed out on the home machine.
+        // The company gateway's models are greyed out on the home machine, saying why.
         const claude = await engine.listClaudeModelsForMachine('m-home')
         const greyed = claude.availableModels?.filter((row) => row.sourceId === workId)
         expect(greyed?.length).toBeGreaterThan(0)
-        expect(greyed?.every((row) => row.available === false && row.unavailableReason === 'network')).toBe(true)
+        expect(greyed?.every((row) => row.available === false && row.unavailableReason === 'machine-offline')).toBe(true)
 
-        // The same for dsh: a route this machine cannot reach is refused, and the runner is told nothing.
-        const dshSession = engine.getOrCreateSession('catalog-refused-dsh', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
-        ;(engine.getSession(dshSession.id) as { active: boolean }).active = true
-        await expect(engine.applySessionConfig(dshSession.id, { model: dshModelValue(`hapi-${workId.slice(4)}`, 'qwen4-max') })).rejects.toMatchObject({ reasonCode: 'network' })
+        // The same for dsh: a route whose key holder is offline is refused, and the runner is told nothing.
+        const dshActive = session('catalog-refused-dsh', 'm-home', 'dsh', WRAPPER_OF_THIS_BUILD)
+        const pick = dshModelValue(`hapi-${workId.slice(4)}`, 'qwen4-max')
+        await expect(engine.applySessionConfig(dshActive.id, { model: pick })).rejects.toBeInstanceOf(ModelUnavailableError)
         expect(calls.configured).toHaveLength(0)
+
+        // The company machine is back: the same pick goes through, with a token for that gateway.
+        engine.handleMachineAlive({ machineId: 'm-work', time: Date.now() })
+        await engine.applySessionConfig(dshActive.id, { model: pick })
+        const extra = calls.configured[0]?.extra as { launch: ModelLaunchPlan }
+        expect(calls.configured[0]?.config).toEqual({ model: pick })
+        expect(extra.launch.dsh?.routes.map((route) => [route.sourceId, route.keyHere])).toEqual([[workId, false]])
+        expect(extra.launch.relay).toEqual({ token: expect.stringMatching(/^[A-Za-z0-9_-]{16,}$/), sources: [workId] })
     })
 
-    it('keeps a dsh session\'s live reasoning efforts next to the catalog list, and hands dsh its routes', async () => {
-        const { engine, calls } = make()
+    it('keeps a dsh session\'s live reasoning efforts next to the catalog list', async () => {
+        const { engine, calls, session, sourceAt } = make()
         await engine.getModelCatalog().collectMachine('m-home')
-        const session = engine.getOrCreateSession('catalog-dsh', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
-        ;(engine.getSession(session.id) as { active: boolean }).active = true
-        const models = await engine.listDshModelsForSession(session.id)
+        const active = session('catalog-dsh', 'm-home', 'dsh', WRAPPER_OF_THIS_BUILD)
+        const models = await engine.listDshModelsForSession(active.id)
         expect(models.catalogRevision).toBeDefined()
         expect(models.effortOptions).toEqual([{ value: 'high', name: 'High' }])
         expect(models.availableModels?.[0]?.modelId).toBe(dshModelValue('deepseek-official', 'glm-5.3'))
         // The session was never switched: nothing is marked as its current model.
         expect(models.availableModels?.[0]?.isCurrent).toBeUndefined()
-        await engine.applySessionConfig(session.id, { model: dshModelValue('deepseek-official', 'glm-5.3') })
+        // The machine's own fixed route, as the machine has it: nothing to start, so nothing is sent for it.
+        await engine.applySessionConfig(active.id, { model: dshModelValue('deepseek-official', 'glm-5.3') })
         expect(calls.configured[0]?.extra).toBeUndefined()
-        expect(engine.getSession(session.id)?.metadata?.modelSourceId).toBe((await engine.getModelCatalog().status()).catalog!.sources[0]!.id)
+        expect(engine.getSession(active.id)?.metadata?.modelSourceId).toBe(await sourceAt(HOME))
     })
 
     it('leaves a runner that cannot be read exactly as it was', async () => {
-        const { engine, calls, addMachine } = make()
-        addMachine('m-old', [MACHINE_CAPABILITIES.AgentModelConfig])
-        await engine.getModelCatalog().collectMachine('m-old')
-        expect((await engine.getModelCatalog().status()).machines.find((row) => row.machineId === 'm-old')?.claude.status).toBe('old-runner')
+        const { engine, calls, addMachine, session } = make()
+        addMachine('m-old', OLD_RUNNER)
+        expect(await engine.getModelCatalog().collectMachine('m-old')).toBe(false)
+        expect((await engine.getModelCatalog().status()).machines.find((row) => row.machineId === 'm-old')).toMatchObject({ capable: false, claude: { status: 'old-runner' }, dsh: { status: 'old-runner' } })
         expect(await engine.listClaudeModelsForMachine('m-old')).toEqual({ success: true, availableModels: [{ value: 'opus' }] })
-        const session = engine.getOrCreateSession('old-runner-session', { path: '/tmp/project', host: 'm-old.local', flavor: 'claude', machineId: 'm-old', capabilities: { modelCatalogLaunch: true } }, { requests: {}, completedRequests: {} }, 'default')
-        ;(engine.getSession(session.id) as { active: boolean }).active = true
-        await engine.applySessionConfig(session.id, { model: 'opus' })
+        const active = session('old-runner-session', 'm-old', 'claude', WRAPPER_OF_THIS_BUILD)
+        await engine.applySessionConfig(active.id, { model: 'opus' })
         expect(calls.configured).toEqual([{ config: { model: 'opus' }, extra: undefined }])
     })
 
-    it('leaves a session whose agent process predates the catalog on its own gateway: models of it switch, models of another gateway are refused', async () => {
-        const { engine, gateway, calls, addMachine } = make()
+    it('leaves a session whose wrapper predates the relay on its machine\'s own gateway: its models switch with no plan, those of another gateway are refused', async () => {
+        const { engine, gateway, calls, addMachine, session, sourceAt } = make()
         await engine.getModelCatalog().collectMachine('m-home')
-        const sources = (await engine.getModelCatalog().status()).catalog!.sources
-        const homeId = sources.find((source) => source.baseUrl === HOME)!.id
+        addMachine('m-work', RELAY_RUNNER)
+        await engine.getModelCatalog().collectMachine('m-work')
+        const homeSource = await sourceAt(HOME)
+        const workSource = await sourceAt(WORK)
         gateway.rpcGateway.listDshModelsForSession = (async () => ({ success: true, availableModels: [{ modelId: dshModelValue('deepseek-official', 'glm-5.3') }], currentModelId: dshModelValue('deepseek-official', 'glm-5.3') })) as never
 
-        const session = engine.getOrCreateSession('started-before-catalog', { path: '/tmp/project', host: 'm-home.local', flavor: 'claude', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
-        ;(engine.getSession(session.id) as { active: boolean }).active = true
-
-        // Its own gateway's model: switched as before, with no launch plan (the process would not understand one).
-        await engine.applySessionConfig(session.id, { model: `${homeId}:glm-5.4[1m]` })
+        // Its own gateway's model: switched as before, with no launch plan (the process would not know what to do with a token).
+        const beforeRelay = session('started-before-catalog', 'm-home', 'claude', { modelCatalogLaunch: true })
+        await engine.applySessionConfig(beforeRelay.id, { model: `${homeSource}:glm-5.4[1m]` })
         expect(calls.configured).toEqual([{ config: { model: 'glm-5.4[1m]' }, extra: undefined }])
+        expect(engine.getSession(beforeRelay.id)?.metadata?.modelSourceId).toBe(homeSource)
+        // A wrapper from before the catalog altogether: the same.
+        const beforeCatalog = session('started-before-the-catalog', 'm-home', 'claude', {})
+        await engine.applySessionConfig(beforeCatalog.id, { model: `${homeSource}:glm-5.3-flash[1m]` })
+        expect(calls.configured.at(-1)).toEqual({ config: { model: 'glm-5.3-flash[1m]' }, extra: undefined })
 
-        // The same on the hub is what the machine uses for dsh: its list is the live one.
-        const dshSession = engine.getOrCreateSession('started-before-catalog-dsh', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
-        const models = await engine.listDshModelsForSession(dshSession.id)
+        // The same machine's dsh: its list is the live one, not the catalog's.
+        const dshBefore = session('started-before-catalog-dsh', 'm-home', 'dsh', {})
+        const models = await engine.listDshModelsForSession(dshBefore.id)
         expect(models.catalogRevision).toBeUndefined()
         expect(models.availableModels?.map((row) => row.modelId)).toEqual([dshModelValue('deepseek-official', 'glm-5.3')])
 
-        // From the company machine the home gateway is in reach, but a process from before the catalog cannot be moved onto it.
-        addMachine('m-work', [MACHINE_CAPABILITIES.ModelCatalog])
-        await engine.getModelCatalog().collectMachine('m-work')
-        const homeSource = (await engine.getModelCatalog().status()).catalog!.sources.find((source) => source.baseUrl === HOME)!.id
-        const workSession = engine.getOrCreateSession('started-before-catalog-work', { path: '/tmp/project', host: 'm-work.local', flavor: 'claude', machineId: 'm-work' }, { requests: {}, completedRequests: {} }, 'default')
-        ;(engine.getSession(workSession.id) as { active: boolean }).active = true
-        const before = calls.configured.length
-        await expect(engine.applySessionConfig(workSession.id, { model: `${homeSource}:glm-5.4[1m]` })).rejects.toMatchObject({ reasonCode: 'session-started-before-catalog' })
-        expect(calls.configured).toHaveLength(before)
+        // Another gateway is in reach from the home machine, but a process from before cannot be given the token for it.
+        const count = calls.configured.length
+        await expect(engine.applySessionConfig(beforeRelay.id, { model: `${workSource}:qwen4-max` })).rejects.toMatchObject({ reasonCode: 'session-started-before-catalog' })
+        await expect(engine.applySessionConfig(beforeCatalog.id, { model: `${workSource}:qwen4-max` })).rejects.toMatchObject({ reasonCode: 'session-started-before-catalog' })
+        expect(calls.configured).toHaveLength(count)
 
-        // The same session, started again by a runner that knows the catalog (its wrapper says so): the pick goes through.
-        const metadata = engine.getSession(workSession.id)!.metadata as { capabilities?: Record<string, unknown> }
-        metadata.capabilities = { ...metadata.capabilities, modelCatalogLaunch: true }
-        await engine.applySessionConfig(workSession.id, { model: `${homeSource}:glm-5.4[1m]` })
-        expect(calls.configured[before]?.config).toEqual({ model: 'glm-5.4[1m]' })
-        expect((calls.configured[before]?.extra as { launch?: { claude?: { sourceId?: string } } })?.launch?.claude?.sourceId).toBe(homeSource)
+        // The same session, started again by a wrapper of this build: the pick goes through, with the plan and a token.
+        const metadata = engine.getSession(beforeRelay.id)!.metadata as { capabilities?: Record<string, unknown> }
+        metadata.capabilities = { ...metadata.capabilities, modelRelay: true }
+        await engine.applySessionConfig(beforeRelay.id, { model: `${workSource}:qwen4-max` })
+        expect(calls.configured[count]?.config).toEqual({ model: 'qwen4-max' })
+        const extra = calls.configured[count]?.extra as { launch: ModelLaunchPlan }
+        expect(extra.launch.claude).toMatchObject({ sourceId: workSource, keyHere: false })
+        expect(extra.launch.relay?.sources).toEqual([workSource])
+        expect(engine.getSession(beforeRelay.id)?.metadata?.modelSourceId).toBe(workSource)
     })
 })
