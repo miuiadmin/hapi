@@ -169,7 +169,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
                 end = reason === 'cancelled by the session' ? 'cancelled' : 'error'
             } else {
                 reason = String((error as Error)?.message ?? error)
-                send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway could not be reached from this machine: ${reason}` }))
+                send(JSON.stringify({ t: 'error', id: frame.id, message: `the machine holding this gateway's key could not reach it: ${reason}` }))
             }
         } finally {
             inFlight.delete(frame.id)

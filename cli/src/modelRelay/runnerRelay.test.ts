@@ -593,7 +593,7 @@ describe('startRunnerRelay', () => {
 
             const last = await waitForEndOf(socket, 9)
             expect(last.t).toBe('error')
-            expect(String(last.message)).toMatch(/^the gateway could not be reached from this machine: /)
+            expect(String(last.message)).toMatch(/^the machine holding this gateway's key could not reach it: /)
             expect(String(last.message)).not.toContain('sk-dsh-real')
             expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', status: 0, end: 'error' })
             expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-dsh-real')
