@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react'
-import { useNavigate } from '@tanstack/react-router'
 import type { ModelCatalogMachineStatus, ModelCatalogStatusResponse } from '@hapi/protocol/modelCatalog'
 import { useAppContext } from '@/lib/app-context'
 import { useTranslation } from '@/lib/use-translation'
@@ -9,7 +8,7 @@ import { ModelCatalogCalls } from '@/components/settings/ModelCatalogCalls'
 import { ModelCatalogList } from '@/components/settings/ModelCatalogList'
 import { ModelCatalogAddModelRow, ModelCatalogGatewayCard } from '@/components/settings/ModelCatalogGatewayCard'
 import { MachineAction, machinesNotReady, ModelCatalogMachines } from '@/components/settings/ModelCatalogMachines'
-import { ChevronRightIcon, SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
+import { SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
 
 const HINT_CLASS = 'text-[var(--app-hint)]'
@@ -42,7 +41,6 @@ function statusLine(
 export default function SettingsModelsPage() {
     const { t, locale } = useTranslation()
     const { api } = useAppContext()
-    const navigate = useNavigate()
     const query = useModelCatalog(api)
     const mutations = useModelCatalogMutations(api)
     const [disableOpen, setDisableOpen] = useState(false)
@@ -87,18 +85,8 @@ export default function SettingsModelsPage() {
 
     return (
         <SettingsPageContent description={t('settings.models.description')}>
-            <div className="flex items-start justify-between gap-3">
-                <div role="status" className={`min-w-0 flex-1 text-sm leading-snug ${HINT_CLASS}`}>
-                    {line}
-                </div>
-                <button
-                    type="button"
-                    onClick={() => navigate({ to: '/settings/models/advanced' })}
-                    className="flex shrink-0 items-center gap-0.5 text-sm font-medium text-[var(--app-fg)] hover:text-[var(--app-link)]"
-                >
-                    {t('settings.models.advancedLink')}
-                    <ChevronRightIcon className="h-4 w-4 text-[var(--app-hint)]" />
-                </button>
+            <div role="status" className={`text-sm leading-snug ${HINT_CLASS}`}>
+                {line}
             </div>
 
             {query.isLoading ? (

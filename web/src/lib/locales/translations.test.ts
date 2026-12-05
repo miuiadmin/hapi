@@ -433,11 +433,10 @@ describe('model settings copy', () => {
     const english: Record<string, string> = en
     const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
     const named = [
-        'settings.models.title', 'settings.models.summary', 'settings.models.description', 'settings.models.advancedLink',
-        'settings.models.advanced.title', 'settings.models.advanced.description', 'settings.models.advanced.back',
+        'settings.models.title', 'settings.models.summary', 'settings.models.description',
         'composer.modelPicker.showMore', 'composer.modelPicker.groupUnreachable', 'composer.modelPicker.groupUnreachableReason',
     ]
-    // Everything the simple model settings page and the catalog pickers say; the advanced page keeps its own older words.
+    // Everything the model settings page and the catalog pickers say.
     const keys = Object.keys(english).filter((key) => key.startsWith('modelCatalog.')
         || key.startsWith('settings.models.status.')
         || key.startsWith('settings.models.empty.')
@@ -485,7 +484,6 @@ describe('model settings copy', () => {
         expect(zhCN['modelCatalog.calls.end.error']).toBe('出错')
         expect(zhCN['modelCatalog.calls.end.refused']).toBe('被拒')
         expect(zhCN['settings.models.disable.button']).toBe('停用')
-        expect(zhCN['settings.models.advancedLink']).toBe('高级设置')
     })
 
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {

@@ -430,23 +430,22 @@ describe('responsive settings pages', () => {
         expect(screen.queryByText('Hub database usage')).not.toBeInTheDocument()
     })
 
-    it('names the model settings page and lists the advanced one under it, for the owner', () => {
+    it('names the model settings page once, for the owner', () => {
         context.token = `x.${btoa(JSON.stringify({ ns: 'default' }))}.x`
         renderPage(<SettingsHubPage />)
 
         fireEvent.click(screen.getByRole('button', { name: /^Model settings/ }))
         expect(navigate).toHaveBeenCalledWith({ to: '/settings/models' })
-        fireEvent.click(screen.getByRole('button', { name: 'Advanced model settings' }))
-        expect(navigate).toHaveBeenCalledWith({ to: '/settings/models/advanced' })
+        // One place for models: the page that used to be listed under it is gone.
+        expect(screen.queryByRole('button', { name: 'Advanced model settings' })).not.toBeInTheDocument()
         context.token = ''
     })
 
-    it('hides the model settings and the advanced page from tenant namespaces', () => {
+    it('hides the model settings from tenant namespaces', () => {
         context.token = `x.${btoa(JSON.stringify({ ns: 'tenant' }))}.x`
         renderPage(<SettingsHubPage />)
 
         expect(screen.queryByRole('button', { name: /^Model settings/ })).not.toBeInTheDocument()
-        expect(screen.queryByRole('button', { name: 'Advanced model settings' })).not.toBeInTheDocument()
         context.token = ''
     })
 
