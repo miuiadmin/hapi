@@ -63,7 +63,7 @@ import { ComposerParkingContext } from '@/components/AssistantChat/composerParki
 import type { ScratchlistParkResult } from '@/lib/scratchlistAttachmentFlow'
 import { getCursorReasoningOptions } from '@/lib/cursorModelOptions'
 import { useTranslation } from '@/lib/use-translation'
-import { getModelOptionsForFlavor, getNextModelForFlavor, unreachableModelGroups } from './modelOptions'
+import { filterModelOptions, getModelOptionsForFlavor, getNextModelForFlavor, unreachableModelGroups } from './modelOptions'
 import type { ModelOption } from './modelOptions'
 import { getClaudeComposerEffortOptions } from './claudeEffortOptions'
 import { getCodexComposerReasoningEffortOptions } from './codexReasoningEffortOptions'
@@ -674,6 +674,10 @@ export function HappyComposer(props: {
     // Anchored settings sheet: the model/effort value buttons open only their
     // own section; the gear (null) opens the full sheet.
     const [settingsSection, setSettingsSection] = useState<'model' | 'effort' | null>(null)
+    // What is typed into the model list's filter, and the gateways whose rows are folded up.
+    // Both last as long as the sheet is open.
+    const [modelFilter, setModelFilter] = useState('')
+    const [foldedModelGroups, setFoldedModelGroups] = useState<ReadonlySet<string>>(() => new Set())
     const isAborting = props.isAborting ?? false
     const [isSwitching, setIsSwitching] = useState(false)
     const [showContinueHint, setShowContinueHint] = useState(false)
@@ -1145,6 +1149,15 @@ export function HappyComposer(props: {
     // name, with why; the list stays about the models that can be used. A name opens its group.
     const unreachableGroups = useMemo(() => unreachableModelGroups(modelOptions), [modelOptions])
     const [unfoldedModelGroups, setUnfoldedModelGroups] = useState<ReadonlySet<string>>(() => new Set())
+    // A long list (more than two gateways, or more than a dozen models) gets a filter and gateways that fold up:
+    // eight gateways with fifty models cannot be told apart in a sheet one has to scroll blind.
+    const filteringModels = modelFilter.trim().length > 0
+    const shownModelOptions = useMemo(() => filterModelOptions(modelOptions, modelFilter), [modelOptions, modelFilter])
+    const modelListIsLong = useMemo(() => {
+        const rows = modelOptions.filter((option) => !option.isMoreRow)
+        const gateways = new Set(rows.map((option) => option.group).filter((group): group is string => group !== undefined))
+        return gateways.size > 2 || rows.length > 12
+    }, [modelOptions])
 
     // Cursor dual picker: after choosing a multi-variant base, drill into variant
     // rows in-place (picker stays open). Variant pick dismisses; back returns to
@@ -1641,6 +1654,9 @@ export function HappyComposer(props: {
             return
         }
         setSettingsSection(section)
+        // Each opening starts from the whole list.
+        setModelFilter('')
+        setFoldedModelGroups(new Set())
         setShowSettings(true)
     }, [haptic, showSettings, settingsSection])
 
@@ -2029,15 +2045,33 @@ export function HappyComposer(props: {
         const sheetCopilotAgentModeSettings = showCopilotAgentModeSettings && sheetOthersOn
         const sheetModelAreaSettings = sheetModelSettings || sheetModelEffortSettings || sheetModelReasoningEffortSettings || sheetEffortSettings
         const sheetOtherSettings = sheetFastModeSettings || sheetCollaborationSettings || sheetCopilotAgentModeSettings
+    // The sheet with a model list takes most of the window's height, so that several gateways are seen at once;
+    // in a strip of 320 pixels only the first one was, and the rest looked as if they were not there.
+    const sheetMaxHeight = sheetModelSettings ? Math.max(320, Math.min(760, Math.round(window.innerHeight * 0.72))) : 320
         if (showSettings && (sheetCollaborationSettings || sheetCopilotAgentModeSettings || sheetPermissionSettings || sheetModelSettings || sheetModelEffortSettings || sheetModelReasoningEffortSettings || sheetEffortSettings || sheetFastModeSettings)) {
             return (
                 <div ref={settingsOverlayRef} className={`${overlayPositionClass} w-full`}>
-                    <FloatingOverlay maxHeight={320}>
+                    <FloatingOverlay maxHeight={sheetMaxHeight}>
                         {sheetModelSettings ? (
                             <div className="py-2">
                                 <div className="px-3 pb-1 text-xs font-semibold text-[var(--app-hint)]">
                                     {t('misc.model')}
                                 </div>
+                                {modelListIsLong && agentFlavor !== 'pi' ? (
+                                    <div className="px-3 pb-2">
+                                        <input
+                                            type="text"
+                                            value={modelFilter}
+                                            data-testid="model-picker-filter"
+                                            aria-label={t('composer.modelPicker.filterPlaceholder')}
+                                            placeholder={t('composer.modelPicker.filterPlaceholder')}
+                                            onChange={(event) => setModelFilter(event.target.value)}
+                                            // Keys typed here belong to the filter, not to the composer or its shortcuts.
+                                            onKeyDown={(event) => event.stopPropagation()}
+                                            className="w-full rounded-lg border border-[var(--app-divider)] bg-[var(--app-bg)] px-2.5 py-1.5 text-sm text-[var(--app-fg)] placeholder:text-[var(--app-hint)] focus:border-[var(--app-link)] focus:outline-none"
+                                        />
+                                    </div>
+                                ) : null}
                                 {agentFlavor === 'pi'
                                     ? piModelGroups?.map((group) => (
                                         <div key={group.provider}>
@@ -2081,7 +2115,7 @@ export function HappyComposer(props: {
                                             })}
                                         </div>
                                     ))
-                                    : modelOptions.map((option, index) => {
+                                    : shownModelOptions.map((option, index) => {
                                         // The row whose value the session names; when none does (a model
                                         // that is not a value of the list), the row the list marks.
                                         const byValue = modelOptions.some((candidate) => !candidate.isMoreRow && candidate.value === model)
@@ -2091,10 +2125,12 @@ export function HappyComposer(props: {
                                                 ? model === option.value
                                                 : option.isCurrent === true
                                         const startsGroup = option.group !== undefined
-                                            && option.group !== modelOptions[index - 1]?.group
+                                            && option.group !== shownModelOptions[index - 1]?.group
                                         const groupName = option.group
                                         const folded = groupName !== undefined ? unreachableGroups.get(groupName) : undefined
-                                        const hiddenByFold = groupName !== undefined && folded !== undefined && !unfoldedModelGroups.has(groupName)
+                                        const hiddenByFold = (groupName !== undefined && folded !== undefined && !unfoldedModelGroups.has(groupName))
+                                            // A gateway folded up by hand opens again while something is typed into the filter.
+                                            || (groupName !== undefined && modelListIsLong && !filteringModels && foldedModelGroups.has(groupName))
                                         // A model the session's machine cannot reach is listed but
                                         // greyed out, with the reason beside it; "Show more models…"
                                         // opens the catalog instead of switching.
@@ -2102,14 +2138,11 @@ export function HappyComposer(props: {
                                         const isMoreRow = option.isMoreRow === true
                                         return (
                                         <Fragment key={isMoreRow ? '__show_more__' : `${option.group ?? ''}:${option.value ?? 'auto'}`}>
-                                        {isMoreRow ? (
-                                            <div className="mx-3 my-1 h-px bg-[var(--app-divider)]" />
-                                        ) : null}
                                         {startsGroup && folded ? (
                                             <button
                                                 type="button"
                                                 aria-expanded={!hiddenByFold}
-                                                className="flex w-full items-center justify-between gap-2 px-3 pt-2 pb-0.5 text-left text-xs font-medium text-[var(--app-hint)] hover:text-[var(--app-fg)]"
+                                                className="sticky top-0 z-10 flex w-full items-center justify-between gap-2 bg-[var(--app-bg)] px-3 pt-2 pb-0.5 text-left text-xs font-medium text-[var(--app-hint)] hover:text-[var(--app-fg)]"
                                                 onClick={() => setUnfoldedModelGroups((current) => {
                                                     const next = new Set(current)
                                                     if (next.has(groupName!)) next.delete(groupName!)
@@ -2141,9 +2174,39 @@ export function HappyComposer(props: {
                                                 </span>
                                             </button>
                                         ) : startsGroup ? (
-                                            <div className="px-3 pt-2 pb-0.5 text-xs font-medium text-[var(--app-hint)]">
-                                                {option.group}
-                                            </div>
+                                            modelListIsLong ? (
+                                                <button
+                                                    type="button"
+                                                    aria-expanded={!hiddenByFold}
+                                                    data-testid="model-picker-gateway"
+                                                    className="sticky top-0 z-10 flex w-full items-center justify-between gap-2 bg-[var(--app-bg)] px-3 pt-2 pb-0.5 text-left text-xs font-medium text-[var(--app-hint)] hover:text-[var(--app-fg)]"
+                                                    onClick={() => setFoldedModelGroups((current) => {
+                                                        const next = new Set(current)
+                                                        if (next.has(groupName!)) next.delete(groupName!)
+                                                        else next.add(groupName!)
+                                                        return next
+                                                    })}
+                                                    onMouseDown={(e) => e.preventDefault()}
+                                                >
+                                                    <span className="truncate">{groupName}</span>
+                                                    <svg
+                                                        aria-hidden="true"
+                                                        viewBox="0 0 16 16"
+                                                        className={`h-3.5 w-3.5 transition-transform ${hiddenByFold ? '' : 'rotate-90'}`}
+                                                        fill="none"
+                                                        stroke="currentColor"
+                                                        strokeWidth="1.5"
+                                                        strokeLinecap="round"
+                                                        strokeLinejoin="round"
+                                                    >
+                                                        <path d="M6 4l4 4-4 4" />
+                                                    </svg>
+                                                </button>
+                                            ) : (
+                                                <div className="px-3 pt-2 pb-0.5 text-xs font-medium text-[var(--app-hint)]">
+                                                    {option.group}
+                                                </div>
+                                            )
                                         ) : null}
                                         {hiddenByFold ? null : (
                                         <button
@@ -2156,7 +2219,7 @@ export function HappyComposer(props: {
                                                 rowDisabled
                                                     ? 'cursor-not-allowed opacity-50'
                                                     : 'cursor-pointer hover:bg-[var(--app-secondary-bg)]'
-                                            }`}
+                                            } ${isMoreRow ? 'sticky bottom-0 border-t border-[var(--app-divider)] bg-[var(--app-bg)]' : ''}`}
                                             onClick={() => {
                                                 if (option.disabled === true) return
                                                 if (isMoreRow) {
@@ -2203,6 +2266,11 @@ export function HappyComposer(props: {
                                         </Fragment>
                                         )
                                     })}
+                                {filteringModels && !shownModelOptions.some((option) => !option.isMoreRow) ? (
+                                    <div data-testid="model-picker-filter-empty" className="px-3 py-3 text-sm text-[var(--app-hint)]">
+                                        {t('composer.modelPicker.filterEmpty')}
+                                    </div>
+                                ) : null}
                             </div>
                         ) : null}
 

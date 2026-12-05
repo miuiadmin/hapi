@@ -1389,6 +1389,8 @@ export default {
   'composer.modelPicker.showMore': '他のモデルを表示…',
   'composer.modelPicker.groupUnreachable': '接続できません · {count}',
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count} 件',
+  'composer.modelPicker.filterPlaceholder': 'モデルやゲートウェイを絞り込み…',
+  'composer.modelPicker.filterEmpty': '一致するモデルやゲートウェイはありません',
   'modelCatalog.calls.section': '最近の呼び出し',
   'modelCatalog.calls.description': 'ゲートウェイのキーが別のマシンにあるとき、呼び出しはこのハブを経由します。ここにはその呼び出し、つまりこのマシンが頼んだものと、ほかのマシンの代わりに送ったものが記録されます。キーや送信内容は記録されません。',
   'modelCatalog.calls.retained': '記録は {days} 日間保存されます。',

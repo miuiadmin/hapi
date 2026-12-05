@@ -50,6 +50,23 @@ export function unreachableModelGroups(options: readonly ModelOption[]): Readonl
     return groups
 }
 
+/**
+ * What the picker shows while something is typed into its filter: the rows whose
+ * model or gateway contains it, and "Show more models…". "Default" is no model
+ * and goes with the rest until the filter is cleared. Greyed rows stay in: a
+ * gateway one cannot reach is still what was looked for.
+ */
+export function filterModelOptions(options: readonly ModelOption[], query: string): ModelOption[] {
+    const needle = query.trim().toLowerCase()
+    if (!needle) return [...options]
+    return options.filter((option) => {
+        if (option.isMoreRow) return true
+        if (option.value === null) return false
+        return (option.label ?? '').toLowerCase().includes(needle)
+            || (option.group ?? '').toLowerCase().includes(needle)
+    })
+}
+
 function normalizeCurrentModel(model?: string | null): string | null {
     const trimmedModel = model?.trim()
     if (!trimmedModel || trimmedModel === 'auto' || trimmedModel === 'default') {

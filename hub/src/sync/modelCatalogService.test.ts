@@ -434,7 +434,7 @@ describe('model catalog service', () => {
         const h = await setup()
         await h.service.collectMachine('m-home')
         const before = await h.service.status()
-        const tickOf = (status: { catalog: { models: Array<{ model: string; shownInPicker: boolean; tickChosen?: boolean }> } | null }, model: string) =>
+        const tickOf = (status: Awaited<ReturnType<ModelCatalogService['status']>>, model: string) =>
             status.catalog?.models.find((row) => row.model === model)
         // In use on the machine, so the read ticked them.
         expect(tickOf(before, 'glm-5.4')?.shownInPicker).toBe(true)

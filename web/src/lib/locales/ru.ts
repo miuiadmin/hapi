@@ -1306,6 +1306,8 @@ export default {
   'composer.modelPicker.showMore': 'Другие модели…',
   'composer.modelPicker.groupUnreachable': 'Нет соединения · {count}',
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count}',
+  'composer.modelPicker.filterPlaceholder': 'Фильтр моделей или шлюзов…',
+  'composer.modelPicker.filterEmpty': 'Подходящих моделей или шлюзов нет',
   'modelCatalog.calls.section': 'Недавние вызовы',
   'modelCatalog.calls.description': 'Когда ключ шлюза лежит на другой машине, вызов идёт через этот хаб — здесь записаны именно такие вызовы: и те, что эта машина запросила, и те, что она сделала для других машин. Ни ключей, ни отправленного содержимого в записях нет.',
   'modelCatalog.calls.retained': 'Записи хранятся {days} дн.',
