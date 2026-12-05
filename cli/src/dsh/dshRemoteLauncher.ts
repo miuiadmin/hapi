@@ -24,7 +24,7 @@ import {
     withDshManagedModelConfigEnv,
 } from '@/agentModelConfig/dshEnv'
 import { buildDshPromptContent } from './utils/dshPromptContent'
-import { DshPluginReloadCoordinator } from './utils/dshPluginReload'
+import { DshReloadGate } from './utils/dshReloadGate'
 import type { DshSession } from './session'
 
 /**
@@ -90,18 +90,18 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
      * the main loop, abort path, and catalog RPC never act on a stale one. */
     private acpSessionId: string | null = null
     private modelsReadiness: DshModelsReadiness | null = null
-    /** Guards against concurrent backend rebuilds (prompt retry vs abort). */
+    /** Guards against concurrent backend rebuilds. Every caller awaits its
+     * own rebuild inside the main loop, so nothing races it today; the flag
+     * only tells `kill()` whether a rebuild is on the wire. */
     private respawnInProgress = false
     /** HAPI MCP bridge HTTP server; mounted into every (re)established session. */
     private happyServer: { stop: () => void } | null = null
     /** ACP form of the hapi MCP bridge servers (name/command/args/env). */
     private acpMcpServers: McpServerStdio[] = []
-    /** Deferred plugin reload (profile-dir watcher + plugin_manager results);
-     * see utils/dshPluginReload. Null until the first establishment. */
-    private pluginReload: DshPluginReloadCoordinator | null = null
-    /** True while a prompt batch is on the wire — plugin reloads wait for the
-     * turn to settle instead of killing it. */
-    private promptActive = false
+    /** Answers, right before a message is dispatched, whether the dsh child
+     * must be replaced first (its profile changed on disk, or dsh asked for
+     * a restart); see utils/dshReloadGate. Null outside a launch. */
+    private reloadGate: DshReloadGate | null = null
     /** Path to the model catalog's DSH route overlay when a launch plan is active. */
     private catalogOverlayPath: string | null = null
     /** Bumped whenever `set-session-config` supplies a new DSH launch plan
@@ -168,7 +168,9 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     }
 
     async kill(): Promise<void> {
-        if (!this.backend) return
+        // A reload in progress holds no backend yet, but the loop is alive and
+        // may be holding a batch: the abort below must reach it all the same.
+        if (!this.backend && !this.respawnInProgress) return
         // A kill tears the pending queue down like an exit, but — unlike the
         // exit path — leaves the launcher loop alive for the next message.
         await this.runAbortUnderBarrier(() => this.handleAbort(true))
@@ -262,22 +264,13 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.happyServer = happyServer
         this.acpMcpServers = toAcpMcpServers(mcpServers)
 
-        await this.establishBackend({ respawn: false })
+        // The dsh child reads its profile only when it starts (the ACP bundle
+        // runs with live reload off). The gate remembers the profile each
+        // child was started with, so the main loop can replace the child
+        // right before a message when the profile changed in the meantime.
+        this.reloadGate = new DshReloadGate()
 
-        // Install-and-use for plugins: dsh reads its profile only at spawn,
-        // so a changed plugin set reloads the child between turns (resuming
-        // the same durable session id). Gates read the launcher's live state.
-        this.pluginReload = new DshPluginReloadCoordinator({
-            respawn: () => this.respawnBackend(),
-            notify: (message) => {
-                this.session.sendSessionEvent({ type: 'message', message })
-                this.messageBuffer.addMessage(message, 'status')
-            },
-            isPromptActive: () => this.promptActive,
-            isRespawning: () => this.respawnInProgress,
-            isAlive: () => !this.shouldExit && this.backend !== null && this.acpSessionId !== null
-        })
-        this.pluginReload.start()
+        await this.establishBackend({ respawn: false })
 
         this.setupAbortHandlers(this.session.client.rpcHandlerManager, {
             onAbort: () => this.handleAbort(),
@@ -344,6 +337,35 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 }
             }
 
+            // The profile may have changed since this child was started (a
+            // settings edit on disk, a plugin installed, or dsh itself asking
+            // for a restart). The child only reads it at startup, so replace
+            // the child first: this message then runs against what is on disk
+            // now. Decided here, with the batch in hand and inside the loop,
+            // a reload never lands under a message the launcher is holding —
+            // and an idle session is never restarted at all.
+            let reloadedForProfile = false
+            if (await this.reloadGate?.needsReload()) {
+                // The session is busy for as long as the reload takes (seconds,
+                // where everything before the prompt used to take milliseconds):
+                // say so, or the hub's queued-message grace runs out and shows
+                // the session idle mid-reload.
+                this.session.onThinkingChange(true)
+                try {
+                    await this.respawnBackend({ statusMessage: 'DSH profile changed; reloading the session…' })
+                    reloadedForProfile = true
+                } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error)
+                    logger.warn('[dsh-acp] reload after a profile change failed', { message })
+                    const notice = `DSH reload after a profile change failed: ${message}`
+                    this.session.sendSessionEvent({ type: 'message', message: notice })
+                    this.messageBuffer.addMessage(notice, 'status')
+                    // Whatever happens next starts over: the plain reconnect
+                    // below with its own status line, or the loop idling.
+                    this.session.onThinkingChange(false)
+                }
+            }
+
             // A respawn that failed on an earlier batch leaves no backend
             // behind: rebuild before touching this batch. One fresh attempt
             // per message — a permanently down dsh binary surfaces one error
@@ -395,6 +417,22 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     }
                     continue
                 }
+            }
+
+            if (reloadedForProfile && generationAtDequeue !== this.abortGeneration) {
+                // A stop landed while the replacement was being established.
+                // This batch never ran and was never acknowledged, so it is
+                // dropped — unlike the reconnect windows above, which hand a
+                // batch back after a plain Stop. This window lasts seconds
+                // and sits under every first message after a profile change;
+                // running the batch after the stop would break "stopped means
+                // stopped", and putting it back would race the copy the user
+                // may already have resent from the hub's still-queued row.
+                this.messageBuffer.addMessage('Stopped while the DSH session was reloading; dropping the queued message', 'status')
+                if (this.session.queue.size() === 0 && !this.shouldExit) {
+                    this.session.sendSessionEvent({ type: 'ready' })
+                }
+                continue
             }
 
             // Reference the CURRENT backend/session per iteration (not a
@@ -732,9 +770,6 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
 
             this.messageBuffer.addMessage(batch.message, 'user')
             let failureMessage: string | null = null
-            // Plugin reloads are deferred while a batch runs (mid-turn
-            // installs only mark the reload pending; settle runs below).
-            this.promptActive = true
             try {
                 await backend.prompt(acpSessionId, prompt, (message) => this.handleAgentMessage(message))
             } catch (error) {
@@ -800,16 +835,12 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     failureMessage = `DSH prompt failed: ${message}`
                 }
             }
-            this.promptActive = false
             if (failureMessage !== null) {
                 this.session.sendSessionEvent({ type: 'message', message: failureMessage })
                 this.messageBuffer.addMessage(failureMessage, 'status')
             }
             this.session.onThinkingChange(false)
             await this.permissionHandler?.cancelAll('Prompt finished')
-            // A plugin install that landed mid-turn reloads the dsh child
-            // now, before the ready event declares the session idle.
-            await this.pluginReload?.settle()
             if (this.session.queue.size() === 0 && !this.shouldExit) {
                 this.session.sendSessionEvent({ type: 'ready' })
             }
@@ -853,6 +884,10 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         }
         this.launchedCatalogSeq = this.catalogLaunchSeq
         this.launchedCatalogRevision = this.pendingCatalogRevision
+        // What is on disk at this moment is what the child about to start
+        // will load: remember it, so the main loop can tell later whether the
+        // profile changed behind this child's back.
+        await this.reloadGate?.armBeforeSpawn()
         const backend = createDshBackend(dshEnv, { permissionMode: this.opts.permissionMode })
         this.backend = backend
         this.acpSessionId = null
@@ -1019,6 +1054,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 }
             }
         )
+        this.reloadGate?.noteSpawned()
     }
 
     /**
@@ -1066,8 +1102,9 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
      * backend: initialize, resume the pinned durable dshSessionId with the
      * SAME cwd used originally (dsh rejects mismatched resume cwds by
      * realpath comparison), re-apply the current model preference, and
-     * re-arm the catalog readiness. Posts exactly one 'connection lost;
-     * reconnecting' status line per attempt.
+     * re-arm the catalog readiness. Posts exactly one status line per
+     * attempt: the 'connection lost; reconnecting' one for a child that went
+     * away, or the line a planned restart passes in (`statusMessage`).
      *
      * Throws when re-establishment fails; `this.backend` is then null so the
      * next message starts a fresh attempt instead of reusing the corpse.
@@ -1097,7 +1134,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             // metadata off the corpse. establishBackend adopts it.
             this.armModelsReadiness()
             try {
-                await deadPermissionHandler?.cancelAll('DSH connection lost')
+                await deadPermissionHandler?.cancelAll(opts.statusMessage ? 'DSH session reloading' : 'DSH connection lost')
             } catch (error) {
                 logger.debug('[dsh-acp] permission cancelAll during reconnect failed', error)
             }
@@ -1136,8 +1173,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
 
     protected async cleanup(): Promise<void> {
         this.clearAbortHandlers(this.session.client.rpcHandlerManager)
-        this.pluginReload?.stop()
-        this.pluginReload = null
+        this.reloadGate = null
         await this.permissionHandler?.cancelAll('Session ended')
         this.permissionHandler = null
         await this.backend?.disconnect()
@@ -1151,9 +1187,9 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     private handleAgentMessage(message: AgentMessage): void {
         const converted = convertAgentMessage(message)
         if (converted) this.session.sendAgentMessage(converted)
-        // plugin_manager success semantics feed the deferred plugin reload;
-        // every other shape is a no-op inside the tracker.
-        this.pluginReload?.observeAgentMessage(message)
+        // A plugin_manager change dsh marks "restart-required" makes the next
+        // message replace the child first; every other message is a no-op here.
+        this.reloadGate?.observeAgentMessage(message)
 
         switch (message.type) {
             case 'text':
@@ -1332,6 +1368,10 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         // around its resume/new-session `await`s to detect aborts that land
         // inside that window.
         this.abortGeneration += 1
+        // exit / switch / kill tear the pending queue down, so a batch the
+        // loop already holds is dropped rather than put back (the
+        // terminalAbortCount comparisons in the main loop).
+        if (leavingRemote) this.terminalAbortCount += 1
         // Tear the queue down synchronously, BEFORE awaiting the close: the
         // in-flight prompt can complete while the close request is still on
         // the wire, and the loop would then dequeue a follow-up queued before
