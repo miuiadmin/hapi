@@ -23,23 +23,27 @@ async function runOnBun(): Promise<Record<string, unknown>> {
 }
 
 /**
- * The session proxy as it runs for real: on Bun. Its other tests run on Node,
- * where `node:http` tells a server that its client gave up, and so the
- * gateway request stops by itself; under Bun it does not once the request's
- * body has been read (measured 2026-12-05), and a cancelled turn would pull
- * the whole answer for nobody. Only a run on Bun can tell whether a cancel
- * still reaches the gateway.
+ * The session proxy as it runs for real: on Bun, where hapi's runners run
+ * (its other tests run on Node). A cancelled turn has to stop the request the
+ * proxy is making for it, and the wrapper says so itself (`turnAbort`): on
+ * Bun 1.3.14 for macOS a `node:http` server is not told that its client gave
+ * up once the request's body has been read (measured 2026-12-05), so nothing
+ * else would. Other builds of Bun do report it — there this test checks the
+ * wrapper's abort itself, which is what a cancel rests on everywhere.
  */
 describe('the session proxy on Bun', () => {
-    it('goes on asking the gateway after its client gave up, and stops once the wrapper says the turn is aborted — which is why the wrapper says so', async () => {
+    it('stops the request of a turn the wrapper says is aborted — one whose client still waits, and one whose client gave up where Bun does not tell the proxy', async () => {
         const report = await runOnBun()
         // It really ran on Bun: on Node this would say nothing.
         expect(report.runtime).toMatch(/^Bun /)
         expect(report.firstPieceArrived).toBe(true)
-        // The fact the wrapper's own abort rests on. (Should Bun start reporting the client, this turns red: the
-        // wrapper's abort is still right, only this note is out of date.)
-        expect(report.stoppedByItself).toBe(false)
-        // What `turnAbort` does in the wrapper when the hub asks for the turn to be aborted.
-        expect(report.stoppedByAbortInFlight).toBe(true)
+        // The wrapper's abort alone stops a request the agent is still waiting on, and cuts the agent's connection.
+        expect(report.waiting).toEqual({ stopped: 1, upstreamAborted: true, clientCut: true })
+        // Where Bun does not tell the proxy that its client gave up, the request goes on until the wrapper says so —
+        // and then stops. (Whether Bun tells it is a fact about the build of Bun, not something to assert here.)
+        if (report.stoppedByItself === false) {
+            expect(report.stoppedByTheWrapper).toBe(1)
+            expect(report.stoppedInTotal).toBe(true)
+        }
     }, 60_000)
 })

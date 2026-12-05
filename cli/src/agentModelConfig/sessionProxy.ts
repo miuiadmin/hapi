@@ -306,6 +306,8 @@ export class SessionModelProxy {
             stopped += 1
         }
         this.activeAborts.clear()
+        // Says in the log that a cancel reached the gateway. Never says what was being fetched.
+        if (stopped > 0) logger.info(`[session-proxy] stopped ${stopped} request(s) of a cancelled turn`)
         return stopped
     }
 
@@ -515,8 +517,9 @@ export class SessionModelProxy {
             }
         }
         // Node reports a client that gave up as "close" on the response. Bun's node:http does not once
-        // the request's body has been read: nothing fires and writes keep succeeding (measured
-        // 2026-12-05), so these tell of a client that gave up only under Node. Under Bun the wrapper
+        // the request's body has been read (Bun 1.3.14 on macOS, measured 2026-12-05; other builds
+        // report it): nothing fires and writes keep succeeding, so these tell of a client that gave up
+        // only under Node or such a build. Under Bun the wrapper
         // says so itself when the turn is cancelled (`abortInFlight`).
         res.on('close', onClientGone)
         req.on('aborted', onClientGone)
