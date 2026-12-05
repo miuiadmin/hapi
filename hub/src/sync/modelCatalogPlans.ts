@@ -43,14 +43,22 @@ export interface GatewayProbe {
 
 export type ReachabilityLookup = (machineId: string, sourceId: string) => GatewayProbe | undefined
 
-/** Whether a machine's runner is connected just now: a gateway whose key is on another machine can be used only while such a machine is. */
-export type OnlineLookup = (machineId: string) => boolean
+/**
+ * Whether a machine can make a call just now for a gateway whose key it
+ * holds: a gateway whose key is on another machine can be used only while
+ * such a machine can. `cannotServe`, when given, says of a machine that
+ * cannot that it is connected but its runner is of a build that cannot make
+ * calls for other machines — then the gateway is out of reach because that
+ * machine needs an update, not because it is away.
+ */
+export type OnlineLookup = ((machineId: string) => boolean) & { cannotServe?: (machineId: string) => boolean }
 
 export interface GatewayAccess {
     available: boolean
     /**
      * Why not, as a short code the page puts into words: `machine-offline` (no machine that holds the
-     * gateway's key is connected), `no-key`, `not-mounted`. Absent when available.
+     * gateway's key is connected), `machine-old-runner` (a machine that holds it is connected, but its
+     * runner is of a build that cannot make the call), `no-key`, `not-mounted`. Absent when available.
      */
     reasonCode?: string
 }
@@ -110,7 +118,10 @@ export function accessTo(
     if (heldHere(catalog, machineId, agent).has(sourceId)) return { available: true }
     const holders = keyHoldersOf(catalog, sourceId, agent)
     if (holders.length === 0) return { available: false, reasonCode: 'no-key' }
-    if (!holders.some((holder) => online(holder))) return { available: false, reasonCode: 'machine-offline' }
+    if (!holders.some((holder) => online(holder))) {
+        const reasonCode = holders.some((holder) => online.cannotServe?.(holder)) ? 'machine-old-runner' : 'machine-offline'
+        return { available: false, reasonCode }
+    }
     return { available: true }
 }
 

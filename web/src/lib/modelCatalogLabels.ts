@@ -19,6 +19,10 @@ export function formatModelUnavailableReason(t: Translate, reasonCode?: string):
     if (reasonCode === 'machine-offline') {
         return t('modelCatalog.reason.machineOffline')
     }
+    // A machine that holds the key is connected, but its hapi is of a build that cannot make the call.
+    if (reasonCode === 'machine-old-runner') {
+        return t('modelCatalog.reason.machineOldRunner')
+    }
     return t('modelCatalog.reason.unavailable')
 }
 
@@ -38,6 +42,9 @@ export function formatChipUnavailableReason(t: Translate, reasonCode?: string): 
     }
     if (reasonCode === 'machine-offline') {
         return t('modelCatalog.chip.machineOffline')
+    }
+    if (reasonCode === 'machine-old-runner') {
+        return t('modelCatalog.chip.machineOldRunner')
     }
     return t('modelCatalog.chip.unavailable')
 }

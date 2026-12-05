@@ -884,6 +884,33 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect(engine.getSession(old.id)?.metadata?.modelSourceId).toBe(catalog.machines['m-work']!.dsh!.ownSourceId)
     }, SLOW)
 
+    it('does not offer a gateway through a machine whose runner is connected but of a build that cannot make the call for it, and says that machine needs an update', async () => {
+        const h = setup([['m-work', machine('m-work')], ['m-home', machine('m-home')]])
+        h.reports['m-home'] = homeReport()
+        await h.service.collectMachine('m-work')
+        await h.service.collectMachine('m-home')
+        const catalog = (await stored(h))!
+        const gptId = sourceOfRoute(catalog, 'gwA')!.id
+        // With a runner of this build: the home machine can use that gateway through it.
+        expect(accessTo(catalog, 'm-home', gptId, 'dsh', (id) => h.machines.get(id)?.active === true)).toEqual({ available: true })
+
+        // The runner is swapped back for a build that cannot make calls for other machines (still connected):
+        // the gateway is not offered to the home machine, greyed with that reason, and a pick of it is refused.
+        h.machines.set('m-work', machine('m-work', OLD_RUNNER))
+        const rows = (await h.service.listDshModels('m-home'))!.availableModels!
+        expect(rows.filter((row) => row.sourceId === gptId).every((row) => row.available === false && row.unavailableReason === 'machine-old-runner')).toBe(true)
+        expect(await h.service.planFor({ machineId: 'm-home', agent: 'dsh', model: dshModelValue(`hapi-${gptId.slice(4)}`, 'gpt-6.1-sol'), sessionId: 's-2', purpose: 'switch' })).toMatchObject({ unavailable: { model: 'gpt-6.1-sol', reasonCode: 'machine-old-runner' } })
+        const started = await h.service.planFor({ machineId: 'm-home', agent: 'dsh', model: dshModelValue(`hapi-${gptId.slice(4)}`, 'gpt-6.1-sol'), sessionId: 's-3' })
+        expect(started).toMatchObject({ launch: { dsh: { routes: [] } } })
+        expect(started?.relay).toBeUndefined()
+        // Its own gateway is still the home machine's own: nothing changes for it.
+        expect(await h.service.planFor({ machineId: 'm-home', agent: 'dsh', model: null, sessionId: 's-4' })).toMatchObject({ ownGateway: true })
+
+        // The runner of this build is back: so is the gateway.
+        h.machines.set('m-work', machine('m-work'))
+        expect((await h.service.listDshModels('m-home'))!.availableModels!.find((row) => row.sourceId === gptId && row.modelId.includes('"gpt-6.1-sol"'))).toMatchObject({ available: true })
+    }, SLOW)
+
     it('withdraws the token of a session when the session is deleted', async () => {
         const { dir, engine, calls } = make()
         await engine.getModelCatalog().collectMachine('m-work')

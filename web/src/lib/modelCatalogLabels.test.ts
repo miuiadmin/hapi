@@ -19,6 +19,9 @@ describe('model catalog reason codes in words', () => {
         // Not "this machine can't connect": the gateway is out of reach because nobody who holds its key is online.
         expect(formatModelUnavailableReason(t, 'machine-offline')).toBe('modelCatalog.reason.machineOffline')
         expect(formatChipUnavailableReason(t, 'machine-offline')).toBe('modelCatalog.chip.machineOffline')
+        // Connected, but its hapi is too old to make the call: said so.
+        expect(formatModelUnavailableReason(t, 'machine-old-runner')).toBe('modelCatalog.reason.machineOldRunner')
+        expect(formatChipUnavailableReason(t, 'machine-old-runner')).toBe('modelCatalog.chip.machineOldRunner')
     })
 
     it('has shorter words for the chips, and names a missing key', () => {
@@ -37,6 +40,8 @@ describe('model catalog reason codes in words', () => {
         }
         expect(formatModelUnavailableReason(words, 'machine-offline')).toBe('那台机器不在线')
         expect(formatChipUnavailableReason(words, 'machine-offline')).toBe('机器不在线')
+        expect(formatModelUnavailableReason(words, 'machine-old-runner')).toBe('那台机器的 hapi 要升级')
+        expect(formatChipUnavailableReason(words, 'machine-old-runner')).toBe('hapi 要升级')
         expect(formatModelUnavailableReason(words, 'http-401')).toBe('钥匙不对')
     })
 })

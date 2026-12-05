@@ -144,6 +144,11 @@ describe('model catalog plans', () => {
         // Any other gateway: one of the machines that hold its key has to be connected.
         expect(accessTo(c, 'm-home', WORK, 'claude', allOnline)).toEqual({ available: true })
         expect(accessTo(c, 'm-home', WORK, 'claude', online('m-home'))).toEqual({ available: false, reasonCode: 'machine-offline' })
+        // A machine that holds the key is connected, but its runner is of a build that cannot make the call for others.
+        const oldRunner = Object.assign((): boolean => false, { cannotServe: (id: string) => id === 'm-work' })
+        expect(accessTo(c, 'm-home', WORK, 'claude', oldRunner)).toEqual({ available: false, reasonCode: 'machine-old-runner' })
+        // Away, with nothing said about builds: the usual reason.
+        expect(accessTo(c, 'm-home', DS, 'dsh', oldRunner)).toEqual({ available: false, reasonCode: 'machine-offline' })
         expect(accessTo(c, 'm-home', WORK, 'claude', nobodyOnline)).toEqual({ available: false, reasonCode: 'machine-offline' })
         expect(accessTo(c, 'm-new', WORK, 'claude', allOnline)).toEqual({ available: true })
         // DeepSeek is held through a machine whose route was filed under it.

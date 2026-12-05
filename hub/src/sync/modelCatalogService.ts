@@ -44,6 +44,7 @@ import {
     isActiveFor,
     type CatalogPlan,
     type CurrentModel,
+    type OnlineLookup,
 } from './modelCatalogPlans'
 
 /**
@@ -491,8 +492,25 @@ export class ModelCatalogService {
         return { ...rest, launch: { ...plan.launch, relay: { token, sources: needed.sources } } }
     }
 
-    /** Whether a machine's runner is connected just now. */
-    private isOnline = (machineId: string): boolean => this.deps.getMachine(machineId)?.active === true
+    /**
+     * Whether a machine can make a call for a gateway whose key it holds, just
+     * now: its runner is connected, and of a build that can make such a call.
+     * A runner of an earlier build is connected but cannot (it has no way to
+     * be given a session's token), so its gateways are not offered to the
+     * other machines until it is updated.
+     */
+    private isOnline: OnlineLookup = Object.assign(
+        (machineId: string): boolean => {
+            const machine = this.deps.getMachine(machineId)
+            return machine?.active === true && this.capable(machine)
+        },
+        {
+            cannotServe: (machineId: string): boolean => {
+                const machine = this.deps.getMachine(machineId)
+                return machine?.active === true && !this.capable(machine)
+            },
+        },
+    )
 
     /** Claude Code's picker on a machine; null when the catalog does not answer for it. */
     async listClaudeModels(machineId: string, current?: CurrentModel): Promise<ClaudeModelsResponse | null> {
