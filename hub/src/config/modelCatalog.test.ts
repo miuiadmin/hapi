@@ -16,6 +16,7 @@ import {
     readModelCatalogDisabled,
     takeStoredKeysOutOfCatalog,
     updateModelCatalog,
+    upsertModel,
     upsertSource,
     type MachineReport,
     type OwnRouteReport,
@@ -562,5 +563,23 @@ describe('model catalog store on disk', () => {
         expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogDisabled'])
         expect(await readModelCatalog(dir)).toBeNull()
         expect(offAgain).toContain('modelCatalog')
+    })
+})
+
+describe('upsertModel', () => {
+    it('ticks a model a read finds in use, until the owner has set that tick themselves', () => {
+        const catalog: ModelCatalog = { revision: 1, updatedAt: 1, sources: [{ id: 'src_aaaaaaaa', name: 'Gateway A', baseUrl: HOME, discoveredAt: null }], models: [], machines: {} }
+        const read = (shownInPicker: boolean) => upsertModel(catalog, 'src_aaaaaaaa', 'm-1', 'dsh', { shownInPicker, origin: 'discovered' })!
+        // First seen in a gateway's list, not in use: not ticked.
+        expect(read(false)).toMatchObject({ shownInPicker: false })
+        // A later read finds it in use, and the owner has not decided about it: ticked.
+        expect(read(true).shownInPicker).toBe(true)
+        // The owner unticks it. From now on a read that finds it in use leaves it alone.
+        catalog.models[0]!.tickChosen = true
+        catalog.models[0]!.shownInPicker = false
+        expect(read(true).shownInPicker).toBe(false)
+        // The owner ticks a model no machine uses: a read that does not find it in use does not untick it.
+        catalog.models[0]!.shownInPicker = true
+        expect(read(false).shownInPicker).toBe(true)
     })
 })

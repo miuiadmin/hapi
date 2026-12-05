@@ -174,8 +174,17 @@ export const ModelCatalogModelSchema = z.object({
     dshModel: z.record(z.string(), z.unknown()).optional(),
     /** Which agents' keys can reach this model on this gateway. */
     agents: z.array(ModelCatalogAgentSchema).min(1).max(2),
-    /** Ticked by the owner: appears in the pickers. Only models in use anywhere are ticked when the catalog is first read together. */
+    /**
+     * Ticked by the owner: appears in the pickers. A model in use on a machine is ticked by
+     * the read that first finds it (and, while the owner has not decided about it, by any
+     * later read that finds it in use).
+     */
     shownInPicker: z.boolean(),
+    /**
+     * The owner has ticked or unticked this model themselves. From then on the tick is
+     * theirs: reading a machine again leaves it as it is.
+     */
+    tickChosen: z.boolean().optional(),
     origin: z.enum(['machine', 'discovered', 'manual']),
 })
 
