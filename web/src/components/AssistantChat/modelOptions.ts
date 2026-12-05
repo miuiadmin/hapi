@@ -18,6 +18,38 @@ export type ModelOption = ClaudeComposerModelOption
 
 export const MODEL_PICKER_SHOW_MORE_VALUE = '__model_catalog_show_more__'
 
+/** A picker group in which no model can be used where the session runs: how many rows it has, and why when all say the same. */
+export type UnreachableGroup = { count: number; reason: string | null }
+
+/**
+ * The groups of a picker in which no model can be used where the session runs
+ * — every row is greyed out, which is what a gateway whose key is elsewhere
+ * looks like when no machine that holds one is connected — with how many
+ * models each holds and, when every greyed row says the same thing, that
+ * reason. The picker shows such a group folded to its name, so that it does
+ * not push the models that can be used out of sight.
+ */
+export function unreachableModelGroups(options: readonly ModelOption[]): ReadonlyMap<string, UnreachableGroup> {
+    const sizes = new Map<string, number>()
+    const disabled = new Map<string, number>()
+    // Per group, the one reason all its greyed rows give — or null once two differ.
+    const reasons = new Map<string, string | null>()
+    for (const option of options) {
+        if (option.isMoreRow || option.group === undefined) continue
+        sizes.set(option.group, (sizes.get(option.group) ?? 0) + 1)
+        if (option.disabled !== true) continue
+        disabled.set(option.group, (disabled.get(option.group) ?? 0) + 1)
+        const reason = option.disabledReason ?? null
+        if (!reasons.has(option.group)) reasons.set(option.group, reason)
+        else if (reasons.get(option.group) !== reason) reasons.set(option.group, null)
+    }
+    const groups = new Map<string, UnreachableGroup>()
+    for (const [group, size] of sizes) {
+        if (size > 0 && disabled.get(group) === size) groups.set(group, { count: size, reason: reasons.get(group) ?? null })
+    }
+    return groups
+}
+
 function normalizeCurrentModel(model?: string | null): string | null {
     const trimmedModel = model?.trim()
     if (!trimmedModel || trimmedModel === 'auto' || trimmedModel === 'default') {

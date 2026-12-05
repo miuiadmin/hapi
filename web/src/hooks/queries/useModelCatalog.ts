@@ -7,6 +7,31 @@ import type {
 import type { ApiClient } from '@/api/client'
 import { queryKeys } from '@/lib/query-keys'
 
+/** How often the settings page asks again for a machine's recent calls while it is open. */
+export const MODEL_CALLS_POLL_MS = 15_000
+
+/**
+ * The hub's record of one machine's recent calls, for the settings page. Asks
+ * again every 15 s while the page is open in the foreground, so that a call
+ * made from a session shows up without a reload.
+ */
+export function useModelCatalogCalls(
+    api: ApiClient | null,
+    machineId: string,
+    options?: { enabled?: boolean }
+) {
+    return useQuery({
+        queryKey: queryKeys.modelCatalogCalls(machineId),
+        queryFn: async () => {
+            if (!api) throw new Error('API unavailable')
+            return await api.getModelCatalogCalls(machineId)
+        },
+        enabled: Boolean(api) && (options?.enabled ?? true),
+        retry: false,
+        refetchInterval: MODEL_CALLS_POLL_MS,
+    })
+}
+
 /**
  * Loads the hub's shared model catalog and machine status. Polls every 5 s by
  * default while mounted so machine collection and reachability changes appear

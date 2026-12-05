@@ -1,5 +1,10 @@
 import { useId, useEffect, useState } from 'react'
-import type { ModelCatalogSourceView, UpdateModelCatalogSourceRequest } from '@hapi/protocol/modelCatalog'
+import type {
+    ModelCatalogAgent,
+    ModelCatalogMachineStatus,
+    ModelCatalogSourceView,
+    UpdateModelCatalogSourceRequest,
+} from '@hapi/protocol/modelCatalog'
 import { apiErrorMessage } from '@/api/client'
 import { SettingsSwitch } from '@/components/settings/SettingsPrimitives'
 import { useTranslation } from '@/lib/use-translation'
@@ -9,10 +14,15 @@ const SMALL_BUTTON_CLASS = 'shrink-0 whitespace-nowrap rounded-md border border-
 const SMALL_PRIMARY_BUTTON_CLASS = 'shrink-0 whitespace-nowrap rounded-md bg-[var(--app-button)] px-2 py-1 text-xs font-medium text-[var(--app-button-text)] disabled:opacity-50'
 const HINT_CLASS = 'text-[var(--app-hint)]'
 const ERROR_CLASS = 'text-red-600 dark:text-red-400'
+// The chips read like the machine chips beside a model row: green when all is well, grey otherwise.
+const HOLDER_CHIP_CLASS = 'inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[11px] leading-tight'
+const HOLDER_ONLINE_CLASS = `${HOLDER_CHIP_CLASS} border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400`
+const HOLDER_OFFLINE_CLASS = `${HOLDER_CHIP_CLASS} border-[var(--app-border)] bg-[var(--app-subtle-bg)] text-[var(--app-hint)]`
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 
 const AGENT_LABEL_KEY = { claude: 'settings.models.flavor.claude', dsh: 'settings.models.flavor.dsh' } as const
+const AGENTS: readonly ModelCatalogAgent[] = ['claude', 'dsh']
 
 type Change = (patch: UpdateModelCatalogSourceRequest) => Promise<unknown>
 
@@ -110,98 +120,54 @@ function SourceName(props: { source: ModelCatalogSourceView; disabled: boolean; 
 }
 
 /**
- * One key of the gateway: its hint (`••••` and the last four characters) and
- * the form that replaces it. The new key is held only in this input, is sent
- * once, and the input is emptied as soon as the hub has taken it.
+ * The machines that hold a key of the gateway for an agent, in the order the
+ * hub lists machines (`holds` of each machine's status: what it was read with).
  */
-function SourceKey(props: {
-    agent: 'claude' | 'dsh'
-    hint: string
-    disabled: boolean
-    onSave: (key: string) => Promise<unknown>
+function keyHoldersOf(
+    source: ModelCatalogSourceView,
+    agent: ModelCatalogAgent,
+    machines: readonly ModelCatalogMachineStatus[]
+): readonly ModelCatalogMachineStatus[] {
+    return machines.filter((machine) => (
+        agent === 'claude' ? machine.holds.claude === source.id : machine.holds.dsh.includes(source.id)
+    ))
+}
+
+/**
+ * Where the key of one agent is. A key never leaves the machine that owns it,
+ * and nothing of it is on the hub: the card names the machines that hold one
+ * and whether each is online. A model of this gateway can be used from another
+ * machine only while one of them is.
+ */
+function SourceKeyHolders(props: {
+    source: ModelCatalogSourceView
+    agent: ModelCatalogAgent
+    machines: readonly ModelCatalogMachineStatus[]
 }) {
     const { t } = useTranslation()
-    const [open, setOpen] = useState(false)
-    const [key, setKey] = useState('')
-    const [saving, setSaving] = useState(false)
-    const [error, setError] = useState<string | null>(null)
-    const agentLabel = t(AGENT_LABEL_KEY[props.agent])
-
-    function close() {
-        setOpen(false)
-        setKey('')
-        setError(null)
-    }
-
-    async function submit() {
-        if (saving) return
-        const trimmed = key.trim()
-        if (!trimmed) return
-        setSaving(true)
-        setError(null)
-        try {
-            await props.onSave(trimmed)
-            // Gone from the page whether or not the hub keeps it: a key is never left in a field.
-            setKey('')
-            setOpen(false)
-        } catch (err) {
-            setKey('')
-            setError(messageOf(err, t))
-        } finally {
-            setSaving(false)
-        }
-    }
-
+    const holders = keyHoldersOf(props.source, props.agent, props.machines)
     return (
-        <div className="flex flex-wrap items-center gap-2">
-            <span className={`text-xs ${HINT_CLASS}`}>{t('modelCatalog.gateway.keyOf', { agent: agentLabel })}</span>
-            <span className="font-mono text-xs text-[var(--app-fg)]">{props.hint}</span>
-            {!open ? (
-                <button
-                    type="button"
-                    disabled={props.disabled}
-                    onClick={() => setOpen(true)}
-                    className={`${SMALL_BUTTON_CLASS} py-0.5`}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1" data-testid={`key-holders-${props.agent}`}>
+            <span className={`text-xs ${HINT_CLASS}`}>
+                {t('modelCatalog.gateway.keyOn', { agent: t(AGENT_LABEL_KEY[props.agent]) })}
+            </span>
+            {holders.length === 0 ? (
+                <span className={`text-xs text-[var(--app-fg)]`}>{t('modelCatalog.gateway.keyNowhere')}</span>
+            ) : holders.map((machine) => (
+                <span
+                    key={machine.machineId}
+                    className={machine.online ? HOLDER_ONLINE_CLASS : HOLDER_OFFLINE_CLASS}
                 >
-                    {t('modelCatalog.gateway.replaceKey')}
-                </button>
-            ) : null}
-            {open ? (
-                <form
-                    className="flex w-full flex-wrap items-center gap-1.5"
-                    onSubmit={(event) => {
-                        event.preventDefault()
-                        void submit()
-                    }}
-                >
-                    <input
-                        type="password"
-                        autoFocus
-                        value={key}
-                        disabled={saving || props.disabled}
-                        maxLength={4096}
-                        autoComplete="new-password"
-                        spellCheck={false}
-                        aria-label={t('modelCatalog.gateway.newKeyLabel', { agent: agentLabel })}
-                        placeholder={t('modelCatalog.gateway.newKeyPlaceholder')}
-                        onChange={(event) => setKey(event.target.value)}
-                        onKeyDown={(event) => {
-                            if (event.key === 'Escape') {
-                                event.preventDefault()
-                                close()
-                            }
-                        }}
-                        className={`${CATALOG_TEXT_INPUT_CLASS} max-w-xs py-1 font-mono`}
+                    {/* The dot says online the way the machine list does; grey when away. */}
+                    <span
+                        aria-hidden="true"
+                        className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${machine.online ? 'bg-emerald-500' : 'bg-[var(--app-border)]'}`}
                     />
-                    <button type="submit" disabled={saving || props.disabled || key.trim().length === 0} className={SMALL_PRIMARY_BUTTON_CLASS}>
-                        {t('button.save')}
-                    </button>
-                    <button type="button" disabled={saving} onClick={close} className={SMALL_BUTTON_CLASS}>
-                        {t('button.cancel')}
-                    </button>
-                </form>
-            ) : null}
-            {error ? <div role="alert" className={`w-full text-xs ${ERROR_CLASS}`}>{error}</div> : null}
+                    {machine.name}
+                    {' · '}
+                    {t(machine.online ? 'modelCatalog.machineStatus.online' : 'modelCatalog.machineStatus.offline')}
+                </span>
+            ))}
         </div>
     )
 }
@@ -271,12 +237,15 @@ function FastModelField(props: { source: ModelCatalogSourceView; disabled: boole
 }
 
 /**
- * The gateway card shown at the top of its group: address, each key it holds
- * with a way to replace it, the Claude Code extras, and the button that reads
- * the gateway's model list again.
+ * The gateway card shown at the top of its group: address, for each agent that
+ * uses it the machines that hold its key, the Claude Code extras, and the
+ * button that reads the gateway's model list again. No key is here: one stays
+ * on the machine that owns it.
  */
 export function ModelCatalogGatewayCard(props: {
     source: ModelCatalogSourceView
+    /** The machines as the hub lists them: where the keys of this gateway are. */
+    machines: readonly ModelCatalogMachineStatus[]
     disabled?: boolean
     discovering?: boolean
     onChange: Change
@@ -295,27 +264,23 @@ export function ModelCatalogGatewayCard(props: {
         }
     }
 
+    // An agent uses the gateway once a machine was read that holds a key for it; only then is there a key to place.
+    const agents = AGENTS.filter((agent) => source[agent] !== undefined)
+
     return (
         <div className="divide-y divide-[var(--app-divider)]">
             <div className="space-y-3 px-3 py-3">
                 <SourceName source={source} disabled={Boolean(props.disabled)} onChange={props.onChange} />
                 <div className={`break-all font-mono text-xs ${HINT_CLASS}`}>{source.baseUrl}</div>
-                {source.claude && source.claudeKeyHint !== null ? (
-                    <SourceKey
-                        agent="claude"
-                        hint={source.claudeKeyHint}
-                        disabled={Boolean(props.disabled)}
-                        onSave={(key) => props.onChange({ claudeKey: key })}
-                    />
+                {/* How dsh is told to reach this gateway, when it is not the usual way (it came from a route of a machine). */}
+                {source.dsh?.protocol ? (
+                    <div className={`text-xs ${HINT_CLASS}`}>
+                        {t('modelCatalog.gateway.dshProtocol', { protocol: t(`modelCatalog.gateway.protocol.${source.dsh.protocol}`) })}
+                    </div>
                 ) : null}
-                {source.dsh && source.dshKeyHint !== null ? (
-                    <SourceKey
-                        agent="dsh"
-                        hint={source.dshKeyHint}
-                        disabled={Boolean(props.disabled)}
-                        onSave={(key) => props.onChange({ dshKey: key })}
-                    />
-                ) : null}
+                {agents.map((agent) => (
+                    <SourceKeyHolders key={agent} source={source} agent={agent} machines={props.machines} />
+                ))}
             </div>
             {source.claude ? (
                 <>

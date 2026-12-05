@@ -4,8 +4,9 @@ type Translate = (key: string, params?: Record<string, string | number>) => stri
 
 /**
  * Turns a hub reachability / unavailability reason code into plain words for
- * the model picker rows: a refused key, a machine that cannot connect, and
- * anything else as a model this machine cannot use.
+ * the model picker rows: a refused key, a machine that cannot connect, the
+ * machine that holds the gateway's key being away, and anything else as a
+ * model this machine cannot use.
  */
 export function formatModelUnavailableReason(t: Translate, reasonCode?: string): string {
     if (reasonCode === 'http-401' || reasonCode === 'http-403') {
@@ -13,6 +14,10 @@ export function formatModelUnavailableReason(t: Translate, reasonCode?: string):
     }
     if (reasonCode === 'network' || reasonCode === 'timeout') {
         return t('modelCatalog.reason.unreachable')
+    }
+    // The gateway's key is on another machine, and no machine that holds one is connected.
+    if (reasonCode === 'machine-offline') {
+        return t('modelCatalog.reason.machineOffline')
     }
     return t('modelCatalog.reason.unavailable')
 }
@@ -30,6 +35,9 @@ export function formatChipUnavailableReason(t: Translate, reasonCode?: string): 
     }
     if (reasonCode === 'no-key') {
         return t('modelCatalog.chip.noKey')
+    }
+    if (reasonCode === 'machine-offline') {
+        return t('modelCatalog.chip.machineOffline')
     }
     return t('modelCatalog.chip.unavailable')
 }

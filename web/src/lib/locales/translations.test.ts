@@ -435,7 +435,7 @@ describe('model settings copy', () => {
     const named = [
         'settings.models.title', 'settings.models.summary', 'settings.models.description', 'settings.models.advancedLink',
         'settings.models.advanced.title', 'settings.models.advanced.description', 'settings.models.advanced.back',
-        'composer.modelPicker.showMore',
+        'composer.modelPicker.showMore', 'composer.modelPicker.groupUnreachable', 'composer.modelPicker.groupUnreachableReason',
     ]
     // Everything the simple model settings page and the catalog pickers say; the advanced page keeps its own older words.
     const keys = Object.keys(english).filter((key) => key.startsWith('modelCatalog.')
@@ -444,6 +444,9 @@ describe('model settings copy', () => {
         || key.startsWith('settings.models.disable.')
         || named.includes(key))
     const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort()
+    // Not words to translate: the names of the protocols dsh speak, and a line that is only placeholders and a separator.
+    const sameInEveryLanguage = (key: string) => key.startsWith('modelCatalog.gateway.protocol.')
+        || !/[^\s\p{P}]/u.test(english[key]?.replace(/\{(\w+)\}/g, '') ?? 'x')
 
     it('ships every key in every locale, with the same placeholders, translated rather than copied', () => {
         // A missing key falls back to English silently; nothing else in the suite would notice.
@@ -453,7 +456,7 @@ describe('model settings copy', () => {
             expect(missing, `${locale} is missing keys`).toEqual([])
             for (const key of keys) {
                 expect(placeholders(dict[key] ?? ''), `${locale} ${key}`).toEqual(placeholders(english[key] ?? ''))
-                expect(dict[key], `${locale} ${key}`).not.toBe(english[key])
+                if (!sameInEveryLanguage(key)) expect(dict[key], `${locale} ${key}`).not.toBe(english[key])
             }
         }
     })
@@ -466,12 +469,21 @@ describe('model settings copy', () => {
         expect(zhCN['modelCatalog.reason.badKey']).toBe('钥匙不对')
         expect(zhCN['modelCatalog.reason.unreachable']).toBe('这台机器连不上')
         expect(zhCN['modelCatalog.reason.unavailable']).toBe('这台机器用不了')
-        expect(zhCN['modelCatalog.gateway.replaceKey']).toBe('替换钥匙')
+        expect(zhCN['modelCatalog.reason.machineOffline']).toBe('那台机器不在线')
+        expect(zhCN['modelCatalog.gateway.keyOn']).toBe('{agent} 的钥匙在')
+        expect(zhCN['modelCatalog.gateway.keyNowhere']).toBe('没有机器持有这把钥匙')
         expect(zhCN['modelCatalog.gateway.fastModel']).toBe('快速模型')
         expect(zhCN['modelCatalog.gateway.context1m']).toBe('Claude Code 用 1M 上下文')
         expect(zhCN['modelCatalog.gateway.discover']).toBe('读取网关模型列表')
         expect(zhCN['modelCatalog.machine.recollect']).toBe('重新读取')
         expect(zhCN['modelCatalog.machine.probe']).toBe('测连通')
+        expect(zhCN['modelCatalog.calls.section']).toBe('最近的调用')
+        expect(zhCN['modelCatalog.calls.empty']).toBe('还没有调用')
+        expect(zhCN['modelCatalog.calls.retained']).toBe('记录保留 {days} 天。')
+        expect(zhCN['modelCatalog.calls.end.ok']).toBe('成')
+        expect(zhCN['modelCatalog.calls.end.cancelled']).toBe('取消')
+        expect(zhCN['modelCatalog.calls.end.error']).toBe('出错')
+        expect(zhCN['modelCatalog.calls.end.refused']).toBe('被拒')
         expect(zhCN['settings.models.disable.button']).toBe('停用')
         expect(zhCN['settings.models.advancedLink']).toBe('高级设置')
     })

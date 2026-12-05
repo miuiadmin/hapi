@@ -63,7 +63,7 @@ import { ComposerParkingContext } from '@/components/AssistantChat/composerParki
 import type { ScratchlistParkResult } from '@/lib/scratchlistAttachmentFlow'
 import { getCursorReasoningOptions } from '@/lib/cursorModelOptions'
 import { useTranslation } from '@/lib/use-translation'
-import { getModelOptionsForFlavor, getNextModelForFlavor } from './modelOptions'
+import { getModelOptionsForFlavor, getNextModelForFlavor, unreachableModelGroups } from './modelOptions'
 import type { ModelOption } from './modelOptions'
 import { getClaudeComposerEffortOptions } from './claudeEffortOptions'
 import { getCodexComposerReasoningEffortOptions } from './codexReasoningEffortOptions'
@@ -1141,6 +1141,10 @@ export function HappyComposer(props: {
         () => getModelOptionsForFlavor(agentFlavor, model, availableModelOptions),
         [agentFlavor, model, availableModelOptions]
     )
+    // Gateways this machine cannot use (every model of the group is greyed out) are shown folded to their
+    // name, with why; the list stays about the models that can be used. A name opens its group.
+    const unreachableGroups = useMemo(() => unreachableModelGroups(modelOptions), [modelOptions])
+    const [unfoldedModelGroups, setUnfoldedModelGroups] = useState<ReadonlySet<string>>(() => new Set())
 
     // Cursor dual picker: after choosing a multi-variant base, drill into variant
     // rows in-place (picker stays open). Variant pick dismisses; back returns to
@@ -2088,6 +2092,9 @@ export function HappyComposer(props: {
                                                 : option.isCurrent === true
                                         const startsGroup = option.group !== undefined
                                             && option.group !== modelOptions[index - 1]?.group
+                                        const groupName = option.group
+                                        const folded = groupName !== undefined ? unreachableGroups.get(groupName) : undefined
+                                        const hiddenByFold = groupName !== undefined && folded !== undefined && !unfoldedModelGroups.has(groupName)
                                         // A model the session's machine cannot reach is listed but
                                         // greyed out, with the reason beside it; "Show more models…"
                                         // opens the catalog instead of switching.
@@ -2098,11 +2105,47 @@ export function HappyComposer(props: {
                                         {isMoreRow ? (
                                             <div className="mx-3 my-1 h-px bg-[var(--app-divider)]" />
                                         ) : null}
-                                        {startsGroup ? (
+                                        {startsGroup && folded ? (
+                                            <button
+                                                type="button"
+                                                aria-expanded={!hiddenByFold}
+                                                className="flex w-full items-center justify-between gap-2 px-3 pt-2 pb-0.5 text-left text-xs font-medium text-[var(--app-hint)] hover:text-[var(--app-fg)]"
+                                                onClick={() => setUnfoldedModelGroups((current) => {
+                                                    const next = new Set(current)
+                                                    if (next.has(groupName!)) next.delete(groupName!)
+                                                    else next.add(groupName!)
+                                                    return next
+                                                })}
+                                                onMouseDown={(e) => e.preventDefault()}
+                                            >
+                                                <span className="truncate">{groupName}</span>
+                                                <span className="flex shrink-0 items-center gap-1">
+                                                    {/* What every greyed row of the group says ("that machine is offline"), else that the gateway cannot be reached; and how many models are under it. */}
+                                                    <span>
+                                                        {folded.reason
+                                                            ? t('composer.modelPicker.groupUnreachableReason', { reason: folded.reason, count: folded.count })
+                                                            : t('composer.modelPicker.groupUnreachable', { count: folded.count })}
+                                                    </span>
+                                                    <svg
+                                                        aria-hidden="true"
+                                                        viewBox="0 0 16 16"
+                                                        className={`h-3.5 w-3.5 transition-transform ${hiddenByFold ? '' : 'rotate-90'}`}
+                                                        fill="none"
+                                                        stroke="currentColor"
+                                                        strokeWidth="1.5"
+                                                        strokeLinecap="round"
+                                                        strokeLinejoin="round"
+                                                    >
+                                                        <path d="M6 4l4 4-4 4" />
+                                                    </svg>
+                                                </span>
+                                            </button>
+                                        ) : startsGroup ? (
                                             <div className="px-3 pt-2 pb-0.5 text-xs font-medium text-[var(--app-hint)]">
                                                 {option.group}
                                             </div>
                                         ) : null}
+                                        {hiddenByFold ? null : (
                                         <button
                                             type="button"
                                             disabled={rowDisabled}
@@ -2156,6 +2199,7 @@ export function HappyComposer(props: {
                                                 </>
                                             )}
                                         </button>
+                                        )}
                                         </Fragment>
                                         )
                                     })}

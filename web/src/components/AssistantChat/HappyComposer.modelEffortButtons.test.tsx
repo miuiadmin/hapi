@@ -682,6 +682,43 @@ describe('model picker rows from the hub catalog', () => {
         expect(onModelChange).not.toHaveBeenCalled()
     })
 
+    it('folds a gateway whose models are all greyed for one reason, says that reason on its name, and opens on it', () => {
+        const onModelChange = vi.fn()
+        // The company gateway's key is on the company machine, which is away: none of its models can be used, for that one reason.
+        const options = [
+            { value: null, label: 'Default', isCurrent: true },
+            { value: 'src_aaaaaaaa:glm-5.4[1m]', label: 'glm-5.4', group: 'Home' },
+            { value: 'src_bbbbbbbb:qwen4-max', label: 'qwen4-max', group: 'Company', disabled: true, disabledReason: 'That machine is offline' },
+            { value: 'src_bbbbbbbb:qwen4-ultra', label: 'qwen4-ultra', group: 'Company', disabled: true, disabledReason: 'That machine is offline' },
+            { value: MODEL_PICKER_SHOW_MORE_VALUE, label: 'Show more models…', isMoreRow: true },
+        ]
+        renderComposer('claude', { model: 'src_aaaaaaaa:glm-5.4[1m]', availableModelOptions: options, onModelChange })
+        openPicker()
+
+        // Folded to its name, which says why and how many models are under it; the models that can be used stay in sight.
+        const folded = screen.getByRole('button', { name: /Company/ })
+        expect(folded).toHaveAttribute('aria-expanded', 'false')
+        expect(folded).toHaveTextContent('Company')
+        expect(folded).toHaveTextContent('That machine is offline · 2')
+        expect(screen.queryByRole('button', { name: /qwen4-max/ })).toBeNull()
+        expect(pickerRows().map((row) => row.textContent)).toEqual(['Default', 'glm-5.4', 'Show more models…'])
+
+        // The name opens the group: the models are listed, greyed, each with the reason, and none can be switched to.
+        fireEvent.click(folded)
+        expect(folded).toHaveAttribute('aria-expanded', 'true')
+        const far = screen.getByRole('button', { name: /qwen4-max/ })
+        expect(far).toBeDisabled()
+        fireEvent.click(far)
+        expect(onModelChange).not.toHaveBeenCalled()
+        expect(pickerRows().map((row) => row.textContent)).toEqual([
+            'Default', 'glm-5.4', 'qwen4-maxThat machine is offline', 'qwen4-ultraThat machine is offline', 'Show more models…',
+        ])
+
+        // Its name folds it again.
+        fireEvent.click(folded)
+        expect(screen.queryByRole('button', { name: /qwen4-max/ })).toBeNull()
+    })
+
     it('marks the row the hub says the session is on, when the session names no row of the list', () => {
         renderComposer('claude', { model: 'qwen4-max', availableModelOptions: catalogOptions })
         // The button reads the marked row, not the raw session value.

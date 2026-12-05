@@ -16,13 +16,13 @@ const getModelCatalog = vi.fn()
 const setModelCatalogModelsShown = vi.fn()
 const api = { getModelCatalog, setModelCatalogModelsShown } as unknown as ApiClient
 
+// A gateway as the hub stores it: no key, not even a hint of one. Which machines hold a key is in each machine's `holds`.
 const HOME: ModelCatalogSourceView = {
     id: 'src_home001',
     name: 'Home gateway',
     baseUrl: 'https://home.example.com',
-    claudeKeyHint: '••••home',
-    dshKeyHint: null,
-    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true, keyEdited: false },
+    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true },
+    dsh: {},
     discoveredAt: 1000,
 }
 
@@ -30,9 +30,7 @@ const WORK: ModelCatalogSourceView = {
     id: 'src_work001',
     name: 'Work gateway',
     baseUrl: 'https://work.example.com',
-    claudeKeyHint: '••••work',
-    dshKeyHint: '••••workd',
-    dsh: { keyEdited: false },
+    dsh: {},
     discoveredAt: 1000,
 }
 
@@ -57,6 +55,7 @@ const HOME_MAC: ModelCatalogMachineStatus = {
     reachability: {
         src_home001: { claude: { state: 'reachable', reasonCode: 'ok' }, dsh: { state: 'skipped', reasonCode: 'no-key' }, checkedAt: 1000 },
     },
+    holds: { claude: 'src_home001', dsh: [] },
 }
 
 function status(shownInPicker: Record<string, boolean> = {}): ModelCatalogStatusResponse {
@@ -117,6 +116,27 @@ describe('ModelCatalogDialog', () => {
         expect(screen.getByRole('checkbox', { name: 'glm-5.3-flash' })).not.toBeChecked()
         expect(screen.getAllByText('Home Mac ✓')).toHaveLength(2)
         expect(screen.queryByRole('button', { name: 'Show more models…' })).toBeNull()
+        // No key is anywhere in the hub, so nothing here asks for one.
+        expect(screen.queryByRole('button', { name: 'Replace key' })).toBeNull()
+        expect(screen.queryByText(/••••/)).toBeNull()
+    })
+
+    it('says beside the models, in plain words, that the machine holding the gateway\'s key is away', async () => {
+        getModelCatalog.mockResolvedValue({
+            ...status(),
+            machines: [{
+                ...HOME_MAC,
+                reachability: {
+                    src_home001: { claude: { state: 'unreachable', reasonCode: 'machine-offline' }, dsh: { state: 'skipped', reasonCode: 'no-key' }, checkedAt: 1000 },
+                },
+            }],
+        })
+        renderDialog()
+        await screen.findByRole('checkbox', { name: 'GLM-5.4' })
+
+        // Still listed (and still tickable: the tick is about the list, not this machine), only marked.
+        expect(screen.getAllByText('Home Mac ✗ machine offline')).toHaveLength(2)
+        expect(checkbox('GLM-5.4')).toBeEnabled()
     })
 
     it('ticks a model, tells the hub, and has the pickers ask again', async () => {

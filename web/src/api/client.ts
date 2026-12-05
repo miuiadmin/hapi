@@ -30,6 +30,7 @@ import type {
 } from '@hapi/protocol/agentModelConfig'
 import type {
     AddModelCatalogModelRequest,
+    ModelCallAuditResponse,
     ModelCatalogStatusResponse,
     SetModelCatalogModelsShownRequest,
     UpdateModelCatalogModelRequest,
@@ -2002,6 +2003,15 @@ export class ApiClient {
 
     async getModelCatalog(): Promise<ModelCatalogStatusResponse> {
         return await this.request<ModelCatalogStatusResponse>('/api/model-catalog')
+    }
+
+    /**
+     * The hub's record of the calls that went through its entry for one machine, newest first: the
+     * calls its sessions asked for and the ones it made for other machines. Never a key, a token,
+     * or anything that was said.
+     */
+    async getModelCatalogCalls(machineId: string): Promise<ModelCallAuditResponse> {
+        return await this.request<ModelCallAuditResponse>(`/api/model-catalog/calls?machineId=${encodeURIComponent(machineId)}`)
     }
 
     async updateModelCatalogSource(

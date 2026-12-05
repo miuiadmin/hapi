@@ -2,16 +2,20 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
+    ModelCallAuditResponse,
     ModelCatalogMachineStatus,
     ModelCatalogModel,
     ModelCatalogSourceView,
     ModelCatalogStatusResponse,
 } from '@hapi/protocol/modelCatalog'
+import { formatCallTime } from '@/components/settings/ModelCatalogCalls'
+import { MODEL_CALLS_POLL_MS } from '@/hooks/queries/useModelCatalog'
 import { I18nProvider } from '@/lib/i18n-context'
 import { queryKeys } from '@/lib/query-keys'
 import SettingsModelsPage from './models'
 
 const getModelCatalog = vi.fn()
+const getModelCatalogCalls = vi.fn()
 const setModelCatalogModelsShown = vi.fn()
 const updateModelCatalogSource = vi.fn()
 const addModelCatalogModel = vi.fn()
@@ -26,6 +30,7 @@ vi.mock('@/lib/app-context', () => ({
     useAppContext: () => ({
         api: {
             getModelCatalog,
+            getModelCatalogCalls,
             setModelCatalogModelsShown,
             updateModelCatalogSource,
             addModelCatalogModel,
@@ -42,14 +47,14 @@ vi.mock('@tanstack/react-router', () => ({
     useNavigate: () => navigateMock,
 }))
 
+// A gateway as the hub stores it: its address and, per agent, the settings that are not a key.
+// Which machines hold a key is in each machine's `holds` below.
 const HOME: ModelCatalogSourceView = {
     id: 'src_home001',
     name: 'Home gateway',
     baseUrl: 'https://home.example.com',
-    claudeKeyHint: '••••home',
-    dshKeyHint: '••••homed',
-    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true, keyEdited: false },
-    dsh: { keyEdited: false },
+    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true },
+    dsh: {},
     discoveredAt: 1000,
 }
 
@@ -57,9 +62,7 @@ const WORK: ModelCatalogSourceView = {
     id: 'src_work001',
     name: 'Work gateway',
     baseUrl: 'https://work.example.com',
-    claudeKeyHint: '••••work',
-    dshKeyHint: null,
-    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', fastModel: 'qwen4-flash', context1m: false, keyEdited: true },
+    claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', fastModel: 'qwen4-flash', context1m: false },
     discoveredAt: 1000,
 }
 
@@ -93,6 +96,8 @@ const HOME_MAC: ModelCatalogMachineStatus = {
         // The company gateway is not to be reached from home.
         src_work001: { claude: unreachable, dsh: noKey, checkedAt: 1000 },
     },
+    // The home machine owns the home gateway's keys, for both agents.
+    holds: { claude: 'src_home001', dsh: ['src_home001'] },
 }
 
 const WORK_MAC: ModelCatalogMachineStatus = {
@@ -108,7 +113,22 @@ const WORK_MAC: ModelCatalogMachineStatus = {
         src_home001: { claude: unauthorized, dsh: noKey, checkedAt: 1000 },
         src_work001: { claude: ok, dsh: noKey, checkedAt: 1000 },
     },
+    holds: { claude: 'src_work001', dsh: [] },
 }
+
+/** The hub's record of the home machine: a call it asked for, one that failed, and one the hub refused to pass on. */
+const HOME_CALLS: ModelCallAuditResponse = {
+    retainedDays: 7,
+    calls: [
+        // Newest first, as the hub gives them.
+        { at: Date.UTC(2026, 11, 5, 6, 33, 40), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'ok', reason: null, bytesIn: 12_288, bytesOut: 1_572_864, ms: 8_200 },
+        { at: Date.UTC(2026, 11, 5, 6, 32, 5), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'error', reason: 'the company machine went away', bytesIn: 2_048, bytesOut: 0, ms: 1_200 },
+        // Refused before it reached a gateway: no gateway of the list any more, no model, nothing sent.
+        { at: Date.UTC(2026, 11, 5, 6, 30, 0), sessionId: null, caller: 'home-mac', provider: null, gateway: 'src_gone00001', model: null, end: 'refused', reason: 'not a token of any live session', bytesIn: 0, bytesOut: 0, ms: 0 },
+    ],
+}
+
+const WORK_CALLS: ModelCallAuditResponse = { retainedDays: 7, calls: [] }
 
 function status(overrides: Partial<ModelCatalogStatusResponse> = {}): ModelCatalogStatusResponse {
     return {
@@ -143,16 +163,21 @@ function renderPage() {
     return { queryClient, view }
 }
 
-/** The row of one machine: its name is the first thing in it. */
-const machineRow = (name: string) => screen.getByText(name).closest('div.flex.items-start') as HTMLElement
+/** The "Machines" section: its heading names it. */
+const machinesSection = () => screen.getByRole('heading', { name: 'Machines' }).closest('section') as HTMLElement
+/** The row of one machine in the machines section: its name is the first thing in it. */
+const machineRow = (name: string) => within(machinesSection()).getByText(name).closest('div.flex.items-start') as HTMLElement
 const checkbox = (name: string) => screen.getByRole('checkbox', { name }) as HTMLInputElement
-const replaceKeyButtons = () => screen.getAllByRole('button', { name: 'Replace key' })
 const saveButtonOf = (field: HTMLElement) => within(field.closest('form') as HTMLElement).getByRole('button', { name: 'Save' })
+/** The "Recent calls" block of one machine, by machine id. */
+const callsBlock = (machineId: string) => screen.getByTestId(`model-calls-${machineId}`)
+const callsSection = () => screen.getByRole('region', { name: 'Recent calls' })
 
 describe('SettingsModelsPage (the tick list)', () => {
     beforeEach(() => {
         vi.clearAllMocks()
         getModelCatalog.mockResolvedValue(status())
+        getModelCatalogCalls.mockImplementation(async (machineId: string) => (machineId === 'home-mac' ? HOME_CALLS : WORK_CALLS))
         setModelCatalogModelsShown.mockImplementation(async (args: { ids: string[]; shown: boolean }) => statusAfterTick(args))
         updateModelCatalogSource.mockResolvedValue(status())
         addModelCatalogModel.mockResolvedValue(status())
@@ -226,20 +251,29 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(await screen.findByText('1 gateway · 1 model ticked · machines in sync')).toBeInTheDocument()
     })
 
-    it('shows one group per gateway, with its address, its keys, and the Claude Code extras', async () => {
+    it('shows one group per gateway, with its address, where its keys are, and the Claude Code extras', async () => {
         renderPage()
-        await screen.findByRole('region', { name: 'Home gateway' })
+        const home = await screen.findByRole('region', { name: 'Home gateway' })
 
         expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
         expect(screen.getByText('https://home.example.com')).toBeInTheDocument()
         expect(screen.getByText('https://work.example.com')).toBeInTheDocument()
-        // Home holds a key for each agent, work only Claude Code's.
-        expect(screen.getAllByText('Claude Code key')).toHaveLength(2)
-        expect(screen.getByText('DSH key')).toBeInTheDocument()
-        expect(replaceKeyButtons()).toHaveLength(3)
-        expect(screen.getByText('••••home')).toBeInTheDocument()
-        expect(screen.getByText('••••homed')).toBeInTheDocument()
-        expect(screen.getByText('••••work')).toBeInTheDocument()
+        // No key is in the hub, so the card has nothing of one: no hint, no way to enter one.
+        expect(screen.queryByText(/••••/)).toBeNull()
+        expect(screen.queryByRole('button', { name: 'Replace key' })).toBeNull()
+        expect(screen.queryByLabelText(/key/i)).toBeNull()
+        // Each agent the gateway is used by names the machines that hold its key, and whether each is online.
+        expect(within(home).getByText('Claude Code key is on')).toBeInTheDocument()
+        expect(within(home).getByText('DSH key is on')).toBeInTheDocument()
+        // Once for Claude Code and once for DSH: both use the home gateway, whose key the home machine holds.
+        expect(within(home).getAllByText('Home Mac · online')).toHaveLength(2)
+        expect(within(within(home).getByTestId('key-holders-claude')).getByText('Home Mac · online')).toBeInTheDocument()
+        expect(within(within(home).getByTestId('key-holders-dsh')).getByText('Home Mac · online')).toBeInTheDocument()
+        // The company gateway is Claude Code's only, and the company machine holds its key.
+        const work = screen.getByRole('region', { name: 'Work gateway' })
+        expect(within(work).getByText('Claude Code key is on')).toBeInTheDocument()
+        expect(within(work).queryByText('DSH key is on')).toBeNull()
+        expect(within(work).getAllByText('Company Mac · online')).toHaveLength(1)
         // Only what Claude Code has a key for gets the fast model and the 1M switch.
         expect(screen.getAllByLabelText('Fast model')).toHaveLength(2)
         expect(screen.getAllByRole('checkbox', { name: 'Use 1M context in Claude Code' })).toHaveLength(2)
@@ -247,6 +281,28 @@ describe('SettingsModelsPage (the tick list)', () => {
         // The machine list follows the gateways, each with the two ways to ask it again.
         expect(screen.getAllByRole('button', { name: 'Read again' })).toHaveLength(2)
         expect(screen.getAllByRole('button', { name: 'Test connection' })).toHaveLength(2)
+    })
+
+    it('says plainly when no machine holds the key of a gateway, and when the one that does is away', async () => {
+        getModelCatalog.mockResolvedValue(status({
+            machines: [
+                // Nobody holds a key for the home gateway any more.
+                { ...HOME_MAC, holds: { claude: null, dsh: [] } },
+                // The company machine holds the company gateway's key, but it is away.
+                { ...WORK_MAC, online: false },
+            ],
+        }))
+        renderPage()
+        const home = await screen.findByRole('region', { name: 'Home gateway' })
+
+        // Once for Claude Code and once for DSH, which both use the home gateway; no machine is named.
+        expect(within(home).getAllByText('No machine holds this key')).toHaveLength(2)
+        expect(within(within(home).getByTestId('key-holders-claude')).queryByText(/· online|· offline/)).toBeNull()
+        expect(within(within(home).getByTestId('key-holders-dsh')).queryByText(/· online|· offline/)).toBeNull()
+        expect(screen.getAllByText('No machine holds this key')).toHaveLength(2)
+        // The company machine is still named as the holder of the company gateway's key, and said to be away.
+        const work = screen.getByRole('region', { name: 'Work gateway' })
+        expect(within(within(work).getByTestId('key-holders-claude')).getByText('Company Mac · offline')).toBeInTheDocument()
     })
 
     it('ticks a model off, tells the hub, and refreshes what the pickers will show', async () => {
@@ -370,38 +426,91 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(screen.getAllByText('Home Mac · not checked yet')).toHaveLength(4)
     })
 
-    it('replaces a key and empties the field once the hub has it', async () => {
-        updateModelCatalogSource.mockResolvedValue(status({
-            catalog: { revision: 4, updatedAt: 2000, sources: [{ ...HOME, claudeKeyHint: '••••wkey' }, WORK], models: MODELS },
-        }))
+    it('lists each machine\'s recent calls: when, which gateway and model, how it ended, how much went both ways, how long', async () => {
         renderPage()
         await screen.findByRole('region', { name: 'Home gateway' })
 
-        fireEvent.click(replaceKeyButtons()[0]!)
-        const field = screen.getByLabelText('New key for Claude Code') as HTMLInputElement
-        expect(field.type).toBe('password')
-        fireEvent.change(field, { target: { value: 'sk-fake-new-key' } })
-        fireEvent.click(saveButtonOf(field))
+        // One block per machine, asking the hub for that machine's calls.
+        expect(getModelCatalogCalls).toHaveBeenCalledWith('home-mac')
+        expect(getModelCatalogCalls).toHaveBeenCalledWith('work-mac')
+        expect(within(callsSection()).getByText('Records are kept for 7 days.')).toBeInTheDocument()
+        expect(within(callsSection()).getByText('Home Mac', { selector: 'span' })).toBeInTheDocument()
+        expect(within(callsSection()).getByText('Company Mac', { selector: 'span' })).toBeInTheDocument()
 
-        await waitFor(() => expect(updateModelCatalogSource).toHaveBeenCalledWith('src_home001', { claudeKey: 'sk-fake-new-key' }))
-        await waitFor(() => expect(screen.getByText('••••wkey')).toBeInTheDocument())
-        // Gone from the page, field and all: the typed key is nowhere in the document any more.
-        await waitFor(() => expect(document.body.textContent).not.toContain('sk-fake-new-key'))
-        expect(screen.queryByLabelText('New key for Claude Code')).toBeNull()
+        const rows = within(callsBlock('home-mac')).getAllByTestId('model-call-row')
+        expect(rows).toHaveLength(3)
+        // Newest first, as the hub gives them; the time is the viewer's own clock.
+        expect(rows[0]).toHaveTextContent(formatCallTime(HOME_CALLS.calls[0]!.at))
+        expect(rows[0]).toHaveTextContent('Work gateway · qwen4-max')
+        expect(within(rows[0]!).getByText('Done')).toBeInTheDocument()
+        expect(rows[0]).toHaveTextContent('Sent 12 KB')
+        expect(rows[0]).toHaveTextContent('Received 1.5 MB')
+        expect(rows[0]).toHaveTextContent('8.2s')
+        // The one that failed says why, in the hub's words.
+        expect(within(rows[1]!).getByText('Failed')).toBeInTheDocument()
+        expect(rows[1]).toHaveTextContent('the company machine went away')
+        expect(rows[1]).toHaveTextContent('1.2s')
+        // The one the hub refused never reached a gateway: no sizes and no time, and a gateway the list no
+        // longer has is named by its id.
+        expect(within(rows[2]!).getByText('Refused')).toBeInTheDocument()
+        expect(rows[2]).toHaveTextContent('src_gone00001')
+        expect(rows[2]).toHaveTextContent('not a token of any live session')
+        expect(rows[2]).not.toHaveTextContent('Sent')
+        expect(rows[2]).not.toHaveTextContent('ms')
+        // Nothing else of the call is shown: not the session, not which machine made it.
+        expect(callsBlock('home-mac')).not.toHaveTextContent('session-1')
     })
 
-    it('empties the key field too when the hub will not take the key', async () => {
-        updateModelCatalogSource.mockRejectedValue(new Error('That key is not accepted'))
+    it('says so when a machine has made no calls yet', async () => {
+        getModelCatalogCalls.mockResolvedValue({ retainedDays: 7, calls: [] })
         renderPage()
         await screen.findByRole('region', { name: 'Home gateway' })
 
-        fireEvent.click(replaceKeyButtons()[0]!)
-        const field = screen.getByLabelText('New key for Claude Code')
-        fireEvent.change(field, { target: { value: 'sk-fake-bad-key' } })
-        fireEvent.click(saveButtonOf(field))
+        expect(within(callsBlock('home-mac')).getByText('No calls yet')).toBeInTheDocument()
+        expect(within(callsBlock('work-mac')).getByText('No calls yet')).toBeInTheDocument()
+        expect(screen.queryByTestId('model-call-row')).toBeNull()
+    })
 
-        expect(await screen.findByRole('alert')).toHaveTextContent('That key is not accepted')
-        expect(document.body.textContent).not.toContain('sk-fake-bad-key')
+    it('says so when the calls cannot be read, and offers to read them again', async () => {
+        getModelCatalogCalls.mockRejectedValue(new Error('hub down'))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        expect(within(callsBlock('home-mac')).getByRole('alert')).toHaveTextContent('Could not read the calls')
+        expect(within(callsBlock('work-mac')).getByRole('alert')).toHaveTextContent('Could not read the calls')
+        expect(within(callsSection()).getByRole('button', { name: 'Refresh' })).toBeEnabled()
+    })
+
+    it('reads the calls again when asked, for every machine', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+        await within(callsBlock('home-mac')).findAllByTestId('model-call-row')
+        const before = getModelCatalogCalls.mock.calls.length
+
+        fireEvent.click(within(callsSection()).getByRole('button', { name: 'Refresh' }))
+
+        // Once more per machine, and only the calls: the model list itself is not asked again.
+        await waitFor(() => expect(getModelCatalogCalls.mock.calls.length).toBe(before + 2))
+        expect(getModelCatalog).toHaveBeenCalledTimes(1)
+        await waitFor(() => expect(within(callsSection()).getByRole('button', { name: 'Refresh' })).toBeEnabled())
+    })
+
+    it('asks again for the calls by itself while the page is open, every 15 seconds', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+        try {
+            renderPage()
+            // Once per machine to begin with.
+            await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+            expect(getModelCatalogCalls).toHaveBeenCalledTimes(2)
+
+            // Not yet: 14 seconds is too soon.
+            await act(async () => { await vi.advanceTimersByTimeAsync(MODEL_CALLS_POLL_MS - 1000) })
+            expect(getModelCatalogCalls).toHaveBeenCalledTimes(2)
+            await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+            expect(getModelCatalogCalls).toHaveBeenCalledTimes(4)
+        } finally {
+            vi.useRealTimers()
+        }
     })
 
     it('saves the fast model and the 1M switch of a gateway', async () => {

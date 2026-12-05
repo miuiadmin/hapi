@@ -5,6 +5,7 @@ import { useAppContext } from '@/lib/app-context'
 import { useTranslation } from '@/lib/use-translation'
 import { apiErrorMessage } from '@/api/client'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { ModelCatalogCalls } from '@/components/settings/ModelCatalogCalls'
 import { ModelCatalogList } from '@/components/settings/ModelCatalogList'
 import { ModelCatalogAddModelRow, ModelCatalogGatewayCard } from '@/components/settings/ModelCatalogGatewayCard'
 import { MachineAction, machinesNotReady, ModelCatalogMachines } from '@/components/settings/ModelCatalogMachines'
@@ -155,6 +156,7 @@ export default function SettingsModelsPage() {
                         renderSourceHeaderExtra={(source) => (
                             <ModelCatalogGatewayCard
                                 source={source}
+                                machines={machines}
                                 disabled={mutations.updateSource.isPending || mutations.discover.isPending}
                                 discovering={mutations.discover.isPending && mutations.discover.variables === source.id}
                                 onChange={(patch) => mutations.updateSource.mutateAsync({ sourceId: source.id, patch })}
@@ -176,6 +178,9 @@ export default function SettingsModelsPage() {
                     ) : null}
 
                     {machinesSection}
+
+                    {/* The hub's record of what went through its entry, per machine; it keeps it for a week. */}
+                    <ModelCatalogCalls api={api} machines={machines} sources={catalog.sources} />
 
                     <SettingsSection>
                         <div className="flex items-center justify-between gap-3 px-3 py-3">

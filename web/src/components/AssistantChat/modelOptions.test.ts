@@ -7,6 +7,7 @@ import {
     getClaudeLaunchModelOptions,
     getModelOptionsForFlavor,
     getNextModelForFlavor,
+    unreachableModelGroups,
 } from './modelOptions'
 
 describe('getModelOptionsForFlavor', () => {
@@ -567,7 +568,8 @@ describe('getModelOptionsForFlavor — pi normalize filter', () => {
 describe('picker options from the hub model catalog', () => {
     const words = (code?: string) => code === 'http-401'
         ? 'Wrong key'
-        : code === 'network' ? "This machine can't connect" : "This machine can't use it"
+        : code === 'network' ? "This machine can't connect"
+            : code === 'machine-offline' ? 'That machine is offline' : "This machine can't use it"
 
     const claudeRows = [
         { value: 'default', displayName: 'Default', sourceId: 'src_aaaaaaaa', sourceName: 'Home', available: true },
@@ -600,6 +602,17 @@ describe('picker options from the hub model catalog', () => {
         const far = claudeOptions().find((option) => option.value === 'src_bbbbbbbb:qwen4-ultra')
         expect(far).toMatchObject({ disabled: true, disabledReason: 'Wrong key' })
         expect(claudeOptions().find((option) => option.value === 'src_aaaaaaaa:glm-5.4[1m]')).not.toHaveProperty('disabled')
+    })
+
+    it('greys out every model of a gateway while the machine holding its key is away, saying that and not a wrong key', () => {
+        const options = claudeOptions({ models: claudeRows.map((row, index) => (index >= 2 ? { ...row, available: false, unavailableReason: 'machine-offline' } : row)) })
+        expect(options.filter((option) => option.disabled).map((option) => option.value)).toEqual([
+            'src_bbbbbbbb:qwen4-max', 'src_bbbbbbbb:qwen4-ultra',
+        ])
+        expect(options[2]?.disabledReason).toBe('That machine is offline')
+        // The create form says the same.
+        const launch = getClaudeLaunchModelOptions(claudeRows.slice(1).map((row, index) => (index >= 1 ? { ...row, available: false, unavailableReason: 'machine-offline' } : row)), 'auto', 'no longer listed', 'Other models', { catalogRevision: 7, formatUnavailableReason: words })
+        expect(launch[2]?.disabledReason).toBe('That machine is offline')
     })
 
     it('takes the row the hub marks as the current one', () => {
@@ -724,3 +737,58 @@ describe('picker options from the hub model catalog', () => {
         expect(options[3]).toMatchObject({ group: 'Company', disabled: true, disabledReason: 'Wrong key' })
     })
 })
+
+describe('unreachableModelGroups', () => {
+    const words = (reason?: string) => reason === 'network' ? "This machine can't connect"
+        : reason === 'machine-offline' ? 'That machine is offline' : "This machine can't use it"
+
+    it('names the groups in which no model can be used, with how many each holds and why, and no other', () => {
+        const options = buildDshCatalogPickerOptions({
+            catalogRevision: 3,
+            formatUnavailableReason: words,
+            models: [
+                { modelId: '["deepseek-official","glm-5.3"]', name: 'GLM 5.3', sourceId: 'src_aaaaaaaa', sourceName: 'Home' },
+                { modelId: '["shadow","s1"]', name: 's1', sourceId: 'src_bbbbbbbb', sourceName: 'Shadow', available: false, unavailableReason: 'network' },
+                { modelId: '["shadow","s2"]', name: 's2', sourceId: 'src_bbbbbbbb', sourceName: 'Shadow', available: false, unavailableReason: 'network' },
+                // A route of the machine's own that is no gateway of the list: it belongs to a group all the same.
+                { modelId: '["local-proxy","k1"]', name: 'k1', sourceName: 'A proxy on this machine' },
+                { modelId: '["hapi-cccccccc","m1"]', name: 'm1', sourceId: 'src_cccccccc', sourceName: 'Vendor', available: true },
+                { modelId: '["hapi-cccccccc","m2"]', name: 'm2', sourceId: 'src_cccccccc', sourceName: 'Vendor', available: false, unavailableReason: 'http-404' },
+            ],
+            showMoreLabel: 'Show more models…',
+        })!
+        expect(options.map((option) => [option.group ?? null, option.disabled === true])).toEqual([
+            [null, false], ['Home', false], ['Shadow', true], ['Shadow', true], ['A proxy on this machine', false], ['Vendor', false], ['Vendor', true], [null, false],
+        ])
+        expect([...unreachableModelGroups(options)]).toEqual([['Shadow', { count: 2, reason: "This machine can't connect" }]])
+        expect(unreachableModelGroups([]).size).toBe(0)
+    })
+
+    it('says the one reason a gateway gives while the machine holding its key is away, and nothing when its rows disagree', () => {
+        // Every model of the company gateway goes through the machine that holds its key; with that machine offline, all are greyed for the same reason.
+        const away = buildClaudeCatalogPickerOptions({
+            catalogRevision: 3,
+            otherModelsLabel: 'Other models',
+            formatUnavailableReason: words,
+            models: [
+                { value: 'default', displayName: 'Default', sourceId: 'src_aaaaaaaa', sourceName: 'Home', available: true },
+                { value: 'src_bbbbbbbb:qwen4-max', displayName: 'qwen4-max', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: false, unavailableReason: 'machine-offline' },
+                { value: 'src_bbbbbbbb:qwen4-ultra', displayName: 'qwen4-ultra', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: false, unavailableReason: 'machine-offline' },
+            ],
+        })
+        expect([...unreachableModelGroups(away)]).toEqual([['Company', { count: 2, reason: 'That machine is offline' }]])
+
+        const mixed = buildClaudeCatalogPickerOptions({
+            catalogRevision: 3,
+            otherModelsLabel: 'Other models',
+            formatUnavailableReason: words,
+            models: [
+                { value: 'default', displayName: 'Default', sourceId: 'src_aaaaaaaa', sourceName: 'Home', available: true },
+                { value: 'src_bbbbbbbb:qwen4-max', displayName: 'qwen4-max', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: false, unavailableReason: 'machine-offline' },
+                { value: 'src_bbbbbbbb:qwen4-ultra', displayName: 'qwen4-ultra', sourceId: 'src_bbbbbbbb', sourceName: 'Company', available: false, unavailableReason: 'http-401' },
+            ],
+        })
+        expect([...unreachableModelGroups(mixed)]).toEqual([['Company', { count: 2, reason: null }]])
+    })
+})
+

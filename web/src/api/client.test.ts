@@ -632,6 +632,25 @@ describe('ApiClient error mapping', () => {
         )
     })
 
+    it('reads one machine\'s recent model calls from the hub, with the machine id encoded and nothing else sent', async () => {
+        const record = {
+            retainedDays: 7,
+            calls: [
+                { at: 1_700_000_000_000, sessionId: 'session-1', caller: 'home mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'ok', reason: null, bytesIn: 2048, bytesOut: 40_960, ms: 8_200 },
+            ],
+        }
+        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(record), { status: 200 }))
+
+        const api = new ApiClient('test-token')
+        await expect(api.getModelCatalogCalls('home mac')).resolves.toEqual(record)
+
+        // A read, not a change: nothing but the query, and the id is encoded as a query value.
+        const [url, init] = fetchMock.mock.calls[0] ?? []
+        expect(url).toBe('/api/model-catalog/calls?machineId=home%20mac')
+        expect(init?.method ?? 'GET').toBe('GET')
+        expect(init?.body).toBeUndefined()
+    })
+
     it('lets fetch set the multipart boundary for transcription uploads', async () => {
         fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ text: 'hello' }), { status: 200 }))
 
