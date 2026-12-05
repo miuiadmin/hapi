@@ -7,7 +7,7 @@ import { useAppContext } from '@/lib/app-context'
 import { settingsCategories } from '@/routes/settings/categories'
 import { ChevronRightIcon } from './SettingsPrimitives'
 
-const OWNER_ONLY_CATEGORIES = new Set(['models', 'modelsAdvanced', 'storage', 'usage'])
+const OWNER_ONLY_CATEGORIES = new Set(['models', 'storage', 'usage'])
 
 export function getNamespaceFromToken(token: string): string | null {
     try {

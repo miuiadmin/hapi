@@ -3,6 +3,7 @@ import {
     MODEL_PICKER_SHOW_MORE_VALUE,
     buildClaudeCatalogPickerOptions,
     buildDshCatalogPickerOptions,
+    filterModelOptions,
     getClaudeCatalogOptions,
     getClaudeLaunchModelOptions,
     getModelOptionsForFlavor,
@@ -792,3 +793,30 @@ describe('unreachableModelGroups', () => {
     })
 })
 
+
+describe('filterModelOptions', () => {
+    const options = [
+        { value: null, label: 'Default' },
+        { value: 'hapi-aaaa1111:m-1', label: 'Vendor M 1', group: 'Gateway One', isCurrent: true },
+        { value: 'hapi-bbbb2222:m-1', label: 'vendor m 1 (second)', group: 'Gateway Two', disabled: true, disabledReason: 'That machine is offline' },
+        { value: MODEL_PICKER_SHOW_MORE_VALUE, label: 'Show more models…', isMoreRow: true },
+    ]
+
+    it('leaves the list as it is while nothing is typed', () => {
+        expect(filterModelOptions(options, '')).toEqual(options)
+        expect(filterModelOptions(options, '   ')).toEqual(options)
+        expect(filterModelOptions([], 'x')).toEqual([])
+    })
+
+    it('matches a model or a gateway, either way round in case', () => {
+        expect(filterModelOptions(options, 'VENDOR').map((option) => option.label)).toEqual(['Vendor M 1', 'vendor m 1 (second)', 'Show more models…'])
+        expect(filterModelOptions(options, ' gateway two ').map((option) => option.label)).toEqual(['vendor m 1 (second)', 'Show more models…'])
+    })
+
+    it('drops "Default" while filtering, keeps a greyed row that matches, and always keeps "Show more models…"', () => {
+        const two = filterModelOptions(options, 'two')
+        expect(two.map((option) => option.label)).toEqual(['vendor m 1 (second)', 'Show more models…'])
+        expect(two[0]?.disabled).toBe(true)
+        expect(filterModelOptions(options, 'nothing like this')).toEqual([options[3]])
+    })
+})

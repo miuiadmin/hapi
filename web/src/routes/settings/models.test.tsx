@@ -613,14 +613,6 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(screen.queryByRole('region', { name: 'Home gateway' })).toBeNull()
     })
 
-    it('leads to the advanced settings', async () => {
-        renderPage()
-        await screen.findByRole('region', { name: 'Home gateway' })
-
-        fireEvent.click(screen.getByRole('button', { name: 'Advanced settings' }))
-        expect(navigateMock).toHaveBeenCalledWith({ to: '/settings/models/advanced' })
-    })
-
     it('offers a way back when the list cannot be read', async () => {
         getModelCatalog.mockRejectedValueOnce(new Error('hub down'))
         renderPage()

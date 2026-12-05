@@ -89,6 +89,8 @@ interface Harness {
     relay: ReturnType<typeof fakeRelay>
     changed: number[]
     clock: { now: number }
+    /** What the service was built with, to build it again on the same files. */
+    deps: ModelCatalogServiceDeps
 }
 
 const dirs: string[] = []
@@ -111,6 +113,7 @@ async function setup(
     const harness: Harness = {
         dir,
         service: null as unknown as ModelCatalogService,
+        deps: null as unknown as ModelCatalogServiceDeps,
         machines: new Map([['m-home', machine('m-home', { name: '家里' })], ['m-work', machine('m-work', { name: '公司' })], ['m-old', machine('m-old', { capable: false })]]),
         collectCalls: [],
         collectRequests: [],
@@ -147,6 +150,7 @@ async function setup(
         ...overrides,
     }
     if (!('relay' in overrides)) deps.relay = asRelay(harness.relay)
+    harness.deps = deps
     harness.service = new ModelCatalogService(deps)
     return harness
 }
@@ -424,6 +428,40 @@ describe('model catalog service', () => {
         expect(cleared.catalog?.sources[0]?.claude?.fastModel).toBeUndefined()
         await expect(h.service.updateSource('src_zzzzzzzz', { name: 'x' })).rejects.toThrow('Gateway not found')
         await expect(h.service.addModel({ sourceId: 'src_zzzzzzzz', model: 'x' })).rejects.toThrow()
+    })
+
+    it('keeps a tick as the owner set it when the machine is read again: one they took away stays away, one they set stays set', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const before = await h.service.status()
+        const tickOf = (status: Awaited<ReturnType<ModelCatalogService['status']>>, model: string) =>
+            status.catalog?.models.find((row) => row.model === model)
+        // In use on the machine, so the read ticked them.
+        expect(tickOf(before, 'glm-5.4')?.shownInPicker).toBe(true)
+        expect(tickOf(before, 'glm-5.3')?.shownInPicker).toBe(true)
+        expect(tickOf(before, 'glm-5.4')?.tickChosen).not.toBe(true)
+        const inUse = tickOf(before, 'glm-5.4')!
+        const listedOnly = tickOf(before, 'deepseek-v4-pro')!
+
+        // The owner takes the tick off a model the machine uses, and puts it on one it only lists.
+        const unticked = await h.service.setShown({ ids: [inUse.id], shown: false })
+        expect(tickOf(unticked, 'glm-5.4')).toMatchObject({ shownInPicker: false, tickChosen: true })
+        const ticked = await h.service.setShown({ ids: [listedOnly.id], shown: true })
+        expect(tickOf(ticked, 'deepseek-v4-pro')).toMatchObject({ shownInPicker: true, tickChosen: true })
+
+        // The machine is read again, as it is whenever a session starts on it: both stay as the owner set them.
+        await h.service.collectMachine('m-home')
+        const after = await h.service.status()
+        expect(tickOf(after, 'glm-5.4')?.shownInPicker).toBe(false)
+        expect(tickOf(after, 'deepseek-v4-pro')?.shownInPicker).toBe(true)
+        // A model the owner has not decided about gets its tick from the read that finds it in use.
+        expect(tickOf(after, 'glm-5.3')?.shownInPicker).toBe(true)
+        expect(tickOf(after, 'glm-5.3')?.tickChosen).not.toBe(true)
+        // And it is kept: the hub restarts, the machine is read once more.
+        const reloaded = new ModelCatalogService(h.deps)
+        await reloaded.collectMachine('m-home')
+        expect(tickOf(await reloaded.status(), 'glm-5.4')?.shownInPicker).toBe(false)
+        expect(tickOf(await reloaded.status(), 'deepseek-v4-pro')?.shownInPicker).toBe(true)
     })
 
     it('switches off cleanly: the catalog is gone, the relay forgets the gateways and withdraws every token, and nothing is answered any more', async () => {

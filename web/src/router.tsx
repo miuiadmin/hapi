@@ -103,7 +103,6 @@ const SettingsVoiceVoicesPage = lazy(() => import('@/routes/settings/voice-voice
 const SettingsVoiceAdvancedPage = lazy(() => import('@/routes/settings/voice-advanced'))
 const SettingsMachinesPage = lazy(() => import('@/routes/settings/machines'))
 const SettingsModelsPage = lazy(() => import('@/routes/settings/models'))
-const SettingsModelsAdvancedPage = lazy(() => import('@/routes/settings/models.advanced'))
 const SettingsAboutPage = lazy(() => import('@/routes/settings/about'))
 const SettingsStoragePage = lazy(() => import('@/routes/settings/storage'))
 const SettingsUsagePage = lazy(() => import('@/routes/settings/usage'))
@@ -1730,10 +1729,14 @@ const settingsModelsRoute = createRoute({
     component: lazyRoute(SettingsModelsPage),
 })
 
+// The page that used to be here (a model configuration pushed from the hub to each machine) is gone;
+// the model settings are the one place. An old link lands there.
 const settingsModelsAdvancedRoute = createRoute({
     getParentRoute: () => settingsRoute,
     path: 'models/advanced',
-    component: lazyRoute(SettingsModelsAdvancedPage),
+    beforeLoad: () => {
+        throw redirect({ to: '/settings/models', replace: true })
+    },
 })
 
 const settingsUsageRoute = createRoute({

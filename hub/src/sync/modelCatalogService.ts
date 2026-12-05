@@ -611,9 +611,12 @@ export class ModelCatalogService {
             known = true
             if (source.dsh) upsertModel(next, input.sourceId, input.model, 'dsh', { shownInPicker: true, origin: 'manual' })
             if (source.claude) upsertModel(next, input.sourceId, input.model, 'claude', { shownInPicker: true, origin: 'manual', claudeModel: input.claudeModel })
-            if (input.name) {
-                const row = next.models.find((model) => model.sourceId === input.sourceId && model.model === input.model)
-                if (row) row.name = input.name
+            // Added by hand: the owner wants this one in the pickers, also when they had unticked it before.
+            const row = next.models.find((model) => model.sourceId === input.sourceId && model.model === input.model)
+            if (row) {
+                row.shownInPicker = true
+                row.tickChosen = true
+                if (input.name) row.name = input.name
             }
             return { catalog: next, result: null }
         })
@@ -633,7 +636,11 @@ export class ModelCatalogService {
             else if (patch.name) model.name = patch.name
             if (patch.claudeModel === null) delete model.claudeModel
             else if (patch.claudeModel) model.claudeModel = patch.claudeModel
-            if (patch.shownInPicker !== undefined) model.shownInPicker = patch.shownInPicker
+            // The tick is the owner's from the first time they set it.
+            if (patch.shownInPicker !== undefined) {
+                model.shownInPicker = patch.shownInPicker
+                model.tickChosen = true
+            }
             return { catalog: next, result: null }
         })
         if (!known) throw new Error('No model catalog yet')
@@ -646,7 +653,8 @@ export class ModelCatalogService {
         await this.commit((current) => {
             if (!current) return null
             known = true
-            const models = current.models.map((model) => (ids.has(model.id) ? { ...model, shownInPicker: input.shown } : model))
+            // Ticked or unticked by the owner: a later read of a machine leaves it as it is now.
+            const models = current.models.map((model) => (ids.has(model.id) ? { ...model, shownInPicker: input.shown, tickChosen: true } : model))
             return { catalog: { ...current, models }, result: null }
         })
         if (!known) throw new Error('No model catalog yet')

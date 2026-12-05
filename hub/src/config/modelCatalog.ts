@@ -339,9 +339,10 @@ export const MAX_CATALOG_SOURCES = 64
 export const MAX_CATALOG_MODELS = 4000
 
 /**
- * The catalog row of one gateway model. A row is shown in the pickers once
- * anything has marked it shown; reading a machine again never unticks. Null
- * when the catalog is full and the model is not in it yet.
+ * The catalog row of one gateway model. A model a read finds in use is ticked,
+ * so that it appears in the pickers — but the tick is the owner's once they
+ * have set it: a read never ticks a model they unticked, and never unticks
+ * one they ticked. Null when the catalog is full and the model is not in it yet.
  */
 export function upsertModel(
     catalog: ModelCatalog,
@@ -369,7 +370,7 @@ export function upsertModel(
     if (!row.agents.includes(agent)) {
         row.agents = [...row.agents, agent].sort()
     }
-    if (options.shownInPicker) row.shownInPicker = true
+    if (options.shownInPicker && !row.tickChosen) row.shownInPicker = true
     if (options.claudeModel && !row.claudeModel) row.claudeModel = options.claudeModel
     if (options.dshModel) row.dshModel = options.dshModel
     return row
