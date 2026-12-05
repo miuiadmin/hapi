@@ -30,6 +30,7 @@ import {
     delayUnlessAborted,
     DSH_DEFAULT_TURN_RETRIES,
     describeDshTurnFailure,
+    dshTurnFailureHint,
     DSH_TURN_RETRY_MAX_ATTEMPT_MS,
     resolveDshTurnRetries,
     turnRetryDelayMs
@@ -915,8 +916,17 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 break
             }
             if (failureMessage !== null) {
+                // What to do about it, when the cause is known: the line above is the
+                // provider's own text, a JSON blob with the reason buried in it.
+                const hint = /^DSH prompt failed(?: after reconnect)?: /.test(failureMessage)
+                    ? dshTurnFailureHint(failureMessage.replace(/^DSH prompt failed(?: after reconnect)?: /, ''))
+                    : null
                 this.session.sendSessionEvent({ type: 'message', message: failureMessage })
                 this.messageBuffer.addMessage(failureMessage, 'status')
+                if (hint !== null) {
+                    this.session.sendSessionEvent({ type: 'message', message: hint })
+                    this.messageBuffer.addMessage(hint, 'status')
+                }
             }
             this.session.onThinkingChange(false)
             await this.permissionHandler?.cancelAll('Prompt finished')
