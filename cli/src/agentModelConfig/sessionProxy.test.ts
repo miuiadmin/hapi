@@ -228,7 +228,7 @@ describe('SessionModelProxy', () => {
         })
         const rawRoutes = [
             { route: 'hapi-33333333', displayName: 'Gemini protocol', baseUrl: gw, apiKeyEnv: 'HAPI_DSH_KEY_33333333', apiKey: 'sk-goog-real-key', api: 'google-generative-ai' as const, models: [{ id: 'gemini-4-neon' }] },
-            { route: 'hapi-44444444', displayName: 'Completions', baseUrl: gw, apiKeyEnv: 'HAPI_DSH_KEY_44444444', apiKey: 'sk-openai-real-key', api: 'openai-completions' as const, models: [{ id: 'mimo-1' }] },
+            { route: 'hapi-44444444', displayName: 'Completions', baseUrl: gw, apiKeyEnv: 'HAPI_DSH_KEY_44444444', apiKey: 'sk-openai-real-key', api: 'openai-completions' as const, models: [{ id: 'vendor-m-1' }] },
         ]
         const proxy = await SessionModelProxy.start({ dshRoutes: rawRoutes })
         proxies.push(proxy)

@@ -145,8 +145,8 @@ describe('model catalog contract', () => {
             dsh: {
                 status: 'routes', defaultModelId: null,
                 ownRoutes: [
-                    { routeId: 'shadow', displayName: 'Shadow', sourceId: SOURCE_ID, models: [{ id: 'sonnet-x', name: 'Sonnet X' }] },
-                    { routeId: 'proxy', displayName: 'A proxy here', models: [{ id: 'kiro-1' }] },
+                    { routeId: 'gwB', displayName: 'Gateway B', sourceId: SOURCE_ID, models: [{ id: 'sonnet-x', name: 'Sonnet X' }] },
+                    { routeId: 'proxy', displayName: 'A proxy here', models: [{ id: 'local-m-1' }] },
                 ],
             },
         }
@@ -181,7 +181,7 @@ describe('model catalog contract', () => {
             dsh: {
                 status: 'routes', baseUrl: null, hasKey: false, defaultModelId: null, models: [],
                 routes: [{
-                    routeId: 'gateway', displayName: 'Gateway A', api: 'openai-responses', baseUrl: `${URL_}/v1`, provider: { reasoning: 'high' },
+                    routeId: 'gwA', displayName: 'Gateway A', api: 'openai-responses', baseUrl: `${URL_}/v1`, provider: { reasoning: 'high' },
                     models: [{ id: 'gpt-x', name: 'GPT X', maxTokens: 128000 }], hasKey: true, machineLocal: false,
                 }],
             },

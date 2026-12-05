@@ -26,7 +26,7 @@ const managedDsh = (over: Partial<DshSetup> = {}): DshSetup => ({
     ...over,
 })
 const ownRoute = (over: Partial<OwnRoute> = {}): OwnRoute => ({
-    routeId: 'gateway',
+    routeId: 'gwA',
     displayName: 'Gateway A, gpt models',
     api: 'openai-responses',
     baseUrl: 'https://gw-a.example.com/v1',
@@ -66,8 +66,8 @@ describe('heldKeysOf', () => {
                 key: null,
                 routes: [
                     ownRoute(),
-                    ownRoute({ routeId: 'shadow', displayName: 'Gateway B', api: 'anthropic-messages', baseUrl: 'https://gw-b.example.com', apiKeyEnv: 'GW_B_API_KEY', key: 'key-b' }),
-                    ownRoute({ routeId: 'gateway-copy', displayName: 'Gateway A, gemini protocol', api: 'google-generative-ai', baseUrl: 'https://gw-a.example.com/v1beta', key: 'key-a' }),
+                    ownRoute({ routeId: 'gwB', displayName: 'Gateway B', api: 'anthropic-messages', baseUrl: 'https://gw-b.example.com', apiKeyEnv: 'GW_B_API_KEY', key: 'key-b' }),
+                    ownRoute({ routeId: 'gwAGemini', displayName: 'Gateway A, gemini protocol', api: 'google-generative-ai', baseUrl: 'https://gw-a.example.com/v1beta', key: 'key-a' }),
                     ownRoute({ routeId: 'vendor-c', displayName: 'Vendor C', api: 'openai-completions', baseUrl: 'https://api.vendor-c.example.net/v1', apiKeyEnv: 'VENDOR_C_DSH_KEY', key: 'key-c' }),
                     ownRoute({ routeId: 'local-proxy', displayName: 'A proxy on this machine', api: 'anthropic-messages', baseUrl: 'http://127.0.0.1:18789', key: 'key-local', machineLocal: true }),
                 ],
@@ -103,11 +103,11 @@ describe('heldKeysOf', () => {
                 routes: [
                     ownRoute(),
                     // The same gateway and protocol as the fixed route, written with a trailing slash: the fixed route's key stays.
-                    ownRoute({ routeId: 'shadow', api: 'anthropic-messages', baseUrl: 'https://gw-b.example.com/', key: 'key-b' }),
+                    ownRoute({ routeId: 'gwB', api: 'anthropic-messages', baseUrl: 'https://gw-b.example.com/', key: 'key-b' }),
                     // The same gateway and protocol as another route: the first route's key stays.
-                    ownRoute({ routeId: 'gateway-copy-3', displayName: 'Gateway A, second key', apiKeyEnv: 'GW_A_DSH_KEY_SECOND', key: 'key-a-second' }),
+                    ownRoute({ routeId: 'gwASecondKey', displayName: 'Gateway A, second key', apiKeyEnv: 'GW_A_DSH_KEY_SECOND', key: 'key-a-second' }),
                     // The same gateway as `gateway`, another protocol: its own key.
-                    ownRoute({ routeId: 'gateway-copy', api: 'google-generative-ai', baseUrl: 'https://gw-a.example.com/v1beta', key: 'key-a-gemini' }),
+                    ownRoute({ routeId: 'gwAGemini', api: 'google-generative-ai', baseUrl: 'https://gw-a.example.com/v1beta', key: 'key-a-gemini' }),
                 ],
             }),
         }
@@ -320,7 +320,7 @@ describe('MachineKeyStore', () => {
             '- id: llm-pi-ai',
             '  config:',
             '    providers:',
-            '      shadow:',
+            '      gwB:',
             '        displayName: Gateway B',
             '        apiKeyEnv: GW_B_API_KEY',
             '        api: anthropic-messages',

@@ -46,21 +46,21 @@ const model = (id: string, extra: Record<string, unknown> = {}): Record<string, 
 
 /** The machine's routes as its dsh has them on the machine. Sent nowhere: the runner's answer is reduced from them. */
 const ROUTES: Record<string, Record<string, unknown>> = {
-    gateway: { displayName: 'Gateway A, gpt models', apiKeyEnv: 'GW_A_DSH_KEY', api: 'openai-responses', baseURL: `${GW}/v1`, models: [model('gpt-6.1-sol'), model('gpt-6.2-astra')] },
-    shadow: { displayName: 'Gateway B', apiKeyEnv: 'GW_B_API_KEY', api: 'anthropic-messages', baseURL: GW_B, models: [{ id: 'sonnet-x', name: 'Sonnet X' }] },
-    'gateway-copy': { displayName: 'Gateway A, gemini protocol', apiKeyEnv: 'GW_A_DSH_KEY', api: 'google-generative-ai', baseURL: `${GW}/v1beta`, reasoning: 'high', models: [{ id: 'gemini-4-neon' }] },
-    'gateway-copy-2': { displayName: 'Gateway A, anthropic protocol', apiKeyEnv: 'GW_A_DSH_KEY', api: 'anthropic-messages', baseURL: `${GW}/v1`, models: [{ id: 'claude-x' }] },
-    'gateway-copy-3': { displayName: 'Gateway A, second key', apiKeyEnv: 'GW_A_DSH_KEY_SECOND', api: 'openai-responses', baseURL: `${GW}/v1`, models: [{ id: 'gpt-6.3-sol' }] },
-    'vendor-c': { displayName: 'Vendor C', apiKeyEnv: 'VENDOR_C_DSH_KEY', api: 'openai-completions', baseURL: 'https://api.vendor-c.example.net/v1', models: [{ id: 'mimo-1', compat: { thinkingFormat: 'qwen' } }] },
-    'local-proxy': { displayName: 'A proxy on this machine', apiKeyEnv: 'LOCAL_PROXY_API_KEY', api: 'anthropic-messages', baseURL: 'http://127.0.0.1:18789', models: [{ id: 'kiro-1' }] },
+    gwA: { displayName: 'Gateway A, gpt models', apiKeyEnv: 'GW_A_DSH_KEY', api: 'openai-responses', baseURL: `${GW}/v1`, models: [model('gpt-6.1-sol'), model('gpt-6.2-astra')] },
+    gwB: { displayName: 'Gateway B', apiKeyEnv: 'GW_B_API_KEY', api: 'anthropic-messages', baseURL: GW_B, models: [{ id: 'sonnet-x', name: 'Sonnet X' }] },
+    'gwAGemini': { displayName: 'Gateway A, gemini protocol', apiKeyEnv: 'GW_A_DSH_KEY', api: 'google-generative-ai', baseURL: `${GW}/v1beta`, reasoning: 'high', models: [{ id: 'gemini-4-neon' }] },
+    'gwAAnthropic': { displayName: 'Gateway A, anthropic protocol', apiKeyEnv: 'GW_A_DSH_KEY', api: 'anthropic-messages', baseURL: `${GW}/v1`, models: [{ id: 'claude-x' }] },
+    'gwASecondKey': { displayName: 'Gateway A, second key', apiKeyEnv: 'GW_A_DSH_KEY_SECOND', api: 'openai-responses', baseURL: `${GW}/v1`, models: [{ id: 'gpt-6.3-sol' }] },
+    'vendor-c': { displayName: 'Vendor C', apiKeyEnv: 'VENDOR_C_DSH_KEY', api: 'openai-completions', baseURL: 'https://api.vendor-c.example.net/v1', models: [{ id: 'vendor-m-1', compat: { thinkingFormat: 'qwen' } }] },
+    'local-proxy': { displayName: 'A proxy on this machine', apiKeyEnv: 'LOCAL_PROXY_API_KEY', api: 'anthropic-messages', baseURL: 'http://127.0.0.1:18789', models: [{ id: 'local-m-1' }] },
 }
 /** Whether the runner of the machine could read each route's key, and whether the route names the machine itself. */
 const READ: Record<string, { hasKey: boolean; machineLocal: boolean }> = {
-    gateway: { hasKey: true, machineLocal: false },
-    shadow: { hasKey: true, machineLocal: false },
-    'gateway-copy': { hasKey: true, machineLocal: false },
-    'gateway-copy-2': { hasKey: true, machineLocal: false },
-    'gateway-copy-3': { hasKey: true, machineLocal: false },
+    gwA: { hasKey: true, machineLocal: false },
+    gwB: { hasKey: true, machineLocal: false },
+    'gwAGemini': { hasKey: true, machineLocal: false },
+    'gwAAnthropic': { hasKey: true, machineLocal: false },
+    'gwASecondKey': { hasKey: true, machineLocal: false },
     'vendor-c': { hasKey: false, machineLocal: false },
     'local-proxy': { hasKey: true, machineLocal: true },
 }
@@ -168,48 +168,48 @@ describe('reading a machine with dsh routes of its own', () => {
 
         // Of every route the record keeps a name and a list of models, never a configuration.
         expect(ownRoutesOf(catalog).map((route) => [route.routeId, route.displayName, route.sourceId !== undefined])).toEqual([
-            ['gateway', 'Gateway A, gpt models', true],
-            ['shadow', 'Gateway B', true],
-            ['gateway-copy', 'Gateway A, gemini protocol', true],
-            ['gateway-copy-2', 'Gateway A, anthropic protocol', true],
-            ['gateway-copy-3', 'Gateway A, second key', true],
+            ['gwA', 'Gateway A, gpt models', true],
+            ['gwB', 'Gateway B', true],
+            ['gwAGemini', 'Gateway A, gemini protocol', true],
+            ['gwAAnthropic', 'Gateway A, anthropic protocol', true],
+            ['gwASecondKey', 'Gateway A, second key', true],
             ['vendor-c', 'Vendor C', false],
             ['local-proxy', 'A proxy on this machine', true],
         ])
-        expect(ownRoute(catalog, 'gateway')?.models).toEqual([{ id: 'gpt-6.1-sol', name: 'gpt-6.1-sol (gateway)' }, { id: 'gpt-6.2-astra', name: 'gpt-6.2-astra (gateway)' }])
-        expect(ownRoute(catalog, 'shadow')?.models).toEqual([{ id: 'sonnet-x', name: 'Sonnet X' }])
+        expect(ownRoute(catalog, 'gwA')?.models).toEqual([{ id: 'gpt-6.1-sol', name: 'gpt-6.1-sol (gateway)' }, { id: 'gpt-6.2-astra', name: 'gpt-6.2-astra (gateway)' }])
+        expect(ownRoute(catalog, 'gwB')?.models).toEqual([{ id: 'sonnet-x', name: 'Sonnet X' }])
         for (const route of ownRoutesOf(catalog)) expect(Object.keys(route).every((key) => ['routeId', 'displayName', 'sourceId', 'models'].includes(key))).toBe(true)
 
         // Five gateways: the same address spoken to with the same protocol is one gateway, whoever's key is on it.
         expect(catalog.sources).toHaveLength(5)
         const gpt = byName(catalog, 'Gateway A, gpt models')
         expect(gpt).toMatchObject({ baseUrl: `${GW}/v1`, discoveredAt: null, dsh: { protocol: 'openai-responses' } })
-        expect(sourceOfRoute(catalog, 'gateway')?.id).toBe(gpt.id)
-        expect(sourceOfRoute(catalog, 'gateway-copy-3')?.id).toBe(gpt.id)
+        expect(sourceOfRoute(catalog, 'gwA')?.id).toBe(gpt.id)
+        expect(sourceOfRoute(catalog, 'gwASecondKey')?.id).toBe(gpt.id)
         // What the route said besides its address, key and models travels with the gateway; the default protocol is not written.
         expect(byName(catalog, 'Gateway A, gemini protocol')).toMatchObject({ baseUrl: `${GW}/v1beta`, dsh: { protocol: 'google-generative-ai', provider: { reasoning: 'high' } } })
         expect(byName(catalog, 'Gateway A, anthropic protocol')).toMatchObject({ baseUrl: `${GW}/v1`, dsh: {} })
         expect(byName(catalog, 'Gateway B')).toMatchObject({ baseUrl: GW_B, dsh: {} })
         // A route that names the machine itself is a gateway too: it is this machine's runner that would make the call for others.
         expect(byName(catalog, 'A proxy on this machine')).toMatchObject({ baseUrl: 'http://127.0.0.1:18789', dsh: {} })
-        expect(new Set(['gateway', 'gateway-copy', 'gateway-copy-2', 'shadow', 'local-proxy'].map((routeId) => sourceOfRoute(catalog, routeId)!.id)).size).toBe(5)
+        expect(new Set(['gwA', 'gwAGemini', 'gwAAnthropic', 'gwB', 'local-proxy'].map((routeId) => sourceOfRoute(catalog, routeId)!.id)).size).toBe(5)
         // None of these gateways has a key for Claude Code: there is none to give it.
         expect(catalog.sources.every((source) => source.claude === undefined)).toBe(true)
 
         // Each gateway's models, with the complete definition each route gave them.
         expect(rowsOf(catalog, gpt.id).map((row) => row.model)).toEqual(['gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.3-sol'])
         expect(rowsOf(catalog, gpt.id).every((row) => row.agents.length === 1 && row.agents[0] === 'dsh' && row.shownInPicker && row.origin === 'machine')).toBe(true)
-        expect(rowsOf(catalog, gpt.id)[0]?.dshModel).toEqual(routeModels('gateway')[0])
+        expect(rowsOf(catalog, gpt.id)[0]?.dshModel).toEqual(routeModels('gwA')[0])
         expect(rowsOf(catalog, gpt.id)[2]?.dshModel).toEqual({ id: 'gpt-6.3-sol' })
         expect(catalog.models.find((row) => row.model === 'sonnet-x')?.dshModel).toEqual({ id: 'sonnet-x', name: 'Sonnet X' })
-        expect(rowsOf(catalog, sourceOfRoute(catalog, 'local-proxy')?.id).map((row) => row.model)).toEqual(['kiro-1'])
+        expect(rowsOf(catalog, sourceOfRoute(catalog, 'local-proxy')?.id).map((row) => row.model)).toEqual(['local-m-1'])
         // The fixed route's model is the machine's own, not one of a catalog gateway; a route whose key could not be read files none.
         expect(catalog.models.some((row) => row.model === 'deepseek-v4-flash')).toBe(false)
-        expect(catalog.models.some((row) => row.model === 'mimo-1')).toBe(false)
+        expect(catalog.models.some((row) => row.model === 'vendor-m-1')).toBe(false)
         expect(catalog.models).toHaveLength(7)
 
         // The machine is the one that holds the key of each of these gateways; no key value, key variable name or route row is anywhere.
-        for (const routeId of ['gateway', 'gateway-copy', 'gateway-copy-2', 'gateway-copy-3', 'shadow', 'local-proxy']) expect(keyHoldersOf(catalog, sourceOfRoute(catalog, routeId)!.id, 'dsh')).toEqual(['m-work'])
+        for (const routeId of ['gwA', 'gwAGemini', 'gwAAnthropic', 'gwASecondKey', 'gwB', 'local-proxy']) expect(keyHoldersOf(catalog, sourceOfRoute(catalog, routeId)!.id, 'dsh')).toEqual(['m-work'])
         const text = JSON.stringify(catalog)
         for (const gone of ['key-a', 'key-b', 'key-local', '_KEY', 'apiKeyEnv', 'baseURL', '"api"']) expect(text).not.toContain(gone)
         expect(text).not.toMatch(/"apiKey"/)
@@ -224,23 +224,23 @@ describe('reading a machine with dsh routes of its own', () => {
 
         // One route lost its key, one lost the setting it carried besides, one was renamed on the machine, and one was removed.
         const routes = routesOfRunner()
-        routes.find((route) => route.routeId === 'shadow')!.hasKey = false
-        delete routes.find((route) => route.routeId === 'gateway-copy')!.provider!.reasoning
-        routes.find((route) => route.routeId === 'gateway-copy-2')!.displayName = 'Renamed on the machine'
+        routes.find((route) => route.routeId === 'gwB')!.hasKey = false
+        delete routes.find((route) => route.routeId === 'gwAGemini')!.provider!.reasoning
+        routes.find((route) => route.routeId === 'gwAAnthropic')!.displayName = 'Renamed on the machine'
         const third = mergeCollectedSetup(again, 'm-work', 'Work', { dsh: { ...routesReport().dsh!, routes: routes.filter((route) => route.routeId !== 'local-proxy') } }, 300)
         expect(ownRoutesOf(third).map((route) => [route.routeId, route.sourceId !== undefined])).toEqual([
-            ['gateway', true], ['shadow', false], ['gateway-copy', true], ['gateway-copy-2', true], ['gateway-copy-3', true], ['vendor-c', false],
+            ['gwA', true], ['gwB', false], ['gwAGemini', true], ['gwAAnthropic', true], ['gwASecondKey', true], ['vendor-c', false],
         ])
         // The machine's name for a route is what it says today; the gateway keeps the name it was filed under.
-        expect(ownRoute(third, 'gateway-copy-2')?.displayName).toBe('Renamed on the machine')
-        expect(sourceOfRoute(third, 'gateway-copy-2')?.name).toBe('Gateway A, anthropic protocol')
-        expect(sourceOfRoute(third, 'gateway-copy')?.dsh).toEqual({ protocol: 'google-generative-ai' })
+        expect(ownRoute(third, 'gwAAnthropic')?.displayName).toBe('Renamed on the machine')
+        expect(sourceOfRoute(third, 'gwAAnthropic')?.name).toBe('Gateway A, anthropic protocol')
+        expect(sourceOfRoute(third, 'gwAGemini')?.dsh).toEqual({ protocol: 'google-generative-ai' })
         // The gateways of a route that lost its key, and of one that is gone, stay in the list for the machines that can reach them.
         expect(third.sources).toHaveLength(first.sources.length)
         expect(third.sources.map((source) => source.id)).toEqual(first.sources.map((source) => source.id))
         expect(third.models).toEqual(first.models)
         expect(keyHoldersOf(third, byName(third, 'Gateway B').id, 'dsh')).toEqual([])
-        expect(keyHoldersOf(third, sourceOfRoute(third, 'gateway')!.id, 'dsh')).toEqual(['m-work'])
+        expect(keyHoldersOf(third, sourceOfRoute(third, 'gwA')!.id, 'dsh')).toEqual(['m-work'])
     })
 
     it('keeps each route on the gateway it was filed under when an earlier version made two of one address and protocol', () => {
@@ -254,15 +254,15 @@ describe('reading a machine with dsh routes of its own', () => {
                 'm-work': {
                     name: 'Work', collectedAt: 1,
                     dsh: { status: 'routes', defaultModelId: null, ownRoutes: [
-                        { routeId: 'gateway', displayName: 'Gateway A, gpt models', sourceId: 'src_11111111', models: [] },
-                        { routeId: 'gateway-copy-3', displayName: 'Gateway A, second key', sourceId: 'src_22222222', models: [] },
+                        { routeId: 'gwA', displayName: 'Gateway A, gpt models', sourceId: 'src_11111111', models: [] },
+                        { routeId: 'gwASecondKey', displayName: 'Gateway A, second key', sourceId: 'src_22222222', models: [] },
                     ] },
                 },
             },
         }
         const catalog = mergeCollectedSetup(earlier, 'm-work', 'Work', routesReport(), 2)
-        expect(ownRoute(catalog, 'gateway')?.sourceId).toBe('src_11111111')
-        expect(ownRoute(catalog, 'gateway-copy-3')?.sourceId).toBe('src_22222222')
+        expect(ownRoute(catalog, 'gwA')?.sourceId).toBe('src_11111111')
+        expect(ownRoute(catalog, 'gwASecondKey')?.sourceId).toBe('src_22222222')
         expect(catalog.sources.filter((source) => source.baseUrl === `${GW}/v1`).map((source) => [source.id, source.name, source.dsh?.protocol ?? 'anthropic-messages'])).toEqual([
             ['src_11111111', 'Gateway A, gpt models', 'openai-responses'],
             ['src_22222222', 'Gateway A, second key', 'openai-responses'],
@@ -310,11 +310,11 @@ describe('reading a machine with dsh routes of its own', () => {
 
     it('keeps as the machine\'s own a route whose protocol the catalog does not know, or whose address is not one', () => {
         const routes = routesOfRunner()
-        routes.find((route) => route.routeId === 'gateway')!.api = 'grpc'
-        routes.find((route) => route.routeId === 'shadow')!.baseUrl = 'https://user:pw@gw-b.example.com'
-        delete routes.find((route) => route.routeId === 'gateway-copy')!.baseUrl
+        routes.find((route) => route.routeId === 'gwA')!.api = 'grpc'
+        routes.find((route) => route.routeId === 'gwB')!.baseUrl = 'https://user:pw@gw-b.example.com'
+        delete routes.find((route) => route.routeId === 'gwAGemini')!.baseUrl
         const catalog = mergeCollectedSetup(null, 'm-work', 'Work', { dsh: { ...routesReport().dsh!, routes } }, 100)
-        for (const routeId of ['gateway', 'shadow', 'gateway-copy']) expect(sourceOfRoute(catalog, routeId)).toBeUndefined()
+        for (const routeId of ['gwA', 'gwB', 'gwAGemini']) expect(sourceOfRoute(catalog, routeId)).toBeUndefined()
         expect(ownRoutesOf(catalog)).toHaveLength(7)
         // The second-key route stands alone now, under the name its route shows.
         expect(catalog.sources.map((source) => [source.name, source.dsh?.protocol ?? 'anthropic-messages'])).toEqual([
@@ -346,8 +346,8 @@ describe('reading a machine with dsh routes of its own', () => {
         // The address Claude Code uses is one gateway, with a dsh side for the protocol its route speaks.
         const gpt = catalog.sources[0]!
         expect(gpt).toMatchObject({ baseUrl: `${GW}/v1`, claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN' }, dsh: { protocol: 'openai-responses' } })
-        expect(sourceOfRoute(catalog, 'gateway')?.id).toBe(gpt.id)
-        expect(sourceOfRoute(catalog, 'gateway-copy-3')?.id).toBe(gpt.id)
+        expect(sourceOfRoute(catalog, 'gwA')?.id).toBe(gpt.id)
+        expect(sourceOfRoute(catalog, 'gwASecondKey')?.id).toBe(gpt.id)
         expect(catalog.sources).toHaveLength(5)
         expect(keyHoldersOf(catalog, gpt.id, 'claude')).toEqual(['m-home'])
         expect(keyHoldersOf(catalog, gpt.id, 'dsh')).toEqual(['m-work'])
@@ -366,8 +366,8 @@ describe('reading a machine with dsh routes of its own', () => {
 
     it('keeps names apart and leaves out what the list could not hold', () => {
         const routes = routesOfRunner()
-        routes.find((route) => route.routeId === 'shadow')!.displayName = 'Gateway A, gpt models'
-        const copy = routes.find((route) => route.routeId === 'gateway-copy')!
+        routes.find((route) => route.routeId === 'gwB')!.displayName = 'Gateway A, gpt models'
+        const copy = routes.find((route) => route.routeId === 'gwAGemini')!
         copy.models = [{ id: 'x'.repeat(300) }, { name: 'no id' }, { id: '   ' }, { id: ' ok ', name: '  ' }]
         ;(copy.models as unknown[]).push('a string')
         // A route with no name of its own goes by its id; one whose id cannot be held is not kept.
@@ -377,8 +377,8 @@ describe('reading a machine with dsh routes of its own', () => {
         const names = catalog.sources.map((source) => source.name).sort()
         expect(names).toContain('Gateway A, gpt models')
         expect(names).toContain('Gateway A, gpt models (2)')
-        expect(ownRoute(catalog, 'gateway-copy')?.models).toEqual([{ id: 'ok' }])
-        expect(rowsOf(catalog, ownRoute(catalog, 'gateway-copy')?.sourceId).map((row) => [row.model, row.dshModel])).toEqual([['ok', { id: ' ok ', name: '  ' }]])
+        expect(ownRoute(catalog, 'gwAGemini')?.models).toEqual([{ id: 'ok' }])
+        expect(rowsOf(catalog, ownRoute(catalog, 'gwAGemini')?.sourceId).map((row) => [row.model, row.dshModel])).toEqual([['ok', { id: ' ok ', name: '  ' }]])
         expect(ownRoute(catalog, 'noname')).toEqual({ routeId: 'noname', displayName: 'noname', models: [] })
         expect(ownRoute(catalog, 'r'.repeat(129))).toBeUndefined()
         expect(ownRoutesOf(catalog)).toHaveLength(8)
@@ -580,7 +580,7 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         const work = (await h.service.status()).machines.find((row) => row.machineId === 'm-work')!
         // It holds a dsh key for every gateway its routes were filed under, and no Claude key.
         expect(work).toMatchObject({ capable: true, dsh: { status: 'routes' }, holds: { claude: null } })
-        expect([...work.holds.dsh].sort()).toEqual(['gateway', 'shadow', 'gateway-copy', 'gateway-copy-2', 'local-proxy'].map((routeId) => sourceOfRoute(catalog, routeId)!.id).sort())
+        expect([...work.holds.dsh].sort()).toEqual(['gwA', 'gwB', 'gwAGemini', 'gwAAnthropic', 'local-proxy'].map((routeId) => sourceOfRoute(catalog, routeId)!.id).sort())
         expect(work.holds.dsh).toHaveLength(5)
 
         // It is asked about exactly those, the way dsh reaches each.
@@ -592,7 +592,7 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
             [`${GW}/v1beta`, 'google-generative-ai'],
             [GW_B, 'anthropic-messages'],
         ])
-        expect(asked.map((source) => source.probeModel).sort()).toEqual(['claude-x', 'gemini-4-neon', 'gpt-6.1-sol', 'kiro-1', 'sonnet-x'])
+        expect(asked.map((source) => source.probeModel).sort()).toEqual(['claude-x', 'gemini-4-neon', 'gpt-6.1-sol', 'local-m-1', 'sonnet-x'])
         expect(asked).toHaveLength(5)
         expect(JSON.stringify(asked)).not.toMatch(/Key/)
         // The page never sees a key, a key variable name or a route's configuration.
@@ -612,14 +612,14 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
             ['gemini-4-neon', 'Gateway A, gemini protocol', true],
             ['claude-x', 'Gateway A, anthropic protocol', true],
             ['gpt-6.3-sol', 'Gateway A, second key', true],
-            ['mimo-1', 'Vendor C', true],
-            ['kiro-1', 'A proxy on this machine', true],
+            ['vendor-m-1', 'Vendor C', true],
+            ['local-m-1', 'A proxy on this machine', true],
         ])
         expect(JSON.stringify(rows)).not.toContain('deepseek-official')
         expect(await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 's' })).toEqual({ sourceId: null, ownGateway: false })
         // A model of one of its routes, picked for a session there: run as it is, on the gateway the route was filed under.
-        const shadowId = sourceOfRoute(catalog, 'shadow')!.id
-        expect(await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue('shadow', 'sonnet-x'), sessionId: 's', purpose: 'switch' })).toEqual({ sourceId: shadowId, ownGateway: true })
+        const shadowId = sourceOfRoute(catalog, 'gwB')!.id
+        expect(await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue('gwB', 'sonnet-x'), sessionId: 's', purpose: 'switch' })).toEqual({ sourceId: shadowId, ownGateway: true })
         // No gateway to reach through the hub: no token.
         expect(h.relay.tokens).toEqual([])
     }, SLOW)
@@ -676,7 +676,7 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         await h.service.collectMachine('m-home')
         const catalog = (await stored(h))!
         const homeId = catalog.machines['m-home']!.dsh!.ownSourceId!
-        const gptId = sourceOfRoute(catalog, 'gateway')!.id
+        const gptId = sourceOfRoute(catalog, 'gwA')!.id
         expect(accessTo(catalog, 'm-home', gptId, 'dsh', () => false)).toEqual({ available: false, reasonCode: 'machine-offline' })
         expect(accessTo(catalog, 'm-home', gptId, 'dsh', (id) => id === 'm-work')).toEqual({ available: true })
         expect(accessTo(catalog, 'm-work', gptId, 'dsh', () => false)).toEqual({ available: true })
@@ -694,12 +694,12 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         ])
         const byRoute = Object.fromEntries(dsh.routes.map((route) => [route.displayName, route]))
         expect(byRoute['Gateway A, gemini protocol']).toMatchObject({
-            route: `hapi-${sourceOfRoute(catalog, 'gateway-copy')!.id.slice(4)}`,
-            sourceId: sourceOfRoute(catalog, 'gateway-copy')!.id,
+            route: `hapi-${sourceOfRoute(catalog, 'gwAGemini')!.id.slice(4)}`,
+            sourceId: sourceOfRoute(catalog, 'gwAGemini')!.id,
             api: 'google-generative-ai',
             provider: { reasoning: 'high' },
             baseUrl: `${GW}/v1beta`,
-            apiKeyEnv: `HAPI_DSH_KEY_${sourceOfRoute(catalog, 'gateway-copy')!.id.slice(4)}`,
+            apiKeyEnv: `HAPI_DSH_KEY_${sourceOfRoute(catalog, 'gwAGemini')!.id.slice(4)}`,
             models: [{ id: 'gemini-4-neon' }],
             rawModels: { 'gemini-4-neon': { id: 'gemini-4-neon' } },
         })
@@ -708,7 +708,7 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
             baseUrl: `${GW}/v1`,
             // The route's models as its route defined them, by id.
             models: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6.2-astra' }, { id: 'gpt-6.3-sol' }],
-            rawModels: { 'gpt-6.1-sol': routeModels('gateway')[0], 'gpt-6.2-astra': routeModels('gateway')[1], 'gpt-6.3-sol': { id: 'gpt-6.3-sol' } },
+            rawModels: { 'gpt-6.1-sol': routeModels('gwA')[0], 'gpt-6.2-astra': routeModels('gwA')[1], 'gpt-6.3-sol': { id: 'gpt-6.3-sol' } },
         })
         expect((byRoute['Gateway A, gpt models'] as { provider?: unknown }).provider).toBeUndefined()
         expect(byRoute['Gateway B']).toMatchObject({ baseUrl: GW_B, models: [{ id: 'sonnet-x' }], rawModels: { 'sonnet-x': { id: 'sonnet-x', name: 'Sonnet X' } } })
@@ -716,7 +716,7 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         expect(JSON.stringify(plan.launch)).not.toMatch(/"apiKey"/)
         expect(plan.launch!.relay).toEqual({
             token: 'token-1-of-s-1',
-            sources: ['gateway', 'shadow', 'gateway-copy', 'gateway-copy-2', 'local-proxy'].map((routeId) => sourceOfRoute(catalog, routeId)!.id),
+            sources: ['gwA', 'gwB', 'gwAGemini', 'gwAAnthropic', 'local-proxy'].map((routeId) => sourceOfRoute(catalog, routeId)!.id),
         })
         expect(h.relay.tokens).toEqual([{ sessionId: 's-1', machine: 'm-home', gateways: plan.launch!.relay!.sources.map((sourceId) => ({ sourceId, agent: 'dsh' })) }])
 
@@ -724,7 +724,7 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         const rows = (await h.service.listDshModels('m-home'))!.availableModels!
         const others = rows.filter((row) => row.sourceId !== homeId)
         expect([...new Set(others.map((row) => row.sourceName))]).toEqual(['Gateway A, gpt models', 'Gateway B', 'Gateway A, gemini protocol', 'Gateway A, anthropic protocol', 'A proxy on this machine'])
-        expect(others.map((row) => row.name)).toEqual(['gpt-6.1-sol (gateway)', 'gpt-6.2-astra (gateway)', 'gpt-6.3-sol', 'Sonnet X', 'gemini-4-neon', 'claude-x', 'kiro-1'])
+        expect(others.map((row) => row.name)).toEqual(['gpt-6.1-sol (gateway)', 'gpt-6.2-astra (gateway)', 'gpt-6.3-sol', 'Sonnet X', 'gemini-4-neon', 'claude-x', 'local-m-1'])
         expect(others.every((row) => (row.available ?? true) === true)).toBe(true)
         expect(others.every((row) => JSON.parse(row.modelId)[0] === `hapi-${row.sourceId!.slice(4)}`)).toBe(true)
 
@@ -768,7 +768,7 @@ describe('the hub with a machine that has dsh routes of its own', () => {
             results: request.sources.map((source) => ({ id: source.id, claude: { state: 'reachable' as const, reasonCode: 'ok' }, dsh: { state: 'reachable' as const, reasonCode: 'ok' } })),
         })) as never
         gateway.rpcGateway.listDshModelsForSession = (async () => ({ success: true, effortOptions: [] })) as never
-        gateway.rpcGateway.listDshModelsForMachine = (async () => ({ success: true, availableModels: [{ modelId: dshModelValue('shadow', 'from-the-runner') }] })) as never
+        gateway.rpcGateway.listDshModelsForMachine = (async () => ({ success: true, availableModels: [{ modelId: dshModelValue('gwB', 'from-the-runner') }] })) as never
         gateway.rpcGateway.requestSessionConfig = (async (_sessionId: string, config: unknown, extra: unknown) => {
             calls.configured.push({ config, extra })
             return { applied: { model: (config as { model?: unknown }).model } }
@@ -790,7 +790,7 @@ describe('the hub with a machine that has dsh routes of its own', () => {
 
     /** The stored catalog: the status the page gets carries no machine records. */
     const read = async (dir: string) => (await readModelCatalog(dir))!
-    const GATEWAYS = ['gateway', 'shadow', 'gateway-copy', 'gateway-copy-2', 'local-proxy']
+    const GATEWAYS = ['gwA', 'gwB', 'gwAGemini', 'gwAAnthropic', 'local-proxy']
 
     it('on the machine with routes answers its dsh picker with its own routes and starts nothing that touches them; its gateways are there for the other machines', async () => {
         const { dir, engine, gateway, calls } = make()
@@ -798,14 +798,14 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         await engine.getModelCatalog().collectMachine('m-home')
         // The hub answers for the machine now: each of its routes with every model the route has.
         const listed = (await engine.listDshModelsForMachine('m-work')).availableModels!
-        expect(listed.map((row) => row.name)).toEqual(['gpt-6.1-sol (gateway)', 'gpt-6.2-astra (gateway)', 'Sonnet X', 'gemini-4-neon', 'claude-x', 'gpt-6.3-sol', 'mimo-1', 'kiro-1'])
+        expect(listed.map((row) => row.name)).toEqual(['gpt-6.1-sol (gateway)', 'gpt-6.2-astra (gateway)', 'Sonnet X', 'gemini-4-neon', 'claude-x', 'gpt-6.3-sol', 'vendor-m-1', 'local-m-1'])
         // A model switch on one of its own routes reaches the runner as it is, with nothing to start.
         const own = session(engine, 'routes-own', 'm-work', { modelCatalogLaunch: true, modelRelay: true })
-        await engine.applySessionConfig(own.id, { model: dshModelValue('shadow', 'sonnet-x') })
-        expect(calls.configured.at(-1)).toEqual({ config: { model: dshModelValue('shadow', 'sonnet-x') }, extra: undefined })
+        await engine.applySessionConfig(own.id, { model: dshModelValue('gwB', 'sonnet-x') })
+        expect(calls.configured.at(-1)).toEqual({ config: { model: dshModelValue('gwB', 'sonnet-x') }, extra: undefined })
         // The gateway that route was filed under is what the session is said to run on.
         const catalog = await read(dir)
-        expect(engine.getSession(own.id)?.metadata?.modelSourceId).toBe(catalog.machines['m-work']!.dsh!.ownRoutes!.find((route) => route.routeId === 'shadow')!.sourceId)
+        expect(engine.getSession(own.id)?.metadata?.modelSourceId).toBe(catalog.machines['m-work']!.dsh!.ownRoutes!.find((route) => route.routeId === 'gwB')!.sourceId)
         // Nor does a new session there get anything to start: the hub was not told what its fixed route is.
         const given: Array<{ method: string; params: { agent?: string; launch?: unknown } }> = []
         ;(gateway.rpcGateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = (async (method: string, params: unknown) => {
@@ -875,10 +875,10 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         // runner's own answer (that process still has the machine's own route), a model of its own routes reaches it as it is,
         // and a model of the machine's own fixed route is the machine's own — nothing of the pointed route is sent.
         const old = session(engine, 'routes-old', 'm-work', { modelCatalogLaunch: true })
-        gateway.rpcGateway.listDshModelsForSession = (async () => ({ success: true, availableModels: [{ modelId: dshModelValue('shadow', 'from-the-live-process') }] })) as never
-        expect((await engine.listDshModelsForSession(old.id)).availableModels).toEqual([{ modelId: dshModelValue('shadow', 'from-the-live-process') }])
-        await engine.applySessionConfig(old.id, { model: dshModelValue('shadow', 'sonnet-x') })
-        expect(calls.configured.at(-1)).toEqual({ config: { model: dshModelValue('shadow', 'sonnet-x') }, extra: undefined })
+        gateway.rpcGateway.listDshModelsForSession = (async () => ({ success: true, availableModels: [{ modelId: dshModelValue('gwB', 'from-the-live-process') }] })) as never
+        expect((await engine.listDshModelsForSession(old.id)).availableModels).toEqual([{ modelId: dshModelValue('gwB', 'from-the-live-process') }])
+        await engine.applySessionConfig(old.id, { model: dshModelValue('gwB', 'sonnet-x') })
+        expect(calls.configured.at(-1)).toEqual({ config: { model: dshModelValue('gwB', 'sonnet-x') }, extra: undefined })
         await engine.applySessionConfig(old.id, { model: dshModelValue('deepseek-official', 'deepseek-v4-flash') })
         expect(calls.configured.at(-1)).toEqual({ config: { model: dshModelValue('deepseek-official', 'deepseek-v4-flash') }, extra: undefined })
         expect(engine.getSession(old.id)?.metadata?.modelSourceId).toBe(catalog.machines['m-work']!.dsh!.ownSourceId)

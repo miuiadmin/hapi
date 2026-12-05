@@ -5,7 +5,7 @@
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
     providers:
-      gateway:
+      gwA:
         displayName: Gateway A, gpt models
         apiKeyEnv: GW_A_DSH_KEY
         api: openai-responses
@@ -59,7 +59,7 @@
               high: high
             id: gpt-6.2-sol
             contextWindow: 920000
-      shadow:
+      gwB:
         displayName: Gateway B
         apiKeyEnv: GW_B_API_KEY
         api: anthropic-messages
@@ -229,7 +229,7 @@
               - text
               - image
             contextWindow: 980000
-      gateway-copy:
+      gwAGemini:
         displayName: Gateway A, gemini protocol
         apiKeyEnv: GW_A_DSH_KEY
         api: google-generative-ai
@@ -485,7 +485,7 @@
             input:
               - text
               - image
-      gateway-copy-2:
+      gwAAnthropic:
         displayName: Gateway A, anthropic protocol
         apiKeyEnv: GW_A_DSH_KEY
         api: anthropic-messages
@@ -525,7 +525,7 @@
               low: low
               medium: medium
               high: high
-      gateway-copy-3:
+      gwASecondKey:
         displayName: Gateway A, second key
         apiKeyEnv: GW_A_DSH_KEY_SECOND
         api: openai-responses

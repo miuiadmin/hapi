@@ -22,7 +22,7 @@ import {
 } from './modelCatalog'
 
 const HOME = 'https://gw.example.com'
-const WORK = 'https://shadow-gw.example.com'
+const WORK = 'https://work-gw.example.com'
 const DS = 'https://api.deepseek.com/anthropic'
 /** Made-up keys, as a runner of the previous build sends them: they must never get past `machineReportOf`. */
 const CLAUDE_KEY = 'claude-key-0001'

@@ -748,8 +748,8 @@ describe('unreachableModelGroups', () => {
             formatUnavailableReason: words,
             models: [
                 { modelId: '["deepseek-official","glm-5.3"]', name: 'GLM 5.3', sourceId: 'src_aaaaaaaa', sourceName: 'Home' },
-                { modelId: '["shadow","s1"]', name: 's1', sourceId: 'src_bbbbbbbb', sourceName: 'Shadow', available: false, unavailableReason: 'network' },
-                { modelId: '["shadow","s2"]', name: 's2', sourceId: 'src_bbbbbbbb', sourceName: 'Shadow', available: false, unavailableReason: 'network' },
+                { modelId: '["gwB","s1"]', name: 's1', sourceId: 'src_bbbbbbbb', sourceName: 'Gateway B', available: false, unavailableReason: 'network' },
+                { modelId: '["gwB","s2"]', name: 's2', sourceId: 'src_bbbbbbbb', sourceName: 'Gateway B', available: false, unavailableReason: 'network' },
                 // A route of the machine's own that is no gateway of the list: it belongs to a group all the same.
                 { modelId: '["local-proxy","k1"]', name: 'k1', sourceName: 'A proxy on this machine' },
                 { modelId: '["hapi-cccccccc","m1"]', name: 'm1', sourceId: 'src_cccccccc', sourceName: 'Vendor', available: true },
@@ -758,9 +758,9 @@ describe('unreachableModelGroups', () => {
             showMoreLabel: 'Show more models…',
         })!
         expect(options.map((option) => [option.group ?? null, option.disabled === true])).toEqual([
-            [null, false], ['Home', false], ['Shadow', true], ['Shadow', true], ['A proxy on this machine', false], ['Vendor', false], ['Vendor', true], [null, false],
+            [null, false], ['Home', false], ['Gateway B', true], ['Gateway B', true], ['A proxy on this machine', false], ['Vendor', false], ['Vendor', true], [null, false],
         ])
-        expect([...unreachableModelGroups(options)]).toEqual([['Shadow', { count: 2, reason: "This machine can't connect" }]])
+        expect([...unreachableModelGroups(options)]).toEqual([['Gateway B', { count: 2, reason: "This machine can't connect" }]])
         expect(unreachableModelGroups([]).size).toBe(0)
     })
 

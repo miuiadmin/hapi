@@ -12,7 +12,7 @@ describe('extractDshPiAiConfig', () => {
         const result = extractDshPiAiConfig(`# == @deepseek-ai/dsh-base\n- id: llm-deepseek\n  name: '@deepseek-ai/dsh-llm-deepseek-api-key'\n${ROW}# == @deepseek-ai/dsh-skill\n- id: skill-filesystem\n  config:\n    customSkillDirs:\n      - !!js process.getBuiltinModule('node:path').join(process.g, 'skills')\n`)
         expect(result).toEqual({ present: true, repeatable: true, config: CONFIG, providers: CONFIG.providers })
         expect(Object.keys(result.present && result.repeatable ? result.providers : {})).toEqual([
-            'gateway', 'shadow', 'gateway-copy', 'vendor-c', 'local-proxy', 'gateway-copy-2', 'gateway-copy-3',
+            'gwA', 'gwB', 'gwAGemini', 'vendor-c', 'local-proxy', 'gwAAnthropic', 'gwASecondKey',
         ])
     })
 

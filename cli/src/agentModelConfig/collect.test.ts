@@ -442,7 +442,7 @@ describe('collectModelSetup', () => {
             { agents: ['dsh'] }
         )
         const keyOf = (routeId: string) => routed.dsh?.routes.find((route) => route.routeId === routeId)?.key
-        expect([keyOf('gateway'), keyOf('shadow'), keyOf('gateway-copy-2'), routed.dsh?.key]).toEqual(['key-a-stored', 'key-b-from-env', 'key-a-stored', 'sk-stored-in-the-file'])
+        expect([keyOf('gwA'), keyOf('gwB'), keyOf('gwAAnthropic'), routed.dsh?.key]).toEqual(['key-a-stored', 'key-b-from-env', 'key-a-stored', 'sk-stored-in-the-file'])
 
         // A credentials file this runner may not read: dsh still takes its values, so the environment's is not
         // reported as the one in use — for the fixed route the machine is then left to itself.
@@ -569,13 +569,13 @@ describe('collectModelSetup', () => {
         expect(own.note).toBeUndefined()
         expect(PIAI_ROUTE_IDS).toHaveLength(7)
         expect(own.routes.map((route) => [route.routeId, route.apiKeyEnv, route.key, route.machineLocal])).toEqual([
-            ['gateway', 'GW_A_DSH_KEY', 'key-a-from-env', false],
-            ['shadow', 'GW_B_API_KEY', 'key-b-from-the-file', false],
-            ['gateway-copy', 'GW_A_DSH_KEY', 'key-a-from-env', false],
+            ['gwA', 'GW_A_DSH_KEY', 'key-a-from-env', false],
+            ['gwB', 'GW_B_API_KEY', 'key-b-from-the-file', false],
+            ['gwAGemini', 'GW_A_DSH_KEY', 'key-a-from-env', false],
             ['vendor-c', 'VENDOR_C_DSH_KEY', null, false],
             ['local-proxy', 'LOCAL_PROXY_API_KEY', 'key-local-from-the-file', true],
-            ['gateway-copy-2', 'GW_A_DSH_KEY', 'key-a-from-env', false],
-            ['gateway-copy-3', 'GW_A_DSH_KEY_SECOND', 'key-a-second-from-env', false],
+            ['gwAAnthropic', 'GW_A_DSH_KEY', 'key-a-from-env', false],
+            ['gwASecondKey', 'GW_A_DSH_KEY_SECOND', 'key-a-second-from-env', false],
         ])
         // The fixed route is read as before. What it is goes with it too, without anything secret: the hub builds the
         // route it points at the session's proxy from this, and it is the way back. No key, and not the name of its variable.
@@ -600,13 +600,13 @@ describe('collectModelSetup', () => {
         const result = await collectV2({ agents: ['dsh'] }, deps)
         expect(result.dsh).toMatchObject({ status: 'routes', baseUrl: DSH_DEFAULT_BASE_URL, hasKey: true, defaultModelId: 'glm-5.3' })
         expect(result.dsh?.routes).toEqual([
-            { routeId: 'gateway', displayName: 'Gateway A, gpt models', api: 'openai-responses', baseUrl: 'https://gw-a.example.com/v1', models: PIAI_PROVIDERS.gateway!.models, machineLocal: false, hasKey: true },
-            { routeId: 'shadow', displayName: 'Gateway B', api: 'anthropic-messages', baseUrl: 'https://gw-b.example.com', models: PIAI_PROVIDERS.shadow!.models, machineLocal: false, hasKey: true },
-            { routeId: 'gateway-copy', displayName: 'Gateway A, gemini protocol', api: 'google-generative-ai', baseUrl: 'https://gw-a.example.com/v1beta', provider: { reasoning: 'high' }, models: PIAI_PROVIDERS['gateway-copy']!.models, machineLocal: false, hasKey: true },
+            { routeId: 'gwA', displayName: 'Gateway A, gpt models', api: 'openai-responses', baseUrl: 'https://gw-a.example.com/v1', models: PIAI_PROVIDERS.gwA!.models, machineLocal: false, hasKey: true },
+            { routeId: 'gwB', displayName: 'Gateway B', api: 'anthropic-messages', baseUrl: 'https://gw-b.example.com', models: PIAI_PROVIDERS.gwB!.models, machineLocal: false, hasKey: true },
+            { routeId: 'gwAGemini', displayName: 'Gateway A, gemini protocol', api: 'google-generative-ai', baseUrl: 'https://gw-a.example.com/v1beta', provider: { reasoning: 'high' }, models: PIAI_PROVIDERS['gwAGemini']!.models, machineLocal: false, hasKey: true },
             { routeId: 'vendor-c', displayName: 'Vendor C', api: 'openai-completions', baseUrl: 'https://api.vendor-c.example.net/v1', models: PIAI_PROVIDERS['vendor-c']!.models, machineLocal: false, hasKey: false },
             { routeId: 'local-proxy', displayName: 'A proxy on this machine', api: 'anthropic-messages', baseUrl: 'http://127.0.0.1:18789', models: PIAI_PROVIDERS['local-proxy']!.models, machineLocal: true, hasKey: true },
-            { routeId: 'gateway-copy-2', displayName: 'Gateway A, anthropic protocol', api: 'anthropic-messages', baseUrl: 'https://gw-a.example.com/v1', models: PIAI_PROVIDERS['gateway-copy-2']!.models, machineLocal: false, hasKey: true },
-            { routeId: 'gateway-copy-3', displayName: 'Gateway A, second key', api: 'openai-responses', baseUrl: 'https://gw-a.example.com/v1', models: PIAI_PROVIDERS['gateway-copy-3']!.models, machineLocal: false, hasKey: true },
+            { routeId: 'gwAAnthropic', displayName: 'Gateway A, anthropic protocol', api: 'anthropic-messages', baseUrl: 'https://gw-a.example.com/v1', models: PIAI_PROVIDERS['gwAAnthropic']!.models, machineLocal: false, hasKey: true },
+            { routeId: 'gwASecondKey', displayName: 'Gateway A, second key', api: 'openai-responses', baseUrl: 'https://gw-a.example.com/v1', models: PIAI_PROVIDERS['gwASecondKey']!.models, machineLocal: false, hasKey: true },
         ])
         const text = JSON.stringify(result)
         for (const key of FAKE_KEYS) expect(text, key).not.toContain(key)
@@ -636,8 +636,8 @@ describe('collectModelSetup', () => {
 
         const result = await collectV2({ agents: ['dsh'] }, deps)
         expect(result.dsh?.status).toBe('routes')
-        expect(result.dsh?.routes?.find((route) => route.routeId === 'shadow')).toMatchObject({ hasKey: false })
-        expect(result.dsh?.routes?.find((route) => route.routeId === 'gateway')).toMatchObject({ hasKey: false })
+        expect(result.dsh?.routes?.find((route) => route.routeId === 'gwB')).toMatchObject({ hasKey: false })
+        expect(result.dsh?.routes?.find((route) => route.routeId === 'gwA')).toMatchObject({ hasKey: false })
         expect(result.dsh).toMatchObject({ baseUrl: DSH_DEFAULT_BASE_URL, hasKey: false })
         expect(JSON.stringify(result)).not.toContain('key-b-from-the-file')
 
@@ -647,7 +647,7 @@ describe('collectModelSetup', () => {
         // Without that file, the environment's keys are dsh's.
         rmSync(file)
         const plain = await readMachineSetup(deps, { agents: ['dsh'] })
-        expect(plain.dsh?.routes.find((route) => route.routeId === 'gateway')?.key).toBe('key-a-from-env')
+        expect(plain.dsh?.routes.find((route) => route.routeId === 'gwA')?.key).toBe('key-a-from-env')
     })
 
     it('leaves DSH alone when the machine\'s routes cannot be repeated, and says why without the secret', async () => {
@@ -760,7 +760,7 @@ describe('collectModelSetup', () => {
         const dshHome = join(dir, 'dsh')
         mkdirSync(dshHome, { recursive: true })
         writeFileSync(join(dshHome, '.credentials.yaml'), 'refs:\n  GW_B_API_KEY: key-b-from-the-file\n', { mode: 0o600 })
-        const piAiRow = '- id: llm-pi-ai\n  config:\n    providers:\n      shadow:\n        displayName: Shadow\n        apiKeyEnv: GW_B_API_KEY\n        api: anthropic-messages\n        baseURL: https://shadow.example.com\n        reasoning: low\n        models:\n          - id: sonnet-x\n            name: Sonnet X\n      no-key:\n        displayName: No key here\n        apiKeyEnv: MISSING_KEY\n        api: openai-completions\n        baseURL: https://nokey.example.com/v1\n        models:\n          - id: m2\n'
+        const piAiRow = '- id: llm-pi-ai\n  config:\n    providers:\n      gwB:\n        displayName: Gateway B\n        apiKeyEnv: GW_B_API_KEY\n        api: anthropic-messages\n        baseURL: https://gw-b.example.com\n        reasoning: low\n        models:\n          - id: sonnet-x\n            name: Sonnet X\n      no-key:\n        displayName: No key here\n        apiKeyEnv: MISSING_KEY\n        api: openai-completions\n        baseURL: https://nokey.example.com/v1\n        models:\n          - id: m2\n'
         const setup = await readMachineSetup({
             claudeSettingsPath: join(dir, 'claude-settings.json'),
             dshHome,
@@ -773,7 +773,7 @@ describe('collectModelSetup', () => {
         expect(current.claude).toEqual({ status: 'managed', baseUrl: 'https://gw.example.com', authEnvName: 'ANTHROPIC_API_KEY', hasKey: true, seats: {} })
         expect(current.dsh).toMatchObject({ status: 'routes', hasKey: true })
         expect(current.dsh?.routes).toEqual([
-            { routeId: 'shadow', displayName: 'Shadow', api: 'anthropic-messages', baseUrl: 'https://shadow.example.com', provider: { reasoning: 'low' }, models: [{ id: 'sonnet-x', name: 'Sonnet X' }], machineLocal: false, hasKey: true },
+            { routeId: 'gwB', displayName: 'Gateway B', api: 'anthropic-messages', baseUrl: 'https://gw-b.example.com', provider: { reasoning: 'low' }, models: [{ id: 'sonnet-x', name: 'Sonnet X' }], machineLocal: false, hasKey: true },
             { routeId: 'no-key', displayName: 'No key here', api: 'openai-completions', baseUrl: 'https://nokey.example.com/v1', models: [{ id: 'm2' }], machineLocal: false, hasKey: false },
         ])
 
