@@ -1166,8 +1166,11 @@ export function HappyComposer(props: {
     }, [modelOptions])
     const modelListIsLong = modelList.gateways > 2 || modelList.rows > 12
     const foldGatewaysByDefault = modelList.rows > 12
-    // The gateway the session's model is on is the one that starts open when the others start folded.
-    const currentModelGateway = modelOptions.find((option) => option.isCurrent && !option.isMoreRow)?.group
+    // The gateway the session's model is on is the one that starts open when the others start folded. It is found
+    // by the row whose value the session names: two gateways can offer a model of the same name, and the hub
+    // marks every such row; the row the hub marks is the fallback when the session names none of the values.
+    const namedModelOption = modelOptions.find((option) => !option.isMoreRow && option.value !== null && option.value === model)
+    const currentModelGateway = (namedModelOption ?? modelOptions.find((option) => option.isCurrent && !option.isMoreRow))?.group
     // A heading opens its gateway's rows when they are folded, and folds them when they are open.
     const toggleGateway = (gateway: string, foldedNow: boolean): void => {
         if (foldedNow) {
