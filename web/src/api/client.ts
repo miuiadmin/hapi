@@ -340,6 +340,22 @@ export class ApiTimeoutError extends Error {
 export const WRITE_REQUEST_TIMEOUT_MS = 30_000
 
 /**
+ * How long the page waits for the hub's answer to a model picked for a session
+ * (`setModel`). Longer than an ordinary write, by the hub's own longest ordinary
+ * path for it: first up to 4 s for the session's process to say what it can do
+ * with the hub's model catalog (`SyncEngine.CAPABILITY_WAIT_MS`, in
+ * `hub/src/sync/syncEngine.ts`; only a process that has not said yet is waited
+ * for), then the SetSessionConfig RPC the hub waits 30 s for
+ * (`DEFAULT_RPC_TIMEOUT_MS`, in `shared/src/rpcMethods.ts`). A Claude session that
+ * has to be restarted on the plan answers once it is back, so a slow machine takes
+ * the hub past 30 s. A page that gave up at the ordinary 30 s said "no answer" of a
+ * switch that landed a second later. The two numbers are mirrored here: change
+ * them together. (`setModelReasoningEffort` and `setEffort` are not picks and keep
+ * the ordinary timeout.)
+ */
+export const MODEL_SWITCH_TIMEOUT_MS = 40_000
+
+/**
  * Default timeout for read requests (GET / HEAD). Prevents half-open or stalled connections
  * from hanging indefinitely; callers streaming or downloading large exports may pass `timeoutMs: null`.
  */
@@ -2188,12 +2204,16 @@ export class ApiClient {
         model: { provider: string; modelId: string } | string | null,
         options?: { effort: string | null }
     ): Promise<void> {
+        // Past the hub's longest ordinary path for a pick, which is past the ordinary write timeout (`MODEL_SWITCH_TIMEOUT_MS`).
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model`, {
             method: 'POST',
-            body: JSON.stringify(options ? { model, effort: options.effort } : { model })
+            body: JSON.stringify(options ? { model, effort: options.effort } : { model }),
+            timeoutMs: MODEL_SWITCH_TIMEOUT_MS
         })
     }
 
+    // Not a model pick: the hub sends this config to the session's process at once, waits for it as long as the page does
+    // (`DEFAULT_RPC_TIMEOUT_MS` = `WRITE_REQUEST_TIMEOUT_MS`), and nothing is restarted for it.
     async setModelReasoningEffort(sessionId: string, modelReasoningEffort: string | null): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model-reasoning-effort`, {
             method: 'POST',
@@ -2201,6 +2221,7 @@ export class ApiClient {
         })
     }
 
+    // Not a model pick either; see `setModelReasoningEffort`.
     async setEffort(sessionId: string, effort: string | null): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/effort`, {
             method: 'POST',
