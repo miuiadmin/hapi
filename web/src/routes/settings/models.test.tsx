@@ -146,6 +146,32 @@ const HOME_CALLS: ModelCallAuditResponse = {
 
 const WORK_CALLS: ModelCallAuditResponse = { retainedDays: 7, calls: [] }
 
+/** The hub's record since it kept codes and the gateway's status, newest first. */
+const CODED_CALLS: ModelCallAuditResponse = {
+    retainedDays: 7,
+    calls: [
+        // The gateway refused the key.
+        { at: Date.UTC(2026, 11, 5, 6, 40, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'error', reason: 'the gateway answered 401', reasonCode: 'gateway-401', status: 401, bytesIn: 2_048, bytesOut: 0, ms: 900 },
+        // Refused: the machine holding the key is away; the hub says which machine that is.
+        { at: Date.UTC(2026, 11, 5, 6, 39, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'refused', reason: "the machine holding this gateway's key is not online", reasonCode: 'holder-offline', status: null, bytesIn: 0, bytesOut: 0, ms: 0 },
+        // Refused: the machine is online, but its relay line to the hub is not.
+        { at: Date.UTC(2026, 11, 5, 6, 38, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'refused', reason: "the machine holding this gateway's key is not connected to the hub for relaying", reasonCode: 'holder-relay-disconnected', status: null, bytesIn: 0, bytesOut: 0, ms: 0 },
+        // Refused for a machine the hub's list no longer names: said by its id.
+        { at: Date.UTC(2026, 11, 5, 6, 37, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'mac-gone-01', gateway: 'src_work001', model: 'qwen4-max', end: 'refused', reason: "the machine holding this gateway's key is not online", reasonCode: 'holder-offline', status: null, bytesIn: 0, bytesOut: 0, ms: 0 },
+        // A redirect is not an error.
+        { at: Date.UTC(2026, 11, 5, 6, 36, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'ok', reason: null, reasonCode: null, status: 302, bytesIn: 2_048, bytesOut: 512, ms: 300 },
+        // Kept before the hub had codes: the hub's sentence as it is.
+        { at: Date.UTC(2026, 11, 5, 6, 35, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'error', reason: 'the company machine went away', bytesIn: 2_048, bytesOut: 0, ms: 1_200 },
+        // A code the page has no words for yet: the hub's sentence as it is.
+        { at: Date.UTC(2026, 11, 5, 6, 34, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'error', reason: 'a failure the hub words in a new way', reasonCode: 'worded-newly', status: null, bytesIn: 2_048, bytesOut: 0, ms: 700 },
+        // Said to be done, but the gateway's status is an error: not drawn as done.
+        { at: Date.UTC(2026, 11, 5, 6, 33, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'ok', reason: null, reasonCode: null, status: 503, bytesIn: 2_048, bytesOut: 0, ms: 400 },
+        // The session gave it up.
+        { at: Date.UTC(2026, 11, 5, 6, 32, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'cancelled', reason: 'cancelled', reasonCode: 'cancelled', status: null, bytesIn: 2_048, bytesOut: 0, ms: 100 },
+    ],
+}
+const chipOf = (row: HTMLElement, label: string) => within(row).getByText(label)
+
 function status(overrides: Partial<ModelCatalogStatusResponse> = {}): ModelCatalogStatusResponse {
     return {
         disabled: false,
@@ -498,6 +524,43 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(rows[2]).not.toHaveTextContent('ms')
         // Nothing else of the call is shown: not the session, not which machine made it.
         expect(callsBlock('home-mac')).not.toHaveTextContent('session-1')
+    })
+
+    it('says why a call failed or was refused in the page\'s words, by the hub\'s reason code, and the gateway\'s status when it gave one', async () => {
+        getModelCatalogCalls.mockImplementation(async (machineId: string) => (machineId === 'home-mac' ? CODED_CALLS : WORK_CALLS))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const rows = within(callsBlock('home-mac')).getAllByTestId('model-call-row')
+        // The gateway refused the key: said by its status, once.
+        expect(rows[0]).toHaveTextContent('the gateway answered 401')
+        expect(rows[0]!.textContent?.split('the gateway answered 401')).toHaveLength(2)
+        // Refused because the machine holding the key is away: why, and which machine (by name when the hub's list has it, by id otherwise).
+        expect(rows[1]).toHaveTextContent("the machine holding the gateway's key is not online")
+        expect(rows[1]).toHaveTextContent('the machine that holds the key: Company Mac')
+        expect(rows[1]).not.toHaveTextContent('work-mac')
+        expect(rows[2]).toHaveTextContent("the machine holding the key is online, but its relay line to the hub is not")
+        expect(rows[3]).toHaveTextContent('the machine that holds the key: mac-gone-01')
+        // A redirect is not an error.
+        expect(chipOf(rows[4]!, 'Done')).toHaveClass('border-emerald-500/30')
+        expect(rows[4]).toHaveTextContent('the gateway answered 302')
+        // A row from before the hub had codes, and a code the page has no words for: the hub's sentence as it is.
+        expect(rows[5]).toHaveTextContent('the company machine went away')
+        expect(rows[6]).toHaveTextContent('a failure the hub words in a new way')
+        expect(rows[6]).not.toHaveTextContent('worded-newly')
+        expect(rows[8]).toHaveTextContent('the session gave the call up')
+    })
+
+    it('never draws a call the gateway answered with an error as done', async () => {
+        getModelCatalogCalls.mockImplementation(async (machineId: string) => (machineId === 'home-mac' ? CODED_CALLS : WORK_CALLS))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const rows = within(callsBlock('home-mac')).getAllByTestId('model-call-row')
+        expect(chipOf(rows[0]!, 'Failed')).toHaveClass('border-red-500/30')
+        // Said to be done, but the gateway's status is an error.
+        expect(chipOf(rows[7]!, 'Failed')).toHaveClass('border-red-500/30')
+        expect(within(rows[7]!).queryByText('Done')).toBeNull()
     })
 
     it('says so when a machine has made no calls yet', async () => {

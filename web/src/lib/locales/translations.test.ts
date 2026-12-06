@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { MODEL_CALL_REASON_CODES } from '@hapi/protocol/modelCatalog'
 import { en, ja, ru, zhCN } from '@/lib/locales'
 import { formatTaskInterval, formatTaskIntervalCount, intervalToMs } from '@/lib/sessionTasks'
 
@@ -545,6 +546,21 @@ describe('model settings copy', () => {
             expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
             // Not the generic "this machine can't use it", which is about the machine.
             expect(dict[key], `${locale} has its own sentence`).not.toBe(dict['modelCatalog.reason.unavailable'])
+        }
+    })
+
+    it('has a sentence of its own for every reason the hub keeps a call row for, in every locale', () => {
+        // The three the hub only counts never have a row; `gateway-<status>` is said by the status itself.
+        const countedOnly = ['no-token', 'rate-limited-session', 'rate-limited-address']
+        const codes = MODEL_CALL_REASON_CODES.filter((code) => !countedOnly.includes(code))
+        expect(codes.length).toBeGreaterThanOrEqual(19)
+        for (const code of codes) {
+            const key = `modelCatalog.calls.reason.${code}`
+            expect(english[key], `en should define ${key}`).toBeTruthy()
+            for (const [locale, dict] of dictionaries) {
+                expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+            }
         }
     })
 
