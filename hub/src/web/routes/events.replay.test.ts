@@ -223,4 +223,71 @@ describe('GET /api/events replay', () => {
         expect((frames[1]?.data.message as { id?: string }).id).toBe('m-sched')
         expect(frames[2]?.data.type).toBe('session-updated')
     })
+
+    it('delivers stream-baseline and stream-delta only when streamDelta=1 is requested on /api/events', async () => {
+        const manager = new SSEManager(0, new VisibilityTracker())
+        manager.setActiveStreamBaselineProvider((ns, _sid, all) => {
+            if (ns !== 'ns-test' || !all) return []
+            return [{
+                type: 'stream-baseline',
+                namespace: 'ns-test',
+                sessionId: 's1',
+                streamId: 'st-live',
+                kind: 'text',
+                seq: 1,
+                offset: 5,
+                text: 'Hello'
+            }]
+        })
+        const app = buildApp(manager)
+
+        const deltaRes = await openStream(app, '&streamDelta=1&visibility=visible')
+        await new Promise((r) => setTimeout(r, 20))
+        manager.broadcast({
+            type: 'stream-delta',
+            namespace: 'ns-test',
+            sessionId: 's1',
+            streamId: 'st-live',
+            kind: 'text',
+            seq: 2,
+            offset: 5,
+            delta: ' world'
+        })
+
+        const deltaFrames = await collectFrames(deltaRes, 3)
+        expect(deltaFrames[0]?.data.type).toBe('connection-changed')
+        expect(deltaFrames[1]?.data).toMatchObject({
+            type: 'stream-baseline',
+            sessionId: 's1',
+            streamId: 'st-live',
+            offset: 5,
+            text: 'Hello'
+        })
+        expect(deltaFrames[2]?.data).toMatchObject({
+            type: 'stream-delta',
+            sessionId: 's1',
+            streamId: 'st-live',
+            offset: 5,
+            delta: ' world'
+        })
+
+        // Legacy client (no streamDelta=1) gets neither baseline nor stream-delta.
+        const legacyRes = await openStream(app, '&visibility=visible')
+        await new Promise((r) => setTimeout(r, 20))
+        manager.broadcast({
+            type: 'stream-delta',
+            namespace: 'ns-test',
+            sessionId: 's1',
+            streamId: 'st-live',
+            kind: 'text',
+            seq: 3,
+            offset: 11,
+            delta: '!'
+        })
+        manager.broadcast({ type: 'session-updated', sessionId: 's1', namespace: 'ns-test' })
+
+        const legacyFrames = await collectFrames(legacyRes, 2)
+        expect(legacyFrames[0]?.data.type).toBe('connection-changed')
+        expect(legacyFrames[1]?.data.type).toBe('session-updated')
+    })
 })

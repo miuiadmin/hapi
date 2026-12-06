@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { AgentFlavor, CodexCollaborationMode, CopilotAgentMode, PermissionMode } from '@hapi/protocol/types'
-import { PrepareBotHomeResponseSchema, type PrepareBotHomeRequest, type PrepareBotHomeResponse } from '@hapi/protocol'
+import { PrepareBotHomeResponseSchema, type BlobPushRequestPayload, type PrepareBotHomeRequest, type PrepareBotHomeResponse } from '@hapi/protocol'
 import {
     CONTROL_RPC_TIMEOUT_MS,
     DEFAULT_RPC_TIMEOUT_MS,
@@ -806,6 +806,32 @@ export class RpcGateway {
             LARGE_TRANSFER_RPC_TIMEOUT_MS,
             options?.signal
         ) as RpcGeneratedImageResponse
+    }
+
+    /** True when the session's live CLI socket advertised `blob-push-request` support. */
+    supportsBlobPush(sessionId: string): boolean {
+        const socketId = this.rpcRegistry.getSocketIdForMethod(`${sessionId}:${RPC_METHODS.BlobPushRequest}`)
+        if (!socketId) {
+            return false
+        }
+        return Boolean(this.io.of('/cli').sockets.get(socketId))
+    }
+
+    /**
+     * Dispatch a lightweight `blob-push-request` control directive over `/cli`
+     * so the CLI streams raw binary directly to `/cli/blob-transfer/:ticket`.
+     */
+    requestBlobPush(sessionId: string, payload: BlobPushRequestPayload): boolean {
+        const socketId = this.rpcRegistry.getSocketIdForMethod(`${sessionId}:${RPC_METHODS.BlobPushRequest}`)
+        if (!socketId) {
+            return false
+        }
+        const socket = this.io.of('/cli').sockets.get(socketId)
+        if (!socket) {
+            return false
+        }
+        socket.emit('blob-push-request', payload)
+        return true
     }
 
     async listDirectory(sessionId: string, path: string): Promise<RpcListDirectoryResponse> {

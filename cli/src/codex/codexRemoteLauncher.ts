@@ -2,6 +2,29 @@ import { CodexRoundDuration } from './utils/roundDuration';
 import React from 'react';
 import { randomUUID } from 'node:crypto';
 
+/** Default silent watchdog threshold for in-flight Codex turns (10 minutes). */
+export const DEFAULT_CODEX_SILENT_WATCHDOG_MS = 10 * 60_000;
+/** Timeout for each Codex app-server liveness heartbeat probe. */
+export const DEFAULT_CODEX_SILENT_WATCHDOG_PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * Resolves the silent liveness watchdog threshold for Codex turns (`R3-15`).
+ * Reads `HAPI_CODEX_SILENT_WATCHDOG_MS`: `0` / `off` / `false` disables it;
+ * any positive integer overrides the 10-minute default.
+ */
+export function resolveCodexSilentWatchdogMs(env: NodeJS.ProcessEnv = process.env): number {
+    const raw = env.HAPI_CODEX_SILENT_WATCHDOG_MS?.trim();
+    if (!raw) {
+        return DEFAULT_CODEX_SILENT_WATCHDOG_MS;
+    }
+    const lower = raw.toLowerCase();
+    if (lower === '0' || lower === 'off' || lower === 'false') {
+        return 0;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CODEX_SILENT_WATCHDOG_MS;
+}
+
 import { CodexAppServerClient, isIndeterminateError } from './codexAppServerClient';
 import { CodexPermissionHandler } from './utils/permissionHandler';
 import { ReasoningProcessor } from './utils/reasoningProcessor';
@@ -705,8 +728,39 @@ class CodexRemoteLauncher extends RemoteLauncherBase {
         let scheduleReadyAfterTurn: (() => void) | null = null;
         let clearReadyAfterTurnTimer: (() => void) | null = null;
         let turnInFlight = false;
+        let lastTurnActivityAt = Date.now();
+        let silentWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+        const silentWatchdogMs = resolveCodexSilentWatchdogMs();
+        const clearSilentWatchdog = () => {
+            if (silentWatchdogTimer) {
+                clearTimeout(silentWatchdogTimer);
+                silentWatchdogTimer = null;
+            }
+        };
+        const touchTurnActivity = () => {
+            lastTurnActivityAt = Date.now();
+        };
+        let onSilentWatchdogTick: (() => void) | null = null;
+        const scheduleSilentWatchdog = () => {
+            clearSilentWatchdog();
+            if (!turnInFlight || !Number.isFinite(silentWatchdogMs) || silentWatchdogMs <= 0) {
+                return;
+            }
+            const delay = Math.max(1, silentWatchdogMs - (Date.now() - lastTurnActivityAt));
+            silentWatchdogTimer = setTimeout(() => {
+                silentWatchdogTimer = null;
+                onSilentWatchdogTick?.();
+            }, delay);
+            silentWatchdogTimer.unref?.();
+        };
         const setTurnInFlight = (value: boolean) => {
             turnInFlight = value;
+            if (value) {
+                touchTurnActivity();
+                scheduleSilentWatchdog();
+            } else {
+                clearSilentWatchdog();
+            }
             session.client.updateAgentState((state) => ({ ...state, steeringActive: value }));
         };
         setTurnInFlight(false);
@@ -1969,6 +2023,61 @@ class CodexRemoteLauncher extends RemoteLauncherBase {
         let steerReconcileTimer: ReturnType<typeof setTimeout> | null = null;
         let steerReconcileInProgress = false;
         let shuttingDown = false;
+        let silentWatchdogProbeInFlight = false;
+
+        onSilentWatchdogTick = () => {
+            if (shuttingDown || !turnInFlight || silentWatchdogProbeInFlight) {
+                return;
+            }
+            if (Date.now() - lastTurnActivityAt < silentWatchdogMs) {
+                scheduleSilentWatchdog();
+                return;
+            }
+            // Waiting on the user for permission/approval/safety-buffering is not a hang.
+            const pendingRequests = typeof session.client.getAgentStateSnapshot === 'function'
+                ? session.client.getAgentStateSnapshot()?.requests
+                : null;
+            if (activeSafetyBufferingRequest !== null || (pendingRequests && Object.keys(pendingRequests).length > 0)) {
+                touchTurnActivity();
+                scheduleSilentWatchdog();
+                return;
+            }
+
+            silentWatchdogProbeInFlight = true;
+            void (async () => {
+                try {
+                    const probe = typeof appServerClient.probeLiveness === 'function'
+                        ? await appServerClient.probeLiveness({ timeoutMs: DEFAULT_CODEX_SILENT_WATCHDOG_PROBE_TIMEOUT_MS })
+                        : { alive: appServerClient.isConnected(), reason: 'Codex app-server is not connected' };
+                    if (shuttingDown || !turnInFlight) {
+                        return;
+                    }
+                    if (probe.alive) {
+                        // Healthy silent thinking — reset silence clock and keep waiting.
+                        touchTurnActivity();
+                        logger.debug(`[Codex] Silent watchdog probe succeeded after ${silentWatchdogMs}ms; keeping turn alive`);
+                        scheduleSilentWatchdog();
+                        return;
+                    }
+                    const reason = probe.reason ?? 'Codex app-server unresponsive';
+                    logger.warn(`[Codex] Silent watchdog triggered after ${silentWatchdogMs}ms: ${reason}`);
+                    session.client.sendAgentMessage({
+                        type: 'error',
+                        message: `Codex silent watchdog triggered after ${silentWatchdogMs}ms: ${reason}`
+                    });
+                    setTurnInFlight(false);
+                    this.conversationHistory.setBusy(false);
+                    if (session.thinking) session.onThinkingChange(false);
+                    recoveryInFlight = false;
+                    activeMessage = null;
+                    this.currentTurnId = null;
+                    void appServerClient.disconnect().catch(() => {});
+                    wakeLoop();
+                } finally {
+                    silentWatchdogProbeInFlight = false;
+                }
+            })();
+        };
 
         const settleReconcileEntry = (localId: string, entry: { taken: QueueReservation<EnhancedMode>; batch: QueuedMessage }): void => {
             // An explicit retry/cancel may have superseded this poll while its
@@ -3552,6 +3661,7 @@ class CodexRemoteLauncher extends RemoteLauncherBase {
         };
 
         appServerClient.setNotificationHandler((method, params) => {
+            touchTurnActivity();
             if (method === 'skills/changed') {
                 void refreshNativeSkills(true).catch((error) => {
                     logger.debug(`[Codex] failed to refresh skills: ${errorMessage(error)}`);
@@ -4398,6 +4508,7 @@ class CodexRemoteLauncher extends RemoteLauncherBase {
         // Stop reconciliation: the launcher is leaving; no pending steer may
         // spawn a fresh app-server after cleanup.
         shuttingDown = true;
+        clearSilentWatchdog();
         if (steerReconcileTimer) {
             clearTimeout(steerReconcileTimer);
             steerReconcileTimer = null;

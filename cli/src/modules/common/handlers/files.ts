@@ -1,13 +1,38 @@
 import { logger } from '@/ui/logger'
-import { readFile, realpath, stat, writeFile } from 'fs/promises'
-import { createHash } from 'crypto'
-import { isAbsolute, relative, resolve, sep } from 'path'
+import { createReadStream } from 'node:fs'
+import { readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { Readable } from 'node:stream'
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
+import type { BlobPushRequestPayload } from '@hapi/protocol'
 import type { FileReadResponse, GeneratedImageResponse } from '@hapi/protocol/apiTypes'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import type { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager'
 import { validatePath } from '../pathSecurity'
 import { getGeneratedImage, readBoundedRegularFile } from '../generatedImages'
 import { getErrorMessage, rpcError } from '../rpcResponses'
+
+/** Hard upper bound for JSON-RPC `readFile` to prevent unbounded disk reads + Base64 OOM. */
+export const DEFAULT_READ_FILE_MAX_BYTES = 16 * 1024 * 1024
+export const DEFAULT_BLOB_PUSH_MAX_BYTES = 64 * 1024 * 1024
+
+export interface RegisterFileHandlersOptions {
+    /** Override hard safety ceiling for `readFile` (defaults to 16 MiB). */
+    readFileMaxBytes?: number
+    /** Hub base URL resolver for raw binary `blob-push-request` streaming. */
+    getHubUrl?: () => string
+    /** Optional extra HTTP headers (e.g., tunnel/proxy headers) for Hub blob PUT requests. */
+    getHubHeaders?: () => Record<string, string>
+    /** Injectable fetch implementation for testing. */
+    fetchImpl?: typeof fetch
+}
+
+export interface BlobPushResult {
+    success: boolean
+    bytes?: number
+    code?: string
+    error?: string
+}
 
 interface ReadFileRequest {
     path: string
@@ -46,7 +71,171 @@ async function resolveReadablePath(path: string, workingDirectory: string): Prom
     return realPath
 }
 
-export function registerFileHandlers(rpcHandlerManager: RpcHandlerManager, workingDirectory: string): void {
+function fileTooLargeResponse(sizeBytes: number, limitBytes: number): ReadFileResponse {
+    return {
+        success: false,
+        code: 'file_too_large',
+        error: `file_too_large: File is too large (${sizeBytes} bytes exceeds ${limitBytes} byte limit)`
+    }
+}
+
+/**
+ * Streams a generated image or session file directly to the Hub's one-time
+ * `/cli/blob-transfer/:ticket` endpoint using raw binary (no Base64 +33% bloat,
+ * never blocking the `/cli` Socket.IO control channel).
+ */
+export async function handleBlobPushRequest(
+    payload: BlobPushRequestPayload,
+    deps: {
+        workingDirectory?: string
+        getHubUrl: () => string
+        getHubHeaders?: () => Record<string, string>
+        fetchImpl?: typeof fetch
+    }
+): Promise<BlobPushResult> {
+    const fetchFn = deps.fetchImpl ?? globalThis.fetch
+    const hubUrl = deps.getHubUrl().replace(/\/+$/, '')
+    const transferUrl = `${hubUrl}/cli/blob-transfer/${payload.ticket}`
+    const extraHeaders = deps.getHubHeaders?.() ?? {}
+    const maxBytes = payload.maxBytes ?? DEFAULT_BLOB_PUSH_MAX_BYTES
+
+    const notifyAbort = async (code: string, status: number, error: string): Promise<void> => {
+        try {
+            await fetchFn(transferUrl, {
+                method: 'DELETE',
+                headers: {
+                    ...extraHeaders,
+                    'content-type': 'application/json'
+                },
+                body: JSON.stringify({ code, status, error })
+            })
+        } catch {
+            // Best effort — ticket TTL will clean up if Hub is unreachable.
+        }
+    }
+
+    if (payload.kind === 'generated-image') {
+        const image = payload.imageId ? getGeneratedImage(payload.imageId) : null
+        if (!image) {
+            await notifyAbort('not_found', 404, 'Generated image not found')
+            return { success: false, code: 'not_found', error: 'Generated image not found' }
+        }
+        if (image.content.byteLength > maxBytes) {
+            const error = `Blob exceeds maximum allowed size (${maxBytes} bytes)`
+            await notifyAbort('blob_too_large', 413, error)
+            return { success: false, code: 'blob_too_large', error }
+        }
+        try {
+            const body = new Uint8Array(
+                image.content.buffer,
+                image.content.byteOffset,
+                image.content.byteLength
+            )
+            const response = await fetchFn(transferUrl, {
+                method: 'PUT',
+                headers: {
+                    ...extraHeaders,
+                    'content-type': image.mimeType || 'application/octet-stream',
+                    'content-length': String(body.byteLength),
+                    'x-blob-filename': encodeURIComponent(image.fileName)
+                },
+                body
+            })
+            if (!response.ok) {
+                const text = await response.text().catch(() => '')
+                return {
+                    success: false,
+                    code: response.status === 413 ? 'blob_too_large' : 'transfer_failed',
+                    error: text || `Blob transfer failed with HTTP ${response.status}`
+                }
+            }
+            return { success: true, bytes: body.byteLength }
+        } catch (error) {
+            const message = getErrorMessage(error, 'Failed to stream generated image')
+            await notifyAbort('transfer_failed', 502, message)
+            return { success: false, code: 'transfer_failed', error: message }
+        }
+    }
+
+    // kind === 'session-file'
+    const workingDirectory = deps.workingDirectory
+    if (!workingDirectory || !payload.path) {
+        await notifyAbort('not_found', 404, 'Session file path unavailable')
+        return { success: false, code: 'not_found', error: 'Session file path unavailable' }
+    }
+
+    const validation = validatePath(payload.path, workingDirectory)
+    if (!validation.valid) {
+        const error = validation.error ?? 'Invalid file path'
+        await notifyAbort('not_found', 404, error)
+        return { success: false, code: 'not_found', error }
+    }
+
+    let resolvedPath: string
+    let fileSize: number
+    try {
+        resolvedPath = await resolveReadablePath(resolve(workingDirectory, payload.path), workingDirectory)
+        const stats = await stat(resolvedPath)
+        if (!stats.isFile()) {
+            await notifyAbort('not_found', 404, 'Path is not a regular file')
+            return { success: false, code: 'not_found', error: 'Path is not a regular file' }
+        }
+        if (stats.size > maxBytes) {
+            const error = `file_too_large: File size (${stats.size} bytes) exceeds limit (${maxBytes} bytes)`
+            await notifyAbort('blob_too_large', 413, error)
+            return { success: false, code: 'blob_too_large', error }
+        }
+        fileSize = stats.size
+    } catch (error) {
+        const message = getErrorMessage(error, 'File not found')
+        await notifyAbort('not_found', 404, message)
+        return { success: false, code: 'not_found', error: message }
+    }
+
+    const readStream = createReadStream(resolvedPath)
+    try {
+        const webStream = Readable.toWeb(readStream) as unknown as RequestInit['body']
+        const init: RequestInit & { duplex?: 'half' } = {
+            method: 'PUT',
+            headers: {
+                ...extraHeaders,
+                'content-type': 'application/octet-stream',
+                'content-length': String(fileSize),
+                'x-blob-filename': encodeURIComponent(basename(resolvedPath))
+            },
+            body: webStream,
+            duplex: 'half'
+        }
+        const response = await fetchFn(transferUrl, init)
+        if (!response.ok) {
+            readStream.destroy()
+            const text = await response.text().catch(() => '')
+            return {
+                success: false,
+                code: response.status === 413 ? 'blob_too_large' : 'transfer_failed',
+                error: text || `Blob transfer failed with HTTP ${response.status}`
+            }
+        }
+        return { success: true, bytes: fileSize }
+    } catch (error) {
+        readStream.destroy()
+        const message = getErrorMessage(error, 'Failed to stream session file')
+        await notifyAbort('transfer_failed', 502, message)
+        return { success: false, code: 'transfer_failed', error: message }
+    }
+}
+
+export function registerFileHandlers(
+    rpcHandlerManager: RpcHandlerManager,
+    workingDirectory: string,
+    options: RegisterFileHandlersOptions = {}
+): void {
+    const hardMaxBytes = typeof options.readFileMaxBytes === 'number'
+        && Number.isFinite(options.readFileMaxBytes)
+        && options.readFileMaxBytes > 0
+        ? Math.floor(options.readFileMaxBytes)
+        : DEFAULT_READ_FILE_MAX_BYTES
+
     rpcHandlerManager.registerHandler<ReadFileRequest, ReadFileResponse>(RPC_METHODS.ReadFile, async (data) => {
         logger.debug('Read file request:', data.path)
 
@@ -57,14 +246,22 @@ export function registerFileHandlers(rpcHandlerManager: RpcHandlerManager, worki
 
         try {
             const resolvedPath = await resolveReadablePath(resolve(workingDirectory, data.path), workingDirectory)
-            const maxBytes = typeof data.maxBytes === 'number' && Number.isFinite(data.maxBytes) && data.maxBytes > 0
-                ? Math.min(Math.floor(data.maxBytes), 10 * 1024 * 1024)
-                : undefined
-            const stats = maxBytes === undefined ? await stat(resolvedPath) : undefined
-            const buffer = maxBytes === undefined
-                ? await readFile(resolvedPath)
-                : await readBoundedRegularFile(resolvedPath, maxBytes)
-            const finalStats = maxBytes === undefined ? stats! : await stat(resolvedPath)
+            const requestedMaxBytes = typeof data.maxBytes === 'number' && Number.isFinite(data.maxBytes) && data.maxBytes > 0
+                ? Math.min(Math.floor(data.maxBytes), hardMaxBytes)
+                : hardMaxBytes
+
+            // R3-13: Always stat before reading so oversized files fail fast with
+            // `file_too_large` instead of loading unbounded bytes + Base64 OOM.
+            const preStats = await stat(resolvedPath)
+            if (!preStats.isFile()) {
+                return rpcError('Path is not a regular file')
+            }
+            if (preStats.size > requestedMaxBytes) {
+                return fileTooLargeResponse(preStats.size, requestedMaxBytes)
+            }
+
+            const buffer = await readBoundedRegularFile(resolvedPath, requestedMaxBytes)
+            const finalStats = await stat(resolvedPath)
             const content = buffer.toString('base64')
             return {
                 success: true,
@@ -74,9 +271,30 @@ export function registerFileHandlers(rpcHandlerManager: RpcHandlerManager, worki
             }
         } catch (error) {
             logger.debug('Failed to read file:', error)
-            return rpcError(getErrorMessage(error, 'Failed to read file'))
+            const message = getErrorMessage(error, 'Failed to read file')
+            if (/too large/i.test(message)) {
+                return {
+                    success: false,
+                    code: 'file_too_large',
+                    error: `file_too_large: ${message}`
+                }
+            }
+            return rpcError(message)
         }
     })
+
+    if (options.getHubUrl) {
+        const getHubUrl = options.getHubUrl
+        rpcHandlerManager.registerHandler<BlobPushRequestPayload, BlobPushResult>(
+            RPC_METHODS.BlobPushRequest,
+            async (data) => await handleBlobPushRequest(data, {
+                workingDirectory,
+                getHubUrl,
+                getHubHeaders: options.getHubHeaders,
+                fetchImpl: options.fetchImpl
+            })
+        )
+    }
 
     rpcHandlerManager.registerHandler<ReadGeneratedImageRequest, ReadGeneratedImageResponse>(RPC_METHODS.ReadGeneratedImage, async (data) => {
         logger.debug('Read generated image request:', data.id)

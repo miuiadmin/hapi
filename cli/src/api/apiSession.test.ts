@@ -3740,4 +3740,125 @@ describe('ApiSessionClient R3-06 reconnect jitter, sequential sync, backfill ret
             vi.useRealTimers()
         }
     })
+
+    it('emits compact message-stream-delta via prefix diffing for live text/reasoning snapshots and falls back to full message on non-prefix rewrite (R3-08)', () => {
+        socketHarness.sockets.length = 0
+        const session = createSession()
+        const client = new ApiSessionClient('token', session, {
+            reconnectJitterMs: () => 0,
+        })
+        const sock = socketHarness.sockets.at(-1)!
+        sock.emitted.length = 0
+
+        // 1. Live text snapshots with strict prefix growth emit compact deltas.
+        client.sendAgentMessage({ type: 'message', id: 'st-text', message: 'Hello', streamSnapshot: true, live: true })
+        client.sendAgentMessage({ type: 'message', id: 'st-text', message: 'Hello world', streamSnapshot: true, live: true })
+        // Duplicate identical snapshot is suppressed.
+        client.sendAgentMessage({ type: 'message', id: 'st-text', message: 'Hello world', streamSnapshot: true, live: true })
+        client.sendAgentMessage({ type: 'message', id: 'st-text', message: 'Hello world!', streamSnapshot: true, live: true })
+
+        expect(sock.emitted).toEqual([
+            {
+                event: 'message-stream-delta',
+                args: [{ sid: session.id, streamId: 'st-text', kind: 'text', seq: 1, offset: 0, delta: 'Hello' }]
+            },
+            {
+                event: 'message-stream-delta',
+                args: [{ sid: session.id, streamId: 'st-text', kind: 'text', seq: 2, offset: 5, delta: ' world' }]
+            },
+            {
+                event: 'message-stream-delta',
+                args: [{ sid: session.id, streamId: 'st-text', kind: 'text', seq: 3, offset: 11, delta: '!' }]
+            }
+        ])
+
+        // 2. Settled message emits message-stream-end then full settled message.
+        sock.emitted.length = 0
+        client.sendAgentMessage({ type: 'message', id: 'st-text', message: 'Hello world!', streamSnapshot: true })
+        expect(sock.emitted.map((e) => e.event)).toEqual(['message-stream-end', 'message'])
+        expect(sock.emitted[0]?.args[0]).toMatchObject({
+            sid: session.id,
+            streamId: 'st-text',
+            kind: 'text',
+            finalText: 'Hello world!'
+        })
+
+        // 3. Live reasoning snapshot: strict prefix -> delta; non-prefix rewrite -> end + full snapshot fallback.
+        sock.emitted.length = 0
+        client.sendAgentMessage({ type: 'reasoning', id: 'st-r', message: 'step 1', live: true })
+        client.sendAgentMessage({ type: 'reasoning', id: 'st-r', message: 'step 1 -> 2', live: true })
+        client.sendAgentMessage({ type: 'reasoning', id: 'st-r', message: 'rewritten completely', live: true })
+
+        expect(sock.emitted.map((e) => e.event)).toEqual([
+            'message-stream-delta',
+            'message-stream-delta',
+            'message-stream-end',
+            'message'
+        ])
+        expect(sock.emitted[1]?.args[0]).toMatchObject({
+            streamId: 'st-r',
+            kind: 'reasoning',
+            offset: 6,
+            delta: ' -> 2'
+        })
+
+        // 4. Direct sendStreamDelta / endStreamDelta helpers work explicitly.
+        sock.emitted.length = 0
+        client.sendStreamDelta('direct-1', 'text', 'abc', 0)
+        client.sendStreamDelta('direct-1', 'text', 'def', 3)
+        client.endStreamDelta('direct-1', 'text', { finalText: 'abcdef' })
+        expect(sock.emitted.map((e) => e.event)).toEqual([
+            'message-stream-delta',
+            'message-stream-delta',
+            'message-stream-end'
+        ])
+
+        client.close()
+    })
+
+    it('advertises blob-push-request capability and streams generated image over HTTP PUT on socket directive', async () => {
+        const { registerGeneratedImage } = await import('@/modules/common/generatedImages')
+        const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+        const registered = registerGeneratedImage({
+            id: 'img-socket-bypass',
+            path: '/tmp/socket-bypass.png',
+            bytes: pngBytes,
+            mimeType: 'image/png'
+        })
+
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+            new Response(JSON.stringify({ ok: true, bytes: pngBytes.byteLength }), { status: 200 })
+        )
+
+        const session = createSession({
+            id: 'session-blob-push',
+            metadata: { path: '/tmp', host: 'localhost', os: 'darwin', flavor: 'claude' } as Session['metadata']
+        })
+        const client = new ApiSessionClient('tok', session)
+        const sock = socketHarness.sockets.at(-1)!
+
+        // Capability advertised automatically via rpc-register on connect.
+        expect(sock.emitted.some(
+            (e) => e.event === 'rpc-register' && (e.args[0] as { method?: string })?.method === 'session-blob-push:blob-push-request'
+        )).toBe(true)
+
+        const ticket = 'b'.repeat(64)
+        sock.trigger('blob-push-request', {
+            sessionId: session.id,
+            ticket,
+            kind: 'generated-image',
+            imageId: registered.id
+        })
+
+        await vi.waitFor(() => {
+            expect(fetchSpy).toHaveBeenCalledTimes(1)
+        })
+        const [url, init] = fetchSpy.mock.calls[0]!
+        expect(String(url)).toContain(`/cli/blob-transfer/${ticket}`)
+        expect(init?.method).toBe('PUT')
+        expect(init?.body).toEqual(new Uint8Array(pngBytes))
+
+        fetchSpy.mockRestore()
+        client.close()
+    })
 })

@@ -1,4 +1,5 @@
-import type { ClientToServerEvents } from '@hapi/protocol'
+import type { ClientToServerEvents, SSEStreamKind } from '@hapi/protocol'
+import { MessageStreamDeltaPayloadSchema, MessageStreamEndPayloadSchema } from '@hapi/protocol'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { CopilotAgentMode } from '@hapi/protocol'
@@ -145,6 +146,71 @@ export type SessionHandlersDeps = {
 
 export function registerSessionHandlers(socket: CliSocketWithData, deps: SessionHandlersDeps): void {
     const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onMessagesConsumed } = deps
+    const socketActiveStreams = new Map<string, { sid: string; streamId: string; kind: SSEStreamKind }>()
+
+    socket.on('message-stream-delta', (data: unknown) => {
+        const parsed = MessageStreamDeltaPayloadSchema.safeParse(data)
+        if (!parsed.success) {
+            return
+        }
+        const { sid, streamId, kind, seq, offset, delta, createdAt } = parsed.data
+        const sessionAccess = resolveSessionAccess(sid)
+        if (!sessionAccess.ok) {
+            emitAccessError('session', sid, sessionAccess.reason)
+            return
+        }
+        socketActiveStreams.set(`${sid}:${streamId}`, { sid, streamId, kind })
+        onAgentProgress?.(sid, Date.now())
+        onWebappEvent?.({
+            type: 'stream-delta',
+            sessionId: sid,
+            streamId,
+            kind,
+            seq,
+            offset,
+            delta,
+            ...(createdAt !== undefined ? { createdAt } : {})
+        })
+    })
+
+    socket.on('message-stream-end', (data: unknown) => {
+        const parsed = MessageStreamEndPayloadSchema.safeParse(data)
+        if (!parsed.success) {
+            return
+        }
+        const { sid, streamId, kind, finalText, localId } = parsed.data
+        const sessionAccess = resolveSessionAccess(sid)
+        if (!sessionAccess.ok) {
+            emitAccessError('session', sid, sessionAccess.reason)
+            return
+        }
+        socketActiveStreams.delete(`${sid}:${streamId}`)
+        onWebappEvent?.({
+            type: 'stream-end',
+            sessionId: sid,
+            streamId,
+            kind,
+            ...(finalText !== undefined ? { finalText } : {}),
+            ...(localId !== undefined ? { localId } : {}),
+            reason: 'completed'
+        })
+    })
+
+    socket.on('disconnect', () => {
+        if (socketActiveStreams.size === 0) {
+            return
+        }
+        for (const active of socketActiveStreams.values()) {
+            onWebappEvent?.({
+                type: 'stream-end',
+                sessionId: active.sid,
+                streamId: active.streamId,
+                kind: active.kind,
+                reason: 'session-ended'
+            })
+        }
+        socketActiveStreams.clear()
+    })
 
     socket.on('native-queue-message', data => {
         const parsed = z.object({ sid: z.string(), localId: z.string().min(1), text: z.string().nullable() }).safeParse(data)
@@ -632,6 +698,11 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // session's next run is handed it (MessageService.replayImmediateQueuedMessages).
         // No kind of row is stamped here: a plain user prompt used to be, which
         // reported messages the agent never received as sent.
+        for (const [key, active] of socketActiveStreams) {
+            if (active.sid === data.sid) {
+                socketActiveStreams.delete(key)
+            }
+        }
         clearAgentTerminalBuffer(data.sid)
         onSessionEnd?.(data)
     })

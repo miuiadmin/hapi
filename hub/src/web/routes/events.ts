@@ -49,6 +49,7 @@ export function createEventsRoutes(
         const query = c.req.query()
         const all = parseBoolean(query.all)
         const summaryOnly = parseBoolean(query.summaryOnly)
+        const streamDelta = parseBoolean(query.streamDelta)
         const sessionId = parseOptionalId(query.sessionId)
         const machineId = parseOptionalId(query.machineId)
         const subscriptionId = randomUUID()
@@ -91,17 +92,22 @@ export function createEventsRoutes(
             // Reconnects supply the last SSE id they saw; when the manager
             // still has everything after it, the missed events are replayed
             // here and the client skips its REST resync (`resume: 'ok'`).
-            const { resume, replay } = manager.subscribe({
+            const { resume, replay, baselines } = manager.subscribe({
                 id: subscriptionId,
                 namespace,
                 all,
                 summaryOnly,
+                streamDelta,
                 sessionId: resolvedSessionId,
                 machineId,
                 visibility,
                 hold,
                 resumeFrom,
-                send: (event, eventId, serializedEvent) => stream.writeSSE({ data: serializedEvent ?? JSON.stringify(event), id: eventId }),
+                send: (event, eventId, serializedEvent) => stream.writeSSE(
+                    eventId !== undefined
+                        ? { data: serializedEvent ?? JSON.stringify(event), id: eventId }
+                        : { data: serializedEvent ?? JSON.stringify(event) }
+                ),
                 close: () => stream.abort(),
                 sendHeartbeat: async () => {
                     await stream.writeSSE({
@@ -117,9 +123,9 @@ export function createEventsRoutes(
             })
 
             try {
-                // Verdict first, replay second, live traffic third: the client
-                // decides whether to resync from the verdict, so it must never
-                // see replayed or live events before it.
+                // Verdict first, replay second, active stream baselines third,
+                // live traffic fourth: a streamDelta=1 client never sees a live
+                // delta ahead of its baseline.
                 await stream.writeSSE({
                     data: JSON.stringify({
                         type: 'connection-changed',
@@ -133,6 +139,9 @@ export function createEventsRoutes(
 
                 for (const item of replay) {
                     await stream.writeSSE({ data: item.serialized, id: item.eventId })
+                }
+                for (const baseline of baselines) {
+                    await stream.writeSSE({ data: baseline.serialized })
                 }
                 await manager.drainPending(subscriptionId)
 

@@ -1,7 +1,7 @@
 import type { AgentFlavor } from '@hapi/protocol';
 import type { AgentBackend, AgentMessage, AgentSessionConfig, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
 import { asString, isObject } from '@hapi/protocol';
-import { AcpStdioTransport, isAcpIndeterminateError, isAcpTimeoutError, type AcpStderrError } from './AcpStdioTransport';
+import { AcpStdioTransport, isAcpIndeterminateError, isAcpTimeoutError, markAcpIndeterminate, type AcpStderrError } from './AcpStdioTransport';
 import { AcpMessageHandler, isUsableRawInput, type AcpTextChunkMode } from './AcpMessageHandler';
 import { ACP_SESSION_UPDATE_TYPES, OPENCODE_CHILD_SESSION_UPDATES, OPENCODE_CHILD_UPDATE_METHOD } from './constants';
 import { thinkingHintFromSessionUpdate } from './shouldBumpThinkingFromSessionUpdate';
@@ -166,6 +166,29 @@ function userMessageChunkText(update: unknown): string | null {
         return mimeType && data ? formatAcpImageEchoToken(mimeType, data) : null;
     }
     return null;
+}
+
+/** Default silent watchdog threshold for in-flight ACP prompts (10 minutes). */
+export const DEFAULT_ACP_SILENT_WATCHDOG_MS = 10 * 60_000;
+/** Timeout for an optional custom heartbeat probe invoked by the silent watchdog. */
+export const DEFAULT_ACP_SILENT_WATCHDOG_PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * Resolves the silent liveness watchdog threshold for ACP prompts (`R3-15`).
+ * Reads `HAPI_ACP_SILENT_WATCHDOG_MS`: `0` / `off` / `false` disables it;
+ * any positive integer overrides the 10-minute default.
+ */
+export function resolveAcpSilentWatchdogMs(env: NodeJS.ProcessEnv = process.env): number {
+    const raw = env.HAPI_ACP_SILENT_WATCHDOG_MS?.trim();
+    if (!raw) {
+        return DEFAULT_ACP_SILENT_WATCHDOG_MS;
+    }
+    const lower = raw.toLowerCase();
+    if (lower === '0' || lower === 'off' || lower === 'false') {
+        return 0;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_ACP_SILENT_WATCHDOG_MS;
 }
 
 export class AcpSdkBackend implements AgentBackend {
@@ -333,6 +356,16 @@ export class AcpSdkBackend implements AgentBackend {
          * session; `null` disables persistence.
          */
         toolCallLifetimeStore?: ToolCallLifetimeStore | null;
+        /**
+         * Silent liveness watchdog threshold in ms while `session/prompt` is in
+         * flight (`0` disables; defaults to `HAPI_ACP_SILENT_WATCHDOG_MS` or 10m).
+         * Only fails the turn if the child process is dead or liveness probe fails.
+         */
+        silentWatchdogMs?: number;
+        /** Timeout for {@link silentWatchdogProbe} when provided. */
+        silentWatchdogProbeTimeoutMs?: number;
+        /** Optional custom heartbeat probe invoked when a prompt is silent past `silentWatchdogMs`. */
+        silentWatchdogProbe?: () => Promise<boolean>;
     }) {
         this.toolCallLifetimeStore = options.toolCallLifetimeStore === undefined
             ? defaultToolCallLifetimeStore()
@@ -1015,13 +1048,16 @@ export class AcpSdkBackend implements AgentBackend {
         let promptUsage: AcpPromptUsage | null = null;
 
         try {
-            // No timeout for prompt requests - they can run for extended periods
-            // during complex tasks, tool-heavy operations, or slow model responses
+            // Prompt requests can legitimately run for extended periods during
+            // complex tasks or long thinking, so transport timeoutMs is Infinity
+            // and the silent liveness watchdog only trips when the child process
+            // is confirmed dead or a liveness probe fails (R3-15).
             this.promptRequestInFlight = true;
             let response: unknown;
+            const activeTransport = this.transport;
             try {
-                if (typeof this.transport.sendRequestWithDispatch === 'function') {
-                    const request = this.transport.sendRequestWithDispatch('session/prompt', {
+                if (typeof activeTransport.sendRequestWithDispatch === 'function') {
+                    const request = activeTransport.sendRequestWithDispatch('session/prompt', {
                         sessionId,
                         prompt: content
                     }, { timeoutMs: Infinity });
@@ -1029,14 +1065,14 @@ export class AcpSdkBackend implements AgentBackend {
                     void request.completed.catch(() => {});
                     await request.dispatched;
                     options?.timing?.onSent?.();
-                    response = await request.completed;
+                    response = await this.racePromptWithSilentWatchdog(request.completed, activeTransport);
                 } else {
-                    const request = this.transport.sendRequest('session/prompt', {
+                    const request = activeTransport.sendRequest('session/prompt', {
                         sessionId,
                         prompt: content
                     }, { timeoutMs: Infinity });
                     options?.timing?.onSent?.();
-                    response = await request;
+                    response = await this.racePromptWithSilentWatchdog(request, activeTransport);
                 }
             } finally {
                 this.promptRequestInFlight = false;
@@ -1125,6 +1161,136 @@ export class AcpSdkBackend implements AgentBackend {
             }
         }
         return true;
+    }
+
+    private async checkPromptLiveness(transport: AcpStdioTransport): Promise<{ alive: boolean; reason?: string }> {
+        if (typeof transport.isAlive === 'function' && !transport.isAlive()) {
+            return { alive: false, reason: 'ACP transport is closed or child process exited' };
+        }
+        if (typeof transport.probeLiveness === 'function') {
+            const transportProbe = await transport.probeLiveness();
+            if (!transportProbe.alive) {
+                return transportProbe;
+            }
+        }
+        const customProbe = this.options.silentWatchdogProbe;
+        if (customProbe) {
+            const probeTimeoutMs = this.options.silentWatchdogProbeTimeoutMs ?? DEFAULT_ACP_SILENT_WATCHDOG_PROBE_TIMEOUT_MS;
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            try {
+                const ok = await Promise.race([
+                    customProbe(),
+                    new Promise<boolean>((resolve) => {
+                        timer = setTimeout(() => resolve(false), probeTimeoutMs);
+                        timer.unref?.();
+                    })
+                ]);
+                if (!ok) {
+                    return { alive: false, reason: 'ACP liveness heartbeat probe failed or timed out' };
+                }
+            } catch (error) {
+                const detail = error instanceof Error ? error.message : String(error);
+                return { alive: false, reason: `ACP liveness probe threw: ${detail}` };
+            } finally {
+                if (timer) {
+                    clearTimeout(timer);
+                }
+            }
+        }
+        return { alive: true };
+    }
+
+    /**
+     * Guards an infinite-timeout `session/prompt` request against silent
+     * child-process death or liveness probe failure without ever aborting a
+     * healthy long-thinking task (R3-15).
+     */
+    private racePromptWithSilentWatchdog<T>(
+        promptPromise: Promise<T>,
+        transport: AcpStdioTransport
+    ): Promise<T> {
+        const watchdogMs = this.options.silentWatchdogMs ?? resolveAcpSilentWatchdogMs();
+        if (!Number.isFinite(watchdogMs) || watchdogMs <= 0) {
+            return promptPromise;
+        }
+
+        return new Promise<T>((resolve, reject) => {
+            let settled = false;
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            let lastAliveAt = Math.max(Date.now(), this.lastSessionUpdateAt);
+
+            const cleanup = () => {
+                if (timer) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+            };
+
+            const schedule = () => {
+                if (settled) return;
+                const latestActivity = Math.max(lastAliveAt, this.lastSessionUpdateAt);
+                const elapsed = Date.now() - latestActivity;
+                const delay = Math.max(1, watchdogMs - elapsed);
+                timer = setTimeout(() => {
+                    timer = null;
+                    void onTick();
+                }, delay);
+                timer.unref?.();
+            };
+
+            const onTick = async () => {
+                if (settled) return;
+                const latestActivity = Math.max(lastAliveAt, this.lastSessionUpdateAt);
+                if (Date.now() - latestActivity < watchdogMs) {
+                    schedule();
+                    return;
+                }
+                // Waiting on the user for permission/elicitation is not an agent hang.
+                if (this.pendingPermissions.size > 0 || this.pendingElicitations.size > 0) {
+                    lastAliveAt = Date.now();
+                    schedule();
+                    return;
+                }
+
+                const probe = await this.checkPromptLiveness(transport);
+                if (settled) return;
+
+                if (probe.alive) {
+                    // Healthy silent thinking — reset silence clock and keep waiting.
+                    lastAliveAt = Date.now();
+                    logger.debug(`[ACP] Silent watchdog probe succeeded after ${watchdogMs}ms; keeping prompt alive`);
+                    schedule();
+                    return;
+                }
+
+                settled = true;
+                cleanup();
+                const reason = probe.reason ?? 'ACP child process unresponsive';
+                logger.warn(`[ACP] Silent watchdog triggered after ${watchdogMs}ms: ${reason}`);
+                if (typeof transport.close === 'function') {
+                    void transport.close().catch(() => {});
+                }
+                reject(markAcpIndeterminate(
+                    new Error(`ACP prompt silent watchdog triggered after ${watchdogMs}ms: ${reason}`)
+                ));
+            };
+
+            schedule();
+            promptPromise.then(
+                (value) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve(value);
+                },
+                (error) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(error);
+                }
+            );
+        });
     }
 
     /**
