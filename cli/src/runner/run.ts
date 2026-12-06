@@ -248,12 +248,24 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
   // In case the setup malfunctions - our signal handlers will not properly
   // shut down. We will force exit the process with code 1.
   let requestShutdown: (source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string) => void;
+  /**
+   * The fallback armed by the latest shutdown request: a forced exit with
+   * code 1 a second on, for a start that malfunctions before the cleanup can
+   * run at all. It is taken down once the cleanup has run to its end
+   * (`cleanupAndShutdown`): what is left to do there — waiting for plans
+   * still going into wrappers' pipes — may take a few seconds, and a clean
+   * stop must not be cut off by it, nor end as exit code 1.
+   */
+  let shutdownFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let resolvesWhenShutdownRequested = new Promise<({ source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string })>((resolve) => {
     requestShutdown = (source, errorMessage) => {
       logger.debug(`[RUNNER RUN] Requesting shutdown (source: ${source}, errorMessage: ${errorMessage})`);
 
       // Fallback - in case startup malfunctions - we will force exit the process with code 1
-      setTimeout(async () => {
+      // (one for the latest request: an earlier request's would fire the same way, only sooner).
+      if (shutdownFallbackTimer !== null) clearTimeout(shutdownFallbackTimer);
+      shutdownFallbackTimer = setTimeout(async () => {
+        shutdownFallbackTimer = null;
         logger.debug('[RUNNER RUN] Startup malfunctioned, forcing exit with code 1');
 
         // Give time for logs to be flushed
@@ -923,26 +935,25 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
 
-        // The hub's entries this session may use: the one its plan is built on first, then the
-        // runner's fallbacks, so that a call the entry cannot take goes on to the next one. Only
-        // named when there is more than one: with the primary alone nothing changes.
-        const hubEntries = options.launch
-          ? hubEntriesForSession({ hubEntry: options.hubEntry, primaryUrl: configuration.apiUrl, fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS })
-          : undefined;
-        if (options.launch) {
-          extraEnv = {
-            ...extraEnv,
-            // Where the session's calls to the hub's entry go: the entry this runner is on.
-            // The plan itself is not in here: it carries the session's token, and a process's initial
-            // environment stays readable (ps -E) for as long as the process lives. It goes in over
-            // the child's standard input instead (handLaunchPlanToWrapper below).
-            ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {}),
-            // Hub addresses, no secret: the session's proxy tries them in this order.
-            ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {}),
-            // No secret either: it says the plan is on the child's standard input, and only then does the child read it.
-            ...launchPlanMark(options.launch)
-          };
-        }
+        // Where the session's calls to the hub's entry go — the entry this runner is on — and
+        // the hub's entries it may use: that one first, then the runner's fallbacks, so that a
+        // call the entry cannot take goes on to the next one. Said for every session the runner
+        // has an entry for, plan or no plan: a session started without one may be switched to a
+        // gateway of another machine later, and the plan the hub then sends is built on this. The
+        // table is named only when there is more than one: with the primary alone, nothing changes.
+        const hubEntries = hubEntriesForSession({ hubEntry: options.hubEntry, primaryUrl: configuration.apiUrl, fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS });
+        extraEnv = {
+          ...extraEnv,
+          ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {}),
+          // Hub addresses, no secret: the session's proxy tries them in this order.
+          ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {}),
+          // No secret either, and only with a plan: it says the plan is on the child's standard
+          // input, and only then does the child read it. The plan itself is never in here — it
+          // carries the session's token, and a process's initial environment stays readable (ps -E)
+          // for as long as the process lives; it goes in over the child's standard input instead
+          // (handLaunchPlanToWrapper below).
+          ...launchPlanMark(options.launch)
+        };
 
         const args = buildCliArgs(agent, options, yolo);
 
@@ -2409,6 +2420,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       // out-of-process watchdog against an unrelated process.
       clearRunnerHeartbeat();
       await releaseRunnerLock(runnerLockHandle);
+
+      // The cleanup has run to its end: the fallback's job — exit when a start malforms and this never runs — is done here.
+      if (shutdownFallbackTimer !== null) {
+        clearTimeout(shutdownFallbackTimer);
+        shutdownFallbackTimer = null;
+      }
 
       // Plans still being written into a wrapper's pipe go with the runner if it exits first: waited for, a moment at most.
       await waitForLaunchHandovers();

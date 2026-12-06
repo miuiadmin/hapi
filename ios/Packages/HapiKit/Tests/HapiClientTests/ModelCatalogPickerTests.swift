@@ -178,6 +178,47 @@ struct ModelCatalogPickerTests {
         #expect(options.count == 6)
     }
 
+    @Test func aRememberedModelStaysVisibleWhenTheListCannotBeRead() {
+        // A dsh pair as it is stored (the suite's other ids are opaque and
+        // need not parse); this one is named, so it has to.
+        let bSecond = #"["hapi-bbbbbbbb","b-second"]"#
+        // The form remembers a model the user picked last time (a draft, the
+        // launch default). While the machine's list is not read — still
+        // loading, or not readable — Default stands in for the list, and
+        // the remembered model is a row of its own right after it, named as
+        // a model: the field must never read Default while the form would
+        // create on another model.
+        let remembered = AgentModelCatalog.newSessionModelOptions(
+            flavor: .dsh, catalog: nil, selectedModel: bSecond
+        )
+        #expect(remembered == [
+            NewSessionOption(value: "auto", label: "Default"),
+            NewSessionOption(value: bSecond, label: "b-second"),
+        ])
+        // A catalog value is named by its model too; another flavor's
+        // remembered value is shown as it is stored.
+        #expect(AgentModelCatalog.newSessionModelOptions(
+            flavor: .dsh, catalog: nil, selectedModel: "src_aaaaaaaa:a-big"
+        ).last == NewSessionOption(value: "src_aaaaaaaa:a-big", label: "a-big"))
+        #expect(AgentModelCatalog.newSessionModelOptions(
+            flavor: .pi, catalog: nil, selectedModel: "a/m"
+        ).last == NewSessionOption(value: "a/m", label: "a/m"))
+        // Default, or nothing remembered: Default alone (and "Auto" for the
+        // flavors that call it so).
+        let defaultOnly = [NewSessionOption(value: "auto", label: "Default")]
+        #expect(AgentModelCatalog.newSessionModelOptions(flavor: .dsh, catalog: nil, selectedModel: "auto") == defaultOnly)
+        #expect(AgentModelCatalog.newSessionModelOptions(flavor: .dsh, catalog: nil, selectedModel: " ") == defaultOnly)
+        #expect(AgentModelCatalog.newSessionModelOptions(
+            flavor: .cursor, catalog: nil, selectedModel: "auto"
+        ) == [NewSessionOption(value: "auto", label: "Auto")])
+        // With the list read, the list decides: a value it does not have is
+        // not added back (the form then puts the choice on Default).
+        let catalog = dshCatalog()
+        #expect(AgentModelCatalog.newSessionModelOptions(
+            flavor: .dsh, catalog: catalog, selectedModel: #"["hapi-cccccccc","c-old"]"#
+        ) == AgentModelCatalog.newSessionModelOptions(flavor: .dsh, response: catalog))
+    }
+
     @Test func pickerRowsBucketByGatewayInFirstAppearanceOrder() {
         // The rows without a gateway lead as one unnamed bucket; each
         // gateway follows in the order it first appears, rows in order.

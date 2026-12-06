@@ -116,10 +116,7 @@ public enum AgentModelCatalog {
         flavor: AgentFlavor,
         response: AgentModelsResponse
     ) -> [NewSessionOption] {
-        let auto = NewSessionOption(
-            value: "auto",
-            label: flavor == .copilot || flavor == .cursor ? "Auto" : "Default"
-        )
+        let auto = defaultRow(flavor: flavor)
         return [auto] + listedModels(response, flavor: flavor).map { model in
             var label = modelLabel(model, flavor: flavor)
             if flavor == .opencode, model.modelId == response.currentModelId {
@@ -134,6 +131,43 @@ public enum AgentModelCatalog {
                 disabledReason: access.disabledReason
             )
         }
+    }
+
+    /// The create form's Default row (`auto`; "Auto" for the flavors that
+    /// call it so).
+    static func defaultRow(flavor: AgentFlavor) -> NewSessionOption {
+        NewSessionOption(
+            value: "auto",
+            label: flavor == .copilot || flavor == .cursor ? "Auto" : "Default"
+        )
+    }
+
+    /// Model rows for the create form with whatever is known of the
+    /// catalog. With it: the rows above. Without it — not read yet, or not
+    /// readable — Default stands in for the list, and a model the form
+    /// remembers (a draft, the launch default) stays visible as a row of
+    /// its own right after it, named as a model: the field must never read
+    /// Default while the form would create on another model (the Claude
+    /// side's `newSessionOptions` keeps a remembered model the same way).
+    public static func newSessionModelOptions(
+        flavor: AgentFlavor,
+        catalog: AgentModelsResponse?,
+        selectedModel: String
+    ) -> [NewSessionOption] {
+        guard let catalog else {
+            let auto = defaultRow(flavor: flavor)
+            guard let remembered = rememberedModelRow(selectedModel) else { return [auto] }
+            return [auto, remembered]
+        }
+        return newSessionModelOptions(flavor: flavor, response: catalog)
+    }
+
+    /// The form's remembered model as a row; nil for Default (`auto`) or
+    /// nothing. A dsh pair or a catalog value is named by its model.
+    static func rememberedModelRow(_ selectedModel: String) -> NewSessionOption? {
+        let trimmed = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "auto" else { return nil }
+        return NewSessionOption(value: trimmed, label: SessionModelNotices.modelName(trimmed))
     }
 
     /// Grok launch effort (`buildGrokEffortOptions`): the efforts of the

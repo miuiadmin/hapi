@@ -35,8 +35,9 @@ function harness() {
     const internals = engine as unknown as Record<string, unknown>
     const historyActionsInFlight = new Set<string>()
     internals.historyActionsInFlight = historyActionsInFlight
-    // What the real constructor makes: the sessions whose process the hub started from a plan of the catalog.
+    // What the real constructor makes: the sessions whose process the hub started from a plan of the catalog, and the token each one's process took.
     internals.plannedProcesses = new Set<string>()
+    internals.tokensDelivered = new Map<string, string>()
     let spawned = 0
 
     const addSession = (id: string, view: Partial<FakeSession> = {}): FakeSession => {

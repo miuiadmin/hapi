@@ -355,3 +355,79 @@ struct NewSessionLogicTests {
         }
     }
 }
+
+/// The create form's chosen model that cannot be used where the session
+/// would start (review R2-clients-1 / R2-clients-2; the web's
+/// `chosenModelOutOfReach`). Every name here is made up.
+@Suite("New-session chosen model out of reach")
+struct NewSessionChosenModelTests {
+    private let away = #"["hapi-bbbbbbbb","b-second"]"#
+    private let gone = #"["hapi-cccccccc","made-up-gone"]"#
+
+    /// The machine's dsh list, with the remembered model's gateway away.
+    private func list() -> AgentModelsResponse {
+        AgentModelsResponse(
+            success: true,
+            availableModels: [
+                AgentModelSummary(modelId: "m", name: "M", sourceId: "src_aaaaaaaa",
+                                  sourceName: "Gateway A", available: true),
+                AgentModelSummary(modelId: away, name: "B Second", sourceId: "src_bbbbbbbb",
+                                  sourceName: "Gateway B", available: false, unavailableReason: "machine-offline"),
+            ],
+            catalogRevision: 3
+        )
+    }
+
+    @Test func theChosenModelOutOfReachIsTheReasonOfItsGreyedRow() {
+        let rows = [
+            NewSessionOption(value: "auto", label: "Default"),
+            NewSessionOption(value: "a", label: "A"),
+            NewSessionOption(value: "b", label: "B", disabled: true, disabledReason: "That machine is offline"),
+        ]
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: rows, selectedModel: "b") == "That machine is offline")
+        // A row that can be used, Default, a value the rows do not have, no rows: nothing to say.
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: rows, selectedModel: "a") == nil)
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: rows, selectedModel: "auto") == nil)
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: rows, selectedModel: "gone") == nil)
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: nil, selectedModel: "b") == nil)
+    }
+
+    @Test func aRememberedModelTheListCannotReadStaysVisibleAndIsWhatTheFormCreates() {
+        // Not read (yet): Default and the remembered model, as itself — not a
+        // Default the create would contradict.
+        let rows = AgentModelCatalog.newSessionModelOptions(flavor: .dsh, catalog: nil, selectedModel: gone)
+        #expect(rows.map(\.value) == ["auto", gone])
+        #expect(rows.last?.label == "made-up-gone")
+        // Nothing says it cannot be used: the form may create on it.
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: rows, selectedModel: gone) == nil)
+        // What goes out is what the field shows.
+        let request = NewSessionLogic.buildSpawnRequest(
+            form: NewSessionForm(agent: .dsh, model: gone), codexFastTierVisible: false
+        )
+        #expect(request.model == gone)
+    }
+
+    @Test func aRememberedModelThatCannotBeUsedNowIsKeptSaysWhyAndBlocksCreating() {
+        // The list is read; the remembered model's row is greyed out. The
+        // pick stays (never moved to Default behind the user's back) …
+        let form = NewSessionLogic.reconcileAgentModelSelections(
+            NewSessionForm(agent: .dsh, model: away), response: list(), variants: nil
+        )
+        #expect(form.model == away)
+        // … its row says why …
+        let rows = AgentModelCatalog.newSessionModelOptions(flavor: .dsh, response: list())
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: rows, selectedModel: form.model)
+            == "That machine is offline")
+        // … and that is what the form needs to hold Create.
+        // Another pick, or Default, lifts it.
+        let other = NewSessionLogic.reconcileAgentModelSelections(
+            NewSessionForm(agent: .dsh, model: "m"), response: list(), variants: nil
+        )
+        #expect(NewSessionLogic.chosenModelOutOfReach(options: rows, selectedModel: other.model) == nil)
+    }
+
+    @Test func theSentenceIsTheWebs() {
+        #expect(NewSessionCatalogs.modelOutOfReach
+            == "The chosen model cannot be used right now (%@). Pick another model.")
+    }
+}

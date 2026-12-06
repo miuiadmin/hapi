@@ -64,6 +64,12 @@ public enum NewSessionCatalogs {
         NewSessionOption(value: "xhigh", label: "XHigh"),
     ]
 
+    /// What the create form says under its model picker while the chosen
+    /// model cannot be used now; the place is the reason, in the pickers'
+    /// words. The package's English — the app localizes it (web
+    /// `newSession.model.outOfReach`).
+    public static let modelOutOfReach = "The chosen model cannot be used right now (%@). Pick another model."
+
     /// Capitalized label for a server-advertised effort id (`high` → `High`).
     public static func effortLabel(_ value: String) -> String {
         ModelCatalog.capitalizedFirst(value)

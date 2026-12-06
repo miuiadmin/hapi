@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import { apiErrorMessage } from '@/api/client'
 import type { CodexDuplicateSessionGroup, CodexLocalSessionSummary, Machine, OpencodeLocalSessionSummary, PiLocalSessionSummary } from '@/types/api'
-import { CREATABLE_AGENT_FLAVORS, getYoloToggleMigrationMode, usesNativePermissionSelect, usesSharedPermissionModeState, usesSessionModelReasoningEffort, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
+import { CREATABLE_AGENT_FLAVORS, getYoloToggleMigrationMode, usesNativePermissionSelect, usesSharedPermissionModeState, usesSessionModelReasoningEffort, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel, parseDshModelValue } from '@hapi/protocol'
 import type { AgentAvailabilityEntry, CodexCollaborationMode, PermissionModeOf, Flavors, PermissionMode, CopilotAgentMode } from '@hapi/protocol'
 import { codexModelAdvertisesFastTier } from '@/components/AssistantChat/codexFastMode'
 import { usePlatform } from '@/hooks/usePlatform'
@@ -958,19 +958,27 @@ export function NewSession(props: {
     ), [agent, claudeModelsState.availableModels, claudeModelsState.catalogRevision, model, t])
     const dshModelOptions = useMemo(() => {
         const fromCatalog = dshModelsState.catalogRevision !== undefined
-        return [
-            { value: 'auto', label: 'Default' },
-            ...dshModelsState.availableModels.map((entry) => ({
-                value: entry.modelId,
-                label: entry.name ?? entry.modelId,
-                ...(fromCatalog && entry.sourceName ? { group: entry.sourceName } : {}),
-                ...(fromCatalog && entry.available === false ? {
-                    disabled: true,
-                    disabledReason: formatModelUnavailableReason(t, entry.unavailableReason),
-                } : {}),
-            }))
-        ]
-    }, [dshModelsState.availableModels, dshModelsState.catalogRevision, t])
+        const rows = dshModelsState.availableModels.map((entry) => ({
+            value: entry.modelId,
+            label: entry.name ?? entry.modelId,
+            ...(fromCatalog && entry.sourceName ? { group: entry.sourceName } : {}),
+            ...(fromCatalog && entry.available === false ? {
+                disabled: true,
+                disabledReason: formatModelUnavailableReason(t, entry.unavailableReason),
+            } : {}),
+        }))
+        // A remembered model of the list while the list cannot answer (its runner is away, or the answer is on its
+        // way): a row of its own after Default, named by the pair's model, so the field shows what Create will send.
+        // A select reads its first row for a selection no row has; without this one it read "Default" for a create
+        // that went out with the pair. Once the list answers, its own row takes over, or the choice is put back to
+        // Default (the effect below).
+        const chosen = dshSelectedModel ?? 'auto'
+        const listNotAnswering = dshModelsState.isLoading || Boolean(dshModelsState.error)
+        const ownRow = chosen !== 'auto' && listNotAnswering && !rows.some((row) => row.value === chosen)
+            ? [{ value: chosen, label: parseDshModelValue(chosen)?.modelId ?? chosen }]
+            : []
+        return [{ value: 'auto', label: 'Default' }, ...ownRow, ...rows]
+    }, [dshModelsState.availableModels, dshModelsState.catalogRevision, dshModelsState.isLoading, dshModelsState.error, dshSelectedModel, t])
     // Why the row of the chosen model (Claude or dsh) says it cannot be used where the session would start: the
     // machine holding its gateway's key is away, its hapi is too old. Creating would only be refused (409), so the
     // form says it and Create waits for another model.
@@ -1098,9 +1106,10 @@ export function NewSession(props: {
         ) {
             return
         }
-        // Catalog changed under the open form; drop selections it no longer
-        // advertises (a stale tuple or unreachable model would be rejected).
-        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel && candidate.available !== false)) {
+        // The list changed under the open form: drop a pick it no longer has (a stale pair would be refused).
+        // A pick whose row is there but cannot be used just now stays where the owner left it: its row is greyed,
+        // Create waits, and the selector says why (as for Claude).
+        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel)) {
             setDshSelectedModel(null)
         }
     }, [

@@ -84,7 +84,6 @@ import type {
 import {
     CollectModelSetupResponseSchema,
     CollectModelSetupV2ResponseSchema,
-    DSH_OWN_ROUTE,
     ProbeModelSourcesResponseSchema,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
@@ -92,13 +91,12 @@ import {
     type ModelLaunchPlan,
     parseClaudeCatalogValue,
     parseDshModelValue,
-    sourceIdOfCatalogRoute,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
-import type { CatalogPlan } from './modelCatalogPlans'
+import { namesACatalogModel, type CatalogPlan } from './modelCatalogPlans'
 import { ModelUnavailableError } from './modelCatalogService'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
@@ -143,6 +141,8 @@ export type SpawnLaunchPlanner = (context: {
 export interface SpawnPlanOutcome {
     /** The gateway the session's agent process runs on; null when it is not one of the catalog's. */
     sourceId: string | null
+    /** The model string the runner was given for this start (the agent's own, or a dsh route value). */
+    model?: string
     /** The model the session had could not be used on its machine, and another was started instead. */
     fallback?: { from: string; to: string; reasonCode?: string }
     /** The model asked for cannot be used on its machine. */
@@ -155,22 +155,9 @@ function bareNameOf(model: string | undefined): string | null {
     return parseClaudeCatalogValue(model)?.model ?? parseDshModelValue(model)?.modelId ?? null
 }
 
-/**
- * Whether a spawn named a model of the catalog: Claude's `src_…:model`, a
- * route of the catalog, or — on a machine whose fixed route the catalog
- * points at the session's proxy — a model under that route. Such a model was
- * picked for where it is; a name Claude Code or dsh knows on the machine was not.
- */
-function namesACatalogModel(model: string | undefined, plan: CatalogPlan | null): boolean {
-    if (model === undefined) return false
-    if (parseClaudeCatalogValue(model)) return true
-    const route = parseDshModelValue(model)?.route
-    if (route === undefined) return false
-    return Boolean(sourceIdOfCatalogRoute(route)) || (route === DSH_OWN_ROUTE && Boolean(plan?.launch?.dsh?.fixed))
-}
-
-const outcomeOf = (plan: CatalogPlan): SpawnPlanOutcome => ({
+const outcomeOf = (model: string | undefined, plan: CatalogPlan): SpawnPlanOutcome => ({
     sourceId: plan.sourceId,
+    ...(model !== undefined ? { model } : {}),
     ...(plan.fallback ? { fallback: plan.fallback } : {}),
     ...(plan.unavailable ? { unavailable: plan.unavailable } : {}),
 })
@@ -607,7 +594,7 @@ export class RpcGateway {
             if (result && typeof result === 'object') {
                 const obj = result as Record<string, unknown>
                 if (obj.type === 'success' && typeof obj.sessionId === 'string') {
-                    return { type: 'success', sessionId: obj.sessionId, ...(planned ? { plan: outcomeOf(planned) } : {}) }
+                    return { type: 'success', sessionId: obj.sessionId, ...(planned ? { plan: outcomeOf(model, planned) } : {}) }
                 }
                 if (obj.type === 'error' && typeof obj.errorMessage === 'string') {
                     const code = obj.code === 'agent_unavailable' || obj.code === 'outside_workspace_roots'

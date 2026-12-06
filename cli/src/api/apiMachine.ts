@@ -791,7 +791,8 @@ export class ApiMachineClient {
                 forkSession: forkSession === true,
                 resumeSessionAt: typeof resumeSessionAt === 'string' ? resumeSessionAt : undefined,
                 launch,
-                hubEntry: launch ? this.currentHubEntry() : undefined,
+                // For every session, plan or no plan: a session started without one may be switched to a gateway of another machine later.
+                hubEntry: this.currentHubEntry(),
                 validateDirectory: async (path) => await this.pathPolicy.allowsSpawn(path),
             })
 

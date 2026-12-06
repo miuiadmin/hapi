@@ -37,6 +37,9 @@ describe('the runner\'s side of the handover, on Bun (where the runners run)', (
         // C. A spawn that fails leaves nothing to answer for on the pipe.
         expect(report.C.pid).toBeNull()
         expect(report.C.spawnError).toBe('ENOENT')
+        // B. and D. read the whole plan and said so: nothing is said when they go.
+        expect(report.Bwarns).toEqual([])
+        expect(report.Dwarns).toEqual([])
         // E. A runner that exits before the plan is flushed into a wrapper that reads later: the wrapper gets an empty or cut plan.
         expect(report.E.runnerExit).toBe(0)
         expect(report.E.wrapperGot).not.toBeNull()
@@ -53,5 +56,18 @@ describe('the runner\'s side of the handover, on Bun (where the runners run)', (
         expect(report.A2.warns[0]).toContain('launch plan could not be handed over')
         expect(report.A2.warns[0]).not.toContain('xxx')
         expect(report.A2.uncaught).toEqual([])
+    }, 60_000)
+
+    it('a wrapper that went after reading part of the plan — started as the runner starts wrappers — is said in one line; the stream alone says nothing there', async () => {
+        const report = await runOnBun()
+        // It really went half-way: some of the plan, not all of it.
+        expect(report.M.wrapperGot).toBeGreaterThanOrEqual(100_000)
+        expect(report.M.wrapperGot).toBeLessThan(report.MExpected)
+        // Bun (1.3.14, measured) reports that write as finished, with no error: the runner knows from the wrapper's own word, which never came.
+        expect(report.M.warns).toHaveLength(1)
+        expect(report.M.warns[0]).toContain('launch plan could not be handed over')
+        expect(report.M.warns[0]).toContain('before it had read')
+        expect(report.M.warns[0]).not.toContain('tttt')
+        expect(report.uncaught).toEqual([])
     }, 60_000)
 })

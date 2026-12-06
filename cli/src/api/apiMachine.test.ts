@@ -1401,12 +1401,13 @@ describe('ApiMachineClient model catalog RPCs', () => {
             }))
             expect(startRunnerRelayMock).toHaveBeenCalledWith(expect.objectContaining({ machineId: machine.id }))
 
-            // No plan: no entry either.
+            // No plan: the entry all the same — a session started without a plan may be switched to a gateway of another
+            // machine later, and the plan the hub then sends is built on the entry this runner is on.
             await manager.handleRequest({
                 method: `${machine.id}:spawn-happy-session`,
                 params: JSON.stringify({ directory: workspaceRoot, agent: 'claude' }),
             })
-            expect(spawnSpy).toHaveBeenLastCalledWith(expect.objectContaining({ launch: undefined, hubEntry: undefined }))
+            expect(spawnSpy).toHaveBeenLastCalledWith(expect.objectContaining({ launch: undefined, hubEntry: client.currentHubEntry() }))
 
             // What is not a plan of either shape is refused before anything is spawned, in words that name nothing in it.
             for (const launch of [

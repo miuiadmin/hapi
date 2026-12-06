@@ -760,6 +760,29 @@
         }
       }
     },
+    "The chosen model cannot be used right now (%@). Pick another model." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選んだモデルは今使えません（%@）。別のモデルを選んでください。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранную модель сейчас нельзя использовать (%@). Выберите другую модель."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选中的模型现在用不了（%@）。换一个模型。"
+          }
+        }
+      }
+    },
     "The gateway did not list this model last time" : {
       "extractionState" : "manual",
       "localizations" : {
