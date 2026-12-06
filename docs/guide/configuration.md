@@ -390,8 +390,9 @@ success. Refused before anything was sent: `token-expired`,
 `gateway-not-given`, `gateway-unknown`, `body-too-large`, `holder-offline`,
 `holder-relay-disconnected`, `holder-not-connected`. Begun and failed:
 `gateway-<status>`, `runner-not-admitted`, `runner-no-key`,
-`gateway-unreachable`, `gateway-unreachable-timeout`,
-`gateway-unreachable-tls`, `holder-went-away`, `holder-frame-dropped`,
+`runner-ack-timeout`, `gateway-unreachable`, `gateway-unreachable-timeout`,
+`gateway-unreachable-tls`, `gateway-first-byte-timeout`,
+`gateway-stream-idle-timeout`, `holder-went-away`, `holder-frame-dropped`,
 `hub-time-limit`, `catalog-switched-off`, `runner-error`. Cancelled:
 `cancelled`. Calls without a valid token (`no-token`, `token-unknown`) and
 calls turned away by the rate limit (`rate-limited-session`,
