@@ -941,6 +941,81 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             })
         })
 
+        describe('a dsh row of before that was switched back to the machine\'s own route of a model both dsh gateways have', () => {
+            /** A dsh row as the version online leaves it: the route value, no gateway on the row, a token for the other machine's dsh gateway left in the relay, and calls of before that went through the entry. */
+            const dshRowOfBefore = async (h: ReturnType<typeof make>, key: string, rowId: string, model: string) => {
+                await h.engine.getModelCatalog().collectMachine('m-home')
+                await h.engine.getModelCatalog().collectMachine('m-work')
+                h.engine.getOrCreateSession(key, { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'dsh', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', model, undefined, undefined, rowId)
+                const row = h.engine.getSession(rowId)!
+                ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+                const workId = await h.sourceAt(WORK)
+                const relay = h.engine.getModelRelay()!
+                const token = relay.tokenFor({ sessionId: row.id, machine: 'm-home', gateways: [{ sourceId: workId, agent: 'dsh' }] })
+                await relay.call(new Request(`https://hub.example.com/cli/model-call/dsh/${workId}/v1/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}' }), 'dsh', workId, '/v1/chat/completions')
+                return { row, workId, relay }
+            }
+            const restartSwept = async (h: ReturnType<typeof make>, rowId: string, relay: ReturnType<typeof make>['engine']['getModelRelay'] extends () => infer R ? NonNullable<R> : never) => {
+                const restarted = h.restart()
+                await restarted.engine.backfillGatewaysFromRelay()
+                ;(restarted.engine.getSession(rowId) as { active: boolean }).active = true
+                h.clock.now += 13 * 60 * 60_000
+                relay.sweep()
+                expect(relay.touch(rowId)).toBe(false)
+                return restarted
+            }
+
+            it('its token swept, the first prompt: the row is left as it is, nothing is pushed and no note is raised', async () => {
+                const h = make()
+                const { row, workId, relay } = await dshRowOfBefore(h, 'dsh-switched-back', 'a0000000-0000-4000-8000-000000000031', dshModelValue('deepseek-official', 'd-shared'))
+                const restarted = await restartSwept(h, row.id, relay)
+                const pushes = h.configured.length
+                const warn = spyOn(console, 'warn').mockImplementation(() => {})
+                let said = ''
+                try {
+                    await restarted.engine.sendMessage(row.id, { text: 'good morning' })
+                    said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+                } finally {
+                    warn.mockRestore()
+                }
+                const after = restarted.engine.getSession(row.id)
+                // The row's value names the machine's own route: the record's gateway is not put down, the session runs on as it does (nothing through the entry), and nothing is said.
+                expect(h.configured.slice(pushes)).toHaveLength(0)
+                expect(after?.metadata?.modelSourceId).toBeUndefined()
+                expect(after?.metadata?.modelPlanStale).toBeUndefined()
+                expect(said).not.toContain(`session ${row.id}`)
+                void workId
+            })
+
+            it('control: a dsh row of before on the other machine\'s catalog route, for a model the machine\'s own route does not have: the gateway is put down, the plan pushed, and the call goes through the entry', async () => {
+                const h = make()
+                const on = dshModelValue(`hapi-${(await (async () => { await h.engine.getModelCatalog().collectMachine('m-home'); await h.engine.getModelCatalog().collectMachine('m-work'); return h.sourceAt(WORK) })()).slice(4)}`, 'work-dsh-default')
+                const { row, workId, relay } = await dshRowOfBefore(h, 'dsh-on-remote-route', 'a0000000-0000-4000-8000-000000000032', on)
+                expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBeUndefined()
+                h.clock.now += 13 * 60 * 60_000
+                relay.sweep()
+                expect(relay.touch(row.id)).toBe(false)
+                const pushes = h.configured.length
+                const warn = spyOn(console, 'warn').mockImplementation(() => {})
+                let said = ''
+                try {
+                    await h.engine.sendMessage(row.id, { text: 'good morning' })
+                    said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+                } finally {
+                    warn.mockRestore()
+                }
+                const pushed = h.configured.slice(pushes)
+                expect(pushed).toHaveLength(1)
+                const launch = (pushed[0]!.extra as { launch: ModelLaunchPlan }).launch
+                expect(launch.dsh?.routes.map((route) => route.sourceId)).toContain(workId)
+                expect(launch.relay?.sources).toContain(workId)
+                expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+                expect(h.engine.getSession(row.id)?.metadata?.modelPlanStale).toBeUndefined()
+                expect(said).toContain(`session ${row.id}`)
+                expect(relay.touch(row.id)).toBe(true)
+            })
+        })
+
         it('no plan through the entry can be given to a session that called through it: the row says so and a line is written, not silence', async () => {
             const h = make()
             const { row, token } = await relayed(h, 'renewal-no-plan')
