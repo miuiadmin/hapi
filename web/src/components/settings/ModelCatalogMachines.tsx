@@ -5,6 +5,9 @@ import { useTranslation } from '@/lib/use-translation'
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 
+/** A line under a machine's name, in the muted color of what it does with each agent. */
+const AGENT_LINE_CLASS = 'text-[var(--app-hint)]'
+
 const AGENTS: readonly ModelCatalogAgent[] = ['claude', 'dsh']
 
 /** Why a read of a machine failed, as the hub codes it. A code that is not here is shown as it is. */
@@ -41,6 +44,8 @@ export function ModelCatalogMachines(props: {
     machines: readonly ModelCatalogMachineStatus[]
     busy: MachineAction | null
     error: { machineId: string; message: string } | null
+    /** Something said under the row that is not a failure (the machine's runner is not back yet). */
+    note?: { machineId: string; message: string } | null
     onRecollect: (machineId: string) => void
     onProbe: (machineId: string) => void
     /** Forgets a machine the hub no longer knows; absent hides the action. */
@@ -124,6 +129,10 @@ export function ModelCatalogMachines(props: {
                             </div>
                             {props.error?.machineId === machine.machineId ? (
                                 <div role="alert" className="mt-2 text-xs leading-snug text-red-600 dark:text-red-400">{props.error.message}</div>
+                            ) : null}
+                            {props.note?.machineId === machine.machineId ? (
+                                // Not a failure: said as a note, and the row keeps what it said of the machine and its gateways.
+                                <div role="status" className={`mt-2 text-xs leading-snug ${AGENT_LINE_CLASS}`}>{props.note.message}</div>
                             ) : null}
                         </div>
                     )

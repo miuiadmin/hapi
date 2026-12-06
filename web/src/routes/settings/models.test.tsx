@@ -217,6 +217,15 @@ const machinesSection = () => screen.getByRole('heading', { name: 'Machines' }).
 /** The row of one machine in the machines section: its name is the first thing in it. */
 const machineRow = (name: string) => within(machinesSection()).getByText(name).closest('div.flex.items-start') as HTMLElement
 const checkbox = (name: string) => screen.getByRole('checkbox', { name }) as HTMLInputElement
+/** The whole block of one machine in the machines section: its line of name and status, its buttons, and the line said under them. */
+const machineBlock = (name: string) => {
+    let node: HTMLElement | null = within(machinesSection()).getByText(name, { selector: 'span' })
+    // Up to the line that holds both a status word (online / offline) and the block's buttons; the block is the one around that line.
+    while (node && !(within(node).queryByText(/^(online|offline)$/, { selector: 'span' }) && within(node).queryAllByRole('button').length > 0)) {
+        node = node.parentElement
+    }
+    return (node as HTMLElement | null)?.parentElement as HTMLElement
+}
 const saveButtonOf = (field: HTMLElement) => within(field.closest('form') as HTMLElement).getByRole('button', { name: 'Save' })
 /** The "Recent calls" block of one machine, by machine id. */
 const callsBlock = (machineId: string) => screen.getByTestId(`model-calls-${machineId}`)
@@ -1097,6 +1106,43 @@ describe('SettingsModelsPage (the tick list)', () => {
 
         await waitFor(() => expect(alert).toHaveTextContent('Failed to fetch'))
         expect(within(alert).getByRole('button', { name: 'Got it' })).toBeEnabled()
+    })
+
+    it('says, without failing, that a machine\'s runner is not back yet when its gateways cannot be tried from the page, and marks nothing unreachable', async () => {
+        // Right after a hub restart the machine's runner may not be back: nothing was tried and nothing was recorded;
+        // the hub tries again by itself as soon as the runner is. Not a failure, so not red, and no gateway goes grey.
+        const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+
+        const row = machineBlock('Home Mac')
+        expect(await within(row).findByRole('status')).toHaveTextContent('That machine\'s runner is not connected yet; its gateways are tried again on their own as soon as it is.')
+        expect(row).not.toHaveTextContent('handlers-not-registered')
+        expect(row).not.toHaveTextContent('HTTP')
+        expect(within(row).queryByRole('alert')).toBeNull()
+        // The row keeps saying what it said; no gateway of it is marked as out of reach.
+        expect(within(row).getByText('Claude Code · Ready')).toBeInTheDocument()
+        // (One chip per model row of the gateway.)
+        expect(within(screen.getByRole('region', { name: 'Home gateway' })).getAllByText('Home Mac ✓').length).toBeGreaterThan(0)
+        expect(within(screen.getByRole('region', { name: 'Home gateway' })).queryByText(/Home Mac ✗/)).toBeNull()
+        // The two ways to ask are back at once: nothing is pending.
+        await waitFor(() => expect(within(row).getByRole('button', { name: 'Test connection' })).toBeEnabled())
+    })
+
+    it('still says a probe that failed for any other reason as a failure', async () => {
+        const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (probe-failed)', code: 'probe-failed' })
+        probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+
+        const row = machineBlock('Home Mac')
+        expect(await within(row).findByRole('alert')).toHaveTextContent('The gateways could not be tried from machine home-mac (probe-failed)')
+        expect(within(row).queryByRole('status')).toBeNull()
     })
 
     it('turns the shared list off after asking, and the page is back to the start', async () => {

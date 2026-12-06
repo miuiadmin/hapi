@@ -141,6 +141,36 @@ export function catalogLoadErrorMessage(t: Translate, error: unknown): string {
     return error instanceof ApiError ? apiErrorMessage(error, t('modelCatalog.loadError')) : t('modelCatalog.loadError')
 }
 
+/**
+ * The hub's codes for a machine action the page asks for (read the machine
+ * again, try its gateways) that it did not carry out, and that are not a
+ * failure. Each has a sentence of the page's own. A code listed without a
+ * row, or a row whose key the English dictionary lacks, stops the type check.
+ */
+const MACHINE_ACTION_NOT_A_FAILURE = ['handlers-not-registered'] as const
+
+export const MACHINE_ACTION_WORDS: {
+    [K in (typeof MACHINE_ACTION_NOT_A_FAILURE)[number]]: { own: `modelCatalog.machine.notice.${K}` & keyof typeof en }
+} = {
+    // The machine's runner is not back yet (right after a hub start): nothing was tried and nothing recorded; the hub tries again once it is.
+    'handlers-not-registered': { own: 'modelCatalog.machine.notice.handlers-not-registered' },
+}
+
+export type MachineActionOutcome = { kind: 'error'; message: string } | { kind: 'note'; message: string }
+
+/**
+ * What the page says of a machine action the hub did not carry out: a note in
+ * the page's words for a refusal that is not a failure (the machine's runner
+ * is not back yet; its gateways are tried again by themselves once it is),
+ * an error with the hub's sentence — or the page's — for everything else.
+ */
+export function machineActionOutcome(t: Translate, error: unknown, fallback: string): MachineActionOutcome {
+    if (error instanceof ApiError && error.code && Object.hasOwn(MACHINE_ACTION_WORDS, error.code)) {
+        return { kind: 'note', message: t(MACHINE_ACTION_WORDS[error.code as (typeof MACHINE_ACTION_NOT_A_FAILURE)[number]].own) }
+    }
+    return { kind: 'error', message: apiErrorMessage(error, fallback) }
+}
+
 /** The hub's code of a refused change of the list. */
 const NAME_TAKEN_CODE = 'name-taken'
 

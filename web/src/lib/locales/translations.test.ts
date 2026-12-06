@@ -609,6 +609,17 @@ describe('model settings copy', () => {
         }
     })
 
+    it('says of a machine whose runner is not back yet, when its gateways cannot be tried from the page, that they are tried again by themselves, in every locale', () => {
+        const key = 'modelCatalog.machine.notice.handlers-not-registered'
+        expect(en[key]).toContain('tried again')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Not a failure's words.
+            expect(dict[key], `${locale} ${key}`).not.toBe(dict['modelCatalog.machine.actionFailed'])
+        }
+    })
+
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {
         const forbidden = ['环境变量', '默认值', '覆盖', '空跑', 'override', 'dry-run', 'environment variable', 'ANTHROPIC_', 'DEEPSEEK_']
         for (const [locale, dict] of [['en', english], ...dictionaries] as Array<[string, Record<string, string>]>) {

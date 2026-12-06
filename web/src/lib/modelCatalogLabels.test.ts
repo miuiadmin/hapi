@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ApiError } from '@/api/client'
 import { en, zhCN } from '@/lib/locales'
-import { MODEL_UNAVAILABLE_REASON_CODES, MODEL_UNAVAILABLE_WORDS, formatChipUnavailableReason, formatModelUnavailableReason, modelSwitchRefusalMessage } from './modelCatalogLabels'
+import { MODEL_UNAVAILABLE_REASON_CODES, MODEL_UNAVAILABLE_WORDS, formatChipUnavailableReason, formatModelUnavailableReason, machineActionOutcome, modelSwitchRefusalMessage } from './modelCatalogLabels'
 
 const t = (key: string) => key
 
@@ -99,5 +99,24 @@ describe('modelSwitchRefusalMessage', () => {
         // Not a hub answer at all: a line that failed, or a page that stopped waiting.
         expect(modelSwitchRefusalMessage(t, new TypeError('Failed to fetch'))).toBeNull()
         expect(modelSwitchRefusalMessage(t, new ApiError('HTTP 409', 409, 'model_unavailable', 'not json'))).toBe('modelCatalog.reason.unavailable')
+    })
+})
+
+describe('machineActionOutcome', () => {
+    const refusal = (code: string) => new ApiError('HTTP 409', 409, code, JSON.stringify({ error: `not done (${code})`, code }))
+
+    it('takes the one refusal that is not a failure as a note in the page\'s words', () => {
+        // The machine's runner is not back yet: the hub tries again by itself once it is.
+        expect(machineActionOutcome(t, refusal('handlers-not-registered'), 'fallback')).toEqual({
+            kind: 'note',
+            message: 'modelCatalog.machine.notice.handlers-not-registered',
+        })
+    })
+
+    it('takes every other refusal, and a line that went down, as a failure: the hub\'s sentence, or the page\'s', () => {
+        expect(machineActionOutcome(t, refusal('probe-failed'), 'fallback')).toEqual({ kind: 'error', message: 'not done (probe-failed)' })
+        expect(machineActionOutcome(t, refusal('busy'), 'fallback')).toEqual({ kind: 'error', message: 'not done (busy)' })
+        expect(machineActionOutcome(t, new Error('Failed to fetch'), 'fallback')).toEqual({ kind: 'error', message: 'Failed to fetch' })
+        expect(machineActionOutcome(t, new Error(''), 'fallback')).toEqual({ kind: 'error', message: 'fallback' })
     })
 })

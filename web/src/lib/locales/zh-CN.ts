@@ -1466,6 +1466,7 @@ export default {
   'modelCatalog.machine.gone': 'hub 已经不认识这台机器了',
   'modelCatalog.machine.forget': '忘掉这台机器',
   'modelCatalog.machine.lastReadFailed': '上一次读取（{at}）失败：{reason}。',
+  'modelCatalog.machine.notice.handlers-not-registered': '这台机器的 runner 还没连上；连上后会自动探测。没有把任何网关标成「连不上」。',
   'modelCatalog.machine.readError.timeout': '机器没有按时回答',
   'modelCatalog.machine.readError.runner-not-connected': '它的 hapi 没连上',
   'modelCatalog.machine.readError.bad-answer': '它答的内容看不懂',
