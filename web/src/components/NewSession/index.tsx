@@ -1,5 +1,5 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import { apiErrorMessage } from '@/api/client'
 import type { CodexDuplicateSessionGroup, CodexLocalSessionSummary, Machine, OpencodeLocalSessionSummary, PiLocalSessionSummary } from '@/types/api'
@@ -14,7 +14,7 @@ import { useCursorModelsForMachine } from '@/hooks/queries/useCursorModelsForMac
 import { useAgyModels } from '@/hooks/queries/useAgyModels'
 import { useClaudeModels } from '@/hooks/queries/useClaudeModels'
 import { getClaudeLaunchModelOptions } from '@/components/AssistantChat/modelOptions'
-import { formatModelUnavailableReason } from '@/lib/modelCatalogLabels'
+import { formatModelUnavailableReason, modelSwitchRefusalMessage } from '@/lib/modelCatalogLabels'
 import { getClaudeComposerEffortOptions } from '@/components/AssistantChat/claudeEffortOptions'
 import { useDshModelsForMachine } from '@/hooks/queries/useDshModels'
 import { useOpencodeModelsForCwd } from '@/hooks/queries/useOpencodeModelsForCwd'
@@ -118,6 +118,7 @@ export function NewSession(props: {
     const { haptic } = usePlatform()
     const { t } = useTranslation()
     const { addToast } = useToast()
+    const queryClient = useQueryClient()
     const { spawnSession, isPending, error: spawnError } = useSpawnSession(props.api)
     const { sessions, refetch: refetchSessions } = useSessions(props.api)
     const { getRecentPaths, addRecentPath, getLastUsedMachineId, setLastUsedMachineId } = useRecentPaths()
@@ -2536,7 +2537,13 @@ export function NewSession(props: {
             setIsImportingDshSession(false)
             setIsImportingCursorSession(false)
             haptic.notification('error')
-            setError(apiErrorMessage(e, 'Failed to create session'))
+            // A model the machine cannot use now: the hub names why (the machine holding the gateway's key is away, its hapi is too old, …).
+            // The form drew its list before that was so; read the list again, so the row says it.
+            const refusal = modelSwitchRefusalMessage(t, e)
+            if (refusal !== null) {
+                void queryClient.invalidateQueries({ queryKey: agent === 'dsh' ? queryKeys.machineDshModels(machineId) : queryKeys.machineClaudeModels(machineId) })
+            }
+            setError(refusal ?? apiErrorMessage(e, 'Failed to create session'))
         } finally {
             createInFlightRef.current = false
             setIsCreating(false)

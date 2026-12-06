@@ -377,6 +377,7 @@ function renderWithQuery(ui: ReactElement) {
     const result = render(wrap(ui))
     return {
         ...result,
+        client,
         rerender: (node: ReactElement) => result.rerender(wrap(node))
     }
 }
@@ -785,6 +786,68 @@ describe('NewSession launch preferences', () => {
             'Opus 5.5',
             'Opus 4.7',
         ])
+    })
+
+    it('says in the page\'s words when the hub refuses a model it cannot use now, stays in the form and reads the model list again', async () => {
+        // The machine that holds the gateway's key went away after the form drew its list: the hub refuses the session (409, model_unavailable).
+        mocks.claudeModels = [
+            { value: 'default', displayName: 'Default (recommended)' },
+            { value: 'src_home001:glm-5.4', displayName: 'GLM-5.4', sourceId: 'src_home001', sourceName: 'Home gateway', available: true },
+        ]
+        savePreferredAgent('claude')
+        savePreferredLaunchSettings('machine-1', 'claude', {
+            model: 'src_home001:glm-5.4', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default'
+        })
+        const body = JSON.stringify({ error: 'This model cannot be used on this machine (machine-offline)', code: 'model_unavailable', reasonCode: 'machine-offline' })
+        mocks.spawnSession.mockRejectedValueOnce(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'model_unavailable', body))
+
+        const view = renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        // A picker's copy of the machine's list, as another page left it.
+        view.client.setQueryData(queryKeys.machineClaudeModels('machine-1'), { success: true, availableModels: [] })
+        // The form's model field is stubbed in this suite: it shows the value it holds, and the labels it offers.
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('src_home001:glm-5.4'))
+        expect(screen.getByTestId('model-options')).toHaveTextContent('GLM-5.4')
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledTimes(1))
+        expect(await screen.findByText('modelCatalog.reason.machineOffline')).toBeInTheDocument()
+        expect(screen.queryByText(/HTTP 409/)).toBeNull()
+        expect(screen.queryByText(/machine-offline\)/)).toBeNull()
+        // Still in the form, with nothing created.
+        expect(mocks.onSuccess).not.toHaveBeenCalled()
+        expect(screen.getByTestId('create')).toBeInTheDocument()
+        // The list is asked for again, so the row that went out of reach says so.
+        await waitFor(() => expect(view.client.getQueryState(queryKeys.machineClaudeModels('machine-1'))?.isInvalidated).toBe(true))
+    })
+
+    it('keeps the hub\'s sentence for any other refusal of a new session', async () => {
+        mocks.spawnSession.mockRejectedValueOnce(new Error('Workspace root not allowed'))
+        savePreferredAgent('claude')
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        expect(await screen.findByText('Workspace root not allowed')).toBeInTheDocument()
     })
 
     it('drops a launch effort the newly picked Claude model does not offer', async () => {
