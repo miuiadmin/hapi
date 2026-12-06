@@ -15,6 +15,7 @@ import {
     type OnlinePruneStats
 } from './onlineMessagePruner'
 import { clearCachedStatements } from './statementCache'
+import { openWithPatience } from './databaseOpen'
 import { backfillLastUserMessageAt } from './sessionUserActivity'
 import type { StoredMessage } from './types'
 import { PushStore } from './pushStore'
@@ -175,27 +176,38 @@ export class Store {
             }
         }
 
-        this.db = new Database(dbPath, { create: true, readwrite: true, strict: true })
-        this.db.exec('PRAGMA journal_mode = WAL')
-        this.db.exec('PRAGMA synchronous = NORMAL')
-        this.db.exec('PRAGMA foreign_keys = ON')
-        this.db.exec('PRAGMA busy_timeout = 5000')
-        // 32 MiB SQLite page cache + in-memory temp B-trees to speed up cold
-        // reads and content search on large (~600 MB) production databases (OPT-24d).
-        this.db.exec('PRAGMA cache_size = -32000')
-        this.db.exec('PRAGMA temp_store = MEMORY')
-        // Pin the -wal sidecar truncation floor at 0. Bun's bundled SQLite
-        // (1.3.x) defaults journal_size_limit to 32768 rather than SQLite's
-        // native -1, but do not rely on that implicit default: pin it
-        // explicitly and tightly so any WAL reset (first write after a fully
-        // backfilled checkpoint, or a wrap at EOF) truncates the file back to
-        // zero instead of retaining a floor/high-water size. Production once
-        // showed a WAL stuck at its high-water mark for a whole process
-        // lifetime (resets never fired, likely a pinned reader mark) — when
-        // resets do fire, this guarantees they actually reclaim the space;
-        // live growth stays bounded by autocheckpoint (1000 pages).
-        this.db.exec('PRAGMA journal_size_limit = 0')
-        this.initSchema()
+        // The wait for a lock comes first of all: from here on a statement that meets another process's lock waits for it
+        // (up to 5 s) instead of failing at once. The hub used to say `journal_mode` first, with nothing waited — and a
+        // hub starting while a maintenance job held the database died on that line before it ever listened (1 to 2 starts
+        // in 100, measured on 2026-12-07 during the nightly trim). Should the database be in another process's hands for
+        // longer, all of this is tried again after a pause, for up to ten minutes (`openWithPatience`), instead of the
+        // hub exiting to be started over.
+        this.db = openWithPatience(
+            () => new Database(dbPath, { create: true, readwrite: true, strict: true }),
+            (db) => {
+                db.exec('PRAGMA busy_timeout = 5000')
+                db.exec('PRAGMA journal_mode = WAL')
+                db.exec('PRAGMA synchronous = NORMAL')
+                db.exec('PRAGMA foreign_keys = ON')
+                // 32 MiB SQLite page cache + in-memory temp B-trees to speed up cold
+                // reads and content search on large (~600 MB) production databases (OPT-24d).
+                db.exec('PRAGMA cache_size = -32000')
+                db.exec('PRAGMA temp_store = MEMORY')
+                // Pin the -wal sidecar truncation floor at 0. Bun's bundled SQLite
+                // (1.3.x) defaults journal_size_limit to 32768 rather than SQLite's
+                // native -1, but do not rely on that implicit default: pin it
+                // explicitly and tightly so any WAL reset (first write after a fully
+                // backfilled checkpoint, or a wrap at EOF) truncates the file back to
+                // zero instead of retaining a floor/high-water size. Production once
+                // showed a WAL stuck at its high-water mark for a whole process
+                // lifetime (resets never fired, likely a pinned reader mark) — when
+                // resets do fire, this guarantees they actually reclaim the space;
+                // live growth stays bounded by autocheckpoint (1000 pages).
+                db.exec('PRAGMA journal_size_limit = 0')
+                this.db = db
+                this.initSchema()
+            },
+        )
 
         if (dbPath !== ':memory:' && !dbPath.startsWith('file::memory:')) {
             for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
