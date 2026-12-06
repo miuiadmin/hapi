@@ -53,6 +53,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
 import kotlinx.coroutines.CoroutineScope
@@ -945,6 +946,73 @@ class ChatViewModelTest {
         assertEquals("All 420 tests pass.", (full.blocks.last() as AgentTextBlock).text)
         harness.viewModel.stop()
     }
+    /**
+     * The goal-mode banner in the pipeline (web `useGoalModeTransitionBanner`): opening a conversation that has no
+     * goal says nothing; the goal set under it → entered; cleared under it → exited; gone by itself five seconds
+     * after. The goals are the two fixtures', the later syncs are the gap handshake's.
+     */
+    @Test
+    fun `the goal-mode banner comes and goes as the session's goal changes under the open conversation`() = runTest {
+        val fixturesDir = File(
+            System.getProperty("hapi.fixtures.dir")
+                ?: error("hapi.fixtures.dir not set (app/build.gradle.kts testOptions)"),
+        )
+        fun wire(name: String): List<DecryptedMessage> {
+            val document = HapiJson.parseToJsonElement(File(fixturesDir, "chat/$name.json").readText()).jsonObject
+            val rawMessages = document.getValue("input").jsonObject.getValue("messages") as JsonArray
+            return rawMessages.map { HapiJson.decodeFromJsonElement(DecryptedMessage.serializer(), it.jsonObject) }
+        }
+        val (ask, goalSet) = wire("codex-thread-goal-updated")
+        // The cleared event is the other fixture's, made a moment older than nothing: it comes after the goal was set.
+        val goalCleared = wire("codex-thread-goal-cleared").last().copy(createdAt = goalSet.createdAt + 1000)
+        val first = listOf(ask.copy(seq = 1))
+        val withGoal = listOf(ask.copy(seq = 1), goalSet.copy(seq = 2))
+        val cleared = withGoal + goalCleared.copy(seq = 3)
+        fun response(messages: List<DecryptedMessage>, seq: Long) = MessagesResponse(
+            messages = messages,
+            page = page(
+                "latest", hasMore = false,
+                nextBeforeAt = messages.first().positionAt, nextBeforeSeq = 1,
+                snapshotHeadAt = messages.last().positionAt, snapshotHeadSeq = seq,
+            ),
+        )
+        val transport = GatedTransport()
+        val harness = Harness(this, transport)
+        harness.api.tailResponses += response(first, 1)
+        harness.viewModel.start()
+        harness.viewModel.uiState.first { it.blocks.isNotEmpty() }
+        runCurrent()
+        assertNull(harness.viewModel.goalBanner.value, "opening a conversation without a goal says nothing")
+
+        fun syncAgain() = transport.frames.trySend(
+            """{"type":"connection-changed","data":{"status":"connected","subscriptionId":"s","resume":"gap"}}"""
+        )
+        harness.api.tailResponses += response(withGoal, 2)
+        val queriesSeen = harness.api.queries.value.size + 1
+        syncAgain()
+        assertEquals(GoalBanner(GoalBannerKind.ENTERED, "Ship the pagination fix"), harness.viewModel.goalBanner.first { it != null })
+        harness.viewModel.uiState.first { it.sessionStatus?.goal != null }
+
+        // The goal event falls out of the tail window (it trims its oldest messages): not a goal that was cleared — no banner.
+        harness.viewModel.dismissGoalBanner()
+        harness.api.tailResponses += response(first, 3)
+        syncAgain()
+        val queriesSeen2 = harness.api.queries.value.size + 1
+        harness.api.queries.first { it.size > queriesSeen2 }
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(listOf("msg-user-541"), harness.messageWindows.open(SESSION_ID).state.value.messages.map { it.id }, "the goal event did leave the window")
+        assertNull(harness.viewModel.goalBanner.value, "a goal that merely left the window says nothing")
+
+        harness.api.tailResponses += response(cleared, 4)
+        syncAgain()
+        assertEquals(GoalBanner(GoalBannerKind.EXITED, "Ship the pagination fix"), harness.viewModel.goalBanner.first { it?.kind == GoalBannerKind.EXITED })
+        advanceTimeBy(GOAL_BANNER_AUTO_DISMISS_MS + 1)
+        runCurrent()
+        assertNull(harness.viewModel.goalBanner.value, "the banner goes by itself")
+        harness.viewModel.stop()
+    }
+
     @Test
     fun `OPT-27 cold-open failure auto-retries with 2s 4s 8s backoff, pauses in background, and resets on manual retry`() = runTest {
         val harness = Harness(this, ScriptedTransport(listOf("ok")))

@@ -1084,6 +1084,9 @@
     <string name="tool_answer_note">Примечание</string>
     <string name="chat_view_full_message">Показать сообщение целиком</string>
     <string name="chat_translate_input_on">Переводить мои сообщения на английский</string>
+    <string name="chat_goal_banner_entered">Режим цели</string>
+    <string name="chat_goal_banner_exited">Режим цели выключен</string>
+    <string name="chat_goal_banner_cleared">Режим цели завершён</string>
     <string name="chat_concise_view_enable">Краткий вид: только ваши сообщения и итоговые ответы</string>
     <string name="chat_concise_view_disable">Показать весь диалог</string>
     <string name="chat_translate_input_off">Не переводить мои сообщения</string>

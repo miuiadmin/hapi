@@ -233,6 +233,7 @@ internal fun ChatScreen(
     val scratchlistCount by viewModel.scratchlistCount.collectAsState()
     val cursorReopenGate by viewModel.cursorReopenGate.collectAsState()
     val cursorMigrationBanner by viewModel.cursorMigrationBanner.collectAsState()
+    val goalBanner by viewModel.goalBanner.collectAsState()
     // Web `resolveCursorReopenGate` text mapping: the definitive-missing and
     // checking reasons disable the affordances; a probe error keeps them
     // enabled with the unverified hint (#1084).
@@ -263,6 +264,7 @@ internal fun ChatScreen(
     var headerHeight by remember { mutableIntStateOf(0) }
     var noticesHeight by remember { mutableIntStateOf(0) }
     var composerStripHeight by remember { mutableIntStateOf(0) }
+    var composerCardHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -665,6 +667,7 @@ internal fun ChatScreen(
                             onContextClick = { configSheetOpen = true },
                             onPermissionClick = { configSheetOpen = true },
                             aboveCard = sendErrorLine,
+                            onCardHeightChanged = { composerCardHeight = it },
                             // The toolbar's gear opens the same sheet (web `composer.settings`).
                             onOpenSettings = { configSheetOpen = true },
                             onTextChange = viewModel::onComposerChange,
@@ -818,6 +821,15 @@ internal fun ChatScreen(
                 }
             }
         }
+    }
+    // Web `GoalModeBanner`: the web's toast card floating just above the composer's card for five seconds when the
+    // session's goal changes (entered / exited / ended); closed by its "x". Over the composer, under the pending panel.
+    goalBanner?.let { banner ->
+        GoalModeBanner(
+            banner = banner,
+            bottom = ComposerBottomPadding + with(density) { composerCardHeight.toDp() },
+            onDismiss = viewModel::dismissGoalBanner,
+        )
     }
     // What waits behind the tab on the thread's right edge (web `PendingPanelHost`):
     // over the thread and the composer together, from under the header's notices.

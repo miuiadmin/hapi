@@ -1071,6 +1071,9 @@
     <string name="tool_answer_note">Note</string>
     <string name="chat_view_full_message">View full message</string>
     <string name="chat_translate_input_on">Translate my messages to English</string>
+    <string name="chat_goal_banner_entered">Goal mode</string>
+    <string name="chat_goal_banner_exited">Goal mode exited</string>
+    <string name="chat_goal_banner_cleared">Goal mode ended</string>
     <string name="chat_concise_view_enable">Concise view: show only your messages and final replies</string>
     <string name="chat_concise_view_disable">Show full conversation</string>
     <string name="chat_translate_input_off">Stop translating my messages</string>

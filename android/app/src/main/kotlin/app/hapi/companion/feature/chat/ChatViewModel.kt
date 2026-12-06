@@ -82,6 +82,7 @@ import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupingOptions
 import app.hapi.protocol.chat.UserTextBlock
+import app.hapi.protocol.chat.ThreadGoal
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.aggregateResponseGroups
 import app.hapi.protocol.chat.buildConversationOutline
@@ -853,6 +854,9 @@ class ChatViewModel(
     // with Compose callbacks. Use queued Main (not Main.immediate), so a
     // synchronous completion cannot clear a job before its handle is assigned.
     private val uiScope = CoroutineScope(scope.coroutineContext + uiDispatcher)
+
+    /** The goal-mode banner (web `useGoalModeTransitionBanner`): what is up, and for how long. */
+    private val goalBannerState = GoalBannerState(uiScope)
     private val workerContext = scope.coroutineContext.minusKey(Job)
     private val router = SyncEventRouter(syncTargets)
     private val subscriptionKey = SseSubscriptionKey.Session(sessionId)
@@ -1362,6 +1366,11 @@ class ChatViewModel(
     private var previousGroups: List<ToolGroupBlock> = emptyList()
     internal val markdownCache = MarkdownRenderCache()
     private var previousMarkdownSources = emptySet<String>()
+    // Web `useGoalModeTransitionBanner`: the goal seen by the look before, whether there was a look, and the goal
+    // events the last look found in the window.
+    private var previousGoal: ThreadGoal? = null
+    private var goalSeen = false
+    private val knownGoalEvents = HashSet<String>()
 
     private class NormalizeCacheEntry(val source: WindowMessage, val normalized: NormalizedMessage?)
 
@@ -1437,6 +1446,12 @@ class ChatViewModel(
         val prefs = chatPrefs ?: return
         scope.launch { prefs.update { it.copy(conciseView = enabled) } }
     }
+
+    /** The goal-mode banner that is up (web `GoalModeBanner`'s `banner`); null when none. */
+    val goalBanner: StateFlow<GoalBanner?> get() = goalBannerState.banner
+
+    /** Closes the goal-mode banner (its "x"). */
+    fun dismissGoalBanner() = goalBannerState.dismiss()
 
     /**
      * The stop of this session and what is becoming of it (web `useStopSession`;
@@ -5440,6 +5455,24 @@ class ChatViewModel(
 
         val agentState = inputs.detail?.agentState
         val reduced = reduceChatBlocks(normalized, agentState)
+        // Web `useGoalModeTransitionBanner` (GoalModeBanner.tsx): a banner when the session's goal changes under
+        // the open conversation. Only while following the live tail: the history window may hold no goal event
+        // at all, and coming back to the tail is not the goal being set. Only when a goal event new to this
+        // conversation arrived: the tail window trims its oldest messages and is emptied while it resyncs, and a
+        // goal that merely fell out of the window was not cleared (the web keeps its goal state over the whole
+        // loaded list; the reducer here reads the window). The first look only records where things stand.
+        if (window.viewMode == MessageViewMode.Tail) {
+            val events = goalEventIds(normalized)
+            val fresh = events.any { it !in knownGoalEvents }
+            knownGoalEvents.addAll(events)
+            val goal = ThreadGoal.from(reduced.latestGoal)
+            if (!goalSeen || fresh) {
+                goalModeBanner(previousGoal, goalSeen, goal)?.let(goalBannerState::show)
+                previousGoal = goal
+                goalSeen = true
+            }
+            knownGoalEvents.retainAll(events.toSet())
+        }
         // Derived before projection: the visible blocks below drop tool
         // results and children, but the status derivation needs both.
         val sessionStatus = buildSessionStatusData(

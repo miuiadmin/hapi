@@ -902,6 +902,9 @@
     <string name="tool_answer_note">メモ</string>
     <string name="chat_view_full_message">メッセージ全文を表示</string>
     <string name="chat_translate_input_on">メッセージを英語に翻訳</string>
+    <string name="chat_goal_banner_entered">ゴールモード</string>
+    <string name="chat_goal_banner_exited">ゴールモードを退出しました</string>
+    <string name="chat_goal_banner_cleared">ゴールモードが終了しました</string>
     <string name="chat_concise_view_enable">簡易表示：自分のメッセージと最終回答のみ表示</string>
     <string name="chat_concise_view_disable">会話をすべて表示</string>
     <string name="settings_chat_concise_view">簡易表示</string>
