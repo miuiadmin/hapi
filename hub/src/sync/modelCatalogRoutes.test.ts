@@ -521,11 +521,14 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
             h.reports['m-work'] = new Error('dsh did not answer')
 
             for (let attempt = 1; attempt <= 3; attempt += 1) {
+                // The read before is over (the probe it ends with was asked for): a heartbeat that comes while a read is
+                // still under way is not an attempt, and a fixed wait let that happen on a loaded machine.
+                await until(() => h.probeCalls.length >= attempt, 'the read before to be over')
                 h.clock.now += 60_000
                 h.service.handleMachineAlive('m-work', true, F2)
                 await until(() => h.collectCalls.length === 1 + attempt, `read attempt ${attempt}`)
-                await delay(20)
             }
+            await until(() => h.probeCalls.length >= 4, 'the third read to be over')
             // The machine's record is as it was: nothing half-read took its place.
             expect((await stored(h)).machines['m-work']?.dsh?.status).toBe('routes')
             expect((await stored(h)).machines['m-work']?.setupFingerprint).toBe(F1)
