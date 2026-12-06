@@ -963,6 +963,65 @@ describe('startRunnerRelay', () => {
                 vi.useRealTimers()
             }
         })
+
+        it('the socket is opened again with a call under way: the new socket, as it opens, tells the hub that call is gone — first thing, and once', async () => {
+            const { gateway, finish } = await streamingGateway()
+            const keys = keyStore([dshKey(gateway.baseUrl, 'sk-dsh-real')])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            await streamingCall(gateway, socket, 7)
+            // The hub has fallen silent on the relay socket: opened again at once, the call under way ends with it.
+            const lastHeard = Date.now()
+            const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => lastHeard + 31_000)
+            try {
+                relay.hubSocket('disconnected', hubEntry)
+                relay.hubSocket('connected', hubEntry)
+            } finally {
+                dateSpy.mockRestore()
+            }
+            await gateway.closed
+            expect(sockets).toHaveLength(2)
+            // The hub would else keep the call on the old socket until the old socket's closing reached it — which, on a socket let go of for being silent, may be never — or until its drain ran out.
+            sockets[1]!.open()
+            expect(sockets[1]!.textFrames()).toEqual([{ t: 'gone', ids: [7] }])
+            expect(await waitForAudit('calls-gone')).toEqual({ event: 'calls-gone', ids: 1 })
+            expect(await waitForAudit('call')).toMatchObject({ gateway: 'src_bbbbbbbb', end: 'error', reason: 'the relay socket was opened again' })
+            // A call made on the new socket goes to the gateway from there; and the next time the socket is opened again with nothing cut, nothing is said.
+            const fresh = sockets[1]!
+            const source = gatewayOf('src_bbbbbbbb', 'dsh', 'anthropic-messages', gateway.baseUrl)
+            fresh.receiveText(JSON.stringify({ t: 'register', session: 'sess-2', tokenHash: 'hash-2', sources: [source] }))
+            await waitForAudit('session-admitted', 1)
+            fresh.receiveText(JSON.stringify({ t: 'open', id: 8, session: 'sess-2', tokenHash: 'hash-2', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            await vi.waitFor(() => expect(gateway.seen).toHaveLength(2), { timeout: 4000, interval: 20 })
+            finish()
+            expect(await waitForEndOf(fresh, 8)).toEqual({ t: 'end', id: 8 })
+            relay.hubSocket('disconnected', hubEntry)
+            const again = Date.now()
+            const spy = vi.spyOn(Date, 'now').mockImplementation(() => again + 31_000)
+            try {
+                relay.hubSocket('connected', hubEntry)
+            } finally {
+                spy.mockRestore()
+            }
+            await vi.waitFor(() => expect(sockets).toHaveLength(3), { timeout: 4000, interval: 20 })
+            sockets[2]!.open()
+            expect(sockets[2]!.textFrames()).toEqual([])
+            expect(audits().filter((audit) => audit.event === 'calls-gone')).toHaveLength(1)
+        })
+
+        it('the socket dies with a call under way: the socket the runner opens after it says, as it opens, that the call is gone', async () => {
+            const { gateway } = await streamingGateway()
+            const keys = keyStore([dshKey(gateway.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            await streamingCall(gateway, socket, 8)
+            socket.closeFromServer(1006, 'abnormal closure')
+            await gateway.closed
+            expect(await waitForAudit('call')).toMatchObject({ gateway: 'src_bbbbbbbb', end: 'error', reason: 'the connection to the hub dropped' })
+            await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
+            sockets[1]!.open()
+            expect(sockets[1]!.textFrames()).toEqual([{ t: 'gone', ids: [8] }])
+        })
     })
 
     describe('register', () => {
@@ -1703,12 +1762,13 @@ describe('startRunnerRelay', () => {
             await waitForAudit('session-admitted')
 
             socket.receiveText(JSON.stringify({ t: 'open', id: 20, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/hang-ttfb', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
+            // Each wait has its own code, as the hub keeps it in its record: the gateway's answer did not begin; it began and then said nothing.
             const err20 = await waitForEndOf(socket, 20)
-            expect(err20).toMatchObject({ t: 'error', id: 20 })
+            expect(err20).toMatchObject({ t: 'error', id: 20, code: 'gateway-first-byte-timeout' })
 
             socket.receiveText(JSON.stringify({ t: 'open', id: 21, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/hang-data', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
             const err21 = await waitForEndOf(socket, 21)
-            expect(err21).toMatchObject({ t: 'error', id: 21 })
+            expect(err21).toMatchObject({ t: 'error', id: 21, code: 'gateway-stream-idle-timeout' })
         })
     })
 

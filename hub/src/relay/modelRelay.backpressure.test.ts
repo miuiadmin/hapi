@@ -62,7 +62,8 @@ async function startHub(relay: ModelRelayService, backpressureLimit: number): Pr
 
 interface RunnerView {
     text: Array<Record<string, unknown>>
-    binaries: Array<{ id: number; bytes: number }>
+    /** What the hub sent as bytes: the request bodies, in 64 KiB pieces, each piece behind its stream id. */
+    binaries: Array<{ id: number; bytes: number; data: Uint8Array }>
     closed: { code: number; reason: string } | null
 }
 
@@ -79,7 +80,7 @@ function runnerOn(port: number): RunnerView & { whenOpened: Promise<void> } {
         if (typeof data === 'string') view.text.push(JSON.parse(data) as Record<string, unknown>)
         else {
             const bytes = new Uint8Array(data as ArrayBuffer)
-            view.binaries.push({ id: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0), bytes: bytes.byteLength - 4 })
+            view.binaries.push({ id: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0), bytes: bytes.byteLength - 4, data: bytes.slice(4) })
         }
     }
     ws.onclose = (event) => { view.closed = { code: event.code, reason: event.reason } }
@@ -176,26 +177,35 @@ describe('frames behind a big request body on a runner\'s relay socket, on real 
         silent.push(runner)
         await runner.opened
         const token = relay.tokenFor({ sessionId: 's1', machine: 'm-home', gateways: [{ sourceId: WORK, agent: 'claude' }] })
-        // Two sessions' calls: the second's frames come while the first's body is still waiting (the runner reads nothing).
+        // Two sessions' calls, to a runner that reads nothing. The body goes in 64 KiB pieces: the first piece past
+        // the limit is what Bun drops, and the call it belonged to is ended at once — not when a whole body's frame is turned away.
         const size = 8 * MiB
         const [first, second] = await Promise.all([
             relay.call(request(token, size), 'claude', WORK, '/v1/messages'),
             relay.call(request(token, size), 'claude', WORK, '/v1/messages'),
         ])
-        // One call was handed over and ends with the hub closing the socket, as a runner going away is
-        // written; the other — whichever resumed last — is the one whose `open` Bun could not queue.
         // (The two resume in the order their bodies were read in, which is not the call's to choose.)
-        const messages = (await Promise.all([first, second].map(async (response) => (await readWhole(response.body!)).at(-1)!)))
-            .map((frame) => (frame.payload as { message: string }).message)
-            .sort()
-        expect(messages).toEqual(["the machine holding this gateway's key could not be reached just now", "the machine holding this gateway's key went away"])
-        // Newest first: the call that was handed over ended when the runner's closing reached the hub.
+        expect([first.status, second.status].sort()).toEqual([200, 503])
+        const cut = first.status === 200 ? first : second
+        const other = first.status === 200 ? second : first
+        expect(cut.status).toBe(200)
+        // The call whose piece Bun could not queue: the session's answer ends with the hub's error frame, and the socket is closed.
+        const frames = await readWhole(cut.body!)
+        expect(frames.at(-1)).toEqual({ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key could not be reached just now" } })
+        expect(relay.isConnected('m-work')).toBe(false)
+        // The other call resumes after that, and is not handed to a socket that is closing: refused in plain words.
+        expect(other.status).toBe(503)
+        expect(await other.json()).toEqual({ type: 'error', error: { type: 'api_error', message: "no machine holding this gateway's key is connected to the hub right now" } })
+        // Newest first: the refusal, then the call that was handed to and cut.
         await until(() => relay.recentCalls().length === 2, 'both rows')
-        expect(relay.recentCalls().map((row) => [row.end, row.reason])).toEqual([['error', 'runner went away'], ['error', 'a frame to the holder was dropped']])
-        expect(relay.recentCalls().map((row) => row.bytesIn)).toEqual([size, size])
+        expect(relay.recentCalls().map((row) => [row.end, row.reason])).toEqual([
+            ['refused', "no machine holding this gateway's key is connected to the hub right now"],
+            ['error', 'a frame to the holder was dropped'],
+        ])
+        expect(relay.recentCalls().map((row) => row.bytesIn)).toEqual([0, size])
     }, 30_000)
 
-    it('with room for the bodies (the hub sets twice the largest one) both calls go through whole, and nothing is closed', async () => {
+    it('with room for the bodies (the hub sets twice the largest one) both calls go through whole — each in 64 KiB pieces, in order — and nothing is closed', async () => {
         const { relay, port } = await setup(2 * MiB)
         const runner = runnerOn(port)
         await runner.whenOpened
@@ -207,9 +217,29 @@ describe('frames behind a big request body on a runner\'s relay socket, on real 
         ])
         expect(first.status).toBe(200)
         expect(second.status).toBe(200)
-        await until(() => runner.binaries.length === 2, 'both bodies')
+        // 64 KiB pieces stay well under the 1 MiB a WebSocket frame may have through a CDN in front of the hub, and never head-of-line block the small frames.
+        const pieces = Math.ceil(size / (64 * 1024))
+        await until(() => runner.binaries.length === 2 * pieces, 'both bodies in pieces')
         expect(opened(runner).sort((a, b) => a - b)).toEqual([1, 2])
-        expect(runner.binaries.map((frame) => [frame.id, frame.bytes]).sort((a, b) => a[0] - b[0])).toEqual([[1, size], [2, size]])
+        const of = (id: number) => runner.binaries.filter((frame) => frame.id === id)
+        const expected = [...Array(pieces - 1).fill(64 * 1024), size - (pieces - 1) * 64 * 1024]
+        expect(of(1).map((frame) => frame.bytes)).toEqual(expected)
+        expect(of(2).map((frame) => frame.bytes)).toEqual(expected)
+        // In order: all of the first call's body, then all of the second's; and the bytes are the request's, whole.
+        expect(runner.binaries.slice(0, pieces).every((frame) => frame.id === 1)).toBe(true)
+        expect(runner.binaries.slice(pieces).every((frame) => frame.id === 2)).toBe(true)
+        const want = new Uint8Array(size)
+        want.set(utf8.encode('{"model":"made-up-model","padding":"'), 0)
+        for (const id of [1, 2]) {
+            const got = new Uint8Array(size)
+            let at = 0
+            for (const frame of of(id)) {
+                got.set(frame.data, at)
+                at += frame.data.byteLength
+            }
+            expect(at).toBe(size)
+            expect(Buffer.compare(Buffer.from(got), Buffer.from(want))).toBe(0)
+        }
         expect(runner.closed).toBeNull()
         expect(sha(token)).toHaveLength(64)
         await first.body!.cancel()

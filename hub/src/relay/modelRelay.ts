@@ -129,7 +129,7 @@ interface SocketWatchdogState {
 type RelaySocket = import('bun').ServerWebSocket<{ machineId: string; relayPing?: ReturnType<typeof setInterval>; heardFrom?: number }>
 type End = 'ok' | 'cancelled' | 'error'
 /** What a runner may say of an error it reports, as the hub keeps it in its record (`MODEL_CALL_REASON_CODES`); anything else is `runner-error`. */
-const RUNNER_ERROR_CODES = new Set<string>(['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-timeout', 'gateway-unreachable-tls'])
+const RUNNER_ERROR_CODES = new Set<string>(['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-timeout', 'gateway-unreachable-tls', 'gateway-first-byte-timeout', 'gateway-stream-idle-timeout'])
 const runnerCode = (code: unknown): ModelCallReasonCode => (typeof code === 'string' && RUNNER_ERROR_CODES.has(code) ? code as ModelCallReasonCode : 'runner-error')
 
 /** A session keeps at most this many tokens; an older one beyond that is withdrawn (a dsh process keeps the one it was started with, so it is the oldest that go last). */
@@ -234,8 +234,14 @@ export interface ModelRelayDeps {
      * tests need); absent, the default waits for that show.
      */
     pongTimeoutMs?: number
-    /** How long the hub waits for the runner to own up to a call. Given, it is kept to for every runner; absent, a runner of an earlier build, which never says ack, is only asked whether it is there. */
+    /**
+     * How long the hub waits for the runner to own up to a call. Absent, a runner of an earlier build, which never
+     * says ack, is only asked whether it is still there when the wait runs out; given, every runner is kept to the
+     * wait (which is what the tests of the waits need) unless `ackRequired` says otherwise.
+     */
     ackTimeoutMs?: number
+    /** Whether a runner of an earlier build, which never says ack, is kept to `ackTimeoutMs` too: by default only when `ackTimeoutMs` is given without this. */
+    ackRequired?: boolean
     /** How long the hub waits for the gateway's answer to begin. */
     ttfbTimeoutMs?: number
     /** How long the gateway's stream may say nothing once it began. */
@@ -333,7 +339,7 @@ export class ModelRelayService {
         this.pongTimeoutMs = deps.pongTimeoutMs ?? MODEL_RELAY_PONG_TIMEOUT_MS
         this.enforceAppPong = deps.pongTimeoutMs !== undefined
         this.ackTimeoutMs = deps.ackTimeoutMs ?? MODEL_RELAY_ACK_TIMEOUT_MS
-        this.enforceAckTimeout = deps.ackTimeoutMs !== undefined
+        this.enforceAckTimeout = deps.ackRequired ?? deps.ackTimeoutMs !== undefined
         this.ttfbTimeoutMs = deps.ttfbTimeoutMs ?? MODEL_RELAY_TTFB_TIMEOUT_MS
         this.dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
         this.streamHighWaterMarkBytes = deps.streamHighWaterMarkBytes ?? DEFAULT_STREAM_HIGH_WATER_MARK_BYTES
@@ -689,7 +695,7 @@ export class ModelRelayService {
         if (state) state.lastPongAt = ws.data.heardFrom
         if (typeof message === 'string') {
             // A frame that is not JSON is the runner's doing, not Bun's to catch: dropped, said, and the socket stays.
-            let frame: { t: string; id?: number; ts?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
+            let frame: { t: string; id?: number; ids?: unknown; ts?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
             try {
                 frame = JSON.parse(message)
             } catch {
@@ -713,6 +719,22 @@ export class ModelRelayService {
                     stream.acked = true
                     clearTimeout(stream.ackTimer)
                     stream.ackTimer = undefined
+                }
+                return
+            }
+            if (frame.t === 'gone') {
+                // The runner let go of a relay socket of its own while these calls were on it — it opened the socket again, or the socket
+                // died — so they will not be answered. Said on the new socket: the old one may be dead both ways (that is usually why it
+                // was let go of), and without this the calls would wait for its closing, or for the drain, to be ended.
+                if (state) state.supportsProtocolV2 = true
+                for (const id of Array.isArray(frame.ids) ? frame.ids.slice(0, 512) : []) {
+                    if (typeof id !== 'number') continue
+                    const stream = this.streams.get(id)
+                    // Only calls of this runner's own earlier socket: what is on another machine's socket, or on this one, is not the runner's to end.
+                    if (!stream || stream.done || stream.ws === ws || stream.ws.data.machineId !== ws.data.machineId) continue
+                    this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key went away" }))
+                    this.finish(stream, 'error', 'runner went away', 'holder-went-away')
+                    this.closeController(stream)
                 }
                 return
             }
@@ -887,8 +909,7 @@ export class ModelRelayService {
             const state = this.socketState.get(holder)
             if (holder.readyState !== 1 || state?.supportsProtocolV2 || this.enforceAckTimeout) {
                 this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key did not acknowledge the call in time" }))
-                // No code of its own: the runner did not do its part, and what it did not do is said in the sentence.
-                this.abortAt(stream, 'error', 'runner ack timeout')
+                this.abortAt(stream, 'error', 'runner ack timeout', 'runner-ack-timeout')
                 this.closeController(stream)
                 return
             }
@@ -905,7 +926,7 @@ export class ModelRelayService {
         stream.ttfbTimer = setTimeout(() => {
             if (stream.done || stream.headReceived) return
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway did not respond within ${Math.round(this.ttfbTimeoutMs / 1000)} s` }))
-            this.abortAt(stream, 'error', `ttfb timeout (${this.ttfbTimeoutMs} ms)`, 'gateway-unreachable-timeout')
+            this.abortAt(stream, 'error', `ttfb timeout (${this.ttfbTimeoutMs} ms)`, 'gateway-first-byte-timeout')
             this.closeController(stream)
         }, this.ttfbTimeoutMs)
         stream.ttfbTimer.unref?.()
@@ -1035,7 +1056,7 @@ export class ModelRelayService {
         stream.dataIdleTimer = setTimeout(() => {
             if (stream.done) return
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway stream stalled for ${Math.round(this.dataIdleTimeoutMs / 1000)} s` }))
-            this.abortAt(stream, 'error', `stream idle timeout (${this.dataIdleTimeoutMs} ms)`, 'gateway-unreachable-timeout')
+            this.abortAt(stream, 'error', `stream idle timeout (${this.dataIdleTimeoutMs} ms)`, 'gateway-stream-idle-timeout')
             this.closeController(stream)
         }, this.dataIdleTimeoutMs)
         stream.dataIdleTimer.unref?.()

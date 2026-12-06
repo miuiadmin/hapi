@@ -836,6 +836,38 @@ describe('the entry a session calls', () => {
         await res1.body!.cancel()
     })
 
+    it('a runner that let go of a socket of its own while a call was under way on it says so on its new socket: the call ends at once, as the holder going away, and the old socket — with nothing left on it — is let go of', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 5_000 })
+        const first = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        // The runner opens its socket again: the first one has the call under way, so the hub keeps it for the drain.
+        const second = h.connect('m-work')
+        expect(first.closed).toBeNull()
+        expect(rows(h)).toEqual([])
+        // On the new socket the runner says the call of the old one is gone (an id nobody knows, and one that is not a number, are nothing).
+        h.relay.onMessage(asSocket(second), JSON.stringify({ t: 'gone', ids: [1, 999, 'x'] }))
+        expect(await readAnswer(res.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key went away" } }], ended: true })
+        expect(rows(h).map((row) => [row.end, row.reason, row.reasonCode, row.provider])).toEqual([['error', 'runner went away', 'holder-went-away', 'm-work']])
+        expect(first.closed).toEqual({ code: 4001, reason: 'replaced by a newer connection of the same runner' })
+        expect(second.closed).toBeNull()
+    })
+
+    it('what a runner says is gone ends only the calls that were on a socket of its own that is no more — not those on its current socket, nor on another machine\'s', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 5_000 })
+        const work = h.connect('m-work')
+        const home = h.connect('m-home')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude'], [HOME, 'claude']])
+        const onHome = await call(h, request(token, 'claude', HOME, MESSAGES, { body: BODY }), 'claude', HOME, MESSAGES)
+        const onWork = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'gone', ids: [1, 2] }))
+        expect(rows(h)).toEqual([])
+        // Both calls are still their sessions' to end.
+        await onHome.body!.cancel()
+        await onWork.body!.cancel()
+        expect(rows(h).map((row) => [row.provider, row.end])).toEqual([['m-work', 'cancelled'], ['m-home', 'cancelled']])
+    })
+
     it('chunks request bodies larger than 64 KiB into 64 KiB binary frames (OPT-14)', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')
@@ -905,6 +937,7 @@ describe('the entry a session calls', () => {
         expect(ans1.ended).toBe(true)
         expect(ans1.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w1).some((f) => f.t === 'abort' && f.reason === 'runner ack timeout')).toBe(true)
+        expect(rows(h1).map((row) => why(row))).toEqual([{ end: 'error', reason: 'runner ack timeout', reasonCode: 'runner-ack-timeout', status: null }])
 
         // 2) ACK received cancels ackTimer; TTFB timeout still catches missing HEAD
         const h2 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 500 })
@@ -916,6 +949,7 @@ describe('the entry a session calls', () => {
         expect(ans2.ended).toBe(true)
         expect(ans2.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w2).some((f) => f.t === 'abort' && String(f.reason).startsWith('ttfb timeout'))).toBe(true)
+        expect(rows(h2).map((row) => why(row))).toEqual([{ end: 'error', reason: 'ttfb timeout (80 ms)', reasonCode: 'gateway-first-byte-timeout', status: null }])
 
         // 3) HEAD received cancels ttfbTimer; DATA idle timeout catches stalled stream
         const h3 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 60 })
@@ -927,6 +961,8 @@ describe('the entry a session calls', () => {
         expect(ans3.ended).toBe(true)
         expect(ans3.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w3).some((f) => f.t === 'abort' && String(f.reason).startsWith('stream idle timeout'))).toBe(true)
+        // The gateway's head came, so the row says what it answered.
+        expect(rows(h3).map((row) => why(row))).toEqual([{ end: 'error', reason: 'stream idle timeout (60 ms)', reasonCode: 'gateway-stream-idle-timeout', status: 200 }])
     })
 
     it('aborts slow downstream stream when queued bytes breach streamHighWaterMarkBytes (OPT-14)', async () => {
@@ -1225,10 +1261,10 @@ describe('the record of calls says why, in a code, and what the gateway answered
         h.relay.setCatalog({ ...whole, sources: [] })
         expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).status).toBe(404)
         expect(why(rows(h)[0]!)).toEqual({ end: 'refused', reason: 'no such gateway', reasonCode: 'gateway-unknown', status: null })
-        // And each code a runner may report is kept as it came — the ones of a runner that does not know the token, holds no key, or cannot reach the gateway three ways.
+        // And each code a runner may report is kept as it came — the ones of a runner that does not know the token, holds no key, cannot reach the gateway three ways, or gave up on the gateway's answer itself.
         h.relay.setCatalog(whole)
         const work = h.connect('m-work')
-        const reported = ['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-tls', 'gateway-unreachable-timeout']
+        const reported = ['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-tls', 'gateway-unreachable-timeout', 'gateway-first-byte-timeout', 'gateway-stream-idle-timeout']
         for (const [index, code] of reported.entries()) {
             const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
             h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: index + 1, message: 'no', code }))
