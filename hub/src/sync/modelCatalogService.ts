@@ -162,6 +162,12 @@ export class ModelCatalogError extends Error {
 
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200)
 
+/** Whether a call to a machine failed because nobody there has registered the handler for it (what the hub's RPC layer says as `RPC handler not registered`). */
+function handlerNotRegistered(error: unknown): boolean {
+    const said = error as { name?: unknown; code?: unknown } | null
+    return said?.name === 'RpcTargetMissingError' && said?.code === 'handler-not-registered'
+}
+
 /** Why a machine could not be read, as a short code the page puts into words. */
 function readErrorCode(error: unknown): string {
     if (error instanceof z.ZodError) return 'bad-answer'
@@ -224,6 +230,13 @@ export class ModelCatalogService {
     private readonly reachability = new ModelReachabilityCache()
     private readonly inFlight = new Set<string>()
     private readonly probedAt = new Map<string, number>()
+    /**
+     * Machines whose gateways could not be tried because their runner had no
+     * handler for the probe yet: the sessions' processes register it, and
+     * right after a hub's start they are not back. Not a result — the gateways
+     * are tried again as soon as one of them registers it.
+     */
+    private readonly probeAwaitingHandler = new Set<string>()
     /** The fingerprint of a machine's setup files as its runner last reported it. */
     private readonly latestFingerprint = new Map<string, string>()
     private readonly recollectAt = new Map<string, number>()
@@ -399,7 +412,13 @@ export class ModelCatalogService {
     // -----------------------------------------------------------------------
 
     handleRpcRegister(event: RpcRegisterEvent): void {
-        if (this.broken || event.namespace !== 'default' || event.method !== 'collect-model-setup') return
+        if (this.broken || event.namespace !== 'default') return
+        // The machine can be asked about its gateways now: what could not be tried before is tried at once.
+        if (event.method === 'probe-model-sources' && this.probeAwaitingHandler.delete(event.machineId)) {
+            void this.probeMachine(event.machineId, true).catch(() => undefined)
+            return
+        }
+        if (event.method !== 'collect-model-setup') return
         void this.ensureCollected(event.machineId).catch(() => undefined)
     }
 
@@ -567,7 +586,9 @@ export class ModelCatalogService {
      * Try, from one machine, the gateways it holds a key for — with that key, which
      * stays on the machine — and read the models each lists. Nothing is asked
      * about the other gateways: they are reached through the machines that hold
-     * their keys. Says why nothing was tried, with a short code.
+     * their keys. Says why nothing was tried, with a short code — `handlers-not-registered`
+     * when the machine has no handler for the probe yet, which is not a result:
+     * the gateways are tried again as soon as it has.
      */
     async probeMachine(machineId: string, force = false): Promise<{ ok: true } | { ok: false; code: string }> {
         if (this.broken) return { ok: false, code: 'catalog-broken' }
@@ -596,6 +617,7 @@ export class ModelCatalogService {
         this.inFlight.add(key)
         try {
             const response = await this.deps.probe(machineId, request)
+            this.probeAwaitingHandler.delete(machineId)
             this.reachability.record(machineId, response.results, this.now())
             this.probedAt.set(machineId, this.now())
             await this.commit((current) => {
@@ -618,6 +640,15 @@ export class ModelCatalogService {
             })
             return { ok: true }
         } catch (error) {
+            // Nobody on the machine answers the probe yet (its sessions' processes register the handler; after a hub's
+            // start they are not back): not a result and not the runner's failure. Tried again once one registers it.
+            if (handlerNotRegistered(error)) {
+                if (!this.probeAwaitingHandler.has(machineId)) {
+                    this.probeAwaitingHandler.add(machineId)
+                    this.warn(`the gateways of machine ${machineId} cannot be tried yet: its runner has not registered a handler for probe-model-sources (the sessions' processes are not back?); they are tried again as soon as one is`)
+                }
+                return { ok: false, code: 'handlers-not-registered' }
+            }
             this.warn(`could not try the gateways from machine ${machineId}: ${describe(error)}`)
             return { ok: false, code: 'probe-failed' }
         } finally {
@@ -1051,6 +1082,7 @@ export class ModelCatalogService {
         if (withdrawn > 0) this.warn(`switched off: ${withdrawn} session token(s) withdrawn`)
         this.reachability.forgetAll()
         this.probedAt.clear()
+        this.probeAwaitingHandler.clear()
         this.recollectAt.clear()
         this.recollectFailures.clear()
         if (had) this.deps.onCatalogChanged({ catalog: null })

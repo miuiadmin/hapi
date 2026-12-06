@@ -53,6 +53,8 @@ interface Harness {
     changed: number
     /** How many times a runner was asked about its machine. */
     reads: number
+    /** Run before a runner answers a probe; may throw, as the hub's RPC layer does when nobody registered the handler. */
+    beforeProbe: ((machineId: string, request: ProbeModelSourcesRequest) => Promise<void>) | null
     clock: { now: number }
     deps: ModelCatalogServiceDeps
 }
@@ -82,6 +84,7 @@ async function setup(): Promise<Harness> {
         tokens: [],
         changed: 0,
         reads: 0,
+        beforeProbe: null,
         clock: { now: 1_000 },
         deps: null as unknown as ModelCatalogServiceDeps,
     }
@@ -94,6 +97,7 @@ async function setup(): Promise<Harness> {
             return structuredClone(report)
         },
         probe: async (machineId: string, request: ProbeModelSourcesRequest) => {
+            if (h.beforeProbe) await h.beforeProbe(machineId, request)
             h.probes.push({ machineId, request })
             const results = request.sources.map((source) => {
                 // A gateway lists its models for Claude Code; for dsh only when the test says so.
@@ -791,6 +795,100 @@ describe('what the page can see', () => {
             } finally {
                 spy.mockRestore()
             }
+        })
+    })
+
+    describe('trying the gateways from a machine before its runner has a handler for that', () => {
+        /** What the hub's RPC layer throws when nobody has registered `<machine>:probe-model-sources` — the sessions' processes register it, and right after a hub restart they are not back yet. */
+        const notRegistered = (machineId: string): Error => Object.assign(new Error(`RPC handler not registered: ${machineId}:probe-model-sources`), { name: 'RpcTargetMissingError', code: 'handler-not-registered' })
+        const rowOf = async (h: Harness, machineId: string) => (await h.service.status()).machines.find((row) => row.machineId === machineId)!
+        /** Waits until the condition holds (and fails the test if it never does). */
+        const until = async (condition: () => boolean | Promise<boolean>): Promise<void> => {
+            const started = Date.now()
+            while (!(await condition())) {
+                if (Date.now() - started > 3000) throw new Error('timed out waiting')
+                await delay(5)
+            }
+        }
+
+        it('is not a result: nothing is recorded of the gateways, and they are tried again at once once the handler is registered', async () => {
+            const h = await setup()
+            let registered = false
+            h.beforeProbe = async (machineId) => { if (!registered) throw notRegistered(machineId) }
+            const warnings: string[] = []
+            const spy = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) })
+            try {
+                await h.service.collectMachine('m-home')
+            } finally {
+                spy.mockRestore()
+            }
+            // No answer was had, so none is recorded: not a failure of the runner's, and the gateways' reachability is simply not known.
+            expect(h.probes).toEqual([])
+            expect((await rowOf(h, 'm-home')).reachability).toEqual({})
+            expect((await rowOf(h, 'm-home')).lastReadError).toBeNull()
+            expect(warnings.filter((line) => line.includes('could not try the gateways'))).toEqual([])
+            expect(warnings.join('\n')).toMatch(/has not registered .*probe-model-sources/)
+            // The owner's own "try again" from the page says the same, with its own code.
+            expect(await h.service.probeMachine('m-home', true)).toEqual({ ok: false, code: 'handlers-not-registered' })
+            // The picker meanwhile answers what it can: a gateway is usable while the machine holding its key is connected, reachability or not.
+            const rowsBefore = (await h.service.listClaudeModels('m-home'))!.availableModels!
+            expect(rowsBefore.length).toBeGreaterThan(1)
+            expect(rowsBefore.slice(1).every((row) => (row.available ?? true) === true)).toBe(true)
+
+            // A handler of another name being registered changes nothing.
+            h.service.handleRpcRegister({ machineId: 'm-home', method: 'list-claude-models', namespace: 'default' })
+            await delay(40)
+            expect(h.probes).toEqual([])
+
+            // The machine's session process registers the handler: tried again at once, and now there is an answer.
+            registered = true
+            h.service.handleRpcRegister({ machineId: 'm-home', method: 'probe-model-sources', namespace: 'default' })
+            const home = (await h.service.status())!.catalog!.sources[0]!.id
+            await until(async () => Object.keys((await rowOf(h, 'm-home')).reachability).length > 0)
+            expect(h.probes).toHaveLength(1)
+            expect((await rowOf(h, 'm-home')).reachability[home]).toMatchObject({ claude: { state: 'reachable' } })
+            // The picker says the same as before (the answer only adds what the settings page shows).
+            const rowsAfter = (await h.service.listClaudeModels('m-home'))!.availableModels!
+            expect(rowsAfter.map((row) => [row.value, row.available ?? true])).toEqual(rowsBefore.map((row) => [row.value, row.available ?? true]))
+            // Only once: the handler registering again does not try the gateways again right away.
+            h.service.handleRpcRegister({ machineId: 'm-home', method: 'probe-model-sources', namespace: 'default' })
+            await delay(60)
+            expect(h.probes).toHaveLength(1)
+        })
+
+        it('said once: a heartbeat meanwhile that fails the same way adds no line', async () => {
+            const h = await setup()
+            h.beforeProbe = async (machineId) => { throw notRegistered(machineId) }
+            const warnings: string[] = []
+            const spy = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) })
+            try {
+                await h.service.collectMachine('m-home')
+                for (let beat = 0; beat < 3; beat += 1) {
+                    h.service.handleMachineAlive('m-home', true)
+                    await delay(20)
+                }
+            } finally {
+                spy.mockRestore()
+            }
+            expect(warnings.filter((line) => line.includes('has not registered'))).toHaveLength(1)
+        })
+
+        it('a probe that fails for any other reason is a failure as before, and is not tried again on a registration', async () => {
+            const h = await setup()
+            h.beforeProbe = async () => { throw Object.assign(new Error('RPC request timed out'), { name: 'RpcTimeoutError' }) }
+            const warnings: string[] = []
+            const spy = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) })
+            try {
+                await h.service.collectMachine('m-home')
+            } finally {
+                spy.mockRestore()
+            }
+            expect(warnings.filter((line) => line.includes('could not try the gateways'))).toHaveLength(1)
+            expect(await h.service.probeMachine('m-home', true)).toEqual({ ok: false, code: 'probe-failed' })
+            const probesBefore = h.probes.length
+            h.service.handleRpcRegister({ machineId: 'm-home', method: 'probe-model-sources', namespace: 'default' })
+            await delay(40)
+            expect(h.probes).toHaveLength(probesBefore)
         })
     })
 })
