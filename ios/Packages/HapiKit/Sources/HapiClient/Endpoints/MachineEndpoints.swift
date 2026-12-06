@@ -24,7 +24,10 @@ extension APIClient {
 
     /// `POST /api/machines/:id/spawn`. The response is discriminated on
     /// `type`, not HTTP status — a failed spawn is still HTTP 200 with
-    /// `.error`.
+    /// `.error`. The one exception is a picked model the machine cannot use
+    /// (a catalog model of a gateway that is out of reach): the hub answers
+    /// 409 `{error, code: 'model_unavailable', reasonCode}`, which arrives
+    /// as an ``APIError`` carrying the `reasonCode`.
     public func spawnSession(machineId: String, _ spawn: SpawnRequest) async throws -> SpawnResponse {
         try await request(
             .post,
@@ -80,5 +83,15 @@ extension APIClient {
     /// A-M3c (endpoint documented in `docs/api/client-contract/rest.md`).
     public func machineCodexModels(machineId: String) async throws -> CodexModelsResponse {
         try await request(.get, "/api/machines/\(encodePathComponent(machineId))/codex-models")
+    }
+
+    /// `GET /api/machines/:id/claude-models` — the machine's Claude models.
+    /// With the hub's model catalog active the rows are catalog rows under a
+    /// `catalogRevision` (each with its gateway and reachability); without
+    /// it the CLI's own list, and the pickers keep their built-in presets.
+    /// Both the session sheet and the create form read this route (the web
+    /// does the same; there is no session-scoped one).
+    public func machineClaudeModels(machineId: String) async throws -> ClaudeModelsResponse {
+        try await request(.get, "/api/machines/\(encodePathComponent(machineId))/claude-models")
     }
 }

@@ -51,6 +51,15 @@ enum AgentModelsState: Equatable {
     case failed(String)
 }
 
+/// The machine's Claude models (`GET /api/machines/:id/claude-models`). A
+/// failed fetch is not shown: the built-in presets stand in.
+enum ClaudeModelsState: Equatable {
+    case idle
+    case loading
+    case loaded(ClaudeModelsResponse)
+    case failed
+}
+
 /// What the discovered-model picker fetches: per machine, plus the target
 /// directory for directory-scoped flavors (`AgentModelCatalog.Scope`).
 struct AgentModelsRequest: Hashable {
@@ -134,10 +143,12 @@ struct NewSessionPrefsStore {
 /// Web reference: `web/src/components/NewSession/index.tsx`.
 ///
 /// Option matrix (web create form):
-/// - model pickers: claude (static presets), codex (machine catalog; hidden
-///   when the runner lacks the RPC) and the `AgentModelCatalog` flavors —
-///   agy/cursor/dsh/pi per machine, copilot/grok/kimi/opencode once the
-///   directory exists. Cursor is a flat list of ACP ids (no variant drill-down).
+/// - model pickers: claude (the machine's catalog once the hub's model
+///   catalog answered, else the built-in presets), codex (machine catalog;
+///   hidden when the runner lacks the RPC) and the `AgentModelCatalog`
+///   flavors — agy/cursor/dsh/pi per machine, copilot/grok/kimi/opencode once
+///   the directory exists. Cursor is a flat list of ACP ids (no variant
+///   drill-down).
 /// - effort: claude static levels, grok per-model efforts, pi thinking
 ///   levels; reasoning effort: codex catalog, opencode variants.
 /// - `startingMode` stays unset → the runner spawns `'remote'` (pty deferred).
@@ -169,6 +180,7 @@ final class NewSessionModel {
     var suggestions: [String] { directoryInput.suggestions }
     private(set) var codexModels: CodexModelsState = .hidden
     private(set) var agentModels: AgentModelsState = .hidden
+    private(set) var claudeModels: ClaudeModelsState = .idle
     /// OpenCode variants keyed `provider/model`; nil until loaded.
     private(set) var opencodeVariants: [String: [String]]?
     private(set) var agentAvailability: AgentAvailabilityState = .loading
@@ -190,6 +202,8 @@ final class NewSessionModel {
     @ObservationIgnored private var availabilityTask: Task<Void, Never>?
     @ObservationIgnored private var defaultDirectoryTask: Task<Void, Never>?
     @ObservationIgnored private var codexFetchedForMachine: String?
+    @ObservationIgnored private var claudeTask: Task<Void, Never>?
+    @ObservationIgnored private var claudeFetchedForMachine: String?
     @ObservationIgnored private var agentModelsTask: Task<Void, Never>?
     @ObservationIgnored private var agentModelsFetched: AgentModelsRequest??
     @ObservationIgnored private var agentModelsCache: [AgentModelsRequest: CachedAgentModels] = [:]
@@ -236,6 +250,7 @@ final class NewSessionModel {
         reconcileMachineSelection()
         refreshAgentAvailability()
         refreshCodexModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         refreshAgentModelsIfNeeded()
         scheduleDirectoryWork()
 
@@ -259,8 +274,10 @@ final class NewSessionModel {
             directoryBrowser.close()
             availabilityTask?.cancel()
             codexTask?.cancel()
+            claudeTask?.cancel()
             availabilityFetchedForMachine = nil
             codexFetchedForMachine = nil
+            claudeFetchedForMachine = nil
         } else {
             if directoryBrowser.isPresented,
                directoryBrowser.roots != selectedMachine.map(RemoteDirectoryPath.browseRoots) {
@@ -270,6 +287,7 @@ final class NewSessionModel {
             refreshCodexModelsIfNeeded()
         }
         refreshAgentModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         scheduleDirectoryWork()
     }
 
@@ -359,7 +377,7 @@ final class NewSessionModel {
     var modelOptions: [NewSessionOption]? {
         switch (form.agent, codexModels) {
         case (.claude, _):
-            return NewSessionCatalogs.claudeModels
+            return claudeModelOptions
         case (.codex, .loaded(let models)):
             return [NewSessionOption(value: "auto", label: "Default")]
                 + models.map { NewSessionOption(value: $0.id, label: $0.displayName) }
@@ -383,8 +401,31 @@ final class NewSessionModel {
         }
     }
 
+    /// Claude rows (web `getClaudeLaunchModelOptions`): the machine's
+    /// catalog once the hub's model catalog answered — grouped by gateway,
+    /// unreachable rows disabled — otherwise the built-in presets. Either
+    /// way a selected model the rows do not have stays, marked, so the
+    /// picker never goes blank while the catalog loads or after a failed
+    /// fetch.
+    private var claudeModelOptions: [NewSessionOption] {
+        let response: ClaudeModelsResponse
+        if case .loaded(let loaded) = claudeModels {
+            response = loaded
+        } else {
+            response = ClaudeModelsResponse(success: true)
+        }
+        return ClaudeModelCatalog.newSessionOptions(
+            response: response,
+            selectedModel: form.model,
+            // The suffix is baked into the row's label, so it is localized here.
+            notListedSuffix: LocalizedNoticeMapper.map(ModelCatalogText.noLongerListed)
+        )
+    }
+
     var modelsLoading: Bool {
-        (form.agent == .codex && codexModels == .loading) || agentModels == .loading
+        (form.agent == .claude && claudeModels == .loading)
+            || (form.agent == .codex && codexModels == .loading)
+            || agentModels == .loading
     }
 
     var modelsError: String? {
@@ -612,10 +653,16 @@ final class NewSessionModel {
         form.copilotAgentMode = .interactive
         persistDraft()
         refreshCodexModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         refreshAgentModelsIfNeeded()
     }
 
     func setModel(_ model: String) {
+        // A row this machine cannot use stays listed but must not be picked:
+        // the hub would open the session elsewhere or refuse every call.
+        if let options = modelOptions, options.contains(where: { $0.value == model && $0.disabled }) {
+            return
+        }
         form.model = model
         if form.agent == .codex {
             form = reconcileCodexSelections(form)
@@ -746,18 +793,35 @@ final class NewSessionModel {
                     self.persistOnSuccess(machineId: machineId, directory: directory)
                     self.onCreated(sessionId)
                 case .error(let message, let code, _):
-                    self.spawnError = Self.spawnErrorMessage(code: code, fallback: message)
+                    self.spawnError = Self.spawnErrorMessage(code: code, reasonCode: nil, fallback: message)
+                    if code == "model_unavailable" {
+                        self.refreshModelLists()
+                    }
                 }
             } catch let error as APIError {
                 self.spawnError = Self.spawnErrorMessage(
                     code: error.code,
+                    reasonCode: error.reasonCode,
                     fallback: error.errorDescription
                 )
+                if error.code == "model_unavailable" {
+                    // The hub refused the picked model — most likely its
+                    // gateway's machine went away after the list was drawn.
+                    // Say why, stay in the form, and read the list again.
+                    self.refreshModelLists()
+                }
             } catch {
                 self.spawnError = (error as? LocalizedError)?.errorDescription
                     ?? String(localized: "Failed to create session")
             }
         }
+    }
+
+    /// Reads the Claude and discovered-agent catalogs again, for a form
+    /// whose model list the hub just contradicted.
+    private func refreshModelLists() {
+        refreshClaudeModelsIfNeeded(force: true)
+        refreshAgentModelsIfNeeded(force: true)
     }
 
     // MARK: - Internals
@@ -804,6 +868,7 @@ final class NewSessionModel {
         }
         refreshAgentAvailability(force: true)
         refreshCodexModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         refreshAgentModelsIfNeeded()
         scheduleDirectoryWork()
     }
@@ -949,6 +1014,47 @@ final class NewSessionModel {
         }
     }
 
+    /// Fetches the machine's Claude models once per machine (web
+    /// `useClaudeModels`); `force` reads it again. A failed fetch is not
+    /// shown as an error: the built-in presets stand in.
+    private func refreshClaudeModelsIfNeeded(force: Bool = false) {
+        guard form.agent == .claude else {
+            claudeTask?.cancel()
+            claudeFetchedForMachine = nil
+            claudeModels = .idle
+            return
+        }
+        guard let machineId = selectedMachine?.id else {
+            claudeModels = .idle
+            return
+        }
+        if !force, claudeFetchedForMachine == machineId, claudeModels != .idle {
+            return
+        }
+        claudeFetchedForMachine = machineId
+        claudeTask?.cancel()
+        claudeModels = .loading
+        claudeTask = Task { [weak self] in
+            guard let self else { return }
+            let state: ClaudeModelsState
+            do {
+                let response = try await self.session.api.machineClaudeModels(machineId: machineId)
+                state = response.success ? .loaded(response) : .failed
+            } catch is CancellationError {
+                return
+            } catch {
+                state = .failed
+            }
+            guard !Task.isCancelled,
+                  self.form.machineId == machineId,
+                  self.form.agent == .claude
+            else {
+                return
+            }
+            self.claudeModels = state
+        }
+    }
+
     /// Fetches (or reuses) the catalog for ``agentModelsRequest``. The view
     /// calls this whenever the request changes — including when a typed
     /// directory turns out to exist.
@@ -1057,7 +1163,11 @@ final class NewSessionModel {
         prefsStore.clearDraft()
     }
 
-    private static func spawnErrorMessage(code: String?, fallback: String?) -> String {
+    /// The inline error for a refused create. The hub's refusal of a picked
+    /// model (`model_unavailable`, with a reason code) reads like the same
+    /// refusal in the session sheet; a hub sentence the catalog has a
+    /// translation for reads in the user's language.
+    private static func spawnErrorMessage(code: String?, reasonCode: String?, fallback: String?) -> String {
         switch code {
         case "runner_upgrade_required":
             return msgRunnerUpgradeRequired
@@ -1065,9 +1175,11 @@ final class NewSessionModel {
             return msgSelectedAgentUnavailable
         case "outside_workspace_roots":
             return msgDirectoryOutsideWorkspaceRoots
+        case "model_unavailable":
+            return LocalizedNoticeMapper.map(ModelCatalogText.modelSwitchRefusal(reasonCode: reasonCode))
         default:
             let trimmed = fallback?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return trimmed.isEmpty ? String(localized: "Failed to create session") : trimmed
+            return trimmed.isEmpty ? String(localized: "Failed to create session") : LocalizedNoticeMapper.map(trimmed)
         }
     }
 

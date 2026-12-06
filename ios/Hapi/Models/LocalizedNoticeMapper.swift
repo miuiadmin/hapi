@@ -68,5 +68,15 @@ enum LocalizedNoticeMapper {
         "Failed to search files",
         "Failed to read file",
         "Failed to load diff",
+        // ModelCatalogText: why a catalog row cannot be used where the
+        // session runs (picker rows) and why a model switch was refused.
+        "Wrong key",
+        "This machine can't connect",
+        "This machine can't use it",
+        "That machine is offline",
+        "That machine's hapi needs an update",
+        "no longer listed",
+        "This session was started before the model list existed. Reopen it once to switch to a model of another gateway.",
+        "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway.",
     ]
 }

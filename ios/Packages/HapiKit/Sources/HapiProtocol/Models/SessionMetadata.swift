@@ -149,6 +149,12 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
     /// Hub-owned toggle: translate the user's prompts to English before
     /// delivery (`PATCH /api/sessions/:id {translateInput}`). Absent = off.
     public var translateInput: Bool?
+    /// Which gateway of the hub's model catalog the session's model was
+    /// picked from. `session.model` keeps the agent's own model string,
+    /// which two gateways can share, so the Claude picker tells the current
+    /// row by the two together. Absent for a model of the machine's own
+    /// choosing and for sessions older than the catalog.
+    public var modelSourceId: String?
 
     public init(
         path: String,
@@ -183,7 +189,8 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         zcodeSessionId: String? = nil,
         piSelectedModel: PiModelReference? = nil,
         conversationHistoryPoints: [String: Bool]? = nil,
-        translateInput: Bool? = nil
+        translateInput: Bool? = nil,
+        modelSourceId: String? = nil
     ) {
         self.path = path
         self.host = host
@@ -218,5 +225,6 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         self.piSelectedModel = piSelectedModel
         self.conversationHistoryPoints = conversationHistoryPoints
         self.translateInput = translateInput
+        self.modelSourceId = modelSourceId
     }
 }

@@ -300,6 +300,29 @@
         }
       }
     },
+    "no longer listed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一覧にありません"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "больше нет в списке"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已不在列表中"
+          }
+        }
+      }
+    },
     "No passkeys yet." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -599,6 +622,52 @@
         }
       }
     },
+    "That machine is offline" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "そのマシンはオフラインです"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Та машина не в сети"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "那台机器不在线"
+          }
+        }
+      }
+    },
+    "That machine's hapi needs an update" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "そのマシンの hapi を更新してください"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "На той машине нужно обновить hapi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "那台机器的 hapi 要升级"
+          }
+        }
+      }
+    },
     "The hub could not register the passkey (HTTP %lld)." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -737,6 +806,52 @@
         }
       }
     },
+    "This machine can't connect" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このマシンから接続できません"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта машина не может подключиться"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台机器连不上"
+          }
+        }
+      }
+    },
+    "This machine can't use it" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このマシンでは使えません"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта машина не может это использовать"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台机器用不了"
+          }
+        }
+      }
+    },
     "This passkey is already registered with the hub." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -756,6 +871,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此通行密钥已在 Hub 中注册。"
+          }
+        }
+      }
+    },
+    "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このセッションはターミナルから再開されました。一度 HAPI から開き直すと、別のゲートウェイのモデルに切り替えられます。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сеанс был возобновлён из терминала. Переоткройте его один раз из HAPI, чтобы переключиться на модель другого шлюза."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个会话是在终端里续开的，从 hapi 里重开一次之后才能切到其他网关的模型"
+          }
+        }
+      }
+    },
+    "This session was started before the model list existed. Reopen it once to switch to a model of another gateway." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このセッションはモデル一覧ができる前に開始されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сеанс был начат до того, как появился список моделей. Переоткройте его один раз, чтобы переключиться на модель другого шлюза."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个会话是升级前开的，重开一次之后才能切到其他网关的模型"
           }
         }
       }
@@ -825,6 +986,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "网页"
+          }
+        }
+      }
+    },
+    "Wrong key" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キーが違います"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Неверный ключ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "钥匙不对"
           }
         }
       }

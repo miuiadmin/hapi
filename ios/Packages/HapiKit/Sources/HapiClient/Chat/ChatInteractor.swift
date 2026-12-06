@@ -71,6 +71,8 @@ public final class ChatInteractor {
     public private(set) var codexModels: CodexModelsState = .idle
     /// Discovered-agent model catalog (feeds ``config``).
     public private(set) var agentModels: AgentCatalogLoadState = .idle
+    /// The machine's Claude model catalog (feeds ``config``).
+    public private(set) var claudeModels: ClaudeCatalogLoadState = .idle
     /// Grok/opencode in-session effort options (feeds ``config``).
     public private(set) var agentEfforts: ReasoningEffortOptionsResponse?
     /// `GET /slash-commands` result: nil until loaded; a failure retries on
@@ -923,7 +925,8 @@ public final class ChatInteractor {
             summary: sessionStore.sessions.first { $0.id == sessionId },
             codexModels: codexModels,
             agentModels: agentModels,
-            agentEfforts: agentEfforts
+            agentEfforts: agentEfforts,
+            claudeModels: claudeModels
         )
     }
 
@@ -1011,11 +1014,16 @@ public final class ChatInteractor {
         )
     }
 
-    /// Fetch the model catalog for the picker: codex per session, the
-    /// discovered agents per session (agy per machine), plus grok/opencode
-    /// effort options. Live sessions only for discovered agents; grok and
-    /// copilot also skip terminal-controlled ones (web query gates).
+    /// Fetch the model catalog for the picker: the machine's Claude models
+    /// and codex per session, the discovered agents per session (agy per
+    /// machine), plus grok/opencode effort options. Live sessions only for
+    /// discovered agents; grok and copilot also skip terminal-controlled
+    /// ones (web query gates).
     public func loadModelOptions() {
+        if currentFlavor() == "claude" {
+            loadClaudeModels()
+            return
+        }
         if let flavor = currentFlavor(), flavor != "codex" {
             loadAgentModels(AgentFlavor(rawValue: flavor))
             return
@@ -1054,8 +1062,7 @@ public final class ChatInteractor {
         case .idle, .failed:
             break
         }
-        let machineId = sessionStore.detail(for: sessionId)?.metadata?.machineId
-            ?? sessionStore.sessions.first { $0.id == sessionId }?.metadata?.machineId
+        let machineId = sessionMachineId()
         // agy has no session route; its catalog is the machine's.
         if agent == .agy, machineId == nil { return }
         agentModels = .loading
@@ -1076,6 +1083,36 @@ public final class ChatInteractor {
             } catch {
                 self.emit(.notice(Self.errorMessage(error, fallback: "Failed to load models")))
                 self.agentModels = .failed
+            }
+        }
+    }
+
+    /// The machine the session runs on (detail first, then the list row).
+    private func sessionMachineId() -> String? {
+        sessionStore.detail(for: sessionId)?.metadata?.machineId
+            ?? sessionStore.sessions.first { $0.id == sessionId }?.metadata?.machineId
+    }
+
+    /// The machine's Claude models (`GET /api/machines/:id/claude-models`;
+    /// the web reads the same route for the session menu and the create
+    /// form — there is no session-scoped one). Once per screen; a failure
+    /// stays quiet, the sheet keeps its built-in rows.
+    private func loadClaudeModels() {
+        switch claudeModels {
+        case .loading, .loaded:
+            return
+        case .idle, .failed:
+            break
+        }
+        guard catalogQueriesAllowed(.claude), let machineId = sessionMachineId() else { return }
+        claudeModels = .loading
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let response = try await self.api.machineClaudeModels(machineId: machineId)
+                self.claudeModels = response.success ? .loaded(response) : .failed
+            } catch {
+                self.claudeModels = .failed
             }
         }
     }

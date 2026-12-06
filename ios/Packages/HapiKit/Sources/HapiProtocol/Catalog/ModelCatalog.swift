@@ -56,10 +56,48 @@ public enum ClaudeEfforts {
 public struct CatalogOption: Equatable, Hashable, Sendable {
     public let value: String?
     public let label: String
+    /// The gateway (hub catalog `sourceName`) the row is listed under — the
+    /// picker draws it as a section title. Nil = ungrouped.
+    public let group: String?
+    /// Listed but not usable where the session runs (`available == false`):
+    /// the row stays visible, greyed out, and must not be selectable.
+    public let disabled: Bool
+    /// Why, in words (``ModelCatalogText/unavailableReason(_:)``), when `disabled`.
+    public let disabledReason: String?
 
-    public init(value: String?, label: String) {
+    public init(
+        value: String?,
+        label: String,
+        group: String? = nil,
+        disabled: Bool = false,
+        disabledReason: String? = nil
+    ) {
         self.value = value
         self.label = label
+        self.group = group
+        self.disabled = disabled
+        self.disabledReason = disabledReason
+    }
+}
+
+/// A picker row that can sit under a group heading (the gateway of a
+/// catalog row).
+public protocol GroupedOption {
+    var group: String? { get }
+}
+
+extension CatalogOption: GroupedOption {}
+extension NewSessionOption: GroupedOption {}
+
+/// Picker rows under one heading; `name == nil` for the rows that belong to
+/// no group (the Default row, a bare list).
+public struct OptionGroup<Option: Equatable & Sendable>: Equatable, Sendable {
+    public let name: String?
+    public var options: [Option]
+
+    public init(name: String?, options: [Option]) {
+        self.name = name
+        self.options = options
     }
 }
 
@@ -129,5 +167,27 @@ public enum ModelCatalog {
     public static func capitalizedFirst(_ value: String) -> String {
         guard let first = value.first else { return value }
         return first.uppercased() + value.dropFirst()
+    }
+
+    /// Buckets picker rows by their group the way the web `ModelSelector`
+    /// does: the rows without a group lead as one unnamed bucket, then each
+    /// group in the order it first appears, rows keeping their order.
+    public static func grouped<O: GroupedOption>(_ options: [O]) -> [OptionGroup<O>] {
+        var unnamed: [O] = []
+        var groups: [OptionGroup<O>] = []
+        var positions: [String: Int] = [:]
+        for option in options {
+            guard let name = option.group else {
+                unnamed.append(option)
+                continue
+            }
+            if let position = positions[name] {
+                groups[position].options.append(option)
+            } else {
+                positions[name] = groups.count
+                groups.append(OptionGroup(name: name, options: [option]))
+            }
+        }
+        return unnamed.isEmpty ? groups : [OptionGroup(name: nil, options: unnamed)] + groups
     }
 }
