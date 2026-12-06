@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
 import { spawnSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -9,7 +10,7 @@ import { Readable } from 'node:stream'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
 import { configuration } from '@/configuration'
-import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, HAPI_MODEL_LAUNCH_VIA_STDIN_ENV } from '@/agentModelConfig/sessionLaunch'
 import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
 import { generateHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings'
@@ -154,13 +155,13 @@ describe('runClaude model catalog launch plan', () => {
     let previousConfigDir: string | undefined
     let previousHubEntry: string | undefined
     const originalStdin = Object.getOwnPropertyDescriptor(process, 'stdin')
-    /** What the runner starts a wrapper with on its standard input: the plan, then the end of it. An old runner, or none to give: nothing. */
+    /** What the runner starts a wrapper with: the mark in the environment, and the plan on its standard input, then the end of it. */
     const stubStdin = (chunks: string[]) => {
+        process.env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] = '1'
         Object.defineProperty(process, 'stdin', { value: Readable.from(chunks), writable: true, configurable: true })
     }
 
     beforeEach(() => {
-        stubStdin([])
         harness.rpcHandlers.clear()
         harness.resetUserMessageHandler()
         harness.generatedCalls.length = 0
@@ -177,6 +178,7 @@ describe('runClaude model catalog launch plan', () => {
 
     afterEach(async () => {
         Object.defineProperty(process, 'stdin', originalStdin!)
+        delete process.env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]
         delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env[HAPI_HUB_ENTRIES_ENV]
         if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
@@ -384,6 +386,29 @@ describe('runClaude model catalog launch plan', () => {
         expect(last.capabilities.modelRelay).toBe(true)
         expect(last.capabilities.terminal).toBe(true)
         expect(last.capabilities.conversationHistory).toBeDefined()
+    })
+
+    it('without the runner\'s mark on its environment, a wrapper does not read its standard input: one started by the runner with a pipe that never ends there starts as before', async () => {
+        // The mark is how the runner says the plan is on standard input. Without it — a wrapper started by
+        // anything else, or a test — standard input is nobody's to read, however it is shaped. (The three
+        // wrapper suites that start runClaude with startedBy 'runner' and never touch standard input rely on this.)
+        const neverEnding = new PassThrough()
+        neverEnding.write('{"catalogRevision": 3,')
+        Object.defineProperty(process, 'stdin', { value: neverEnding, writable: true, configurable: true })
+        expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in process.env).toBe(false)
+        const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-nomark-'))
+        dirs.push(workDir)
+
+        const loopOpts = await startWrapper({ workingDirectory: workDir, startedBy: 'runner', startingMode: 'remote' })
+
+        expect(harness.generatedCalls).toHaveLength(2)
+        for (const call of harness.generatedCalls) expect(call.options.env).toBeUndefined()
+        harness.getUserMessageHandler()!({ content: { text: 'turn', attachments: [] } }, 'local-1')
+        expect(loopOpts.messageQueue.queue[0].mode).not.toHaveProperty('launchRevision')
+        // Nothing was attached to the pipe and nothing consumed.
+        expect(neverEnding.listenerCount('data')).toBe(0)
+        expect(neverEnding.listenerCount('readable')).toBe(0)
+        expect(neverEnding.destroyed).toBe(false)
     })
 
     it('a wrapper the runner started sweeps what killed wrappers left behind; one started from a terminal leaves them', async () => {

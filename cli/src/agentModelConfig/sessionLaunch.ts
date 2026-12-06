@@ -24,6 +24,17 @@ import { resolveLaunchForThisWrapper } from './launchResolution'
  */
 export const HAPI_MODEL_LAUNCH_ENV = 'HAPI_MODEL_LAUNCH'
 
+/**
+ * How the runner says that the plan is on the wrapper's standard input: it
+ * sets this when it starts the wrapper with a pipe there and writes the plan
+ * into it. No secret — the wrapper's environment may keep it. The wrapper
+ * reads its standard input only when this is set: started any other way
+ * (from a terminal, by a test, by anything that does not end what it pipes
+ * there), standard input is nobody's to read, and reading it would wait for
+ * an end that never comes.
+ */
+export const HAPI_MODEL_LAUNCH_VIA_STDIN_ENV = 'HAPI_MODEL_LAUNCH_VIA_STDIN'
+
 /** The most that is read from a wrapper's standard input as a plan. */
 export const SESSION_LAUNCH_MAX_BYTES = 64 * 1024 * 1024
 
@@ -33,13 +44,6 @@ export const HAPI_HUB_ENTRY_ENV = 'HAPI_HUB_ENTRY'
 
 /** Where a wrapper process is told to look for the hub's plan. */
 export interface SessionLaunchSource {
-    /**
-     * Only the runner hands a plan over, on the wrapper's standard input,
-     * which it ends; a wrapper started any other way has the user's keyboard
-     * or nothing there (local mode reads the keyboard), and not one byte of
-     * it is read.
-     */
-    startedBy: 'runner' | 'terminal'
     /** The runner's pipe: `process.stdin`, unless a test hands in another stream. */
     input?: Readable
     env?: NodeJS.ProcessEnv
@@ -74,8 +78,10 @@ export async function readPlanFromInput(input: Readable, maxBytes: number = SESS
 
 /**
  * Read the hub's session launch plan where the runner put it: on this
- * process's standard input, to its end. What was read is in this process's
- * memory only and is written nowhere.
+ * process's standard input, to its end — and only when the runner said so
+ * (`HAPI_MODEL_LAUNCH_VIA_STDIN`); otherwise not one byte of standard input
+ * is read. What was read is in this process's memory only and is written
+ * nowhere.
  *
  * The hub's plan carries no key. What it needs of this machine — Claude Code's
  * key, when the session is to use a gateway this machine holds the key for —
@@ -83,12 +89,12 @@ export async function readPlanFromInput(input: Readable, maxBytes: number = SESS
  * this machine as asked, or that is not a plan, means no plan: the session
  * then runs on what the machine has.
  */
-export async function readSessionLaunch(source: SessionLaunchSource): Promise<SessionLaunchPlan | null> {
+export async function readSessionLaunch(source: SessionLaunchSource = {}): Promise<SessionLaunchPlan | null> {
     const env = source.env ?? process.env
     let raw: unknown = null
-    if (source.startedBy === 'runner') {
+    if (env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] === '1') {
         const input = source.input ?? process.stdin
-        // A keyboard is never read, whoever says they started this process.
+        // A keyboard is never read, whatever the environment says.
         if (!(input as { isTTY?: boolean }).isTTY) {
             raw = await readPlanFromInput(input)
         }

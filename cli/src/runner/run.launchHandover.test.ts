@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, HAPI_MODEL_LAUNCH_VIA_STDIN_ENV } from '@/agentModelConfig/sessionLaunch'
 import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanStdio } from '@/agentModelConfig/launchHandover'
 import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution'
 import type { startRunnerControlServer } from './controlServer'
@@ -225,9 +225,11 @@ describe('the runner hands a session its launch plan on standard input', () => {
         expect(options.stdio).toEqual(['pipe', 'pipe', 'pipe'])
         expect(child.stdin.written.join('')).toBe(JSON.stringify(PLAN))
         expect(child.stdin.ended).toBe(true)
-        // The environment the child is started with: the hub's entry (no secret), and no plan.
+        // The environment the child is started with: the hub's entry (no secret), the mark that says the
+        // plan is on standard input, and no plan.
         expect(HAPI_MODEL_LAUNCH_ENV in options.env).toBe(false)
         expect(options.env[HAPI_HUB_ENTRY_ENV]).toBe(HUB_ENTRY)
+        expect(options.env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]).toBe('1')
         const environment = JSON.stringify(options.env)
         expect(environment).not.toContain(TOKEN)
         expect(environment).not.toContain('"relay"')
@@ -245,6 +247,8 @@ describe('the runner hands a session its launch plan on standard input', () => {
         expect(options.stdio).toEqual(['ignore', 'pipe', 'pipe'])
         expect(HAPI_MODEL_LAUNCH_ENV in options.env).toBe(false)
         expect(HAPI_HUB_ENTRY_ENV in options.env).toBe(false)
+        // Nothing on standard input means no mark saying there is.
+        expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in options.env).toBe(false)
         expect(child.stdin.ended).toBe(false)
     })
 

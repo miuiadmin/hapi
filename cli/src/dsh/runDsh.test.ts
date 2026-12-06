@@ -9,7 +9,7 @@ import { parse as parseYaml } from 'yaml'
 import { RPC_METHODS } from '@hapi/protocol'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
 import { configuration } from '@/configuration'
-import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, HAPI_MODEL_LAUNCH_VIA_STDIN_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
 import { HAPI_HUB_ENTRIES_ENV, resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution'
 
@@ -100,13 +100,13 @@ import { runDsh } from './runDsh'
 
 describe('runDsh', () => {
     const originalStdin = Object.getOwnPropertyDescriptor(process, 'stdin')
-    /** What the runner starts a wrapper with on its standard input: the plan, then the end of it. An old runner, or none to give: nothing. */
+    /** What the runner starts a wrapper with: the mark in the environment, and the plan on its standard input, then the end of it. */
     const stubStdin = (chunks: string[]) => {
+        process.env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] = '1'
         Object.defineProperty(process, 'stdin', { value: Readable.from(chunks), writable: true, configurable: true })
     }
 
     beforeEach(() => {
-        stubStdin([])
         harness.session.rpcHandlerManager.registerHandler.mockClear()
         harness.lifecycleOptions.stopKeepAlive = undefined
         harness.lifecycleOptions.onBeforeClose = undefined
@@ -218,6 +218,7 @@ describe('runDsh', () => {
 
     afterEach(() => {
         Object.defineProperty(process, 'stdin', originalStdin!)
+        delete process.env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]
         delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
