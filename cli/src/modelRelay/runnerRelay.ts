@@ -369,7 +369,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             const auth = upstreamAuth(frame.authStyle, key.value)
             ttfbTimer = setTimeout(() => {
                 ac.why = `upstream ttfb timeout (${ttfbTimeoutMs} ms)`
-                send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway did not respond within ${Math.round(ttfbTimeoutMs / 1000)} s`, code: 'gateway-unreachable-timeout' }))
+                send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway did not respond within ${Math.round(ttfbTimeoutMs / 1000)} s`, code: 'gateway-first-byte-timeout' }))
                 ac.abort()
             }, ttfbTimeoutMs)
             ttfbTimer.unref?.()
@@ -395,7 +395,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 for (;;) {
                     idleTimer = setTimeout(() => {
                         ac.why = `upstream stream idle timeout (${dataIdleTimeoutMs} ms)`
-                        send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway stream stalled for ${Math.round(dataIdleTimeoutMs / 1000)} s`, code: 'gateway-unreachable-timeout' }))
+                        send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway stream stalled for ${Math.round(dataIdleTimeoutMs / 1000)} s`, code: 'gateway-stream-idle-timeout' }))
                         ac.abort()
                     }, dataIdleTimeoutMs)
                     idleTimer.unref?.()

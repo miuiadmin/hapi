@@ -129,7 +129,7 @@ interface SocketWatchdogState {
 type RelaySocket = import('bun').ServerWebSocket<{ machineId: string; relayPing?: ReturnType<typeof setInterval>; heardFrom?: number }>
 type End = 'ok' | 'cancelled' | 'error'
 /** What a runner may say of an error it reports, as the hub keeps it in its record (`MODEL_CALL_REASON_CODES`); anything else is `runner-error`. */
-const RUNNER_ERROR_CODES = new Set<string>(['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-timeout', 'gateway-unreachable-tls'])
+const RUNNER_ERROR_CODES = new Set<string>(['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-timeout', 'gateway-unreachable-tls', 'gateway-first-byte-timeout', 'gateway-stream-idle-timeout'])
 const runnerCode = (code: unknown): ModelCallReasonCode => (typeof code === 'string' && RUNNER_ERROR_CODES.has(code) ? code as ModelCallReasonCode : 'runner-error')
 
 /** A session keeps at most this many tokens; an older one beyond that is withdrawn (a dsh process keeps the one it was started with, so it is the oldest that go last). */
@@ -887,8 +887,7 @@ export class ModelRelayService {
             const state = this.socketState.get(holder)
             if (holder.readyState !== 1 || state?.supportsProtocolV2 || this.enforceAckTimeout) {
                 this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key did not acknowledge the call in time" }))
-                // No code of its own: the runner did not do its part, and what it did not do is said in the sentence.
-                this.abortAt(stream, 'error', 'runner ack timeout')
+                this.abortAt(stream, 'error', 'runner ack timeout', 'runner-ack-timeout')
                 this.closeController(stream)
                 return
             }
@@ -905,7 +904,7 @@ export class ModelRelayService {
         stream.ttfbTimer = setTimeout(() => {
             if (stream.done || stream.headReceived) return
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway did not respond within ${Math.round(this.ttfbTimeoutMs / 1000)} s` }))
-            this.abortAt(stream, 'error', `ttfb timeout (${this.ttfbTimeoutMs} ms)`, 'gateway-unreachable-timeout')
+            this.abortAt(stream, 'error', `ttfb timeout (${this.ttfbTimeoutMs} ms)`, 'gateway-first-byte-timeout')
             this.closeController(stream)
         }, this.ttfbTimeoutMs)
         stream.ttfbTimer.unref?.()
@@ -1035,7 +1034,7 @@ export class ModelRelayService {
         stream.dataIdleTimer = setTimeout(() => {
             if (stream.done) return
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway stream stalled for ${Math.round(this.dataIdleTimeoutMs / 1000)} s` }))
-            this.abortAt(stream, 'error', `stream idle timeout (${this.dataIdleTimeoutMs} ms)`, 'gateway-unreachable-timeout')
+            this.abortAt(stream, 'error', `stream idle timeout (${this.dataIdleTimeoutMs} ms)`, 'gateway-stream-idle-timeout')
             this.closeController(stream)
         }, this.dataIdleTimeoutMs)
         stream.dataIdleTimer.unref?.()

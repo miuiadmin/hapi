@@ -825,12 +825,18 @@ export const MODEL_CALL_REASON_CODES = [
     'runner-not-admitted',
     /** The runner holds no key for the gateway. */
     'runner-no-key',
+    /** The runner was told of the call and did not own up to it (`ack`) within `MODEL_RELAY_ACK_TIMEOUT_MS`. */
+    'runner-ack-timeout',
     /** The runner could not reach the gateway: nothing answered. */
     'gateway-unreachable',
     /** The runner could not reach the gateway: it timed out. */
     'gateway-unreachable-timeout',
     /** The runner could not reach the gateway: its certificate was not taken. */
     'gateway-unreachable-tls',
+    /** The gateway did not begin its answer within `MODEL_RELAY_TTFB_TIMEOUT_MS`. */
+    'gateway-first-byte-timeout',
+    /** The gateway's answer began, then said nothing for `MODEL_RELAY_DATA_IDLE_TIMEOUT_MS`. */
+    'gateway-stream-idle-timeout',
     /** The runner's relay socket closed while the call was under way. */
     'holder-went-away',
     /** A frame to the runner was dropped: too much was waiting on its socket. */
@@ -1034,23 +1040,43 @@ export function claudeModelString(source: ModelCatalogSource, model: ModelCatalo
 export const MODEL_RELAY_FRAME = { HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5 } as const
 /** How often the hub says "still here" on a stream that has nothing to deliver yet. */
 export const MODEL_RELAY_KEEP_ALIVE_MS = 10_000
-/** How often the hub pings each runner's relay socket. */
+/**
+ * How often the hub pings each runner's relay socket: a WebSocket ping, which no client shows to the
+ * runner, and a text frame `{"t":"ping","ts":<the hub's clock in ms>}` that the runner answers with
+ * `{"t":"pong","ts":<the same number>}`. A runner of a build from before this answered nothing; it is
+ * not held to it.
+ */
 export const MODEL_RELAY_PING_MS = 15_000
-/** Maximum time without an app-level pong before a v2 relay socket is closed as half-open. */
+/**
+ * How long the hub waits for a word of the runner's own (a pong, an ack, a frame of the answer) on a
+ * relay socket that has shown it speaks these frames, before closing it as half-open (4008). Two
+ * ping intervals: one missed ping is nothing. The runner, on its side, gives up on a hub that has
+ * sent its ping and then says nothing for three ping intervals.
+ */
 export const MODEL_RELAY_PONG_TIMEOUT_MS = 30_000
-/** Maximum time for a v2 runner to acknowledge receiving a call before judging the socket half-open. */
+/**
+ * How long the hub waits for the runner to own up to a call (`ack`) before ending it. A runner of a
+ * build from before this never says ack: for it the wait ends with a WebSocket ping — asking whether
+ * the socket is still there — and the call goes on.
+ */
 export const MODEL_RELAY_ACK_TIMEOUT_MS = 10_000
-/** Maximum time to wait for upstream response headers (covers long-thinking model prefill). */
+/**
+ * How long the hub and the runner each wait for the gateway's answer to begin (covers long-thinking
+ * model prefill); after it the call is an error, `gateway-first-byte-timeout`.
+ */
 export const MODEL_RELAY_TTFB_TIMEOUT_MS = 180_000
-/** Maximum silence between upstream DATA chunks before judging the stream stalled. */
+/**
+ * The longest silence allowed inside the gateway's answer once it began; after it the call is an
+ * error, `gateway-stream-idle-timeout`.
+ */
 export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 120_000
-/** Request body binary chunk size (keeps single WS frames well below Cloudflare's 1 MiB limit). */
+/** The request body goes to the runner in binary frames of this many bytes, each in front of its stream id: no single WebSocket frame is anywhere near a CDN's one-megabyte limit, and a big body never holds up the small frames behind it. */
 export const MODEL_RELAY_BODY_CHUNK_BYTES = 64 * 1024
 /** Where a runner keeps its relay socket to the hub. */
 export const MODEL_RELAY_RUNNER_PATH = '/api/runner-relay'
 /** Where a session's calls go: the hub's entry, then the gateway's id, then the gateway's own path. */
 export const MODEL_CALL_PREFIX = '/cli/model-call/'
-/** How long a call may last in all; the wait for a first byte is not limited (keep-alives cover it). */
+/** How long a call may last in all, whatever went on inside it (the waits above end most calls sooner). */
 export const MODEL_RELAY_MAX_CALL_MS = 30 * 60_000
 /** A session token nobody has used for this long is dead. */
 export const MODEL_RELAY_TOKEN_IDLE_MS = 12 * 60 * 60_000

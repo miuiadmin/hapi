@@ -905,6 +905,7 @@ describe('the entry a session calls', () => {
         expect(ans1.ended).toBe(true)
         expect(ans1.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w1).some((f) => f.t === 'abort' && f.reason === 'runner ack timeout')).toBe(true)
+        expect(rows(h1).map((row) => why(row))).toEqual([{ end: 'error', reason: 'runner ack timeout', reasonCode: 'runner-ack-timeout', status: null }])
 
         // 2) ACK received cancels ackTimer; TTFB timeout still catches missing HEAD
         const h2 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 500 })
@@ -916,6 +917,7 @@ describe('the entry a session calls', () => {
         expect(ans2.ended).toBe(true)
         expect(ans2.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w2).some((f) => f.t === 'abort' && String(f.reason).startsWith('ttfb timeout'))).toBe(true)
+        expect(rows(h2).map((row) => why(row))).toEqual([{ end: 'error', reason: 'ttfb timeout (80 ms)', reasonCode: 'gateway-first-byte-timeout', status: null }])
 
         // 3) HEAD received cancels ttfbTimer; DATA idle timeout catches stalled stream
         const h3 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 60 })
@@ -927,6 +929,8 @@ describe('the entry a session calls', () => {
         expect(ans3.ended).toBe(true)
         expect(ans3.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w3).some((f) => f.t === 'abort' && String(f.reason).startsWith('stream idle timeout'))).toBe(true)
+        // The gateway's head came, so the row says what it answered.
+        expect(rows(h3).map((row) => why(row))).toEqual([{ end: 'error', reason: 'stream idle timeout (60 ms)', reasonCode: 'gateway-stream-idle-timeout', status: 200 }])
     })
 
     it('aborts slow downstream stream when queued bytes breach streamHighWaterMarkBytes (OPT-14)', async () => {
@@ -1225,10 +1229,10 @@ describe('the record of calls says why, in a code, and what the gateway answered
         h.relay.setCatalog({ ...whole, sources: [] })
         expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).status).toBe(404)
         expect(why(rows(h)[0]!)).toEqual({ end: 'refused', reason: 'no such gateway', reasonCode: 'gateway-unknown', status: null })
-        // And each code a runner may report is kept as it came — the ones of a runner that does not know the token, holds no key, or cannot reach the gateway three ways.
+        // And each code a runner may report is kept as it came — the ones of a runner that does not know the token, holds no key, cannot reach the gateway three ways, or gave up on the gateway's answer itself.
         h.relay.setCatalog(whole)
         const work = h.connect('m-work')
-        const reported = ['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-tls', 'gateway-unreachable-timeout']
+        const reported = ['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-tls', 'gateway-unreachable-timeout', 'gateway-first-byte-timeout', 'gateway-stream-idle-timeout']
         for (const [index, code] of reported.entries()) {
             const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
             h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: index + 1, message: 'no', code }))

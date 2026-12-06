@@ -1703,12 +1703,13 @@ describe('startRunnerRelay', () => {
             await waitForAudit('session-admitted')
 
             socket.receiveText(JSON.stringify({ t: 'open', id: 20, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/hang-ttfb', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
+            // Each wait has its own code, as the hub keeps it in its record: the gateway's answer did not begin; it began and then said nothing.
             const err20 = await waitForEndOf(socket, 20)
-            expect(err20).toMatchObject({ t: 'error', id: 20 })
+            expect(err20).toMatchObject({ t: 'error', id: 20, code: 'gateway-first-byte-timeout' })
 
             socket.receiveText(JSON.stringify({ t: 'open', id: 21, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/hang-data', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
             const err21 = await waitForEndOf(socket, 21)
-            expect(err21).toMatchObject({ t: 'error', id: 21 })
+            expect(err21).toMatchObject({ t: 'error', id: 21, code: 'gateway-stream-idle-timeout' })
         })
     })
 
