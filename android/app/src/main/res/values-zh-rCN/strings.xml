@@ -404,6 +404,15 @@
     <string name="sessions_search_no_results_hint">换个关键词，或清除搜索。</string>
     <string name="sessions_group_expand">展开分组</string>
     <string name="sessions_group_collapse">折叠分组</string>
+    <string name="sessions_group_more">更多操作</string>
+    <string name="sessions_group_pin">置顶分组</string>
+    <string name="sessions_group_unpin">取消置顶</string>
+    <string name="sessions_group_rename">重命名分组</string>
+    <string name="sessions_group_copy_path">复制路径</string>
+    <string name="sessions_group_rename_title">重命名分组</string>
+    <string name="sessions_group_rename_placeholder">分组名称</string>
+    <string name="sessions_group_rename_save">保存</string>
+    <string name="sessions_group_rename_hint">仅修改显示名称，目录（%1$s）不变。清空后保存可恢复默认名称。</string>
     <string name="sessions_unread_empty_title">没有未读会话</string>
     <string name="sessions_unread_empty_hint">全部读完了，有新活动时会出现在这里。</string>
     <string name="sessions_active_empty_title">没有活跃会话</string>

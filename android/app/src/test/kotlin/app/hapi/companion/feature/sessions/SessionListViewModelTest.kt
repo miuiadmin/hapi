@@ -208,6 +208,7 @@ private fun TestScope.buildViewModel(
     lastSeenStore: LastSeenStore = LastSeenStore(backgroundScope),
     displayPrefs: SessionDisplayPrefs? = null,
     groupCollapsePrefs: SessionGroupCollapsePrefs? = null,
+    groupDisplayPrefs: SessionGroupDisplayPrefs? = null,
     zoneProvider: () -> ZoneId = { ZoneId.of("UTC") },
     cursorProbe: (suspend (String) -> app.hapi.protocol.wire.CursorChatStoreStatus)? = null,
     connection: MutableStateFlow<ConnectionState> = MutableStateFlow(ConnectionState(ConnectionState.Phase.Connected)),
@@ -223,6 +224,7 @@ private fun TestScope.buildViewModel(
         hubKey = "hub-test",
         displayPrefs = displayPrefs,
         groupCollapsePrefs = groupCollapsePrefs,
+        groupDisplayPrefs = groupDisplayPrefs,
         zoneProvider = zoneProvider,
         cursorChatStoreProbe = cursorProbe ?: { error("cursor chat-store probe not wired") },
         connectionState = connection,
@@ -1199,6 +1201,47 @@ class SessionListViewModelTest {
         viewModel.setSearchQuery("deploy")
         val searching = viewModel.uiState.first { it.isSearching }
         assertFalse(searching.sections.single { it.kind == SessionSectionKind.DIRECTORY }.collapsed)
+    }
+
+    @Test
+    fun `a renamed group says its name and a pinned one floats to the top`() = runTest {
+        val prefs = InMemorySessionGroupDisplayPrefs()
+        val sessions = FakeSessionStore().apply {
+            set(
+                summary("a", updatedAt = 900, path = "/repo/alpha"),
+                summary("b", updatedAt = 800, path = "/repo/beta"),
+            )
+        }
+        val (viewModel) = buildViewModel(sessions, groupDisplayPrefs = prefs)
+        val before = viewModel.uiState.first { it.rows.size == 2 }
+        val alphaKey = before.sections.first { it.title == "repo/alpha" }.key.orEmpty()
+        val betaKey = before.sections.first { it.title == "repo/beta" }.key.orEmpty()
+        // Latest-updated first by default.
+        assertEquals(listOf("alpha", "beta"), before.sections.map { it.key?.substringAfterLast('/') })
+
+        // Renamed: the header says the new name at once (written locally, then through the store).
+        viewModel.renameDirectoryGroup(alphaKey, "Maru")
+        val renamed = viewModel.uiState.first { s -> s.sections.any { it.title == "Maru" } }
+        assertEquals("Maru", renamed.sections.first { it.key == alphaKey }.title)
+        assertEquals(betaKey, renamed.sections.last().key)
+        runCurrent()
+        assertEquals(mapOf(alphaKey to "Maru"), prefs.settings("hub-test").first().names)
+        assertTrue(renamed.groupPinnedKeys.isEmpty())
+
+        // Pinned: floats above the rest, and the menu can say so.
+        viewModel.setDirectoryGroupPinned(betaKey, true)
+        val pinned = viewModel.uiState.first { s -> s.groupPinnedKeys.contains(betaKey) }
+        assertEquals(betaKey, pinned.sections.first().key)
+        runCurrent()
+        assertEquals(setOf(betaKey), prefs.settings("hub-test").first().pinned)
+
+        // Cleared: back to the directory's own name, and no longer pinned on top.
+        viewModel.renameDirectoryGroup(alphaKey, "  ")
+        viewModel.setDirectoryGroupPinned(betaKey, false)
+        val cleared = viewModel.uiState.first { s -> s.sections.any { it.title == "repo/alpha" } && s.groupPinnedKeys.isEmpty() }
+        assertEquals("repo/alpha", cleared.sections.first { it.key == alphaKey }.title)
+        runCurrent()
+        assertEquals(GroupDisplaySettings(), prefs.settings("hub-test").first())
     }
 
     @Test

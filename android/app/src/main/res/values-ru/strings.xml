@@ -398,6 +398,15 @@
     <string name="sessions_search_no_results_hint">Попробуйте другой запрос или очистите поиск.</string>
     <string name="sessions_group_expand">Развернуть группу</string>
     <string name="sessions_group_collapse">Свернуть группу</string>
+    <string name="sessions_group_more">Ещё действия</string>
+    <string name="sessions_group_pin">Закрепить группу сверху</string>
+    <string name="sessions_group_unpin">Открепить группу</string>
+    <string name="sessions_group_rename">Переименовать группу</string>
+    <string name="sessions_group_copy_path">Копировать путь</string>
+    <string name="sessions_group_rename_title">Переименовать группу</string>
+    <string name="sessions_group_rename_placeholder">Название группы</string>
+    <string name="sessions_group_rename_save">Сохранить</string>
+    <string name="sessions_group_rename_hint">Меняется только отображаемое имя; каталог (%1$s) остаётся прежним. Очистите поле, чтобы вернуть имя по умолчанию.</string>
     <string name="sessions_unread_empty_title">Непрочитанных сессий нет</string>
     <string name="sessions_unread_empty_hint">Вы всё прочитали. Сессии появляются здесь, когда приходит новая активность.</string>
     <string name="sessions_active_empty_title">Активных сессий нет</string>

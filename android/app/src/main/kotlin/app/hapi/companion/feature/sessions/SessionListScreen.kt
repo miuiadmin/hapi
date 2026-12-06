@@ -95,6 +95,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -105,6 +106,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -214,12 +216,18 @@ fun SessionListScreen(
     // failure dialog — an archive or a reopen that failed — goes to the app's one queue of those.
     val toasts = LocalHapiToasts.current
     val failures = LocalSessionActionFailures.current
+    val clipboard = LocalClipboardManager.current
     /** The row whose action menu is open, and the point it was long-pressed at (window pixels). */
     var sheetRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var menuAt by remember { mutableStateOf<Offset?>(null) }
     var renameRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var deleteRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var exportRow by remember { mutableStateOf<SessionRowUi?>(null) }
+    /** The group whose actions menu is open (web `groupMenu`), where it was long-pressed, and its name as shown. */
+    var groupMenu by remember { mutableStateOf<GroupMenuTarget?>(null) }
+    var groupMenuAt by remember { mutableStateOf<Offset?>(null) }
+    /** The group whose rename dialog is open (web `renameGroupTarget`). */
+    var renameGroupRow by remember { mutableStateOf<GroupMenuTarget?>(null) }
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -332,6 +340,10 @@ fun SessionListScreen(
                             sheetRow = row
                         },
                         onToggleGroup = viewModel::toggleDirectoryGroup,
+                        onGroupLongPress = { key, title, directory, at ->
+                            groupMenuAt = at.takeIf { it != Offset.Unspecified }
+                            groupMenu = GroupMenuTarget(key = key, title = title, directory = directory)
+                        },
                         onSwipePin = { row ->
                             val pinned = row.summary.pinned == true || row.summary.globalPinned == true
                             viewModel.setPinMode(row.id, if (pinned) PinMode.None else PinMode.Project)
@@ -477,6 +489,54 @@ fun SessionListScreen(
             }
         }
     }
+    // The web's group actions menu (`GroupActionMenu`), on a long-press of the header.
+    groupMenu?.let { target ->
+        val pinned = state.groupPinnedKeys.contains(target.key)
+        HapiActionMenuAt(
+            expanded = true,
+            onDismissRequest = { groupMenu = null },
+            anchor = groupMenuAt?.let { HapiMenuAnchor.Point(it.x.roundToInt(), it.y.roundToInt()) } ?: HapiMenuAnchor.Point(206, 300),
+        ) {
+            HapiActionMenuHeading(text = stringResource(R.string.sessions_group_more))
+            val close = { groupMenu = null }
+            HapiActionMenuItem(
+                text = stringResource(if (pinned) R.string.sessions_group_unpin else R.string.sessions_group_pin),
+                icon = if (pinned) HapiIcons.PinFilled else HapiIcons.Pin,
+                modifier = Modifier.testTag("group-menu-item-pin"),
+                onClick = {
+                    viewModel.setDirectoryGroupPinned(target.key, !pinned)
+                    close()
+                },
+            )
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_group_rename),
+                icon = HapiIcons.Edit,
+                modifier = Modifier.testTag("group-menu-item-rename"),
+                onClick = {
+                    renameGroupRow = target
+                    close()
+                },
+            )
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_group_copy_path),
+                icon = HapiIcons.Copy,
+                modifier = Modifier.testTag("group-menu-item-copy-path"),
+                onClick = {
+                    // Web `handleCopyPath`: the clipboard holds the directory itself.
+                    clipboard.setText(AnnotatedString(target.directory))
+                    close()
+                },
+            )
+        }
+    }
+    renameGroupRow?.let { target ->
+        RenameGroupDialog(
+            currentName = target.title,
+            directory = target.directory,
+            onConfirm = { name -> viewModel.renameDirectoryGroup(target.key, name) },
+            onDismiss = { renameGroupRow = null },
+        )
+    }
     renameRow?.let { row ->
         RenameSessionDialog(
             initialName = row.summary.metadata?.name ?: row.title,
@@ -514,6 +574,9 @@ fun SessionListScreen(
         )
     }
 }
+
+/** A directory group the actions menu named (web `groupMenu`): its key, the name it shows, its directory. */
+private data class GroupMenuTarget(val key: String, val title: String, val directory: String)
 
 // ------------------------------------------------------------------ list --
 
@@ -553,6 +616,8 @@ internal fun SessionRows(
     onOpen: (String) -> Unit,
     onLongPress: (SessionRowUi, Offset) -> Unit,
     onToggleGroup: (String) -> Unit,
+    /** A group header long-pressed: its key, the name it shows, the directory it stands for, and where. */
+    onGroupLongPress: (key: String, title: String, directory: String, at: Offset) -> Unit = { _, _, _, _ -> },
     onSwipePin: (SessionRowUi) -> Unit = {},
     onSwipeEnd: (SessionRowUi) -> Unit = {},
     /** Rows a directory shows before it folds (web `sessionPreviewLimit`). */
@@ -696,6 +761,14 @@ internal fun SessionRows(
                                 count = rows.size,
                                 collapsed = section.collapsed,
                                 onToggle = { section.key?.let(onToggleGroup) },
+                                onLongPress = { at ->
+                                    onGroupLongPress(
+                                        key,
+                                        section.displayName ?: section.title.orEmpty(),
+                                        key.substringAfter("::"),
+                                        at,
+                                    )
+                                },
                                 tag = "directory-header-$key",
                             )
                         }
@@ -924,13 +997,26 @@ private fun DirectoryGroupHeader(
     collapsed: Boolean,
     onToggle: () -> Unit,
     tag: String,
+    onLongPress: (Offset) -> Unit = {},
 ) {
     val directoryState = stringResource(if (collapsed) R.string.sessions_group_expand else R.string.sessions_group_collapse)
+    var position by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var pressedAt by remember { mutableStateOf(Offset.Unspecified) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onToggle)
+            .onGloballyPositioned { position = it }
+            .pointerInput(tag) {
+                awaitEachGesture { awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial).let { pressedAt = it.position } }
+            }
+            .combinedClickable(
+                onClick = onToggle,
+                onLongClick = {
+                    val at = position?.localToWindow(pressedAt) ?: Offset.Unspecified
+                    onLongPress(at)
+                },
+            )
             .semantics {
                 role = Role.Button
                 stateDescription = directoryState
