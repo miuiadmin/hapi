@@ -137,23 +137,27 @@ export function createSocketServer(deps: SocketServerDeps): {
         socket.data.namespace = parsedToken.namespace
         next()
     })
-    cliNs.on('connection', (socket) => registerCliHandlers(socket as CliSocketWithData, {
-        io,
-        store: deps.store,
-        rpcRegistry,
-        terminalRegistry,
-        onSessionAlive: deps.onSessionAlive,
-        onSessionReady: deps.onSessionReady,
-        onSessionEnd: deps.onSessionEnd,
-        onMachineAlive: deps.onMachineAlive,
-        onRpcRegister: deps.onRpcRegister,
-        onSessionChildExited: deps.onSessionChildExited,
-        onWebappEvent: deps.onWebappEvent,
-        onBackgroundTasks: deps.onBackgroundTasks,
-        onSessionActivity: deps.onSessionActivity,
-        onAgentProgress: deps.onAgentProgress,
-        onMessagesConsumed: deps.onMessagesConsumed
-    }))
+    cliNs.on('connection', (socket) => {
+        // Every listener the hub registers from here on is handled through the write gate (store/writeGate.ts).
+        deps.store.writeGate.wrapSocketListeners(socket as CliSocketWithData, 'cli', socket.id)
+        registerCliHandlers(socket as CliSocketWithData, {
+            io,
+            store: deps.store,
+            rpcRegistry,
+            terminalRegistry,
+            onSessionAlive: deps.onSessionAlive,
+            onSessionReady: deps.onSessionReady,
+            onSessionEnd: deps.onSessionEnd,
+            onMachineAlive: deps.onMachineAlive,
+            onRpcRegister: deps.onRpcRegister,
+            onSessionChildExited: deps.onSessionChildExited,
+            onWebappEvent: deps.onWebappEvent,
+            onBackgroundTasks: deps.onBackgroundTasks,
+            onSessionActivity: deps.onSessionActivity,
+            onAgentProgress: deps.onAgentProgress,
+            onMessagesConsumed: deps.onMessagesConsumed
+        })
+    })
 
     terminalNs.use(async (socket, next) => {
         const auth = socket.handshake.auth as Record<string, unknown> | undefined
@@ -176,15 +180,18 @@ export function createSocketServer(deps: SocketServerDeps): {
             return next(new Error('Invalid token'))
         }
     })
-    terminalNs.on('connection', (socket) => registerTerminalHandlers(socket, {
-        io,
-        getSession: (sessionId) => {
-            return deps.getSession?.(sessionId) ?? deps.store.sessions.getSession(sessionId)
-        },
-        terminalRegistry,
-        maxTerminalsPerSocket,
-        maxTerminalsPerSession
-    }))
+    terminalNs.on('connection', (socket) => {
+        deps.store.writeGate.wrapSocketListeners(socket, 'terminal', socket.id)
+        registerTerminalHandlers(socket, {
+            io,
+            getSession: (sessionId) => {
+                return deps.getSession?.(sessionId) ?? deps.store.sessions.getSession(sessionId)
+            },
+            terminalRegistry,
+            maxTerminalsPerSocket,
+            maxTerminalsPerSession
+        })
+    })
 
     return { io, engine, rpcRegistry }
 }

@@ -80,7 +80,7 @@ export interface WriteGateStats {
     dropped: number
     /** Times the database was held and let go before anything was said — hesitations and pauses alike. */
     shortPauses: number
-    /** Pauses that lasted long enough to be announced, since the hub started. */
+    /** Pauses that lasted the two seconds it takes for one to be announced, since the hub started. */
     pauses: number
     /** Lock errors that reached the hub's last line of defence (where nothing caught them). */
     escapes: number
@@ -147,9 +147,29 @@ export class WriteGate {
         return this.queue.length
     }
 
-    /** Whether HTTP writes are to be answered 503 right now. */
+    /** Whether the database was found in another process's hands and not yet let go: HTTP writes are answered 503 while so. */
     isPaused(): boolean {
         return this.enabled && this.state === 'paused'
+    }
+
+    /**
+     * For what is not kept to be done again — an HTTP write, which is answered 503 instead: whether it can go to the
+     * database now. A no makes the gate hold, as an event it kept would have, so that what comes next is not handled
+     * either until the database answers.
+     *
+     * The database is asked each time, not answered from the gate's twenty milliseconds of memory: a write that went
+     * on would hold the whole hub for the lock, and there are few enough of these to ask.
+     */
+    canWrite(): boolean {
+        if (!this.enabled) return true
+        if (this.state !== 'open') return false
+        const answer = this.askDatabase()
+        this.probeAnswerAt = this.now()
+        this.probeAnswer = answer
+        if (answer) return true
+        this.foundLocked += 1
+        this.hold()
+        return false
     }
 
     stats(): WriteGateStats {
@@ -219,7 +239,8 @@ export class WriteGate {
         this.queue.length = 0
         this.queuedBytes = 0
         this.perKey.clear()
-        this.setBusyTimeout(BUSY_TIMEOUT_MS)
+        // The wait is put back if the gate had changed it; a gate that never held left it alone.
+        if (this.appliedBusyTimeout !== null) this.setBusyTimeout(BUSY_TIMEOUT_MS)
         this.state = 'open'
     }
 
@@ -227,9 +248,9 @@ export class WriteGate {
      * Every listener a socket registers from now on is handled through the gate, with the socket as `this` and its
      * arguments as they came. (The hub's sockets only ever use `on`.)
      */
-    wrapSocketListeners(socket: { on: (...args: unknown[]) => unknown }, label: string, key: string): void {
+    wrapSocketListeners<S extends { on: (...args: never[]) => unknown }>(socket: S, label: string, key: string): void {
         if (!this.enabled) return
-        const on = socket.on.bind(socket) as (event: string, ...listeners: unknown[]) => unknown
+        const on = socket.on.bind(socket) as unknown as (event: string, ...listeners: unknown[]) => unknown
         socket.on = ((event: string, ...listeners: unknown[]) => {
             for (const listener of listeners) {
                 if (typeof listener !== 'function') continue

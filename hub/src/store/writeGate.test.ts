@@ -517,6 +517,41 @@ describe('the switch off', () => {
     })
 })
 
+describe('what is not kept to be done again', () => {
+    it('canWrite: yes while the database is the hub\'s; no as soon as another process holds it — and the gate holds from then on', () => {
+        const rig = make()
+        expect(rig.gate.canWrite()).toBe(true)
+        expect(rig.gate.canWrite()).toBe(true)
+        // Asked each time: a write is not answered from memory.
+        expect(rig.probed).toHaveLength(2)
+        rig.otherHolds()
+        expect(rig.gate.canWrite()).toBe(false)
+        expect(rig.gate.current).toBe('hesitating')
+        expect(rig.gate.canWrite()).toBe(false)
+        expect(rig.probed).toHaveLength(3)
+        expect(rig.gate.run(rig.event('meanwhile'))).toBe('queued')
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.handled).toEqual(['meanwhile'])
+        expect(rig.gate.canWrite()).toBe(true)
+        expect(rig.gate.stats()).toMatchObject({ shortPauses: 1, foundLocked: 1 })
+    })
+
+    it('canWrite: with the gate off it is always yes', () => {
+        const previous = process.env.HAPI_DB_WRITE_GATE
+        process.env.HAPI_DB_WRITE_GATE = 'off'
+        try {
+            const rig = make()
+            rig.otherHolds()
+            expect(rig.gate.canWrite()).toBe(true)
+            expect(rig.probed).toEqual([])
+        } finally {
+            if (previous === undefined) delete process.env.HAPI_DB_WRITE_GATE
+            else process.env.HAPI_DB_WRITE_GATE = previous
+        }
+    })
+})
+
 describe('a socket\'s listeners', () => {
     it('are handled through the gate from the moment they are registered, with the socket as this and the arguments as they came; `on` still gives the socket back', () => {
         const rig = make()

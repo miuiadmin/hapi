@@ -108,6 +108,8 @@ function isGeminiSetupCompleteFrame(message: string | ArrayBuffer | Uint8Array):
     }
 }
 
+/** What a write refused while the write gate is paused says: come back this many seconds later. */
+export const WRITE_GATE_RETRY_AFTER_S = 5
 const MAX_GEMINI_PENDING_BYTES = 1024 * 1024 // 1 MiB — rejects setup-window floods
 function frameByteSize(msg: string | ArrayBuffer | Uint8Array): number {
     return typeof msg === 'string' ? msg.length : (msg as ArrayBuffer | Uint8Array).byteLength
@@ -406,6 +408,18 @@ export function createWebApp(options: {
     }))
 
     app.use('*', createFilteredRequestLogger())
+
+    // While another process holds the database, a write is refused at once, with when to come back
+    // (`store/writeGate.ts`); reads go on, and so does /health. Nothing waits for the database here: a request held
+    // for it would hold its connection too — and a write that went on would hold the whole hub for the lock.
+    const writeGate = options.store.writeGate
+    app.use('*', async (c, next) => {
+        if (c.req.method === 'GET' || c.req.method === 'HEAD' || new URL(c.req.url).pathname === '/health' || writeGate.canWrite()) {
+            return await next()
+        }
+        c.header('Retry-After', String(WRITE_GATE_RETRY_AFTER_S))
+        return c.json({ error: 'database_busy', message: "The hub's database is being worked on by another process; write again in a few seconds.", retryAfterSeconds: WRITE_GATE_RETRY_AFTER_S }, 503)
+    })
 
     const configuration = getConfiguration()
     const corsOrigins = options.corsOrigins ?? configuration.corsOrigins
@@ -722,6 +736,8 @@ export async function startWebServer(options: {
 }): Promise<BunServer<WebSocketData>> {
     const isCompiled = isBunCompiled()
     const embeddedAssetMap = isCompiled ? await loadEmbeddedAssetMap() : null
+    // A relay socket's frames are not events to be done again: a lock error in one is let go of there (store/writeGate.ts).
+    const writeGate = options.store.writeGate
     // Where a call to the entry came from, as this server sees the connection — which behind the hub's
     // reverse proxy is the proxy's address (see MODEL_CALL_ADDRESS_RATE). Read when a call comes, not now.
     // eslint-disable-next-line prefer-const
@@ -788,7 +804,7 @@ export async function startWebServer(options: {
                     // it is request bodies that are mostly base64 images, which barely compress, and
                     // Bun compresses on this event loop — 20 MiB of body cost 330 ms per call while
                     // compression was the default, 2 ms without it. The web's sync streams keep it.
-                    options.modelRelay?.onOpen(wsAny as never)
+                    writeGate.guard('relay:open', () => options.modelRelay?.onOpen(wsAny as never))
                 } else {
                     applyDefaultWsCompression(ws as ServerWebSocket<unknown>)
                     if (wsAny.data?._geminiProxy) {
@@ -803,7 +819,7 @@ export async function startWebServer(options: {
             message(ws: unknown, message: unknown) {
                 const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
                 if (wsAny.data?.relay === true) {
-                    options.modelRelay?.onMessage(wsAny as never, message as string | ArrayBuffer | Uint8Array)
+                    writeGate.guard('relay:message', () => options.modelRelay?.onMessage(wsAny as never, message as string | ArrayBuffer | Uint8Array))
                 } else if (wsAny.data?._geminiProxy) {
                     geminiProxyHandler.message(wsAny, message as string)
                 } else if (wsAny.data?._qwenProxy) {
@@ -815,7 +831,7 @@ export async function startWebServer(options: {
             close(ws: unknown, code: number, reason: string) {
                 const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
                 if (wsAny.data?.relay === true) {
-                    options.modelRelay?.onClose(wsAny as never, code, reason)
+                    writeGate.guard('relay:close', () => options.modelRelay?.onClose(wsAny as never, code, reason))
                 } else if (wsAny.data?._geminiProxy) {
                     geminiProxyHandler.close(wsAny, code, reason)
                 } else if (wsAny.data?._qwenProxy) {
@@ -827,7 +843,7 @@ export async function startWebServer(options: {
             // Bun answers pings by itself; the relay only wants to know that something came back.
             pong(ws: unknown, data: Buffer) {
                 const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
-                if (wsAny.data?.relay === true) options.modelRelay?.onPong(wsAny as never)
+                if (wsAny.data?.relay === true) writeGate.guard('relay:pong', () => options.modelRelay?.onPong(wsAny as never))
                 else (originalWsHandler as { pong?: (ws: unknown, data: Buffer) => void }).pong?.(ws, data)
             }
         },

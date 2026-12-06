@@ -911,7 +911,8 @@ export class SyncEngine {
         // Hub start: prompts a task cancelled without a CLI's confirmation are
         // still marked in the run history; keep asking about them.
         this.cancelFollowUpList = this.loadCancelFollowUps()
-        this.inactivityTimer = setInterval(() => this.expireInactive(), 5_000)
+        // Through the write gate: a lock error in a tick is let go of there, instead of ending the hub (store/writeGate.ts).
+        this.inactivityTimer = setInterval(() => this.store.writeGate.guard('expireInactive', () => this.expireInactive()), 5_000)
         // Hub start: undelivered opt-in wakes survive process restart as eligible
         // SQLite rows — requeue after caches are warm.
         this.requeuePendingJobTerminalWakes()

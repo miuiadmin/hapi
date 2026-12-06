@@ -16,6 +16,7 @@ import {
 } from './onlineMessagePruner'
 import { clearCachedStatements } from './statementCache'
 import { openWithPatience } from './databaseOpen'
+import { WriteGate } from './writeGate'
 import { backfillLastUserMessageAt } from './sessionUserActivity'
 import type { StoredMessage } from './types'
 import { PushStore } from './pushStore'
@@ -127,6 +128,8 @@ const REQUIRED_TABLES = [
 
 export class Store {
     private db: Database
+    /** Asks whether the database can be written before anything is handled on its behalf, and keeps what cannot be handled yet (`writeGate.ts`). */
+    readonly writeGate: WriteGate
     private readonly _dbPath: string
     private closed: boolean = false
 
@@ -208,6 +211,7 @@ export class Store {
                 this.initSchema()
             },
         )
+        this.writeGate = new WriteGate({ db: this.db })
 
         if (dbPath !== ':memory:' && !dbPath.startsWith('file::memory:')) {
             for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
@@ -488,6 +492,7 @@ export class Store {
 
     close(): void {
         if (this.closed) return
+        this.writeGate.stop()
         clearCachedStatements(this.db)
         this.db.close()
         this.closed = true

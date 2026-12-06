@@ -1,5 +1,6 @@
 import { createConfiguration, type ConfigSource } from './configuration'
 import { Store, resolveOnlinePruneConfig, type OnlineMessagePruner } from './store'
+import { installLockSafetyNet } from './store/lockSafetyNet'
 import { SyncEngine, type SyncEvent } from './sync/syncEngine'
 import { NotificationHub } from './notifications/notificationHub'
 import type { NotificationChannel } from './notifications/notificationTypes'
@@ -197,6 +198,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     }
 
     const store = new Store(config.dbPath)
+    // The hub's last line of defence against a lock error nothing catches (store/lockSafetyNet.ts): in from here, out when the hub stops.
+    const removeLockSafetyNet = installLockSafetyNet(store.writeGate)
     // Telemetry deploy mark: one perf_deploy_marks row per hub start so perf
     // timelines can annotate observation gaps (release blips, nightly trim).
     // Fail-silent — a telemetry hiccup must never block startup.
@@ -514,6 +517,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
             sseManager?.stop()
             webServer?.stop()
             await modelRelay.close()
+            removeLockSafetyNet()
         }
     }
 }
