@@ -593,5 +593,29 @@ describe('what the page can see', () => {
         const kept = JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')) as { modelCatalogUnreadable?: unknown[] }
         expect(kept.modelCatalogUnreadable).toHaveLength(1)
     })
+
+    it('a loopback gateway moved to a public address is no longer bound to the machine that reported it: every holder can try it', async () => {
+        const h = await setup()
+        h.reports['m-home'] = claudeOn('http://127.0.0.1:4000', ['local-1'])
+        await h.service.collectMachine('m-home')
+        const local = await sourceAt(h, 'http://127.0.0.1:4000')
+        expect(local.machineId).toBe('m-home')
+        // The owner moves it to where the gateway now lives.
+        await h.service.updateSource(local.id, { baseUrl: 'https://moved.example.com' })
+        // Another machine is read and found to use that address too.
+        h.reports['m-work'] = claudeOn('https://moved.example.com', ['pub-1'])
+        await h.service.collectMachine('m-work')
+        expect((await h.service.status()).catalog?.sources.filter((source) => source.baseUrl.includes('moved.example.com'))).toHaveLength(1)
+        const moved = (await h.service.status()).catalog!.sources.find((source) => source.id === local.id)!
+        expect(moved.machineId).toBeUndefined()
+        // Work holds a key for it now, so work tries it from itself.
+        h.probes.length = 0
+        expect(await h.service.probeMachine('m-work', true)).toEqual({ ok: true })
+        expect(h.probes.flatMap((call) => call.request.sources.map((source) => source.id))).toContain(local.id)
+        // Moved to another address of its own machine instead, it stays that machine's.
+        await h.service.updateSource(local.id, { baseUrl: 'http://127.0.0.1:5000' })
+        expect((await h.service.status()).catalog?.sources.find((source) => source.id === local.id)).toMatchObject({ machineId: 'm-home', baseUrl: 'http://127.0.0.1:5000' })
+    })
+
 })
 })

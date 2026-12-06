@@ -912,8 +912,18 @@ export function readdressSource(catalog: ModelCatalog, sourceId: string, baseUrl
     const other = catalog.sources.find((candidate) => candidate.id !== sourceId && sameGateway(candidate, { ...source, baseUrl: normalized }))
     if (other) return { moved: false, takenBy: other.id }
     source.baseUrl = addressAsWritten(baseUrl)
+    // Which machine a gateway is the own one of follows its address, not the address it used to have: the first
+    // machine that holds its key (several holders on a loopback address are split into one gateway each when
+    // the catalog is read again).
+    if (!isLoopbackGatewayUrl(normalized)) delete source.machineId
+    else {
+        const holders = machinesHoldingOf(catalog, sourceId)
+        if (holders.length > 0) source.machineId = holders[0]
+        else delete source.machineId
+    }
     return { moved: true }
 }
+
 
 /** Every machine that holds a key for a gateway, for either agent, in the order of the catalog's records. */
 export function machinesHoldingOf(catalog: ModelCatalog, sourceId: string): string[] {
