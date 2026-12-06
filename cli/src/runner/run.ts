@@ -248,12 +248,24 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
   // In case the setup malfunctions - our signal handlers will not properly
   // shut down. We will force exit the process with code 1.
   let requestShutdown: (source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string) => void;
+  /**
+   * The fallback armed by the latest shutdown request: a forced exit with
+   * code 1 a second on, for a start that malfunctions before the cleanup can
+   * run at all. It is taken down once the cleanup has run to its end
+   * (`cleanupAndShutdown`): what is left to do there — waiting for plans
+   * still going into wrappers' pipes — may take a few seconds, and a clean
+   * stop must not be cut off by it, nor end as exit code 1.
+   */
+  let shutdownFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let resolvesWhenShutdownRequested = new Promise<({ source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string })>((resolve) => {
     requestShutdown = (source, errorMessage) => {
       logger.debug(`[RUNNER RUN] Requesting shutdown (source: ${source}, errorMessage: ${errorMessage})`);
 
       // Fallback - in case startup malfunctions - we will force exit the process with code 1
-      setTimeout(async () => {
+      // (one for the latest request: an earlier request's would fire the same way, only sooner).
+      if (shutdownFallbackTimer !== null) clearTimeout(shutdownFallbackTimer);
+      shutdownFallbackTimer = setTimeout(async () => {
+        shutdownFallbackTimer = null;
         logger.debug('[RUNNER RUN] Startup malfunctioned, forcing exit with code 1');
 
         // Give time for logs to be flushed
@@ -2409,6 +2421,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       // out-of-process watchdog against an unrelated process.
       clearRunnerHeartbeat();
       await releaseRunnerLock(runnerLockHandle);
+
+      // The cleanup has run to its end: the fallback's job — exit when a start malforms and this never runs — is done here.
+      if (shutdownFallbackTimer !== null) {
+        clearTimeout(shutdownFallbackTimer);
+        shutdownFallbackTimer = null;
+      }
 
       // Plans still being written into a wrapper's pipe go with the runner if it exits first: waited for, a moment at most.
       await waitForLaunchHandovers();
