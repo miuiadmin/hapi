@@ -1168,6 +1168,51 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(within(machineBlock('Home Mac')).getByText(/runner is not connected yet/)).toBeInTheDocument()
     })
 
+    it('keeps the note under a machine while only another machine\'s gateways were tried since', async () => {
+        // The note is true against its own machine's checks: another machine being tried (its checks move) says nothing
+        // about this one's runner.
+        const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        const { queryClient } = renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+        expect(await within(machineBlock('Home Mac')).findByRole('status')).toHaveTextContent('runner is not connected yet')
+
+        // The next answer: the company machine's gateways were tried later; the home machine's were not.
+        getModelCatalog.mockResolvedValue(status({
+            machines: [HOME_MAC, { ...WORK_MAC, reachability: { ...WORK_MAC.reachability, src_work001: { claude: ok, dsh: noKey, checkedAt: 9000 } } }],
+        }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.dataUpdateCount).toBe(2))
+        await act(async () => {})
+
+        expect(within(machineBlock('Home Mac')).getByText(/runner is not connected yet/)).toBeInTheDocument()
+    })
+
+    it('keeps the note under a machine while the status cannot be read, and takes it away once it can and shows a later check', async () => {
+        // The hub cannot answer the status for a while (a restart on its way): the page keeps what it had, and the note with
+        // it; it goes only once the status answers again with a later check of the machine's gateways.
+        const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        const { queryClient } = renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+        expect(await within(machineBlock('Home Mac')).findByRole('status')).toHaveTextContent('runner is not connected yet')
+
+        getModelCatalog.mockRejectedValueOnce(new Error('hub down'))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.status).toBe('error'))
+        await act(async () => {})
+        expect(within(machineBlock('Home Mac')).getByText(/runner is not connected yet/)).toBeInTheDocument()
+
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: { src_home001: { claude: ok, dsh: ok, checkedAt: 9000 } } }, WORK_MAC],
+        }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.status).toBe('success'))
+        await waitFor(() => expect(within(machineBlock('Home Mac')).queryByText(/runner is not connected yet/)).toBeNull())
+    })
+
     it('keeps the word of a probe that failed when the hub\'s status moves on: that attempt did fail', async () => {
         const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (probe-failed)', code: 'probe-failed' })
         probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))
