@@ -121,6 +121,20 @@ class Allowance {
 /** Beyond this many sessions or addresses under a limit, the table starts over: a flood from countless sources must not grow it without end. */
 const MAX_LIMITED_KEYS = 10_000
 const HOUR_MS = 60 * 60_000
+/** One line on the hub's console every so often, come what may: who else would say that nothing happened. */
+const SUMMARY_EVERY_MS = 15 * 60_000
+/** Alerts are looked for this often. */
+const ALERT_CHECK_MS = 60_000
+/** This many calls failed or refused inside ten minutes: said through the hub's notification channel. A session whose gateway is down makes a few; twenty is nobody's good day. */
+const ALERT_FAILURE_COUNT = 20
+const ALERT_FAILURE_WINDOW_MS = 10 * 60_000
+/** A machine online by its heartbeat, with no relay socket for this long: said — it is the one state the settings page used to call "online". */
+const RELAY_DOWN_ALERT_MS = 5 * 60_000
+/** The same thing is not said again within half an hour while it goes on. */
+const ALERT_REPEAT_MS = 30 * 60_000
+const ALERTS_OFF = ['0', 'off', 'false', 'no']
+/** A write that failed is said again no sooner than this: once and never more hid a disk that stayed full. */
+const WARN_EVERY_MS = 10 * 60_000
 
 /** Calls the entry counted and did not keep one by one: in all, and with when, for the last hour. */
 class Counters {
@@ -157,6 +171,14 @@ export interface ModelRelayDeps {
      * relay socket is missing. Absent, the entry says only what it knows.
      */
     isMachineOnline?: (machineId: string) => boolean
+    /**
+     * Where an alert is sent (the hub's notification channel): when many calls fail at once, or a
+     * machine is online without its relay socket. Nothing is sent without it; `HAPI_MODEL_RELAY_ALERTS`
+     * = off turns it off even then.
+     */
+    notify?: (message: string) => void | Promise<void>
+    /** How often the one line on the relay is put on the hub's console. */
+    summaryEveryMs?: number
     /** Where the hub keeps the hashes of session tokens and its record of calls: the hub's data directory. Nothing is kept on disk without it. */
     dataDir?: string
     maxCallMs?: number
@@ -186,6 +208,19 @@ export class ModelRelayService {
     private readonly limitedByScope = { session: 0, address: 0 }
     private readonly sessionAllowances = new Map<string, Allowance>()
     private readonly addressAllowances = new Map<string, Allowance>()
+    /** What went through the entry since the last line on the console. */
+    private readonly window = { calls: 0, ok: 0, error: 0, refused: 0, byReason: new Map<string, number>(), opened: 0, closed: 0, dropped: 0 }
+    /** When calls failed or were refused, with why: the last ten minutes are read off this for an alert. */
+    private failures: Array<{ at: number; code: string }> = []
+    /** Machines that hold a key and whose relay socket closed, with when: one online for long without it is news. */
+    private readonly relayDownSince = new Map<string, number>()
+    /** When each thing was last put on the console, and when it was last sent: sent only while alerts are on. */
+    private readonly saidAt = new Map<string, number>()
+    private readonly sentAt = new Map<string, number>()
+    private tokenFileFailures = 0
+    private tokenFileWarnedAt: number | null = null
+    private readonly summaryEveryMs: number
+    private readonly notify: ((message: string) => void | Promise<void>) | undefined
     private readonly tokenFile: string | undefined
     private readonly known: ((machineId: string) => boolean) | undefined
     private machineOnline: ((machineId: string) => boolean) | undefined
@@ -201,6 +236,8 @@ export class ModelRelayService {
         this.now = deps.now ?? Date.now
         this.maxCallMs = deps.maxCallMs ?? MODEL_RELAY_MAX_CALL_MS
         this.tokenIdleMs = deps.tokenIdleMs ?? MODEL_RELAY_TOKEN_IDLE_MS
+        this.summaryEveryMs = deps.summaryEveryMs ?? SUMMARY_EVERY_MS
+        this.notify = deps.notify
         const dir = deps.dataDir
         this.tokenFile = dir ? `${dir}/model-relay-tokens.json` : undefined
         this.audit = new ModelCallAudit(dir ? `${dir}/model-call-audit.jsonl` : undefined, this.now)
@@ -218,7 +255,69 @@ export class ModelRelayService {
         this.timers = [
             setInterval(() => this.sweep(), 10 * 60_000),
             setInterval(() => this.audit.prune(), 6 * 60 * 60_000),
+            setInterval(() => this.logSummary(), this.summaryEveryMs),
+            setInterval(() => this.checkAlerts(), ALERT_CHECK_MS),
         ]
+    }
+
+    /** One line on the hub's console about the relay, every so often — also when nothing went on. */
+    logSummary(): void {
+        const w = this.window
+        const refused = [...w.byReason].sort((a, b) => b[1] - a[1]).map(([code, count]) => `${code} ${count}`).join(', ')
+        const connected = [...this.sockets.values()].filter((ws) => ws.readyState === 1).length
+        this.log(`last ${Math.round(this.summaryEveryMs / 60_000)} min: ${w.calls} call(s) through the entry (ok ${w.ok}, error ${w.error}, refused ${w.refused}${refused ? `: ${refused}` : ''}); ` +
+            `refused without a token ${this.noToken.total} (rate-limited ${this.limited.total}) since the hub started; ` +
+            `relay sockets: ${w.opened} opened, ${w.closed} closed, ${connected} connected now; frames dropped ${w.dropped}; ` +
+            `audit write failures ${this.audit.failures}; token file write failures ${this.tokenFileFailures}`)
+        w.calls = 0
+        w.ok = 0
+        w.error = 0
+        w.refused = 0
+        w.byReason.clear()
+        w.opened = 0
+        w.closed = 0
+        w.dropped = 0
+    }
+
+    /**
+     * Whether anyone but the log should hear of the relay: many calls failing at once, or a machine
+     * online with no relay socket. Sent through the channel the hub was given, each thing once in
+     * half an hour, and not at all with `HAPI_MODEL_RELAY_ALERTS` off.
+     */
+    checkAlerts(): void {
+        const now = this.now()
+        this.failures = this.failures.filter((failure) => failure.at >= now - ALERT_FAILURE_WINDOW_MS)
+        if (this.failures.length >= ALERT_FAILURE_COUNT) {
+            const byCode = new Map<string, number>()
+            for (const failure of this.failures) byCode.set(failure.code, (byCode.get(failure.code) ?? 0) + 1)
+            const breakdown = [...byCode].sort((a, b) => b[1] - a[1]).map(([code, count]) => `${code} ${count}`).join(', ')
+            this.say('failures', `${this.failures.length} call(s) through the entry failed or were refused in the last ${Math.round(ALERT_FAILURE_WINDOW_MS / 60_000)} minutes (${breakdown})`)
+        }
+        for (const [machineId, since] of this.relayDownSince) {
+            if (now - since < RELAY_DOWN_ALERT_MS) continue
+            const minutes = Math.round((now - since) / 60_000)
+            // A machine that is simply offline is not news; one that is online and cannot relay is.
+            if (!this.machineOnline?.(machineId)) continue
+            this.say(`relay-down:${machineId}`, `machine ${machineId} has been online for ${minutes} minutes without its relay socket connected: calls to the gateways it holds a key for are refused`)
+        }
+    }
+
+    private say(key: string, message: string): void {
+        const now = this.now()
+        const said = this.saidAt.get(key)
+        if (said === undefined || now - said >= ALERT_REPEAT_MS) {
+            this.saidAt.set(key, now)
+            this.log(`alert: ${message}`)
+        }
+        const flag = process.env.HAPI_MODEL_RELAY_ALERTS
+        if (!this.notify || (flag !== undefined && ALERTS_OFF.includes(flag.trim().toLowerCase()))) return
+        // Sent on its own count: off for a while and then on again, an alert still out there is sent.
+        const sent = this.sentAt.get(key)
+        if (sent !== undefined && now - sent < ALERT_REPEAT_MS) return
+        this.sentAt.set(key, now)
+        Promise.resolve()
+            .then(() => this.notify!(message))
+            .catch((error: unknown) => { console.warn(`[MODEL RELAY] could not send an alert (${message}): ${error instanceof Error ? error.message : String(error)}`) })
     }
 
     /** Whether the machine's runner has its relay socket connected just now — which is not the same as the machine being online by its heartbeat. */
@@ -366,6 +465,8 @@ export class ModelRelayService {
         const previous = this.sockets.get(ws.data.machineId)
         if (previous) previous.close(4001, 'replaced by a newer connection of the same runner')
         this.sockets.set(ws.data.machineId, ws)
+        this.window.opened += 1
+        this.relayDownSince.delete(ws.data.machineId)
         ws.data.heardFrom = this.now()
         ws.data.relayPing = setInterval(() => this.pingSockets(), MODEL_RELAY_PING_MS)
         // A runner that comes back (after a restart) knows none of the tokens: every token of every
@@ -433,6 +534,8 @@ export class ModelRelayService {
 
     onClose(ws: RelaySocket, code: number, reason: string): void {
         clearInterval(ws.data.relayPing)
+        this.window.closed += 1
+        if ([...this.holders.values()].some((machines) => machines.includes(ws.data.machineId))) this.relayDownSince.set(ws.data.machineId, this.now())
         if (this.sockets.get(ws.data.machineId) === ws) this.sockets.delete(ws.data.machineId)
         for (const stream of [...this.streams.values()]) {
             if (stream.ws !== ws) continue
@@ -460,6 +563,10 @@ export class ModelRelayService {
         const record = found ? this.sessions.get(found.sessionId) : undefined
         /** The refusal is written down with its code; one for want of a holder names the machine that was missing. */
         const refuse = (status: number, reason: string, reasonCode: ModelCallReasonCode, provider: string | null = null): Response => {
+            this.window.calls += 1
+            this.window.refused += 1
+            this.window.byReason.set(reasonCode, (this.window.byReason.get(reasonCode) ?? 0) + 1)
+            this.failures.push({ at: this.now(), code: reasonCode })
             this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider, gateway: sourceId, model: null, end: 'refused', reason, reasonCode, status: null, bytesIn: 0, bytesOut: 0, ms: 0 })
             return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
         }
@@ -618,6 +725,7 @@ export class ModelRelayService {
     }
 
     private dropConnection(ws: RelaySocket, code = 4002, reason = 'the hub could not get a frame through'): void {
+        if (code === 4002) this.window.dropped += 1
         try { ws.close(code, reason) } catch { /* already closed */ }
     }
 
@@ -660,7 +768,11 @@ export class ModelRelayService {
             writeFileSync(temporary, JSON.stringify(file), { mode: 0o600 })
             renameSync(temporary, this.tokenFile)
         } catch (error) {
-            console.warn(`[MODEL RELAY] could not keep the hashes of session tokens: ${error instanceof Error ? error.message : String(error)}`)
+            this.tokenFileFailures += 1
+            const now = this.now()
+            if (this.tokenFileWarnedAt !== null && now - this.tokenFileWarnedAt < WARN_EVERY_MS) return
+            this.tokenFileWarnedAt = now
+            console.warn(`[MODEL RELAY] could not keep the hashes of session tokens (${this.tokenFileFailures} time(s) since the hub started): ${error instanceof Error ? error.message : String(error)}`)
         }
     }
 
@@ -691,6 +803,13 @@ export class ModelRelayService {
             bytesOut: stream.bytesOut,
             ms: this.now() - stream.startedAt,
         })
+        this.window.calls += 1
+        if (end === 'error') {
+            this.window.error += 1
+            const code = reasonCode ?? 'runner-error'
+            this.window.byReason.set(code, (this.window.byReason.get(code) ?? 0) + 1)
+            this.failures.push({ at: this.now(), code })
+        } else if (end === 'ok') this.window.ok += 1
     }
 
     private closeController(stream: Stream): void {

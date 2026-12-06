@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -153,7 +153,7 @@ const dirs: string[] = []
 const relays: ModelRelayService[] = []
 const live = new Set<FakeSocket>()
 
-function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: number; isKnownMachine?: (machineId: string) => boolean; isMachineOnline?: (machineId: string) => boolean } = {}): Harness {
+function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: number; isKnownMachine?: (machineId: string) => boolean; isMachineOnline?: (machineId: string) => boolean; notify?: (message: string) => void | Promise<void> } = {}): Harness {
     const clock = { now: 1_000_000 }
     const relay = new ModelRelayService({
         now: () => clock.now,
@@ -162,6 +162,7 @@ function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: num
         ...(options.tokenIdleMs === undefined ? {} : { tokenIdleMs: options.tokenIdleMs }),
         ...(options.isKnownMachine === undefined ? {} : { isKnownMachine: options.isKnownMachine }),
         ...(options.isMachineOnline === undefined ? {} : { isMachineOnline: options.isMachineOnline }),
+        ...(options.notify === undefined ? {} : { notify: options.notify }),
     })
     relay.setCatalog(catalog())
     relays.push(relay)
@@ -1051,5 +1052,142 @@ describe('calls the entry does not keep one by one', () => {
         // A caller whose address the hub does not know is a bucket of its own, and no stricter.
         expect((await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES, { address: null })))).toBe(401)
     }, 30_000)
+})
+
+describe('what the hub says of the relay when nobody asks', () => {
+    const MINUTE = 60_000
+    /** The look, and a moment for a word it sends to reach the channel (the sending is not waited for by the hub). */
+    const look = async (): Promise<void> => {
+        for (const relay of relays) relay.checkAlerts()
+        await Promise.resolve()
+        await Promise.resolve()
+    }
+
+    it('every fifteen minutes one line says what went through the entry and what became of it — and says it when nothing did', () => {
+        const lines: string[] = []
+        const spy = spyOn(console, 'info').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
+        try {
+            const h = make({ tokenIdleMs: 60_000 })
+            h.relay.logSummary()
+            const quiet = lines.filter((line) => line.startsWith('[MODEL RELAY] last 15 min:'))
+            expect(quiet).toHaveLength(1)
+            expect(quiet[0]).toContain('0 call(s) through the entry (ok 0, error 0, refused 0)')
+            expect(quiet[0]).toContain('relay sockets: 0 opened, 0 closed, 0 connected now')
+            expect(quiet[0]).toContain('audit write failures 0; token file write failures 0')
+            const work = h.connect('m-work')
+            const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+            const refused = async () => statusOf(await call(h, request(token, 'claude', HOME, MESSAGES, { body: BODY }), 'claude', HOME, MESSAGES))
+            const failed = async () => {
+                const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+                h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 1, message: 'no', code: 'gateway-unreachable-timeout' }))
+                await readAnswer(response.body!)
+            }
+            void refused
+            void failed
+            lines.length = 0
+            h.relay.logSummary()
+            // The line counts since the line before, not since the hub started.
+            expect(lines.filter((line) => line.startsWith('[MODEL RELAY] last 15 min:'))).toHaveLength(1)
+            expect(lines.at(-1)).toContain('0 call(s) through the entry (ok 0, error 0, refused 0)')
+            expect(lines.at(-1)).toContain('relay sockets: 1 opened, 0 closed, 1 connected now')
+        } finally {
+            spy.mockRestore()
+        }
+    })
+
+    it('when much goes wrong at once the hub says so once, through the channel it was given — not again within half an hour, and not at all when told not to', async () => {
+        let online = true
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: () => online, notify: (message) => { notes.push(message) } })
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // Twenty-five calls, each refused: the machine is online, its relay socket is not there.
+        const flood = async (): Promise<void> => {
+            // The session is in use (a prompt reached it): its token is not idle.
+            h.relay.touch('s1')
+            for (let index = 0; index < 25; index += 1) expect((await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(503)
+        }
+        await flood()
+        // Nothing is said before the look.
+        expect(notes).toEqual([])
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/25 call\(s\) through the entry failed or were refused in the last 10 minutes/)
+        expect(notes[0]).toMatch(/holder-relay-disconnected 25/)
+        expect(notes[0]).not.toContain(token)
+        // The same again five minutes later: said once in half an hour.
+        h.clock.now += 5 * MINUTE
+        await flood()
+        await look()
+        expect(notes).toHaveLength(1)
+        // Half an hour after that, still going wrong: said again.
+        h.clock.now += 31 * MINUTE
+        await flood()
+        await look()
+        expect(notes).toHaveLength(2)
+        // A holder machine that is online for five minutes with no relay socket is its own word.
+        notes.length = 0
+        const work = h.connect('m-work')
+        await look()
+        expect(notes).toEqual([])
+        h.disconnect(work, 1006, '')
+        h.clock.now += 4 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        h.clock.now += 2 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/machine m-work has been online for 6 minutes without its relay socket connected/)
+        // Not again within half an hour, though it goes on.
+        h.clock.now += 10 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        // Back: forgotten, and not said again unless it goes the same way anew.
+        const back = h.connect('m-work')
+        h.clock.now += 25 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        h.disconnect(back, 1006, '')
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes).toHaveLength(2)
+        // A machine that is simply offline is not news.
+        notes.length = 0
+        h.connect('m-work')
+        h.disconnect(h.connect('m-work'), 1006, '')
+        online = false
+        h.clock.now += 40 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        // Told not to, the hub says nothing.
+        online = true
+        h.clock.now += 40 * MINUTE
+        await flood()
+        process.env.HAPI_MODEL_RELAY_ALERTS = 'off'
+        try {
+            await look()
+            expect(notes).toEqual([])
+        } finally {
+            delete process.env.HAPI_MODEL_RELAY_ALERTS
+        }
+        // (The machine's relay socket came back meanwhile: only the failed calls are news.)
+        h.connect('m-work')
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/failed or were refused in the last 10 minutes/)
+    }, 30_000)
+
+    it('a hub that was given no channel, or one that fails, goes on: the word is in the log either way', async () => {
+        const lines: string[] = []
+        const warn = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
+        const failing = make({ tokenIdleMs: 60_000, notify: () => { throw new Error('no signal') } })
+        const token = failing.token('s1', 'm-home', [[WORK, 'claude']])
+        for (let index = 0; index < 25; index += 1) await statusOf(await call(failing, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES))
+        failing.relay.checkAlerts()
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(lines.filter((line) => line.includes('could not send') && line.includes('failed or were refused in the last 10 minutes'))).toHaveLength(1)
+        warn.mockRestore()
+    })
 })
 
