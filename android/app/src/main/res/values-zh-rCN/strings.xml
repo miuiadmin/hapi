@@ -1071,6 +1071,9 @@
     <string name="chat_goal_banner_cleared">目标模式已结束</string>
     <string name="chat_async_questions_title">待回复</string>
     <string name="chat_async_questions_hint">这些是可选问题，Agent 可以继续工作。请在这里回复，或忽略不再需要的问题。</string>
+    <string name="chat_quota_used">已用 %1$d%%</string>
+    <string name="chat_quota_resets_in">还有 %1$s 重置</string>
+    <string name="chat_quota_resets_soon">即将重置</string>
     <string name="chat_concise_view_enable">简约模式：只显示你的消息和最终回复</string>
     <string name="chat_concise_view_disable">显示完整对话</string>
     <string name="chat_translate_input_off">停止翻译我的消息</string>

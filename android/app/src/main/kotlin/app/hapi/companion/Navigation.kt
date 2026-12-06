@@ -1053,6 +1053,7 @@ private class ChatViewModelHolder(
         lifecycleForeground = hubGraph.lifecycleForeground,
         globalConnectionNotice = hubGraph.connectionChrome.notice,
         chatPrefs = DataStoreChatPrefs(appContext.hapiDataStore),
+        agentQuotas = hubGraph.session.api::getMachineAgentQuotas,
     )
 
     /**

@@ -16,7 +16,9 @@ import app.hapi.companion.feature.chat.composer.ChatDrafts
 import app.hapi.companion.feature.chat.composer.RecentSkills
 import app.hapi.companion.feature.chat.composer.SkillSuggestions
 import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshot
+import app.hapi.companion.feature.chat.composer.AGENT_QUOTA_REFRESH_MS
 import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshots
+import app.hapi.companion.feature.chat.composer.composerQuotaBuckets
 import app.hapi.companion.feature.chat.composer.MentionSuggestion
 import app.hapi.companion.feature.chat.composer.Mentions
 import app.hapi.companion.feature.chat.composer.PendingSchedule
@@ -103,7 +105,9 @@ import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.ApprovePermissionRequest
+import app.hapi.protocol.wire.MachineAgentQuotasResponse
 import app.hapi.protocol.wire.AttachmentMetadata
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.AcpCatalogModelSummary
@@ -163,6 +167,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -833,6 +838,11 @@ class ChatViewModel(
      * the thread is never filtered and there is nothing to write.
      */
     private val chatPrefs: ChatPrefs? = null,
+    /**
+     * Web `api.getMachineAgentQuotas`, for the quota chip beside the context meter
+     * (`AgentQuotaStatus`); null ⇒ no chip (tests and previews without it).
+     */
+    private val agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
     private val pipelineDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val pipelineIntervalMs: Long = PIPELINE_INTERVAL_MS,
     private val draftSaveDebounceMs: Long = DRAFT_SAVE_DEBOUNCE_MS,
@@ -864,6 +874,14 @@ class ChatViewModel(
 
     /** The goal-mode banner (web `useGoalModeTransitionBanner`): what is up, and for how long. */
     private val goalBannerState = GoalBannerState(uiScope)
+    /**
+     * The session's agent's account-wide 5h and weekly windows, for the quota chip over the
+     * composer (web `AgentQuotaStatus`): null while nothing was had, empty when there is
+     * nothing of that agent's to show.
+     */
+    private val mutableAgentQuota = MutableStateFlow<List<AgentQuotaBucket>?>(null)
+    val agentQuotaBuckets: StateFlow<List<AgentQuotaBucket>?> get() = mutableAgentQuota
+    private var agentQuotaJob: Job? = null
     private val workerContext = scope.coroutineContext.minusKey(Job)
     private val router = SyncEventRouter(syncTargets)
     private val subscriptionKey = SseSubscriptionKey.Session(sessionId)
@@ -2049,6 +2067,7 @@ class ChatViewModel(
         started = true
         everStarted = true
         frontReleased = false
+        startAgentQuotas()
 
         // What is said of this session's stopped sends — and what was said of them while this chat
         // was closed — is said here (web: the toast of the open page).
@@ -2139,10 +2158,47 @@ class ChatViewModel(
 
     }
 
+    /**
+     * Web `AgentQuotaStatus`'s query: the numbers of the machine and agent the session is
+     * on, asked for again every two minutes for as long as the conversation is open. A first
+     * answer that fails leaves nothing to show; one that fails later keeps the numbers —
+     * they drift slowly, and the hub's answer may be a moment late (the machine's runner is
+     * asked, which takes seconds). Asked again from the start when the session moves to
+     * another machine or agent.
+     */
+    private fun startAgentQuotas() {
+        agentQuotaJob?.cancel()
+        val fetch = agentQuotas ?: return
+        agentQuotaJob = scope.launch(workerContext) {
+            sessionStore.sessionDetail(sessionId)
+                .map { session -> session?.metadata?.machineId to session?.metadata?.flavor }
+                .filter { (machineId, flavor) -> machineId != null && flavor != null }
+                .distinctUntilChanged()
+                .collectLatest { (machineId, flavor) ->
+                    var first = true
+                    while (isActive) {
+                        val answer = try {
+                            Result.success(fetch(machineId!!))
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (error: Exception) {
+                            Result.failure(error)
+                        }
+                        answer.onSuccess { mutableAgentQuota.value = composerQuotaBuckets(it, flavor) }
+                        if (first) answer.onFailure { mutableAgentQuota.value = null }
+                        first = false
+                        delay(AGENT_QUOTA_REFRESH_MS)
+                    }
+                }
+        }
+    }
+
     /** Tears the session pipe down (engine keeps the resume cursor). */
     @MainThread
     fun stop() {
         started = false
+        agentQuotaJob?.cancel()
+        agentQuotaJob = null
         historyObserver?.cancel()
         historyObserver = null
         coldRetryObserver?.cancel()

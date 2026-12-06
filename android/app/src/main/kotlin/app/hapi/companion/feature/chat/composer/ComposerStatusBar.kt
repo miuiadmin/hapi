@@ -49,6 +49,7 @@ import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.catalog.Flavors
+import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModeTone
 import app.hapi.protocol.catalog.PermissionModes
@@ -75,6 +76,11 @@ data class ComposerStatus(
     val restoring: Boolean = false,
     /** The context meter and its figure; null hides both. */
     val contextUsage: ContextUsageIndicator? = null,
+    /**
+     * The session's agent's account-wide 5h and weekly windows (web `AgentQuotaStatus`):
+     * the chip beside the context meter. Null or empty hides it.
+     */
+    val quotaBuckets: List<AgentQuotaBucket>? = null,
     /** The reasoning effort, lowercase (`default` when unset). */
     val effortLabel: String? = null,
     /** Codex on a fast service tier. */
@@ -249,6 +255,10 @@ internal fun ComposerStatusBar(
     val textStyle = MaterialTheme.typography.bodySmall
     val context = status.contextUsage
     val hasContext = context != null
+    // The quota chip beside the context figure; its clock ticks only while there is one.
+    val quota = status.quotaBuckets?.takeIf { it.isNotEmpty() }
+    val hasQuota = quota != null
+    val quotaNow = if (hasQuota) rememberQuotaNow() else null
 
     Layout(
         modifier = modifier
@@ -301,6 +311,16 @@ internal fun ComposerStatusBar(
                     )
                 }
             }
+            if (quota != null && quotaNow != null) {
+                // Read here, inside the chip's own scope: the tick draws the chip again, not the line's layout.
+                val now = quotaNow.longValue
+                AgentQuotaChip(
+                    parts = quotaChipParts(quota, now),
+                    buckets = quota,
+                    minRemainingPercent = quota.minOf { it.remainingPercent },
+                    now = now,
+                )
+            }
             Row(
                 modifier = Modifier.testTag("chat-composer-status-right"),
                 verticalAlignment = Alignment.CenterVertically,
@@ -331,8 +351,10 @@ internal fun ComposerStatusBar(
         val tight = TightGap.roundToPx()
         val dotM = measurables[0]
         val wordM = measurables[1]
-        val contextM = if (hasContext) measurables[2] else null
-        val rightM = measurables[if (hasContext) 3 else 2]
+        val rest = measurables.drop(2)
+        val contextM = if (hasContext) rest[0] else null
+        val quotaM = if (hasQuota) rest[if (hasContext) 1 else 0] else null
+        val rightM = rest.last()
         // `shrink-0`: the settings and the connection keep their width; the
         // context figure (`min-w-0 truncate`) gives up whatever is left.
         val right = rightM.measure(Constraints(maxWidth = width))
@@ -353,15 +375,26 @@ internal fun ComposerStatusBar(
             contextTop = baseline - (it.height + meter) / 2
             contextTop + it.height
         } ?: 0
-        val height = maxOf(word.height, contextBottom, rightTop + right.height)
         val shift = ConnectionShift.roundToPx()
+        // The quota chip comes 6 after the context figure, or after the word when there is none (`gap-1.5` in the
+        // web's left group), and gives up its width first when the row is narrow (`shrink-[1000]`): what is
+        // left before the settings is what it gets. It hangs from the middle of the line the context figure does.
+        val quotaX = (if (context != null) lead + gap + context.width else lead) + tight
+        val quota = quotaM?.measure(Constraints(maxWidth = (width - right.width - gap - quotaX).coerceAtLeast(0)))
+        val center = if (context != null) contextTop + context.height / 2 else shift + word.height / 2
+        val quotaTop = center - (quota?.height ?: 0) / 2
+        val height = maxOf(word.height, contextBottom, quotaTop + (quota?.height ?: 0), rightTop + right.height)
         // `justify-between`, or — when even a width-less figure leaves no
         // room — the two groups 8px apart, running off the end as on the web.
-        val settingsX = maxOf(width - right.width, lead + gap + (context?.width ?: 0) + if (context != null) gap else 0)
+        val settingsX = maxOf(
+            width - right.width,
+            if (quota != null) quotaX + quota.width + gap else lead + gap + (context?.width ?: 0) + if (context != null) gap else 0,
+        )
         layout(width, height, mapOf(FirstBaseline to baseline + shift)) {
             dot.placeRelative(0, shift + (word.height - dot.height) / 2)
             word.placeRelative(dot.width + tight, shift)
             context?.placeRelative(lead + gap, contextTop)
+            quota?.placeRelative(quotaX, quotaTop)
             right.placeRelative(settingsX, rightTop)
         }
     }

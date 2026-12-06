@@ -1076,6 +1076,9 @@
     <string name="chat_goal_banner_cleared">Goal mode ended</string>
     <string name="chat_async_questions_title">Awaiting your reply</string>
     <string name="chat_async_questions_hint">Optional questions. The agent can keep working. Reply here, or dismiss questions you no longer need.</string>
+    <string name="chat_quota_used">%1$d%% used</string>
+    <string name="chat_quota_resets_in">Resets in %1$s</string>
+    <string name="chat_quota_resets_soon">Resetting now</string>
     <string name="chat_concise_view_enable">Concise view: show only your messages and final replies</string>
     <string name="chat_concise_view_disable">Show full conversation</string>
     <string name="chat_translate_input_off">Stop translating my messages</string>

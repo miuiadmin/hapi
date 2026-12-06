@@ -1089,6 +1089,9 @@
     <string name="chat_goal_banner_cleared">Режим цели завершён</string>
     <string name="chat_async_questions_title">Ожидают вашего ответа</string>
     <string name="chat_async_questions_hint">Необязательные вопросы. Агент может продолжать работу. Ответьте здесь или отклоните ненужные вопросы.</string>
+    <string name="chat_quota_used">Использовано %1$d%%</string>
+    <string name="chat_quota_resets_in">Сброс через %1$s</string>
+    <string name="chat_quota_resets_soon">Сбрасывается</string>
     <string name="chat_concise_view_enable">Краткий вид: только ваши сообщения и итоговые ответы</string>
     <string name="chat_concise_view_disable">Показать весь диалог</string>
     <string name="chat_translate_input_off">Не переводить мои сообщения</string>
