@@ -328,6 +328,11 @@ export function normalizeGatewayUrl(baseUrl: string): string {
     return normalizeAddress(baseUrl)
 }
 
+/** A gateway's address as the machine wrote it, trimmed and without a trailing slash: what is stored, and what a launch plan names. Merging is by `normalizeGatewayUrl`. */
+function addressAsWritten(baseUrl: string): string {
+    return baseUrl.trim().replace(/\/+$/, '')
+}
+
 /** A name no other gateway has: the one given, else with ` (2)`, ` (3)`… appended. */
 function uniqueName(catalog: ModelCatalog, base: string): string {
     const taken = new Set(catalog.sources.map((source) => source.name))
@@ -440,7 +445,8 @@ export function upsertSource(
         source = {
             id: newSourceId(),
             name: options.route?.displayName ? routeName(catalog, options.route.displayName) : nameForNewGateway(catalog, normalized, options.machineName),
-            baseUrl: normalized,
+            // As the machine wrote it (a runner of an earlier build matches its key by this string); merged by the normalized form.
+            baseUrl: addressAsWritten(baseUrl),
             ...(ownMachine && options.machineId ? { machineId: options.machineId } : {}),
             discoveredAt: null,
         }
@@ -905,7 +911,7 @@ export function readdressSource(catalog: ModelCatalog, sourceId: string, baseUrl
     const normalized = normalizeGatewayUrl(baseUrl)
     const other = catalog.sources.find((candidate) => candidate.id !== sourceId && sameGateway(candidate, { ...source, baseUrl: normalized }))
     if (other) return { moved: false, takenBy: other.id }
-    source.baseUrl = normalized
+    source.baseUrl = addressAsWritten(baseUrl)
     return { moved: true }
 }
 
@@ -1099,7 +1105,8 @@ function mergeByAddress(catalog: ModelCatalog): void {
         if (!catalog.sources.includes(drop)) continue
         const twin = catalog.sources.find((candidate) => candidate !== drop && sameGateway(candidate, drop))
         if (!twin) continue
-        const byHolders = [twin, drop].sort((a, b) => machinesHoldingOf(catalog, b.id).length - machinesHoldingOf(catalog, a.id).length)
+        // The one more machines hold keeps its id; of two equally held, the one that came first.
+        const byHolders = [twin, drop].sort((a, b) => (machinesHoldingOf(catalog, b.id).length - machinesHoldingOf(catalog, a.id).length) || (catalog.sources.indexOf(a) - catalog.sources.indexOf(b)))
         const [keep, gone] = byHolders
         if (gone.claude) keep.claude = { ...gone.claude, ...keep.claude }
         if (gone.dsh) keep.dsh = { ...gone.dsh, ...keep.dsh }
@@ -1132,7 +1139,8 @@ function mergeByAddress(catalog: ModelCatalog): void {
 function canonicalize(catalog: ModelCatalog): ModelCatalog {
     const next: ModelCatalog = {
         ...catalog,
-        sources: catalog.sources.map((source) => ({ ...source, baseUrl: normalizeAddress(source.baseUrl) })),
+        // The address stays as it was stored (a runner of an earlier build matches its key by it); gateways are merged by its normalized form.
+        sources: catalog.sources.map((source) => ({ ...source })),
         models: catalog.models.map((row) => ({ ...row })),
         machines: structuredClone(catalog.machines),
     }

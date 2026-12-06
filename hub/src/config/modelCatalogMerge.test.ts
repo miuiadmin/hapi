@@ -30,7 +30,8 @@ describe('gateways by address', () => {
         // The four spellings of the remote address are one gateway; the two of the loopback address are one gateway
         // on each machine that reported them (they were two machines here).
         expect(remote.map((source) => source.baseUrl)).toEqual(['https://gw.example.com'])
-        expect(local.map((source) => [source.baseUrl, source.machineId])).toEqual([['http://127.0.0.1:8787', 'm4'], ['http://127.0.0.1:8787', 'm5']])
+        // Each keeps the address as its machine wrote it (plans name it by that); they are told apart by the normalized form.
+        expect(local.map((source) => [source.baseUrl, source.machineId])).toEqual([['http://localhost:8787', 'm4'], ['http://127.0.0.1:8787', 'm5']])
         expect(remote[0]!.name).toBe('machine-0的网关')
     })
 
