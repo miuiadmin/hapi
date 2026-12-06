@@ -142,31 +142,43 @@ export function catalogLoadErrorMessage(t: Translate, error: unknown): string {
 }
 
 /**
- * The hub's codes for a machine action the page asks for (read the machine
- * again, try its gateways) that it did not carry out, and that are not a
- * failure. Each has a sentence of the page's own. A code listed without a
- * row, or a row whose key the English dictionary lacks, stops the type check.
+ * The hub's codes for an action the page asks for (read a machine again, try
+ * its gateways, read a gateway's model list again) that the hub did not carry
+ * out, and that are not a failure. Each has a sentence of the page's own, one
+ * said under a machine's row and one under a gateway's card. A code listed
+ * without a row, or a row whose key the English dictionary lacks, stops the
+ * type check.
  */
 const MACHINE_ACTION_NOT_A_FAILURE = ['handlers-not-registered'] as const
 
 export const MACHINE_ACTION_WORDS: {
-    [K in (typeof MACHINE_ACTION_NOT_A_FAILURE)[number]]: { own: `modelCatalog.machine.notice.${K}` & keyof typeof en }
+    [K in (typeof MACHINE_ACTION_NOT_A_FAILURE)[number]]: {
+        machine: `modelCatalog.machine.notice.${K}` & keyof typeof en
+        gateway: `modelCatalog.gateway.notice.${K}` & keyof typeof en
+    }
 } = {
     // The machine's runner is not back yet (right after a hub start): nothing was tried and nothing recorded; the hub tries again once it is.
-    'handlers-not-registered': { own: 'modelCatalog.machine.notice.handlers-not-registered' },
+    'handlers-not-registered': {
+        machine: 'modelCatalog.machine.notice.handlers-not-registered',
+        gateway: 'modelCatalog.gateway.notice.handlers-not-registered',
+    },
 }
 
 export type MachineActionOutcome = { kind: 'error'; message: string } | { kind: 'note'; message: string }
 
+/** Where the action was asked for, and so where its note is said: under a machine's row, or under a gateway's card. */
+export type MachineActionPlace = 'machine' | 'gateway'
+
 /**
- * What the page says of a machine action the hub did not carry out: a note in
- * the page's words for a refusal that is not a failure (the machine's runner
- * is not back yet; its gateways are tried again by themselves once it is),
- * an error with the hub's sentence — or the page's — for everything else.
+ * What the page says of an action the hub did not carry out: a note in the
+ * page's words for a refusal that is not a failure (the machine's runner is
+ * not back yet; its gateways are tried again by themselves once it is), an
+ * error with the hub's sentence — or the page's — for everything else.
  */
-export function machineActionOutcome(t: Translate, error: unknown, fallback: string): MachineActionOutcome {
+export function machineActionOutcome(t: Translate, error: unknown, fallback: string, place: MachineActionPlace = 'machine'): MachineActionOutcome {
     if (error instanceof ApiError && error.code && Object.hasOwn(MACHINE_ACTION_WORDS, error.code)) {
-        return { kind: 'note', message: t(MACHINE_ACTION_WORDS[error.code as (typeof MACHINE_ACTION_NOT_A_FAILURE)[number]].own) }
+        const words = MACHINE_ACTION_WORDS[error.code as (typeof MACHINE_ACTION_NOT_A_FAILURE)[number]]
+        return { kind: 'note', message: t(place === 'gateway' ? words.gateway : words.machine) }
     }
     return { kind: 'error', message: apiErrorMessage(error, fallback) }
 }

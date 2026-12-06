@@ -620,6 +620,19 @@ describe('model settings copy', () => {
         }
     })
 
+    it('says of a gateway whose key-holding machine has no runner back yet, when its list is asked for from its card, that it is read again by itself, in every locale', () => {
+        const key = 'modelCatalog.gateway.notice.handlers-not-registered'
+        expect(en[key]).toContain('this gateway')
+        expect(en[key]).toContain('read again')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Its own sentence: about this gateway, apart from the machine's and from a failure's.
+            expect(dict[key], `${locale} ${key}`).not.toBe(dict['modelCatalog.machine.notice.handlers-not-registered'])
+            expect(dict[key], `${locale} ${key}`).not.toBe(dict['modelCatalog.saveError'])
+        }
+    })
+
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {
         const forbidden = ['环境变量', '默认值', '覆盖', '空跑', 'override', 'dry-run', 'environment variable', 'ANTHROPIC_', 'DEEPSEEK_']
         for (const [locale, dict] of [['en', english], ...dictionaries] as Array<[string, Record<string, string>]>) {
