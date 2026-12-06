@@ -106,6 +106,52 @@ describe('DshReloadGate', () => {
         expect(await gate.getCandidate()).toBe('later-edit')
     })
 
+    it('samples a stable catalog generation without arming a child or recapturing afterward', async () => {
+        const { gate, read, wait } = gateOver('partial', 'catalog-v2', 'catalog-v2', 'later-edit')
+
+        expect(await gate.getStableGeneration()).toBe('catalog-v2')
+        expect(wait).toHaveBeenCalledTimes(2)
+        expect(read).toHaveBeenCalledTimes(3)
+        expect(await gate.getCandidate()).toBeNull()
+        expect(read).toHaveBeenCalledTimes(3)
+    })
+
+    it('uses the same lock and settle bounds for a caller-supplied overlay reader', async () => {
+        const { gate, read, wait } = gateOver('base-profile')
+        const readOverlay = vi.fn<() => Promise<string | null>>()
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce('overlay-v1')
+            .mockResolvedValueOnce(null)
+
+        expect(await gate.getStableGeneration(readOverlay)).toBeNull()
+        expect(wait).not.toHaveBeenCalled()
+        expect(await gate.getStableGeneration(readOverlay)).toBeNull()
+        expect(wait).toHaveBeenCalledTimes(1)
+
+        wait.mockClear()
+        let revision = 0
+        readOverlay.mockImplementation(async () => `overlay-${revision++}`)
+        expect(await gate.getStableGeneration(readOverlay)).toBeNull()
+        expect(wait).toHaveBeenCalledTimes(PROFILE_SETTLE_ROUNDS)
+        expect(read).not.toHaveBeenCalled()
+    })
+
+    it('shares backoff with catalog without clearing the active baseline or restart request', async () => {
+        const { gate } = gateOver('profile-v1', 'profile-v2', 'profile-v2', 'profile-v2', 'profile-v1')
+        await gate.armBeforeSpawn()
+        expect(await gate.getStableGeneration()).toBe('profile-v2')
+        gate.noteCandidateFailure('profile-v2')
+        expect(gate.isCandidateCoolingDown('profile-v2')).toBe(true)
+        expect(await gate.getCandidate()).toBeNull() // still on v2, which catalog failed
+
+        gate.clearCandidateFailure('profile-v2')
+        expect(gate.isCandidateCoolingDown('profile-v2')).toBe(false)
+        expect(await gate.getCandidate()).toBeNull() // v1 remains the baseline
+        for (const message of pluginChange('catalog-restart', restartRequired)) gate.observeAgentMessage(message)
+        gate.clearCandidateFailure('profile-v2')
+        expect(await gate.getCandidate()).toBe('profile-v1')
+    })
+
     it('does not return a candidate when a writer takes the lock during settling', async () => {
         const { gate } = gateOver('profile-v1', 'profile-v2', null)
         await gate.armBeforeSpawn()

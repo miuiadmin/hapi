@@ -457,13 +457,22 @@ export class AcpStdioTransport {
         this.writePayload(payload);
     }
 
-    /** Ends the agent process; resolves true once its whole process tree is confirmed gone. */
-    async close(): Promise<boolean> {
-        this.process.stdin.end();
-        const treeGone = await killProcessByChildProcess(this.process);
-        this.releaseAgentCliGuard();
-        this.markClosed(new Error('ACP transport closed'));
-        return treeGone;
+    private closingTree: Promise<boolean> | null = null;
+
+    /** True only when the tracked process tree is confirmed gone. A later call
+     * cannot infer that the old tree is gone from a vanished/reused root PID. */
+    close(): Promise<boolean> {
+        return this.closingTree ??= this.closeTree();
+    }
+
+    private async closeTree(): Promise<boolean> {
+        try {
+            this.process.stdin.end();
+            return await killProcessByChildProcess(this.process);
+        } finally {
+            this.releaseAgentCliGuard();
+            this.markClosed(new Error('ACP transport closed'));
+        }
     }
 
     private formatExitAttribution(code: number | null, signal: NodeJS.Signals | null): string {

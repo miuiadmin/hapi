@@ -495,6 +495,10 @@ function extractClaudeUserMessageTextFromAgentOutput(content: unknown): string |
  */
 const MESSAGE_LIVENESS_RETOUCH_MS = 5_000
 
+function ownsDurableDelivery(flavor: string | null | undefined): boolean {
+    return flavor === 'opencode' || flavor === 'claude' || flavor === 'dsh'
+}
+
 export class SyncEngine {
     private readonly archiveRequests = new Map<string, Promise<void>>()
     // KillSession's beforeKill drain completes before the CLI's async cleanup
@@ -1524,8 +1528,7 @@ export class SyncEngine {
 
     private reconcileSteerDeliveryOwner(before: Session['metadata'], after: Session | undefined): void {
         const current = after?.metadata
-        if ((before?.flavor !== 'opencode' && before?.flavor !== 'claude')
-            || current?.flavor !== before.flavor) return
+        if (!before || !current || !ownsDurableDelivery(before.flavor) || current.flavor !== before.flavor) return
         // Steer admission closes before an existing request finishes draining.
         // Only replacement of the owning worker ends its confirmation lease.
         if (before.machineId !== current.machineId || before.hostPid !== current.hostPid
@@ -1537,7 +1540,7 @@ export class SyncEngine {
     private markSteerDispatchesUncertain(session: Session | undefined): void {
         // These launchers own confirmation through a single worker. Shared-client
         // runtimes have separate delivery ownership and are not fenced here.
-        if (session?.metadata?.flavor !== 'opencode' && session?.metadata?.flavor !== 'claude') return
+        if (!session || !ownsDurableDelivery(session.metadata?.flavor)) return
         const localIds = this.store.messages.markDispatchingMessagesIndeterminate(session.id)
         if (localIds.length > 0) {
             this.eventPublisher.emit({ type: 'messages-indeterminate', sessionId: session.id, localIds })

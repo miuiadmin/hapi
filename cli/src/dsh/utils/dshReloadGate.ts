@@ -19,8 +19,7 @@ export type DshReloadGateOptions = {
     now?: () => number
 }
 
-/** How long a changed profile has to hold still before it counts as changed
- * (see DshReloadGate.getCandidate). */
+/** How long a changed profile has to hold still before it counts as changed. */
 export const PROFILE_SETTLE_MS = 250
 export const PROFILE_SETTLE_ROUNDS = 4
 const CANDIDATE_FAILURE_BACKOFF_MS = 5_000
@@ -86,7 +85,7 @@ export class DshReloadGate {
      */
     noteSpawned(fingerprint = this.spawnedWith): void {
         this.spawnedWith = fingerprint
-        if (typeof fingerprint === 'string') this.candidateFailures.delete(fingerprint)
+        if (typeof fingerprint === 'string') this.clearCandidateFailure(fingerprint)
         this.tools.reset()
         this.restartRequested = false
     }
@@ -121,27 +120,43 @@ export class DshReloadGate {
         return failure !== undefined && this.now() < failure.retryAt
     }
 
+    /** Clear the backoff after success without changing the running child's baseline. */
+    clearCandidateFailure(fingerprint: string): void {
+        this.candidateFailures.delete(fingerprint)
+    }
+
+    /** Stable generation for an independent caller (e.g. catalog), without
+     * requiring a spawned child. The caller applies backoff to its candidate key. */
+    async getStableGeneration(read: () => Promise<string | null> = () => this.capture()): Promise<string | null> {
+        return this.settleGeneration(await read(), read)
+    }
+
     /** The stable generation to try, or null if the current child should keep serving. */
     async getCandidate(): Promise<string | null> {
         if (this.spawnedWith === undefined) return null
-        let current = await this.capture()
+        const current = await this.capture()
         if (current === null || !this.shouldTry(current)) return null
-        // Follow the actual writer locks, plus a stability check for editors,
-        // file sync and installers that do not use those locks. Return the
-        // exact stable generation: recapturing it could select a partial edit.
-        for (let round = 0; round < PROFILE_SETTLE_ROUNDS; round++) {
-            await this.wait(PROFILE_SETTLE_MS)
-            const again = await this.capture()
-            if (again === null) return null
-            if (again === current) return this.shouldTry(again) ? again : null
-            current = again
-        }
-        return null
+        const stable = await this.settleGeneration(current, () => this.capture())
+        return stable !== null && this.shouldTry(stable) ? stable : null
     }
 
     /** True when the child must be replaced before the next message runs. */
     async needsReload(): Promise<boolean> {
         return await this.getCandidate() !== null
+    }
+
+    private async settleGeneration(current: string | null, read: () => Promise<string | null>): Promise<string | null> {
+        if (current === null) return null
+        // Follow the actual writer locks, plus a stability check for editors,
+        // file sync and installers that do not use those locks. Return the
+        // exact stable generation: recapturing it could select a partial edit.
+        for (let round = 0; round < PROFILE_SETTLE_ROUNDS; round++) {
+            await this.wait(PROFILE_SETTLE_MS)
+            const again = await read()
+            if (again === null || again === current) return again
+            current = again
+        }
+        return null
     }
 
     private shouldTry(fingerprint: string): boolean {
