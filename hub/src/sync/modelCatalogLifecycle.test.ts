@@ -752,6 +752,20 @@ describe('what the page can see', () => {
             expect(rows.some((row) => row.isCurrent && row.value === claudeCatalogValue('src_aaaaaaaa', 'work-1'))).toBe(true)
         })
 
+        it('can be changed under its former id: renamed to the name it already has, and moved to another address', async () => {
+            const h = await setup()
+            writeSettings(h, { modelCatalog: MERGED })
+            h.service = await restart(h)
+            const former = 'src_bbbbbbbb'
+            // Renamed to the name it already has, under the id it was merged away under: no collision, nothing to do — and not a refusal.
+            const renamed = await h.service.updateSource(former, { name: 'Home GW' })
+            expect(renamed.catalog?.sources).toHaveLength(1)
+            // Moved to another address under its former id: moved, not an empty success.
+            const moved = await h.service.updateSource(former, { baseUrl: 'https://moved.example.com/v1' })
+            expect(moved.catalog?.sources[0]).toMatchObject({ id: 'src_aaaaaaaa', baseUrl: 'https://moved.example.com/v1', formerIds: [former] })
+            expect(stored(h).sources[0]?.baseUrl).toBe('https://moved.example.com/v1')
+        })
+
         it('a session on the second of two machines that shared one loopback gateway goes on naming the first machine\'s: reached through that machine', async () => {
             const h = await setup()
             writeSettings(h, {

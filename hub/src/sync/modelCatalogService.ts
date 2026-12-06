@@ -928,7 +928,9 @@ export class ModelCatalogService {
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
-            const source = next.sources.find((candidate) => candidate.id === canonicalGatewayId(next, sourceId))
+            // Sent under an id that was merged away on read: the gateway it is now, for the lookup, the name check and the move alike.
+            sourceId = canonicalGatewayId(next, sourceId)
+            const source = next.sources.find((candidate) => candidate.id === sourceId)
             if (!source) throw new Error('Gateway not found')
             if (patch.name && gatewayNameTaken(next, patch.name, sourceId)) {
                 throw new ModelCatalogError('name-taken', `Another gateway is named "${patch.name}" already`)
