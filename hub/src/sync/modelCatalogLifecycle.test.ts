@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
+import { setSettingsLockMaxAttemptsForTests } from '@hapi/protocol/settingsFileLock'
 import {
     MODEL_LAUNCH_LIMITS,
     ModelLaunchPlanSchema,
@@ -670,6 +671,39 @@ describe('what the page can see', () => {
             expect(stored(h).sources).toHaveLength(1)
         })
 
+        it('when the set-aside copy cannot be written at start, the catalog that could not be read is never written over: the catalog is broken until the hub is restarted', async () => {
+            if (process.getuid?.() === 0) return // root writes into a read-only directory anyway
+            const h = await setup()
+            writeSettings(h, { modelCatalog: UNREADABLE })
+            // The hub starts while its settings cannot be written (a full or read-only disk, say).
+            chmodSync(h.dir, 0o500)
+            // The lock is asked for twice only, so the failed write does not take the lock's full five seconds of retries.
+            setSettingsLockMaxAttemptsForTests(2)
+            const errors: string[] = []
+            const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+            h.service = new ModelCatalogService(h.deps)
+            try {
+                await h.service.ensureLoaded()
+            } finally {
+                chmodSync(h.dir, 0o700)
+                setSettingsLockMaxAttemptsForTests(undefined)
+                spy.mockRestore()
+            }
+            // The hub could not set it aside: it does not pretend there is no catalog — it says the catalog is broken, and why.
+            expect(storedSettings(h).modelCatalog).toEqual(UNREADABLE)
+            expect(await h.service.status()).toMatchObject({ broken: 'unreadable-not-set-aside', catalog: null, unreadable: false })
+            expect(errors.join('\n')).toMatch(/could not be set aside/)
+            // The disk is writable again and a runner registers: nothing is written over the old catalog, and nothing is asked of the runner.
+            await h.service.collectMachine('m-home')
+            expect(h.reads).toBe(0)
+            expect(storedSettings(h).modelCatalog).toEqual(UNREADABLE)
+            await expect(h.service.updateSource('src_aaaaaaaa', { name: 'x' })).rejects.toMatchObject({ code: 'catalog-broken' })
+            // The hub restarts with the disk writable: now the catalog is set aside, and the page is told so.
+            h.service = await restart(h)
+            expect(await h.service.status()).toMatchObject({ broken: null, unreadable: true })
+            expect(storedSettings(h).modelCatalogUnreadable as unknown[]).toHaveLength(1)
+            expect(storedSettings(h).modelCatalog).toBeUndefined()
+        })
     })
 })
 })

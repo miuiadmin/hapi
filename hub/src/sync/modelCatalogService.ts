@@ -288,7 +288,11 @@ export class ModelCatalogService {
                             await setUnreadableCatalogAside(dataDir, state.raw, this.now)
                             this.unreadablePending = true
                         } catch (error) {
-                            this.warn(`could not set the unreadable catalog aside: ${describe(error)}`)
+                            // Not set aside, and not "there is no catalog" either: the old one is still where it was, and the
+                            // next write would go over it. The catalog is broken until the hub is restarted with its settings
+                            // writable again (the start then sets it aside).
+                            console.error(`[MODEL CATALOG] the stored catalog cannot be read, and could not be set aside (${describe(error)}): the catalog is not served, and nothing is written over the old one, until the hub is restarted with its settings writable again`)
+                            this.markBroken('unreadable-not-set-aside')
                         }
                     }
                 }
