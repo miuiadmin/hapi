@@ -1157,6 +1157,9 @@ describe('what the hub says of the relay when nobody asks', () => {
         let online = true
         const notes: string[] = []
         const h = make({ tokenIdleMs: 60_000, isMachineOnline: () => online, notify: (message) => { notes.push(message) } })
+        // The other two holders of keys have their relay sockets connected throughout (see the next test for one that has not).
+        h.connect('m-home')
+        h.connect('m-ds')
         const token = h.token('s1', 'm-home', [[WORK, 'claude']])
         // Twenty-five calls, each refused: the machine is online, its relay socket is not there.
         const flood = async (): Promise<void> => {
@@ -1172,16 +1175,20 @@ describe('what the hub says of the relay when nobody asks', () => {
         expect(notes[0]).toMatch(/25 call\(s\) through the entry failed or were refused in the last 10 minutes/)
         expect(notes[0]).toMatch(/holder-relay-disconnected 25/)
         expect(notes[0]).not.toContain(token)
-        // The same again five minutes later: said once in half an hour.
+        // The same again five minutes later: said once in half an hour. (The machine has now been online five
+        // minutes without its relay socket, from the hub's start: that is its own word, said once here.)
         h.clock.now += 5 * MINUTE
         await flood()
         await look()
-        expect(notes).toHaveLength(1)
-        // Half an hour after that, still going wrong: said again.
+        expect(notes).toHaveLength(2)
+        expect(notes[1]).toMatch(/machine m-work has been online for 5 minutes without its relay socket connected/)
+        // Half an hour after that, still going wrong: said again — both things, each on its own count of half an hour.
         h.clock.now += 31 * MINUTE
         await flood()
         await look()
-        expect(notes).toHaveLength(2)
+        expect(notes).toHaveLength(4)
+        expect(notes[2]).toMatch(/failed or were refused in the last 10 minutes/)
+        expect(notes[3]).toMatch(/machine m-work has been online for 36 minutes without its relay socket connected/)
         // A holder machine that is online for five minutes with no relay socket is its own word.
         notes.length = 0
         const work = h.connect('m-work')
@@ -1192,22 +1199,23 @@ describe('what the hub says of the relay when nobody asks', () => {
         await look()
         expect(notes).toEqual([])
         h.clock.now += 2 * MINUTE
+        // Six minutes after this close, but said six minutes ago for the same machine: not again within half an hour.
         await look()
-        expect(notes).toHaveLength(1)
-        expect(notes[0]).toMatch(/machine m-work has been online for 6 minutes without its relay socket connected/)
-        // Not again within half an hour, though it goes on.
+        expect(notes).toHaveLength(0)
         h.clock.now += 10 * MINUTE
         await look()
-        expect(notes).toHaveLength(1)
+        expect(notes).toHaveLength(0)
         // Back: forgotten, and not said again unless it goes the same way anew.
         const back = h.connect('m-work')
         h.clock.now += 25 * MINUTE
         await look()
-        expect(notes).toHaveLength(1)
+        expect(notes).toHaveLength(0)
         h.disconnect(back, 1006, '')
         h.clock.now += 6 * MINUTE
+        // Half an hour past its last saying, and gone the same way anew: said again.
         await look()
-        expect(notes).toHaveLength(2)
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/machine m-work has been online for 6 minutes without its relay socket connected/)
         // A machine that is simply offline is not news.
         notes.length = 0
         h.connect('m-work')
@@ -1234,9 +1242,33 @@ describe('what the hub says of the relay when nobody asks', () => {
         expect(notes[0]).toMatch(/failed or were refused in the last 10 minutes/)
     }, 30_000)
 
+    it('a holder machine that is online from the hub\'s start on and never connects its relay socket is said after five minutes, as one whose socket closed is — the hub\'s own restart is when that begins', async () => {
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => machineId === 'm-work', notify: (message) => { notes.push(message) } })
+        // The hub has just (re)started: the catalog told it which machines hold keys, and this one has no relay socket.
+        h.clock.now += 4 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        h.clock.now += 2 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/machine m-work has been online for 6 minutes without its relay socket connected/)
+        // Its socket comes: forgotten. Gone again later: counted from that close.
+        h.connect('m-work')
+        h.clock.now += 40 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        h.disconnect(h.connect('m-work'), 1006, '')
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes).toHaveLength(2)
+        expect(notes[1]).toMatch(/for 6 minutes without its relay socket connected/)
+    })
+
     it('a machine is named as the hub names it, with its id, in what is sent: nothing else of it', async () => {
         const notes: string[] = []
-        const h = make({ tokenIdleMs: 60_000, isMachineOnline: () => true, machineName: (machineId) => (machineId === 'm-work' ? 'Work laptop' : null), notify: (message) => { notes.push(message) } })
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => machineId === 'm-work' || machineId === 'm-ds', machineName: (machineId) => (machineId === 'm-work' ? 'Work laptop' : null), notify: (message) => { notes.push(message) } })
+        h.connect('m-ds')
         const work = h.connect('m-work')
         h.disconnect(work, 1006, '')
         h.clock.now += 6 * MINUTE

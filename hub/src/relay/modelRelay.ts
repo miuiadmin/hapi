@@ -369,6 +369,12 @@ export class ModelRelayService {
         if (this.sockets.size > 0) {
             for (const [sessionId, record] of this.sessions) for (const token of record.tokens) this.register(sessionId, record, token)
         }
+        // A machine that holds a key and has no relay socket is watched from here: the hub's start, or a
+        // change of the catalog, is when "online without its relay socket" begins for it — not only a
+        // close seen by this hub. (After the hub's own restart no close was seen, and that is the usual case.)
+        for (const machineId of new Set([...this.holders.values()].flat())) {
+            if (!this.sockets.has(machineId) && !this.relayDownSince.has(machineId)) this.relayDownSince.set(machineId, this.now())
+        }
     }
 
     /** Calls refused for want of a valid session token since the hub started, in all and in the last hour, by reason — counted, never kept one by one. */
