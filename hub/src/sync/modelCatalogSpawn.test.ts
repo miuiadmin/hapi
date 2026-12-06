@@ -310,6 +310,46 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect(engine.getSession(row.id)?.metadata?.modelSourceId).toBe(homeId)
     })
 
+    describe('a new session that names its model while the catalog cannot answer', () => {
+        /** Through the gateway, as the create route and a bot do; a fresh stub id, so it is a new session. */
+        const start = (gateway: RpcGateway, model: string) => gateway.spawnSession('m-home', '/tmp/project', 'claude', model,
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            undefined, undefined, undefined, 'remote', undefined, 'a0000000-0000-4000-8000-00000000000b', undefined)
+
+        it('the catalog threw: not the catalog\'s value as a model name, with no plan', async () => {
+            const { engine, gateway, sourceAt, spawns } = make()
+            await engine.getModelCatalog().collectMachine('m-home')
+            await engine.getModelCatalog().collectMachine('m-work')
+            const workId = await sourceAt(WORK)
+            gateway.setSpawnLaunchPlanner(async () => { throw new Error('the catalog could not be read just now') })
+
+            const result = await start(gateway, `${workId}:shared-model`)
+            // Claude Code would ask the home gateway for a model that gateway does not have.
+            expect(result).toMatchObject({ type: 'error', code: 'model_unavailable', childStarted: false })
+            expect(spawns()).toHaveLength(0)
+        })
+
+        it('the plan did not fit the contract, so the catalog answered with nothing to start with: the same', async () => {
+            const { engine, gateway, sourceAt, spawns } = make()
+            await engine.getModelCatalog().collectMachine('m-home')
+            await engine.getModelCatalog().collectMachine('m-work')
+            const workId = await sourceAt(WORK)
+            gateway.setSpawnLaunchPlanner(async () => ({ sourceId: null, ownGateway: false }))
+
+            const result = await start(gateway, `${workId}:shared-model`)
+            expect(result).toMatchObject({ type: 'error', code: 'model_unavailable', childStarted: false })
+            expect(spawns()).toHaveLength(0)
+        })
+
+        it('a name the agent knows on the machine, with the catalog silent, starts as it would have without the catalog', async () => {
+            const { gateway, spawns } = make()
+            gateway.setSpawnLaunchPlanner(async () => { throw new Error('the catalog could not be read just now') })
+
+            expect((await start(gateway, 'made-up-model')).type).toBe('success')
+            expect(lastSpawn(spawns()).model).toBe('made-up-model')
+        })
+    })
+
     it('a session that is not running can be set to another machine\'s model before it is ever opened', async () => {
         const { engine, sourceAt, session, configured } = make()
         await engine.getModelCatalog().collectMachine('m-home')

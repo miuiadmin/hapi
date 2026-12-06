@@ -564,6 +564,15 @@ export class RpcGateway {
                     launch = undefined
                     planned = null
                 }
+                // A new session that names a model of the catalog is not started without the plan that puts it on its
+                // gateway — not when the catalog could not answer, nor when it answered with nothing to start with
+                // (a plan the contract refuses). The catalog's value would otherwise reach the agent as a model
+                // name it does not know. A name the agent knows on the machine starts as it would have without
+                // the catalog; a session that already exists falls back as above.
+                if (!existingSessionId && !launch && namesACatalogModel(model, planned)) {
+                    const refused = { model: bareNameOf(model) ?? '', reasonCode: 'catalog-unavailable' }
+                    return { type: 'error', code: 'model_unavailable', reasonCode: refused.reasonCode, message: new ModelUnavailableError(refused).message, childStarted: false }
+                }
             }
             const result = await this.machineRpc(
                 machineId,
