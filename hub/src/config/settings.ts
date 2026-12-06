@@ -118,6 +118,23 @@ export interface Settings {
      * it back by registering) until a machine is read again from the page.
      */
     modelCatalogDisabled?: boolean
+    /**
+     * A model catalog existed on this hub at some time. Written when one is
+     * first stored and never cleared by the hub: once the catalog was used,
+     * the older per-machine configuration (`agentModelConfig`) is not pushed to
+     * any machine again — switched off or not. It comes back only by hand (the
+     * manual says how).
+     */
+    modelCatalogUsed?: boolean
+    /**
+     * Catalogs the hub could not read (shape changed by a later build, or an
+     * entry that does not fit the contract), set aside whole with the time
+     * they were found: `{ at, catalog }`, oldest first. Never removed by the
+     * hub. While `modelCatalogUnreadableSeen` is not true, the hub writes no
+     * catalog; the owner acknowledges on the page.
+     */
+    modelCatalogUnreadable?: Array<{ at: number; catalog: unknown }>
+    modelCatalogUnreadableSeen?: boolean
 }
 
 export function getSettingsFile(dataDir: string): string {

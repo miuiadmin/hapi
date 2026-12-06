@@ -18,6 +18,7 @@ import {
     ModelCallAuditResponseSchema,
     ModelCallAuditRowSchema,
     ModelCatalogMachineStatusSchema,
+    ModelCatalogStatusResponseSchema,
     ModelCatalogSchema,
     ModelCatalogSourceSchema,
     ModelCatalogSourceViewSchema,
@@ -267,12 +268,19 @@ describe('model catalog contract', () => {
     })
 
     it('says on the page which gateways a machine holds a key for, takes no key in a change, and shows the record of calls', () => {
-        const row = { machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: 1, claude: { status: 'managed' }, dsh: { status: 'old-runner' }, reachability: {}, holds: { claude: SOURCE_ID, dsh: [SOURCE_ID, OTHER_ID] } }
+        const row = { machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: 1, lastReadError: null, relayConnected: false, claude: { status: 'managed' }, dsh: { status: 'old-runner' }, reachability: {}, holds: { claude: SOURCE_ID, dsh: [SOURCE_ID, OTHER_ID] } }
         expect(ModelCatalogMachineStatusSchema.parse(row)).toEqual(row)
+        // A machine the hub no longer lists is marked so, and a read that failed says when and why.
+        expect(ModelCatalogMachineStatusSchema.parse({ ...row, gone: true, lastReadError: { at: 1, code: 'timeout' } })).toMatchObject({ gone: true, lastReadError: { at: 1, code: 'timeout' } })
+        // The whole status says whether the catalog is served at all, and whether one was set aside as unreadable.
+        expect(ModelCatalogStatusResponseSchema.safeParse({ disabled: false, broken: null, unreadable: false, catalog: null, machines: [row] }).success).toBe(true)
+        expect(ModelCatalogStatusResponseSchema.safeParse({ disabled: false, catalog: null, machines: [row] }).success).toBe(false)
         expect(ModelCatalogMachineStatusSchema.safeParse({ ...row, holds: { claude: SOURCE_ID, dsh: ['nope'] } }).success).toBe(false)
         expect(ModelCatalogMachineStatusSchema.safeParse({ machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} }).success).toBe(false)
 
         expect(UpdateModelCatalogSourceRequestSchema.parse({ name: 'Mine', fastModel: null, context1m: true })).toEqual({ name: 'Mine', fastModel: null, context1m: true })
+        // A gateway is moved to another address with `baseUrl`.
+        expect(UpdateModelCatalogSourceRequestSchema.parse({ baseUrl: 'https://moved.example.com/v1' })).toEqual({ baseUrl: 'https://moved.example.com/v1' })
         expect(UpdateModelCatalogSourceRequestSchema.safeParse({}).success).toBe(true)
         expect(UpdateModelCatalogSourceRequestSchema.safeParse({ claudeKey: OLD_KEY }).success).toBe(false)
         expect(UpdateModelCatalogSourceRequestSchema.safeParse({ dshKey: OLD_KEY }).success).toBe(false)

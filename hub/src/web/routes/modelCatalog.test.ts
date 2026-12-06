@@ -120,7 +120,8 @@ describe('model catalog routes', () => {
             setShown: async (...args: unknown[]) => { seen.push(['setShown', args]); return status },
             discover: async (...args: unknown[]) => { seen.push(['discover', args]); return status },
             collectMachine: async (...args: unknown[]) => { seen.push(['collectMachine', args]); return status },
-            probeMachine: async (...args: unknown[]) => { seen.push(['probeMachine', args]); return status },
+            // Since the probe says why nothing was tried, the route asks it whether it worked.
+            probeMachine: async (...args: unknown[]) => { seen.push(['probeMachine', args]); return { ok: true } },
             disable: async (...args: unknown[]) => { seen.push(['disable', args]); return status },
             status: async () => status,
         }

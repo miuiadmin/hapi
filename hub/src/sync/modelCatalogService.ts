@@ -1,7 +1,9 @@
+import { z } from 'zod'
 import { MACHINE_CAPABILITIES, type AgentFlavor } from '@hapi/protocol'
 import {
     MODEL_CATALOG_READ_VERSION,
     MODEL_RELAY_AUDIT_DAYS,
+    ModelLaunchPlanSchema,
     claudeModelString,
     type AddModelCatalogModelRequest,
     type CollectModelSetupRequest,
@@ -23,12 +25,23 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import type { ClaudeModelsResponse, DshModelsResponse } from '@hapi/protocol/apiTypes'
 import {
+    acknowledgeUnreadableCatalog,
+    catalogViewFor,
     disableModelCatalog,
     machineReportOf,
+    machinesHoldingOf,
+    machinesUsingModel,
     mergeCollectedSetup,
     mergeProbedModels,
-    readModelCatalog,
     readModelCatalogDisabled,
+    readdressSource,
+    gatewayNameTaken,
+    normalizeGatewayUrl,
+    readModelCatalogState,
+    removeMachine,
+    removeModel,
+    removeSource,
+    setUnreadableCatalogAside,
     updateModelCatalog,
     upsertModel,
     type ModelCatalogMutation,
@@ -116,7 +129,41 @@ export class ModelUnavailableError extends Error {
     }
 }
 
+/**
+ * A change the page asked for that the catalog refuses, with a short code the
+ * page can know it by (`gateway-in-use`, `gateway-exists`, `name-taken`,
+ * `model-in-use`, `catalog-broken`, `catalog-unreadable`, …) and the status
+ * it is answered with. `extra` is put into the answer next to `error` and
+ * `code` (for example the machines that hold a gateway's key).
+ */
+export class ModelCatalogError extends Error {
+    constructor(
+        readonly code: string,
+        message: string,
+        readonly status: number = 409,
+        readonly extra?: Record<string, unknown>
+    ) {
+        super(message)
+        this.name = 'ModelCatalogError'
+    }
+}
+
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200)
+
+/** Why a machine could not be read, as a short code the page puts into words. */
+function readErrorCode(error: unknown): string {
+    if (error instanceof z.ZodError) return 'bad-answer'
+    const name = (error as { name?: unknown } | null)?.name
+    if (name === 'RpcTimeoutError') return 'timeout'
+    if (name === 'RpcTargetMissingError') return 'runner-not-connected'
+    return 'runner-error'
+}
+
+const unreadableRefused = (): ModelCatalogError => new ModelCatalogError(
+    'catalog-unreadable',
+    'A catalog that could not be read was set aside, and nothing is written in its place until this is acknowledged on the page',
+    409,
+)
 
 function machineName(machine: Machine): string {
     const metadata = machine.metadata as { displayName?: unknown; host?: unknown } | undefined
@@ -152,6 +199,16 @@ export class ModelCatalogService {
     private deps: ModelCatalogServiceDeps
     /** `undefined` until first read; `null` when no catalog exists. */
     private catalog: ModelCatalog | null | undefined
+    /** The first read, while it is under way. */
+    private loading: Promise<ModelCatalog | null> | null = null
+    /** Why the catalog is not served at all (`null` while it is). */
+    private broken: NonNullable<ModelCatalogStatusResponse['broken']> | null = null
+    /** A stored catalog could not be read and was set aside; nothing is written before the owner acknowledges that. */
+    private unreadablePending = false
+    /** The last read of a machine that did not succeed: in memory until the machine has a record to keep it. */
+    private readonly lastReadErrors = new Map<string, { at: number; code: string }>()
+    /** The name the hub last listed a machine under: what is shown for it once the hub no longer does (until the hub restarts). */
+    private readonly hubNames = new Map<string, string>()
     private readonly reachability = new ModelReachabilityCache()
     private readonly inFlight = new Set<string>()
     private readonly probedAt = new Map<string, number>()
@@ -168,9 +225,36 @@ export class ModelCatalogService {
         void this.load().catch(() => undefined)
     }
 
-    /** Whether a catalog exists. Synchronous: the older per-machine configuration steps aside while the catalog is in charge. */
+    /** Whether a catalog exists. Synchronous: the older per-machine configuration steps aside while the catalog is in charge. Right from the first connection on, since the hub's start waits for `ensureLoaded`. */
     get present(): boolean {
         return this.catalog !== undefined && this.catalog !== null
+    }
+
+    /**
+     * The catalog once it was read from the settings file (`null` when there is
+     * none). The hub's start awaits this before it takes any connection, so no
+     * socket, runner or page can be answered before the catalog is known — and
+     * so the relay has the gateways before a runner's relay socket can open.
+     * Asked again, it answers with what was read.
+     */
+    ensureLoaded(): Promise<ModelCatalog | null> {
+        return this.broken ? Promise.resolve(null) : (this.loading ?? Promise.resolve(this.catalog ?? null))
+    }
+
+    /**
+     * The hub's start could not take the keys an earlier version stored out
+     * of the settings file: nothing of the catalog is read, changed, planned or
+     * relayed until that is fixed and the hub restarted. The settings page is
+     * told why (`broken` in the status); the catalog's changes answer 503.
+     */
+    markBroken(reason: NonNullable<ModelCatalogStatusResponse['broken']>): void {
+        this.broken = reason
+        this.catalog = null
+        this.deps.relay?.setCatalog(null)
+    }
+
+    private assertServable(): void {
+        if (this.broken) throw new ModelCatalogError('catalog-broken', `The model catalog is not served on this hub: ${this.broken}`, 503)
     }
 
     private warn(message: string): void {
@@ -178,11 +262,32 @@ export class ModelCatalogService {
     }
 
     private async load(): Promise<ModelCatalog | null> {
+        if (this.broken) return null
         if (this.catalog !== undefined) return this.catalog
-        const dataDir = this.deps.dataDir()
-        this.catalog = dataDir ? await readModelCatalog(dataDir) : null
-        this.deps.relay?.setCatalog(this.catalog)
-        return this.catalog
+        if (!this.loading) {
+            this.loading = (async () => {
+                const dataDir = this.deps.dataDir()
+                let read: ModelCatalog | null = null
+                if (dataDir) {
+                    const state = await readModelCatalogState(dataDir)
+                    if (state.kind === 'ok') read = state.catalog
+                    else if (state.kind === 'unreadable') {
+                        // Said with where it does not fit the contract, never with what is in it; set aside whole.
+                        console.error(`[MODEL CATALOG] the stored catalog cannot be read (it does not fit the contract at ${state.paths.slice(0, 5).join(', ')}); it is set aside under "modelCatalogUnreadable", and nothing is written in its place until this is acknowledged on the page`)
+                        try {
+                            await setUnreadableCatalogAside(dataDir, state.raw, this.now)
+                            this.unreadablePending = true
+                        } catch (error) {
+                            this.warn(`could not set the unreadable catalog aside: ${describe(error)}`)
+                        }
+                    }
+                }
+                this.catalog = this.broken ? null : read
+                this.deps.relay?.setCatalog(this.catalog)
+                return this.catalog
+            })().finally(() => { this.loading = null })
+        }
+        return await this.loading
     }
 
     /**
@@ -200,6 +305,7 @@ export class ModelCatalogService {
         const dataDir = this.deps.dataDir()
         if (!dataDir) return await this.load()
         const outcome = await updateModelCatalog<null>(dataDir, mutate, this.now)
+        if (outcome.refused) throw unreadableRefused()
         this.catalog = outcome.catalog
         this.deps.relay?.setCatalog(outcome.catalog)
         if (outcome.changed) this.deps.onCatalogChanged({ catalog: outcome.catalog })
@@ -250,7 +356,7 @@ export class ModelCatalogService {
     // -----------------------------------------------------------------------
 
     handleRpcRegister(event: RpcRegisterEvent): void {
-        if (event.namespace !== 'default' || event.method !== 'collect-model-setup') return
+        if (this.broken || event.namespace !== 'default' || event.method !== 'collect-model-setup') return
         void this.ensureCollected(event.machineId).catch(() => undefined)
     }
 
@@ -261,6 +367,7 @@ export class ModelCatalogService {
      * setup files changed since it was read.
      */
     handleMachineAlive(machineId: string, online: boolean, setupFingerprint?: string): void {
+        if (this.broken) return
         this.reachability.notePresence(machineId, online, this.now())
         if (online && setupFingerprint && FINGERPRINT_PATTERN.test(setupFingerprint)) {
             this.latestFingerprint.set(machineId, setupFingerprint)
@@ -344,9 +451,26 @@ export class ModelCatalogService {
      * again"), this is also what switches a switched-off catalog back on.
      */
     async collectMachine(machineId: string, options: { byOwner?: boolean } = {}): Promise<boolean> {
+        const refused = (code: string): ModelCatalogError => new ModelCatalogError(
+            code,
+            `The gateways and models of machine ${machineId} could not be read (${code})`,
+            409,
+            { lastReadError: { at: this.now(), code } },
+        )
+        if (this.broken || this.unreadablePending) {
+            // Asked for from the page: said. Otherwise simply nothing.
+            if (options.byOwner) {
+                if (this.broken) this.assertServable()
+                throw unreadableRefused()
+            }
+            return false
+        }
         const key = `collect:${machineId}`
         const machine = this.deps.getMachine(machineId)
-        if (this.inFlight.has(key) || !this.capable(machine)) return false
+        if (this.inFlight.has(key) || !this.capable(machine)) {
+            if (options.byOwner) throw refused(this.inFlight.has(key) ? 'busy' : 'not-capable')
+            return false
+        }
         this.inFlight.add(key)
         const switchedOn = options.byOwner === true && (await this.isSwitchedOff())
         // Taken before the machine is asked, so that a change during the read is still noticed by the next heartbeat.
@@ -359,7 +483,10 @@ export class ModelCatalogService {
             await this.commit((current) => ({ catalog: mergeCollectedSetup(current, machineId, name, report, this.now(), { ...(fingerprint ? { setupFingerprint: fingerprint } : {}), readWith: MODEL_CATALOG_READ_VERSION }), result: null, ...(switchedOn ? { switchedOnByOwner: true } : {}) }))
             read = true
         } catch (error) {
+            const code = readErrorCode(error)
             this.warn(`could not read the gateways and models of machine ${machineId}: ${describe(error)}`)
+            await this.noteReadError(machineId, code)
+            if (options.byOwner) throw refused(code)
         } finally {
             // The reading is over; the probing below can take a while, and a change that comes meanwhile is not to wait for it.
             this.inFlight.delete(key)
@@ -378,24 +505,38 @@ export class ModelCatalogService {
         return read
     }
 
+    /** Remember a read that did not succeed: for the page, and on the machine's record when it has one (so the hub's restart keeps it). */
+    private async noteReadError(machineId: string, code: string): Promise<void> {
+        const failure = { at: this.now(), code }
+        this.lastReadErrors.set(machineId, failure)
+        await this.commit((current) => {
+            const record = current?.machines[machineId]
+            if (!current || !record) return null
+            return { catalog: { ...current, machines: { ...current.machines, [machineId]: { ...record, lastReadError: failure } } }, result: null }
+        }).catch(() => undefined)
+    }
+
     /**
      * Try, from one machine, the gateways it holds a key for — with that key, which
      * stays on the machine — and read the models each lists. Nothing is asked
      * about the other gateways: they are reached through the machines that hold
-     * their keys.
+     * their keys. Says why nothing was tried, with a short code.
      */
-    async probeMachine(machineId: string, force = false): Promise<void> {
+    async probeMachine(machineId: string, force = false): Promise<{ ok: true } | { ok: false; code: string }> {
+        if (this.broken) return { ok: false, code: 'catalog-broken' }
         const key = `probe:${machineId}`
-        if (this.inFlight.has(key)) return
+        if (this.inFlight.has(key)) return { ok: false, code: 'busy' }
         const machine = this.deps.getMachine(machineId)
         const catalog = await this.load()
-        if (!this.capable(machine) || !catalog || !catalog.machines[machineId]) return
+        if (!this.capable(machine)) return { ok: false, code: 'not-capable' }
+        if (!catalog || !catalog.machines[machineId]) return { ok: false, code: 'not-collected' }
         const holds = this.holdsOf(catalog, machineId)
         const last = this.probedAt.get(machineId)
-        if (!force && last !== undefined && this.now() - last < REPROBE_EVERY_MS && !this.hasUnprobedSources(catalog, machineId)) return
+        if (!force && last !== undefined && this.now() - last < REPROBE_EVERY_MS && !this.hasUnprobedSources(catalog, machineId)) return { ok: false, code: 'not-due' }
         const request: ProbeModelSourcesRequest = {
             sources: catalog.sources
-                .filter((source) => (source.claude && holds.claude === source.id) || (source.dsh && holds.dsh.includes(source.id)))
+                // Asked about the gateways it holds a key for, never about a loopback gateway of another machine.
+                .filter((source) => source.machineId !== undefined && source.machineId !== machineId ? false : (source.claude && holds.claude === source.id) || (source.dsh && holds.dsh.includes(source.id)))
                 .map((source) => ({
                     id: source.id,
                     baseUrl: source.baseUrl,
@@ -404,7 +545,7 @@ export class ModelCatalogService {
                     ...(probeModelOf(catalog, source.id) ? { probeModel: probeModelOf(catalog, source.id) } : {}),
                 })),
         }
-        if (request.sources.length === 0) return
+        if (request.sources.length === 0) return { ok: false, code: 'nothing-to-probe' }
         this.inFlight.add(key)
         try {
             const response = await this.deps.probe(machineId, request)
@@ -413,27 +554,42 @@ export class ModelCatalogService {
             await this.commit((current) => {
                 if (!current) return null
                 let next = current
+                // The latest list each machine got from a gateway: what no holder's list has any more is dropped.
+                const listedBy = (machineId: string, sourceId: string, agent: ModelCatalogAgent): string[] | undefined => {
+                    const probe = this.reachability.get(machineId, sourceId)?.[agent]
+                    return probe?.state === 'reachable' && probe.listedModelIds?.length ? probe.listedModelIds : undefined
+                }
                 for (const result of response.results) {
                     if (result.claude.state === 'reachable' && result.claude.listedModelIds?.length) {
-                        next = mergeProbedModels(next, result.id, 'claude', result.claude.listedModelIds, this.now()).catalog
+                        next = mergeProbedModels(next, result.id, 'claude', result.claude.listedModelIds, this.now(), (machineId) => listedBy(machineId, result.id, 'claude')).catalog
                     }
                     if (result.dsh.state === 'reachable' && result.dsh.listedModelIds?.length) {
-                        next = mergeProbedModels(next, result.id, 'dsh', result.dsh.listedModelIds, this.now()).catalog
+                        next = mergeProbedModels(next, result.id, 'dsh', result.dsh.listedModelIds, this.now(), (machineId) => listedBy(machineId, result.id, 'dsh')).catalog
                     }
                 }
                 return { catalog: next, result: null }
             })
+            return { ok: true }
         } catch (error) {
             this.warn(`could not try the gateways from machine ${machineId}: ${describe(error)}`)
+            return { ok: false, code: 'probe-failed' }
         } finally {
             this.inFlight.delete(key)
         }
     }
 
-    /** Read one gateway's model list again: from the machine named, else from the first one that is up and holds a key for it. */
+    /**
+     * Read one gateway's model list again: from the machine named, else from
+     * the first one that is up and holds a key for it. The page is answered
+     * with why it could not be done (`gateway-not-found`, `no-machine-online`,
+     * `probe-failed`, `busy`), not with a success.
+     */
     async discover(sourceId: string, machineId?: string): Promise<void> {
+        this.assertServable()
         const catalog = await this.load()
-        if (!catalog || !catalog.sources.some((source) => source.id === sourceId)) return
+        if (!catalog || !catalog.sources.some((source) => source.id === sourceId)) {
+            throw new ModelCatalogError('gateway-not-found', 'This gateway is not in the catalog')
+        }
         const holdsKey = (id: string): boolean => {
             const holds = this.holdsOf(catalog, id)
             return holds.claude === sourceId || holds.dsh.includes(sourceId)
@@ -441,8 +597,15 @@ export class ModelCatalogService {
         const target = machineId
             ?? this.deps.listMachines().find((machine) => machine.active && this.capable(machine) && holdsKey(machine.id))?.id
             ?? Object.keys(catalog.machines).find((id) => this.deps.getMachine(id)?.active === true && holdsKey(id))
-        if (!target) return
-        await this.probeMachine(target, true)
+        if (!target) throw new ModelCatalogError('no-machine-online', 'No machine that holds a key for this gateway is connected')
+        const probed = await this.probeMachine(target, true)
+        if (!probed.ok) throw new ModelCatalogError(probed.code, `The models of this gateway could not be discovered from machine ${target} (${probed.code})`)
+    }
+
+    /** The runner's relay socket to the hub is connected just now (said by the relay; `false` without one). */
+    private relayConnected(machineId: string): boolean {
+        const relay = this.deps.relay as { isConnected?: (machineId: string) => boolean } | null | undefined
+        return relay?.isConnected?.(machineId) === true
     }
 
     /**
@@ -470,7 +633,8 @@ export class ModelCatalogService {
         // A token belongs to a session: with no session to give it to, only what is on this machine can be used.
         const online = ctx.sessionId ? this.isOnline : (): boolean => false
         const plan = buildModelLaunchPlan({
-            catalog,
+            // Another machine's loopback gateway is not this machine's to use.
+            catalog: catalogViewFor(catalog, ctx.machineId),
             machineId: ctx.machineId,
             agent: ctx.agent,
             model: ctx.model ?? null,
@@ -480,6 +644,14 @@ export class ModelCatalogService {
             // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
             ...(ctx.purpose === 'switch' && session ? { canRelay: session.metadata?.capabilities?.modelRelay === true } : {}),
         })
+        // A plan the contract would refuse is never handed out: the runner would refuse the whole session
+        // ("Invalid session launch plan"). Checked before a session token is asked for.
+        if (plan.launch && !ModelLaunchPlanSchema.safeParse(plan.launch).success) {
+            const issues = ModelLaunchPlanSchema.safeParse(plan.launch)
+            const why = issues.success ? '' : (issues.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).slice(0, 3).join('; '))
+            console.error(`[MODEL CATALOG] the launch plan for a ${ctx.agent} session on machine ${ctx.machineId} does not fit the contract (${why}); it is not handed out and the session starts as without the catalog`)
+            return { sourceId: null, ownGateway: false }
+        }
         const { relay: needed, ...rest } = plan
         if (!needed || !plan.launch || !ctx.sessionId) return rest
         const relay = this.deps.relay
@@ -519,7 +691,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: claudePickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: claudePickerRows(catalogViewFor(catalog, machineId), machineId, this.isOnline, current),
         }
     }
 
@@ -532,7 +704,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: dshPickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: dshPickerRows(catalogViewFor(catalog, machineId), machineId, this.isOnline, current),
         }
     }
 
@@ -552,18 +724,26 @@ export class ModelCatalogService {
         for (const [machineId, machine] of machines) {
             const collected = catalog?.machines[machineId]
             const capable = this.capable(machine)
+            // The hub no longer lists it: it is gone, not "a runner that needs an upgrade"; its name is the one last read.
+            const gone = machine === undefined
             const agentStatus = (agent: ModelCatalogAgent): ModelCatalogMachineStatus['claude'] => {
                 const note = collected?.[agent]?.note
                 const stored = collected?.[agent]?.status
-                const status = !capable ? 'old-runner' : (stored ?? 'not-collected')
+                const status = gone ? (stored ?? 'not-collected') : (!capable ? 'old-runner' : (stored ?? 'not-collected'))
                 return { status, ...(note ? { note } : {}) }
             }
+            const hubName = machine ? machineName(machine) : undefined
+            if (hubName !== undefined) this.hubNames.set(machineId, hubName)
             rows.push({
                 machineId,
-                name: collected?.name ?? (machine ? machineName(machine) : machineId),
+                // The hub's name for the machine as it is now; the last one it had once it is gone; else the one it was read under.
+                name: hubName ?? this.hubNames.get(machineId) ?? collected?.name ?? machineId,
                 online: machine?.active === true,
                 capable,
                 collectedAt: collected?.collectedAt ?? null,
+                lastReadError: collected?.lastReadError ?? this.lastReadErrors.get(machineId) ?? null,
+                ...(gone ? { gone: true as const } : {}),
+                relayConnected: this.relayConnected(machineId),
                 claude: agentStatus('claude'),
                 dsh: agentStatus('dsh'),
                 reachability: this.reachability.view(machineId, sourceIds),
@@ -577,16 +757,55 @@ export class ModelCatalogService {
                 : null,
             machines: rows,
             disabled: await this.isSwitchedOff(),
+            broken: this.broken,
+            unreadable: this.unreadablePending,
         }
     }
 
+    /** Forget a machine the hub no longer lists: its record goes, and what was shown only because it used it is not shown any more. */
+    async forgetMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
+        let forgot = false
+        await this.commit((current) => {
+            if (!current?.machines[machineId]) return null
+            forgot = true
+            const next = copyOf(current)
+            removeMachine(next, machineId)
+            return { catalog: next, result: null }
+        })
+        if (forgot) this.logChange(`forgot machine ${machineId}`)
+        return await this.status()
+    }
+
+    /** The owner saw that the stored catalog could not be read: the set-aside copy stays, and the hub may write a new catalog. */
+    async acknowledgeUnreadable(): Promise<ModelCatalogStatusResponse> {
+        const dataDir = this.deps.dataDir()
+        if (dataDir) await acknowledgeUnreadableCatalog(dataDir)
+        this.unreadablePending = false
+        this.catalog = undefined
+        await this.load()
+        return await this.status()
+    }
+
+    private logChange(what: string): void {
+        console.log(`[MODEL CATALOG] the hub owner ${what}`)
+    }
+
     async updateSource(sourceId: string, patch: UpdateModelCatalogSourceRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         const touchesClaude = patch.fastModel !== undefined || patch.context1m !== undefined
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
             const source = next.sources.find((candidate) => candidate.id === sourceId)
             if (!source) throw new Error('Gateway not found')
+            if (patch.name && gatewayNameTaken(next, patch.name, sourceId)) {
+                throw new ModelCatalogError('name-taken', `Another gateway is named "${patch.name}" already`)
+            }
+            if (patch.baseUrl !== undefined) {
+                const moved = readdressSource(next, sourceId, patch.baseUrl)
+                if (!moved.moved) throw new ModelCatalogError('gateway-exists', `Another gateway already has the address ${normalizeGatewayUrl(patch.baseUrl)}`, 409, { sourceId: moved.takenBy })
+            }
             // Which machines hold a key is read from the machines; there is no key here to give.
             if (touchesClaude && !source.claude) throw new Error('Claude Code does not use this gateway')
             if (patch.name) source.name = patch.name
@@ -600,7 +819,51 @@ export class ModelCatalogService {
         return await this.status()
     }
 
+    /** Delete a gateway and the models under it. Only one no machine holds a key for: the others say which machines (`gateway-in-use`). */
+    async deleteSource(sourceId: string): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
+        const deleted: { current: { name: string; models: number } | null } = { current: null }
+        await this.commit((current) => {
+            if (!current) return null
+            const next = copyOf(current)
+            const source = next.sources.find((candidate) => candidate.id === sourceId)
+            if (!source) throw new Error('Gateway not found')
+            const holders = machinesHoldingOf(next, sourceId)
+            if (holders.length > 0) {
+                throw new ModelCatalogError('gateway-in-use', `This gateway's key is held by ${holders.join(', ')}: have those machines use another address (or forget them) before deleting it`, 409, { machines: holders })
+            }
+            deleted.current = { name: source.name, models: removeSource(next, sourceId) }
+            return { catalog: next, result: null }
+        })
+        if (deleted.current) this.logChange(`deleted gateway ${sourceId} ("${deleted.current.name}") and its ${deleted.current.models} model(s)`)
+        return await this.status()
+    }
+
+    /** Delete one model. One a machine still uses would come back at that machine's next read: refused (`model-in-use`), naming the machines. */
+    async deleteModel(id: string): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
+        const deleted: { current: { model: string; sourceId: string } | null } = { current: null }
+        await this.commit((current) => {
+            if (!current) return null
+            const next = copyOf(current)
+            const row = next.models.find((candidate) => candidate.id === id)
+            if (!row) throw new Error('Model not found')
+            if (row.origin === 'machine') {
+                const users = machinesUsingModel(next, row)
+                if (users.length > 0) {
+                    throw new ModelCatalogError('model-in-use', `This model is still used on ${users.join(', ')} and would come back at their next read: untick it instead`, 409, { machines: users })
+                }
+            }
+            deleted.current = { model: row.model, sourceId: row.sourceId }
+            removeModel(next, id)
+            return { catalog: next, result: null }
+        })
+        if (deleted.current) this.logChange(`deleted model ${id} ("${deleted.current.model}" of gateway ${deleted.current.sourceId})`)
+        return await this.status()
+    }
+
     async addModel(input: AddModelCatalogModelRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         let known = false
         await this.commit((current) => {
             if (!current) return null
@@ -625,6 +888,7 @@ export class ModelCatalogService {
     }
 
     async updateModel(id: string, patch: UpdateModelCatalogModelRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         let known = false
         await this.commit((current) => {
             if (!current) return null
@@ -648,6 +912,7 @@ export class ModelCatalogService {
     }
 
     async setShown(input: SetModelCatalogModelsShownRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         const ids = new Set(input.ids)
         let known = false
         await this.commit((current) => {
@@ -668,6 +933,7 @@ export class ModelCatalogService {
      * again from the page.
      */
     async disable(): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         const dataDir = this.deps.dataDir()
         const had = await this.load()
         if (!dataDir) return await this.status()

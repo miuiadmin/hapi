@@ -6,6 +6,7 @@ import {
     UpdateModelCatalogModelRequestSchema,
     UpdateModelCatalogSourceRequestSchema,
 } from '@hapi/protocol/modelCatalog'
+import { ModelCatalogError } from '../../sync/modelCatalogService'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSyncEngine } from './guards'
@@ -39,6 +40,8 @@ async function run(c: Context<WebAppEnv>, engine: SyncEngine, work: () => Promis
         await work()
         return c.json(await engine.getModelCatalog().status())
     } catch (error) {
+        // What the catalog refuses on purpose: said with its code (and what came with it), with the status it asks for.
+        if (error instanceof ModelCatalogError) return c.json({ error: error.message, code: error.code, ...(error.extra ?? {}) }, error.status as 409 | 503)
         return c.json({ error: error instanceof Error ? error.message : 'The model catalog could not be changed' }, 409)
     }
 }
@@ -74,6 +77,20 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
         return await run(c, engine, () => engine.getModelCatalog().updateSource(c.req.param('id'), body))
     })
 
+    // Delete a gateway nobody holds a key for, with its models (409 `gateway-in-use`, with `machines`, otherwise).
+    app.delete('/model-catalog/sources/:id', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return await run(c, engine, () => engine.getModelCatalog().deleteSource(c.req.param('id')))
+    })
+
+    // Delete a model (409 `model-in-use`, with `machines`, for one a machine still runs on).
+    app.delete('/model-catalog/models/:id', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return await run(c, engine, () => engine.getModelCatalog().deleteModel(c.req.param('id')))
+    })
+
     app.post('/model-catalog/models', async (c) => {
         const engine = catalog(c, getSyncEngine)
         if (engine instanceof Response) return engine
@@ -99,6 +116,20 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
         return await run(c, engine, () => engine.getModelCatalog().setShown(body))
     })
 
+    // Forget a machine the hub no longer lists (`gone: true` in the status): its record goes.
+    app.delete('/model-catalog/machines/:id', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return await run(c, engine, () => engine.getModelCatalog().forgetMachine(c.req.param('id')))
+    })
+
+    // The owner saw that the stored catalog could not be read (`unreadable: true` in the status): the hub may write a new one.
+    app.post('/model-catalog/unreadable/acknowledge', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return await run(c, engine, () => engine.getModelCatalog().acknowledgeUnreadable())
+    })
+
     app.post('/model-catalog/sources/:id/discover', async (c) => {
         const engine = catalog(c, getSyncEngine)
         if (engine instanceof Response) return engine
@@ -116,7 +147,11 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
     app.post('/model-catalog/machines/:id/probe', async (c) => {
         const engine = catalog(c, getSyncEngine)
         if (engine instanceof Response) return engine
-        return await run(c, engine, () => engine.getModelCatalog().probeMachine(c.req.param('id'), true))
+        const machineId = c.req.param('id')
+        return await run(c, engine, async () => {
+            const probed = await engine.getModelCatalog().probeMachine(machineId, true)
+            if (!probed.ok) throw new ModelCatalogError(probed.code, `The gateways could not be tried from machine ${machineId} (${probed.code})`)
+        })
     })
 
     app.delete('/model-catalog', async (c) => {

@@ -531,11 +531,12 @@ describe('model catalog store on disk', () => {
         expect(await readModelCatalog(dir)).not.toBeNull()
         expect(await readModelCatalogDisabled(dir)).toBe(false)
 
-        // Off: the catalog is gone, and the file remembers why.
+        // Off: the catalog is gone, and the file remembers why — and that one was used, so the older per-machine
+        // configuration never comes back on its own.
         await disableModelCatalog(dir)
         expect(await readModelCatalog(dir)).toBeNull()
         expect(await readModelCatalogDisabled(dir)).toBe(true)
-        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogDisabled'])
+        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogUsed', 'modelCatalogDisabled'])
         expect(statSync(getSettingsFile(dir)).mode & 0o777).toBe(0o600)
 
         // While off, no automatic write brings a catalog back, and nothing is written.
@@ -554,13 +555,13 @@ describe('model catalog store on disk', () => {
         expect(byOwner.changed).toBe(true)
         expect(byOwner.catalog?.revision).toBe(1)
         expect(await readModelCatalogDisabled(dir)).toBe(false)
-        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalog'])
+        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogUsed', 'modelCatalog'])
 
         // Switching off what is already off writes nothing and stays consistent.
         const offAgain = readFileSync(getSettingsFile(dir), 'utf8')
         await disableModelCatalog(dir)
         await disableModelCatalog(dir)
-        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogDisabled'])
+        expect(Object.keys(JSON.parse(readFileSync(getSettingsFile(dir), 'utf8')))).toEqual(['modelCatalogUsed', 'modelCatalogDisabled'])
         expect(await readModelCatalog(dir)).toBeNull()
         expect(offAgain).toContain('modelCatalog')
     })

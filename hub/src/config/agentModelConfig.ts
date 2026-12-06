@@ -7,6 +7,7 @@ import {
     type HubAgentModelConfig,
     type UpdateAgentModelConfigRequest,
 } from '@hapi/protocol/agentModelConfig'
+import { catalogWasUsed } from './modelCatalog'
 import {
     getSettingsFile,
     readSettingsOrThrow,
@@ -14,6 +15,13 @@ import {
     updateSettings,
     type Settings,
 } from './settings'
+
+/**
+ * The stored configuration as the hub reads it. `steppedAside` is set once a
+ * model catalog was used on this hub (and while one is in charge): the
+ * configuration is kept, for the record, and is not pushed to any machine.
+ */
+export type StoredAgentModelConfig = HubAgentModelConfig & { steppedAside?: boolean }
 
 export function readAgentModelConfigFromSettings(settings: Settings): HubAgentModelConfig | null {
     if (settings.agentModelConfig === undefined) {
@@ -25,11 +33,14 @@ export function readAgentModelConfigFromSettings(settings: Settings): HubAgentMo
 
 /**
  * Cached read for hot paths (heartbeat / ready-hook / GET). Returns null when
- * never configured or when the stored blob fails schema validation.
+ * never configured or when the stored blob fails schema validation. Says with
+ * `steppedAside` when the model catalog is in charge, read from the same
+ * snapshot of the settings file.
  */
-export async function readAgentModelConfig(dataDir: string): Promise<HubAgentModelConfig | null> {
+export async function readAgentModelConfig(dataDir: string): Promise<StoredAgentModelConfig | null> {
     const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
-    return readAgentModelConfigFromSettings(settings)
+    const config = readAgentModelConfigFromSettings(settings)
+    return config && catalogWasUsed(settings) ? { ...config, steppedAside: true } : config
 }
 
 /** Authoritative disk read (bypasses the read cache). */

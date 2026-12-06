@@ -6,13 +6,14 @@ import {
     type UpdateAgentModelConfigRequest,
 } from '@hapi/protocol'
 import { readAgentModelConfig, writeAgentModelConfig } from '../../config/agentModelConfig'
-import { AgentModelConfigNotConfiguredError } from '../../sync/agentModelConfigCoordinator'
+import { AgentModelConfigNotConfiguredError, AgentModelConfigRetiredError } from '../../sync/agentModelConfigCoordinator'
 import { RpcTargetMissingError, RpcTimeoutError } from '../../sync/rpcGateway'
 import type { Machine, SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireMachine, requireSyncEngine } from './guards'
 
 const OWNER_ONLY_ERROR = 'Agent model configuration is only available to the hub owner'
+const RETIRED_ERROR = 'A model catalog is in charge on this hub: the per-machine configuration is kept but not saved to, nor applied on, any machine'
 
 function requireOwner(c: Context<WebAppEnv>): Response | null {
     if (c.get('namespace') !== 'default') {
@@ -101,7 +102,15 @@ export function createAgentModelConfigRoutes(
         c.header('Cache-Control', 'no-store')
         const engine = getSyncEngine()
         if (engine) {
-            return c.json(await engine.saveAgentModelConfig(dataDir, config))
+            try {
+                return c.json(await engine.saveAgentModelConfig(dataDir, config))
+            } catch (error) {
+                if (error instanceof AgentModelConfigRetiredError) return c.json({ error: error.message, code: error.code }, 409)
+                throw error
+            }
+        }
+        if ((await readAgentModelConfig(dataDir))?.steppedAside) {
+            return c.json({ error: RETIRED_ERROR, code: 'model-catalog-in-use' }, 409)
         }
         const saved = await writeAgentModelConfig(dataDir, config)
         return c.json({ config: saved, machines: [] })
@@ -154,6 +163,9 @@ export function createAgentModelConfigRoutes(
         try {
             return c.json(await engine.reapplyAgentModelConfig(machine.id))
         } catch (error) {
+            if (error instanceof AgentModelConfigRetiredError) {
+                return c.json({ error: error.message, code: error.code }, 409)
+            }
             if (error instanceof AgentModelConfigNotConfiguredError) {
                 return c.json({ error: error.message, code: 'agent_model_config_not_configured' }, 400)
             }

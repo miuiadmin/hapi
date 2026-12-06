@@ -128,6 +128,41 @@ export const gatewayUrl = z.string().trim().min(1).max(2048).refine((raw) => {
     }
 }, 'Must be a valid http(s) URL without embedded credentials')
 
+/** `127.0.0.0/8`, `::1` and `localhost`: an address that is the machine's own. */
+export function isLoopbackGatewayUrl(baseUrl: string): boolean {
+    let hostname: string
+    try {
+        hostname = new URL(baseUrl.trim()).hostname.replace(/^\[|\]$/g, '')
+    } catch {
+        return false
+    }
+    return hostname === 'localhost' || hostname === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+}
+
+/**
+ * One address written the ways people and tools write it, as one string:
+ * trimmed, without a trailing slash, the host in lower case, without the
+ * default port of its scheme, `localhost` as `127.0.0.1`. The path stays as
+ * it is, and `http` stays apart from `https`. What is not an http(s) URL is
+ * only trimmed and stripped of its trailing slash. The hub merges gateways
+ * by this; a runner compares the addresses of the keys it holds by it too.
+ */
+export function normalizeGatewayUrl(baseUrl: string): string {
+    const trimmed = baseUrl.trim()
+    const bare = trimmed.replace(/\/+$/, '')
+    let parsed: URL
+    try {
+        parsed = new URL(trimmed)
+    } catch {
+        return bare
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return bare
+    const host = parsed.hostname.toLowerCase()
+    const hostname = host === 'localhost' ? '127.0.0.1' : host
+    const port = parsed.port && parsed.port !== (parsed.protocol === 'https:' ? '443' : '80') ? `:${parsed.port}` : ''
+    return `${parsed.protocol}//${hostname}${port}${parsed.pathname.replace(/\/+$/, '')}${parsed.search}${parsed.hash}`
+}
+
 // ---------------------------------------------------------------------------
 // Stored on the hub, under `modelCatalog` in its settings
 // ---------------------------------------------------------------------------
@@ -141,6 +176,13 @@ export const ModelCatalogSourceSchema = z.object({
     id: z.string().regex(MODEL_SOURCE_ID_PATTERN),
     name: z.string().trim().min(1).max(64),
     baseUrl: gatewayUrl,
+    /**
+     * A gateway on a loopback address (`127.0.0.1`, `localhost`, `::1`) is
+     * the machine's that reported it: its id is here. It is offered to no
+     * other machine, and two machines with a gateway on the same loopback
+     * address have two gateways. Absent for every other gateway.
+     */
+    machineId: z.string().min(1).max(128).optional(),
     /** Set once a machine was read that holds a Claude Code key for this gateway. */
     claude: z.object({
         /** Which environment variable Claude Code reads the key from on the machines that use this gateway. */
@@ -185,6 +227,11 @@ export const ModelCatalogModelSchema = z.object({
      * theirs: reading a machine again leaves it as it is.
      */
     tickChosen: z.boolean().optional(),
+    /**
+     * The gateway no longer lists this model (the owner ticked it, so it was kept
+     * rather than dropped). Gone as soon as a gateway lists it again.
+     */
+    missing: z.boolean().optional(),
     origin: z.enum(['machine', 'discovered', 'manual']),
 })
 
@@ -211,6 +258,12 @@ export const ModelCatalogMachineSchema = z.object({
      * record read before there were routes.
      */
     readWith: z.number().int().optional(),
+    /**
+     * The last read of this machine that did not succeed: when, and a short
+     * code saying why (`timeout`, `runner-not-connected`, `bad-answer`,
+     * `runner-error`). Absent once a read succeeded again.
+     */
+    lastReadError: z.object({ at: z.number().int(), code: z.string().min(1).max(64) }).strict().optional(),
     /**
      * Of the files that hold the machine's setup, as last reported by the runner's
      * heartbeat. Learned from the heartbeat (the collect answer keeps the shape an older
@@ -452,6 +505,24 @@ export const CLAUDE_LAUNCH_BLANK_ENV_KEYS = [
 
 // ---------------------------------------------------------------------------
 
+/**
+ * What a launch plan may carry, and how it relates to what the catalog may
+ * hold (64 gateways, 4000 models, 4000 in one model list):
+ * - `relaySources` (64) is the catalog's number of gateways: every gateway fits.
+ * - `routes` (32) is half of that: a dsh session mounts at most 32 gateways as
+ *   routes. The planner puts the machine's own and held gateways first.
+ * - `routeModels` (2000) is half of the catalog's models: one route (and the
+ *   machine's own) carries at most 2000 models, while one gateway may list
+ *   4000. The planner cuts each list: the session's model, then the ticked ones.
+ * - `fixedModels` (500) is an eighth: the pointed fixed route carries at most
+ *   500 models, while the catalog may hold 4000 dsh models across its
+ *   gateways. The planner cuts the same way, then the rest.
+ * So what the catalog can hold, a plan either carries or cuts by a known
+ * rule — and the hub checks every plan against these before it asks for the
+ * session's token; one that does not fit is not handed out.
+ */
+export const MODEL_LAUNCH_LIMITS = { relaySources: 64, routes: 32, routeModels: 2000, fixedModels: 500 } as const
+
 export const ModelLaunchPlanSchema = z.object({
     catalogRevision: z.number().int().min(1),
     claude: z.object({
@@ -467,7 +538,7 @@ export const ModelLaunchPlanSchema = z.object({
         /** The machine's fixed route, spoken to as the machine itself does; its key stays where the machine keeps it. */
         own: z.object({
             config: z.record(z.string(), z.unknown()),
-            models: z.array(DshModelEntrySchema).max(2000),
+            models: z.array(DshModelEntrySchema).max(MODEL_LAUNCH_LIMITS.routeModels),
         }).strict().optional(),
         routes: z.array(z.object({
             route: z.string().regex(CATALOG_DSH_ROUTE_PATTERN),
@@ -479,12 +550,12 @@ export const ModelLaunchPlanSchema = z.object({
             api: DshProtocolSchema.optional(),
             /** What the route that filed the gateway said besides these fields (for example `reasoning`), written as it was. */
             provider: z.record(z.string(), z.unknown()).optional(),
-            models: z.array(DshModelEntrySchema).max(2000),
+            models: z.array(DshModelEntrySchema).max(MODEL_LAUNCH_LIMITS.routeModels),
             /** The definitions of the models as the machine's route has them, by id: written as they are in place of the typed entry. */
             rawModels: z.record(z.string(), z.unknown()).optional(),
             /** This machine holds a key for the gateway. */
             keyHere: z.boolean(),
-        }).strict()).max(32),
+        }).strict()).max(MODEL_LAUNCH_LIMITS.routes),
         /**
          * A machine whose own dsh routes another tool wrote: that row is left
          * alone, and the fixed route is pointed at the session's proxy with
@@ -493,7 +564,7 @@ export const ModelLaunchPlanSchema = z.object({
          * (nothing secret in it): what the route is back to once this is off.
          */
         fixed: z.object({
-            models: z.array(FixedRouteModelSchema).max(500),
+            models: z.array(FixedRouteModelSchema).max(MODEL_LAUNCH_LIMITS.fixedModels),
             original: z.record(z.string(), z.unknown()),
         }).strict().optional(),
     }).strict().optional(),
@@ -505,7 +576,7 @@ export const ModelLaunchPlanSchema = z.object({
     relay: z.object({
         token: z.string().min(16).max(256),
         /** The gateways the token is good for. */
-        sources: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).min(1).max(64),
+        sources: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).min(1).max(MODEL_LAUNCH_LIMITS.relaySources),
     }).strict().optional(),
 }).strict()
 
@@ -598,6 +669,12 @@ export const ModelCatalogMachineStatusSchema = z.object({
     /** The runner can read its setup and start sessions from a launch plan. */
     capable: z.boolean(),
     collectedAt: z.number().int().nullable(),
+    /** The last read that did not succeed: when, and a code saying why. `null` when the last read succeeded (or none was tried). */
+    lastReadError: z.object({ at: z.number().int(), code: z.string().min(1).max(64) }).strict().nullable(),
+    /** The hub no longer lists this machine (it registered anew under another id, or was removed): it can be forgotten (`DELETE /api/model-catalog/machines/:id`). */
+    gone: z.literal(true).optional(),
+    /** The runner's relay socket to the hub is connected just now: it can make calls for the gateways it holds keys for. */
+    relayConnected: z.boolean(),
     claude: ModelCatalogMachineAgentViewSchema,
     dsh: ModelCatalogMachineAgentViewSchema,
     /** Per catalog source, as probed from this machine. Absent = never probed. */
@@ -618,6 +695,23 @@ export const ModelCatalogStatusResponseSchema = z.object({
      * themselves again. Only reading a machine from the page switches it on.
      */
     disabled: z.boolean(),
+    /**
+     * Why the catalog is not served at all, or `null` when it is.
+     * `migration-failed`: the hub's start could not take the keys an earlier
+     * version stored out of its settings file (tried twice) — the catalog is
+     * then neither read, changed, planned nor relayed until that is fixed and
+     * the hub restarted; every other change answers 503 `catalog-broken`.
+     */
+    broken: z.enum(['migration-failed']).nullable(),
+    /**
+     * A catalog stored in the settings file could not be read (a later build
+     * changed its shape, or one entry does not fit the contract). It was set
+     * aside under `modelCatalogUnreadable` — nothing is written over it — and
+     * nothing is written in its place until the owner acknowledges this on the
+     * page (`POST /api/model-catalog/unreadable/acknowledge`). While so, the
+     * catalog's changes answer 409 `catalog-unreadable`.
+     */
+    unreadable: z.boolean(),
     /** Absent until the first machine that can be read has been read. */
     catalog: z.object({
         revision: z.number().int(),
@@ -665,6 +759,12 @@ export type ModelCallAuditResponse = z.infer<typeof ModelCallAuditResponseSchema
 
 export const UpdateModelCatalogSourceRequestSchema = z.object({
     name: optionalTrimmedString(64),
+    /**
+     * Move the gateway to another address: it keeps its id (sessions name it
+     * by that), its models and its ticks. Another gateway must not already
+     * have the address (409 `gateway-exists`).
+     */
+    baseUrl: gatewayUrl.optional(),
     fastModel: z.preprocess(
         (value) => (typeof value === 'string' && value.trim() === '' ? null : value),
         z.string().trim().min(1).max(256).nullable().optional()
