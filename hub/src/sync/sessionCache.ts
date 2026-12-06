@@ -3229,6 +3229,36 @@ export class SessionCache {
         session.metadataVersion = result.version
     }
 
+    /** That the catalog changed under a running session in a way its process could not be given (`null`: it is current again). */
+    setModelPlanStale(sessionId: string, stale: NonNullable<Session['metadata']>['modelPlanStale'] | null): void {
+        const session = this.getSession(sessionId)
+        const currentMetadata = session?.metadata
+        if (!session || !currentMetadata) return
+        const nextMetadata: Record<string, unknown> = { ...currentMetadata }
+        if (stale === null) {
+            if (nextMetadata.modelPlanStale === undefined) return
+            nextMetadata.modelPlanStale = null
+        } else {
+            nextMetadata.modelPlanStale = stale
+        }
+        const result = this.store.sessions.updateSessionMetadata(
+            session.id,
+            nextMetadata,
+            session.metadataVersion,
+            session.namespace,
+            { touchUpdatedAt: false, preservePreallocation: true }
+        )
+        if (result.result === 'error') {
+            return
+        }
+        const parsed = MetadataSchema.safeParse(result.value)
+        if (!parsed.success) {
+            return
+        }
+        session.metadata = parsed.data
+        session.metadataVersion = result.version
+    }
+
     private mergeAgentState(oldState: unknown | null, newState: unknown | null): unknown | null {
         if (oldState === null) return newState
         if (newState === null) return oldState

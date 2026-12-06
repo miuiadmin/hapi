@@ -451,6 +451,15 @@ export const MetadataSchema = z.object({
         at: z.number(),
         reasonCode: z.string().max(64),
     }).optional(),
+    // The hub's model catalog changed under a running session in a way its
+    // process could not be given (`gateway-changed`: its gateway moved or
+    // went, or the catalog was switched off; `push-failed`: the new plan was
+    // refused). What the process runs on is from before the change; the
+    // session runs on the catalog's answer again once it is reopened.
+    modelPlanStale: z.object({
+        reasonCode: z.string().max(64),
+        at: z.number(),
+    }).optional(),
     // Structured session↔contribution links (e.g. GitHub PRs). tiann/hapi#1160.
     externalRefs: ExternalRefsSchema.optional(),
     lastModelError: z.object({

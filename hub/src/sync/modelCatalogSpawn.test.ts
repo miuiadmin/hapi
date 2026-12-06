@@ -462,4 +462,84 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(lastSpawn(h.spawns()).model).toBeUndefined()
         })
     })
+
+    describe('the catalog changes under a running session', () => {
+        const WORK2 = 'https://work2.example.com'
+        /** A running session on the other machine's model, with the token its plan carried. */
+        const running = async (h: ReturnType<typeof make>, key: string) => {
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const row = h.session(key, 'claude')
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            await h.engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })
+            return { row, workId }
+        }
+        /** The company machine's gateway is read again — at another address, or as it is. */
+        const readWorkAgain = async (h: ReturnType<typeof make>, address: string): Promise<void> => {
+            h.gateway.collectModelSetup = async (machineId: string) => structuredClone(report(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? address : HOME)) as never
+            await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
+            await h.engine.whenCatalogChangesSettled()
+        }
+        const staleNote = (h: ReturnType<typeof make>, sessionId: string) => h.engine.getSession(sessionId)?.metadata?.modelPlanStale
+
+        it('a gateway that moved to another address: the session is given the plan for the new one and says it runs there', async () => {
+            const h = make()
+            const { row, workId } = await running(h, 'live-moved')
+            const pushes = h.configured.length
+
+            await readWorkAgain(h, WORK2)
+            const pushed = h.configured.slice(pushes)
+            expect(pushed).toHaveLength(1)
+            expect(pushed[0]).toMatchObject({ sessionId: row.id, config: {} })
+            const launch = (pushed[0]!.extra as { launch: ModelLaunchPlan }).launch
+            const newId = await h.sourceAt(WORK2)
+            expect(newId).not.toBe(workId)
+            expect(launch.claude).toMatchObject({ sourceId: newId, baseUrl: WORK2, keyHere: false, env: { ANTHROPIC_MODEL: 'shared-model' } })
+            expect(launch.relay?.sources).toEqual([newId])
+            expect(h.engine.getSession(row.id)?.metadata).toMatchObject({ modelSourceId: newId })
+            expect(staleNote(h, row.id)).toBeUndefined()
+        })
+
+        it('a read that changes nothing touches no session', async () => {
+            const h = make()
+            await running(h, 'live-reread')
+            const pushes = h.configured.length
+
+            await readWorkAgain(h, WORK)
+            expect(h.configured).toHaveLength(pushes)
+            expect(staleNote(h, (await h.sourceAt(WORK)) && h.engine.getSessionsByNamespace('default').find((candidate) => candidate.metadata?.modelSourceId)?.id!)).toBeUndefined()
+        })
+
+        it('the catalog switched off under a running session: nothing is pushed, and the row says what it runs on is from before', async () => {
+            const h = make()
+            const { row, workId } = await running(h, 'live-switched-off')
+            const pushes = h.configured.length
+
+            await h.engine.getModelCatalog().disable()
+            await h.engine.whenCatalogChangesSettled()
+            expect(h.configured).toHaveLength(pushes)
+            expect(staleNote(h, row.id)).toEqual({ reasonCode: 'gateway-changed', at: expect.any(Number) })
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+        })
+
+        it('a process that cannot be given the new plan: the row says so, and the session is reopened onto the catalog\'s answer', async () => {
+            const h = make()
+            const { row, workId } = await running(h, 'live-refused')
+            h.gateway.requestSessionConfig = (async () => { throw new Error('RPC handler not registered: set-session-config') }) as never
+
+            await readWorkAgain(h, WORK2)
+            expect(staleNote(h, row.id)).toEqual({ reasonCode: 'push-failed', at: expect.any(Number) })
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+
+            // Opened again: started on the catalog's answer of now, and nothing is from before any more.
+            h.gateway.requestSessionConfig = (async (sessionId: string, config: unknown, extra: unknown) => {
+                h.configured.push({ sessionId, config, extra })
+                return { applied: { model: 'shared-model' } }
+            }) as never
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = false
+            expect((await h.engine.resumeSession(row.id, 'default')).type).toBe('success')
+            expect(staleNote(h, row.id)).toBeUndefined()
+        })
+    })
 })
