@@ -879,4 +879,96 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         ;(engine.getSession(old.id) as { active: boolean }).active = true
         await expect(engine.applySessionConfig(old.id, { model: `${workId}:shared-model` })).rejects.toMatchObject({ reasonCode: 'session-started-before-catalog' })
     })
+    describe('what a session\'s process says it can do, and when the hub waits for it', () => {
+        /** What the wrapper reports of itself: its first metadata carries other capabilities; the two flags of the catalog come in a second write. */
+        const report = (h: ReturnType<typeof make>, sessionId: string, capabilities: Record<string, unknown>): void => {
+            const session = h.engine.getSession(sessionId)!
+            const result = h.store.sessions.updateSessionMetadata(sessionId, { ...(session.metadata as object), capabilities }, session.metadataVersion, 'default')
+            expect(result.result).toBe('success')
+            ;(h.engine as unknown as { sessionCache: { refreshSession: (sessionId: string) => void } }).sessionCache.refreshSession(sessionId)
+        }
+        /** A session the hub started from a plan (no model named), its process up and its first metadata in. */
+        const startedByTheHub = async (h: ReturnType<typeof make>, id: string, firstCapabilities: Record<string, unknown>): Promise<void> => {
+            const spawned = await h.engine.spawnSession('m-home', '/tmp/project', 'claude', undefined,
+                undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                undefined, undefined, 'remote', 'default', undefined, { reservedSessionId: id })
+            expect(spawned.type).toBe('success')
+            h.engine.handleSessionAlive({ sid: id, time: Date.now() })
+            report(h, id, firstCapabilities)
+        }
+        const SWITCH = { modelCatalogLaunch: true, modelRelay: true }
+
+        it('a pick that comes before the process said the two flags is held, and goes through once it says them', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const id = 'a0000000-0000-4000-8000-00000000000d'
+            await startedByTheHub(h, id, { concurrentClients: true })
+
+            let settled: string | undefined
+            const pick = h.engine.applySessionConfig(id, { model: `${workId}:shared-model` }).then(() => { settled = 'ok' }, (error: { reasonCode?: string }) => { settled = `refused: ${error.reasonCode}` })
+            await new Promise((resolve) => setTimeout(resolve, 400))
+            expect(settled).toBeUndefined()
+            expect(h.configured).toHaveLength(0)
+
+            report(h, id, { concurrentClients: true, ...SWITCH })
+            await pick
+            expect(settled).toBe('ok')
+            expect(h.configured).toHaveLength(1)
+            expect((h.configured[0]!.extra as { launch: ModelLaunchPlan }).launch.claude).toMatchObject({ sourceId: workId, keyHere: false })
+        }, 20_000)
+
+        it('a session the hub did not start from a plan is answered at once: its process said what it can do, and that is what counts', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const none = { modelCatalogLaunch: undefined, modelRelay: undefined, concurrentClients: true }
+            // Opened by a runner from before the catalog, or in a terminal; the hub handed their processes no plan.
+            const old = h.session('not-planned-old', 'claude', { startedBy: 'runner' }, none)
+            ;(h.engine.getSession(old.id) as { active: boolean }).active = true
+            const local = h.session('not-planned-terminal', 'claude', { startedBy: 'terminal' }, none)
+            ;(h.engine.getSession(local.id) as { active: boolean }).active = true
+
+            const startedAt = Date.now()
+            await expect(h.engine.applySessionConfig(old.id, { model: `${workId}:shared-model` })).rejects.toMatchObject({ reasonCode: 'session-started-before-catalog' })
+            await expect(h.engine.applySessionConfig(local.id, { model: `${workId}:shared-model` })).rejects.toMatchObject({ reasonCode: 'session-started-locally' })
+            expect(Date.now() - startedAt).toBeLessThan(2_000)
+            expect(h.configured).toHaveLength(0)
+        }, 20_000)
+
+        it('a model of the machine\'s own gateway is switched to at once, whatever the process has said: no waiting, no refusal', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const homeId = await h.sourceAt(HOME)
+            const id = 'a0000000-0000-4000-8000-00000000000e'
+            await startedByTheHub(h, id, { concurrentClients: true })
+            // And one whose process said long ago that it cannot relay.
+            const old = h.session('own-gateway-old-wrapper', 'claude', { startedBy: 'runner' }, { modelCatalogLaunch: undefined, modelRelay: undefined })
+            ;(h.engine.getSession(old.id) as { active: boolean }).active = true
+
+            const startedAt = Date.now()
+            await h.engine.applySessionConfig(id, { model: `${homeId}:home-only` })
+            await h.engine.applySessionConfig(old.id, { model: `${homeId}:home-only` })
+            expect(Date.now() - startedAt).toBeLessThan(2_000)
+            // Switched as before the catalog: the model string, no plan (the process either has not said it takes one, or said it does not).
+            expect(h.configured.map((call) => [call.config, call.extra])).toEqual([[{ model: 'home-only' }, undefined], [{ model: 'home-only' }, undefined]])
+        }, 20_000)
+
+        it('a process the hub started from a plan that never says it can use one: refused after the wait, as a machine whose hapi needs an update', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const id = 'a0000000-0000-4000-8000-00000000000f'
+            await startedByTheHub(h, id, { concurrentClients: true })
+
+            const startedAt = Date.now()
+            await expect(h.engine.applySessionConfig(id, { model: `${workId}:shared-model` })).rejects.toMatchObject({ reasonCode: 'machine-old-runner' })
+            expect(Date.now() - startedAt).toBeGreaterThanOrEqual(3_900)
+            expect(h.configured).toHaveLength(0)
+        }, 20_000)
+    })
 })
