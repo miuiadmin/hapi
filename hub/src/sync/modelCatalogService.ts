@@ -706,37 +706,32 @@ export class ModelCatalogService {
     // -----------------------------------------------------------------------
 
     /**
-     * The gateway a session names, as the catalog holds it now. An id that was
+     * The gateway a session names, as the catalog holds it now: an id that was
      * merged into another gateway when the catalog was read is that gateway's
-     * (a former id of it). And a loopback gateway that was one for two machines
-     * and is now split: a session of the second machine's, started when there
-     * was one, means the one on its own machine — when the session is being
-     * started again on what it already has, not when the owner picks just now.
+     * (a former id of it). Nothing else is put right here on the hub's own: a
+     * session of one machine that names a loopback gateway of another stays on
+     * that gateway — it was put there by a pick, or names the one gateway two
+     * machines shared before they were told apart — and is reached through
+     * that machine; this machine's gateway at the same address is another
+     * service, and moving a session to it would change what it runs on.
      */
-    private gatewayNamed(catalog: ModelCatalog, machineId: string, sourceId: string | null | undefined, ownLoopbackOfThisMachine: boolean): string | null {
+    private gatewayNamed(catalog: ModelCatalog, sourceId: string | null | undefined): string | null {
         if (!sourceId) return null
-        const id = canonicalGatewayId(catalog, sourceId)
-        if (!ownLoopbackOfThisMachine) return id
-        const named = catalog.sources.find((candidate) => candidate.id === id)
-        if (named?.machineId !== undefined && named.machineId !== machineId) {
-            const own = catalog.sources.find((candidate) => candidate.machineId === machineId && normalizeGatewayUrl(candidate.baseUrl) === normalizeGatewayUrl(named.baseUrl))
-            if (own) return own.id
-        }
-        return id
+        return canonicalGatewayId(catalog, sourceId)
     }
 
     /** A session's model value with the gateway it names put as the catalog holds it now. */
-    private modelNamed(catalog: ModelCatalog, machineId: string, model: string | null | undefined, ownLoopbackOfThisMachine: boolean): string | null | undefined {
+    private modelNamed(catalog: ModelCatalog, model: string | null | undefined): string | null | undefined {
         if (typeof model !== 'string') return model
         const claude = parseClaudeCatalogValue(model)
         if (claude) {
-            const id = this.gatewayNamed(catalog, machineId, claude.sourceId, ownLoopbackOfThisMachine)
+            const id = this.gatewayNamed(catalog, claude.sourceId)
             return id === claude.sourceId ? model : claudeCatalogValue(id!, claude.model)
         }
         const dsh = parseDshModelValue(model)
         const sourceId = dsh ? sourceIdOfCatalogRoute(dsh.route) : null
         if (!dsh || !sourceId) return model
-        const id = this.gatewayNamed(catalog, machineId, sourceId, ownLoopbackOfThisMachine)
+        const id = this.gatewayNamed(catalog, sourceId)
         return id === sourceId ? model : dshModelValue(catalogRouteName(id!), dsh.modelId)
     }
 
@@ -748,13 +743,12 @@ export class ModelCatalogService {
         // A token belongs to a session: with no session to give it to, only what is on this machine can be used.
         const online = ctx.sessionId ? this.isOnline : (): boolean => false
         // What the session names, as the catalog holds it now (a gateway merged away on read; see `gatewayNamed`).
-        const startingAnew = (ctx.purpose ?? 'spawn') !== 'switch'
         const plan = buildModelLaunchPlan({
             catalog,
             machineId: ctx.machineId,
             agent: ctx.agent,
-            model: this.modelNamed(catalog, ctx.machineId, ctx.model ?? null, startingAnew),
-            modelSourceId: this.gatewayNamed(catalog, ctx.machineId, session?.metadata?.modelSourceId ?? null, startingAnew),
+            model: this.modelNamed(catalog, ctx.model ?? null),
+            modelSourceId: this.gatewayNamed(catalog, session?.metadata?.modelSourceId ?? null),
             online,
             purpose: ctx.purpose ?? 'spawn',
             // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
@@ -828,8 +822,8 @@ export class ModelCatalogService {
     /** A session's current model with the gateway it names put as the catalog holds it now, so its row is the one marked current. */
     private asTheCatalogNames(catalog: ModelCatalog, machineId: string, current?: CurrentModel): CurrentModel | undefined {
         if (!current) return current
-        const model = this.modelNamed(catalog, machineId, current.model, true)
-        const modelSourceId = this.gatewayNamed(catalog, machineId, current.modelSourceId, true)
+        const model = this.modelNamed(catalog, current.model)
+        const modelSourceId = this.gatewayNamed(catalog, current.modelSourceId)
         return model === current.model && modelSourceId === (current.modelSourceId ?? null) ? current : { ...current, model, modelSourceId }
     }
 

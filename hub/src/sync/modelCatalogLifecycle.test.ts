@@ -752,7 +752,7 @@ describe('what the page can see', () => {
             expect(rows.some((row) => row.isCurrent && row.value === claudeCatalogValue('src_aaaaaaaa', 'work-1'))).toBe(true)
         })
 
-        it('a session on the second of two machines that shared one loopback gateway still runs on the gateway of its own machine', async () => {
+        it('a session on the second of two machines that shared one loopback gateway goes on naming the first machine\'s: reached through that machine', async () => {
             const h = await setup()
             writeSettings(h, {
                 modelCatalog: {
@@ -767,16 +767,20 @@ describe('what the page can see', () => {
             })
             h.service = await restart(h)
             expect((await h.service.status()).catalog?.sources).toHaveLength(2)
-            // A session on work, started before the upgrade, names the one gateway there was: on work it is work's own.
+            // A session on work, started before the upgrade, names the one gateway there was — the first machine's now.
+            // The hub does not move it to work's gateway at the same address on its own: that is another service, and a
+            // session is never moved off the gateway it names (the owner's pick of another machine's loopback gateway is
+            // honoured the same way; see modelCatalogLoopbackPick.test.ts). It is reached through the first machine.
             const resumed = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_cccccccc', 'local-1'), sessionId: 'sess-work', purpose: 'spawn' })
-            expect(resumed?.ownGateway).toBe(true)
-            expect(resumed?.unavailable).toBeUndefined()
-            expect(h.tokens).toEqual([])
-            // Home asleep: the session on work still starts, the key being work's own.
+            expect(resumed).toMatchObject({ sourceId: 'src_cccccccc', ownGateway: false, launch: { claude: { sourceId: 'src_cccccccc', keyHere: false }, relay: { sources: ['src_cccccccc'] } } })
+            expect(h.tokens).toHaveLength(1)
+            // The first machine away: the model cannot be had from here just now; the hub says so, and what the session is started on instead is the engine's to decide.
             h.machines.get('m-home')!.active = false
-            const alone = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_cccccccc', 'local-1'), sessionId: 'sess-work-2', purpose: 'spawn' })
-            expect(alone?.unavailable).toBeUndefined()
-            expect(alone?.ownGateway).toBe(true)
+            const away = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_cccccccc', 'local-1'), sessionId: 'sess-work', purpose: 'spawn' })
+            expect(away?.unavailable).toMatchObject({ model: 'local-1', reasonCode: 'machine-offline' })
+            // The owner can put it on work's own gateway with one pick.
+            const own = (await h.service.status()).catalog!.sources.find((source) => source.machineId === 'm-work')!.id
+            expect((await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue(own, 'local-1'), sessionId: 'sess-work', purpose: 'switch' }))?.launch?.claude).toMatchObject({ sourceId: own, keyHere: true })
         })
     })
 
