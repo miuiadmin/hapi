@@ -150,14 +150,19 @@ export async function runDsh(opts: {
         }
     }
 
-    // This wrapper can start dsh from the hub's launch plan (extra routes and
+    // This wrapper starts dsh from the hub's launch plan (extra routes and
     // their keys, the machine's own routes carried whole, routes of every
-    // protocol), so the hub may attach one to a model change; a wrapper of an
-    // older CLI generation cannot and would switch the model on the machine's
-    // own gateway. No other write here rebuilds `capabilities`.
+    // protocol), so the hub may attach one to a model change too — but only
+    // when the runner brought it a plan. A wrapper started from a terminal
+    // (`hapi resume`) has none: the session then runs on the machine's own
+    // route, and the hub must not switch it to a gateway of another machine.
+    // Said either way, so that what a wrapper of before claimed for this
+    // session is replaced rather than left standing. No other write here
+    // rebuilds `capabilities`.
+    const startedFromHubPlan = initialLaunch !== null
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: startedFromHubPlan, modelRelay: startedFromHubPlan }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))

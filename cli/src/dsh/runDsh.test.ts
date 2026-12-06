@@ -325,8 +325,12 @@ describe('runDsh', () => {
         delete process.env.HAPI_DSH_KEY_cccccccc
     })
 
-    it('advertises modelCatalogLaunch and modelRelay in the session capabilities, keeping the other flags', async () => {
+    it('advertises modelCatalogLaunch and modelRelay in the session capabilities when the runner brought a plan, keeping the other flags', async () => {
         harness.session.updateMetadata.mockClear()
+        stubStdin([JSON.stringify({
+            catalogRevision: 1,
+            dsh: { own: { config: { baseURL: 'https://home.example.com' }, models: [{ id: 'own-1' }] }, routes: [] },
+        })])
         await launchFresh()
 
         const mutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
@@ -334,6 +338,18 @@ describe('runDsh', () => {
         const next = mutators[0]({ capabilities: { terminal: true }, flavor: 'dsh' })
         expect(next).toEqual({
             capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
+            flavor: 'dsh',
+        })
+    })
+
+    it('says it cannot start from the hub\'s plan, nor relay, when the runner brought no plan (a wrapper started from a terminal says the same), replacing what the hub row remembers', async () => {
+        harness.session.updateMetadata.mockClear()
+        await launchFresh()
+
+        const mutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
+        expect(mutators.length).toBeGreaterThan(0)
+        expect(mutators[0]({ capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'dsh' })).toEqual({
+            capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false },
             flavor: 'dsh',
         })
     })

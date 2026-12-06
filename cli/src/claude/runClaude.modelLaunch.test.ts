@@ -352,7 +352,7 @@ describe('runClaude model catalog launch plan', () => {
         expect(loopOpts.messageQueue.queue[1].mode).not.toHaveProperty('launchRevision')
     })
 
-    it('advertises modelCatalogLaunch and modelRelay in the session capabilities before any turn, keeping the other flags', async () => {
+    it('advertises modelCatalogLaunch and modelRelay in the session capabilities before any turn when the runner brought a plan, keeping the other flags', async () => {
         const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-cap-'))
         dirs.push(workDir)
         stubStdin([JSON.stringify({
@@ -380,6 +380,28 @@ describe('runClaude model catalog launch plan', () => {
         expect(last.capabilities.modelRelay).toBe(true)
         expect(last.capabilities.terminal).toBe(true)
         expect(last.capabilities.conversationHistory).toBeDefined()
+    })
+
+    it('says it cannot start from the hub\'s plan, nor relay, when the runner brought none (a terminal\'s wrapper says the same), however the hub row remembers it', async () => {
+        // The hub row still says what a wrapper of before claimed for this session.
+        harness.state.metadata = { capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'claude' }
+        const withoutPlan = mkdtempSync(join(tmpdir(), 'hapi-claude-noplan-'))
+        dirs.push(withoutPlan)
+        await startWrapper({ workingDirectory: withoutPlan, startedBy: 'runner', startingMode: 'remote' })
+        harness.state.metadata = { capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'claude' }
+        const fromTerminal = mkdtempSync(join(tmpdir(), 'hapi-claude-terminal-'))
+        dirs.push(fromTerminal)
+        await startWrapper({ workingDirectory: fromTerminal, startedBy: 'terminal', startingMode: 'remote' })
+
+        // Both wrappers said it in their first metadata write: what was remembered is replaced, not left standing.
+        const writes = harness.metadataWrites
+            .map((entry) => (entry as { capabilities?: Record<string, unknown> }).capabilities)
+            .filter((capabilities) => capabilities?.modelRelay !== undefined)
+        expect(writes.length).toBeGreaterThanOrEqual(2)
+        const lastTwo = writes.slice(-2)
+        for (const capabilities of lastTwo) {
+            expect(capabilities).toMatchObject({ modelCatalogLaunch: false, modelRelay: false, terminal: true })
+        }
     })
 
     describe('a plan of this build (no key in it)', () => {

@@ -127,15 +127,19 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     const { api, session, sessionInfo } = bootstrap;
     logger.debug(`Session created: ${sessionInfo.id}`);
 
-    // This wrapper can start Claude Code from the hub's launch plan (gateway,
-    // key and models go into the hook settings file), so the hub may attach one
-    // to a model change; a wrapper of an older CLI generation cannot and would
-    // switch the model on the machine's own gateway. Written first, before any
-    // turn or config change can arrive; the later capabilities write below
-    // spreads what is there, so the flag stays.
+    // This wrapper starts Claude Code from the hub's launch plan (gateway, key
+    // and models go into the hook settings file), so the hub may attach one to
+    // a model change too — but only when the runner brought it a plan. A
+    // wrapper started from a terminal (`hapi resume`) has none: the session
+    // then runs on what the machine has, and the hub must not switch it to a
+    // gateway of another machine. Said either way, so that what a wrapper of
+    // before claimed for this session is replaced rather than left standing.
+    // Written first, before any turn or config change can arrive; the later
+    // capabilities write below spreads what is there, so the flags stay.
+    const startedFromHubPlan = initialLaunch !== null;
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: startedFromHubPlan, modelRelay: startedFromHubPlan }
     }));
 
     const currentSessionRef: { current: Session | null } = { current: null };
