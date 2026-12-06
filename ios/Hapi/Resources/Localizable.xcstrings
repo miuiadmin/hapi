@@ -1,6 +1,29 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ on %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%2$@ の %1$@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ на %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%2$@ 的 %1$@"
+          }
+        }
+      }
+    },
     "Add Passkey" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -231,6 +254,52 @@
         }
       }
     },
+    "its gateway moved or was removed, or the list was switched off" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "そのゲートウェイが移動・削除されたか、一覧がオフにされました"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "его шлюз сменил адрес или был удалён, либо список выключили"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "它的网关换了地址或没了，或者清单被停用了"
+          }
+        }
+      }
+    },
+    "its process refused the new setup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プロセスが新しい設定を受け付けませんでした"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "его процесс не принял новые настройки"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "它的进程没收下新的配置"
+          }
+        }
+      }
+    },
     "Last used %@" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -312,7 +381,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "больше нет в списке"
+            "value" : "больше не в списке"
           }
         },
         "zh-Hans" : {
@@ -503,6 +572,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已失效"
+          }
+        }
+      }
+    },
+    "Running on another model than planned" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "予定とは別のモデルで動いています"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Работает на другой модели, не на запланированной"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "跑在别的模型上，不是原定的那个"
           }
         }
       }
@@ -760,25 +852,71 @@
         }
       }
     },
-    "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now." : {
+    "the machine's own default model" : {
       "extractionState" : "manual",
       "localizations" : {
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "モデル一覧は今すぐ答えられません。少ししてからもう一度試すか、まずこのマシン独自のモデルを選んでください。"
+            "value" : "このマシン独自のデフォルトモデル"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Список моделей сейчас недоступен. Попробуйте позже или пока выберите модель этого компьютера."
+            "value" : "стандартная модель этой машины"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型清单这会儿答不了，稍后再试，或者先选这台机器自己的模型"
+            "value" : "这台机器自己的默认模型"
+          }
+        }
+      }
+    },
+    "The model list changed; reopen to pick it up" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル一覧が変わりました。開き直すと反映されます"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список моделей изменился; переоткройте, чтобы применить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型清单变了，重开后生效"
+          }
+        }
+      }
+    },
+    "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル一覧は今応答できません。少ししてからもう一度試すか、このマシン独自のモデルを選んでください。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список моделей сейчас не может ответить. Попробуйте чуть позже или выберите собственную модель этой машины."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型清单这会儿答不了。稍后再试，或者先选这台机器自己的模型。"
           }
         }
       }
@@ -852,6 +990,29 @@
         }
       }
     },
+    "This is running on %@; planned was %@ (%@)." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今回は %@ で動いています。予定していたのは %@ です（%@）。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сейчас работает на %@; планировалась %@ (%@)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这次是在 %@ 上跑的，原定是 %@（%@）。"
+          }
+        }
+      }
+    },
     "This machine can't connect" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -917,6 +1078,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此通行密钥已在 Hub 中注册。"
+          }
+        }
+      }
+    },
+    "This session still runs on what the list said before the change, because the change could not be handed to its process (%@). Reopen it once and it runs on the list as it is now." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更をプロセスに渡せなかったため、このセッションは変更前の一覧のままで動いています（%@）。一度開き直すと、現在の一覧で動きます。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сеанс всё ещё работает по списку до изменения, потому что изменение не удалось передать его процессу (%@). Переоткройте его один раз, и он будет работать по текущему списку."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个会话还按清单变之前的样子在跑，因为改动没能交给它的进程（%@）。重开一次，就按现在的清单跑。"
           }
         }
       }

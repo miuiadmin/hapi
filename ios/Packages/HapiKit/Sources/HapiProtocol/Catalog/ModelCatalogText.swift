@@ -26,7 +26,7 @@ public enum ModelCatalogText {
     /// on that model's gateway (the catalog did not answer, or answered
     /// with nothing to start with). Only ever a refusal of a new session.
     public static let catalogUnavailable =
-        "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now."
+        "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own."
     /// The create form's mark on a selected model the catalog no longer
     /// offers (web `newSession.claudeModel.notListed`).
     public static let noLongerListed = "no longer listed"

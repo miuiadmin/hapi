@@ -218,7 +218,7 @@ struct ModelCatalogPickerTests {
         #expect(ModelCatalogText.unavailableReason("model-missing") == "The gateway did not list this model last time")
         // A new session the catalog could not give a launch plan for is not the machine's fault either.
         #expect(ModelCatalogText.unavailableReason("catalog-unavailable")
-            == "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now.")
+            == "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own.")
         #expect(ModelCatalogText.unavailableReason("made-up-code") == "This machine can't use it")
         #expect(ModelCatalogText.unavailableReason(nil) == "This machine can't use it")
     }
@@ -649,7 +649,7 @@ struct ModelRefusalTextTests {
         // A new session on a catalog model the hub could not hand a launch
         // plan for: said by its own code, not as "this machine can't use it".
         #expect(refusal("catalog-unavailable").errorDescription
-            == "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now.")
+            == "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own.")
     }
 
     @Test func theReasonCodeStaysReadableOnTheError() {

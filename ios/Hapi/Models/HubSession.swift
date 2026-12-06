@@ -228,6 +228,8 @@ final class HubSession {
         }
         // Scratchlist seams (A-M4b): toolbar badge count + park/insert.
         interactor.scratchlist = scratchlist
+        // Model notices the user closed stay closed across launches, per hub.
+        interactor.modelNoticeDismissals = UserDefaultsModelNoticeDismissals(scope: hubUrl)
         return interactor
     }
 

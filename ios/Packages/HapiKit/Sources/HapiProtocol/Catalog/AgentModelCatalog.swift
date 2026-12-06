@@ -67,6 +67,17 @@ public enum AgentModelCatalog {
         }
     }
 
+    /// `parseDshModelValue`: dsh names a model by the pair `[route, model]`,
+    /// encoded the way its config option is; anything else is nil.
+    public static func parseDshModelValue(_ value: String) -> (route: String, modelId: String)? {
+        guard let data = value.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode([String].self, from: data),
+              parsed.count == 2,
+              let route = parsed.first, let modelId = parsed.last,
+              !route.isEmpty, !modelId.isEmpty else { return nil }
+        return (route, modelId)
+    }
+
     /// The row a picker value refers to (`'auto'` → none).
     public static func selectedModel(
         _ response: AgentModelsResponse?,

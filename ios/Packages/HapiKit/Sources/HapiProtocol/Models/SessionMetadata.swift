@@ -155,6 +155,15 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
     /// row by the two together. Absent for a model of the machine's own
     /// choosing and for sessions older than the catalog.
     public var modelSourceId: String?
+    /// The session was started on another model than the one it is on,
+    /// because that one's gateway was out of reach from its machine when it
+    /// was started. Gone (the hub writes `null`) once the owner picks a
+    /// model, or a reopen starts the session on its own model again.
+    public var modelFallback: SessionModelFallback?
+    /// The hub's model catalog changed under this running session in a way
+    /// its process could not be given. What the process runs on is from
+    /// before the change until the session is reopened.
+    public var modelPlanStale: SessionModelPlanStale?
 
     public init(
         path: String,
@@ -190,7 +199,9 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         piSelectedModel: PiModelReference? = nil,
         conversationHistoryPoints: [String: Bool]? = nil,
         translateInput: Bool? = nil,
-        modelSourceId: String? = nil
+        modelSourceId: String? = nil,
+        modelFallback: SessionModelFallback? = nil,
+        modelPlanStale: SessionModelPlanStale? = nil
     ) {
         self.path = path
         self.host = host
@@ -226,5 +237,58 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         self.conversationHistoryPoints = conversationHistoryPoints
         self.translateInput = translateInput
         self.modelSourceId = modelSourceId
+        self.modelFallback = modelFallback
+        self.modelPlanStale = modelPlanStale
+    }
+}
+
+/// `metadata.modelFallback`: what the hub records when a session was
+/// started on another model than the one it is on — the session could not
+/// be started on its own model's gateway — and runs on another one. The
+/// hub's to write, whole whenever it is there (the hub validates the record
+/// before it stores it).
+public struct SessionModelFallback: Codable, Equatable, Sendable {
+    /// The model the session is on, as the agent stores it.
+    public var from: String
+    public var fromSourceId: String?
+    /// What it runs on now; empty when the hub started it on the machine's
+    /// own default model (a dsh session brought back to the machine's
+    /// fixed route).
+    public var to: String
+    public var toSourceId: String?
+    /// When that began: epoch milliseconds.
+    public var at: Double
+    /// The catalog's code for why (`ModelCatalogText.unavailableReason`).
+    public var reasonCode: String
+
+    public init(
+        from: String,
+        fromSourceId: String? = nil,
+        to: String,
+        toSourceId: String? = nil,
+        at: Double,
+        reasonCode: String
+    ) {
+        self.from = from
+        self.fromSourceId = fromSourceId
+        self.to = to
+        self.toSourceId = toSourceId
+        self.at = at
+        self.reasonCode = reasonCode
+    }
+}
+
+/// `metadata.modelPlanStale`: the hub's model catalog changed under a
+/// running session in a way its process could not be given —
+/// `gateway-changed` (its gateway moved or went, or the catalog was
+/// switched off) or `push-failed` (the new plan was refused).
+public struct SessionModelPlanStale: Codable, Equatable, Sendable {
+    public var reasonCode: String
+    /// Epoch milliseconds.
+    public var at: Double
+
+    public init(reasonCode: String, at: Double) {
+        self.reasonCode = reasonCode
+        self.at = at
     }
 }
