@@ -2,6 +2,7 @@ import {
     CLAUDE_LAUNCH_BLANK_ENV_KEYS,
     DSH_DEFAULT_PROTOCOL,
     DSH_OWN_ROUTE,
+    MODEL_LAUNCH_LIMITS,
     catalogKeyEnvName,
     catalogRouteName,
     claudeCatalogValue,
@@ -22,7 +23,7 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import type { ClaudeModelSummary, DshModelSummary } from '@hapi/protocol/apiTypes'
 import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
-import { keyHoldersOf } from '../config/modelCatalog'
+import { keyHoldersOf, pickPlanModels } from '../config/modelCatalog'
 
 /**
  * Pure decisions about the model catalog: which gateways a machine can use,
@@ -66,24 +67,15 @@ export interface GatewayAccess {
 const CLAUDE_ALIASES: ReadonlySet<string> = new Set(['default', 'auto', 'opus', 'sonnet', 'haiku', 'fable', 'opusplan'])
 
 /**
- * What one launch plan may carry — the contract's `MODEL_LAUNCH_LIMITS`. The
- * catalog itself holds more than any of these, and a plan past one is refused
- * whole by the runner (then no session of the machine starts), so a plan keeps
- * within them: what the session is on first, then what the owner ticked.
+ * The candidates a plan keeps within what one plan may carry (the contract's
+ * `MODEL_LAUNCH_LIMITS`): the catalog holds more than any of those, and a plan
+ * past one is refused whole by the runner. Under the limit the list is the
+ * catalog's, as it is — nothing is moved, exactly what the hub handed out
+ * before the limits existed; only a list past its limit is picked through
+ * `pickPlanModels` (the session's own, then the owner's ticked, then the rest).
  */
-const PLAN_LIMITS = { relaySources: 64, routes: 32, routeModels: 2000, ownModels: 2000, fixedModels: 500 } as const
-
-/**
- * The candidates a plan keeps when it cannot keep all of them: the current
- * ones, then the ticked ones, then the rest, as many as `limit`. Under the
- * limit the order is the catalog's and nothing is moved.
- */
-function pickPlanModels<T>(candidates: readonly T[], isCurrent: (candidate: T) => boolean, isTicked: (candidate: T) => boolean, limit: number): T[] {
-    if (candidates.length <= limit) return [...candidates]
-    const current = candidates.filter(isCurrent)
-    const ticked = candidates.filter((candidate) => !isCurrent(candidate) && isTicked(candidate))
-    const rest = candidates.filter((candidate) => !isCurrent(candidate) && !isTicked(candidate))
-    return [...current, ...ticked, ...rest].slice(0, limit)
+function withinPlanLimit<T>(candidates: readonly T[], isCurrent: (candidate: T) => boolean, isTicked: (candidate: T) => boolean, limit: number): T[] {
+    return candidates.length <= limit ? [...candidates] : pickPlanModels(candidates, isCurrent, isTicked, limit)
 }
 
 /** Whether a model row is one the owner ticked and the gateway then stopped listing (`missing`, when the catalog says so). */
@@ -433,7 +425,7 @@ function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machine
     const dsh = source.dsh
     const rows = modelsOf(catalog, source.id, 'dsh')
     // Within what a plan may carry: the session's model, then the ticked ones, then the rest.
-    const kept = new Set(pickPlanModels(rows, (row) => row.model === current, (row) => row.shownInPicker, PLAN_LIMITS.routeModels).map((row) => row.model))
+    const kept = new Set(withinPlanLimit(rows, (row) => row.model === current, (row) => row.shownInPicker, MODEL_LAUNCH_LIMITS.routeModels).map((row) => row.model))
     const rawModels: Record<string, unknown> = {}
     for (const row of rows) {
         if (row.dshModel && kept.has(row.model)) rawModels[row.model] = row.dshModel
@@ -505,11 +497,11 @@ function fixedRoute(catalog: ModelCatalog, machineId: string, current?: { source
             models.push({ sourceId: source.id, model: fixedRouteModel(catalog, row) })
         }
     }
-    const kept = pickPlanModels(
+    const kept = withinPlanLimit(
         models,
         (entry) => current?.modelId === entry.model.id && (current.sourceId === null || current.sourceId === entry.sourceId),
         (entry) => Boolean(catalogRowOf(catalog, entry)?.shownInPicker),
-        PLAN_LIMITS.fixedModels,
+        MODEL_LAUNCH_LIMITS.fixedModels,
     )
     return kept.length > 0 ? { models: kept, original: machine.ownLlmConfig } : undefined
 }
@@ -547,7 +539,7 @@ function dshOwnRoute(catalog: ModelCatalog, machineId: string, current?: string)
     const rows = modelsOf(catalog, ownId, 'dsh')
     return {
         config: machine.ownLlmConfig,
-        models: pickPlanModels(rows, (model) => model.model === current, (model) => model.shownInPicker, PLAN_LIMITS.ownModels)
+        models: withinPlanLimit(rows, (model) => model.model === current, (model) => model.shownInPicker, MODEL_LAUNCH_LIMITS.routeModels)
             .map((model) => own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) }),
     }
 }
@@ -624,19 +616,19 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             routes.push(catalogRoute(catalog, source, machineId, currentModelId))
         }
         // Only as many routes as a plan may mount: the session's first, then those with a ticked model.
-        routes = pickPlanModels(
+        routes = withinPlanLimit(
             routes,
             (route) => route.route === parsed?.route,
             (route) => modelsOf(catalog, route.sourceId, 'dsh').some((row) => row.shownInPicker && route.models.some((model) => model.id === row.model)),
-            PLAN_LIMITS.routes,
+            MODEL_LAUNCH_LIMITS.routes,
         )
     }
     let fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId,
         parsed?.route === DSH_OWN_ROUTE ? { sourceId: input.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
     let elsewhere = [...new Set([...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...(fixed?.models.map((entry) => entry.sourceId) ?? [])])]
     // The token is for as many gateways as a plan may name: past that, the fixed route keeps the models of the gateways that fit.
-    if (elsewhere.length > PLAN_LIMITS.relaySources && fixed) {
-        const fits = new Set(elsewhere.slice(0, PLAN_LIMITS.relaySources))
+    if (elsewhere.length > MODEL_LAUNCH_LIMITS.relaySources && fixed) {
+        const fits = new Set(elsewhere.slice(0, MODEL_LAUNCH_LIMITS.relaySources))
         fixed = { ...fixed, models: fixed.models.filter((entry) => fits.has(entry.sourceId)) }
         elsewhere = [...new Set([...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...fixed.models.map((entry) => entry.sourceId)])]
     }
