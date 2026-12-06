@@ -1713,6 +1713,100 @@ struct ChatInteractorTests {
         #expect(await eventually { sentence.events.contains { $0 == .notice("Machine is offline") } })
     }
 
+    // MARK: Model notices
+
+    @Test func aSessionOnAnotherModelShowsTheNoticeNamesItsGatewaysAndHidesItOnceClosed() async throws {
+        var detail = chatDetail(flavor: "claude", model: "sonnet")
+        detail.metadata?.machineId = "mach-1"
+        detail.metadata?.modelFallback = SessionModelFallback(
+            from: "opus", fromSourceId: "src_bbbbbbbb", to: "sonnet", toSourceId: "src_aaaaaaaa",
+            at: 7, reasonCode: "machine-offline"
+        )
+        let harness = try await ChatInteractionHarness(detail: detail)
+        let dismissals = InMemoryModelNoticeDismissals()
+        harness.interactor.modelNoticeDismissals = dismissals
+        await harness.performer.serve(
+            "GET", "/api/machines/mach-1/claude-models",
+            json: #"{"success":true,"catalogRevision":3,"availableModels":[{"value":"default"},{"value":"src_aaaaaaaa:sonnet","sourceId":"src_aaaaaaaa","sourceName":"Home gateway","available":true},{"value":"src_bbbbbbbb:opus","sourceId":"src_bbbbbbbb","sourceName":"Work gateway","available":true}]}"#
+        )
+
+        // Before the rows are read the models are named without their
+        // gateways; the ids to look up are the record's, and no notice is closed.
+        #expect(harness.interactor.modelNotices.map(\.kind) == [.fallback])
+        #expect(harness.interactor.modelNotices.first?.rendered().body
+            == "This is running on sonnet; planned was opus (That machine is offline).")
+        #expect(harness.interactor.unnamedModelGatewayIds == ["src_aaaaaaaa", "src_bbbbbbbb"])
+
+        await harness.interactor.loadModelGatewayNames()
+
+        #expect(harness.interactor.modelGatewayNames == ["src_aaaaaaaa": "Home gateway", "src_bbbbbbbb": "Work gateway"])
+        #expect(harness.interactor.unnamedModelGatewayIds.isEmpty)
+        let notice = try #require(harness.interactor.modelNotices.first)
+        #expect(notice.rendered().body
+            == "This is running on sonnet on Home gateway; planned was opus on Work gateway (That machine is offline).")
+        // Read once: the names stand, the rows are not asked for again.
+        await harness.interactor.loadModelGatewayNames()
+        #expect(await harness.performer.count("GET", pathSuffix: "/claude-models") == 1)
+
+        // Closed for the record it carries: gone from this screen, and from
+        // the next one that opens on the same record.
+        harness.interactor.dismissModelNotice(notice)
+        #expect(harness.interactor.modelNotices.isEmpty)
+        let reopened = try await ChatInteractionHarness(detail: detail)
+        reopened.interactor.modelNoticeDismissals = dismissals
+        #expect(reopened.interactor.modelNotices.isEmpty)
+
+        // The hub writes another record (the session fell back again): said again.
+        harness.store.updateDetailLocal(harness.sessionID) { session in
+            session.metadata?.modelFallback?.at = 8
+        }
+        #expect(harness.interactor.modelNotices.count == 1)
+        #expect(harness.interactor.modelNotices.first?.rendered().body
+            == "This is running on sonnet on Home gateway; planned was opus on Work gateway (That machine is offline).")
+
+        // The hub clears it: nothing left to say, nothing left to look up.
+        harness.store.updateDetailLocal(harness.sessionID) { session in
+            session.metadata?.modelFallback = nil
+            session.metadata?.modelPlanStale = nil
+        }
+        #expect(harness.interactor.modelNotices.isEmpty)
+        #expect(harness.interactor.unnamedModelGatewayIds.isEmpty)
+    }
+
+    @Test func aStalePlanIsNoticedWithoutReadingRowsAndAFailedReadIsQuiet() async throws {
+        let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "claude", model: "sonnet"))
+        harness.interactor.modelNoticeDismissals = InMemoryModelNoticeDismissals()
+        harness.store.updateDetailLocal(harness.sessionID) { session in
+            session.metadata?.modelPlanStale = SessionModelPlanStale(reasonCode: "push-failed", at: 3)
+        }
+        #expect(harness.interactor.modelNotices.map(\.kind) == [.planStale])
+        #expect(harness.interactor.modelNotices.first?.rendered().body.hasSuffix(
+            "(its process refused the new setup). Reopen it once and it runs on the list as it is now."
+        ) == true)
+        // A stale plan names no gateway: no rows to read.
+        await harness.interactor.loadModelGatewayNames()
+        #expect(await harness.performer.count("GET", pathSuffix: "/claude-models") == 0)
+
+        // A dsh session's fallback whose rows cannot be read: the notice
+        // still says the models, without their gateways, and nothing is raised.
+        var detail = chatDetail(flavor: "dsh", model: "m")
+        detail.metadata?.modelFallback = SessionModelFallback(
+            from: "old", fromSourceId: "src_bbbbbbbb", to: "new", toSourceId: "src_aaaaaaaa",
+            at: 1, reasonCode: "machine-offline"
+        )
+        let dsh = try await ChatInteractionHarness(detail: detail)
+        dsh.interactor.modelNoticeDismissals = InMemoryModelNoticeDismissals()
+        await dsh.performer.serve("GET", "/api/sessions/sess-1/dsh-models", status: 500, json: #"{"error":"boom"}"#)
+        await dsh.interactor.loadModelGatewayNames()
+        #expect(await dsh.performer.count("GET", pathSuffix: "/dsh-models") == 1)
+        #expect(dsh.interactor.modelNotices.first?.rendered().body
+            == "This is running on new; planned was old (That machine is offline).")
+        #expect(!dsh.events.contains { if case .notice = $0 { return true }; return false })
+        // Not asked for again on the same screen.
+        await dsh.interactor.loadModelGatewayNames()
+        #expect(await dsh.performer.count("GET", pathSuffix: "/dsh-models") == 1)
+    }
+
     // MARK: Session lifecycle
 
     @Test func renameTrimsAndPatchesTheNameAndAFailureEmitsANotice() async throws {

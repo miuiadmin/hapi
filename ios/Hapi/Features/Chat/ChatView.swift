@@ -93,7 +93,15 @@ struct ChatView: View {
             reconnectNotice
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            warningBanner
+            VStack(spacing: 0) {
+                warningBanner
+                modelNoticeBanners
+            }
+        }
+        // A fallback record names its gateways by id; the rows of the
+        // machine's Claude models / the session's dsh models say their names.
+        .task(id: model.interactor.unnamedModelGatewayIds) {
+            await model.interactor.loadModelGatewayNames()
         }
         // Toast overlays the thread; applying it before the bottom inset
         // anchors it just above the composer instead of on top of it.
@@ -443,6 +451,18 @@ struct ChatView: View {
         }
     }
 
+    /// What the hub recorded about the model the session runs on, under the
+    /// conversation's header (web `ModelFallbackNotice`): each record its
+    /// own amber card, closed for the record it was closed on.
+    @ViewBuilder
+    private var modelNoticeBanners: some View {
+        ForEach(model.modelNotices) { notice in
+            ModelNoticeBanner(notice: notice) {
+                model.dismissModelNotice(notice)
+            }
+        }
+    }
+
     @ViewBuilder
     private var reconnectNotice: some View {
         if model.isReconnecting {
@@ -649,3 +669,4 @@ private struct ConversationHistorySheet: View {
         }
     }
 }
+

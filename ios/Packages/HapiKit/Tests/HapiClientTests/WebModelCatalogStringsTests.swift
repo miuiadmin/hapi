@@ -37,6 +37,15 @@ struct WebModelCatalogStringsTests {
         (ModelCatalogText.catalogUnavailable, "modelCatalog.reason.catalogUnavailable"),
         (ModelCatalogText.startedBeforeCatalog, "modelCatalog.reason.startedBeforeCatalog"),
         (ModelCatalogText.startedLocally, "modelCatalog.reason.startedLocally"),
+        // … and the two notices the chat screen makes of the hub's records.
+        (ModelNoticeText.fallbackTitle, "modelCatalog.fallback.title"),
+        (ModelNoticeText.fallbackBody, "modelCatalog.fallback.body"),
+        (ModelNoticeText.modelOnGateway, "modelCatalog.fallback.modelOnGateway"),
+        (ModelNoticeText.machineDefault, "modelCatalog.fallback.machineDefault"),
+        (ModelNoticeText.planStaleTitle, "modelCatalog.planStale.title"),
+        (ModelNoticeText.planStaleBody, "modelCatalog.planStale.body"),
+        (ModelNoticeText.planStaleGatewayChanged, "modelCatalog.planStale.reason.gateway-changed"),
+        (ModelNoticeText.planStalePushFailed, "modelCatalog.planStale.reason.push-failed"),
     ]
 
     /// A sentence the web may not have written in every language yet:
@@ -47,7 +56,9 @@ struct WebModelCatalogStringsTests {
 
     /// The web keys whose sentence must be known here by name: a sentence
     /// the web adds is noticed even before it is mapped.
-    private static let webKeyPrefixes = ["modelCatalog.reason."]
+    private static let webKeyPrefixes = [
+        "modelCatalog.reason.", "modelCatalog.fallback.", "modelCatalog.planStale.",
+    ]
 
     // MARK: - Where the files are
 

@@ -1,4 +1,5 @@
 import Foundation
+import HapiProtocol
 
 /// Display-point localization for user-facing strings emitted by HapiKit
 /// (the package layer stays language-free, A-M5): a known package-produced
@@ -78,7 +79,42 @@ enum LocalizedNoticeMapper {
         "The gateway did not list this model last time",
         "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own.",
         "no longer listed",
+        // ModelNoticeText: the session's model notices (titles, the reason
+        // of a stale plan, the machine's own default model). The bodies
+        // and "model on gateway" are formats, said through
+        // `ModelNoticeLocalization`.
+        ModelNoticeText.fallbackTitle,
+        ModelNoticeText.machineDefault,
+        ModelNoticeText.planStaleTitle,
+        ModelNoticeText.planStaleGatewayChanged,
+        ModelNoticeText.planStalePushFailed,
         "This session was started before the model list existed. Reopen it once to switch to a model of another gateway.",
         "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.",
     ]
+}
+
+/// The model notices in the user's language. The package hands over the
+/// catalog's English — a title, a body as a `%@` format, and parts that are
+/// names, sentences of the catalog, or sentences with places of their own.
+enum ModelNoticeLocalization {
+    static func title(_ notice: SessionModelNotice) -> String {
+        LocalizedNoticeMapper.map(notice.title)
+    }
+
+    static func body(_ notice: SessionModelNotice) -> String {
+        String(format: String(localized: String.LocalizationValue(notice.bodyFormat)),
+               arguments: notice.bodyParts.map { text($0) })
+    }
+
+    static func text(_ part: SessionModelNotice.Part) -> String {
+        switch part {
+        case .verbatim(let value):
+            return value
+        case .key(let key):
+            return LocalizedNoticeMapper.map(key)
+        case .format(let format, let parts):
+            return String(format: String(localized: String.LocalizationValue(format)),
+                          arguments: parts.map { text($0) })
+        }
+    }
 }

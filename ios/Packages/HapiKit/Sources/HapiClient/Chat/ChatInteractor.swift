@@ -1445,6 +1445,85 @@ public final class ChatInteractor {
         (error as? LocalizedError)?.errorDescription ?? fallback
     }
 
+    // MARK: - Model notices (a fallback to another model, a stale plan)
+
+    /// The model notices the user closed, per session; injected by
+    /// `HubSession` after construction — a settable property rather than
+    /// an init parameter keeps this addition purely additive. Tests use
+    /// `InMemoryModelNoticeDismissals`.
+    @ObservationIgnored public var modelNoticeDismissals: (any ModelNoticeDismissals)? {
+        didSet {
+            dismissedModelNoticeIds = modelNoticeDismissals?.dismissedNoticeIds(sessionId: sessionId) ?? []
+        }
+    }
+
+    /// This session's closed notice identities — the store's, mirrored so
+    /// the screen tracks them.
+    public private(set) var dismissedModelNoticeIds: Set<String> = []
+
+    /// Gateway names for the notices, read off the rows of the machine's
+    /// Claude models or of the session's dsh models (each row carries its
+    /// gateway's name), the way the web names them.
+    public private(set) var modelGatewayNames: [String: String] = [:]
+    @ObservationIgnored private var modelGatewayNamesRead = false
+
+    /// What the hub recorded about the model the session runs on — a
+    /// fallback to another model, a stale plan — less the ones closed on
+    /// the record they carry. None once the hub clears the records.
+    public var modelNotices: [SessionModelNotice] {
+        SessionModelNotices.notices(
+            metadata: sessionStore.detail(for: sessionId)?.metadata,
+            gatewayName: { modelGatewayNames[$0] }
+        ).filter { !dismissedModelNoticeIds.contains($0.identity) }
+    }
+
+    /// The catalog source ids the fallback record names and no row read so
+    /// far says a name for; the screen reads the rows when this changes.
+    public var unnamedModelGatewayIds: [String] {
+        guard let fallback = sessionStore.detail(for: sessionId)?.metadata?.modelFallback else { return [] }
+        return [fallback.toSourceId, fallback.fromSourceId]
+            .compactMap { $0 }
+            .filter { modelGatewayNames[$0] == nil }
+            .sorted()
+    }
+
+    /// Closes a notice for the record it carries; a later record is said again.
+    public func dismissModelNotice(_ notice: SessionModelNotice) {
+        dismissedModelNoticeIds.insert(notice.identity)
+        modelNoticeDismissals?.dismissNotice(id: notice.identity, sessionId: sessionId)
+    }
+
+    /// Reads the rows that say the gateways' names — once per screen, and
+    /// quietly: a failed read leaves a gateway unnamed, and the notice
+    /// says the model without it.
+    public func loadModelGatewayNames() async {
+        guard !unnamedModelGatewayIds.isEmpty, !modelGatewayNamesRead else { return }
+        modelGatewayNamesRead = true
+        let api = api
+        let sessionId = sessionId
+        let rows: [(id: String?, name: String?)]
+        do {
+            switch currentFlavor() {
+            case "claude":
+                guard let machineId = sessionMachineId() else { return }
+                rows = try await api.machineClaudeModels(machineId: machineId).availableModels?
+                    .map { ($0.sourceId, $0.sourceName) } ?? []
+            case "dsh":
+                rows = try await api.sessionAgentModels(sessionId: sessionId, flavor: .dsh).availableModels?
+                    .map { ($0.sourceId, $0.sourceName) } ?? []
+            default:
+                return
+            }
+        } catch {
+            return
+        }
+        for (id, name) in rows {
+            if let id, let name, modelGatewayNames[id] == nil {
+                modelGatewayNames[id] = name
+            }
+        }
+    }
+
     // MARK: - Scratchlist (A-M4b)
 
     /// Per-session scratchlist store; nil ⇒ the scratchlist UI is hidden
