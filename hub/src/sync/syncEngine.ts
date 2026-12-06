@@ -26,7 +26,7 @@ import { readAutoTitlePerTurnEnabled } from '../config/autoTitlePerTurn'
 import { readAgentModelConfig, writeAgentModelConfig } from '../config/agentModelConfig'
 import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
 import { ModelCatalogService, ModelUnavailableError } from './modelCatalogService'
-import { stripClaude1mSuffix, type ModelCatalog, type ModelCatalogSource, type ModelCatalogStatusResponse, type ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { parseDshModelValue, sourceIdOfCatalogRoute, stripClaude1mSuffix, type ModelCatalog, type ModelCatalogSource, type ModelCatalogStatusResponse, type ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { canonicalGatewayId, keyHoldersOf } from '../config/modelCatalog'
 import { namesACatalogModel, namesTheSameModel } from './modelCatalogPlans'
 import type { ModelRelayService } from '../relay/modelRelay'
@@ -661,7 +661,7 @@ export class SyncEngine {
             const onAnotherModel = session.metadata?.modelFallback !== undefined
             if (outcome === 'pushed') {
                 this.sessionCache.setModelPlanStale(session.id, null)
-            } else if (outcome !== 'no-process' && outcome !== 'not-its-model' && !(onAnotherModel && outcome === 'no-plan')) {
+            } else if (outcome !== 'no-process' && outcome !== 'not-its-model' && outcome !== 'own-gateway' && !(onAnotherModel && outcome === 'no-plan')) {
                 const reasonCode = outcome === 'refused' ? 'push-failed' : 'gateway-changed'
                 // Said once, when the note is new: not silence, and not a line per change either.
                 if (session.metadata?.modelPlanStale === undefined) {
@@ -6510,15 +6510,17 @@ export class SyncEngine {
      * model to the machine's own gateway.
      *
      * The record cannot tell a session still on the other machine's model
-     * from one that was on it and was switched back to a model of the same
-     * name on the machine's own gateway: that plan needs no token, so the old
-     * one stayed. When the own gateway lists a model of that name, nothing is
-     * put down (`withheld`: the row is left as it is, and the plan of now is
-     * the own gateway's — nothing through the entry, no call refused). One
-     * gateway, when the catalog knows exactly one of them for the agent;
+     * from one that was on it and was switched back. For Claude, when the
+     * machine's own gateway lists a model of that name, nothing is put down
+     * (`withheld`: the row is left as it is, and the plan of now is the own
+     * gateway's — nothing through the entry, no call refused). A dsh row
+     * names its route already: the gateway is put down only when that route
+     * is the catalog's route of the gateway the record names — not when the
+     * row is on one of the machine's own routes, or on another gateway's.
+     * One gateway, when the catalog knows exactly one of them for the agent;
      * otherwise nothing.
      */
-    private gatewayFromRelay(session: Session, status: ModelCatalogStatusResponse | null): { gateway: string } | { withheld: string } | null {
+    private gatewayFromRelay(session: Session, status: ModelCatalogStatusResponse | null): { gateway: string } | { withheld: string; quiet: boolean } | null {
         const relay = this.modelRelay
         const agent = session.metadata?.flavor
         const sessionId = session.id
@@ -6533,11 +6535,19 @@ export class SyncEngine {
             .filter((id) => sources.some((source) => source.id === id && source[agent]))
         if (known.length !== 1) return null
         const gateway = known[0]!
+        if (agent === 'dsh') {
+            // The row's value names a route. Only the catalog's route of the gateway the record names says the session is on that gateway.
+            const parsed = typeof session.model === 'string' ? parseDshModelValue(session.model) : null
+            const routeGateway = parsed ? sourceIdOfCatalogRoute(parsed.route) : null
+            const namesIt = routeGateway !== null && canonicalGatewayId(catalog, routeGateway) === gateway
+            // Quiet: a dsh row on the machine's own route with a token for a mounted route is the ordinary state, not something to say.
+            return namesIt ? { gateway } : { withheld: gateway, quiet: true }
+        }
         const model = typeof session.model === 'string' && session.model.trim() ? stripClaude1mSuffix(session.model) : undefined
-        const ownId = status.machines.find((machine) => machine.machineId === session.metadata?.machineId)?.holds?.[agent]
+        const ownId = status.machines.find((machine) => machine.machineId === session.metadata?.machineId)?.holds?.claude
         const ownListsIt = ownId !== undefined && ownId !== null && model !== undefined
-            && status.catalog.models.some((row) => row.sourceId === ownId && row.agents.includes(agent) && (row.model === model || row.claudeModel === model))
-        return ownListsIt ? { withheld: gateway } : { gateway }
+            && status.catalog.models.some((row) => row.sourceId === ownId && row.agents.includes('claude') && (row.model === model || row.claudeModel === model))
+        return ownListsIt ? { withheld: gateway, quiet: false } : { gateway }
     }
 
     /**
@@ -6555,12 +6565,14 @@ export class SyncEngine {
         let filled = 0
         for (const sessionId of relay.sessionsWithTokens()) {
             const session = this.sessionCache.getSession(sessionId)
-            // A dsh token is for every route the session may switch to: not one gateway.
-            if (!session || session.metadata?.modelSourceId || session.metadata?.flavor !== 'claude') continue
+            if (!session || session.metadata?.modelSourceId) continue
+            const flavor = session.metadata?.flavor
+            if (flavor !== 'claude' && flavor !== 'dsh') continue
+            // A dsh token is for every route the session may switch to: one gateway only when the catalog has exactly one other.
             const found = this.gatewayFromRelay(session, status)
             if (!found) continue
             if ('withheld' in found) {
-                this.noteGatewayWithheld(sessionId, found.withheld)
+                if (!found.quiet) this.noteGatewayWithheld(sessionId, found.withheld)
                 continue
             }
             this.sessionCache.setModelSourceId(sessionId, found.gateway)
@@ -6579,7 +6591,7 @@ export class SyncEngine {
         const found = this.gatewayFromRelay(session, await this.modelCatalog.status().catch(() => null))
         if (!found) return
         if ('withheld' in found) {
-            this.noteGatewayWithheld(sessionId, found.withheld)
+            if (!found.quiet) this.noteGatewayWithheld(sessionId, found.withheld)
             return
         }
         this.sessionCache.setModelSourceId(sessionId, found.gateway)
@@ -6604,6 +6616,8 @@ export class SyncEngine {
      * no gateway, or — with `forToken` — none through the hub's entry);
      * `not-its-model` (the session runs on a replacement for its own model,
      * and the plan is for that replacement: left alone, nothing said);
+     * `own-gateway` (asked for a token, and the session's model is on the
+     * machine's own gateway: nothing to renew, nothing said);
      * `moved` (the plan would start the session on another model, keep it on
      * a gateway out of reach, or put it on another gateway than the one it is
      * on: a running session is not moved by this); `refused` (the process did
@@ -6616,7 +6630,7 @@ export class SyncEngine {
      * next prompt would find it and renew nothing (every call refused). Only
      * a plan the process took counts as renewed.
      */
-    private async pushCurrentPlan(sessionId: string, forToken: boolean): Promise<'pushed' | 'no-process' | 'no-plan' | 'not-its-model' | 'moved' | 'refused'> {
+    private async pushCurrentPlan(sessionId: string, forToken: boolean): Promise<'pushed' | 'no-process' | 'no-plan' | 'not-its-model' | 'own-gateway' | 'moved' | 'refused'> {
         let session = this.sessionCache.getSession(sessionId)
         const machineId = session?.metadata?.machineId
         const agent = session?.metadata?.flavor ?? 'claude'
@@ -6633,7 +6647,7 @@ export class SyncEngine {
                 this.sessionCache.setModelSourceId(sessionId, found.gateway)
                 this.noteGatewayFromRelay(sessionId, found.gateway)
                 session = this.sessionCache.getSession(sessionId) ?? session
-            } else if (found && forToken && session.metadata?.modelPlanStale === undefined) {
+            } else if (found && forToken && !found.quiet && session.metadata?.modelPlanStale === undefined) {
                 // Said once, with the note the renewal writes when no plan through the entry comes of it.
                 this.noteGatewayWithheld(sessionId, found.withheld)
             }
@@ -6648,7 +6662,7 @@ export class SyncEngine {
             session = this.sessionCache.getSession(sessionId) ?? session
         }
         const plan = await this.modelCatalog.planFor({ machineId, agent, model: session.model ?? null, sessionId, purpose: 'spawn' })
-        const notPushed = (outcome: 'no-plan' | 'not-its-model' | 'moved' | 'refused'): 'no-plan' | 'not-its-model' | 'moved' | 'refused' => {
+        const notPushed = (outcome: 'no-plan' | 'not-its-model' | 'own-gateway' | 'moved' | 'refused'): 'no-plan' | 'not-its-model' | 'own-gateway' | 'moved' | 'refused' => {
             const token = plan?.launch?.relay?.token
             if (!hadToken && token !== undefined && this.tokensDelivered.get(sessionId) !== token) this.modelRelay?.revokeSession(sessionId)
             return outcome
@@ -6656,6 +6670,9 @@ export class SyncEngine {
         if (!plan?.launch) return notPushed('no-plan')
         if (plan.fallback || plan.unavailable || plan.targetUnavailable) return notPushed('moved')
         if (forToken && !plan.launch.relay) return notPushed('no-plan')
+        // A dsh session on one of its machine's own routes runs on that route, not through the entry: its token (for the
+        // routes mounted alongside) is not worth renewing — nothing is pushed, and nothing is said.
+        if (forToken && plan.ownGateway) return notPushed('own-gateway')
         const note = session.metadata?.modelFallback
         const plannedModel = plan.model ?? plan.launch.claude?.env.ANTHROPIC_MODEL ?? undefined
         // The session runs on a replacement for its own model (a model of the machine's own gateway), and this plan is
