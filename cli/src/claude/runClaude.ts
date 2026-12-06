@@ -19,7 +19,7 @@ import {
     extractClaudeProxyUpstream,
 } from '@/agentModelConfig/sessionProxy';
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog';
-import { resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution';
+import { hubEntriesFromEnv, resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution';
 import { forwardClaudeAutoCompactionStart } from './utils/autoCompactionHook';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
 import type { Session } from './session';
@@ -73,6 +73,9 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     // this machine (Claude Code's own key) is read into this process's memory here.
     const initialLaunch = await readSessionLaunch({ startedBy });
     const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
+    // The hub's entries the runner named for this session (hub addresses, no secret): a call the entry it was
+    // built for cannot take goes on to the next one.
+    const hubEntries = hubEntriesFromEnv();
     let sessionModelProxy: SessionModelProxy | null = null;
     // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
     onTurnAborted(() => { sessionModelProxy?.abortInFlight() });
@@ -82,7 +85,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             return rawEnv;
         }
         if (!sessionModelProxy) {
-            sessionModelProxy = await SessionModelProxy.start({ claude: upstream });
+            sessionModelProxy = await SessionModelProxy.start({ claude: upstream, ...(hubEntries ? { hubEntries } : {}) });
         } else {
             sessionModelProxy.setClaudeUpstream(upstream);
         }

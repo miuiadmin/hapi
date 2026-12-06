@@ -17,6 +17,7 @@ import {
 import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig/sessionProxy'
 import { onTurnAborted } from '@/agentModelConfig/turnAbort'
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { hubEntriesFromEnv } from '@/agentModelConfig/launchResolution'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
 import type { AgentState, SessionPermissionMode } from '@/api/types'
@@ -57,6 +58,9 @@ export async function runDsh(opts: {
     // its environment, which the OS keeps readable for as long as the process lives — and ended it; started any
     // other way, nothing is read.
     const initialLaunch = await readSessionLaunch({ startedBy })
+    // The hub's entries the runner named for this session (hub addresses, no secret): a call the entry it was
+    // built for cannot take goes on to the next one.
+    const hubEntries = hubEntriesFromEnv()
     let sessionModelProxy: SessionModelProxy | null = null
     // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
     onTurnAborted(() => { sessionModelProxy?.abortInFlight() })
@@ -79,7 +83,10 @@ export async function runDsh(opts: {
         }
         if (dshLaunch.routes.length > 0 || dshLaunch.fixed) {
             if (!sessionModelProxy) {
-                sessionModelProxy = await SessionModelProxy.start(dshLaunch.routes.length > 0 ? { dshRoutes: dshLaunch.routes } : {})
+                sessionModelProxy = await SessionModelProxy.start({
+                    ...(dshLaunch.routes.length > 0 ? { dshRoutes: dshLaunch.routes } : {}),
+                    ...(hubEntries ? { hubEntries } : {}),
+                })
             } else {
                 sessionModelProxy.setDshRoutes(dshLaunch.routes)
             }

@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process'
+import { buildHubEntryRotation } from '@/api/apiMachine'
 import { logger } from '@/ui/logger'
 
 /**
@@ -48,4 +49,26 @@ export function handLaunchPlanToWrapper(
 /** An error's code, or its name: never its message, which may quote what was being written. */
 function describe(error: NodeJS.ErrnoException): string {
     return typeof error.code === 'string' ? error.code : (error.name || 'Error')
+}
+
+/**
+ * The hub's entries a session may use, in the order its proxy tries them: the
+ * entry the session's plan is built on — the one the runner is on just now,
+ * which may be a fallback it rotated to — first, then every other entry of
+ * the runner's ring (its primary address, then `HAPI_API_FALLBACK_URLS`).
+ *
+ * `undefined` when the runner has the one entry: such a session's environment
+ * is what it always was, and its proxy behaves as it always did. The table is
+ * no secret (hub addresses) and may stay in the environment.
+ */
+export function hubEntriesForSession(options: { hubEntry?: string; primaryUrl: string; fallbackUrlsEnv: string | undefined }): string[] | undefined {
+    const normalize = (entry: string): string => entry.trim().replace(/\/+$/, '')
+    const ring = buildHubEntryRotation(options.primaryUrl, options.fallbackUrlsEnv).map(normalize).filter((entry) => entry.length > 0)
+    const current = options.hubEntry ? normalize(options.hubEntry) : ''
+    // The entry the session's plan is built on goes first, then the rest of the ring in the ring's order.
+    const table: string[] = []
+    for (const entry of [current, ...ring]) {
+        if (entry && !table.includes(entry)) table.push(entry)
+    }
+    return table.length > 1 ? table : undefined
 }

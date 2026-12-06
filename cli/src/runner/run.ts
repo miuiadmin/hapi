@@ -54,7 +54,8 @@ import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
 import { HAPI_HUB_ENTRY_ENV } from '@/agentModelConfig/sessionLaunch';
-import { handLaunchPlanToWrapper, launchPlanStdio } from '@/agentModelConfig/launchHandover';
+import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanStdio } from '@/agentModelConfig/launchHandover';
+import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution';
 
 /**
  * Strip secret material (`token` and model-catalog `launch` keys) from spawn
@@ -922,6 +923,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
 
+        // The hub's entries this session may use: the one its plan is built on first, then the
+        // runner's fallbacks, so that a call the entry cannot take goes on to the next one. Only
+        // named when there is more than one: with the primary alone nothing changes.
+        const hubEntries = options.launch
+          ? hubEntriesForSession({ hubEntry: options.hubEntry, primaryUrl: configuration.apiUrl, fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS })
+          : undefined;
         if (options.launch) {
           extraEnv = {
             ...extraEnv,
@@ -929,7 +936,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
             // The plan itself is not in here: it carries the session's token, and a process's initial
             // environment stays readable (ps -E) for as long as the process lives. It goes in over
             // the child's standard input instead (handLaunchPlanToWrapper below).
-            ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {})
+            ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {}),
+            // Hub addresses, no secret: the session's proxy tries them in this order.
+            ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {})
           };
         }
 

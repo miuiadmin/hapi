@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
 import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
+import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
 import { generateHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings'
 import { runClaude } from './runClaude'
@@ -173,6 +174,7 @@ describe('runClaude model catalog launch plan', () => {
     afterEach(async () => {
         Object.defineProperty(process, 'stdin', originalStdin!)
         delete process.env[HAPI_HUB_ENTRY_ENV]
+        delete process.env[HAPI_HUB_ENTRIES_ENV]
         if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
         else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
         if (previousHubEntry === undefined) delete process.env[HAPI_HUB_ENTRY_ENV]
@@ -428,6 +430,8 @@ describe('runClaude model catalog launch plan', () => {
             // The proxy talks to the gateway itself, with this machine's key where Claude Code reads it.
             expect(startCalls).toHaveLength(1)
             expect(startCalls[0].claude).toEqual({ baseUrl: 'https://gw-a.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sk-read-on-this-machine' })
+            // Without a table from the runner the proxy is given none.
+            expect(startCalls[0]).not.toHaveProperty('hubEntries')
             // Claude Code gets the loopback proxy and its one-off token; the blank is kept. The key is in no file.
             expect(hookEnvs).toHaveLength(2)
             for (const env of hookEnvs) {
@@ -440,6 +444,7 @@ describe('runClaude model catalog launch plan', () => {
 
         it('a gateway whose key is elsewhere: the proxy talks to the hub\'s entry with the session token, which reaches neither the files nor the environment', async () => {
             process.env[HAPI_HUB_ENTRY_ENV] = 'https://hub.example.com/'
+            process.env[HAPI_HUB_ENTRIES_ENV] = JSON.stringify(['https://hub.example.com', 'https://hub2.example.com'])
 
             const { startCalls, hookFiles, hookEnvs } = await startWithPlan({
                 catalogRevision: 1,
@@ -454,6 +459,8 @@ describe('runClaude model catalog launch plan', () => {
 
             expect(startCalls).toHaveLength(1)
             expect(startCalls[0].claude).toEqual({ baseUrl: 'https://hub.example.com/cli/model-call/claude/src_aaaaaaaa', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN })
+            // The proxy is given the hub's entries as the runner named them: the one this plan is built on first.
+            expect(startCalls[0].hubEntries).toEqual(['https://hub.example.com', 'https://hub2.example.com'])
             for (const env of hookEnvs) {
                 expect(env).toMatchObject({ ANTHROPIC_AUTH_TOKEN: expect.stringMatching(/^hapi-proxy-[a-f0-9]{48}$/), ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]' })
             }

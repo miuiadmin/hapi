@@ -3,9 +3,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
-import { handLaunchPlanToWrapper, launchPlanStdio } from '@/agentModelConfig/launchHandover'
+import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanStdio } from '@/agentModelConfig/launchHandover'
+import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution'
 import type { startRunnerControlServer } from './controlServer'
 
 // How the runner starts a session's wrapper, exercised through the real runner closure.
@@ -160,6 +161,10 @@ describe('the runner hands a session its launch plan on standard input', () => {
     afterAll(async () => {
         handlers.requestShutdown()
         await expect(runnerPromise).rejects.toBe(captured)
+        // The runner's own fallback — to exit for real a second after a shutdown was asked for —
+        // is let go into the mock before the mock goes, so that it never reaches the test worker.
+        vi.mocked(process.exit).mockImplementation(() => undefined as never)
+        await new Promise((resolve) => setTimeout(resolve, 1_500))
         vi.restoreAllMocks()
         vi.unstubAllEnvs()
         rmSync(home, { recursive: true, force: true })
@@ -196,17 +201,17 @@ describe('the runner hands a session its launch plan on standard input', () => {
         if (!settled) throw new Error(`Spawn ${sessionId} was not confirmed by webhook`)
     }
 
-    async function spawnWithPlan(): Promise<{ child: FakeChild; options: SpawnOptions; result: unknown }> {
-        const child = makeFakeChild(7100)
+    async function spawnWithPlan(spawn: { sessionId: string; hubEntry: string; pid: number } = { sessionId: 'sess-plan', hubEntry: HUB_ENTRY, pid: 7100 }): Promise<{ child: FakeChild; options: SpawnOptions; result: unknown }> {
+        const child = makeFakeChild(spawn.pid)
         mocks.spawnHappyCLI.mockImplementation(() => child)
         const spawnPromise = handlers.spawnSession({
             directory: home,
             agent: 'claude',
-            existingSessionId: 'sess-plan',
+            existingSessionId: spawn.sessionId,
             launch: PLAN,
-            hubEntry: HUB_ENTRY,
+            hubEntry: spawn.hubEntry,
         })
-        await confirmSpawn(spawnPromise, 'sess-plan', 7100)
+        await confirmSpawn(spawnPromise, spawn.sessionId, spawn.pid)
         const result = await spawnPromise
         const options = mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions
         return { child, options, result }
@@ -263,6 +268,45 @@ describe('the runner hands a session its launch plan on standard input', () => {
         expect(warning).not.toContain(TOKEN)
         // The plan is in no environment either way.
         expect(HAPI_MODEL_LAUNCH_ENV in (mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions).env).toBe(false)
+    })
+
+    describe('and the hub has fallback entries', () => {
+        const primary = configuration.apiUrl
+        const FALLBACKS = 'https://a.example.com, https://b.example.com/'
+
+        afterEach(() => {
+            vi.stubEnv('HAPI_API_FALLBACK_URLS', '')
+        })
+
+        it('the whole table goes along in HAPI_HUB_ENTRIES: the entry the session is on first, then the rest of the runner\'s ring', async () => {
+            vi.stubEnv('HAPI_API_FALLBACK_URLS', FALLBACKS)
+            const onPrimary = await spawnWithPlan({ sessionId: 'sess-on-primary', hubEntry: primary, pid: 7110 })
+            expect(JSON.parse(onPrimary.options.env[HAPI_HUB_ENTRIES_ENV]!)).toEqual([primary, 'https://a.example.com', 'https://b.example.com'])
+            // It holds addresses only: no plan, no token.
+            expect(onPrimary.options.env[HAPI_HUB_ENTRIES_ENV]).not.toContain(TOKEN)
+            expect(onPrimary.options.env[HAPI_HUB_ENTRIES_ENV]).not.toContain('"relay"')
+
+            // The runner rotated to a fallback: a session started then is built on that entry, which goes first.
+            const onFallback = await spawnWithPlan({ sessionId: 'sess-on-fallback', hubEntry: 'https://a.example.com', pid: 7111 })
+            expect(JSON.parse(onFallback.options.env[HAPI_HUB_ENTRIES_ENV]!)).toEqual(['https://a.example.com', primary, 'https://b.example.com'])
+        })
+
+        it('with the primary entry alone the variable is not set: nothing changes for such a session', async () => {
+            const { options } = await spawnWithPlan({ sessionId: 'sess-one-entry', hubEntry: primary, pid: 7112 })
+            expect(HAPI_HUB_ENTRIES_ENV in options.env).toBe(false)
+        })
+
+        it('the table is put together from the entry the session is on and the runner\'s ring', () => {
+            const ring = { primaryUrl: 'https://hub.example.com', fallbackUrlsEnv: FALLBACKS }
+            expect(hubEntriesForSession({ hubEntry: 'https://hub.example.com', ...ring })).toEqual(['https://hub.example.com', 'https://a.example.com', 'https://b.example.com'])
+            expect(hubEntriesForSession({ hubEntry: 'https://b.example.com', ...ring })).toEqual(['https://b.example.com', 'https://hub.example.com', 'https://a.example.com'])
+            // Without the entry the session is on, the ring as it is; an entry outside the ring still goes first.
+            expect(hubEntriesForSession(ring)).toEqual(['https://hub.example.com', 'https://a.example.com', 'https://b.example.com'])
+            expect(hubEntriesForSession({ hubEntry: 'https://elsewhere.example.com/', ...ring })).toEqual(['https://elsewhere.example.com', 'https://hub.example.com', 'https://a.example.com', 'https://b.example.com'])
+            // One entry, repeats, blanks: no table.
+            expect(hubEntriesForSession({ hubEntry: 'https://hub.example.com', primaryUrl: 'https://hub.example.com', fallbackUrlsEnv: undefined })).toBeUndefined()
+            expect(hubEntriesForSession({ hubEntry: 'https://hub.example.com', primaryUrl: 'https://hub.example.com', fallbackUrlsEnv: ' https://hub.example.com/ , , ' })).toBeUndefined()
+        })
     })
 })
 

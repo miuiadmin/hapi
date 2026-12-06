@@ -6,6 +6,7 @@ import { RPC_METHODS } from '@hapi/protocol'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
 import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
+import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution'
 
 const harness = vi.hoisted(() => {
     const session = {
@@ -118,6 +119,7 @@ describe('runDsh', () => {
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
         delete process.env.HAPI_DSH_KEY_FIXED
+        delete process.env[HAPI_HUB_ENTRIES_ENV]
         harness.bootstrapExistingSession.mockResolvedValue({
             api: {},
             session: harness.session,
@@ -362,6 +364,7 @@ describe('runDsh', () => {
                 relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
             })])
             process.env[HAPI_HUB_ENTRY_ENV] = 'https://hub.example.com/'
+            process.env[HAPI_HUB_ENTRIES_ENV] = JSON.stringify(['https://hub.example.com/', 'https://hub2.example.com'])
 
             let resolveLaunch!: () => void
             harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
@@ -380,6 +383,8 @@ describe('runDsh', () => {
 
             // The proxy holds what the plan became on this machine: the hub's entry for dsh, the session token as the key, marked framed.
             expect(startCalls).toHaveLength(1)
+            // …and the hub's entries as the runner named them, the one this plan is built on first.
+            expect(startCalls[0].hubEntries).toEqual(['https://hub.example.com', 'https://hub2.example.com'])
             expect(startCalls[0].dshRoutes).toEqual([{
                 route: 'hapi-bbbbbbbb',
                 displayName: 'Gateway B',
