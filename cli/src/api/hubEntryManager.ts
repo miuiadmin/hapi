@@ -628,7 +628,8 @@ export class HubEntryManager {
      * Execute an HTTP REST call against candidate hub entries starting from the
      * currently active entry. When a candidate fails with a network/gateway error,
      * automatically tries the next candidate and promotes the succeeding entry as
-     * active (notifying listeners and persisting state when enabled).
+     * active (notifying listeners and persisting state when enabled) — provided
+     * the active entry was not moved elsewhere while this call was in flight.
      */
     async executeRestWithFailover<T>(
         request: (baseUrl: string) => Promise<T>,
@@ -644,13 +645,21 @@ export class HubEntryManager {
             ? [this.getActiveBaseUrl()]
             : this.getCandidateUrls()
         const isRetryable = options.isRetryable ?? isNetworkFailoverError
+        const entryAtStart = this.getActiveBaseUrl()
 
         let lastError: unknown
         for (let i = 0; i < candidates.length; i += 1) {
             const candidate = candidates[i]
             try {
                 const result = await request(candidate)
-                if (candidate !== this.getActiveBaseUrl()) {
+                // Only an entry this call had to fail over to is promoted, and only while the entry the call
+                // started on is still the active one. The entry can be moved elsewhere while a call is in
+                // flight (the runner's record, connect failures, flaps, the primary probe); an answer that was
+                // asked for on the entry that move left does not overrule it. It used to: the call put the old
+                // entry back, the socket was built for it, its connect asked again on that entry, and with a
+                // call in flight on either entry the two took turns at moving the entry for as long as both
+                // kept answering.
+                if (candidate !== entryAtStart && this.getActiveBaseUrl() === entryAtStart) {
                     this.selectEntry(candidate, 'rest-failover')
                 }
                 return result
