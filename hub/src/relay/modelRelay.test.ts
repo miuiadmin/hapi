@@ -831,6 +831,26 @@ describe('a relay socket that only looks open', () => {
         expect(dsBox.closed).toBeNull()
     })
 
+    it('a text frame that is not JSON is dropped — not left to Bun to catch — the socket stays, it still counts as life, and the call on it goes on', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(() => h.relay.onMessage(asSocket(work), 'not json')).not.toThrow()
+        expect(() => h.relay.onMessage(asSocket(work), '')).not.toThrow()
+        // It was the runner saying something: life, as far as the hub's watch goes.
+        h.clock.now += 50_000
+        h.relay.onMessage(asSocket(work), 'garbage')
+        h.clock.now += 50_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // The call is the runner's to answer still.
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200 }))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect((await readAnswer(response.body!)).ended).toBe(true)
+        expect(rows(h).map((row) => [row.end, row.status])).toEqual([['ok', 200]])
+    })
+
     it('a ping the socket could not take is not held against it: the socket stays, the call on it goes on', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')

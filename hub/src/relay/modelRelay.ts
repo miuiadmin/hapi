@@ -524,7 +524,14 @@ export class ModelRelayService {
     onMessage(ws: RelaySocket, message: string | ArrayBuffer | Uint8Array): void {
         ws.data.heardFrom = this.now()
         if (typeof message === 'string') {
-            const frame = JSON.parse(message) as { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
+            // A frame that is not JSON is the runner's doing, not Bun's to catch: dropped, said, and the socket stays.
+            let frame: { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
+            try {
+                frame = JSON.parse(message)
+            } catch {
+                this.log(`dropped a text frame from machine ${ws.data.machineId} that is not JSON (${message.length} characters)`)
+                return
+            }
             const stream = frame.id === undefined ? undefined : this.streams.get(frame.id)
             if (!stream || stream.ws !== ws || stream.done) return
             if (frame.t === 'head') {
