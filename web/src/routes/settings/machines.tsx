@@ -138,9 +138,9 @@ export default function SettingsMachinesPage() {
     const isOwner = getNamespaceFromToken(token ?? '') === 'default'
     const modelConfig = useQuery({
         queryKey: queryKeys.agentModelConfig,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) throw new Error('API unavailable')
-            return await api.getAgentModelConfig()
+            return await api.getAgentModelConfig({ signal })
         },
         enabled: Boolean(api) && isOwner,
         retry: false,

@@ -4,6 +4,7 @@ import type { ChatBlock } from '@/chat/types'
 import type { GeneratedImageBlock, ToolCallBlock } from '@/chat/types'
 import type { ToolGroupBlock } from '@/chat/toolGroups'
 import { isObject, safeStringify } from '@hapi/protocol'
+import { ApiError, ApiTimeoutError, apiErrorMessage } from '@/api/client'
 import { isSubagentToolName } from '@/chat/subagentTool'
 import { ToolGroupCard } from '@/components/ToolCard/ToolGroupCard'
 import { getEventPresentation } from '@/chat/presentation'
@@ -16,6 +17,7 @@ import { CliOutputBlock } from '@/components/CliOutputBlock'
 import { UserBubbleContent, getUserBubbleClassName, shouldShowMessageStatus } from '@/components/AssistantChat/messages/user-bubble'
 import { ImagePreview } from '@/components/ImagePreview'
 import { FileIcon } from '@/components/FileIcon'
+import { generatedMediaPool } from '@/lib/generatedMediaPool'
 import { useTranslation } from '@/lib/use-translation'
 import { inlineMediaLabelKey, isInlineAudioMimeType, isInlineImageMimeType, isInlineVideoMimeType } from '@/lib/generatedInlineMedia'
 
@@ -53,6 +55,50 @@ function isGeneratedImageBlock(value: unknown): value is GeneratedImageBlock {
 }
 
 const MIN_INLINE_IMAGE_DIMENSION = 64
+const GENERATED_MEDIA_ROOT_MARGIN = '200px'
+
+type GeneratedMediaError =
+    | { kind: 'timeout' | 'gatewayTimeout' | 'offline' | 'network' | 'generic' }
+    | { kind: 'message'; message: string }
+
+function classifyGeneratedMediaError(error: unknown): GeneratedMediaError {
+    if (error instanceof ApiTimeoutError) {
+        return { kind: 'timeout' }
+    }
+    if (error instanceof ApiError) {
+        if (error.status === 504) return { kind: 'gatewayTimeout' }
+        if (error.status === 503) return { kind: 'offline' }
+        const detail = apiErrorMessage(error, '')
+        return { kind: 'message', message: detail || `HTTP ${error.status}` }
+    }
+    if (error instanceof TypeError) {
+        return { kind: 'network' }
+    }
+    if (error instanceof Error && error.message.trim().length > 0) {
+        return { kind: 'message', message: error.message }
+    }
+    return { kind: 'generic' }
+}
+
+function formatGeneratedMediaError(
+    error: GeneratedMediaError,
+    t: ReturnType<typeof useTranslation>['t']
+): string {
+    switch (error.kind) {
+        case 'timeout':
+            return t('media.displayed.error.timeout')
+        case 'gatewayTimeout':
+            return t('media.displayed.error.gatewayTimeout')
+        case 'offline':
+            return t('media.displayed.error.offline')
+        case 'network':
+            return t('media.displayed.error.network')
+        case 'generic':
+            return t('media.displayed.error.generic')
+        case 'message':
+            return error.message
+    }
+}
 
 /** Scale tiny icons up for readability without exploding skinny/tall images. */
 export function computeTinyImageScale(width: number, height: number): number {
@@ -67,20 +113,28 @@ export function computeTinyImageScale(width: number, height: number): number {
 export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
     const ctx = useHappyChatContext()
     const { t } = useTranslation()
+    const cardRef = useRef<HTMLDivElement | null>(null)
+    const objectUrlRef = useRef<string | null>(null)
+    const loadedKeyRef = useRef<string | null>(null)
+    const mediaKey = `${ctx.sessionId}\0${props.block.imageId}`
+    const prevMediaKeyRef = useRef<string>(mediaKey)
     const [objectUrl, setObjectUrl] = useState<string | null>(null)
     const [fileSize, setFileSize] = useState<number | undefined>(undefined)
-    const [error, setError] = useState<string | null>(null)
+    const [errorState, setErrorState] = useState<GeneratedMediaError | null>(null)
     const [imageStyle, setImageStyle] = useState<CSSProperties | undefined>(undefined)
     const [loadMedia, setLoadMedia] = useState(false)
-    const objectUrlRef = useRef<string | null>(null)
+    const [inViewport, setInViewport] = useState<boolean>(() => typeof IntersectionObserver === 'undefined')
+    const [retryNonce, setRetryNonce] = useState(0)
     const isVideo = isInlineVideoMimeType(props.block.mimeType)
     const isAudio = isInlineAudioMimeType(props.block.mimeType)
     const isImage = isInlineImageMimeType(props.block.mimeType)
     const isFile = !isVideo && !isAudio && !isImage
     const mediaLabel = t(inlineMediaLabelKey(props.block.mimeType))
     const mediaHeader = t('media.displayed.header', { label: mediaLabel, fileName: props.block.fileName })
-    // Non-image media can be tens of MB; wait for explicit user intent before downloading.
-    const shouldFetch = isImage || loadMedia
+    const hasLoaded = objectUrl !== null && loadedKeyRef.current === mediaKey
+    // Images lazy-load when near the viewport; non-image media can be tens of MB and waits for user click.
+    const shouldFetch = isImage ? inViewport : loadMedia
+    const errorMessage = errorState ? formatGeneratedMediaError(errorState, t) : null
 
     useEffect(() => {
         return () => {
@@ -88,33 +142,78 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
                 URL.revokeObjectURL(objectUrlRef.current)
                 objectUrlRef.current = null
             }
+            loadedKeyRef.current = null
         }
     }, [])
+
+    useEffect(() => {
+        if (prevMediaKeyRef.current === mediaKey) {
+            return
+        }
+        prevMediaKeyRef.current = mediaKey
+        if (objectUrlRef.current) {
+            URL.revokeObjectURL(objectUrlRef.current)
+            objectUrlRef.current = null
+        }
+        loadedKeyRef.current = null
+        setObjectUrl(null)
+        setFileSize(undefined)
+        setImageStyle(undefined)
+        setErrorState(null)
+        setLoadMedia(false)
+        setInViewport(typeof IntersectionObserver === 'undefined')
+    }, [mediaKey])
+
+    useEffect(() => {
+        if (!isImage || hasLoaded) {
+            return
+        }
+        if (typeof IntersectionObserver === 'undefined') {
+            setInViewport(true)
+            return
+        }
+        const node = cardRef.current
+        if (!node) {
+            return
+        }
+        const observer = new IntersectionObserver(
+            (entries) => {
+                const latest = entries[entries.length - 1]
+                if (!latest) return
+                setInViewport(latest.isIntersecting)
+            },
+            { rootMargin: GENERATED_MEDIA_ROOT_MARGIN }
+        )
+        observer.observe(node)
+        return () => {
+            observer.disconnect()
+        }
+    }, [isImage, hasLoaded, mediaKey])
 
     useEffect(() => {
         if (!shouldFetch) {
             return
         }
+        if (loadedKeyRef.current === mediaKey && objectUrlRef.current) {
+            return
+        }
 
         let disposed = false
+        const controller = new AbortController()
+        setErrorState(null)
 
-        if (objectUrlRef.current) {
-            URL.revokeObjectURL(objectUrlRef.current)
-            objectUrlRef.current = null
-        }
-        setObjectUrl(null)
-        setFileSize(undefined)
-        setImageStyle(undefined)
-        setError(null)
-
-        void ctx.api.getGeneratedImageBlob(ctx.sessionId, props.block.imageId)
+        void generatedMediaPool.run(
+            (signal) => ctx.api.getGeneratedImageBlob(ctx.sessionId, props.block.imageId, { signal }),
+            controller.signal
+        )
             .then((blob) => {
-                if (disposed) return
+                if (disposed || controller.signal.aborted) return
                 const nextObjectUrl = URL.createObjectURL(blob)
                 if (objectUrlRef.current) {
                     URL.revokeObjectURL(objectUrlRef.current)
                 }
                 objectUrlRef.current = nextObjectUrl
+                loadedKeyRef.current = mediaKey
                 setObjectUrl(nextObjectUrl)
                 setFileSize(blob.size)
                 if (isImage) {
@@ -129,17 +228,19 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
                 }
             })
             .catch((err: unknown) => {
-                if (disposed) return
-                setError(err instanceof Error ? err.message : 'Failed to load inline media')
+                if (disposed || controller.signal.aborted) return
+                setErrorState(classifyGeneratedMediaError(err))
             })
 
         return () => {
             disposed = true
+            controller.abort()
         }
-    }, [ctx.api, ctx.sessionId, props.block.imageId, isImage, shouldFetch])
+    }, [ctx.api, ctx.sessionId, props.block.imageId, mediaKey, isImage, shouldFetch, retryNonce])
 
     return (
         <div
+            ref={cardRef}
             className="max-w-[92%] rounded-2xl border border-[var(--app-border)] bg-[var(--app-tool-card-bg)] p-3"
             data-hapi-generated-media-id={props.block.imageId}
             data-hapi-generated-media-file-name={props.block.fileName}
@@ -188,9 +289,19 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
                         />
                     </div>
                 )
-            ) : error ? (
-                <div className="text-sm text-[var(--app-hint)]">
-                    {t('media.displayed.unavailable', { label: mediaLabel, error })}
+            ) : errorMessage ? (
+                <div className="flex flex-wrap items-center gap-2 text-sm text-[var(--app-hint)]">
+                    <span>{t('media.displayed.unavailable', { label: mediaLabel, error: errorMessage })}</span>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setErrorState(null)
+                            setRetryNonce((value) => value + 1)
+                        }}
+                        className="inline-flex items-center rounded-md border border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-2.5 py-1 text-xs font-medium text-[var(--app-fg)] transition-colors hover:bg-[var(--app-bg)]"
+                    >
+                        {t('media.displayed.retry')}
+                    </button>
                 </div>
             ) : !isImage && !loadMedia ? (
                 <button

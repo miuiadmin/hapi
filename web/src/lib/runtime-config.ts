@@ -10,3 +10,11 @@ function parseBooleanFlag(value: string | undefined): boolean {
 export function requireHubUrlForLogin(): boolean {
     return parseBooleanFlag(import.meta.env.VITE_REQUIRE_HUB_URL)
 }
+
+export function getRuntimeFallbackOriginsRaw(): string | undefined {
+    const envVal = import.meta.env.VITE_FALLBACK_ORIGINS
+    if (typeof envVal === 'string' && envVal.trim().length > 0) {
+        return envVal
+    }
+    return undefined
+}

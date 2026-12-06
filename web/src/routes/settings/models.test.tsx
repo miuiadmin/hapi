@@ -431,8 +431,8 @@ describe('SettingsModelsPage (the tick list)', () => {
         await screen.findByRole('region', { name: 'Home gateway' })
 
         // One block per machine, asking the hub for that machine's calls.
-        expect(getModelCatalogCalls).toHaveBeenCalledWith('home-mac')
-        expect(getModelCatalogCalls).toHaveBeenCalledWith('work-mac')
+        expect(getModelCatalogCalls).toHaveBeenCalledWith('home-mac', { signal: expect.any(AbortSignal) })
+        expect(getModelCatalogCalls).toHaveBeenCalledWith('work-mac', { signal: expect.any(AbortSignal) })
         expect(within(callsSection()).getByText('Records are kept for 7 days.')).toBeInTheDocument()
         expect(within(callsSection()).getByText('Home Mac', { selector: 'span' })).toBeInTheDocument()
         expect(within(callsSection()).getByText('Company Mac', { selector: 'span' })).toBeInTheDocument()

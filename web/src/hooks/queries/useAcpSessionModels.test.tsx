@@ -33,7 +33,7 @@ describe('useAcpSessionModels after the berry rail retirement', () => {
         }), { wrapper: wrapper(queryClient) })
 
         await waitFor(() => expect(result.current.availableModels).toHaveLength(1))
-        expect(getSessionHermesModels).toHaveBeenCalledWith('session-hermes')
+        expect(getSessionHermesModels).toHaveBeenCalledWith('session-hermes', { signal: expect.any(AbortSignal) })
         expect(result.current.currentModelId).toBe('newapi:glm-5.3')
         expect(result.current.error).toBeNull()
     })
@@ -83,7 +83,7 @@ describe('useZcodeModelsForSession', () => {
         }), { wrapper: wrapper(queryClient) })
 
         await waitFor(() => expect(result.current.availableModels).toHaveLength(1))
-        expect(getSessionZcodeModels).toHaveBeenCalledWith('session-zcode')
+        expect(getSessionZcodeModels).toHaveBeenCalledWith('session-zcode', { signal: expect.any(AbortSignal) })
         expect(result.current.currentModelId).toBe('zhipu\\glm-5.3')
         expect(result.current.error).toBeNull()
     })

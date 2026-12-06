@@ -179,8 +179,7 @@ export function useVisibilityReporter(options: {
             })
         }
 
-        const report = () => {
-            const state = getVisibilityState()
+        const reportState = (state: VisibilityState) => {
             if (pendingStateRef.current === null) {
                 // A new delivery cycle gets a fresh transient-retry budget.
                 retryCountRef.current = 0
@@ -189,10 +188,23 @@ export function useVisibilityReporter(options: {
             flush()
         }
 
+        const report = () => {
+            reportState(getVisibilityState())
+        }
+
+        // iOS Safari / PWA suspend or tab close can fire `pagehide` without a
+        // preceding `visibilitychange`, or freeze timers before retry fires.
+        // Force a keepalive `hidden` report as a last-chance delivery.
+        const handlePageHide = () => {
+            reportState('hidden')
+        }
+
         report()
         document.addEventListener('visibilitychange', report)
+        window.addEventListener('pagehide', handlePageHide)
         return () => {
             document.removeEventListener('visibilitychange', report)
+            window.removeEventListener('pagehide', handlePageHide)
             clearRetry()
             inFlightRef.current = false
         }

@@ -26,10 +26,11 @@ type AgentTerminalViewProps = {
 // express (escape a /usage screen, answer a /model dialog, send Ctrl-C).
 export function AgentTerminalView(props: AgentTerminalViewProps) {
     const { sessionId, visible, className } = props
-    const { token, baseUrl } = useAppContext()
+    const { token, baseUrl, transportOrigin, onAuthError } = useAppContext()
     const containerRef = useRef<HTMLDivElement | null>(null)
     const terminalRef = useRef<Terminal | null>(null)
     const fitAddonRef = useRef<FitAddon | null>(null)
+    const hasBeenVisibleRef = useRef(false)
 
     const {
         state,
@@ -41,9 +42,10 @@ export function AgentTerminalView(props: AgentTerminalViewProps) {
         resize,
         sendInput,
     } = useAgentTerminalSocket({
-        baseUrl,
+        baseUrl: transportOrigin ?? baseUrl,
         token,
         sessionId,
+        onAuthError,
     })
 
     // Raw keystrokes (terminal typing AND quick keys) share one sticky-modifier
@@ -130,10 +132,21 @@ export function AgentTerminalView(props: AgentTerminalViewProps) {
         return () => abortController.abort()
     }, [])
 
+    // Defer opening the Socket.IO `/terminal` connection until the terminal view
+    // is actually shown for the first time, avoiding an idle 3rd persistent
+    // connection on every mounted PTY session chat.
     useEffect(() => {
+        if (!visible || hasBeenVisibleRef.current) return
+        hasBeenVisibleRef.current = true
         connect()
-        return () => disconnect()
-    }, [connect, disconnect])
+    }, [visible, connect])
+
+    useEffect(() => {
+        return () => {
+            hasBeenVisibleRef.current = false
+            disconnect()
+        }
+    }, [disconnect])
 
     useEffect(() => {
         if (!visible) return

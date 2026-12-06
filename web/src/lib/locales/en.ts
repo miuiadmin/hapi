@@ -46,6 +46,9 @@ export default {
   'message.loadFailed': 'Messages could not be loaded',
   'message.loadFailedHint': 'The connection may be unstable. Check your network and try again.',
   'message.loadFailedLatest': 'Latest messages could not be loaded',
+  'message.loadOlderFailed': 'Could not load older messages',
+  'message.loadNewerFailed': 'Could not load newer messages',
+  'message.loadContextFailed': 'Could not locate target message',
   'message.retrying': 'Retrying…',
   'shareTurn.title': 'Share turn as image',
   'shareTurn.badge': 'Shared turn',
@@ -902,6 +905,12 @@ export default {
   'media.displayed.file': 'Displayed file',
   'media.displayed.header': '{label}: {fileName}',
   'media.displayed.unavailable': '{label} is unavailable. {error}',
+  'media.displayed.retry': 'Retry',
+  'media.displayed.error.timeout': 'Request timed out',
+  'media.displayed.error.gatewayTimeout': 'Timed out waiting for agent (504)',
+  'media.displayed.error.offline': 'Session is temporarily unavailable (503)',
+  'media.displayed.error.network': 'Network error',
+  'media.displayed.error.generic': 'Failed to load media',
 
   // Tool card
   'tool.askQuestion': 'Other',

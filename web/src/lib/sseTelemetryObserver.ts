@@ -213,7 +213,13 @@ export function startSseEpisode(scope: string, subscriptionKey: string): SseEpis
                 if (episode.ended) return
                 episode.ended = true
                 const endAt = Date.now()
-                lastEpisodeEndAt.set(key, endAt)
+                if (reason === 'unsubscribe') {
+                    // Clean teardown (session switch / unmount): returning to
+                    // this subscription later is a fresh open, not an outage gap.
+                    lastEpisodeEndAt.delete(key)
+                } else {
+                    lastEpisodeEndAt.set(key, endAt)
+                }
                 const data: Record<string, unknown> = {
                     scope: episode.scope.slice(0, 32),
                     durationMs: Math.max(0, endAt - episode.startedAt),

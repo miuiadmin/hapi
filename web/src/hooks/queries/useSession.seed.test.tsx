@@ -89,7 +89,7 @@ describe('useSession slim-row seeding', () => {
         expect(result.current.isLoading).toBe(false)
         expect(result.current.error).toBeNull()
         // Seeding is render-only: the authoritative detail GET still fires.
-        expect(getSession).toHaveBeenCalledWith('s1')
+        expect(getSession).toHaveBeenCalledWith('s1', { signal: expect.any(AbortSignal) })
     })
 
     it('overwrites the seed when the detail GET lands, keeping the seed watermark', async () => {
@@ -118,6 +118,6 @@ describe('useSession slim-row seeding', () => {
         const { api, wrapper, getSession } = setup([slimRow])
         const { result } = renderHook(() => useSession(api, 's-other'), { wrapper })
         expect(result.current.session).toBeNull()
-        expect(getSession).toHaveBeenCalledWith('s-other')
+        expect(getSession).toHaveBeenCalledWith('s-other', { signal: expect.any(AbortSignal) })
     })
 })

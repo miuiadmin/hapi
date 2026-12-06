@@ -123,6 +123,55 @@ describe('sse episode lifecycle', () => {
         episode.noteConnect(null, false)
         expect(anomalyEvents('gap')).toHaveLength(0)
     })
+
+    it('clean unsubscribe clears lastEpisodeEndAt so returning to the same session is not a gap', () => {
+        const first = startSseEpisode('full', 'full|0|session-a|')
+        first.noteConnect('sub-1', false)
+        vi.advanceTimersByTime(5_000)
+        first.end('unsubscribe')
+
+        // User stays in another session for 3 minutes, then switches back to session-a
+        vi.advanceTimersByTime(180_000)
+        const returned = startSseEpisode('full', 'full|0|session-a|')
+        returned.noteConnect('sub-2', false)
+
+        expect(anomalyEvents('gap')).toHaveLength(0)
+        returned.end('unsubscribe')
+        expect(episodeEvents()[1]).toMatchObject({ resume: 'ok', disconnectReason: 'unsubscribe' })
+        expect(episodeEvents()[1]?.gapMs).toBeUndefined()
+    })
+
+    it('repeatedly switching away and returning to the same session emits zero gap anomalies', () => {
+        for (let i = 0; i < 10; i += 1) {
+            const epA = startSseEpisode('full', 'full|0|session-a|')
+            epA.noteConnect(`sub-a-${i}`, false)
+            vi.advanceTimersByTime(2_000)
+            epA.end('unsubscribe')
+
+            const epB = startSseEpisode('full', 'full|0|session-b|')
+            epB.noteConnect(`sub-b-${i}`, false)
+            vi.advanceTimersByTime(2_000)
+            epB.end('unsubscribe')
+        }
+        expect(anomalyEvents('gap')).toHaveLength(0)
+    })
+
+    it('a real disconnect followed by cleanup unsubscribe on the same episode still detects a gap on reconnect', () => {
+        const first = startSseEpisode('full', 'full|0|session-a|')
+        first.noteConnect('sub-1', true)
+        vi.advanceTimersByTime(5_000)
+        // requestReconnect ends the episode first, then effect cleanup calls end('unsubscribe')
+        first.end('transport-error')
+        first.end('unsubscribe')
+
+        vi.advanceTimersByTime(3_000)
+        const second = startSseEpisode('full', 'full|0|session-a|')
+        second.noteConnect('sub-2', false)
+
+        const gaps = anomalyEvents('gap')
+        expect(gaps).toHaveLength(1)
+        expect(gaps[0]).toMatchObject({ outageMs: 3_000, resumedAfterGap: true })
+    })
 })
 
 describe('disconnect anomaly + reconnect storm', () => {

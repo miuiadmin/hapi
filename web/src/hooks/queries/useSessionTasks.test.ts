@@ -221,7 +221,7 @@ describe('useSessionTasks', () => {
         expect(result.current.runs).toEqual([])
 
         const opened = renderHook(() => useSessionTaskHistory(hub.api as unknown as ApiClient, 's1', true), { wrapper: hub.wrapper })
-        await waitFor(() => expect(hub.api.listSessionTaskRuns).toHaveBeenCalledWith('s1', 50))
+        await waitFor(() => expect(hub.api.listSessionTaskRuns).toHaveBeenCalledWith('s1', 50, { signal: expect.any(AbortSignal) }))
         await waitFor(() => expect(opened.result.current.isLoading).toBe(false))
         expect(opened.result.current.error).toBeNull()
         expect(opened.result.current.unsupported).toBe(false)

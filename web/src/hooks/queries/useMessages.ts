@@ -20,6 +20,7 @@ import {
     type MessageWindowState,
     type NewerLoadOutcome,
     type OlderLoadOutcome,
+    type PageLoadError,
 } from '@/lib/message-window-store'
 import { telemetryClient } from '@/lib/telemetryClient'
 import { beginSessionOpenTrace, endSessionOpenTrace, noteSessionOpenFirstRow } from '@/lib/sessionOpenTrace'
@@ -45,6 +46,7 @@ export const EMPTY_STATE: MessageWindowState = {
     preferLatestOnActivation: false,
     isLoadingMore: false,
     warning: null,
+    pageLoadError: null,
     loadFailed: false,
     pendingGapRecovery: false,
     viewMode: 'tail',
@@ -63,6 +65,7 @@ export function useMessages(
     messages: DecryptedMessage[]
     readThroughRevision?: number
     warning: string | null
+    pageLoadError: PageLoadError | null
     isSyncingTail: boolean
     /** Cached re-entry: the authoritative latest-page fetch is still in flight. */
     isCatchingUpFromCache: boolean
@@ -333,6 +336,7 @@ export function useMessages(
         messages: state.messages,
         readThroughRevision: state.readThroughRevision,
         warning: state.warning,
+        pageLoadError: state.pageLoadError ?? null,
         // The store's first isSyncingTail publication can occur after child
         // layout effects. Keep search-target anchoring blocked until the
         // initial reconciliation promise has settled as well, so a persisted

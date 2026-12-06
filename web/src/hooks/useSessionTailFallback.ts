@@ -13,47 +13,31 @@ import {
 import { queryKeys } from '@/lib/query-keys'
 
 /**
- * Poll cadence for the selected session's tail while it is busy
- * (active/thinking): a spinner whose stuck/unstuck transitions are the thing
- * the user is watching deserves the faster loop.
+ * Poll cadence for the selected session's tail while it is actively thinking
+ * and SSE is unavailable (or during the post-wake grace window).
  */
 export const SESSION_TAIL_BUSY_TICK_MS = 10_000
 
 /**
- * Minimum gap between idle tail syncs. An idle session can only change
- * through the server pushing an event; this is the safety net, not the
- * primary channel.
+ * Minimum gap between fallback tail syncs when the session is not thinking
+ * (including online-but-idle `active: true` sessions).
  */
 export const SESSION_TAIL_IDLE_MIN_GAP_MS = 30_000
 
 /**
- * Tail-sync fallback for the selected session's message window.
- *
- * Three gaps this hook closes, all observed on the phone in the field:
- *
- *  1. The global SSE subscription receives `message-received` for every
- *     session but the App-level handler dropped it (`onEvent: () => {}`):
- *     whenever the session-scoped EventSource is down (reconnect backoff,
- *     hidden tab, mobile backgrounding) the open conversation silently froze
- *     even though the data arrived. Here the selected session's messages are
- *     ingested from the global stream too — idempotent by message id, so the
- *     double delivery while both connections are alive is a no-op.
- *  2. Coming back to the tab / regaining network could miss everything that
- *     happened while the page was suspended: on visible/online the tail is
- *     re-synced (`ensureAfterCurrent` keeps the loaded history).
- *  3. A long-lived page whose SSE silently died (server restart, proxy idle
- *     timeout) never noticed: a visibility-gated ticker re-syncs the tail —
- *     every tick while the session is busy, at most every 30s when idle —
- *     so the view converges to the truth even with zero events.
- *
- * Deliberately no localStorage knobs: this is plumbing, not a preference.
+ * Brief grace window after returning to foreground / regaining network during
+ * which the fallback ticker stays active until SSE settles.
  */
+export const SESSION_TAIL_WAKE_GRACE_MS = 15_000
+
 export function useSessionTailFallback(options: {
     api: ApiClient | null
     sessionId: string | null
     queryClient: QueryClient
+    /** When true, SSE is healthy and delivering live frames; skip idle 10s polling outside the wake grace window. */
+    sseConnected?: boolean
 }): (event: SyncEvent) => void {
-    const { api, sessionId, queryClient } = options
+    const { api, sessionId, queryClient, sseConnected = false } = options
 
     // Latest-value refs so the returned handler identity stays stable — the
     // global SSE hook keeps callbacks in refs, but a stable function avoids
@@ -62,7 +46,10 @@ export function useSessionTailFallback(options: {
     sessionIdRef.current = sessionId
     const apiRef = useRef(api)
     apiRef.current = api
+    const sseConnectedRef = useRef(sseConnected)
+    sseConnectedRef.current = sseConnected
     const lastIdleSyncAtRef = useRef(0)
+    const wakeGraceUntilRef = useRef(0)
 
     // B1: ingest the selected session's messages from the global stream.
     const handleGlobalEvent = useCallback((event: SyncEvent) => {
@@ -95,7 +82,7 @@ export function useSessionTailFallback(options: {
         }
     }, [])
 
-    // B2: resync on foreground / network regain.
+    // B2: resync on foreground / network regain and open a short wake grace window.
     useEffect(() => {
         if (!api || !sessionId) {
             return
@@ -104,6 +91,7 @@ export function useSessionTailFallback(options: {
             if (document.visibilityState !== 'visible') {
                 return
             }
+            wakeGraceUntilRef.current = Date.now() + SESSION_TAIL_WAKE_GRACE_MS
             void syncTailMessages(api, sessionId, { ensureAfterCurrent: true })
         }
         document.addEventListener('visibilitychange', resync)
@@ -114,7 +102,11 @@ export function useSessionTailFallback(options: {
         }
     }, [api, sessionId])
 
-    // B3: visibility-gated fallback ticker.
+    // B3: visibility- and SSE-gated fallback ticker.
+    // While SSE is healthy (and outside the post-wake grace window), skip
+    // redundant 10s polling. When fallback polling is needed, only actively
+    // `thinking` sessions poll every 10s; online-but-idle (`active && !thinking`)
+    // and inactive sessions are throttled to the 30s floor.
     useEffect(() => {
         if (!api || !sessionId) {
             return
@@ -124,10 +116,14 @@ export function useSessionTailFallback(options: {
                 return
             }
             const now = Date.now()
+            const inWakeGrace = now < wakeGraceUntilRef.current
+            if (sseConnectedRef.current && !inWakeGrace) {
+                return
+            }
             const sessions = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)
             const row = sessions?.sessions.find((session) => session.id === sessionId)
-            const busy = row?.active === true || row?.thinking === true
-            if (!busy && now - lastIdleSyncAtRef.current < SESSION_TAIL_IDLE_MIN_GAP_MS) {
+            const thinking = row?.thinking === true
+            if (!thinking && now - lastIdleSyncAtRef.current < SESSION_TAIL_IDLE_MIN_GAP_MS) {
                 return
             }
             lastIdleSyncAtRef.current = now

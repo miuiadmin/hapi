@@ -169,12 +169,17 @@ export function queueBotLedgerInvalidation(queryClient: QueryClient, botId: stri
 
 // ── Queries ─────────────────────────────────────────────────────────
 
-function useBotQuery<T>(api: ApiClient | null, queryKey: readonly unknown[], fetcher: (api: ApiClient) => Promise<T>, enabled = true) {
+function useBotQuery<T>(
+    api: ApiClient | null,
+    queryKey: readonly unknown[],
+    fetcher: (api: ApiClient, signal: AbortSignal) => Promise<T>,
+    enabled = true
+) {
     const query = useQuery({
         queryKey,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) throw new Error('API unavailable')
-            return await fetcher(api)
+            return await fetcher(api, signal)
         },
         enabled: Boolean(api) && enabled,
         // The hub announces every change on the SSE stream (`bots-changed`,
@@ -194,7 +199,7 @@ function useBotQuery<T>(api: ApiClient | null, queryKey: readonly unknown[], fet
 }
 
 export function useBots(api: ApiClient | null): { bots: BotSummary[]; isLoading: boolean; error: string | null; unsupported: boolean } {
-    const query = useBotQuery(api, queryKeys.bots, (client) => client.listBots())
+    const query = useBotQuery(api, queryKeys.bots, (client, signal) => client.listBots({ signal }))
     return {
         bots: query.data?.bots ?? [],
         isLoading: query.isLoading,
@@ -212,9 +217,9 @@ export function useBots(api: ApiClient | null): { bots: BotSummary[]; isLoading:
 export function useBotOwningSession(api: ApiClient | null, sessionId: string | null | undefined): BotSummary | undefined {
     const query = useQuery({
         queryKey: queryKeys.bots,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) throw new Error('API unavailable')
-            return await api.listBots()
+            return await api.listBots({ signal })
         },
         enabled: Boolean(api),
         // The same policy as `useBotQuery`: the hub announces every change on the SSE stream.
@@ -234,7 +239,7 @@ export function useBot(api: ApiClient | null, botId: string | null): {
     notFound: boolean
     unsupported: boolean
 } {
-    const query = useBotQuery(api, queryKeys.bot(botId ?? ''), (client) => client.getBot(botId as string), Boolean(botId))
+    const query = useBotQuery(api, queryKeys.bot(botId ?? ''), (client, signal) => client.getBot(botId as string, { signal }), Boolean(botId))
     return {
         bot: query.data?.bot ?? null,
         isLoading: query.isLoading,
@@ -246,17 +251,17 @@ export function useBot(api: ApiClient | null, botId: string | null): {
 }
 
 export function useBotItems(api: ApiClient | null, botId: string): { items: BotItem[]; isLoading: boolean; error: string | null; failed: boolean } {
-    const query = useBotQuery(api, queryKeys.botItems(botId), (client) => client.listBotItems(botId))
+    const query = useBotQuery(api, queryKeys.botItems(botId), (client, signal) => client.listBotItems(botId, { signal }))
     return { items: query.data?.items ?? [], isLoading: query.isLoading, error: query.error, failed: query.failed }
 }
 
 export function useBotNeedsYou(api: ApiClient | null, botId: string): { entries: NeedsYouEntry[]; isLoading: boolean; error: string | null; failed: boolean } {
-    const query = useBotQuery(api, queryKeys.botNeedsYou(botId), (client) => client.listBotNeedsYou(botId))
+    const query = useBotQuery(api, queryKeys.botNeedsYou(botId), (client, signal) => client.listBotNeedsYou(botId, { signal }))
     return { entries: query.data?.entries ?? [], isLoading: query.isLoading, error: query.error, failed: query.failed }
 }
 
 export function useBotWorkers(api: ApiClient | null, botId: string): { workers: BotWorker[]; isLoading: boolean; error: string | null; failed: boolean } {
-    const query = useBotQuery(api, queryKeys.botWorkers(botId), (client) => client.listBotWorkers(botId))
+    const query = useBotQuery(api, queryKeys.botWorkers(botId), (client, signal) => client.listBotWorkers(botId, { signal }))
     return { workers: query.data?.workers ?? [], isLoading: query.isLoading, error: query.error, failed: query.failed }
 }
 
@@ -265,7 +270,7 @@ export function useBotItemEvents(api: ApiClient | null, botId: string, itemId: s
     const query = useBotQuery(
         api,
         queryKeys.botItemEvents(botId, itemId ?? ''),
-        (client) => client.listBotItemEvents(botId, itemId as string),
+        (client, signal) => client.listBotItemEvents(botId, itemId as string, { signal }),
         Boolean(itemId)
     )
     return { events: query.data?.events ?? [], isLoading: query.isLoading, error: query.error, failed: query.failed }

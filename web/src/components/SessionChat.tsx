@@ -89,7 +89,7 @@ import { formatModelUnavailableReason, modelSwitchRefusalMessage } from '@/lib/m
 import { AppContext } from '@/lib/app-context'
 import { getNamespaceFromToken } from '@/components/settings/SettingsNav'
 import { createAttachmentAdapter } from '@/lib/attachmentAdapter'
-import { rewindMessageWindow, type MessageWindowLoadStatus, type OlderLoadOutcome } from '@/lib/message-window-store'
+import { rewindMessageWindow, type MessageWindowLoadStatus, type OlderLoadOutcome, type PageLoadError } from '@/lib/message-window-store'
 import { ShareSeedConsumer } from '@/components/ShareSeedConsumer'
 import {
     createScratchlistAttachmentAdapter,
@@ -713,6 +713,8 @@ type SessionChatProps = {
     reopenHint?: string
     messages: DecryptedMessage[]
     messagesWarning: string | null
+    /** Structured paging failure (older/newer/context) for localized retry UI. */
+    messagesPageLoadError?: PageLoadError | null
     /** What the load of the messages looks like to the reader: loading, failed, empty, current. */
     messagesLoadStatus?: MessageWindowLoadStatus
     /** Load the messages again after a failed load. */
@@ -2844,6 +2846,7 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
                         isCatchingUpFromCache={props.isCatchingUpFromCache}
                         cachedTailFirstFrame={props.cachedTailFirstFrame}
                         messagesWarning={props.messagesWarning}
+                        pageLoadError={props.messagesPageLoadError}
                         loadStatus={props.messagesLoadStatus}
                         onRetryLoad={props.onRetryLoad}
                         hasMoreMessages={props.hasMoreMessages}

@@ -46,7 +46,28 @@ export type SendMessageInput = {
  * goes out under the same id, which the hub takes as the same message — and should the hub's echo of
  * the row turn up after all, the row is set right (`rightEchoedFailedRows`).
  */
-const SEND_WATCHDOG_MS = 10_000
+export const SEND_WATCHDOG_MS = 10_000
+export const SEND_WATCHDOG_MAX_MS = 60_000
+const SMALL_TEXT_PAYLOAD_BYTES = 32 * 1024
+const payloadEncoder = new TextEncoder()
+
+/**
+ * Computes the send watchdog budget based on serialized message payload size.
+ * Small plain-text sends stay at the base 10s budget; larger messages or sends
+ * with attachment metadata relax linearly at +1s per 32 KiB up to 60s so slow
+ * uplinks do not repeatedly kill legitimate uploads in a retry loop.
+ */
+export function computeSendWatchdogMs(text: string, attachments?: AttachmentMetadata[]): number {
+    const hasAttachments = Array.isArray(attachments) && attachments.length > 0
+    const payloadBytes = payloadEncoder.encode(
+        hasAttachments ? JSON.stringify({ text, attachments }) : text
+    ).byteLength
+    if (!hasAttachments && payloadBytes <= SMALL_TEXT_PAYLOAD_BYTES) {
+        return SEND_WATCHDOG_MS
+    }
+    const payloadKB = payloadBytes / 1024
+    return Math.min(SEND_WATCHDOG_MAX_MS, SEND_WATCHDOG_MS + Math.ceil(payloadKB / 32) * 1_000)
+}
 
 export type SendMessageAcceptance = {
     attemptId: string
@@ -366,7 +387,7 @@ const failedWhileBusy = new Set<string>()
  * turn up after all, the request had landed, which is said of the stall (`rightRow`). Only the last few
  * are kept in mind — a stalled send whose echo is coming comes within moments.
  */
-const stalledSends = new Set<string>()
+const stalledSends = new Map<string, number>()
 const STALLED_KEEP = 32
 
 function pipelineFor(sessionId: string): SendPipeline {
@@ -676,10 +697,13 @@ function rightRow(sessionId: string, row: DecryptedMessage): void {
     forgetSend(sessionId, row.localId!)
     // Its request was stopped by the watchdog, and had reached the hub after all: the one outcome of a
     // stall that the request itself cannot report, since it was ended here.
-    if (stalledSends.delete(`${sessionId}\u0000${row.localId!}`)) {
+    const stalledKey = `${sessionId}\u0000${row.localId!}`
+    const stalledWatchdogMs = stalledSends.get(stalledKey)
+    if (stalledWatchdogMs !== undefined) {
+        stalledSends.delete(stalledKey)
         try {
             telemetryClient.capture('diag', 'send_stall', {
-                pendingMs: SEND_WATCHDOG_MS,
+                pendingMs: stalledWatchdogMs,
                 outcome: 'late-success'
             }, { sessionId })
         } catch {
@@ -1109,6 +1133,7 @@ export function useSendMessage(
             // Observation only (send_stall): reuses this exact state machine —
             // no second timer. The box records whether the watchdog already
             // fired so a late settlement reports as late-success/late-error.
+            const watchdogMs = computeSendWatchdogMs(input.text, input.attachments)
             const watchdogFired = { current: false }
             const watchdog = setTimeout(() => {
                 // Still pending: surface a retry affordance instead of an
@@ -1118,7 +1143,7 @@ export function useSendMessage(
                 watchdogFired.current = true
                 try {
                     telemetryClient.capture('diag', 'send_stall', {
-                        pendingMs: SEND_WATCHDOG_MS,
+                        pendingMs: watchdogMs,
                         outcome: 'timeout-marked'
                     }, { sessionId: input.sessionId, severity: 'warn' })
                 } catch {
@@ -1129,12 +1154,13 @@ export function useSendMessage(
                 // every message typed since, and every retry, waited for it. Its onError follows at once.
                 const onTheWire = pipelineFor(input.sessionId).inflight
                 if (onTheWire?.localId === input.localId) onTheWire.controller.abort()
-            }, SEND_WATCHDOG_MS)
+            }, watchdogMs)
             return {
                 agentBusyWhenRequested: isSessionThinkingRef.current,
                 agentIdleEpoch: agentIdleEpochRef.current,
                 watchdog,
                 watchdogFired,
+                watchdogMs,
             }
         },
         onSuccess: (answer, input, context) => {
@@ -1159,7 +1185,7 @@ export function useSendMessage(
             if (context?.watchdogFired.current) {
                 try {
                     telemetryClient.capture('diag', 'send_stall', {
-                        pendingMs: SEND_WATCHDOG_MS,
+                        pendingMs: context.watchdogMs,
                         outcome: 'late-success'
                     }, { sessionId: input.sessionId })
                 } catch {
@@ -1204,23 +1230,23 @@ export function useSendMessage(
             if (context?.watchdogFired.current) {
                 try {
                     telemetryClient.capture('diag', 'send_stall', {
-                        pendingMs: SEND_WATCHDOG_MS,
+                        pendingMs: context.watchdogMs,
                         outcome: 'late-error'
                     }, { sessionId: input.sessionId })
                 } catch {
                     // fail-silent
                 }
             }
-            // The watchdog stopped this request (SEND_WATCHDOG_MS). It is not the user's cancel, though
+            // The watchdog stopped this request. It is not the user's cancel, though
             // the browser says the same of both, and what became of the message is not known: the hub may
             // be holding the request still. The row stays as the failed one the watchdog made of it, and
             // a retry goes out under the same id. Said as why it failed, the abort's own words would have
             // the user stopping a request, which did not happen.
             const stalled = context?.watchdogFired.current === true && error !== null && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError'
             if (stalled) {
-                stalledSends.add(`${input.sessionId}\u0000${input.localId}`)
+                stalledSends.set(`${input.sessionId}\u0000${input.localId}`, context.watchdogMs)
                 while (stalledSends.size > STALLED_KEEP) {
-                    const oldest = stalledSends.values().next().value
+                    const oldest = stalledSends.keys().next().value
                     if (oldest === undefined) break
                     stalledSends.delete(oldest)
                 }

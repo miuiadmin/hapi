@@ -41,6 +41,11 @@ export type NewerLoadOutcome =
         reason: 'unavailable' | 'busy' | 'invalidated' | 'epoch-reset' | 'exhausted' | 'failed'
     }
 
+export type PageLoadError = {
+    kind: 'older' | 'newer' | 'context'
+    targetMessageId?: string
+}
+
 export type MessageWindowState = {
     readThroughRevision?: number
     sessionId: string
@@ -61,6 +66,12 @@ export type MessageWindowState = {
     preferLatestOnActivation: boolean
     isLoadingMore: boolean
     warning: string | null
+    /**
+     * Structured failure for history paging (`fetchOlderMessages`,
+     * `fetchNewerMessages`, or `loadMessageContext`) so the UI can show a
+     * localized notice with an explicit retry button regardless of scroll offset.
+     */
+    pageLoadError?: PageLoadError | null
     /**
      * The last tail sync failed: nothing has been read into the window, or
      * the rows on screen are the cache's and may be behind. It stays set while
@@ -238,6 +249,7 @@ export function noteSessionTap(sessionId: string): void {
         isSyncingTail: false,
         isLoadingMore: false,
         warning: null,
+        pageLoadError: null,
         loadFailed: false
     }))
 }
@@ -844,6 +856,7 @@ function createState(sessionId: string): InternalState {
         isSyncingTail: false,
         isLoadingMore: false,
         warning: null,
+        pageLoadError: null,
         loadFailed: false,
         viewMode: 'tail',
         messagesVersion: 0,
@@ -1029,6 +1042,7 @@ function buildState(
         | 'isSyncingTail'
         | 'isLoadingMore'
         | 'warning'
+        | 'pageLoadError'
         | 'loadFailed'
         | 'viewMode'
         | 'oldestPositionAt'
@@ -2648,18 +2662,19 @@ export async function fetchOlderMessages(
     updateState(sessionId, (previous) => buildState(previous, {
         olderGeneration: generation,
         isLoadingMore: true,
-        warning: null
+        warning: null,
+        pageLoadError: null
     }))
     cutPageLoadRequest(sessionId)
     const cut = new AbortController()
     pageLoadRequests.set(sessionId, cut)
 
     try {
-        const response = await api.getMessages(sessionId, {
+        const response = await requestTailSyncPage(cut.signal, (signal) => api.getMessages(sessionId, {
             beforeAt: before.at,
             beforeSeq: before.seq,
             limit: PAGE_SIZE
-        }, cut.signal)
+        }, signal))
         if (getState(sessionId).olderGeneration !== generation) {
             return { kind: 'stopped', reason: 'invalidated' }
         }
@@ -2707,7 +2722,8 @@ export async function fetchOlderMessages(
                 oldestPositionSeq: response.page.nextBeforeSeq,
                 isLoadingMore: false,
                 historyVersion,
-                warning: null
+                warning: null,
+                pageLoadError: null
             })
         }, true)
         if (applyRejected || historyVersion === 0) {
@@ -2730,9 +2746,10 @@ export async function fetchOlderMessages(
             if (previous.olderGeneration !== generation) return previous
             return buildState(previous, {
                 isLoadingMore: false,
-                warning: loadError.message
+                warning: loadError.message,
+                pageLoadError: { kind: 'older' }
             })
-        })
+        }, true)
         return { kind: 'failed', error: loadError }
     } finally {
         if (pageLoadRequests.get(sessionId) === cut) {
@@ -2773,14 +2790,17 @@ export async function loadMessageContext(
     updateState(sessionId, (previous) => buildState(previous, {
         olderGeneration: generation,
         isLoadingMore: true,
-        warning: null
+        warning: null,
+        pageLoadError: null
     }), true)
     cutPageLoadRequest(sessionId)
     const cut = new AbortController()
     pageLoadRequests.set(sessionId, cut)
 
     try {
-        const response = await api.getMessageContext(sessionId, messageId, { signal: cut.signal })
+        const response = await requestTailSyncPage(cut.signal, (signal) => (
+            api.getMessageContext(sessionId, messageId, { signal })
+        ))
         if (getState(sessionId).olderGeneration !== generation) {
             return false
         }
@@ -2863,7 +2883,8 @@ export async function loadMessageContext(
                 requiresLatestReset: true,
                 isLoadingMore: false,
                 historyVersion: previous.historyVersion + 1,
-                warning: null
+                warning: null,
+                pageLoadError: null
             })
         }, true)
         return applied
@@ -2875,7 +2896,8 @@ export async function loadMessageContext(
             if (previous.olderGeneration !== generation) return previous
             return buildState(previous, {
                 isLoadingMore: false,
-                warning: error instanceof Error ? error.message : 'Failed to load the searched message'
+                warning: error instanceof Error ? error.message : 'Failed to load the searched message',
+                pageLoadError: { kind: 'context', targetMessageId: messageId }
             })
         }, true)
         return false
@@ -2923,18 +2945,19 @@ export async function fetchNewerMessages(
     updateState(sessionId, (previous) => buildState(previous, {
         olderGeneration: generation,
         isLoadingMore: true,
-        warning: null
+        warning: null,
+        pageLoadError: null
     }))
     cutPageLoadRequest(sessionId)
     const cut = new AbortController()
     pageLoadRequests.set(sessionId, cut)
 
     try {
-        const response = await api.getMessages(sessionId, {
+        const response = await requestTailSyncPage(cut.signal, (signal) => api.getMessages(sessionId, {
             afterAt: after.at,
             afterSeq: after.seq,
             limit: PAGE_SIZE
-        }, cut.signal)
+        }, signal))
         if (getState(sessionId).olderGeneration !== generation) {
             return { kind: 'stopped', reason: 'invalidated' }
         }
@@ -3006,7 +3029,8 @@ export async function fetchNewerMessages(
                 ...(head ? { newestPositionAt: head.at, newestPositionSeq: head.seq } : {}),
                 hasMoreNewer: !caughtUp,
                 historyVersion: previous.historyVersion + 1,
-                warning: null
+                warning: null,
+                pageLoadError: null
             })
         }, true)
 
@@ -3022,7 +3046,8 @@ export async function fetchNewerMessages(
             if (previous.olderGeneration !== generation) return previous
             return buildState(previous, {
                 isLoadingMore: false,
-                warning: error instanceof Error ? error.message : 'Failed to load newer messages'
+                warning: error instanceof Error ? error.message : 'Failed to load newer messages',
+                pageLoadError: { kind: 'newer' }
             })
         }, true)
         return { kind: 'stopped', reason: 'failed' }
@@ -3041,7 +3066,8 @@ export function cancelOlderMessageLoad(sessionId: string): void {
         return buildState(previous, {
             olderGeneration: previous.olderGeneration + 1,
             isLoadingMore: false,
-            warning: null
+            warning: null,
+            pageLoadError: null
         })
     }, true)
     // The reader stopped waiting: the page's generation is spent, and its request is cut with it.

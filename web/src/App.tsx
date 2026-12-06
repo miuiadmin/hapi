@@ -14,7 +14,7 @@ import { useSSE, type SseConnectInfo } from '@/hooks/useSSE'
 import { useDelayedFlag } from '@/hooks/useDelayedFlag'
 import { useSessions } from '@/hooks/queries/useSessions'
 import { useReconnectingState } from '@/hooks/useReconnectingState'
-import { reportSseConnected, reportSseDisconnected } from '@/lib/sseHealth'
+import { reportSseConnected, reportSseDisconnected, useSseConnected } from '@/lib/sseHealth'
 import { noteSseDisconnected } from '@/lib/sseTelemetryObserver'
 import { collectWindowInventory } from '@/lib/message-window-store'
 import { recordSessionEntry } from '@/chat/sessionVisitTelemetry'
@@ -82,7 +82,7 @@ export function App() {
 
 function AppInner() {
     const { t } = useTranslation()
-    const { serverUrl, baseUrl, setServerUrl, clearServerUrl } = useServerUrl()
+    const { serverUrl, baseUrl, activeTransportOrigin, endpointPool, setServerUrl, clearServerUrl } = useServerUrl()
     const { authSource, isLoading: isAuthSourceLoading, setAccessToken, setPasskeySession, clearAuth } = useAuthSource(baseUrl)
     const { token, api, isLoading: isAuthLoading, error: authError, needsBinding, connectionError, retryConnection, cancelRecovery, bind, handleSseClosed } = useAuth(authSource, baseUrl)
     const isOnline = useOnlineStatus()
@@ -457,10 +457,7 @@ function AppInner() {
         if (!isFirstConnectRef.current) {
             reportSseDisconnect(reason)
         }
-        if (reason === 'closed') {
-            handleSseClosed()
-        }
-    }, [handleSseClosed, reportSseDisconnect])
+    }, [reportSseDisconnect])
 
     const handleSseEvent = useCallback((event: SyncEvent) => {
         if (event.type !== 'messages-invalidated') {
@@ -557,21 +554,36 @@ function AppInner() {
         () => getAppSessionSseSubscription(selectedSessionId),
         [selectedSessionId]
     )
+    const globalSseConnected = useSseConnected()
+    const tailFallbackSseConnected = globalSseConnected && (!sessionEventSubscription || !sessionStreamDisconnected)
     // Ingest the selected session's messages from the global stream and keep
     // its tail converging while the session-scoped EventSource is down
     // (reconnect backoff, hidden tab, mobile backgrounding).
-    const handleGlobalSessionEvent = useSessionTailFallback({ api, sessionId: selectedSessionId, queryClient })
+    const handleGlobalSessionEvent = useSessionTailFallback({
+        api,
+        sessionId: selectedSessionId,
+        queryClient,
+        sseConnected: tailFallbackSseConnected
+    })
     const sseEnabled = Boolean(api && token)
 
-    const { subscriptionId: globalSubscriptionId, subscriptionVisibility: globalSubscriptionVisibility } = useSSE({
+    const {
+        subscriptionId: globalSubscriptionId,
+        subscriptionVisibility: globalSubscriptionVisibility,
+        isSharedFollower: globalIsSharedFollower
+    } = useSSE({
         enabled: sseEnabled,
         token: token ?? '',
         baseUrl,
+        transportOrigin: activeTransportOrigin,
+        endpointPool: endpointPool ?? undefined,
         subscription: globalEventSubscription,
         scope: 'global',
+        summaryOnly: true,
         hubClock: api?.hubClock,
         onConnect: handleSseConnect,
         onDisconnect: handleSseDisconnect,
+        onAuthError: handleSseClosed,
         onEvent: handleGlobalSessionEvent,
         onToast: handleToast
     })
@@ -580,10 +592,14 @@ function AppInner() {
         enabled: sseEnabled && Boolean(sessionEventSubscription),
         token: token ?? '',
         baseUrl,
+        transportOrigin: activeTransportOrigin,
+        endpointPool: endpointPool ?? undefined,
         subscription: sessionEventSubscription ?? undefined,
         scope: 'full',
+        summaryOnly: false,
         onConnect: handleSessionSseConnect,
         onDisconnect: handleSessionSseDisconnect,
+        onAuthError: handleSseClosed,
         onEvent: handleSseEvent
     })
 
@@ -615,7 +631,7 @@ function AppInner() {
         api,
         subscriptionId: globalSubscriptionId,
         declaredVisibility: globalSubscriptionVisibility,
-        enabled: sseEnabled
+        enabled: sseEnabled && !globalIsSharedFollower
     })
 
     useVisibilityReporter({
@@ -757,7 +773,7 @@ function AppInner() {
     }
 
     return (
-        <AppContextProvider value={{ api, token, baseUrl, titleSuggestionAvailable }}>
+        <AppContextProvider value={{ api, token, baseUrl, transportOrigin: activeTransportOrigin, titleSuggestionAvailable, onAuthError: handleSseClosed }}>
             <VoiceProvider>
                 <SyncingBanner isSyncing={revealSyncing} />
                 <ReconnectingBanner

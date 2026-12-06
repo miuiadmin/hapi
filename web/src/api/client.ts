@@ -1,4 +1,5 @@
 import { HubClock } from '@/lib/hubClock'
+import { getConfiguredEndpointPool, isTransportFailureStatus, type EndpointPool } from '@/lib/endpointPool'
 import type {
     AttachedJob,
     BotItemAskRequest,
@@ -258,8 +259,12 @@ function mergeContentSearchResponses(
 
 type ApiClientOptions = {
     baseUrl?: string
+    /** Optional dynamic transport origin resolver (OPT-26). Defaults to `endpointPool` / `baseUrl`. */
+    getTransportOrigin?: () => string | null
+    /** Optional EndpointPool for resolving active transport origin and reporting failures (OPT-26). */
+    endpointPool?: EndpointPool | null
     getToken?: () => string | null
-    onUnauthorized?: () => Promise<string | null>
+    onUnauthorized?: (options?: { keepalive?: boolean }) => Promise<string | null>
 }
 
 type ErrorPayload = {
@@ -335,9 +340,38 @@ export class ApiTimeoutError extends Error {
 export const WRITE_REQUEST_TIMEOUT_MS = 30_000
 
 /**
- * What a request is sent with: what fetch takes, and `timeoutMs`, how long to wait for the answer of
- * one that changes something in place of `WRITE_REQUEST_TIMEOUT_MS` — `null` to wait for as long as
- * it takes, for what may legitimately take longer: a body still on its way up, or a process to start.
+ * Default timeout for read requests (GET / HEAD). Prevents half-open or stalled connections
+ * from hanging indefinitely; callers streaming or downloading large exports may pass `timeoutMs: null`.
+ */
+export const READ_REQUEST_TIMEOUT_MS = 25_000
+
+/**
+ * Minimum hidden duration before returning to foreground triggers a sweep of in-flight
+ * read requests whose wall-clock deadline expired while OS sleep froze `setTimeout`.
+ */
+export const SLEEP_WAKE_CLEANUP_THRESHOLD_MS = 15_000
+
+/**
+ * Default timeout for generated inline media (`GET /api/sessions/:id/generated-images/:id`).
+ * Prevents half-open or stalled CLI RPC transfers from hanging indefinitely on weak networks.
+ */
+export const GENERATED_IMAGE_TIMEOUT_MS = 25_000
+
+export type GeneratedImageRequestOptions = {
+    signal?: AbortSignal
+    timeoutMs?: number | null
+}
+
+export type RequestSignalOptions = {
+    signal?: AbortSignal
+    timeoutMs?: number | null
+}
+
+/**
+ * What a request is sent with: what fetch takes, and `timeoutMs`, how long to wait for the answer
+ * in place of `WRITE_REQUEST_TIMEOUT_MS` / `READ_REQUEST_TIMEOUT_MS` — `null` to wait for as long
+ * as it takes, for what may legitimately take longer: a body still on its way up, a large export,
+ * or a process to start.
  */
 export type ApiRequestInit = RequestInit & { timeoutMs?: number | null }
 
@@ -352,25 +386,96 @@ type Wait = {
 
 const NOTHING_TO_STOP: Wait = { gaveUp: () => false, stopWaiting: () => {} }
 
+type TrackedReadWait = {
+    startedAt: number
+    waitMs: number
+    expireNow: () => void
+}
+
+const inFlightReadWaits = new Set<TrackedReadWait>()
+let pageHiddenAt: number | null = null
+let sleepWakeListenerInstalled = false
+
+function reapExpiredReadWaits(now: number): void {
+    for (const entry of [...inFlightReadWaits]) {
+        if (now - entry.startedAt >= entry.waitMs) {
+            entry.expireNow()
+        }
+    }
+}
+
+function handleDocumentVisibilityForReadWaits(): void {
+    if (typeof document === 'undefined') return
+    if (document.visibilityState === 'hidden') {
+        if (pageHiddenAt === null) {
+            pageHiddenAt = Date.now()
+        }
+        return
+    }
+    if (document.visibilityState === 'visible' && pageHiddenAt !== null) {
+        const hiddenMs = Date.now() - pageHiddenAt
+        pageHiddenAt = null
+        if (hiddenMs >= SLEEP_WAKE_CLEANUP_THRESHOLD_MS) {
+            reapExpiredReadWaits(Date.now())
+        }
+    }
+}
+
+function ensureSleepWakeListener(): void {
+    if (sleepWakeListenerInstalled || typeof document === 'undefined') return
+    sleepWakeListenerInstalled = true
+    if (document.visibilityState === 'hidden') {
+        pageHiddenAt = Date.now()
+    }
+    document.addEventListener('visibilitychange', handleDocumentVisibilityForReadWaits)
+}
+
 /**
  * Watches one request's wait for its answer. With no wait and no signal of the caller's the request
  * goes out as it is; with both, it goes out with a signal that aborts when either does, with the
  * reason of the one that did — the caller's cancel stays a cancel, and the wait running out is known
  * here as that. (`AbortSignal.any` is not in every browser the page runs in.)
  */
-function beginWait(callerSignal: AbortSignal | null | undefined, waitMs: number | null): Wait {
+function beginWait(
+    callerSignal: AbortSignal | null | undefined,
+    waitMs: number | null,
+    trackSleepExpiry: boolean = false
+): Wait {
     if (waitMs === null) return callerSignal ? { ...NOTHING_TO_STOP, signal: callerSignal } : NOTHING_TO_STOP
     const own = new AbortController()
     let gaveUp = false
-    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
-        timer = undefined
+    let tracked: TrackedReadWait | undefined
+    const triggerTimeout = () => {
+        if (timer !== undefined) {
+            clearTimeout(timer)
+            timer = undefined
+        }
+        if (tracked) {
+            inFlightReadWaits.delete(tracked)
+            tracked = undefined
+        }
+        if (gaveUp) return
         gaveUp = true
         // What `AbortSignal.timeout()` rejects with too: a request the page gave up on tells apart from one it cancelled.
         own.abort(new DOMException('No answer in time', 'TimeoutError'))
-    }, waitMs)
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(triggerTimeout, waitMs)
+    if (trackSleepExpiry) {
+        ensureSleepWakeListener()
+        tracked = {
+            startedAt: Date.now(),
+            waitMs,
+            expireNow: triggerTimeout
+        }
+        inFlightReadWaits.add(tracked)
+    }
     const stopWaiting = () => {
         if (timer !== undefined) clearTimeout(timer)
         timer = undefined
+        if (tracked) {
+            inFlightReadWaits.delete(tracked)
+            tracked = undefined
+        }
     }
     if (!callerSignal) return { signal: own.signal, gaveUp: () => gaveUp, stopWaiting }
     const either = new AbortController()
@@ -461,9 +566,12 @@ type ListResponse = MessagesResponse & { page: { rowHashes: NonNullable<Messages
 export class ApiClient {
     readonly hubClock = new HubClock()
     private token: string
+    /** Logical Hub origin: anchors credentials, ReadStateScope, and QueryCache identity. */
     private readonly baseUrl: string | null
+    private readonly getTransportOriginFn: (() => string | null) | null
+    private readonly endpointPool: EndpointPool | null
     private readonly getToken: (() => string | null) | null
-    private readonly onUnauthorized: (() => Promise<string | null>) | null
+    private readonly onUnauthorized: ((options?: { keepalive?: boolean }) => Promise<string | null>) | null
     /** Pages started before anything asked for them (`prefetchMessages`,
      *  `prefetchReconcileManifest`), by session and query: the first page and
      *  the reconcile's fingerprint list of one open are in flight together. */
@@ -477,6 +585,8 @@ export class ApiClient {
     constructor(token: string, options?: ApiClientOptions) {
         this.token = token
         this.baseUrl = options?.baseUrl ?? null
+        this.getTransportOriginFn = options?.getTransportOrigin ?? null
+        this.endpointPool = options?.endpointPool ?? null
         this.getToken = options?.getToken ?? null
         this.onUnauthorized = options?.onUnauthorized ?? null
     }
@@ -485,12 +595,56 @@ export class ApiClient {
         return `${sessionId}?${query}`
     }
 
-    private buildUrl(path: string): string {
-        if (!this.baseUrl) {
+    private resolvePool(): EndpointPool | null {
+        if (this.endpointPool) {
+            return this.endpointPool
+        }
+        if (this.baseUrl) {
+            return getConfiguredEndpointPool(this.baseUrl)
+        }
+        return null
+    }
+
+    /** Returns the logical Hub origin bound to credentials and cache scopes. */
+    getLogicalHubOrigin(): string | null {
+        return this.baseUrl
+    }
+
+    /** Returns the active transport origin used for outgoing HTTP requests. */
+    getActiveTransportOrigin(): string | null {
+        if (this.getTransportOriginFn) {
+            return this.getTransportOriginFn() ?? this.baseUrl
+        }
+        const pool = this.resolvePool()
+        if (pool) {
+            return pool.getActiveOrigin()
+        }
+        return this.baseUrl
+    }
+
+    private noteTransportResponse(origin: string | null, status: number): void {
+        const pool = this.resolvePool()
+        if (!pool) return
+        if (isTransportFailureStatus(status)) {
+            pool.reportFailure(origin ?? undefined, new ApiError(`HTTP ${status}`, status))
+        } else {
+            pool.reportSuccess(origin ?? undefined)
+        }
+    }
+
+    private noteTransportError(origin: string | null, error: unknown): void {
+        const pool = this.resolvePool()
+        if (!pool) return
+        pool.reportFailure(origin ?? undefined, error)
+    }
+
+    private buildUrl(path: string, transportOrigin?: string | null): string {
+        const origin = transportOrigin !== undefined ? transportOrigin : this.getActiveTransportOrigin()
+        if (!origin) {
             return path
         }
         try {
-            return new URL(path, this.baseUrl).toString()
+            return new URL(path, origin).toString()
         } catch {
             return path
         }
@@ -506,7 +660,11 @@ export class ApiClient {
         const { timeoutMs, signal, ...rest } = init ?? {}
         const method = (rest.method ?? 'GET').toUpperCase()
         const changesSomething = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
-        const waitMs = timeoutMs !== undefined ? timeoutMs : changesSomething ? WRITE_REQUEST_TIMEOUT_MS : null
+        const waitMs = timeoutMs !== undefined
+            ? timeoutMs
+            : changesSomething
+                ? WRITE_REQUEST_TIMEOUT_MS
+                : READ_REQUEST_TIMEOUT_MS
         const headers = new Headers(rest.headers)
         const liveToken = this.getToken ? this.getToken() : null
         const authToken = overrideToken !== undefined
@@ -521,19 +679,21 @@ export class ApiClient {
             headers.set('content-type', 'application/json')
         }
 
+        const requestOrigin = this.getActiveTransportOrigin()
         // The wait covers the answer's body too: headers that arrive and a body that does not is no answer.
-        const wait = beginWait(signal, waitMs)
+        const wait = beginWait(signal, waitMs, !changesSomething)
         try {
-            const res = await fetchThroughAuthProxy(this.buildUrl(path), {
+            const res = await fetchThroughAuthProxy(this.buildUrl(path, requestOrigin), {
                 ...rest,
                 headers,
                 ...(wait.signal ? { signal: wait.signal } : {})
             })
+            this.noteTransportResponse(requestOrigin, res.status)
 
             if (res.status === 401) {
                 wait.stopWaiting()
                 if (attempt === 0 && this.onUnauthorized) {
-                    const refreshed = await this.onUnauthorized()
+                    const refreshed = await this.onUnauthorized(rest.keepalive ? { keepalive: true } : undefined)
                     if (refreshed) {
                         this.token = refreshed
                         return await this.request<T>(path, init, attempt + 1, refreshed)
@@ -556,8 +716,9 @@ export class ApiClient {
             return await res.json() as T
         } catch (error) {
             // A browser rejects an aborted fetch with its own AbortError; the wait running out is told apart here.
-            if (wait.gaveUp()) throw new ApiTimeoutError(method, waitMs as number)
-            throw error
+            const thrown = wait.gaveUp() ? new ApiTimeoutError(method, waitMs as number) : error
+            this.noteTransportError(requestOrigin, thrown)
+            throw thrown
         } finally {
             wait.stopWaiting()
         }
@@ -565,14 +726,23 @@ export class ApiClient {
 
     async authenticate(
         auth: { initData: string } | { accessToken: string } | { passkeySession: string },
-        options?: { signal?: AbortSignal }
+        options?: { signal?: AbortSignal; keepalive?: boolean }
     ): Promise<AuthResponse> {
-        const res = await fetchThroughAuthProxy(this.buildUrl('/api/auth'), {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(auth),
-            ...(options?.signal ? { signal: options.signal } : {})
-        })
+        const requestOrigin = this.getActiveTransportOrigin()
+        let res: Response
+        try {
+            res = await fetchThroughAuthProxy(this.buildUrl('/api/auth', requestOrigin), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(auth),
+                ...(options?.signal ? { signal: options.signal } : {}),
+                ...(options?.keepalive ? { keepalive: true } : {})
+            })
+        } catch (error) {
+            this.noteTransportError(requestOrigin, error)
+            throw error
+        }
+        this.noteTransportResponse(requestOrigin, res.status)
 
         if (!res.ok) {
             let body: string
@@ -595,11 +765,19 @@ export class ApiClient {
 
     /** Unauthenticated JSON POST used by the passkey login ceremony. */
     private async postPublic<T>(path: string, body: unknown, label: string): Promise<T> {
-        const res = await fetchThroughAuthProxy(this.buildUrl(path), {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(body)
-        })
+        const requestOrigin = this.getActiveTransportOrigin()
+        let res: Response
+        try {
+            res = await fetchThroughAuthProxy(this.buildUrl(path, requestOrigin), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(body)
+            })
+        } catch (error) {
+            this.noteTransportError(requestOrigin, error)
+            throw error
+        }
+        this.noteTransportResponse(requestOrigin, res.status)
         if (!res.ok) {
             const text = await res.text().catch(() => '')
             const code = parseErrorCode(text)
@@ -620,8 +798,8 @@ export class ApiClient {
         return await this.postPublic('/api/passkey/browser/exchange', { code, verifier }, 'Passkey sign-in failed')
     }
 
-    async listPasskeys(): Promise<PasskeyListResponse> {
-        return await this.request<PasskeyListResponse>('/api/passkeys')
+    async listPasskeys(options?: { signal?: AbortSignal }): Promise<PasskeyListResponse> {
+        return await this.request<PasskeyListResponse>('/api/passkeys', options)
     }
 
     async deletePasskey(id: string): Promise<void> {
@@ -629,11 +807,19 @@ export class ApiClient {
     }
 
     async bind(auth: { initData: string; accessToken: string }): Promise<AuthResponse> {
-        const res = await fetchThroughAuthProxy(this.buildUrl('/api/bind'), {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(auth)
-        })
+        const requestOrigin = this.getActiveTransportOrigin()
+        let res: Response
+        try {
+            res = await fetchThroughAuthProxy(this.buildUrl('/api/bind', requestOrigin), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(auth)
+            })
+        } catch (error) {
+            this.noteTransportError(requestOrigin, error)
+            throw error
+        }
+        this.noteTransportResponse(requestOrigin, res.status)
 
         if (!res.ok) {
             const body = await res.text().catch(() => '')
@@ -668,21 +854,21 @@ export class ApiClient {
      *  reads them through optional chaining / `?? default` (audited), so the
      *  response still satisfies SessionsResponse. Detail flows must NOT pass
      *  slim; they use getSession() for full metadata. */
-    async getSessions(options?: { view?: 'slim' }): Promise<SessionsResponse> {
+    async getSessions(options?: { view?: 'slim'; signal?: AbortSignal }): Promise<SessionsResponse> {
         const query = options?.view === 'slim' ? '?view=slim' : ''
         const sample = this.hubClock.beginSample()
-        const response = await this.request<SessionsResponse>(`/api/sessions${query}`)
+        const response = await this.request<SessionsResponse>(`/api/sessions${query}`, { signal: options?.signal })
         if (response.serverTime !== undefined) this.hubClock.observe(response.serverTime, sample)
         return response
     }
 
-    async getScratchlistSessionIds(): Promise<string[]> {
-        const response = await this.request<ScratchlistSessionIdsResponse>('/api/sessions/scratchlist-status')
+    async getScratchlistSessionIds(options?: { signal?: AbortSignal }): Promise<string[]> {
+        const response = await this.request<ScratchlistSessionIdsResponse>('/api/sessions/scratchlist-status', options)
         return response.sessionIds
     }
 
-    async getHealth(): Promise<HubHealthResponse> {
-        return await this.request<HubHealthResponse>('/health')
+    async getHealth(options?: { signal?: AbortSignal }): Promise<HubHealthResponse> {
+        return await this.request<HubHealthResponse>('/health', options)
     }
 
     async searchSessionContent(
@@ -908,18 +1094,18 @@ export class ApiClient {
         })
     }
 
-    async getSession(sessionId: string): Promise<SessionResponse> {
-        return await this.request<SessionResponse>(`/api/sessions/${encodeURIComponent(sessionId)}`)
+    async getSession(sessionId: string, options?: { signal?: AbortSignal }): Promise<SessionResponse> {
+        return await this.request<SessionResponse>(`/api/sessions/${encodeURIComponent(sessionId)}`, options)
     }
 
     async getSessionExport(
         sessionId: string,
-        options?: { force?: boolean; signal?: AbortSignal }
+        options?: { force?: boolean; signal?: AbortSignal; timeoutMs?: number | null }
     ): Promise<HapiSessionExportResponse> {
         const query = options?.force ? '?force=true' : ''
         return await this.request<HapiSessionExportResponse>(
             `/api/sessions/${encodeURIComponent(sessionId)}/export${query}`,
-            { signal: options?.signal }
+            { signal: options?.signal, timeoutMs: options?.timeoutMs !== undefined ? options.timeoutMs : null }
         )
     }
 
@@ -1249,23 +1435,23 @@ export class ApiClient {
         )
     }
 
-    async getGitStatus(sessionId: string): Promise<GitCommandResponse> {
-        return await this.request<GitCommandResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/git-status`)
+    async getGitStatus(sessionId: string, options?: { signal?: AbortSignal }): Promise<GitCommandResponse> {
+        return await this.request<GitCommandResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/git-status`, options)
     }
 
-    async getGitDiffNumstat(sessionId: string, staged: boolean): Promise<GitCommandResponse> {
+    async getGitDiffNumstat(sessionId: string, staged: boolean, options?: { signal?: AbortSignal }): Promise<GitCommandResponse> {
         const params = new URLSearchParams()
         params.set('staged', staged ? 'true' : 'false')
-        return await this.request<GitCommandResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/git-diff-numstat?${params.toString()}`)
+        return await this.request<GitCommandResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/git-diff-numstat?${params.toString()}`, options)
     }
 
-    async getGitDiffFile(sessionId: string, path: string, staged?: boolean): Promise<GitCommandResponse> {
+    async getGitDiffFile(sessionId: string, path: string, staged?: boolean, options?: { signal?: AbortSignal }): Promise<GitCommandResponse> {
         const params = new URLSearchParams()
         params.set('path', path)
         if (staged !== undefined) {
             params.set('staged', staged ? 'true' : 'false')
         }
-        return await this.request<GitCommandResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/git-diff-file?${params.toString()}`)
+        return await this.request<GitCommandResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/git-diff-file?${params.toString()}`, options)
     }
 
     async searchSessionFiles(sessionId: string, query: string, limit?: number, signal?: AbortSignal): Promise<FileSearchResponse> {
@@ -1280,7 +1466,23 @@ export class ApiClient {
         return await this.request<FileSearchResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/files${qs ? `?${qs}` : ''}`, { signal })
     }
 
-    async getGeneratedImageBlob(sessionId: string, imageId: string, attempt: number = 0, overrideToken?: string | null): Promise<Blob> {
+    async getGeneratedImageBlob(
+        sessionId: string,
+        imageId: string,
+        options?: GeneratedImageRequestOptions
+    ): Promise<Blob> {
+        return await this.fetchGeneratedImageBlob(sessionId, imageId, options, 0)
+    }
+
+    private async fetchGeneratedImageBlob(
+        sessionId: string,
+        imageId: string,
+        options?: GeneratedImageRequestOptions,
+        attempt: number = 0,
+        overrideToken?: string | null
+    ): Promise<Blob> {
+        const { signal, timeoutMs } = options ?? {}
+        const waitMs = timeoutMs !== undefined ? timeoutMs : GENERATED_IMAGE_TIMEOUT_MS
         const headers = new Headers()
         const liveToken = this.getToken ? this.getToken() : null
         const authToken = overrideToken !== undefined
@@ -1289,34 +1491,52 @@ export class ApiClient {
         if (authToken) {
             headers.set('authorization', `Bearer ${authToken}`)
         }
-        const url = this.buildUrl(`/api/sessions/${encodeURIComponent(sessionId)}/generated-images/${encodeURIComponent(imageId)}`)
-        let res = await fetchThroughAuthProxy(url, { headers })
-        // Hub returns ETag + immutable Cache-Control (#927). Default fetch cache stores 200
-        // responses so remounts avoid RPC; on 304 the body is empty — read from cache.
-        if (res.status === 304) {
-            res = await fetchThroughAuthProxy(url, { headers, cache: 'force-cache' })
-        }
-        if (res.status === 401 && attempt === 0 && this.onUnauthorized) {
-            const refreshed = await this.onUnauthorized()
-            if (refreshed) {
-                this.token = refreshed
-                return await this.getGeneratedImageBlob(sessionId, imageId, attempt + 1, refreshed)
+        const requestOrigin = this.getActiveTransportOrigin()
+        const url = this.buildUrl(`/api/sessions/${encodeURIComponent(sessionId)}/generated-images/${encodeURIComponent(imageId)}`, requestOrigin)
+        const wait = beginWait(signal, waitMs, true)
+        try {
+            const fetchInit: RequestInit = {
+                headers,
+                ...(wait.signal ? { signal: wait.signal } : {})
             }
+            let res = await fetchThroughAuthProxy(url, fetchInit)
+            this.noteTransportResponse(requestOrigin, res.status)
+            // Hub returns ETag + immutable Cache-Control (#927). Default fetch cache stores 200
+            // responses so remounts avoid RPC; on 304 the body is empty — read from cache.
+            if (res.status === 304) {
+                res = await fetchThroughAuthProxy(url, { ...fetchInit, cache: 'force-cache' })
+            }
+            if (res.status === 401 && attempt === 0 && this.onUnauthorized) {
+                wait.stopWaiting()
+                const refreshed = await this.onUnauthorized()
+                if (refreshed) {
+                    this.token = refreshed
+                    return await this.fetchGeneratedImageBlob(sessionId, imageId, options, attempt + 1, refreshed)
+                }
+            }
+            if (!res.ok) {
+                const body = await res.text().catch(() => undefined)
+                const code = body ? parseErrorCode(body) : undefined
+                throw new ApiError(`HTTP ${res.status}`, res.status, code, body)
+            }
+            return await res.blob()
+        } catch (error) {
+            const thrown = wait.gaveUp() ? new ApiTimeoutError('GET', waitMs as number) : error
+            this.noteTransportError(requestOrigin, thrown)
+            throw thrown
+        } finally {
+            wait.stopWaiting()
         }
-        if (!res.ok) {
-            throw new ApiError(`HTTP ${res.status}`, res.status, undefined, await res.text().catch(() => undefined))
-        }
-        return await res.blob()
     }
 
-    async readSessionFile(sessionId: string, path: string, maxBytes?: number): Promise<FileReadResponse> {
+    async readSessionFile(sessionId: string, path: string, maxBytes?: number, options?: { signal?: AbortSignal }): Promise<FileReadResponse> {
         const params = new URLSearchParams()
         params.set('path', path)
         if (maxBytes !== undefined) params.set('maxBytes', String(maxBytes))
-        return await this.request<FileReadResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/file?${params.toString()}`)
+        return await this.request<FileReadResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/file?${params.toString()}`, options)
     }
 
-    async listSessionDirectory(sessionId: string, path?: string): Promise<ListDirectoryResponse> {
+    async listSessionDirectory(sessionId: string, path?: string, options?: { signal?: AbortSignal }): Promise<ListDirectoryResponse> {
         const params = new URLSearchParams()
         if (path) {
             params.set('path', path)
@@ -1324,28 +1544,37 @@ export class ApiClient {
 
         const qs = params.toString()
         return await this.request<ListDirectoryResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/directory${qs ? `?${qs}` : ''}`
+            `/api/sessions/${encodeURIComponent(sessionId)}/directory${qs ? `?${qs}` : ''}`,
+            options
         )
     }
 
-    async uploadFile(sessionId: string, filename: string, content: string, mimeType: string): Promise<UploadFileResponse> {
-        // No wait of the page's: the file is as long on its way up as the line takes to carry it.
+    async uploadFile(
+        sessionId: string,
+        filename: string,
+        content: string,
+        mimeType: string,
+        options?: { signal?: AbortSignal; timeoutMs?: number | null }
+    ): Promise<UploadFileResponse> {
+        // No wait of the page's by default: the file is as long on its way up as the line takes to carry it.
         return await this.request<UploadFileResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/upload`, {
             method: 'POST',
             body: JSON.stringify({ filename, content, mimeType }),
-            timeoutMs: null
+            signal: options?.signal,
+            timeoutMs: options?.timeoutMs !== undefined ? options.timeoutMs : null
         })
     }
 
     async initChunkedUpload(
         sessionId: string,
         payload: InitChunkedUploadRequest,
-        options?: { signal?: AbortSignal }
+        options?: { signal?: AbortSignal; timeoutMs?: number | null }
     ): Promise<InitChunkedUploadResponse> {
         return await this.request<InitChunkedUploadResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/uploads`, {
             method: 'POST',
             body: JSON.stringify(payload),
-            signal: options?.signal
+            signal: options?.signal,
+            ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {})
         })
     }
 
@@ -1354,7 +1583,7 @@ export class ApiClient {
         uploadId: string,
         index: number,
         chunk: Blob | ArrayBuffer | Uint8Array,
-        options?: { signal?: AbortSignal }
+        options?: { signal?: AbortSignal; timeoutMs?: number | null }
     ): Promise<UploadChunkResponse> {
         return await this.request<UploadChunkResponse>(
             `/api/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(uploadId)}/chunk?index=${index}`,
@@ -1363,8 +1592,8 @@ export class ApiClient {
                 headers: { 'content-type': 'application/octet-stream' },
                 body: chunk as BodyInit,
                 signal: options?.signal,
-                // No wait of the page's: the chunk is as long on its way up as the line takes to carry it.
-                timeoutMs: null
+                // Callers (e.g. chunked attachment upload) can supply a per-chunk timeout.
+                timeoutMs: options?.timeoutMs !== undefined ? options.timeoutMs : null
             }
         )
     }
@@ -1372,7 +1601,7 @@ export class ApiClient {
     async finalizeChunkedUpload(
         sessionId: string,
         uploadId: string,
-        options?: { signal?: AbortSignal }
+        options?: { signal?: AbortSignal; timeoutMs?: number | null }
     ): Promise<UploadFileResponse> {
         return await this.request<UploadFileResponse>(
             `/api/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(uploadId)}/finalize`,
@@ -1380,7 +1609,7 @@ export class ApiClient {
                 method: 'POST',
                 signal: options?.signal,
                 // The hub gives the CLI 60s to write the file out.
-                timeoutMs: null
+                timeoutMs: options?.timeoutMs !== undefined ? options.timeoutMs : null
             }
         )
     }
@@ -1416,9 +1645,10 @@ export class ApiClient {
         return response.sessionId
     }
 
-    async getCursorChatStoreStatus(sessionId: string): Promise<CursorChatStoreStatus> {
+    async getCursorChatStoreStatus(sessionId: string, options?: { signal?: AbortSignal }): Promise<CursorChatStoreStatus> {
         return await this.request<CursorChatStoreStatus>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/cursor-chat-store`
+            `/api/sessions/${encodeURIComponent(sessionId)}/cursor-chat-store`,
+            options
         )
     }
 
@@ -1458,9 +1688,10 @@ export class ApiClient {
         )
     }
 
-    async listSessionTasks(sessionId: string): Promise<SessionTaskListResponse> {
+    async listSessionTasks(sessionId: string, options?: { signal?: AbortSignal }): Promise<SessionTaskListResponse> {
         return await this.request<SessionTaskListResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/tasks`
+            `/api/sessions/${encodeURIComponent(sessionId)}/tasks`,
+            options
         )
     }
 
@@ -1504,10 +1735,11 @@ export class ApiClient {
     }
 
     /** The newest runs of a session's tasks first; at most `limit` (200 at most, 50 by the hub's default). */
-    async listSessionTaskRuns(sessionId: string, limit?: number): Promise<SessionTaskRunListResponse> {
+    async listSessionTaskRuns(sessionId: string, limit?: number, options?: { signal?: AbortSignal }): Promise<SessionTaskRunListResponse> {
         const query = limit !== undefined ? `?limit=${limit}` : ''
         return await this.request<SessionTaskRunListResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/tasks/history${query}`
+            `/api/sessions/${encodeURIComponent(sessionId)}/tasks/history${query}`,
+            options
         )
     }
 
@@ -1516,8 +1748,8 @@ export class ApiClient {
     // return bodies the contract does not name yet, so those are not read:
     // callers refetch the item list and the needs-you feed after a write.
 
-    async listBots(): Promise<BotListResponse> {
-        return await this.request<BotListResponse>('/api/bots')
+    async listBots(options?: { signal?: AbortSignal }): Promise<BotListResponse> {
+        return await this.request<BotListResponse>('/api/bots', options)
     }
 
     async createBot(request: CreateBotRequest): Promise<BotResponse> {
@@ -1527,8 +1759,8 @@ export class ApiClient {
         })
     }
 
-    async getBot(botId: string): Promise<BotResponse> {
-        return await this.request<BotResponse>(`/api/bots/${encodeURIComponent(botId)}`)
+    async getBot(botId: string, options?: { signal?: AbortSignal }): Promise<BotResponse> {
+        return await this.request<BotResponse>(`/api/bots/${encodeURIComponent(botId)}`, options)
     }
 
     async updateBot(botId: string, request: UpdateBotRequest): Promise<BotResponse> {
@@ -1543,8 +1775,8 @@ export class ApiClient {
         return await this.request<BotDeletedResponse>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' })
     }
 
-    async listBotItems(botId: string): Promise<BotItemListResponse> {
-        return await this.request<BotItemListResponse>(`/api/bots/${encodeURIComponent(botId)}/items`)
+    async listBotItems(botId: string, options?: { signal?: AbortSignal }): Promise<BotItemListResponse> {
+        return await this.request<BotItemListResponse>(`/api/bots/${encodeURIComponent(botId)}/items`, options)
     }
 
     async createBotItem(botId: string, request: CreateBotItemRequest): Promise<void> {
@@ -1577,18 +1809,19 @@ export class ApiClient {
         })
     }
 
-    async listBotItemEvents(botId: string, itemId: string): Promise<BotItemEventsResponse> {
+    async listBotItemEvents(botId: string, itemId: string, options?: { signal?: AbortSignal }): Promise<BotItemEventsResponse> {
         return await this.request<BotItemEventsResponse>(
-            `/api/bots/${encodeURIComponent(botId)}/items/${encodeURIComponent(itemId)}/events`
+            `/api/bots/${encodeURIComponent(botId)}/items/${encodeURIComponent(itemId)}/events`,
+            options
         )
     }
 
-    async listBotNeedsYou(botId: string): Promise<NeedsYouResponse> {
-        return await this.request<NeedsYouResponse>(`/api/bots/${encodeURIComponent(botId)}/needs-you`)
+    async listBotNeedsYou(botId: string, options?: { signal?: AbortSignal }): Promise<NeedsYouResponse> {
+        return await this.request<NeedsYouResponse>(`/api/bots/${encodeURIComponent(botId)}/needs-you`, options)
     }
 
-    async listBotWorkers(botId: string): Promise<BotWorkersResponse> {
-        return await this.request<BotWorkersResponse>(`/api/bots/${encodeURIComponent(botId)}/workers`)
+    async listBotWorkers(botId: string, options?: { signal?: AbortSignal }): Promise<BotWorkersResponse> {
+        return await this.request<BotWorkersResponse>(`/api/bots/${encodeURIComponent(botId)}/workers`, options)
     }
 
     /**
@@ -1726,9 +1959,14 @@ export class ApiClient {
         })
     }
 
-    async bridgeModelError(sessionId: string, eventId: string): Promise<{ ok: boolean; reason?: string }> {
+    async bridgeModelError(
+        sessionId: string,
+        eventId: string,
+        options?: RequestSignalOptions
+    ): Promise<{ ok: boolean; reason?: string }> {
         const path = `/api/sessions/${encodeURIComponent(sessionId)}/model-error/bridge`
-        const tryOnce = async (overrideToken: string | null): Promise<Response> => {
+        const waitMs = options?.timeoutMs !== undefined ? options.timeoutMs : WRITE_REQUEST_TIMEOUT_MS
+        const tryOnce = async (overrideToken: string | null, waitSignal?: AbortSignal): Promise<Response> => {
             const headers = new Headers({ 'content-type': 'application/json' })
             const liveToken = this.getToken ? this.getToken() : null
             const authToken = overrideToken ?? liveToken ?? this.token
@@ -1738,18 +1976,33 @@ export class ApiClient {
             return fetchThroughAuthProxy(this.buildUrl(path), {
                 method: 'POST',
                 headers,
-                body: JSON.stringify({ eventId })
+                body: JSON.stringify({ eventId }),
+                ...(waitSignal ? { signal: waitSignal } : {})
             })
         }
 
-        let res = await tryOnce(null)
-        if (res.status === 401 && this.onUnauthorized) {
-            const refreshed = await this.onUnauthorized()
-            if (refreshed) {
-                this.token = refreshed
-                res = await tryOnce(refreshed)
+        const runAttempt = async (overrideToken: string | null): Promise<Response> => {
+            const wait = beginWait(options?.signal, waitMs)
+            try {
+                const res = await tryOnce(overrideToken, wait.signal)
+                if (res.status === 401 && overrideToken === null && this.onUnauthorized) {
+                    wait.stopWaiting()
+                    const refreshed = await this.onUnauthorized()
+                    if (refreshed) {
+                        this.token = refreshed
+                        return await runAttempt(refreshed)
+                    }
+                }
+                return res
+            } catch (error) {
+                if (wait.gaveUp()) throw new ApiTimeoutError('POST', waitMs as number)
+                throw error
+            } finally {
+                wait.stopWaiting()
             }
         }
+
+        const res = await runAttempt(null)
         if (res.status === 401) {
             throw new Error('Session expired. Please sign in again.')
         }
@@ -1819,26 +2072,50 @@ export class ApiClient {
      * `request()` helper so an expired JWT silently re-auths instead of
      * hard-failing the migration dialog (Codex review #34 P2).
      */
-    async migrateCursorSessionToAcp(sessionId: string, body: CursorMigrateToAcpRequest = {}): Promise<CursorMigrateOutcome> {
+    async migrateCursorSessionToAcp(
+        sessionId: string,
+        body: CursorMigrateToAcpRequest = {},
+        options?: RequestSignalOptions
+    ): Promise<CursorMigrateOutcome> {
         const path = `/api/sessions/${encodeURIComponent(sessionId)}/migrate-to-acp`
-        const tryOnce = async (overrideToken: string | null): Promise<Response> => {
+        const waitMs = options?.timeoutMs !== undefined ? options.timeoutMs : WRITE_REQUEST_TIMEOUT_MS
+        const tryOnce = async (overrideToken: string | null, waitSignal?: AbortSignal): Promise<Response> => {
             const headers = new Headers({ 'content-type': 'application/json' })
             const liveToken = this.getToken ? this.getToken() : null
             const authToken = overrideToken ?? liveToken ?? this.token
             if (authToken) {
                 headers.set('authorization', `Bearer ${authToken}`)
             }
-            return fetchThroughAuthProxy(this.buildUrl(path), { method: 'POST', headers, body: JSON.stringify(body) })
+            return fetchThroughAuthProxy(this.buildUrl(path), {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(body),
+                ...(waitSignal ? { signal: waitSignal } : {})
+            })
         }
 
-        let res = await tryOnce(null)
-        if (res.status === 401 && this.onUnauthorized) {
-            const refreshed = await this.onUnauthorized()
-            if (refreshed) {
-                this.token = refreshed
-                res = await tryOnce(refreshed)
+        const runAttempt = async (overrideToken: string | null): Promise<Response> => {
+            const wait = beginWait(options?.signal, waitMs)
+            try {
+                const res = await tryOnce(overrideToken, wait.signal)
+                if (res.status === 401 && overrideToken === null && this.onUnauthorized) {
+                    wait.stopWaiting()
+                    const refreshed = await this.onUnauthorized()
+                    if (refreshed) {
+                        this.token = refreshed
+                        return await runAttempt(refreshed)
+                    }
+                }
+                return res
+            } catch (error) {
+                if (wait.gaveUp()) throw new ApiTimeoutError('POST', waitMs as number)
+                throw error
+            } finally {
+                wait.stopWaiting()
             }
         }
+
+        const res = await runAttempt(null)
         if (res.status === 401) {
             throw new Error('Session expired. Please sign in again.')
         }
@@ -1940,8 +2217,8 @@ export class ApiClient {
         })
     }
 
-    async getMachines(): Promise<MachinesResponse> {
-        return await this.request<MachinesResponse>('/api/machines')
+    async getMachines(options?: { signal?: AbortSignal }): Promise<MachinesResponse> {
+        return await this.request<MachinesResponse>('/api/machines', options)
     }
 
     /** Pass an empty string to clear the custom name and fall back to the hostname. */
@@ -1952,12 +2229,12 @@ export class ApiClient {
         })
     }
 
-    async getSqliteStorageUsage(): Promise<SqliteStorageUsageResponse> {
-        return await this.request<SqliteStorageUsageResponse>('/api/storage/sqlite')
+    async getSqliteStorageUsage(options?: { signal?: AbortSignal }): Promise<SqliteStorageUsageResponse> {
+        return await this.request<SqliteStorageUsageResponse>('/api/storage/sqlite', options)
     }
 
-    async getHubSettings(): Promise<HubSettingsResponse> {
-        return await this.request<HubSettingsResponse>('/api/hub-settings')
+    async getHubSettings(options?: { signal?: AbortSignal }): Promise<HubSettingsResponse> {
+        return await this.request<HubSettingsResponse>('/api/hub-settings', options)
     }
 
     async updateHubSettings(settings: UpdateHubSettingsRequest): Promise<HubSettingsResponse> {
@@ -1967,8 +2244,8 @@ export class ApiClient {
         })
     }
 
-    async getAgentModelConfig(): Promise<AgentModelConfigStatusResponse> {
-        return await this.request<AgentModelConfigStatusResponse>('/api/agent-model-config')
+    async getAgentModelConfig(options?: { signal?: AbortSignal }): Promise<AgentModelConfigStatusResponse> {
+        return await this.request<AgentModelConfigStatusResponse>('/api/agent-model-config', options)
     }
 
     async updateAgentModelConfig(
@@ -2001,8 +2278,8 @@ export class ApiClient {
         )
     }
 
-    async getModelCatalog(): Promise<ModelCatalogStatusResponse> {
-        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog')
+    async getModelCatalog(options?: { signal?: AbortSignal }): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog', options)
     }
 
     /**
@@ -2010,8 +2287,11 @@ export class ApiClient {
      * calls its sessions asked for and the ones it made for other machines. Never a key, a token,
      * or anything that was said.
      */
-    async getModelCatalogCalls(machineId: string): Promise<ModelCallAuditResponse> {
-        return await this.request<ModelCallAuditResponse>(`/api/model-catalog/calls?machineId=${encodeURIComponent(machineId)}`)
+    async getModelCatalogCalls(machineId: string, options?: { signal?: AbortSignal }): Promise<ModelCallAuditResponse> {
+        return await this.request<ModelCallAuditResponse>(
+            `/api/model-catalog/calls?machineId=${encodeURIComponent(machineId)}`,
+            options
+        )
     }
 
     async updateModelCatalogSource(
@@ -2099,22 +2379,24 @@ export class ApiClient {
 
     async getUsageSummary(
         range: '7d' | '30d' | 'all' = '7d',
-        timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+        timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        options?: { signal?: AbortSignal }
     ): Promise<UsageSummaryResponse> {
         const params = new URLSearchParams({
             range,
             timeZone
         })
-        return await this.request<UsageSummaryResponse>(`/api/usage/summary?${params.toString()}`)
+        return await this.request<UsageSummaryResponse>(`/api/usage/summary?${params.toString()}`, options)
     }
 
-    async getUsageQuotas(refresh?: boolean): Promise<UsageQuotasResponse> {
-        return await this.request<UsageQuotasResponse>(`/api/usage/quotas${refresh ? '?refresh=1' : ''}`)
+    async getUsageQuotas(refresh?: boolean, options?: { signal?: AbortSignal }): Promise<UsageQuotasResponse> {
+        return await this.request<UsageQuotasResponse>(`/api/usage/quotas${refresh ? '?refresh=1' : ''}`, options)
     }
 
-    async getMachineAgentQuotas(machineId: string, refresh?: boolean): Promise<AgentQuotasResponse> {
+    async getMachineAgentQuotas(machineId: string, refresh?: boolean, options?: { signal?: AbortSignal }): Promise<AgentQuotasResponse> {
         return await this.request<AgentQuotasResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/agent-quotas${refresh ? '?refresh=1' : ''}`
+            `/api/machines/${encodeURIComponent(machineId)}/agent-quotas${refresh ? '?refresh=1' : ''}`,
+            options
         )
     }
 
@@ -2139,9 +2421,10 @@ export class ApiClient {
         )
     }
 
-    async getMachineAgentAvailability(machineId: string): Promise<AgentAvailabilityResponse> {
+    async getMachineAgentAvailability(machineId: string, options?: { signal?: AbortSignal }): Promise<AgentAvailabilityResponse> {
         return await this.request<AgentAvailabilityResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/agent-availability`
+            `/api/machines/${encodeURIComponent(machineId)}/agent-availability`,
+            options
         )
     }
 
@@ -2198,60 +2481,69 @@ export class ApiClient {
 
     async getMachineAgyModels(
         machineId: string,
-        options?: { refresh?: boolean }
+        options?: { refresh?: boolean; signal?: AbortSignal }
     ): Promise<AgyModelsResponse> {
         // Without `refresh` the machine may answer from its cached catalog.
         const query = options?.refresh ? '?refresh=true' : ''
         return await this.request<AgyModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/agy-models${query}`
+            `/api/machines/${encodeURIComponent(machineId)}/agy-models${query}`,
+            { signal: options?.signal }
         )
     }
 
-    async getMachineClaudeModels(machineId: string): Promise<ClaudeModelsResponse> {
+    async getMachineClaudeModels(machineId: string, options?: { signal?: AbortSignal }): Promise<ClaudeModelsResponse> {
         return await this.request<ClaudeModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/claude-models`
+            `/api/machines/${encodeURIComponent(machineId)}/claude-models`,
+            options
         )
     }
 
-    async getMachineDshModels(machineId: string): Promise<DshModelsResponse> {
+    async getMachineDshModels(machineId: string, options?: { signal?: AbortSignal }): Promise<DshModelsResponse> {
         return await this.request<DshModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/dsh-models`
+            `/api/machines/${encodeURIComponent(machineId)}/dsh-models`,
+            options
         )
     }
 
-    async getMachinePiModels(machineId: string): Promise<PiModelsResponse> {
+    async getMachinePiModels(machineId: string, options?: { signal?: AbortSignal }): Promise<PiModelsResponse> {
         return await this.request<PiModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/pi-models`
+            `/api/machines/${encodeURIComponent(machineId)}/pi-models`,
+            options
         )
     }
 
-    async getMachineCodexModels(machineId: string): Promise<CodexModelsResponse> {
+    async getMachineCodexModels(machineId: string, options?: { signal?: AbortSignal }): Promise<CodexModelsResponse> {
         return await this.request<CodexModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/codex-models`
+            `/api/machines/${encodeURIComponent(machineId)}/codex-models`,
+            options
         )
     }
 
-    async getSessionCodexModels(sessionId: string): Promise<CodexModelsResponse> {
+    async getSessionCodexModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<CodexModelsResponse> {
         return await this.request<CodexModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/codex-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/codex-models`,
+            options
         )
     }
 
-    async getSessionOpencodeModels(sessionId: string): Promise<OpencodeModelsResponse> {
+    async getSessionOpencodeModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<OpencodeModelsResponse> {
         return await this.request<OpencodeModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/opencode-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/opencode-models`,
+            options
         )
     }
 
-    async getSessionOpencodeReasoningEffortOptions(sessionId: string): Promise<OpencodeReasoningEffortResponse> {
+    async getSessionOpencodeReasoningEffortOptions(sessionId: string, options?: { signal?: AbortSignal }): Promise<OpencodeReasoningEffortResponse> {
         return await this.request<OpencodeReasoningEffortResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/opencode-reasoning-effort-options`
+            `/api/sessions/${encodeURIComponent(sessionId)}/opencode-reasoning-effort-options`,
+            options
         )
     }
 
-    async getSessionCursorModels(sessionId: string): Promise<CursorModelsResponse> {
+    async getSessionCursorModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<CursorModelsResponse> {
         return await this.request<CursorModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/cursor-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/cursor-models`,
+            options
         )
     }
 
@@ -2263,77 +2555,89 @@ export class ApiClient {
         )
     }
 
-    async getMachineCursorModels(machineId: string): Promise<CursorModelsResponse> {
+    async getMachineCursorModels(machineId: string, options?: { signal?: AbortSignal }): Promise<CursorModelsResponse> {
         return await this.request<CursorModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/cursor-models`
+            `/api/machines/${encodeURIComponent(machineId)}/cursor-models`,
+            options
         )
     }
 
-    async getMachineOpencodeModelsForCwd(machineId: string, cwd: string): Promise<OpencodeModelsResponse> {
+    async getMachineOpencodeModelsForCwd(machineId: string, cwd: string, options?: { signal?: AbortSignal }): Promise<OpencodeModelsResponse> {
         return await this.request<OpencodeModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/opencode-models?cwd=${encodeURIComponent(cwd)}`
+            `/api/machines/${encodeURIComponent(machineId)}/opencode-models?cwd=${encodeURIComponent(cwd)}`,
+            options
         )
     }
 
-    async getMachineOpencodeModelVariants(machineId: string, cwd?: string | null): Promise<OpencodeModelVariantsResponse> {
+    async getMachineOpencodeModelVariants(machineId: string, cwd?: string | null, options?: { signal?: AbortSignal }): Promise<OpencodeModelVariantsResponse> {
         return await this.request<OpencodeModelVariantsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/opencode-model-variants${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`
+            `/api/machines/${encodeURIComponent(machineId)}/opencode-model-variants${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`,
+            options
         )
     }
 
-    async getMachineGrokModelsForCwd(machineId: string, cwd: string): Promise<GrokModelsResponse> {
+    async getMachineGrokModelsForCwd(machineId: string, cwd: string, options?: { signal?: AbortSignal }): Promise<GrokModelsResponse> {
         return await this.request<GrokModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/grok-models?cwd=${encodeURIComponent(cwd)}`
+            `/api/machines/${encodeURIComponent(machineId)}/grok-models?cwd=${encodeURIComponent(cwd)}`,
+            options
         )
     }
 
-    async getMachineCopilotModelsForCwd(machineId: string, cwd: string): Promise<CopilotModelsResponse> {
+    async getMachineCopilotModelsForCwd(machineId: string, cwd: string, options?: { signal?: AbortSignal }): Promise<CopilotModelsResponse> {
         return await this.request<CopilotModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/copilot-models?cwd=${encodeURIComponent(cwd)}`
+            `/api/machines/${encodeURIComponent(machineId)}/copilot-models?cwd=${encodeURIComponent(cwd)}`,
+            options
         )
     }
 
-    async getMachineKimiModelsForCwd(machineId: string, cwd: string): Promise<KimiModelsResponse> {
+    async getMachineKimiModelsForCwd(machineId: string, cwd: string, options?: { signal?: AbortSignal }): Promise<KimiModelsResponse> {
         return await this.request<KimiModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/kimi-models?cwd=${encodeURIComponent(cwd)}`
+            `/api/machines/${encodeURIComponent(machineId)}/kimi-models?cwd=${encodeURIComponent(cwd)}`,
+            options
         )
     }
 
-    async getSessionKimiModels(sessionId: string): Promise<KimiModelsResponse> {
+    async getSessionKimiModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<KimiModelsResponse> {
         return await this.request<KimiModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/kimi-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/kimi-models`,
+            options
         )
     }
 
-    async getSessionDshModels(sessionId: string): Promise<DshModelsResponse> {
+    async getSessionDshModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<DshModelsResponse> {
         return await this.request<DshModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/dsh-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/dsh-models`,
+            options
         )
     }
 
-    async getSessionHermesModels(sessionId: string): Promise<HermesModelsResponse> {
+    async getSessionHermesModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<HermesModelsResponse> {
         return await this.request<HermesModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/hermes-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/hermes-models`,
+            options
         )
     }
 
     // ZCode rides the same opaque ACP config-option catalog shape as hermes
     // (`providerId\modelId` values); the hub route mirrors hermes-models.
-    async getSessionZcodeModels(sessionId: string): Promise<HermesModelsResponse> {
+    async getSessionZcodeModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<HermesModelsResponse> {
         return await this.request<HermesModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/zcode-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/zcode-models`,
+            options
         )
     }
 
-    async getSessionGrokModels(sessionId: string): Promise<GrokModelsResponse> {
+    async getSessionGrokModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<GrokModelsResponse> {
         return await this.request<GrokModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/grok-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/grok-models`,
+            options
         )
     }
 
-    async getSessionCopilotModels(sessionId: string): Promise<CopilotModelsResponse> {
+    async getSessionCopilotModels(sessionId: string, options?: { signal?: AbortSignal }): Promise<CopilotModelsResponse> {
         return await this.request<CopilotModelsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/copilot-models`
+            `/api/sessions/${encodeURIComponent(sessionId)}/copilot-models`,
+            options
         )
     }
 
@@ -2344,33 +2648,38 @@ export class ApiClient {
         })
     }
 
-    async getSessionCopilotReasoningEffortOptions(sessionId: string): Promise<CopilotReasoningEffortResponse> {
+    async getSessionCopilotReasoningEffortOptions(sessionId: string, options?: { signal?: AbortSignal }): Promise<CopilotReasoningEffortResponse> {
         return await this.request<CopilotReasoningEffortResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/copilot-reasoning-effort-options`
+            `/api/sessions/${encodeURIComponent(sessionId)}/copilot-reasoning-effort-options`,
+            options
         )
     }
 
-    async getSessionKimiReasoningEffortOptions(sessionId: string): Promise<KimiReasoningEffortResponse> {
+    async getSessionKimiReasoningEffortOptions(sessionId: string, options?: { signal?: AbortSignal }): Promise<KimiReasoningEffortResponse> {
         return await this.request<KimiReasoningEffortResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/kimi-reasoning-effort-options`
+            `/api/sessions/${encodeURIComponent(sessionId)}/kimi-reasoning-effort-options`,
+            options
         )
     }
 
-    async getSessionGrokReasoningEffortOptions(sessionId: string): Promise<GrokReasoningEffortResponse> {
+    async getSessionGrokReasoningEffortOptions(sessionId: string, options?: { signal?: AbortSignal }): Promise<GrokReasoningEffortResponse> {
         return await this.request<GrokReasoningEffortResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/grok-reasoning-effort-options`
+            `/api/sessions/${encodeURIComponent(sessionId)}/grok-reasoning-effort-options`,
+            options
         )
     }
 
-    async getSlashCommands(sessionId: string): Promise<SlashCommandsResponse> {
+    async getSlashCommands(sessionId: string, options?: { signal?: AbortSignal }): Promise<SlashCommandsResponse> {
         return await this.request<SlashCommandsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/slash-commands`
+            `/api/sessions/${encodeURIComponent(sessionId)}/slash-commands`,
+            options
         )
     }
 
-    async getSkills(sessionId: string): Promise<SkillsResponse> {
+    async getSkills(sessionId: string, options?: { signal?: AbortSignal }): Promise<SkillsResponse> {
         return await this.request<SkillsResponse>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/skills`
+            `/api/sessions/${encodeURIComponent(sessionId)}/skills`,
+            options
         )
     }
 
@@ -2388,12 +2697,12 @@ export class ApiClient {
         })
     }
 
-    async getFeatures(): Promise<{
+    async getFeatures(options?: { signal?: AbortSignal }): Promise<{
         githubPrAwareness: { enabled: boolean; source: 'env' | 'file' | 'default' }
         prChipDisplay: import('@hapi/protocol').PrChipDisplayProfile
         inputTranslation?: { available: boolean }
     }> {
-        return await this.request('/api/features')
+        return await this.request('/api/features', options)
     }
 
     /**
@@ -2401,7 +2710,7 @@ export class ApiClient {
      * round trip. Payloads are byte-compatible with their standalone
      * endpoints so the caller can seed the per-key query caches directly.
      */
-    async getBootstrap(): Promise<{
+    async getBootstrap(options?: { signal?: AbortSignal }): Promise<{
         sessions: unknown[]
         machines: MachinesResponse['machines']
         features: {
@@ -2410,7 +2719,7 @@ export class ApiClient {
         }
         voiceBackend: { backend: string | null; backends: string[] }
     }> {
-        return await this.request('/api/bootstrap')
+        return await this.request('/api/bootstrap', options)
     }
 
     async patchFeatures(patch: { githubPrAwareness?: boolean }): Promise<{
@@ -2493,8 +2802,8 @@ export class ApiClient {
      * a delete — the hub refuses DELETE /sessions/:id with 409 while any
      * running job outlives the session.
      */
-    async listSessionJobs(sessionId: string): Promise<{ jobs: AttachedJob[]; primary: AttachedJob | null }> {
-        return await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/jobs`)
+    async listSessionJobs(sessionId: string, options?: { signal?: AbortSignal }): Promise<{ jobs: AttachedJob[]; primary: AttachedJob | null }> {
+        return await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/jobs`, options)
     }
 
     async deleteSessionJob(sessionId: string, jobKey: string): Promise<{ ok: true }> {
@@ -2511,7 +2820,7 @@ export class ApiClient {
      * updates can reconcile with the hub-stamped `updatedAt`.
      */
 
-    async getScratchlist(sessionId: string): Promise<{
+    async getScratchlist(sessionId: string, options?: { signal?: AbortSignal }): Promise<{
         entries: Array<{
             entryId: string
             text: string
@@ -2521,7 +2830,8 @@ export class ApiClient {
         }>
     }> {
         return await this.request(
-            `/api/sessions/${encodeURIComponent(sessionId)}/scratchlist`
+            `/api/sessions/${encodeURIComponent(sessionId)}/scratchlist`,
+            options
         )
     }
 
@@ -2547,23 +2857,65 @@ export class ApiClient {
         )
     }
 
-    async fetchScratchlistAttachmentBlob(sessionId: string, attachmentId: string): Promise<Blob> {
+    private async fetchBlobWithAuth(
+        path: string,
+        errorLabel: string,
+        options?: RequestSignalOptions,
+        attempt: number = 0,
+        overrideToken?: string | null
+    ): Promise<Blob> {
+        const { signal, timeoutMs } = options ?? {}
+        const waitMs = timeoutMs !== undefined ? timeoutMs : READ_REQUEST_TIMEOUT_MS
         const headers = new Headers()
         const liveToken = this.getToken ? this.getToken() : null
-        const authToken = liveToken ?? this.token
+        const authToken = overrideToken !== undefined
+            ? (overrideToken ?? (liveToken ?? this.token))
+            : (liveToken ?? this.token)
         if (authToken) {
             headers.set('authorization', `Bearer ${authToken}`)
         }
-        const response = await fetchThroughAuthProxy(
-            this.buildUrl(
-                `/api/sessions/${encodeURIComponent(sessionId)}/scratchlist/attachments/${encodeURIComponent(attachmentId)}`
-            ),
-            { headers }
-        )
-        if (!response.ok) {
-            throw new ApiError(`Failed to fetch scratchlist attachment (${response.status})`, response.status)
+        const requestOrigin = this.getActiveTransportOrigin()
+        const wait = beginWait(signal, waitMs, true)
+        try {
+            const response = await fetchThroughAuthProxy(
+                this.buildUrl(path, requestOrigin),
+                {
+                    headers,
+                    ...(wait.signal ? { signal: wait.signal } : {})
+                }
+            )
+            this.noteTransportResponse(requestOrigin, response.status)
+            if (response.status === 401 && attempt === 0 && this.onUnauthorized) {
+                wait.stopWaiting()
+                const refreshed = await this.onUnauthorized()
+                if (refreshed) {
+                    this.token = refreshed
+                    return await this.fetchBlobWithAuth(path, errorLabel, options, attempt + 1, refreshed)
+                }
+            }
+            if (!response.ok) {
+                throw new ApiError(`${errorLabel} (${response.status})`, response.status)
+            }
+            return await response.blob()
+        } catch (error) {
+            const thrown = wait.gaveUp() ? new ApiTimeoutError('GET', waitMs as number) : error
+            this.noteTransportError(requestOrigin, thrown)
+            throw thrown
+        } finally {
+            wait.stopWaiting()
         }
-        return await response.blob()
+    }
+
+    async fetchScratchlistAttachmentBlob(
+        sessionId: string,
+        attachmentId: string,
+        options?: RequestSignalOptions
+    ): Promise<Blob> {
+        return await this.fetchBlobWithAuth(
+            `/api/sessions/${encodeURIComponent(sessionId)}/scratchlist/attachments/${encodeURIComponent(attachmentId)}`,
+            'Failed to fetch scratchlist attachment',
+            options
+        )
     }
 
     /**
@@ -2576,24 +2928,14 @@ export class ApiClient {
         sessionId: string,
         messageId: string,
         attachmentId: string,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        options?: { timeoutMs?: number | null }
     ): Promise<Blob> {
-        const headers = new Headers()
-        const liveToken = this.getToken ? this.getToken() : null
-        const authToken = liveToken ?? this.token
-        if (authToken) {
-            headers.set('authorization', `Bearer ${authToken}`)
-        }
-        const response = await fetchThroughAuthProxy(
-            this.buildUrl(
-                `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}/preview`
-            ),
-            { headers, signal }
+        return await this.fetchBlobWithAuth(
+            `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}/preview`,
+            'Failed to fetch attachment preview',
+            { signal, timeoutMs: options?.timeoutMs }
         )
-        if (!response.ok) {
-            throw new ApiError(`Failed to fetch attachment preview (${response.status})`, response.status)
-        }
-        return await response.blob()
     }
 
     async deleteScratchlistAttachment(sessionId: string, attachmentId: string): Promise<void> {

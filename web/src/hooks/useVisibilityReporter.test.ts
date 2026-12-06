@@ -389,4 +389,29 @@ describe('useVisibilityReporter wake discipline (reconnect skipping)', () => {
             visibility: 'visible',
         })
     })
+
+    it('reports hidden on window pagehide as a last-chance fallback', () => {
+        const api = {
+            setVisibility: vi.fn().mockResolvedValue(undefined),
+        } as unknown as ApiClient
+
+        setVisibilityState('visible')
+        renderHook(() => useVisibilityReporter({
+            api,
+            subscriptionId: 'sub-pagehide',
+            declaredVisibility: 'visible',
+        }))
+
+        expect(api.setVisibility).not.toHaveBeenCalled()
+
+        act(() => {
+            window.dispatchEvent(new Event('pagehide'))
+        })
+
+        expect(api.setVisibility).toHaveBeenCalledTimes(1)
+        expect(api.setVisibility).toHaveBeenCalledWith({
+            subscriptionId: 'sub-pagehide',
+            visibility: 'hidden',
+        })
+    })
 })

@@ -263,7 +263,7 @@ export default function TerminalPage() {
     const compactControls = useCompactTerminalControls()
     const { sessionId } = useParams({ from: '/sessions/$sessionId/terminal' })
     const navigate = useNavigate()
-    const { api, token, baseUrl } = useAppContext()
+    const { api, token, baseUrl, transportOrigin, onAuthError } = useAppContext()
     const goBack = useAppGoBack()
     const { session } = useSession(api, sessionId)
     const terminalSupported = isRemoteTerminalSupported(session?.metadata)
@@ -311,7 +311,8 @@ export default function TerminalPage() {
         token,
         sessionId,
         terminalId,
-        baseUrl,
+        baseUrl: transportOrigin ?? baseUrl,
+        onAuthError,
     })
 
     useEffect(() => {

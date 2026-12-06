@@ -66,7 +66,8 @@ export function useEagerSessionPrefetch(
     api: ApiClient | null,
     sessions: SessionSummary[],
     eager: boolean,
-    baseline: boolean = false
+    baseline: boolean = false,
+    sseConnected: boolean = false
 ): void {
     const queryClient = useQueryClient()
     // Outlives one effect run: requests started by an abandoned batch keep
@@ -79,30 +80,43 @@ export function useEagerSessionPrefetch(
         if ((!eager && !baseline) || !api || sessions.length === 0) return
         if (!isOnline() || Date.now() < pausedUntilRef.current) return
 
-        const targets = new Map<string, void>()
+        const targets = new Map<string, boolean>()
         if (baseline) {
             // Baseline mode: every session in the list gets its detail
             // prefetched. The 200ms stagger and 30s staleTime keep the hub
             // load bounded even with a large list.
             for (const session of sessions) {
-                targets.set(session.id)
+                targets.set(session.id, session.active === true)
             }
         } else {
             for (const session of sessions) {
                 if (session.active) {
-                    targets.set(session.id)
+                    targets.set(session.id, true)
                 }
             }
             for (const session of sessions.slice(0, EAGER_PREFETCH_TOP_N)) {
-                targets.set(session.id)
+                if (!targets.has(session.id)) {
+                    targets.set(session.id, session.active === true)
+                }
             }
         }
-        const ids = [...targets.keys()]
+        const ids = [...targets.entries()]
+            .filter(([sessionId, isActive]) => {
+                // While SSE is healthy, `patchSessionDetail` keeps cached active
+                // session details fresh in real time — skip re-fetching them every
+                // 30s staleTime cycle (avoids ~44% redundant GET /sessions/:id).
+                if (sseConnected && isActive && queryClient.getQueryData(queryKeys.session(sessionId)) !== undefined) {
+                    return false
+                }
+                return true
+            })
+            .map(([sessionId]) => sessionId)
         if (ids.length === 0) return
 
         let stopped = false
         let nextIndex = 0
         const timers = new Set<ReturnType<typeof setTimeout>>()
+        const controllers = new Set<AbortController>()
 
         const startNext = () => {
             if (stopped || nextIndex >= ids.length) return
@@ -116,33 +130,54 @@ export function useEagerSessionPrefetch(
             nextIndex += 1
             inFlightRef.current += 1
             let released = false
+            let timedOut = false
+            const controller = new AbortController()
+            controllers.add(controller)
             const release = () => {
                 if (released) return
                 released = true
+                controllers.delete(controller)
                 inFlightRef.current = Math.max(0, inFlightRef.current - 1)
             }
+            const recordFailure = () => {
+                failuresRef.current += 1
+                pausedUntilRef.current = Date.now() + prefetchBackoffMs(failuresRef.current)
+            }
             const watchdog = setTimeout(() => {
-                // The request never settled (black-holed connection): free its
-                // slot and let the batch continue without it.
+                // The request never settled (black-holed connection): abort it
+                // on the wire, count it toward failure back-off so we do not
+                // tight-loop hanging GETs, and release the slot.
                 timers.delete(watchdog)
+                timedOut = true
+                recordFailure()
+                controller.abort(new DOMException('Prefetch timed out', 'TimeoutError'))
                 release()
-                scheduleNext(PREFETCH_STAGGER_MS)
             }, PREFETCH_SLOT_TIMEOUT_MS)
             timers.add(watchdog)
 
             void queryClient.prefetchQuery({
                 queryKey: queryKeys.session(sessionId),
-                queryFn: async () => {
+                queryFn: async ({ signal }) => {
                     if (!api) throw new Error('API unavailable')
+                    const onQueryAbort = () => controller.abort(signal.reason)
+                    if (signal.aborted) {
+                        onQueryAbort()
+                    } else {
+                        signal.addEventListener('abort', onQueryAbort, { once: true })
+                    }
                     try {
-                        const detail = await api.getSession(sessionId)
+                        const detail = await api.getSession(sessionId, { signal: controller.signal })
                         failuresRef.current = 0
                         pausedUntilRef.current = 0
                         return detail
                     } catch (error) {
-                        failuresRef.current += 1
-                        pausedUntilRef.current = Date.now() + prefetchBackoffMs(failuresRef.current)
+                        // Watchdog already recorded this failure when it aborted.
+                        if (!timedOut && !stopped) {
+                            recordFailure()
+                        }
                         throw error
+                    } finally {
+                        signal.removeEventListener('abort', onQueryAbort)
                     }
                 },
                 staleTime: SESSION_DETAIL_STALE_TIME_MS
@@ -153,7 +188,9 @@ export function useEagerSessionPrefetch(
                 clearTimeout(watchdog)
                 timers.delete(watchdog)
                 release()
-                scheduleNext(PREFETCH_STAGGER_MS)
+                if (!timedOut) {
+                    scheduleNext(PREFETCH_STAGGER_MS)
+                }
             })
         }
 
@@ -174,6 +211,10 @@ export function useEagerSessionPrefetch(
             stopped = true
             for (const timer of timers) clearTimeout(timer)
             timers.clear()
+            for (const controller of controllers) {
+                controller.abort(new DOMException('Prefetch cancelled', 'AbortError'))
+            }
+            controllers.clear()
         }
-    }, [eager, baseline, api, sessions, queryClient])
+    }, [eager, baseline, sseConnected, api, sessions, queryClient])
 }
