@@ -595,6 +595,29 @@
     <string name="chat_history_rewind_fallback_description">由于 Codex 原生对话边界存在歧义，HAPI 没有修改当前会话。\n是否改为在此处创建新会话？当前会话不会被修改。</string>
     <string name="chat_history_rewind_fallback_fork">在此处分叉</string>
     <string name="chat_history_rewind_fallback_pending">分叉中…</string>
+    <string name="fork_preview_title">从这里开始一个新会话</string>
+    <string name="fork_preview_rewind_title">将会话回退到此处</string>
+    <string name="fork_preview_role_user">你</string>
+    <string name="fork_preview_role_assistant">助手</string>
+    <string name="fork_preview_kept_above">↑ 会复制到新会话中</string>
+    <string name="fork_preview_kept_stays">↑ 保留在本会话中</string>
+    <string name="fork_preview_empty_prefix">新会话将从空对话开始。</string>
+    <string name="fork_preview_rewind_empty_prefix">整个对话都会被移除。</string>
+    <string name="fork_preview_no_text_preview">部分复制的内容不会在此预览中显示</string>
+    <string name="fork_preview_boundary_badge">分叉点</string>
+    <string name="fork_preview_rewind_boundary_badge">回退点</string>
+    <string name="fork_preview_new_session_start">不会包含在新会话中</string>
+    <string name="fork_preview_rewind_session_start">将从本会话中移除</string>
+    <string name="fork_preview_deleted_below">↓ 将从本会话中移除</string>
+    <string name="fork_preview_excluded_truncated">还有 %1$d 条消息会被移除</string>
+    <string name="fork_preview_below">新会话将从此消息之前继续 · 原会话保持不变</string>
+    <string name="fork_preview_current_tail">复制此对话为一个新会话 · 原会话保持不变</string>
+    <string name="fork_preview_latest_completed_tail">复制到最后一个已完成的回合 · 原会话中仍在生成的回复不会包含 · 原会话保持不变</string>
+    <string name="fork_preview_rewind_below">回退点之后的消息将被移除 · 更早的消息保留</string>
+    <string name="fork_preview_stale_notice">预览后对话发生了变化，已为你刷新预览。请再次确认。</string>
+    <string name="fork_preview_confirm">分叉</string>
+    <string name="fork_preview_rewind_confirm">回退到这里</string>
+    <string name="fork_preview_error_dismiss">知道了</string>
 
     <!-- Composer (B-M3a/ce/f) -->
     <string name="chat_composer_placeholder">输入消息…</string>

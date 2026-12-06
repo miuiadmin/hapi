@@ -956,6 +956,27 @@ internal fun ChatScreen(
         )
     }
     val conversationHistory by viewModel.conversationHistory.collectAsState()
+    conversationHistory.preview?.let { previewState ->
+        ForkPreviewDialog(
+            view = previewState.view,
+            prefixMayHaveMore = conversationHistory.hasMoreMessages || previewState.view.prefixTruncated,
+            stale = conversationHistory.previewStale,
+            loading = conversationHistory.previewLoading,
+            pending = conversationHistory.opPending,
+            onCancel = viewModel::dismissHistoryDialog,
+            onConfirm = viewModel::confirmHistoryAction,
+            refusal = conversationHistory.refusal,
+        )
+    }
+    val previewError = conversationHistory.previewError
+    if (previewError != null && conversationHistory.preview == null) {
+        ForkPreviewErrorDialog(
+            error = previewError,
+            loading = conversationHistory.previewLoading,
+            onRetry = viewModel::retryForkPreview,
+            onDismiss = viewModel::dismissHistoryDialog,
+        )
+    }
     conversationHistory.dialog?.let { action ->
         HistoryActionConfirmDialog(
             action = action,

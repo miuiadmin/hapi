@@ -78,6 +78,7 @@ import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.protocol.chat.ConversationOutlineItem
 import app.hapi.protocol.chat.ChatBlock
+import app.hapi.protocol.chat.ForkPreviewView
 import app.hapi.protocol.chat.NormalizedMessage
 import app.hapi.protocol.chat.SessionStatusData
 import app.hapi.protocol.chat.TeamRosterModel
@@ -89,6 +90,7 @@ import app.hapi.protocol.chat.ThreadGoal
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.aggregateResponseGroups
 import app.hapi.protocol.chat.buildConversationOutline
+import app.hapi.protocol.chat.buildForkPreviewView
 import app.hapi.protocol.chat.buildVisibleChatBlocks
 import app.hapi.protocol.chat.filterConciseChatBlocks
 import app.hapi.protocol.chat.findLatestCompletedBoundaryKey
@@ -105,7 +107,10 @@ import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
 import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.ForkBoundary
+import app.hapi.protocol.wire.ForkPreviewResponse
 import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.MachineAgentQuotasResponse
@@ -682,13 +687,37 @@ sealed interface PendingHistoryAction {
     data class Rewind(val messageLocalId: String) : PendingHistoryAction
 }
 
-/** Dialog-state projection for the history actions (confirm/fallback dialogs). */
+/** Hub-answered fork/rewind preview awaiting confirmation (`useForkFlow`). */
+data class ForkPreviewUiState(
+    /** `'current' | 'message' | 'rewind'`. */
+    val intent: String,
+    val messageLocalId: String?,
+    val response: ForkPreviewResponse,
+    val view: ForkPreviewView,
+)
+
+/** Error from `POST /fork-preview` (non-404) shown in a retry/dismiss dialog. */
+data class ForkPreviewErrorUi(
+    /** `'current' | 'message' | 'rewind'`. */
+    val intent: String,
+    val refusal: DialogRefusal,
+    /** True on connect-level errors (no hub answer); hub rejections are dismiss-only. */
+    val canRetry: Boolean,
+)
+
+/** Dialog-state projection for the history actions (preview/confirm/fallback dialogs). */
 data class ConversationHistoryUi(
     val dialog: PendingHistoryAction? = null,
+    val preview: ForkPreviewUiState? = null,
+    val previewLoading: Boolean = false,
+    val previewStale: Boolean = false,
+    val previewError: ForkPreviewErrorUi? = null,
+    val hasMoreMessages: Boolean = false,
     val opPending: Boolean = false,
     /**
      * What the hub said of a fork or a rewind it refused: said in the dialog
-     * that asked (web `ConfirmDialog`), which stays open; null when nothing is.
+     * that asked (web `ConfirmDialog` / `ForkPreviewDialog`), which stays open;
+     * null when nothing is.
      */
     val refusal: DialogRefusal? = null,
     /**
@@ -696,6 +725,25 @@ data class ConversationHistoryUi(
      * 409 `ambiguous_native_boundary_fork_safe` boundary local id.
      */
     val rewindFallbackLocalId: String? = null,
+) {
+    /** True while any preview, legacy confirm, or error dialog holds the UI (web `flowOpen`). */
+    val flowOpen: Boolean
+        get() = preview != null || previewLoading || previewError != null || dialog != null
+}
+
+private data class HistoryPreviewSnapshot(
+    val dialog: PendingHistoryAction?,
+    val preview: ForkPreviewUiState?,
+    val loading: Boolean,
+    val stale: Boolean,
+    val error: ForkPreviewErrorUi?,
+)
+
+private data class HistoryConfirmSnapshot(
+    val pending: Boolean,
+    val fallback: String?,
+    val refusal: DialogRefusal?,
+    val hasMore: Boolean,
 )
 
 /** A permission decision the UI can request (bodies mirror `PermissionFooter.tsx`). */
@@ -1468,7 +1516,7 @@ class ChatViewModel(
                 detailLoadFailed,
                 permissionOverrides,
                 cursorChatStoreProbe,
-                historyActionPending,
+                combine(historyActionPending, historyPreviewLoading) { pending, loading -> pending || loading },
                 headerMetadata,
                 translateInputByDefault,
                 chatSettings,
@@ -1941,8 +1989,20 @@ class ChatViewModel(
 
     // ------------------------------------------------- conversation history --
 
-    /** Confirm dialog target; null = no dialog. */
+    /** Confirm dialog target; null = no dialog (legacy 404 fallback). */
     private val historyDialog = MutableStateFlow<PendingHistoryAction?>(null)
+
+    /** Hub fork-preview answer; null when closed, loading initially, or legacy-only. */
+    private val historyPreview = MutableStateFlow<ForkPreviewUiState?>(null)
+
+    /** True while `POST /fork-preview` is in flight. */
+    private val historyPreviewLoading = MutableStateFlow(false)
+
+    /** True after 409 `boundary_moved` refreshed the preview in place. */
+    private val historyPreviewStale = MutableStateFlow(false)
+
+    /** Non-404 preview failure dialog state. */
+    private val historyPreviewError = MutableStateFlow<ForkPreviewErrorUi?>(null)
 
     /** A fork/rewind RPC is in flight (locks the menus + dialog buttons). */
     private val historyActionPending = MutableStateFlow(false)
@@ -1953,19 +2013,39 @@ class ChatViewModel(
     /** What the hub said of a fork or a rewind it refused, for the dialog that asked. */
     private val historyRefusal = MutableStateFlow<DialogRefusal?>(null)
 
+    private val historyPreviewSeq = AtomicLong(0L)
+    private var pendingPreviewRequest: Pair<String, String?>? = null
+    private var lastFailedPreviewRequest: Pair<String, String?>? = null
+    private var historyThinkingObserver: Job? = null
+    private var lastObservedThinking: Boolean? = null
+
     /**
-     * Dialog-state projection for the chat screen: the pending confirm
-     * dialog, its in-flight flag, the rewind fallback dialog, and what the hub
-     * said of a refusal. Deliberately outside the 100 ms-sampled transcript
-     * pipeline — dialog transitions must be immediate.
+     * Dialog-state projection for the chat screen: the fork-preview flow,
+     * legacy confirm dialog, in-flight flags, rewind fallback dialog, and
+     * refusals. Deliberately outside the 100 ms-sampled transcript pipeline —
+     * dialog transitions must be immediate.
      */
     val conversationHistory: StateFlow<ConversationHistoryUi> = combine(
-        historyDialog,
-        historyActionPending,
-        rewindFallbackLocalId,
-        historyRefusal,
-    ) { dialog, pending, fallback, refusal ->
-        ConversationHistoryUi(dialog = dialog, opPending = pending, rewindFallbackLocalId = fallback, refusal = refusal)
+        combine(historyDialog, historyPreview, historyPreviewLoading, historyPreviewStale, historyPreviewError) {
+                dialog, preview, loading, stale, error ->
+            HistoryPreviewSnapshot(dialog, preview, loading, stale, error)
+        },
+        combine(historyActionPending, rewindFallbackLocalId, historyRefusal, mutableHistoryPaging) {
+                pending, fallback, refusal, paging ->
+            HistoryConfirmSnapshot(pending, fallback, refusal, paging.phase != ChatHistoryPagingState.Phase.Exhausted)
+        },
+    ) { prev, conf ->
+        ConversationHistoryUi(
+            dialog = prev.dialog,
+            preview = prev.preview,
+            previewLoading = prev.loading,
+            previewStale = prev.stale,
+            previewError = prev.error,
+            hasMoreMessages = conf.hasMore,
+            opPending = conf.pending,
+            refusal = conf.refusal,
+            rewindFallbackLocalId = conf.fallback,
+        )
     }.stateIn(scope, SharingStarted.Eagerly, ConversationHistoryUi())
 
     /**
@@ -2106,6 +2186,7 @@ class ChatViewModel(
         everStarted = true
         frontReleased = false
         startAgentQuotas()
+        startHistoryThinkingObserver()
 
         // What is said of this session's stopped sends — and what was said of them while this chat
         // was closed — is said here (web: the toast of the open page).
@@ -2237,6 +2318,9 @@ class ChatViewModel(
         started = false
         agentQuotaJob?.cancel()
         agentQuotaJob = null
+        historyThinkingObserver?.cancel()
+        historyThinkingObserver = null
+        lastObservedThinking = null
         historyObserver?.cancel()
         historyObserver = null
         coldRetryObserver?.cancel()
@@ -3850,62 +3934,204 @@ class ChatViewModel(
     // ------------------------------------------------- history fork/rewind --
 
     /**
-     * Opens the fork-current confirm dialog. Guarded the way the menu is:
-     * no dialog while a history action is in flight, the agent is thinking,
-     * or the session is inactive / terminal-controlled.
+     * Re-answers an open fork/rewind preview when the source starts or stops
+     * running (web `useForkFlow` thinking-edge refresh), so the shown boundary
+     * never outlives the state it was computed from.
+     */
+    private fun startHistoryThinkingObserver() {
+        historyThinkingObserver?.cancel()
+        lastObservedThinking = currentDetail()?.thinking
+        historyThinkingObserver = scope.launch {
+            sessionStore.sessionDetail(sessionId)
+                .map { it?.thinking }
+                .distinctUntilChanged()
+                .collect { thinking ->
+                    val prev = lastObservedThinking
+                    lastObservedThinking = thinking
+                    if (prev == null || thinking == null || prev == thinking) return@collect
+                    if (historyActionPending.value) return@collect
+                    val current = historyPreview.value
+                    val pending = pendingPreviewRequest
+                    val legacy = historyDialog.value
+                    if (current == null && pending == null && !historyPreviewLoading.value) return@collect
+                    val intent = current?.intent ?: pending?.first ?: when (legacy) {
+                        is PendingHistoryAction.ForkCurrent -> "current"
+                        is PendingHistoryAction.ForkAtMessage -> "message"
+                        is PendingHistoryAction.Rewind -> "rewind"
+                        null -> null
+                    } ?: return@collect
+                    val msgId = current?.messageLocalId ?: pending?.second ?: when (legacy) {
+                        is PendingHistoryAction.ForkAtMessage -> legacy.messageLocalId
+                        is PendingHistoryAction.Rewind -> legacy.messageLocalId
+                        else -> null
+                    }
+                    fetchForkPreview(intent, msgId)
+                }
+        }
+    }
+
+    /**
+     * Opens the fork-current preview (or legacy confirm dialog on older hubs).
+     * Guarded the way the menu is: no dialog while a history action is in
+     * flight, the agent is thinking, or the session is inactive / terminal-controlled.
      */
     @MainThread
     fun requestForkCurrent() {
         if (!historyRequestsAllowed()) return
-        openHistoryDialog(PendingHistoryAction.ForkCurrent)
+        historyPreviewStale.value = false
+        fetchForkPreview("current", null)
     }
 
-    /** Opens the fork-at-message confirm dialog for [messageLocalId]. */
+    /** Opens the fork-at-message preview (or legacy confirm dialog) for [messageLocalId]. */
     @MainThread
     fun requestForkAtMessage(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
-        openHistoryDialog(PendingHistoryAction.ForkAtMessage(messageLocalId))
+        historyPreviewStale.value = false
+        fetchForkPreview("message", messageLocalId)
     }
 
-    /** Opens the rewind confirm dialog for [messageLocalId]. */
+    /** Opens the rewind preview (or legacy confirm dialog) for [messageLocalId]. */
     @MainThread
     fun requestRewind(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
-        openHistoryDialog(PendingHistoryAction.Rewind(messageLocalId))
+        historyPreviewStale.value = false
+        fetchForkPreview("rewind", messageLocalId)
     }
 
-    /** A dialog opens with nothing said in it yet (web `ConfirmDialog` clears its error when it opens). */
-    private fun openHistoryDialog(action: PendingHistoryAction) {
+    private fun fetchForkPreview(intent: String, messageLocalId: String?) {
+        val seq = historyPreviewSeq.incrementAndGet()
+        pendingPreviewRequest = intent to messageLocalId
+        historyPreviewLoading.value = true
+        historyPreviewError.value = null
         historyRefusal.value = null
-        historyDialog.value = action
+        scope.launch {
+            try {
+                val response = withContext(workerContext) {
+                    api.forkPreview(sessionId, intent, messageLocalId)
+                }
+                if (seq != historyPreviewSeq.get()) return@launch
+                pendingPreviewRequest = null
+                lastFailedPreviewRequest = null
+                historyDialog.value = null
+                historyPreview.value = ForkPreviewUiState(
+                    intent = intent,
+                    messageLocalId = messageLocalId,
+                    response = response,
+                    view = buildForkPreviewView(response),
+                )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                if (seq != historyPreviewSeq.get()) return@launch
+                pendingPreviewRequest = null
+                if (error is ApiError && error.status == 404) {
+                    // Older hub without `/fork-preview`: fall back to the legacy confirm dialog.
+                    historyPreview.value = null
+                    historyDialog.value = when (intent) {
+                        "current" -> PendingHistoryAction.ForkCurrent
+                        "message" -> PendingHistoryAction.ForkAtMessage(messageLocalId.orEmpty())
+                        else -> PendingHistoryAction.Rewind(messageLocalId.orEmpty())
+                    }
+                } else {
+                    historyPreview.value = null
+                    historyDialog.value = null
+                    lastFailedPreviewRequest = intent to messageLocalId
+                    historyPreviewError.value = ForkPreviewErrorUi(
+                        intent = intent,
+                        refusal = dialogRefusal(error),
+                        canRetry = error !is ApiError,
+                    )
+                }
+            } finally {
+                if (seq == historyPreviewSeq.get()) {
+                    pendingPreviewRequest = null
+                    historyPreviewLoading.value = false
+                }
+            }
+        }
+    }
+
+    /** Re-runs the preview request that produced [ConversationHistoryUi.previewError]. */
+    @MainThread
+    fun retryForkPreview() {
+        if (historyPreviewLoading.value || historyActionPending.value) return
+        val req = lastFailedPreviewRequest ?: return
+        fetchForkPreview(req.first, req.second)
     }
 
     /** Dialog dismiss (back gesture / tap-outside); refused mid-flight, as the web's refuses it while confirming. */
     @MainThread
     fun dismissHistoryDialog() {
-        if (!historyActionPending.value) {
-            historyDialog.value = null
-            historyRefusal.value = null
-        }
+        if (historyActionPending.value) return
+        historyPreviewSeq.incrementAndGet()
+        pendingPreviewRequest = null
+        lastFailedPreviewRequest = null
+        historyPreview.value = null
+        historyPreviewLoading.value = false
+        historyPreviewStale.value = false
+        historyPreviewError.value = null
+        historyDialog.value = null
+        historyRefusal.value = null
+    }
+
+    private fun clearAllHistoryDialogs() {
+        historyPreviewSeq.incrementAndGet()
+        pendingPreviewRequest = null
+        lastFailedPreviewRequest = null
+        historyPreview.value = null
+        historyPreviewLoading.value = false
+        historyPreviewStale.value = false
+        historyPreviewError.value = null
+        historyDialog.value = null
+        rewindFallbackLocalId.value = null
+        historyRefusal.value = null
     }
 
     /**
-     * Confirms the open dialog: `POST /fork` (navigate to the child session
-     * via [ChatEvent.SessionSuperseded] — the parent is untouched, no window
-     * seed) or `POST /rewind` (authoritative tail resync + jump to latest;
-     * the hub also invalidates the window over SSE). A refusal is said in
-     * the dialog, which stays (web `ConfirmDialog`), so it can be confirmed
-     * again.
+     * Confirms the open preview or legacy confirm dialog: `POST /fork`
+     * (navigate to the child session via [ChatEvent.SessionSuperseded]) or
+     * `POST /rewind` (authoritative tail resync + jump to latest). On 409
+     * `boundary_moved`, refreshes the preview in place and asks again.
      */
     fun confirmHistoryAction() {
+        val preview = historyPreview.value
+        if (preview != null) {
+            if (!historyActionPending.compareAndSet(expect = false, update = true)) return
+            historyRefusal.value = null
+            scope.launch {
+                if (preview.intent == "rewind") {
+                    runHistoryRewind(
+                        messageLocalId = preview.messageLocalId.orEmpty(),
+                        boundary = preview.response.boundary,
+                        fromPreview = preview,
+                    )
+                } else {
+                    val messageLocalId = if (preview.intent == "message") preview.messageLocalId else null
+                    val latestCompleted = if (preview.response.mode == "latestCompleted") true else null
+                    runHistoryFork(
+                        messageLocalId = messageLocalId,
+                        latestCompleted = latestCompleted,
+                        boundary = preview.response.boundary,
+                        fromFallback = false,
+                        fromPreview = preview,
+                    )
+                }
+            }
+            return
+        }
         val action = historyDialog.value ?: return
         if (!historyActionPending.compareAndSet(expect = false, update = true)) return
         historyRefusal.value = null
         scope.launch {
             when (action) {
-                is PendingHistoryAction.ForkCurrent -> runHistoryFork(messageLocalId = null, fromFallback = false)
-                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(action.messageLocalId, fromFallback = false)
-                is PendingHistoryAction.Rewind -> runHistoryRewind(action.messageLocalId)
+                is PendingHistoryAction.ForkCurrent -> {
+                    val detail = currentDetail()
+                    val supportsCompleted = detail?.metadata?.capabilities?.conversationHistory?.forkLatestCompleted == true
+                    val latestCompleted = if (detail?.thinking == true && supportsCompleted) true else null
+                    runHistoryFork(messageLocalId = null, latestCompleted = latestCompleted, boundary = null, fromFallback = false)
+                }
+                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(action.messageLocalId, latestCompleted = null, boundary = null, fromFallback = false)
+                is PendingHistoryAction.Rewind -> runHistoryRewind(action.messageLocalId, boundary = null)
             }
         }
     }
@@ -3926,11 +4152,11 @@ class ChatViewModel(
         val messageLocalId = rewindFallbackLocalId.value ?: return
         if (!historyActionPending.compareAndSet(expect = false, update = true)) return
         historyRefusal.value = null
-        scope.launch { runHistoryFork(messageLocalId, fromFallback = true) }
+        scope.launch { runHistoryFork(messageLocalId, latestCompleted = null, boundary = null, fromFallback = true) }
     }
 
     private fun historyRequestsAllowed(): Boolean {
-        if (historyActionPending.value) return false
+        if (historyActionPending.value || historyPreviewLoading.value) return false
         val detail = currentDetail() ?: return false
         return detail.active && !detail.thinking && !terminalControlled(detail)
     }
@@ -3941,18 +4167,28 @@ class ChatViewModel(
      * authoritative transcript; drafts stay with the parent, which still
      * exists). A refusal is said in the dialog that asked, which stays open.
      */
-    private suspend fun runHistoryFork(messageLocalId: String?, fromFallback: Boolean) {
+    private suspend fun runHistoryFork(
+        messageLocalId: String?,
+        latestCompleted: Boolean?,
+        boundary: ForkBoundary?,
+        fromFallback: Boolean,
+        fromPreview: ForkPreviewUiState? = null,
+    ) {
         try {
             val response = withContext(workerContext) {
-                api.forkConversation(sessionId, messageLocalId)
+                api.forkConversation(sessionId, messageLocalId, latestCompleted, boundary)
             }
-            historyDialog.value = null
-            rewindFallbackLocalId.value = null
-            historyRefusal.value = null
+            clearAllHistoryDialogs()
             _events.tryEmit(ChatEvent.SessionSuperseded(response.sessionId))
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
+            if (fromPreview != null && error is ApiError && error.code == BOUNDARY_MOVED_CODE) {
+                historyPreviewStale.value = true
+                historyActionPending.value = false
+                fetchForkPreview(fromPreview.intent, fromPreview.messageLocalId)
+                return
+            }
             historyRefused(error, fromFallback)
         } finally {
             historyActionPending.value = false
@@ -3964,16 +4200,17 @@ class ChatViewModel(
      * hub truncates server-side and also emits `messages-invalidated` over
      * SSE; the forced resync covers a racing/dropped event — web `onRefresh`)
      * and jump to the tail. 409 `ambiguous_native_boundary_fork_safe` opens
-     * the "fork here" fallback dialog; any other refusal — a rewind after
-     * which the hub could not reconcile the history included; the web never
-     * reads `hydrateFailed` — is said in the dialog, which stays open (the
-     * hub's own flag then hides the fork / rewind actions, as on the web).
+     * the "fork here" fallback dialog; 409 `boundary_moved` refreshes the
+     * preview in place.
      */
-    private suspend fun runHistoryRewind(messageLocalId: String) {
+    private suspend fun runHistoryRewind(
+        messageLocalId: String,
+        boundary: ForkBoundary?,
+        fromPreview: ForkPreviewUiState? = null,
+    ) {
         try {
-            withContext(workerContext) { api.rewindConversation(sessionId, messageLocalId) }
-            historyDialog.value = null
-            historyRefusal.value = null
+            withContext(workerContext) { api.rewindConversation(sessionId, messageLocalId, boundary) }
+            clearAllHistoryDialogs()
             val store = windowStore.value
             if (store != null) {
                 withContext(workerContext) {
@@ -3985,8 +4222,14 @@ class ChatViewModel(
             throw cancellation
         } catch (error: Exception) {
             when {
+                fromPreview != null && error is ApiError && error.code == BOUNDARY_MOVED_CODE -> {
+                    historyPreviewStale.value = true
+                    historyActionPending.value = false
+                    fetchForkPreview(fromPreview.intent, fromPreview.messageLocalId)
+                    return
+                }
                 error is ApiError && error.code == REWIND_FALLBACK_CODE -> {
-                    historyDialog.value = null
+                    clearAllHistoryDialogs()
                     rewindFallbackLocalId.value = messageLocalId
                 }
                 else -> historyRefused(error, fromFallback = false)
@@ -3998,7 +4241,11 @@ class ChatViewModel(
 
     /** The hub refused: said in the dialog that asked, which stays; the fallback's when the fallback asked. */
     private fun historyRefused(error: Exception, fromFallback: Boolean) {
-        val dialogUp = if (fromFallback) rewindFallbackLocalId.value != null else historyDialog.value != null
+        val dialogUp = if (fromFallback) {
+            rewindFallbackLocalId.value != null
+        } else {
+            historyPreview.value != null || historyDialog.value != null
+        }
         historyRefusal.value = if (dialogUp) dialogRefusal(error) else null
     }
 

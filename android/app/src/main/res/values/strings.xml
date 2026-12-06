@@ -593,6 +593,30 @@
     <string name="chat_history_rewind_fallback_description">HAPI did not change this session because its native Codex boundary is ambiguous.\nCreate a new session before this point instead? The current session will not be changed.</string>
     <string name="chat_history_rewind_fallback_fork">Fork here</string>
     <string name="chat_history_rewind_fallback_pending">Forking…</string>
+    <!-- web `forkPreview.*` -->
+    <string name="fork_preview_title">Start a new session from here</string>
+    <string name="fork_preview_rewind_title">Rewind the conversation to here</string>
+    <string name="fork_preview_role_user">You</string>
+    <string name="fork_preview_role_assistant">Agent</string>
+    <string name="fork_preview_kept_above">↑ Copied into the new session</string>
+    <string name="fork_preview_kept_stays">↑ Stays in this session</string>
+    <string name="fork_preview_empty_prefix">The new session starts empty.</string>
+    <string name="fork_preview_rewind_empty_prefix">Everything in this conversation would be removed.</string>
+    <string name="fork_preview_no_text_preview">Some copied content is not shown in this preview</string>
+    <string name="fork_preview_boundary_badge">Fork point</string>
+    <string name="fork_preview_rewind_boundary_badge">Rewind point</string>
+    <string name="fork_preview_new_session_start">Not included in the new session</string>
+    <string name="fork_preview_rewind_session_start">Removed from this session</string>
+    <string name="fork_preview_deleted_below">↓ Removed from this session</string>
+    <string name="fork_preview_excluded_truncated">and %1$d more messages would be removed</string>
+    <string name="fork_preview_below">The new session resumes just before this message · The original session is unchanged</string>
+    <string name="fork_preview_current_tail">A copy of this conversation becomes a new session · The original session is unchanged</string>
+    <string name="fork_preview_latest_completed_tail">Copies up to the last completed turn · The reply still running in the source is not included · The original session is unchanged</string>
+    <string name="fork_preview_rewind_below">Messages from the rewind point onward are removed · Earlier messages stay</string>
+    <string name="fork_preview_stale_notice">The conversation changed since this preview. It has been refreshed — confirm again.</string>
+    <string name="fork_preview_confirm">Fork</string>
+    <string name="fork_preview_rewind_confirm">Rewind here</string>
+    <string name="fork_preview_error_dismiss">Dismiss</string>
 
     <!-- Composer (B-M3a/ce/f) -->
     <string name="chat_composer_placeholder">Message the agent…</string>

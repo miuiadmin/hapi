@@ -105,6 +105,9 @@ data class ResumeSessionRequest(
 @Serializable
 data class ForkConversationRequest(
     val messageLocalId: String? = null,
+    val latestCompleted: Boolean? = null,
+    /** Echo of the fork-preview boundary; absent keeps the legacy behavior. */
+    val boundary: ForkBoundary? = null,
 )
 
 /**
@@ -115,6 +118,8 @@ data class ForkConversationRequest(
 @Serializable
 data class RewindConversationRequest(
     val messageLocalId: String,
+    /** Echo of the fork-preview boundary; absent keeps the legacy behavior. */
+    val boundary: ForkBoundary? = null,
 )
 
 /** `PATCH /api/sessions/:id` (`RenameSessionRequestSchema`, 1–255 chars). */

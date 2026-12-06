@@ -78,8 +78,11 @@ import app.hapi.protocol.wire.toJson
 import app.hapi.protocol.wire.RegisterDeviceRequest
 import app.hapi.protocol.wire.RenameMachineRequest
 import app.hapi.protocol.wire.RenameSessionRequest
+import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkConversationRequest
 import app.hapi.protocol.wire.ForkConversationResponse
+import app.hapi.protocol.wire.ForkPreviewRequest
+import app.hapi.protocol.wire.ForkPreviewResponse
 import app.hapi.protocol.wire.SetSessionTranslateInputRequest
 import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.UpdateFeaturesRequest
@@ -690,24 +693,49 @@ class HapiApi internal constructor(
     suspend fun reopenSession(sessionId: String): ReopenSessionResponse =
         request("POST", url("api", "sessions", sessionId, "reopen").build(), EMPTY_JSON)
 
+    /** `POST /api/sessions/:id/fork-preview` — returns preview rows + boundary token. */
+    override suspend fun forkPreview(
+        sessionId: String,
+        intent: String,
+        messageLocalId: String?,
+    ): ForkPreviewResponse =
+        request(
+            "POST",
+            url("api", "sessions", sessionId, "fork-preview").build(),
+            ForkPreviewRequest(intent = intent, messageLocalId = messageLocalId).toJsonBody(),
+        )
+
     /**
      * `POST /api/sessions/:id/fork`. `messageLocalId == null` omits the field
      * (fork the current head — web parity: `messageLocalId ? {messageLocalId} : {}`;
      * [HapiJson] `explicitNulls = false` already elides nulls).
      */
-    override suspend fun forkConversation(sessionId: String, messageLocalId: String?): ForkConversationResponse =
+    override suspend fun forkConversation(
+        sessionId: String,
+        messageLocalId: String?,
+        latestCompleted: Boolean?,
+        boundary: ForkBoundary?,
+    ): ForkConversationResponse =
         request(
             "POST",
             url("api", "sessions", sessionId, "fork").build(),
-            ForkConversationRequest(messageLocalId).toJsonBody(),
+            ForkConversationRequest(
+                messageLocalId = messageLocalId,
+                latestCompleted = latestCompleted?.takeIf { it },
+                boundary = boundary,
+            ).toJsonBody(),
         )
 
     /** `POST /api/sessions/:id/rewind` — truncates at the invoked boundary. */
-    override suspend fun rewindConversation(sessionId: String, messageLocalId: String): RewindConversationResponse =
+    override suspend fun rewindConversation(
+        sessionId: String,
+        messageLocalId: String,
+        boundary: ForkBoundary?,
+    ): RewindConversationResponse =
         request(
             "POST",
             url("api", "sessions", sessionId, "rewind").build(),
-            RewindConversationRequest(messageLocalId).toJsonBody(),
+            RewindConversationRequest(messageLocalId = messageLocalId, boundary = boundary).toJsonBody(),
         )
 
     /** `POST /api/sessions/:id/archive` — 409 for a plain inactive session. */

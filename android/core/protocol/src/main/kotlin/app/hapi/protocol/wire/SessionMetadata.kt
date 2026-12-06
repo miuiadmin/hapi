@@ -155,4 +155,5 @@ data class ConversationHistoryCapabilities(
     val forkCurrent: Boolean? = null,
     val forkAtMessage: Boolean? = null,
     val rewindToMessage: Boolean? = null,
+    val forkLatestCompleted: Boolean? = null,
 )

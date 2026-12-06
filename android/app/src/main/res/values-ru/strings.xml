@@ -592,6 +592,29 @@
     <string name="chat_history_rewind_fallback_description">HAPI не изменил эту сессию, поскольку её нативная граница Codex неоднозначна.\nСоздать новую сессию до этого места? Текущая сессия не будет изменена.</string>
     <string name="chat_history_rewind_fallback_fork">Форк здесь</string>
     <string name="chat_history_rewind_fallback_pending">Создание форка…</string>
+    <string name="fork_preview_title">Начать новую сессию с этого места</string>
+    <string name="fork_preview_rewind_title">Откатить диалог до этого места</string>
+    <string name="fork_preview_role_user">Вы</string>
+    <string name="fork_preview_role_assistant">Агент</string>
+    <string name="fork_preview_kept_above">↑ Копируется в новую сессию</string>
+    <string name="fork_preview_kept_stays">↑ Остаётся в этой сессии</string>
+    <string name="fork_preview_empty_prefix">Новая сессия начнётся пустой.</string>
+    <string name="fork_preview_rewind_empty_prefix">Всё в этом диалоге будет удалено.</string>
+    <string name="fork_preview_no_text_preview">Часть скопированного содержимого не показана в предпросмотре</string>
+    <string name="fork_preview_boundary_badge">Точка форка</string>
+    <string name="fork_preview_rewind_boundary_badge">Точка отката</string>
+    <string name="fork_preview_new_session_start">Не попадёт в новую сессию</string>
+    <string name="fork_preview_rewind_session_start">Будет удалено из этой сессии</string>
+    <string name="fork_preview_deleted_below">↓ Будет удалено из этой сессии</string>
+    <string name="fork_preview_excluded_truncated">и ещё %1$d сообщ. будет удалено</string>
+    <string name="fork_preview_below">Новая сессия продолжится прямо перед этим сообщением · Исходная сессия не изменится</string>
+    <string name="fork_preview_current_tail">Копия этого диалога станет новой сессией · Исходная сессия не изменится</string>
+    <string name="fork_preview_latest_completed_tail">Копируется до последнего завершённого ответа · Текущий незаконченный ответ не попадёт · Исходная сессия не изменится</string>
+    <string name="fork_preview_rewind_below">Сообщения с точки отката будут удалены · Предыдущие останутся</string>
+    <string name="fork_preview_stale_notice">Диалог изменился после создания предпросмотра. Предпросмотр обновлён — подтвердите снова.</string>
+    <string name="fork_preview_confirm">Форк</string>
+    <string name="fork_preview_rewind_confirm">Откатить сюда</string>
+    <string name="fork_preview_error_dismiss">Закрыть</string>
 
     <!-- Composer (B-M3a/ce/f) -->
     <string name="chat_composer_placeholder">Сообщение агенту…</string>

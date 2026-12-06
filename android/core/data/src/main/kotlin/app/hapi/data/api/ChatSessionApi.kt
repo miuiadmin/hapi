@@ -13,7 +13,9 @@ import app.hapi.protocol.wire.DeleteUploadResponse
 import app.hapi.protocol.wire.DshModelsResponse
 import app.hapi.protocol.wire.HermesModelsResponse
 import app.hapi.protocol.wire.ZcodeModelsResponse
+import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkConversationResponse
+import app.hapi.protocol.wire.ForkPreviewResponse
 import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
 import app.hapi.protocol.wire.ClaudeModelsResponse
@@ -161,24 +163,43 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
     suspend fun getCursorChatStoreStatus(sessionId: String): CursorChatStoreStatus
 
     /**
+     * `POST /api/sessions/:id/fork-preview` (`ForkPreviewRequestSchema`).
+     * Returns the hub's authoritative cut preview and boundary confirmation
+     * token; older hubs without the route answer HTTP 404.
+     */
+    suspend fun forkPreview(
+        sessionId: String,
+        intent: String,
+        messageLocalId: String? = null,
+    ): ForkPreviewResponse
+
+    /**
      * `POST /api/sessions/:id/fork` (`ForkConversationRequestSchema`).
-     * `messageLocalId == null` forks the current conversation head; a value
-     * forks at that invoked history boundary. Returns the child session id —
-     * the caller navigates to it, the current session is untouched.
-     * Errors are HTTP 409 `{error}` (busy / boundary not invoked / …).
+     * `messageLocalId == null` forks the current conversation head (or latest
+     * completed turn when [latestCompleted] is true); a value forks at that
+     * invoked history boundary. Returns the child session id — the caller
+     * navigates to it, the current session is untouched. Errors are HTTP 409
+     * `{error, code?}` (`boundary_moved` / busy / boundary not invoked / …).
      */
     suspend fun forkConversation(
         sessionId: String,
         messageLocalId: String? = null,
+        latestCompleted: Boolean? = null,
+        boundary: ForkBoundary? = null,
     ): ForkConversationResponse
 
     /**
      * `POST /api/sessions/:id/rewind` (`RewindConversationRequestSchema`) —
      * truncates the session at the invoked [messageLocalId] boundary and
      * emits `messages-invalidated` over SSE. 409 bodies may carry machine
-     * [code] `ambiguous_native_boundary` / `ambiguous_native_boundary_fork_safe`.
+     * [code] `boundary_moved` / `ambiguous_native_boundary` /
+     * `ambiguous_native_boundary_fork_safe`.
      */
-    suspend fun rewindConversation(sessionId: String, messageLocalId: String): RewindConversationResponse
+    suspend fun rewindConversation(
+        sessionId: String,
+        messageLocalId: String,
+        boundary: ForkBoundary? = null,
+    ): RewindConversationResponse
 
     /** `POST .../permissions/:rid/approve`; 404 not-pending, 409 `session_inactive`. */
     suspend fun approvePermission(
