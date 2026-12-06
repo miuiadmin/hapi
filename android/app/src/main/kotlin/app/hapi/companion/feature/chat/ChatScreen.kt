@@ -548,6 +548,8 @@ internal fun ChatScreen(
                 )
                 run {
                     val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
+                    // The concise view's switch in the settings page and this menu item are one stored preference.
+                    val conciseView = LocalChatSettings.current.conciseView
                     SessionOverflowMenu(
                         active = state.header.active,
                         // Web terminalSupport gating: entry needs an active
@@ -567,6 +569,8 @@ internal fun ChatScreen(
                             pendingOpen = false
                             outlineSheetOpen = true
                         },
+                        onToggleConciseView = { viewModel.setConciseView(!conciseView) },
+                        conciseViewEnabled = conciseView,
                         onRename = { renameDialogOpen = true },
                         onExport = if (sessionExport != null) {
                             { exportDialogOpen = true }
@@ -989,6 +993,9 @@ private fun SessionOverflowMenu(
     onToggleAgentTerminal: (() -> Unit)? = null,
     /** null ⇒ outline row hidden (tests / previews). */
     onOpenOutline: (() -> Unit)? = null,
+    /** null ⇒ no concise-view row (tests / previews). The web has it as a header button. */
+    onToggleConciseView: (() -> Unit)? = null,
+    conciseViewEnabled: Boolean = false,
     /** null ⇒ hidden (hub has no translation provider and the session is off). */
     onToggleTranslateInput: (() -> Unit)? = null,
     translateInputEnabled: Boolean = false,
@@ -1028,6 +1035,18 @@ private fun SessionOverflowMenu(
                 onClick = {
                     open = false
                     onToggleAgentTerminal()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onToggleConciseView != null) {
+            // Titled with what a tap does, as the web's button is.
+            HapiActionMenuItem(
+                text = stringResource(if (conciseViewEnabled) R.string.chat_concise_view_disable else R.string.chat_concise_view_enable),
+                icon = HapiIcons.ConciseView,
+                onClick = {
+                    open = false
+                    onToggleConciseView()
                 },
             )
             HapiActionMenuGap()

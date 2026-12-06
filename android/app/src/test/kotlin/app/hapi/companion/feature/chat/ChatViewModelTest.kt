@@ -1,6 +1,9 @@
 package app.hapi.companion.feature.chat
 
 import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.feature.settings.ChatPrefs
+import app.hapi.companion.feature.settings.ChatSettings
+import app.hapi.companion.feature.settings.InMemoryChatPrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.api.MessagesQuery
@@ -17,6 +20,7 @@ import app.hapi.data.store.SessionDetailStore
 import app.hapi.data.store.StoreSyncTargets
 import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.ToolCallBlock
+import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
@@ -388,6 +392,7 @@ internal class Harness(
     uiDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     pipelineDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     headerMetadata: Flow<SessionHeaderMetadata> = flowOf(SessionHeaderMetadata()),
+    chatPrefs: ChatPrefs? = null,
     val lifecycleForeground: MutableStateFlow<Boolean> = MutableStateFlow(true),
 ) {
     val sessionStore = FakeSessionStore().apply { detailToLoad = detailSession() }
@@ -414,6 +419,7 @@ internal class Harness(
         uiDispatcher = uiDispatcher,
         headerMetadata = headerMetadata,
         lifecycleForeground = lifecycleForeground,
+        chatPrefs = chatPrefs,
     )
 }
 
@@ -896,6 +902,49 @@ class ChatViewModelTest {
         }
     }
 
+    /**
+     * The concise view in the pipeline (web `filterConciseChatBlocks` before
+     * `buildVisibleChatBlocks`): a round keeps the user's message and the
+     * reply; the narration before the tool call, the tool call and its result
+     * go. Turned off, the work is back — the stored blocks were not touched.
+     */
+    @Test
+    fun `concise view keeps a round's message and reply, and turns off again`() = runTest {
+        val fixturesDir = File(
+            System.getProperty("hapi.fixtures.dir")
+                ?: error("hapi.fixtures.dir not set (app/build.gradle.kts testOptions)"),
+        )
+        val document = HapiJson.parseToJsonElement(File(fixturesDir, "chat/claude-tool-use-result-pair.json").readText()).jsonObject
+        val rawMessages = document.getValue("input").jsonObject.getValue("messages") as JsonArray
+        var seq = 0L
+        val messages = rawMessages.map { raw ->
+            seq += 1
+            HapiJson.decodeFromJsonElement(DecryptedMessage.serializer(), raw).copy(seq = seq)
+        }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), chatPrefs = InMemoryChatPrefs(ChatSettings(conciseView = true)))
+        harness.api.tailResponses += MessagesResponse(
+            messages = messages,
+            page = page("latest", hasMore = false, nextBeforeAt = messages.first().positionAt, nextBeforeSeq = 1),
+        )
+
+        harness.viewModel.start()
+        harness.viewModel.uiState.first { it.blocks.size == 2 && !it.isInitialLoading }
+        fun said() = harness.viewModel.uiState.value.blocks.map { block -> when (block) {
+            is UserTextBlock -> block.text
+            is AgentTextBlock -> block.text
+            else -> block.javaClass.simpleName
+        } }
+        assertEquals(listOf("Run the unit tests.", "All 420 tests pass."), said())
+        assertTrue(harness.viewModel.uiState.value.blocks.none { it is ToolCallBlock })
+
+        harness.viewModel.setConciseView(false)
+        val full = harness.viewModel.uiState.first { it.blocks.any { it is ToolCallBlock } }
+        // The tool call is back, and with it the narration that preceded it.
+        assertTrue(full.blocks.size > 2)
+        assertEquals("Run the unit tests.", (full.blocks.first() as UserTextBlock).text)
+        assertEquals("All 420 tests pass.", (full.blocks.last() as AgentTextBlock).text)
+        harness.viewModel.stop()
+    }
     @Test
     fun `OPT-27 cold-open failure auto-retries with 2s 4s 8s backoff, pauses in background, and resets on manual retry`() = runTest {
         val harness = Harness(this, ScriptedTransport(listOf("ok")))

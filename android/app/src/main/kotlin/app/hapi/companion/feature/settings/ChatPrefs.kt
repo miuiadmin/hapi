@@ -88,6 +88,14 @@ data class ChatSettings(
     val toolGroupBackground: ChatSurfaceColor = ChatSurfaceColor.DEFAULT,
     /** User message bubble surface (web `hapi-user-message-bg`, default `'default'`). */
     val userMessageBackground: ChatSurfaceColor = ChatSurfaceColor.DEFAULT,
+    /**
+     * Concise view (web `hapi-concise-chat-mode`, hook default `false`): the
+     * thread keeps what the user said and the agent's final replies; tool
+     * calls, reasoning and progress narration are hidden. A preference of this
+     * device, as on the web — the header's toggle and the settings page's
+     * switch are the same one.
+     */
+    val conciseView: Boolean = false,
 )
 
 /**
@@ -137,6 +145,7 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         toolCardsCollapsed = prefs[TOOL_CARDS_COLLAPSED_KEY] ?: false,
         toolGroupBackground = ChatSurfaceColor.fromStorageKey(prefs[TOOL_GROUP_BACKGROUND_KEY]),
         userMessageBackground = ChatSurfaceColor.fromStorageKey(prefs[USER_MESSAGE_BACKGROUND_KEY]),
+        conciseView = prefs[CONCISE_VIEW_KEY] ?: false,
     )
 
     private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, next: ChatSettings) {
@@ -145,6 +154,7 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         prefs[TOOL_CARDS_COLLAPSED_KEY] = next.toolCardsCollapsed
         prefs[TOOL_GROUP_BACKGROUND_KEY] = next.toolGroupBackground.storageKey
         prefs[USER_MESSAGE_BACKGROUND_KEY] = next.userMessageBackground.storageKey
+        prefs[CONCISE_VIEW_KEY] = next.conciseView
     }
 
     companion object {
@@ -153,5 +163,6 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         val TOOL_CARDS_COLLAPSED_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("chat_tool_cards_collapsed")
         val TOOL_GROUP_BACKGROUND_KEY: Preferences.Key<String> = stringPreferencesKey("chat_tool_group_background")
         val USER_MESSAGE_BACKGROUND_KEY: Preferences.Key<String> = stringPreferencesKey("chat_user_message_background")
+        val CONCISE_VIEW_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("chat_concise_view")
     }
 }

@@ -13,9 +13,9 @@ import app.hapi.companion.ui.theme.hapiTokens
 
 /**
  * Chat subpage of the settings hub (P2): the web `/settings/chat` page scoped
- * to this roadmap slice — the composer Enter behavior, the reasoning and
- * tool-card collapse defaults, and the tool-card / user-bubble surface
- * presets. The web's toolbar-layout and terminal-display fields have no
+ * to this roadmap slice — the composer Enter behavior, the concise view, the
+ * reasoning and tool-card collapse defaults, and the tool-card / user-bubble
+ * surface presets. The web's toolbar-layout and terminal-display fields have no
  * Android surface on this branch and stay out (web-only custom hex pickers
  * likewise; Android offers the shared presets).
  */
@@ -33,6 +33,7 @@ fun SettingsChatScreen(
         onSetToolCardsCollapsed = viewModel::setToolCardsCollapsed,
         onSetToolGroupBackground = viewModel::setToolGroupBackground,
         onSetUserMessageBackground = viewModel::setUserMessageBackground,
+        onSetConciseView = viewModel::setConciseView,
         onBack = onBack,
     )
 }
@@ -47,6 +48,7 @@ internal fun SettingsChatContent(
     onSetToolCardsCollapsed: (Boolean) -> Unit,
     onSetToolGroupBackground: (ChatSurfaceColor) -> Unit,
     onSetUserMessageBackground: (ChatSurfaceColor) -> Unit,
+    onSetConciseView: (Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     SettingsPage(
@@ -66,6 +68,14 @@ internal fun SettingsChatContent(
         }
 
         SettingsSection(title = stringResource(R.string.settings_section_chat_tools)) {
+            // The web's first switch of this section (web `settings.chat.conciseView`).
+            SwitchRow(
+                label = stringResource(R.string.settings_chat_concise_view),
+                description = stringResource(R.string.settings_chat_concise_view_description),
+                checked = settings.conciseView,
+                onCheckedChange = onSetConciseView,
+            )
+            SettingsDivider()
             SwitchRow(
                 label = stringResource(R.string.settings_chat_reasoning_collapsed),
                 description = stringResource(R.string.settings_chat_reasoning_collapsed_description),

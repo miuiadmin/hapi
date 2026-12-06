@@ -172,6 +172,8 @@
     <string name="settings_chat_enter_behavior">Клавиша Enter</string>
     <string name="settings_chat_enter_send">Отправить сообщение</string>
     <string name="settings_chat_enter_newline">Вставить перенос строки</string>
+    <string name="settings_chat_concise_view">Краткий вид</string>
+    <string name="settings_chat_concise_view_description">Показывать только ваши сообщения и итоговые ответы агента. Вызовы инструментов, рассуждения и промежуточные сообщения скрыты; запросы разрешений, вопросы, планы и ошибки остаются видимыми.</string>
     <string name="settings_section_chat_tools">Карточки инструментов</string>
     <string name="settings_chat_reasoning_collapsed">Сворачивать рассуждения по умолчанию</string>
     <string name="settings_chat_reasoning_collapsed_description">Держать сообщения с рассуждениями ИИ свёрнутыми, в том числе во время потокового вывода</string>
@@ -1082,6 +1084,8 @@
     <string name="tool_answer_note">Примечание</string>
     <string name="chat_view_full_message">Показать сообщение целиком</string>
     <string name="chat_translate_input_on">Переводить мои сообщения на английский</string>
+    <string name="chat_concise_view_enable">Краткий вид: только ваши сообщения и итоговые ответы</string>
+    <string name="chat_concise_view_disable">Показать весь диалог</string>
     <string name="chat_translate_input_off">Не переводить мои сообщения</string>
     <string name="chat_translated_label">Переведено</string>
     <string name="chat_translated_show_sent">Показать английский текст для агента</string>

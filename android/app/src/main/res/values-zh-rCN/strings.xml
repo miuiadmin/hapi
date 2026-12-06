@@ -179,6 +179,8 @@
     <string name="settings_chat_enter_behavior">回车键行为</string>
     <string name="settings_chat_enter_send">发送消息</string>
     <string name="settings_chat_enter_newline">插入换行</string>
+    <string name="settings_chat_concise_view">简约模式</string>
+    <string name="settings_chat_concise_view_description">只显示你发出的消息和 AI 的最终回复，隐藏工具调用、思考和过程说明；权限请求、提问、计划和错误仍会显示。</string>
     <string name="settings_section_chat_tools">工具卡片</string>
     <string name="settings_chat_reasoning_collapsed">思考内容默认折叠</string>
     <string name="settings_chat_reasoning_collapsed_description">AI 思考内容默认保持折叠，流式输出期间也不会自动展开</string>
@@ -1064,6 +1066,8 @@
     <string name="tool_answer_note">备注</string>
     <string name="chat_view_full_message">查看完整消息</string>
     <string name="chat_translate_input_on">将我的消息翻译为英文</string>
+    <string name="chat_concise_view_enable">简约模式：只显示你的消息和最终回复</string>
+    <string name="chat_concise_view_disable">显示完整对话</string>
     <string name="chat_translate_input_off">停止翻译我的消息</string>
     <string name="chat_translated_label">已翻译</string>
     <string name="chat_translated_show_sent">查看发送给 Agent 的英文</string>

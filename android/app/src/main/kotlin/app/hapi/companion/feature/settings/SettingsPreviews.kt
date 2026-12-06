@@ -220,6 +220,7 @@ private fun SettingsChatPreview() {
                 onSetToolCardsCollapsed = {},
                 onSetToolGroupBackground = {},
                 onSetUserMessageBackground = {},
+                onSetConciseView = {},
                 onBack = {},
             )
         }

@@ -289,7 +289,7 @@ private fun summarizeToolGroup(tools: List<ToolCallBlock>): ToolGroupSummary {
     )
 }
 
-private fun isInteractiveToolBlock(block: ToolCallBlock): Boolean =
+internal fun isInteractiveToolBlock(block: ToolCallBlock): Boolean =
     normalizeToolIdentifier(block.tool.name) in INTERACTIVE_TOOL_NAMES
         || block.tool.permission?.status == "pending"
         || isAskUserQuestionToolName(block.tool.name)

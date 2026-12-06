@@ -45,6 +45,7 @@ import app.hapi.companion.feature.chat.composer.HapiDictationApi
 import app.hapi.companion.feature.settings.DictationSettingsViewModel
 import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.ChatSettingsViewModel
+import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.MachinesScreen
 import app.hapi.companion.feature.settings.DisplayViewModel
 import app.hapi.companion.feature.settings.SessionListStatusMode
@@ -1051,6 +1052,7 @@ private class ChatViewModelHolder(
         sessionTasks = hubGraph.sessionTasks,
         lifecycleForeground = hubGraph.lifecycleForeground,
         globalConnectionNotice = hubGraph.connectionChrome.notice,
+        chatPrefs = DataStoreChatPrefs(appContext.hapiDataStore),
     )
 
     /**

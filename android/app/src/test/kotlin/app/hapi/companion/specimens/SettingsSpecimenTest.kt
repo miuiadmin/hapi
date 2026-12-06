@@ -201,6 +201,7 @@ class SettingsSpecimenTest {
             onSetToolCardsCollapsed = {},
             onSetToolGroupBackground = {},
             onSetUserMessageBackground = {},
+            onSetConciseView = {},
             onBack = {},
         )
     }

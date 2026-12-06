@@ -67,6 +67,8 @@ class ChatPrefsTest {
         assertFalse(settings.toolCardsCollapsed)
         assertEquals(ChatSurfaceColor.DEFAULT, settings.toolGroupBackground)
         assertEquals(ChatSurfaceColor.DEFAULT, settings.userMessageBackground)
+        // Web `hapi-concise-chat-mode` hook default false: the full conversation.
+        assertFalse(settings.conciseView)
     }
 
     @Test
@@ -83,5 +85,17 @@ class ChatPrefsTest {
         // Untouched fields keep their defaults through the transform.
         assertFalse(prefs.settings.value.toolCardsCollapsed)
         assertEquals(ChatSurfaceColor.DEFAULT, prefs.settings.value.userMessageBackground)
+    }
+
+    @Test
+    fun `the concise view turns on through the fake and stays on until turned off`() = runTest {
+        val prefs = InMemoryChatPrefs()
+        assertFalse(prefs.settings.first().conciseView)
+        prefs.update { it.copy(conciseView = true) }
+        assertTrue(prefs.settings.first().conciseView)
+        prefs.update { it.copy(enterBehavior = ComposerEnterBehavior.SEND) }
+        assertTrue(prefs.settings.first().conciseView)
+        prefs.update { it.copy(conciseView = false) }
+        assertFalse(prefs.settings.first().conciseView)
     }
 }

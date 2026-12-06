@@ -54,6 +54,7 @@ class DataStoreChatPrefsTest {
             toolCardsCollapsed = true,
             toolGroupBackground = ChatSurfaceColor.SOFT_BLUE,
             userMessageBackground = ChatSurfaceColor.SOFT_YELLOW,
+            conciseView = true,
         )
 
         val firstScope = newScope()

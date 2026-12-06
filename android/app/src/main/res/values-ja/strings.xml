@@ -902,6 +902,10 @@
     <string name="tool_answer_note">メモ</string>
     <string name="chat_view_full_message">メッセージ全文を表示</string>
     <string name="chat_translate_input_on">メッセージを英語に翻訳</string>
+    <string name="chat_concise_view_enable">簡易表示：自分のメッセージと最終回答のみ表示</string>
+    <string name="chat_concise_view_disable">会話をすべて表示</string>
+    <string name="settings_chat_concise_view">簡易表示</string>
+    <string name="settings_chat_concise_view_description">自分のメッセージとエージェントの最終回答のみ表示します。ツール呼び出し、推論、進捗更新は非表示になります。権限リクエスト、質問、プラン、エラーは引き続き表示されます。</string>
     <string name="chat_translate_input_off">メッセージの翻訳を停止</string>
     <string name="chat_translated_label">翻訳済み</string>
     <string name="chat_translated_show_sent">エージェントに送った英語を表示</string>

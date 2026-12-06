@@ -44,6 +44,8 @@ import app.hapi.companion.feature.sessions.inactiveSessionCanResume
 import app.hapi.companion.feature.sessions.isCursorChatStoreProbeApplicable
 import app.hapi.companion.feature.sessions.resolveCursorReopenGate
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
+import app.hapi.companion.feature.settings.ChatPrefs
+import app.hapi.companion.feature.settings.ChatSettings
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.sse.ConnectionState
@@ -84,6 +86,7 @@ import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.aggregateResponseGroups
 import app.hapi.protocol.chat.buildConversationOutline
 import app.hapi.protocol.chat.buildVisibleChatBlocks
+import app.hapi.protocol.chat.filterConciseChatBlocks
 import app.hapi.protocol.chat.findLatestCompletedBoundaryKey
 import app.hapi.protocol.chat.buildSessionStatusData
 import app.hapi.protocol.chat.getInputStringAny
@@ -816,6 +819,12 @@ class ChatViewModel(
      * construct without display prefs).
      */
     private val headerMetadata: Flow<SessionHeaderMetadata> = flowOf(SessionHeaderMetadata()),
+    /**
+     * The chat preferences that shape the thread — today the concise view (web
+     * `useConciseChatMode`). null ⇒ none (tests and previews without a store):
+     * the thread is never filtered and there is nothing to write.
+     */
+    private val chatPrefs: ChatPrefs? = null,
     private val pipelineDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val pipelineIntervalMs: Long = PIPELINE_INTERVAL_MS,
     private val draftSaveDebounceMs: Long = DRAFT_SAVE_DEBOUNCE_MS,
@@ -1368,7 +1377,12 @@ class ChatViewModel(
         val historyActionPending: Boolean,
         val headerMetadata: SessionHeaderMetadata,
         val translateInputByDefault: Boolean,
+        /** The concise view is on (web `conciseChatMode`). */
+        val conciseView: Boolean,
     )
+
+    /** What [chatPrefs] holds; the defaults while there is no store. */
+    private val chatSettings: Flow<ChatSettings> = chatPrefs?.settings ?: flowOf(ChatSettings())
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val uiState: StateFlow<ChatUiState> = windowStore
@@ -1385,6 +1399,7 @@ class ChatViewModel(
                 historyActionPending,
                 headerMetadata,
                 translateInputByDefault,
+                chatSettings,
             ) { values: Array<Any?> -> pipelineInputs(values) }
         }
         // The web samples pipeline runs through React batching; here: emit the
@@ -1411,6 +1426,16 @@ class ChatViewModel(
     /** Toggle the park-instead-of-send routing (web note-icon toggle). */
     fun setScratchlistMode(enabled: Boolean) {
         scratchlistMode.value = enabled
+    }
+
+    /**
+     * Turn the concise view on or off (web `setConciseChatMode`): one stored
+     * preference for the whole app, so the settings page's switch follows.
+     * Nothing to write when the view model was built without a store.
+     */
+    fun setConciseView(enabled: Boolean) {
+        val prefs = chatPrefs ?: return
+        scope.launch { prefs.update { it.copy(conciseView = enabled) } }
     }
 
     /**
@@ -5356,6 +5381,7 @@ class ChatViewModel(
             historyActionPending = values[7] as Boolean,
             headerMetadata = values[8] as SessionHeaderMetadata,
             translateInputByDefault = values[9] as Boolean,
+            conciseView = (values[10] as ChatSettings).conciseView,
         )
     }
 
@@ -5434,8 +5460,11 @@ class ChatViewModel(
         val outlineItems = buildConversationOutline(reduced.blocks)
         // `grouped` is the web's default tool-card display: every tool that
         // may be grouped is, Codex's exploration commands included.
+        // Web `filterConciseChatBlocks`: the concise view filters the thread
+        // before grouping; the status and the outline above keep the whole thread.
+        val thread = if (inputs.conciseView) filterConciseChatBlocks(reduced.blocks) else reduced.blocks
         val visibleBlocks = buildVisibleChatBlocks(
-            filterEmptyReasoning(reduced.blocks),
+            filterEmptyReasoning(thread),
             ToolGroupingOptions(hasMoreMessages = window.hasMore, previousGroups = previousGroups, groupingMode = "grouped"),
         )
         previousGroups = visibleBlocks.filterIsInstance<ToolGroupBlock>()
