@@ -24,6 +24,12 @@ describe('model catalog reason codes in words', () => {
         expect(formatChipUnavailableReason(t, 'machine-old-runner')).toBe('modelCatalog.chip.machineOldRunner')
     })
 
+    it('says so when the session was resumed from a terminal, which cannot call through the hub', () => {
+        // Its own reason, not "started before the model list existed": the list is there, this session's process just has no plan.
+        expect(formatModelUnavailableReason(t, 'session-started-locally')).toBe('modelCatalog.reason.startedLocally')
+        expect(formatModelUnavailableReason(t, 'session-started-locally')).not.toBe('modelCatalog.reason.startedBeforeCatalog')
+    })
+
     it('has shorter words for the chips, and names a missing key', () => {
         expect(formatChipUnavailableReason(t, 'http-401')).toBe('modelCatalog.chip.badKey')
         expect(formatChipUnavailableReason(t, 'timeout')).toBe('modelCatalog.chip.unreachable')

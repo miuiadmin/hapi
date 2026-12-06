@@ -23,6 +23,10 @@ export function formatModelUnavailableReason(t: Translate, reasonCode?: string):
     if (reasonCode === 'machine-old-runner') {
         return t('modelCatalog.reason.machineOldRunner')
     }
+    // Resumed from a terminal on the machine: its process started without a launch plan, so it cannot call another gateway through the hub.
+    if (reasonCode === 'session-started-locally') {
+        return t('modelCatalog.reason.startedLocally')
+    }
     return t('modelCatalog.reason.unavailable')
 }
 

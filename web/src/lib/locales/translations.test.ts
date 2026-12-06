@@ -526,6 +526,17 @@ describe('model settings copy', () => {
         }
     })
 
+    it('says of a session resumed from a terminal why it cannot switch gateways, in every locale, apart from the older-session sentence', () => {
+        const key = 'modelCatalog.reason.startedLocally'
+        expect(en[key]).toContain('terminal')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Not the sentence of a session started before the list existed.
+            expect(dict[key], `${locale} has its own sentence`).not.toBe(dict['modelCatalog.reason.startedBeforeCatalog'])
+        }
+    })
+
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {
         const forbidden = ['环境变量', '默认值', '覆盖', '空跑', 'override', 'dry-run', 'environment variable', 'ANTHROPIC_', 'DEEPSEEK_']
         for (const [locale, dict] of [['en', english], ...dictionaries] as Array<[string, Record<string, string>]>) {

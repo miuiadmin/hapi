@@ -1347,6 +1347,7 @@ export default {
   'modelCatalog.reason.machineOffline': 'そのマシンはオフラインです',
   'modelCatalog.reason.machineOldRunner': 'そのマシンの hapi を更新してください',
   'modelCatalog.reason.startedBeforeCatalog': 'このセッションはモデル一覧ができる前に開始されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。',
+  'modelCatalog.reason.startedLocally': 'このセッションはターミナルで再開されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。',
   'modelCatalog.chip.badKey': 'キーが違う',
   'modelCatalog.chip.unreachable': '接続不可',
   'modelCatalog.chip.noKey': 'キーなし',

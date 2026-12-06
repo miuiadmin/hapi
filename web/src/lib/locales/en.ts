@@ -1441,6 +1441,7 @@ export default {
   'modelCatalog.reason.machineOffline': 'That machine is offline',
   'modelCatalog.reason.machineOldRunner': 'That machine\'s hapi needs an update',
   'modelCatalog.reason.startedBeforeCatalog': 'This session was started before the model list existed. Reopen it once to switch to a model of another gateway.',
+  'modelCatalog.reason.startedLocally': 'This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.',
   'modelCatalog.chip.badKey': 'wrong key',
   'modelCatalog.chip.unreachable': "can't connect",
   'modelCatalog.chip.noKey': 'no key',
