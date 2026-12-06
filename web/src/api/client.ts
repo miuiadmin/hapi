@@ -2121,6 +2121,14 @@ export class ApiClient {
         )
     }
 
+    /** The owner confirmed that the list could not be read; only then does the hub write into a new list. */
+    async acknowledgeModelCatalogUnreadable(): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog/unreadable/acknowledge', {
+            method: 'POST',
+            body: '{}',
+        })
+    }
+
     /** Deletes a model of the list. */
     async deleteModelCatalogModel(modelId: string): Promise<ModelCatalogStatusResponse> {
         return await this.request<ModelCatalogStatusResponse>(

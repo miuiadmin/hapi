@@ -12,6 +12,7 @@ import { SettingsPageContent, SettingsSection } from '@/components/settings/Sett
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
 
 const HINT_CLASS = 'text-[var(--app-hint)]'
+const ERROR_CLASS = 'text-red-600 dark:text-red-400'
 
 /** What the page is about to delete, once the owner says so. */
 type DeleteTarget =
@@ -52,6 +53,8 @@ export default function SettingsModelsPage() {
     const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
     // Why the hub refused a deletion, when it did: said under the list, where the thing still is.
     const [deleteError, setDeleteError] = useState<string | null>(null)
+    // Why confirming an unreadable list did not reach the hub, when it did not.
+    const [acknowledgeError, setAcknowledgeError] = useState<string | null>(null)
     const [machineAction, setMachineAction] = useState<MachineAction | null>(null)
     const [machineError, setMachineError] = useState<{ machineId: string; message: string } | null>(null)
     // Machine names in the sentence of the page's own language ("Home and Company" / "家里和公司").
@@ -125,7 +128,42 @@ export default function SettingsModelsPage() {
                 </SettingsSection>
             ) : null}
 
-            {status && !catalog ? (
+            {/* The hub's list is broken, or is not the shape this version reads: said first, and not as "nothing was read yet". */}
+            {status?.broken ? (
+                <SettingsSection>
+                    <div role="alert" className="px-3 py-3">
+                        <div className="text-sm font-medium text-red-600 dark:text-red-400">{t('settings.models.broken.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.broken.body')}</div>
+                    </div>
+                </SettingsSection>
+            ) : status?.unreadable ? (
+                <SettingsSection>
+                    <div role="alert" className="px-3 py-3">
+                        <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.unreadable.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.unreadable.body')}</div>
+                        {acknowledgeError ? (
+                            <div className={`mt-1 text-sm ${ERROR_CLASS}`}>{acknowledgeError}</div>
+                        ) : null}
+                        <div className="mt-2 flex justify-end">
+                            <button
+                                type="button"
+                                disabled={mutations.acknowledgeUnreadable.isPending}
+                                onClick={() => {
+                                    setAcknowledgeError(null)
+                                    mutations.acknowledgeUnreadable.mutateAsync().catch((error: unknown) => {
+                                        setAcknowledgeError(apiErrorMessage(error, t('modelCatalog.saveError')))
+                                    })
+                                }}
+                                className="rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                            >
+                                {t(mutations.acknowledgeUnreadable.isPending ? 'settings.models.unreadable.acknowledging' : 'settings.models.unreadable.acknowledge')}
+                            </button>
+                        </div>
+                    </div>
+                </SettingsSection>
+            ) : null}
+
+            {status && !catalog && !status.broken && !status.unreadable ? (
                 status.disabled ? (
                     // Switched off by the owner, and it stays off: say so, and where it is switched on again.
                     <SettingsSection>

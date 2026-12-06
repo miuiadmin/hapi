@@ -30,6 +30,7 @@ const setModelCatalogSourceAddress = vi.fn()
 const deleteModelCatalogSource = vi.fn()
 const deleteModelCatalogModel = vi.fn()
 const deleteModelCatalogMachine = vi.fn()
+const acknowledgeModelCatalogUnreadable = vi.fn()
 const navigateMock = vi.fn()
 
 vi.mock('@/lib/app-context', () => ({
@@ -49,6 +50,7 @@ vi.mock('@/lib/app-context', () => ({
             deleteModelCatalogSource,
             deleteModelCatalogModel,
             deleteModelCatalogMachine,
+            acknowledgeModelCatalogUnreadable,
         },
     }),
 }))
@@ -815,6 +817,50 @@ describe('SettingsModelsPage (the tick list)', () => {
 
         expect(await screen.findByRole('alert')).toHaveTextContent('The list cannot be read')
         expect(within(machinesSection()).getByText('Company Mac')).toBeInTheDocument()
+    })
+
+    it('says the list is broken when the hub could not clear the keys an older version kept in it, not that nothing was read yet', async () => {
+        getModelCatalog.mockResolvedValue({ disabled: false, broken: 'migration-failed', unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model list is broken')
+        expect(alert).toHaveTextContent('it is not read, not changed and not used')
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+        expect(screen.queryByRole('button', { name: 'Turn off' })).toBeNull()
+        // Nothing can be done to the list from here; the machines can still be looked at.
+        expect(screen.getByRole('heading', { name: 'Machines' })).toBeInTheDocument()
+    })
+
+    it('says the list could not be read, and confirms it when the owner says so', async () => {
+        acknowledgeModelCatalogUnreadable.mockResolvedValue(status())
+        getModelCatalog.mockResolvedValue({ disabled: false, broken: null, unreadable: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model list could not be read')
+        expect(alert).toHaveTextContent('Nothing is written into a new list until you confirm')
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+        expect(acknowledgeModelCatalogUnreadable).not.toHaveBeenCalled()
+
+        fireEvent.click(within(alert).getByRole('button', { name: 'Got it' }))
+
+        await waitFor(() => expect(acknowledgeModelCatalogUnreadable).toHaveBeenCalledTimes(1))
+        // The hub's answer to the confirmation is the list as it is now: shown.
+        await screen.findByRole('region', { name: 'Home gateway' })
+        expect(screen.queryByRole('alert')).toBeNull()
+    })
+
+    it('says why when the confirmation did not reach the hub', async () => {
+        acknowledgeModelCatalogUnreadable.mockRejectedValue(new Error('Failed to fetch'))
+        getModelCatalog.mockResolvedValue({ disabled: false, broken: null, unreadable: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+        const alert = await screen.findByRole('alert')
+
+        fireEvent.click(within(alert).getByRole('button', { name: 'Got it' }))
+
+        await waitFor(() => expect(alert).toHaveTextContent('Failed to fetch'))
+        expect(within(alert).getByRole('button', { name: 'Got it' })).toBeEnabled()
     })
 
     it('turns the shared list off after asking, and the page is back to the start', async () => {
