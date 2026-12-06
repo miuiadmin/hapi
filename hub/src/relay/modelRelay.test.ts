@@ -51,7 +51,9 @@ interface FakeSocket {
     readyState: number
     sent: Array<string | Uint8Array>
     closed: { code: number; reason: string } | null
-    send(frame: string | Uint8Array): void
+    /** What Bun does with a message it cannot queue (too much waiting on the socket already): `send` answers 0 and the message is gone. */
+    drop: 'all' | 'binary' | 'text' | null
+    send(frame: string | Uint8Array): number
     close(code?: number, reason?: string): void
     ping(): void
 }
@@ -62,7 +64,13 @@ function fakeSocket(machineId: string): FakeSocket {
         readyState: 1,
         sent: [],
         closed: null,
-        send(frame) { socket.sent.push(frame) },
+        drop: null,
+        send(frame) {
+            const kind = typeof frame === 'string' ? 'text' : 'binary'
+            if (socket.readyState !== 1 || socket.drop === 'all' || socket.drop === kind) return 0
+            socket.sent.push(frame)
+            return -1
+        },
         close(code = 1000, reason = '') { socket.closed = { code, reason }; socket.readyState = 3 },
         ping() { /* the hub pings each runner socket; nothing to answer here */ },
     }
@@ -179,7 +187,7 @@ const dataDir = (): string => {
 }
 
 /** A call to the entry, as a session's proxy makes it: the session token where the gateway's key would be. */
-function request(token: string | undefined, agent: RelayAgent, sourceId: string, rest: string, options: { body?: string | Uint8Array; place?: 'bearer' | 'x-api-key' | 'x-goog-api-key'; headers?: Record<string, string>; signal?: AbortSignal } = {}): Request {
+function request(token: string | undefined, agent: RelayAgent, sourceId: string, rest: string, options: { body?: string | Uint8Array | ReadableStream<Uint8Array>; place?: 'bearer' | 'x-api-key' | 'x-goog-api-key'; headers?: Record<string, string>; signal?: AbortSignal } = {}): Request {
     const place = options.place ?? 'bearer'
     const headers: Record<string, string> = { ...(options.headers ?? {}) }
     if (token !== undefined) {
@@ -640,5 +648,102 @@ describe('the entry a session calls', () => {
         // Over is over: a late frame for the ended stream is not counted.
         h.relay.onMessage(asSocket(work), binaryFrame(1, 'late'))
         expect(rows(h).map((row) => [row.end, row.bytesOut])).toEqual([['ok', 0]])
+    })
+})
+
+describe('what the hub sends a runner', () => {
+    const MESSAGES_GONE = "the machine holding this gateway's key is not online"
+
+    it('a frame Bun could not queue is not lost in silence: the call ends with an error frame and a row, and the socket is closed so that the runner comes back', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // Too much is waiting on that socket already: Bun takes the `open` frame, but not the body behind it.
+        work.drop = 'binary'
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(await readAnswer(response.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key could not be reached just now" } }], ended: true })
+        // The runner is let go of the half call it was handed the only way there is: the connection is closed.
+        expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'error', reason: 'a frame to the holder was dropped', bytesIn: BODY.length, bytesOut: 0 }])
+        // The runner's closing arrives afterwards: nothing more is written of that call.
+        h.disconnect(work, 4002, 'the hub could not get a frame through')
+        expect(rows(h)).toHaveLength(1)
+        // With the runner gone for the moment, the next call is refused as when no holder is there.
+        expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).status).toBe(503)
+    })
+
+    it('the `open` frame itself dropped: the call ends the same way, and nothing else reaches the runner', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        work.drop = 'all'
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        const { frames, ended } = await readAnswer(response.body!)
+        expect(frames.map((frame) => frame.type)).toEqual([MODEL_RELAY_FRAME.ERROR])
+        expect(ended).toBe(true)
+        expect(sent(work)).toEqual([])
+        expect(rows(h).map((row) => [row.end, row.reason])).toEqual([['error', 'a frame to the holder was dropped']])
+        expect(work.closed?.code).toBe(4002)
+    })
+
+    it('a register or a revoke that cannot be queued closes the socket: the runner comes back, and is told every token again', () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const first = h.token('s1', 'm-home', [[WORK, 'claude']])
+        work.drop = 'text'
+        const second = h.token('s2', 'm-home', [[WORK, 'claude']])
+        expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+        // What went out while the socket could still take it: the first registration only.
+        expect(said(work).map((frame) => [frame.t, frame.session])).toEqual([['register', 's1']])
+        expect([first, second]).toHaveLength(2)
+        // The runner comes back: the new connection is told both tokens, whether or not this machine holds a key.
+        const again = h.connect('m-work')
+        expect(said(again).map((frame) => [frame.t, frame.session])).toEqual([['register', 's1'], ['register', 's2']])
+        // A revoke that cannot be queued closes it too.
+        again.drop = 'text'
+        h.relay.revokeSession('s1')
+        expect(again.closed?.code).toBe(4002)
+    })
+
+    it('a holder that goes away while the hub reads the request body: the call is refused as when no holder was there, not left hanging on keep-alives', async () => {
+        const h = make({ tokenIdleMs: 60_000, maxCallMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // A request whose body arrives in two parts, the second only once the holder is gone.
+        let push!: (chunk: Uint8Array) => void
+        let closeBody!: () => void
+        const body = new ReadableStream<Uint8Array>({ start(controller) { push = (chunk) => controller.enqueue(chunk); closeBody = () => controller.close() } })
+        push(utf8.encode('{"model":"qwen4-max",'))
+        const pending = call(h, request(token, 'claude', WORK, MESSAGES, { body }), 'claude', WORK, MESSAGES)
+        h.disconnect(work, 1006, '')
+        push(utf8.encode('"messages":[]}'))
+        closeBody()
+        const response = await pending
+        expect(await refusal(response)).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: MESSAGES_GONE } } })
+        // Nothing was opened for the runner that is gone, and nothing waits anywhere.
+        expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
+        expect(sent(work)).toEqual([])
+        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: MESSAGES_GONE, bytesIn: 0, bytesOut: 0 }])
+
+        // A holder that came back meanwhile is the one asked.
+        const back = h.connect('m-work')
+        const answer = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(answer.status).toBe(200)
+        // The refused call took no stream id: this is the first.
+        expect(said(back).filter((frame) => frame.t === 'open').map((frame) => frame.id)).toEqual([1])
+        await answer.body!.cancel()
+    })
+
+    it('a token withdrawn while the hub reads the request body is refused, not handed to a runner that no longer knows it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        let closeBody!: () => void
+        const body = new ReadableStream<Uint8Array>({ start(controller) { closeBody = () => { controller.enqueue(utf8.encode(BODY)); controller.close() } } })
+        const pending = call(h, request(token, 'claude', WORK, MESSAGES, { body }), 'claude', WORK, MESSAGES)
+        h.relay.revokeSession('s1')
+        closeBody()
+        expect((await refusal(await pending)).status).toBe(401)
+        expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
     })
 })

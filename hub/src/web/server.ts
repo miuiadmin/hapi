@@ -48,7 +48,7 @@ import { createHubSettingsRoutes } from './routes/hubSettings'
 import { createAgentModelConfigRoutes } from './routes/agentModelConfig'
 import { createModelCatalogRoutes } from './routes/modelCatalog'
 import { createModelCallRoutes } from './routes/modelRelay'
-import { MODEL_RELAY_RUNNER_PATH } from '@hapi/protocol/modelCatalog'
+import { MODEL_RELAY_MAX_BODY_BYTES, MODEL_RELAY_RUNNER_PATH } from '@hapi/protocol/modelCatalog'
 import type { ModelRelayService } from '../relay/modelRelay'
 import { createWorkGraphRoutes } from './routes/workGraph'
 import { createTelemetryRoutes } from './routes/telemetry'
@@ -666,18 +666,31 @@ export async function startWebServer(options: {
             // makes compression the default for flagless sends. See
             // wsCompression.ts for the contract.
             perMessageDeflate: true,
+            // How much a single connection may have waiting before Bun drops the next message (`send`
+            // answers 0, nothing is said). Bun's default, 16 MiB, is less than one largest request body
+            // a runner is handed for a session elsewhere: with a big body still on its way, the frames
+            // behind it — another call, a registration, an abort — would be lost. Two of those bodies
+            // leave room for one call and the frames around it; beyond that the relay sees the drop and
+            // ends the call (hub/src/relay/modelRelay.ts) instead of losing it. Two runners make about
+            // 128 MiB at the very worst, under a MemoryMax of 3G.
+            backpressureLimit: 2 * MODEL_RELAY_MAX_BODY_BYTES,
             open(ws: unknown) {
-                applyDefaultWsCompression(ws as ServerWebSocket<unknown>)
                 const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
                 if (wsAny.data?.relay === true) {
-                    // A runner's relay socket (calls between runners).
+                    // A runner's relay socket (calls between runners). Not compressed: what goes over
+                    // it is request bodies that are mostly base64 images, which barely compress, and
+                    // Bun compresses on this event loop — 20 MiB of body cost 330 ms per call while
+                    // compression was the default, 2 ms without it. The web's sync streams keep it.
                     options.modelRelay?.onOpen(wsAny as never)
-                } else if (wsAny.data?._geminiProxy) {
-                    geminiProxyHandler.open(wsAny)
-                } else if (wsAny.data?._qwenProxy) {
-                    qwenProxyHandler.open(wsAny)
                 } else {
-                    originalWsHandler.open?.(ws as never)
+                    applyDefaultWsCompression(ws as ServerWebSocket<unknown>)
+                    if (wsAny.data?._geminiProxy) {
+                        geminiProxyHandler.open(wsAny)
+                    } else if (wsAny.data?._qwenProxy) {
+                        qwenProxyHandler.open(wsAny)
+                    } else {
+                        originalWsHandler.open?.(ws as never)
+                    }
                 }
             },
             message(ws: unknown, message: unknown) {

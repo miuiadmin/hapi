@@ -34,7 +34,11 @@ import { ModelCallAudit } from './modelCallAudit'
  *     or revoked, and each refusal is written down;
  *   · keep-alive frames on a stream that has nothing to deliver yet (the hub's
  *     server closes anything silent for 30 s), and a ping on each runner socket;
- *   · one audit row per call and per refusal — never a key, a token, or content.
+ *   · one audit row per call and per refusal — never a key, a token, or content;
+ *   · nothing is sent to a runner without looking at what Bun did with it: a
+ *     message the server could not queue is gone (it answers 0), so the call it
+ *     belonged to is ended with an error, and the socket is closed for the
+ *     runner to connect again and be told everything anew.
  */
 
 export type RelayAgent = 'claude' | 'dsh'
@@ -200,7 +204,7 @@ export class ModelRelayService {
         // A session with more tokens than are kept loses its oldest.
         for (const dropped of next.tokens.splice(0, Math.max(0, next.tokens.length - TOKENS_PER_SESSION))) {
             this.byHash.delete(dropped.hash)
-            for (const ws of this.sockets.values()) this.send(ws, { t: 'revoke', session: input.sessionId, tokenHash: dropped.hash })
+            for (const ws of this.sockets.values()) this.tell(ws, { t: 'revoke', session: input.sessionId, tokenHash: dropped.hash })
         }
         this.register(input.sessionId, next, minted)
         this.saveTokens()
@@ -220,7 +224,7 @@ export class ModelRelayService {
         if (!record) return false
         this.sessions.delete(sessionId)
         for (const token of record.tokens) this.byHash.delete(token.hash)
-        for (const ws of this.sockets.values()) this.send(ws, { t: 'revoke', session: sessionId })
+        for (const ws of this.sockets.values()) this.tell(ws, { t: 'revoke', session: sessionId })
         this.saveTokens()
         return true
     }
@@ -345,6 +349,11 @@ export class ModelRelayService {
         if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes')
         const body = new Uint8Array(await req.arrayBuffer())
         if (body.byteLength > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes')
+        // What was so before the body was read may not be any more: the session may have ended, the runner
+        // closed its socket (a restart, the hub's own restart a moment ago). Look again.
+        if (this.byHash.get(found.token.hash)?.token !== found.token) return refuse(401, 'not a token of any live session')
+        const holder = this.holderOf(key)
+        if (!holder) return refuse(503, "the machine holding this gateway's key is not online")
         record.lastUsedAt = this.now()
 
         let model: string | null = null
@@ -359,7 +368,7 @@ export class ModelRelayService {
         let stream!: Stream
         const answer = new ReadableStream<Uint8Array>({
             start: (controller) => {
-                stream = { id, ws, sessionId: found.sessionId, gateway, caller, model, controller, bytesIn: body.byteLength, bytesOut: 0, startedAt: this.now(), done: false }
+                stream = { id, ws: holder, sessionId: found.sessionId, gateway, caller, model, controller, bytesIn: body.byteLength, bytesOut: 0, startedAt: this.now(), done: false }
             },
             // The session went away: tell the runner at once.
             cancel: () => this.abortAt(stream, 'cancelled'),
@@ -379,8 +388,17 @@ export class ModelRelayService {
             const lower = name.toLowerCase()
             if (!HOP_BY_HOP.has(lower) && !TOKEN_PLACES.includes(lower)) headers[lower] = value
         })
-        this.send(ws, { t: 'open', id, session: found.sessionId, tokenHash: found.token.hash, authStyle, source: gateway, method: req.method, path: rest, headers, bodyBytes: body.byteLength })
-        try { ws.send(this.withStreamId(id, body)) } catch { /* the runner is gone */ }
+        const told = this.send(holder, { t: 'open', id, session: found.sessionId, tokenHash: found.token.hash, authStyle, source: gateway, method: req.method, path: rest, headers, bodyBytes: body.byteLength })
+        const handed = told && this.send(holder, this.withStreamId(id, body))
+        if (!told || !handed) {
+            // Bun dropped a frame: the runner has half a call at most. The call is ended here and now,
+            // then the socket is closed — the only way to take the half call back on the runner — which
+            // ends whatever else was on its way to it as a runner going away.
+            this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key could not be reached just now" }))
+            this.finish(stream, 'error', 'a frame to the holder was dropped')
+            this.closeController(stream)
+            this.dropConnection(holder)
+        }
         return new Response(answer, { status: 200, headers: { 'content-type': 'application/vnd.hapi.model-relay', 'cache-control': 'no-cache' } })
     }
 
@@ -405,12 +423,29 @@ export class ModelRelayService {
         for (const [holder, list] of byHolder) {
             const ws = this.sockets.get(holder)
             if (!ws || ws.readyState !== 1 || (only && ws !== only)) continue
-            this.send(ws, { t: 'register', session: sessionId, tokenHash: token.hash, sources: list })
+            this.tell(ws, { t: 'register', session: sessionId, tokenHash: token.hash, sources: list })
         }
     }
 
-    private send(ws: RelaySocket, frame: Record<string, unknown>): void {
-        try { ws.send(JSON.stringify(frame)) } catch { /* the runner is gone */ }
+    /**
+     * A frame to a runner that must reach it (a registration, a withdrawal), and whether it is on its
+     * way. Bun's `send` answers 0 for a message it dropped (too much waiting on that socket already)
+     * and throws on a socket that is no longer open; either way the runner will not get it, and the
+     * socket is closed so that the runner connects again — its `onOpen` tells it every token anew.
+     */
+    private tell(ws: RelaySocket, frame: Record<string, unknown>): boolean {
+        const queued = this.send(ws, frame)
+        if (!queued) this.dropConnection(ws)
+        return queued
+    }
+
+    /** A frame to a runner, and whether Bun took it. The caller decides what a dropped frame means. */
+    private send(ws: RelaySocket, frame: Record<string, unknown> | Uint8Array): boolean {
+        try { return ws.send(frame instanceof Uint8Array ? frame : JSON.stringify(frame)) !== 0 } catch { return false }
+    }
+
+    private dropConnection(ws: RelaySocket): void {
+        try { ws.close(4002, 'the hub could not get a frame through') } catch { /* already closed */ }
     }
 
     private loadTokens(): void {
@@ -495,7 +530,7 @@ export class ModelRelayService {
     /** Stop the call, and tell the runner why so that its own record tells the same story. The reason is said to the caller before this. */
     private abortAt(stream: Stream, end: End, reason?: string): void {
         if (stream.done) return
-        this.send(stream.ws, { t: 'abort', id: stream.id, reason: end === 'cancelled' ? 'cancelled by the session' : (reason ?? 'cut by the hub') })
+        if (!this.send(stream.ws, { t: 'abort', id: stream.id, reason: end === 'cancelled' ? 'cancelled by the session' : (reason ?? 'cut by the hub') })) this.dropConnection(stream.ws)
         this.finish(stream, end, reason)
     }
 
