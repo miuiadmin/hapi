@@ -15,9 +15,12 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -25,6 +28,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
@@ -283,6 +287,36 @@ class AsyncQuestionsPanelTest {
         assertEquals(38.dp, box("async-question-$THEME").height())
         openQuestion()
         merged("question-0-choice-0").assertIsSelected()
+    }
+
+    @Test
+    fun `folding, or shutting a question, lets go of the field that was being written in - and keeps what was written`() {
+        Mount(listOf(two[1]))   // the second question: its form begins with a field to write in
+        open()
+        openQuestion(NAME)
+        val field = node("question-0-text")
+        field.performClick()
+        field.assertIsFocused()
+        field.performTextInput("my-app")
+        node("question-0-text").assertTextContains("my-app")
+
+        // The panel folded: the field is out of sight and no longer holds the focus (the keyboard would stay up over a form
+        // that is not there); opened again, what was written still is.
+        open()
+        compose.waitForIdle()
+        field.assertIsNotFocused()
+        open()
+        node("question-0-text").assertTextContains("my-app")
+        node("question-0-text").assertIsNotFocused()
+
+        // The question shut while its field is being written in: the same.
+        node("question-0-text").performClick()
+        node("question-0-text").assertIsFocused()
+        openQuestion(NAME)
+        compose.waitForIdle()
+        field.assertIsNotFocused()
+        openQuestion(NAME)
+        node("question-0-text").assertTextContains("my-app")
     }
 
     @Test

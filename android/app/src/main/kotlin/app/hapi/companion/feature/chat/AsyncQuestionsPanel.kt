@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -135,6 +137,9 @@ internal fun AsyncQuestionsPanel(
     }
     if (questions.isEmpty()) return
 
+    // A field of a form that just went out of sight must not keep the keyboard up: the web's `hidden` takes the focus off it.
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(expanded) { if (!expanded) focusManager.clearFocus() }
     val tokens = MaterialTheme.hapiTokens
     val line = HapiTypography.wholeLines(MaterialTheme.typography.bodyMedium)
     // `rounded-xl`: the border takes a pixel of the box, as a CSS border does.
@@ -247,6 +252,9 @@ private fun AsyncQuestionItem(
 ) {
     val tool = remember(question.id, question.request) { asyncQuestionTool(question) }
     val summary = asyncQuestionSummary(question)
+    // The same for a question shut while one of its fields held the focus.
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(open) { if (!open) focusManager.clearFocus() }
     val tokens = MaterialTheme.hapiTokens
     val line = HapiTypography.wholeLines(MaterialTheme.typography.bodyMedium)
     // web: `mt-2 rounded-lg border p-2` — the margin is the caller's; the border takes a pixel of the box.
