@@ -935,26 +935,25 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
 
-        // The hub's entries this session may use: the one its plan is built on first, then the
-        // runner's fallbacks, so that a call the entry cannot take goes on to the next one. Only
-        // named when there is more than one: with the primary alone nothing changes.
-        const hubEntries = options.launch
-          ? hubEntriesForSession({ hubEntry: options.hubEntry, primaryUrl: configuration.apiUrl, fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS })
-          : undefined;
-        if (options.launch) {
-          extraEnv = {
-            ...extraEnv,
-            // Where the session's calls to the hub's entry go: the entry this runner is on.
-            // The plan itself is not in here: it carries the session's token, and a process's initial
-            // environment stays readable (ps -E) for as long as the process lives. It goes in over
-            // the child's standard input instead (handLaunchPlanToWrapper below).
-            ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {}),
-            // Hub addresses, no secret: the session's proxy tries them in this order.
-            ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {}),
-            // No secret either: it says the plan is on the child's standard input, and only then does the child read it.
-            ...launchPlanMark(options.launch)
-          };
-        }
+        // Where the session's calls to the hub's entry go — the entry this runner is on — and
+        // the hub's entries it may use: that one first, then the runner's fallbacks, so that a
+        // call the entry cannot take goes on to the next one. Said for every session the runner
+        // has an entry for, plan or no plan: a session started without one may be switched to a
+        // gateway of another machine later, and the plan the hub then sends is built on this. The
+        // table is named only when there is more than one: with the primary alone, nothing changes.
+        const hubEntries = hubEntriesForSession({ hubEntry: options.hubEntry, primaryUrl: configuration.apiUrl, fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS });
+        extraEnv = {
+          ...extraEnv,
+          ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {}),
+          // Hub addresses, no secret: the session's proxy tries them in this order.
+          ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {}),
+          // No secret either, and only with a plan: it says the plan is on the child's standard
+          // input, and only then does the child read it. The plan itself is never in here — it
+          // carries the session's token, and a process's initial environment stays readable (ps -E)
+          // for as long as the process lives; it goes in over the child's standard input instead
+          // (handLaunchPlanToWrapper below).
+          ...launchPlanMark(options.launch)
+        };
 
         const args = buildCliArgs(agent, options, yolo);
 

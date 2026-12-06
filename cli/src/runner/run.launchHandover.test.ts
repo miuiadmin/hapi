@@ -238,14 +238,14 @@ describe('the runner hands a session its launch plan on standard input', () => {
         if (!settled) throw new Error(`Spawn ${sessionId} was not confirmed by webhook`)
     }
 
-    async function spawnWithPlan(spawn: { sessionId: string; hubEntry: string; pid: number } = { sessionId: 'sess-plan', hubEntry: HUB_ENTRY, pid: 7100 }): Promise<{ child: FakeChild; options: SpawnOptions; result: unknown }> {
+    async function spawnWithPlan(spawn: { sessionId: string; hubEntry: string; pid: number; launch?: typeof PLAN } = { sessionId: 'sess-plan', hubEntry: HUB_ENTRY, pid: 7100 }): Promise<{ child: FakeChild; options: SpawnOptions; result: unknown }> {
         const child = makeFakeChild(spawn.pid)
         mocks.spawnHappyCLI.mockImplementation(() => child)
         const spawnPromise = handlers.spawnSession({
             directory: home,
             agent: 'claude',
             existingSessionId: spawn.sessionId,
-            launch: PLAN,
+            launch: 'launch' in spawn ? spawn.launch : PLAN,
             hubEntry: spawn.hubEntry,
         })
         await confirmSpawn(spawnPromise, spawn.sessionId, spawn.pid)
@@ -273,20 +273,34 @@ describe('the runner hands a session its launch plan on standard input', () => {
         expect(mocks.warn).not.toHaveBeenCalled()
     })
 
-    it('a session without a plan is started as before: nothing on its standard input, no entry named', async () => {
+    it('a session without a plan is started as before: nothing on its standard input and no mark; where the runner has an entry to name, it is named', async () => {
         const child = makeFakeChild(7101)
         mocks.spawnHappyCLI.mockImplementation(() => child)
-        const spawnPromise = handlers.spawnSession({ directory: home, agent: 'claude', existingSessionId: 'sess-plain' })
+        // On the primary entry, which is the runner's only one here.
+        const spawnPromise = handlers.spawnSession({ directory: home, agent: 'claude', existingSessionId: 'sess-plain', hubEntry: configuration.apiUrl })
         await confirmSpawn(spawnPromise, 'sess-plain', 7101)
         await expect(spawnPromise).resolves.toEqual({ type: 'success', sessionId: 'sess-plain' })
 
         const options = mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions
         expect(options.stdio).toEqual(['ignore', 'pipe', 'pipe'])
         expect(HAPI_MODEL_LAUNCH_ENV in options.env).toBe(false)
-        expect(HAPI_HUB_ENTRY_ENV in options.env).toBe(false)
         // Nothing on standard input means no mark saying there is.
         expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in options.env).toBe(false)
         expect(child.stdin.ended).toBe(false)
+        // The hub's entry is named all the same: a session started without a plan may be switched to a gateway of
+        // another machine later, and the plan the hub then sends is built on this. With the primary entry alone there is no table.
+        expect(options.env[HAPI_HUB_ENTRY_ENV]).toBe(configuration.apiUrl)
+        expect(HAPI_HUB_ENTRIES_ENV in options.env).toBe(false)
+
+        // Nothing to name (no entry given, no ring): nothing named.
+        const bare = makeFakeChild(7102)
+        mocks.spawnHappyCLI.mockImplementation(() => bare)
+        const bareSpawn = handlers.spawnSession({ directory: home, agent: 'claude', existingSessionId: 'sess-bare' })
+        await confirmSpawn(bareSpawn, 'sess-bare', 7102)
+        const bareOptions = mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions
+        expect(HAPI_HUB_ENTRY_ENV in bareOptions.env).toBe(false)
+        expect(HAPI_HUB_ENTRIES_ENV in bareOptions.env).toBe(false)
+        expect(bareOptions.stdio).toEqual(['ignore', 'pipe', 'pipe'])
     })
 
     it('a pipe that cannot take the plan is said in one line (never the plan), and the session still starts', async () => {
@@ -330,6 +344,17 @@ describe('the runner hands a session its launch plan on standard input', () => {
             // The runner rotated to a fallback: a session started then is built on that entry, which goes first.
             const onFallback = await spawnWithPlan({ sessionId: 'sess-on-fallback', hubEntry: 'https://a.example.com', pid: 7111 })
             expect(JSON.parse(onFallback.options.env[HAPI_HUB_ENTRIES_ENV]!)).toEqual(['https://a.example.com', primary, 'https://b.example.com'])
+        })
+
+        it('a session started without a plan gets the table and the entry too: it may be switched to a gateway of another machine later', async () => {
+            vi.stubEnv('HAPI_API_FALLBACK_URLS', FALLBACKS)
+            // The runner is on a fallback, and this session gets no plan now.
+            const plain = await spawnWithPlan({ sessionId: 'sess-no-plan-on-fallback', hubEntry: 'https://a.example.com', pid: 7113, launch: undefined })
+            expect(JSON.parse(plain.options.env[HAPI_HUB_ENTRIES_ENV]!)).toEqual(['https://a.example.com', primary, 'https://b.example.com'])
+            expect(plain.options.env[HAPI_HUB_ENTRY_ENV]).toBe('https://a.example.com')
+            // No plan: nothing on standard input, no mark.
+            expect((plain.options.stdio as string[])[0]).toBe('ignore')
+            expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in plain.options.env).toBe(false)
         })
 
         it('with the primary entry alone the variable is not set: nothing changes for such a session', async () => {

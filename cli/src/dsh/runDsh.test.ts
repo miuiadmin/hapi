@@ -605,6 +605,70 @@ describe('runDsh', () => {
         }
     })
 
+    it('a session started without a plan, the runner on a fallback entry, that is switched later to a gateway of another machine: its calls go on to the next entry when the one they are built on cannot be connected to', async () => {
+        const TOKEN = 'sess-token-0123456789abcdef'
+        const refusal = createServer()
+        await new Promise<void>((resolve) => refusal.listen(0, '127.0.0.1', () => resolve()))
+        const dead = `http://127.0.0.1:${(refusal.address() as AddressInfo).port}`
+        await new Promise<void>((resolve) => refusal.close(() => resolve()))
+        const seen: string[] = []
+        const liveServer = createServer((req, res) => {
+            req.on('data', () => {})
+            req.on('end', () => {
+                seen.push(req.url ?? '')
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end('{}')
+            })
+        })
+        await new Promise<void>((resolve) => liveServer.listen(0, '127.0.0.1', () => resolve()))
+        const live = `http://127.0.0.1:${(liveServer.address() as AddressInfo).port}`
+        // The runner named its entry and the whole table when it started this wrapper — with no plan to hand over.
+        process.env[HAPI_HUB_ENTRY_ENV] = dead
+        process.env[HAPI_HUB_ENTRIES_ENV] = JSON.stringify([dead, live])
+        const proxies: SessionModelProxy[] = []
+        const startCalls: SessionModelProxyOptions[] = []
+        const realStart = SessionModelProxy.start.bind(SessionModelProxy)
+        const startSpy = vi.spyOn(SessionModelProxy, 'start').mockImplementation(async (options) => {
+            startCalls.push(options ?? {})
+            const instance = await realStart(options)
+            proxies.push(instance)
+            return instance
+        })
+        try {
+            await launchFresh()
+            // No plan came at the start: nothing is up yet.
+            expect(startCalls).toEqual([])
+
+            // Later: the hub switches the session to a model on another machine's gateway. The config RPC (mocked here) resolves the plan first, as the real one does.
+            const rpcOpts = harness.registerSessionConfigRpc.mock.calls.at(-1)![0] as { onApply: (config: Record<string, unknown>) => Promise<void> }
+            await rpcOpts.onApply({
+                model: '["hapi-bbbbbbbb","m1"]',
+                launch: await resolveLaunchForThisWrapper({
+                    catalogRevision: 2,
+                    dsh: { routes: [{ route: 'hapi-bbbbbbbb', displayName: 'Gateway B', sourceId: 'src_bbbbbbbb', baseUrl: 'https://gw-b.example.com/v1', apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb', models: [{ id: 'm1' }], keyHere: false }] },
+                    relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
+                }),
+            })
+            expect(startCalls).toHaveLength(1)
+            // Built on the entry the runner was on (it refuses just now), with the whole table to fall back on.
+            expect(startCalls[0].dshRoutes![0]!.baseUrl).toBe(`${dead}/cli/model-call/dsh/src_bbbbbbbb`)
+            expect(startCalls[0].hubEntries).toEqual([dead, live])
+            const proxy = proxies[0]!
+            const response = await fetch(`${proxy.dshRouteBaseUrl('hapi-bbbbbbbb')}/v1/messages`, {
+                method: 'POST',
+                headers: { 'x-api-key': proxy.token, 'content-type': 'application/json' },
+                body: '{"model":"m1"}',
+            })
+            expect(response.status).toBe(200)
+            expect(seen).toEqual(['/cli/model-call/dsh/src_bbbbbbbb/v1/messages'])
+            expect([...proxy.entriesSetAsideUntil().keys()]).toEqual([dead])
+        } finally {
+            startSpy.mockRestore()
+            for (const proxy of proxies) await proxy.close()
+            await new Promise<void>((resolve) => liveServer.close(() => resolve()))
+        }
+    })
+
     it('a second plan with another session token for the same gateway, sent by set-session-config: what the proxy sends on carries the new token, and the old one is used no more', async () => {
         const TOKEN = 'sess-token-0123456789abcdef'
         const TOKEN_B = 'sess-token-bbbbbbbbbbbbbbbb'
