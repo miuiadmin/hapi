@@ -135,6 +135,61 @@ final class QuestionAnswerDraftTests: XCTestCase {
         XCTAssertEqual(draft.submission(in: form), .flatAnswers(["0": ["A (Recommended)"]]))
     }
 
+    func testDshSkipAdvancesAndFinalSkipApprovesTheWholeBatch() throws {
+        let form = try QuestionAnswerForm(tool: tool(#"{"hapiDshQuestionVersion":1,"questions":[{"id":"first","question":"One","options":[{"label":"Alpha"}]},{"id":"last","question":"Two","allowFreeText":false,"options":[{"label":"Bravo"}]}]}"#, name: "ask_user_question"))
+        XCTAssertTrue(form.supportsQuestionSkip)
+        var draft = QuestionAnswerDraft()
+        XCTAssertNil(draft.skip(at: 0, in: form))
+        XCTAssertEqual(draft.page, 1)
+        XCTAssertEqual(draft.skipped, [0])
+        XCTAssertNil(draft.submission(in: form), "An unvisited question has not been skipped")
+        XCTAssertFalse(form.fields[1].allowsTextInput)
+        draft.setText("Not allowed", at: 1, in: form)
+        XCTAssertFalse(draft.isAnswered(at: 1, in: form))
+
+        guard case .flatAnswers(let skipped)? = draft.skip(at: 1, in: form) else {
+            return XCTFail("Skipping the last question should approve with positional empty answers")
+        }
+        XCTAssertEqual(skipped["0"], [])
+        XCTAssertEqual(skipped["1"], [])
+        let batch = try XCTUnwrap(DshQuestionAnswer.decodeBatch(skipped))
+        XCTAssertEqual(batch, ["0": .init(selected: []), "1": .init(selected: [])])
+
+        draft.previous(in: form)
+        draft.setText("  Alpha  ", at: 0, in: form)
+        XCTAssertEqual(draft.skipped, [1])
+        draft.next(in: form)
+        guard case .flatAnswers(let updated)? = draft.submission(in: form) else {
+            return XCTFail("A revised answer and a skipped question should be submittable")
+        }
+        XCTAssertEqual(updated["0"], ["Alpha"])
+        XCTAssertEqual(updated["1"], [])
+        XCTAssertEqual(DshQuestionAnswer.decodeBatch(updated), [
+            "0": .init(selected: [], custom: "Alpha"), "1": .init(selected: [])
+        ])
+    }
+
+    func testDshRoundTripKeepsExactOptionAndSameNamedCustomSeparate() throws {
+        var call = try tool(#"{"hapiDshQuestionVersion":1,"questions":[{"multiSelect":true,"options":[{"label":"  Alpha  "},{"label":"Alpha"}]},{"question":"Skip this","options":[{"label":"Bravo"}]}]}"#, name: "ask_user_question")
+        let form = QuestionAnswerForm(tool: call)
+        var draft = QuestionAnswerDraft()
+        draft.select(0, at: 0, in: form)
+        draft.setText("Alpha", at: 0, in: form)
+        draft.next(in: form)
+        guard case .flatAnswers(let flat)? = draft.skip(at: 1, in: form) else { return XCTFail("Expected DSH answers") }
+        XCTAssertEqual(flat["0"], ["Alpha", "Alpha"])
+        let batch = try XCTUnwrap(DshQuestionAnswer.decodeBatch(flat))
+        XCTAssertEqual(batch["0"], .init(selected: ["  Alpha  "], custom: "Alpha"))
+
+        call.permission?.status = .approved
+        call.permission?.answers = .object(flat.mapValues { .array($0.map(JSONValue.string)) })
+        let details = questionToolDetails(call)
+        XCTAssertEqual(details.questions.first?.options.map(\.selected), [true, false])
+        XCTAssertEqual(details.questions.first?.otherAnswers, ["Alpha"])
+        XCTAssertTrue(details.questions[1].skipped)
+        XCTAssertNotNil(questionAnswerSummary(details.questions[1]))
+    }
+
     func testCursorAnswersUseOnlyAdvertisedIDs() throws {
         let form = try QuestionAnswerForm(tool: tool(#"{"questions":[{"id":"target","prompt":"Choose","allowMultiple":true,"options":[{"id":"stable-a","label":"A (Recommended)"},{"id":"stable-b","label":"B"}]}]}"#, name: "CursorAskQuestion"))
         var draft = QuestionAnswerDraft()
