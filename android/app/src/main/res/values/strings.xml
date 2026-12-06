@@ -1679,6 +1679,6 @@
     <string name="model_catalog_reason_started_before_catalog">This session was started before the model list existed. Reopen it once to switch to a model of another gateway.</string>
     <string name="model_catalog_reason_started_locally">This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.</string>
     <string name="model_catalog_reason_model_missing">The gateway did not list this model last time</string>
-    <string name="model_catalog_reason_catalog_unavailable">The model list can\'t be read right now. Try again later, or pick one of this machine\'s own models for now.</string>
+    <string name="model_catalog_reason_catalog_unavailable">The model list could not answer right now. Try again in a moment, or pick a model of this machine\'s own.</string>
     <string name="new_session_model_not_listed">no longer listed</string>
 </resources>

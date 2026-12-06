@@ -75,14 +75,13 @@ class ModelUnavailableWordsTest {
     /**
      * A create the hub refused because it could not get the plan for a model
      * of the catalog (`catalog-unavailable`, new in the second round): said
-     * as what to do about it, not as "this machine can't use it". The web's
-     * sentence was not written when this was; `ModelCatalogStringsTest`
-     * compares the two once it is.
+     * as what to do about it, not as "this machine can't use it", in the
+     * web's sentence (which `ModelCatalogStringsTest` holds it to).
      */
     @Test
     fun `a create refused because the catalog could not answer says so, as what to do`() {
         assertEquals(
-            "The model list can't be read right now. Try again later, or pick one of this machine's own models for now.",
+            "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own.",
             modelUnavailableReason(context, "catalog-unavailable"),
         )
         assertNotEquals(modelUnavailableReason(context, "made-up"), modelUnavailableReason(context, "catalog-unavailable"))

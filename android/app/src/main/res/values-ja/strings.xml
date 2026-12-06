@@ -1325,6 +1325,6 @@
     <string name="model_catalog_reason_started_before_catalog">このセッションはモデル一覧ができる前に開始されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。</string>
     <string name="model_catalog_reason_started_locally">このセッションはターミナルで再開されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。</string>
     <string name="model_catalog_reason_model_missing">ゲートウェイは前回このモデルを一覧しませんでした</string>
-    <string name="model_catalog_reason_catalog_unavailable">モデル一覧は今すぐ読めません。少ししてからもう一度試すか、先にこのマシン自分のモデルを選んでください。</string>
+    <string name="model_catalog_reason_catalog_unavailable">モデル一覧は今応答できません。少ししてからもう一度試すか、このマシン独自のモデルを選んでください。</string>
     <string name="new_session_model_not_listed">一覧にありません</string>
 </resources>
