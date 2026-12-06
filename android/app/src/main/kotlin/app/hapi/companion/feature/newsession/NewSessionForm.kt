@@ -159,11 +159,12 @@ object NewSessionLogic {
     /**
      * Validation pass over a stored preference before prefill (web
      * `resolvePreferredLaunchSettings`):
-     * - claude's static lists reject stale ids → sentinels; every other
-     *   flavor passes the stored model through for the live-catalog
-     *   reconciliation ([reconcileCodexSelections] is codex's settled-catalog
-     *   equivalent; the remaining flavors have no v1 picker, so their value
-     *   is always `'auto'` anyway);
+     * - claude's static effort list rejects a stale id → the sentinel; a
+     *   stored model passes through for every flavor, claude's included: its
+     *   list is the hub's catalog's, and one the catalog dropped is kept and
+     *   offered as "no longer listed" ([FlavorModelOptions.claudeModelOptions]),
+     *   as the web keeps a saved Claude model; the others go to the live
+     *   catalog's reconciliation ([reconcileCodexSelections] and co.);
      * - opencode's reasoning effort validates against the static list minus
      *   `xhigh` (web drops that row for opencode);
      * - a stored permission mode that is absent from the flavor's launch
@@ -179,11 +180,7 @@ object NewSessionLogic {
         stored: PreferredLaunchSettings?,
         hubPermissionMode: String? = null,
     ): PreferredLaunchSettings {
-        val model = if (agent == "claude") {
-            stored?.model?.takeIf { it in NewSessionCatalogs.CLAUDE_MODELS.map(OptionItem::value) } ?: "auto"
-        } else {
-            stored?.model ?: "auto"
-        }
+        val model = stored?.model ?: "auto"
         val effort = if (agent == "claude") {
             stored?.effort?.takeIf { it in NewSessionCatalogs.CLAUDE_EFFORTS.map(OptionItem::value) } ?: "auto"
         } else {

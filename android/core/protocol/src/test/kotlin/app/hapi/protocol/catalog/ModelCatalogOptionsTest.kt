@@ -1,5 +1,6 @@
 package app.hapi.protocol.catalog
 
+import app.hapi.protocol.wire.ClaudeModelSummary
 import app.hapi.protocol.wire.DshModelSummary
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -103,6 +104,97 @@ class ModelCatalogOptionsTest {
     fun `an empty list is no list`() {
         assertNull(ModelCatalog.dshModelOptions(emptyList(), catalogRevision = 7, currentModel = null))
         assertNull(ModelCatalog.dshModelOptions(emptyList(), catalogRevision = null, currentModel = null))
+    }
+
+    // --------------------------------------------------------------- claude --
+
+    private val claudeDefault = ClaudeModelSummary(value = "default", displayName = "Made-up Default")
+    private val claudeBig = ClaudeModelSummary(
+        value = "src_aaaaaaaa:made-up-big", displayName = "Made-up Big",
+        sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+    )
+    private val claudeSmall = ClaudeModelSummary(
+        value = "src_bbbbbbbb:made-up-small[1m]", displayName = "Made-up Small",
+        sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false, unavailableReason = "machine-old-runner",
+    )
+    private val claudeList = listOf(claudeDefault, claudeBig, claudeSmall)
+
+    @Test
+    fun `until the hub's catalog answers a claude session keeps its built-in list`() {
+        assertEquals(ModelCatalog.claudeModelOptions("opus"), ModelCatalog.claudeCatalogModelOptions(claudeList, catalogRevision = null, currentModel = "opus"))
+        assertEquals(ModelCatalog.claudeModelOptions("opus"), ModelCatalog.claudeCatalogModelOptions(emptyList(), catalogRevision = 3, currentModel = "opus"))
+    }
+
+    @Test
+    fun `a claude list from the catalog replaces the aliases, names each row's gateway and greys out the unreachable ones`() {
+        val options = ModelCatalog.claudeCatalogModelOptions(claudeList, catalogRevision = 3, currentModel = null)
+        assertEquals(listOf(null, "src_aaaaaaaa:made-up-big", "src_bbbbbbbb:made-up-small[1m]"), options.map { it.value })
+        assertEquals(listOf("Made-up Default", "Made-up Big", "Made-up Small"), options.map { it.label })
+        assertEquals(listOf(null, "gw-home", "gw-away"), options.map { it.group })
+        assertEquals(listOf(null, "src_aaaaaaaa", "src_bbbbbbbb"), options.map { it.sourceId })
+        assertEquals(listOf(true, true, false), options.map { it.enabled })
+        assertEquals(listOf(null, null, "machine-old-runner"), options.map { it.unavailableReason })
+        assertTrue(options.none { it.value in ClaudeModels.PRESETS }, "the aliases are listed: $options")
+        // No model named: Default is where the session is.
+        assertEquals(listOf(true, false, false), options.map { it.isCurrent })
+        // "Default" is named after the model the machine's own gateway starts on.
+        assertEquals("Made-up Default", options[0].label)
+        assertEquals("Default", ModelCatalog.claudeCatalogModelOptions(claudeList - claudeDefault, catalogRevision = 3, currentModel = null)[0].label)
+    }
+
+    @Test
+    fun `the session's claude row is found by its value, by its gateway, or kept as a row of its own`() {
+        fun current(model: String, sourceId: String? = null) =
+            ModelCatalog.claudeCatalogModelOptions(claudeList, catalogRevision = 3, currentModel = model, currentSourceId = sourceId).map { it.isCurrent }
+        // By value.
+        assertEquals(listOf(false, false, true), current(claudeSmall.value))
+        // A bare model id with the session's gateway: the qualified value, else that gateway's row of the model.
+        assertEquals(listOf(false, true, false), current("made-up-big", "src_aaaaaaaa"))
+        assertEquals(listOf(false, false, true), current("made-up-small", "src_bbbbbbbb"))
+        // Without the gateway: the first row of that model, the `[1m]` suffix aside.
+        assertEquals(listOf(false, true, false), current("made-up-big"))
+        assertEquals(listOf(false, false, true), current("made-up-small"))
+        // An alias names no row: it keeps a row of its own under Default and stays selectable.
+        val alias = ModelCatalog.claudeCatalogModelOptions(claudeList, catalogRevision = 3, currentModel = "opus")
+        assertEquals(listOf(null, "opus", claudeBig.value, claudeSmall.value), alias.map { it.value })
+        assertEquals(listOf("Made-up Default", "Opus", "Made-up Big", "Made-up Small"), alias.map { it.label })
+        assertEquals(listOf(false, true, false, false), alias.map { it.isCurrent })
+        assertTrue(alias[1].enabled)
+        // A catalog value the list does not have (unticked elsewhere): kept with its gateway, named by its model.
+        val gone = ModelCatalog.claudeCatalogModelOptions(claudeList, catalogRevision = 3, currentModel = "src_cccccccc:made-up-gone")
+        assertEquals(CatalogOption("src_cccccccc:made-up-gone", "made-up-gone", isCurrent = true), gone[1])
+        // A bare id the list does not have, on a known gateway: the row carries the gateway in its value.
+        val bare = ModelCatalog.claudeCatalogModelOptions(claudeList, catalogRevision = 3, currentModel = "made-up-gone", currentSourceId = "src_cccccccc")
+        assertEquals("src_cccccccc:made-up-gone", bare[1].value)
+        assertEquals("made-up-gone", bare[1].label)
+    }
+
+    @Test
+    fun `a session on the default model has Default marked, whatever else the hub marked`() {
+        assertEquals(listOf(true, false, false), ModelCatalog.claudeCatalogModelOptions(claudeList, catalogRevision = 3, currentModel = "default").map { it.isCurrent })
+        // A hub that marked a row while the session is on another model (a list answered without the session
+        // to compare with): the session's value decides, and one row only is marked.
+        val marked = listOf(claudeBig, claudeSmall.copy(isCurrent = true))
+        assertEquals(listOf(false, true, false), ModelCatalog.claudeCatalogModelOptions(marked, catalogRevision = 3, currentModel = claudeBig.value).map { it.isCurrent })
+    }
+
+    @Test
+    fun `a claude catalog value is a source id, a colon and the model`() {
+        assertEquals("src_aaaaaaaa:made-up-big", ModelCatalog.claudeCatalogValue("src_aaaaaaaa", "made-up-big"))
+        assertEquals("src_aaaaaaaa" to "made-up-big", ModelCatalog.parseClaudeCatalogValue("src_aaaaaaaa:made-up-big"))
+        assertEquals("src_0a1b2c3d" to "made:up", ModelCatalog.parseClaudeCatalogValue("src_0a1b2c3d:made:up"))
+        for (other in listOf("opus", "made-up-big", "src_aaaaaaaa:", "SRC_AAAAAAAA:x", "src_AAAAAAAA:x", "src_aaaaaaa:x", "src_aaaaaaaa9:x", "src_aaaaaaaa", "xsrc_aaaaaaaa:y")) {
+            assertNull(ModelCatalog.parseClaudeCatalogValue(other), other)
+        }
+    }
+
+    @Test
+    fun `the 1m suffix is not part of the model`() {
+        assertEquals("made-up-small", ModelCatalog.stripClaude1mSuffix("made-up-small[1m]"))
+        assertEquals("made-up-small", ModelCatalog.stripClaude1mSuffix("made-up-small[1M]"))
+        assertEquals("", ModelCatalog.stripClaude1mSuffix("[1m]"))
+        assertEquals("made-up-small", ModelCatalog.stripClaude1mSuffix("made-up-small"))
+        assertEquals("made-up[1m]-small", ModelCatalog.stripClaude1mSuffix("made-up[1m]-small"))
     }
 
     @Test

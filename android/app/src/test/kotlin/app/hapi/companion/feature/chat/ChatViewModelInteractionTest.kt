@@ -37,6 +37,8 @@ import app.hapi.data.store.ScratchlistUploadResult
 import app.hapi.data.store.SessionDetailStore
 import app.hapi.data.store.SessionScratchlist
 import app.hapi.data.store.StoreSyncTargets
+import app.hapi.protocol.catalog.ClaudeModels
+import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.window.MessageStatus
 import app.hapi.protocol.window.buildOptimisticMessage
@@ -57,6 +59,8 @@ import app.hapi.protocol.wire.CursorModelsResponse
 import app.hapi.protocol.wire.DecryptedMessage
 import app.hapi.protocol.wire.DeleteUploadResponse
 import app.hapi.protocol.wire.DshModelsResponse
+import app.hapi.protocol.wire.ClaudeModelSummary
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.DshModelSummary
 import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.FeaturesResponse
@@ -469,6 +473,15 @@ private class RecordingChatApi : ChatSessionApi {
 
     var dshModelsResult: DshModelsResponse = DshModelsResponse(success = false, error = "not scripted")
     override suspend fun getSessionDshModels(sessionId: String): DshModelsResponse = dshModelsResult
+
+    var claudeModelsResult: ClaudeModelsResponse = ClaudeModelsResponse(success = false, error = "not scripted")
+    var claudeModelsFailure: Exception? = null
+    val claudeModelCalls = MutableStateFlow(0)
+    override suspend fun getMachineClaudeModels(machineId: String): ClaudeModelsResponse {
+        claudeModelCalls.value += 1
+        claudeModelsFailure?.let { throw it }
+        return claudeModelsResult
+    }
 
     var hermesModelsResult: HermesModelsResponse = HermesModelsResponse(success = false, error = "not scripted")
     override suspend fun getSessionHermesModels(sessionId: String): HermesModelsResponse = hermesModelsResult
@@ -3088,6 +3101,98 @@ class ChatViewModelInteractionTest {
         harness.viewModel.loadModelOptions()
         val config = harness.viewModel.config.first { it.modelOptions != null }
         assertEquals(listOf(false, true), config.modelOptions?.map { it.isCurrent })
+    }
+
+    @Test
+    fun `claude rows from the hub's catalog replace the aliases in the sheet, each under its gateway and the unreachable ones disabled`() = runTest {
+        val session = detail(flavor = "claude", model = "made-up-big", machineId = "m1").copy(
+            metadata = SessionMetadata(
+                path = "/repo/app", host = "devbox", flavor = "claude", machineId = "m1", modelSourceId = "src_aaaaaaaa",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true,
+            catalogRevision = 3,
+            availableModels = listOf(
+                ClaudeModelSummary(value = "default", displayName = "Made-up Default"),
+                ClaudeModelSummary(
+                    value = "src_aaaaaaaa:made-up-big", displayName = "Made-up Big",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                ),
+                ClaudeModelSummary(
+                    value = "src_bbbbbbbb:made-up-small[1m]", displayName = "Made-up Small",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false, unavailableReason = "machine-offline",
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+
+        // Until the catalog is asked for, the built-in list — and never a spinner.
+        assertEquals(ModelCatalog.claudeModelOptions("made-up-big"), harness.viewModel.config.value.modelOptions)
+        assertFalse(harness.viewModel.config.value.modelOptionsLoading)
+
+        harness.viewModel.loadModelOptions()
+        // The load runs on the test's scheduler: once it has run, the list is the catalog's.
+        testScheduler.runCurrent()
+        val config = harness.viewModel.config.value
+        val options = config.modelOptions.orEmpty()
+        assertEquals(listOf(null, "src_aaaaaaaa:made-up-big", "src_bbbbbbbb:made-up-small[1m]"), options.map { it.value })
+        assertEquals(listOf("Made-up Default", "Made-up Big", "Made-up Small"), options.map { it.label })
+        assertEquals(listOf(null, "gw-home", "gw-away"), options.map { it.group })
+        assertEquals(listOf(true, true, false), options.map { it.enabled })
+        assertEquals("machine-offline", options[2].unavailableReason)
+        assertTrue(options.none { it.value in ClaudeModels.PRESETS }, "the aliases are listed")
+        // Found through the session's gateway and the model of its bare id.
+        assertEquals(listOf(false, true, false), options.map { it.isCurrent })
+        assertFalse(config.modelOptionsLoading)
+        assertEquals(1, harness.api.claudeModelCalls.value)
+
+        // The next open of the sheet asks again (the list may have changed on the hub meanwhile), and the rows in
+        // hand stand until it answers — the built-in list does not flash back.
+        harness.api.claudeModelsResult = harness.api.claudeModelsResult.copy(
+            availableModels = harness.api.claudeModelsResult.availableModels?.take(2),
+        )
+        harness.viewModel.loadModelOptions()
+        // Still the rows in hand: the load has not run yet.
+        assertEquals(options, harness.viewModel.config.value.modelOptions)
+        testScheduler.runCurrent()
+        assertEquals(2, harness.api.claudeModelCalls.value)
+        assertEquals(2, harness.viewModel.config.value.modelOptions?.size)
+    }
+
+    @Test
+    fun `claude keeps its built-in list when the hub's catalog is not answering, cannot be read, or there is no machine`() = runTest {
+        // A hub without the catalog: the runner's own list, no revision.
+        val plain = InteractionHarness(this, detail(flavor = "claude", model = "opus", machineId = "m1"))
+        plain.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true, availableModels = listOf(ClaudeModelSummary(value = "sonnet", displayName = "Sonnet")),
+        )
+        plain.viewModel.start()
+        plain.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        plain.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(ModelCatalog.claudeModelOptions("opus"), plain.viewModel.config.value.modelOptions)
+        assertEquals(1, plain.api.claudeModelCalls.value)
+
+        // The request fails.
+        val failed = InteractionHarness(this, detail(flavor = "claude", model = "made-up-big", machineId = "m1"))
+        failed.api.claudeModelsFailure = ApiError(500, body = "boom")
+        failed.viewModel.start()
+        failed.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        failed.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(ModelCatalog.claudeModelOptions("made-up-big"), failed.viewModel.config.value.modelOptions)
+
+        // Nothing to ask.
+        val noMachine = InteractionHarness(this, detail(flavor = "claude", model = "opus"))
+        noMachine.viewModel.start()
+        noMachine.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        noMachine.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(0, noMachine.api.claudeModelCalls.value)
+        assertEquals(ModelCatalog.claudeModelOptions("opus"), noMachine.viewModel.config.value.modelOptions)
     }
 
     @Test

@@ -1409,4 +1409,5 @@ private fun newSessionStrings(context: Context) = NewSessionStrings(
     selectedAgentUnavailable = context.getString(R.string.new_session_error_selected_agent_unavailable),
     grokAutoUnavailable = context.getString(R.string.new_session_grok_auto_unavailable),
     modelDefault = context.getString(R.string.new_session_model_default),
+    claudeModelNotListed = context.getString(R.string.new_session_model_not_listed),
 )

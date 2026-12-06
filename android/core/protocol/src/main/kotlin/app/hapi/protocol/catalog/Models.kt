@@ -1,5 +1,6 @@
 package app.hapi.protocol.catalog
 
+import app.hapi.protocol.wire.ClaudeModelSummary
 import app.hapi.protocol.wire.DshModelSummary
 import app.hapi.protocol.wire.HapiJson
 import kotlinx.serialization.json.JsonArray
@@ -171,6 +172,114 @@ object ModelCatalog {
             }
         }
         return options
+    }
+
+    /** `claudeCatalogValue`: what the Claude picker hands back for a catalog model — the gateway's id, a colon, the model string. */
+    fun claudeCatalogValue(sourceId: String, model: String): String = "$sourceId:$model"
+
+    /**
+     * `parseClaudeCatalogValue`: `src_`, eight lowercase letters or digits, a
+     * colon and a non-empty model string; null for any other value (an
+     * alias, a bare model id).
+     */
+    fun parseClaudeCatalogValue(value: String): Pair<String, String>? {
+        if (value.length <= CLAUDE_SOURCE_ID_LENGTH || !value.startsWith("src_") || value[CLAUDE_SOURCE_ID_LENGTH] != ':') return null
+        val sourceId = value.substring(0, CLAUDE_SOURCE_ID_LENGTH)
+        if (sourceId.substring(4).any { it !in 'a'..'z' && it !in '0'..'9' }) return null
+        val model = value.substring(CLAUDE_SOURCE_ID_LENGTH + 1)
+        return if (model.isEmpty()) null else sourceId to model
+    }
+
+    private const val CLAUDE_SOURCE_ID_LENGTH = 12
+
+    /** `stripClaude1mSuffix`: Claude Code's `[1m]` suffix marks the 1M-context request; the gateway knows the model without it. */
+    fun stripClaude1mSuffix(model: String): String =
+        if (model.endsWith("[1m]", ignoreCase = true)) model.substring(0, model.length - 4) else model
+
+    /**
+     * `buildClaudeCatalogPickerOptions` (web `modelOptions.ts`, without its
+     * "Show more models…" row — the app has no catalog dialog): the rows of
+     * a Claude session's model picker. Until the hub's catalog answers — no
+     * [catalogRevision], or no rows — the built-in list stands as it is
+     * ([claudeModelOptions]). Then the catalog's rows replace the aliases,
+     * each under its gateway's name, a row this machine cannot reach greyed
+     * out with the hub's code, "Default" named after the model the machine's
+     * own gateway starts on.
+     *
+     * The session's row is marked once. This panel always knows the session,
+     * while the list it is given is the machine's, which the hub answers
+     * without a session to compare with — so the session's own value decides
+     * first, as the web's `findMatchingClaudeCatalogIndex` finds it: by
+     * value, by the session's gateway and the model of the value, by the
+     * `[1m]`-less model, by any gateway's row of that model. A session whose
+     * model no row has — an alias, a model just unticked — keeps a row of
+     * its own under Default, still selectable; the web does the same when the
+     * hub marked nothing.
+     */
+    fun claudeCatalogModelOptions(
+        models: List<ClaudeModelSummary>,
+        catalogRevision: Long?,
+        currentModel: String?,
+        currentSourceId: String? = null,
+    ): List<CatalogOption> {
+        if (catalogRevision == null || models.isEmpty()) return claudeModelOptions(currentModel)
+        val defaultRow = models.firstOrNull { it.value == "default" }
+        val options = mutableListOf(CatalogOption(null, defaultRow?.displayName ?: "Default"))
+        options += models.filter { it.value != "default" }.map { row ->
+            val disabled = row.available == false
+            CatalogOption(
+                value = row.value,
+                label = row.displayName ?: row.value,
+                group = row.sourceName,
+                enabled = !disabled,
+                unavailableReason = if (disabled) row.unavailableReason else null,
+                sourceId = row.sourceId,
+            )
+        }
+        val normalized = normalizeClaudeModel(currentModel)
+        val marked = if (normalized == null) {
+            0
+        } else {
+            val index = findMatchingClaudeCatalogIndex(options, normalized, currentSourceId)
+            if (index >= 0) {
+                index
+            } else {
+                val parsed = parseClaudeCatalogValue(normalized)
+                val rawModel = parsed?.second ?: normalized
+                val value = if (parsed != null || currentSourceId == null) normalized else claudeCatalogValue(currentSourceId, normalized)
+                options.add(1, CatalogOption(value, ClaudeModels.label(rawModel) ?: rawModel, sourceId = currentSourceId))
+                1
+            }
+        }
+        return options.mapIndexed { index, option -> if (index == marked) option.copy(isCurrent = true) else option }
+    }
+
+    /** `findMatchingClaudeCatalogIndex`: see [claudeCatalogModelOptions]. */
+    private fun findMatchingClaudeCatalogIndex(
+        options: List<CatalogOption>,
+        normalizedCurrent: String,
+        currentSourceId: String?,
+    ): Int {
+        val exact = options.indexOfFirst { it.value == normalizedCurrent }
+        if (exact >= 0) return exact
+        fun modelOf(option: CatalogOption): String? = option.value?.let { parseClaudeCatalogValue(it)?.second }
+        if (currentSourceId != null) {
+            val byQualified = options.indexOfFirst { it.value == claudeCatalogValue(currentSourceId, normalizedCurrent) }
+            if (byQualified >= 0) return byQualified
+            val bySourceModel = options.indexOfFirst {
+                it.sourceId == currentSourceId && modelOf(it) == normalizedCurrent
+            }
+            if (bySourceModel >= 0) return bySourceModel
+            val strippedCurrent = stripClaude1mSuffix(normalizedCurrent)
+            val bySourceStripped = options.indexOfFirst {
+                it.sourceId == currentSourceId && modelOf(it)?.let(::stripClaude1mSuffix) == strippedCurrent
+            }
+            if (bySourceStripped >= 0) return bySourceStripped
+        }
+        val byModel = options.indexOfFirst { modelOf(it) == normalizedCurrent }
+        if (byModel >= 0) return byModel
+        val strippedCurrent = stripClaude1mSuffix(normalizedCurrent)
+        return options.indexOfFirst { modelOf(it)?.let(::stripClaude1mSuffix) == strippedCurrent }
     }
 
     /** `normalizeClaudeComposerEffort`: lowercased; `auto`/`default`/blank → null. */

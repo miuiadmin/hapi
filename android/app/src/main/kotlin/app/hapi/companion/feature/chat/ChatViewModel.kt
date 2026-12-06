@@ -101,6 +101,8 @@ import app.hapi.protocol.wire.AttachmentMetadata
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.AcpCatalogModelSummary
 import app.hapi.protocol.wire.CodexModelSummary
+import app.hapi.protocol.wire.ClaudeModelSummary
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.DshModelSummary
 import app.hapi.protocol.wire.GrokReasoningEffortOption
 import app.hapi.protocol.wire.HapiJson
@@ -1214,6 +1216,10 @@ class ChatViewModel(
         val dshModels: List<DshModelSummary>? = null,
         /** Present when the hub's model catalog answered the DSH list (its rows then name their gateway and reachability). */
         val dshCatalogRevision: Long? = null,
+        /** The machine's Claude model list (`GET /api/machines/:id/claude-models`); null until it answered, and when it could not — the built-in list stands then. */
+        val claudeModels: List<ClaudeModelSummary>? = null,
+        /** Present when that list came from the hub's model catalog. */
+        val claudeCatalogRevision: Long? = null,
         /** Hermes session catalog (`GET /api/sessions/:id/hermes-models`); ids are opaque `provider:model` picker values. */
         val hermesModels: List<AcpCatalogModelSummary>? = null,
         /** ZCode session catalog (`GET /api/sessions/:id/zcode-models`); ids are opaque `providerId\modelId` config-option values. */
@@ -4550,22 +4556,26 @@ class ChatViewModel(
         )
     }
 
-    /** Flavors whose config sheet needs a dynamic catalog fetch. */
-    private val configCatalogFlavors = setOf("codex", "opencode", "grok", "pi", "cursor", "dsh", "hermes", "zcode")
+    /** Flavors whose config sheet asks for a dynamic catalog (claude's falling back to its built-in list). */
+    private val configCatalogFlavors = setOf("claude", "codex", "opencode", "grok", "pi", "cursor", "dsh", "hermes", "zcode")
 
     /**
      * Fetch the session flavor's dynamic config catalogs (codex models +
      * efforts, opencode/grok reasoning-effort options, pi models, cursor
-     * session+machine catalogs, dsh/hermes models). One load per flavor: a
-     * failure leaves `loadedFlavor` null so the next sheet open retries.
-     * Other flavors are a no-op (static/no catalog).
+     * session+machine catalogs, dsh/hermes models, claude models). One load
+     * per flavor: a failure leaves `loadedFlavor` null so the next sheet
+     * open retries. Other flavors are a no-op (static/no catalog). Claude is the one
+     * asked again on every open of the sheet — its list changes on the hub
+     * while the screen stays open — and what the sheet has stands meanwhile:
+     * the built-in list, or the last catalog's rows (never a spinner).
      */
     fun loadModelOptions() {
         val flavor = currentFlavor() ?: return
         if (flavor !in configCatalogFlavors) return
         val state = catalogs.value
-        if (state.loading || state.loadedFlavor == flavor) return
-        catalogs.value = ConfigCatalogs(loading = true)
+        val everyOpen = flavor == "claude"
+        if (state.loading || (!everyOpen && state.loadedFlavor == flavor)) return
+        catalogs.value = if (everyOpen) state.copy(loading = true) else ConfigCatalogs(loading = true)
         scope.launch {
             catalogs.value = when (flavor) {
                 "codex" -> loadCodexCatalogs(currentDetail())
@@ -4573,6 +4583,7 @@ class ChatViewModel(
                 "grok" -> loadGrokCatalogs()
                 "pi" -> loadPiCatalogs()
                 "cursor" -> loadCursorCatalogs()
+                "claude" -> loadClaudeCatalogs(currentDetail())
                 "dsh" -> loadDshCatalogs()
                 "hermes" -> loadHermesCatalogs()
                 "zcode" -> loadZcodeCatalogs()
@@ -4707,6 +4718,30 @@ class ChatViewModel(
     }
 
     /**
+     * The models of a Claude session, asked for as the web's `useClaudeModels`
+     * asks: the machine's list (`GET /api/machines/:id/claude-models`; there
+     * is no session-level one), while the session is active and on a machine.
+     * A failure is not spoken: the built-in list stands ([ConfigCatalogs.claudeModels] stays null).
+     */
+    private suspend fun loadClaudeCatalogs(session: Session?): ConfigCatalogs {
+        val machineId = session?.metadata?.machineId
+        if (machineId == null || session?.active != true) return ConfigCatalogs(loadedFlavor = "claude")
+        val response = try {
+            withContext(wireDispatcher) { api.getMachineClaudeModels(machineId) }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return ConfigCatalogs(loadedFlavor = "claude")
+        }
+        val models = response.availableModels
+        return if (response.success && models != null) {
+            ConfigCatalogs(loadedFlavor = "claude", claudeModels = models, claudeCatalogRevision = response.catalogRevision)
+        } else {
+            ConfigCatalogs(loadedFlavor = "claude")
+        }
+    }
+
+    /**
      * Silent-hide on failure — hermes exposes its catalog through the
      * session's ACP config options (ListHermesModels; opaque `provider:model`
      * picker values); switching rides the generic `POST /model` rail with
@@ -4825,7 +4860,20 @@ class ChatViewModel(
 
         when (flavor) {
             "claude" -> {
-                modelOptions = ModelCatalog.claudeModelOptions(model)
+                // The hub's catalog's rows once it answered (each under its gateway, the unreachable ones greyed
+                // out, the session's row marked, no aliases); until then — and whenever it could not be asked —
+                // exactly the built-in list, as before. No spinner either: the list is never empty while it loads.
+                val claudeModels = catalogs.claudeModels
+                modelOptions = if (claudeModels.isNullOrEmpty() || catalogs.claudeCatalogRevision == null) {
+                    ModelCatalog.claudeModelOptions(model)
+                } else {
+                    ModelCatalog.claudeCatalogModelOptions(
+                        claudeModels,
+                        catalogs.claudeCatalogRevision,
+                        currentModel = model,
+                        currentSourceId = detail?.metadata?.modelSourceId,
+                    )
+                }
                 effort = detail?.effort
                 effortOptions = ModelCatalog.claudeEffortOptions(effort)
             }

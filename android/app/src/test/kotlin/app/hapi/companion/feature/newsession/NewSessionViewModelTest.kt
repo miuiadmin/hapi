@@ -6,6 +6,7 @@ import app.hapi.data.api.ApiError
 import app.hapi.data.store.MachineListStore
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPrefs
 import app.hapi.protocol.catalog.AgentFlavor
+import app.hapi.protocol.catalog.ClaudeModels
 import app.hapi.protocol.wire.AgentAvailabilityEntry
 import app.hapi.protocol.wire.AgentAvailabilityResponse
 import app.hapi.protocol.wire.AgyModelSummary
@@ -19,6 +20,8 @@ import app.hapi.protocol.wire.CodexDuplicateSessionsResponse
 import app.hapi.protocol.wire.CodexLocalSessionSummary
 import app.hapi.protocol.wire.CodexLocalSessionsResponse
 import app.hapi.protocol.wire.CodexMergeDuplicateSessionsResponse
+import app.hapi.protocol.wire.ClaudeModelSummary
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.CodexModelSummary
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.CopilotModelSummary
@@ -201,6 +204,7 @@ private class FakeGateway : NewSessionGateway {
     val opencodeVariantsCalls = mutableListOf<Pair<String, String?>>()
     val copilotCalls = mutableListOf<Pair<String, String>>()
     val kimiCalls = mutableListOf<Pair<String, String>>()
+    val claudeCalls = mutableListOf<String>()
 
     var agyResults = mutableListOf<AgyModelsResponse>()
     var piResults = mutableListOf<PiModelsResponse>()
@@ -211,6 +215,8 @@ private class FakeGateway : NewSessionGateway {
     var grokResults = mutableListOf<GrokModelsResponse>()
     var copilotResults = mutableListOf<CopilotModelsResponse>()
     var kimiResults = mutableListOf<KimiModelsResponse>()
+    var claudeResults = mutableListOf<ClaudeModelsResponse>()
+    var claudeThrows: Exception? = null
 
     /** Upstream-style single scripted result (the queue wins when non-empty). */
     var grokResult: GrokModelsResponse = GrokModelsResponse(success = true)
@@ -273,6 +279,12 @@ private class FakeGateway : NewSessionGateway {
     override suspend fun kimiModels(machineId: String, cwd: String): KimiModelsResponse {
         kimiCalls.add(machineId to cwd)
         return dequeue(kimiResults, KimiModelsResponse(success = true))
+    }
+
+    override suspend fun claudeModels(machineId: String): ClaudeModelsResponse {
+        claudeCalls.add(machineId)
+        claudeThrows?.let { throw it }
+        return dequeue(claudeResults, ClaudeModelsResponse(success = true))
     }
 
     override suspend fun getCodexSessions(
@@ -888,7 +900,9 @@ class NewSessionLogicTest {
             NewSessionLogic.resolvePreferredLaunchSettings("claude", null),
         )
 
-        // Claude: valid static ids survive; stale ids fall back to sentinels.
+        // Claude: a valid effort survives; a stale one falls back to the sentinel. Its model passes through
+        // like every dynamic flavor's — the list is the hub's catalog's, and one the catalog dropped is kept and
+        // offered as "no longer listed" (web `resolvePreferredLaunchSettings`).
         assertEquals(
             PreferredLaunchSettings(model = "opus", effort = "high", permissionMode = "plan"),
             NewSessionLogic.resolvePreferredLaunchSettings(
@@ -897,7 +911,7 @@ class NewSessionLogicTest {
             ),
         )
         assertEquals(
-            PreferredLaunchSettings(permissionMode = "default"),
+            PreferredLaunchSettings(model = "removed-model", permissionMode = "default"),
             NewSessionLogic.resolvePreferredLaunchSettings(
                 "claude",
                 PreferredLaunchSettings(model = "removed-model", effort = "ultra", permissionMode = "bogus"),
@@ -2419,6 +2433,106 @@ class NewSessionViewModelTest {
         // A row the machine cannot use is not a pick; the gateway's reason stays on the row.
         assertEquals("machine-offline", options[2].unavailableReason)
         assertFalse(options[2].enabled)
+    }
+
+    @Test
+    fun `claude rows from the hub's catalog replace the aliases, sit under their gateway and keep an unreachable one from being picked`() = runTest {
+        val gateway = FakeGateway().apply {
+            claudeResults = mutableListOf(
+                ClaudeModelsResponse(
+                    success = true,
+                    catalogRevision = 3,
+                    availableModels = listOf(
+                        ClaudeModelSummary(value = "default", displayName = "Made-up Default"),
+                        ClaudeModelSummary(
+                            value = "src_aaaaaaaa:made-up-big", displayName = "Made-up Big",
+                            sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                        ),
+                        ClaudeModelSummary(
+                            value = "src_bbbbbbbb:made-up-small", displayName = "Made-up Small",
+                            sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false,
+                            unavailableReason = "machine-offline",
+                        ),
+                    ),
+                ),
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+
+        // Claude is the form's first agent: the machine was asked for its list once (web `useClaudeModels`).
+        assertEquals(listOf("m1"), gateway.claudeCalls)
+        val options = vm.uiState.value.modelOptions.orEmpty()
+        assertEquals(listOf("auto", "src_aaaaaaaa:made-up-big", "src_bbbbbbbb:made-up-small"), options.map { it.value })
+        assertEquals(listOf("Default", "Made-up Big", "Made-up Small"), options.map { it.label })
+        assertEquals(listOf(null, "gw-home", "gw-away"), options.map { it.group })
+        assertEquals(listOf(true, true, false), options.map { it.enabled })
+        assertEquals(listOf(null, null, "machine-offline"), options.map { it.unavailableReason })
+        assertTrue(options.none { it.value in ClaudeModels.PRESETS }, "the aliases are listed")
+        assertNull(vm.uiState.value.modelsError)
+        assertFalse(vm.uiState.value.modelsLoading)
+
+        // A pick is the catalog's value, carried to the spawn as it is.
+        vm.setModel("src_aaaaaaaa:made-up-big")
+        runCurrent()
+        val request = NewSessionLogic.buildSpawnRequest(vm.uiState.value.form, codexFastTierVisible = false)
+        assertEquals("src_aaaaaaaa:made-up-big", request.model)
+    }
+
+    @Test
+    fun `claude keeps its built-in list while the hub has no catalog and when the list cannot be read`() = runTest {
+        // A hub without the catalog answers the runner's own list, with no revision: not the catalog's rows.
+        val plain = FakeGateway().apply {
+            claudeResults = mutableListOf(
+                ClaudeModelsResponse(success = true, availableModels = listOf(ClaudeModelSummary(value = "sonnet", displayName = "Sonnet"))),
+            )
+        }
+        val plainVm = buildViewModel(plain, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        assertEquals(NewSessionCatalogs.CLAUDE_MODELS, plainVm.uiState.value.modelOptions)
+
+        // The request fails: nothing is said, nothing spins, the five rows stand.
+        val failed = FakeGateway().apply { claudeThrows = ApiError(500, body = "boom") }
+        val failedVm = buildViewModel(failed, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        assertEquals(NewSessionCatalogs.CLAUDE_MODELS, failedVm.uiState.value.modelOptions)
+        assertNull(failedVm.uiState.value.modelsError)
+        assertFalse(failedVm.uiState.value.modelsLoading)
+    }
+
+    @Test
+    fun `a claude selection the list no longer has stays, and says so`() = runTest {
+        val gone = "src_cccccccc:made-up-gone"
+        val gateway = FakeGateway().apply {
+            claudeResults = mutableListOf(
+                ClaudeModelsResponse(
+                    success = true,
+                    catalogRevision = 3,
+                    availableModels = listOf(
+                        ClaudeModelSummary(value = "default"),
+                        ClaudeModelSummary(
+                            value = "src_aaaaaaaa:made-up-big", displayName = "Made-up Big",
+                            sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                        ),
+                    ),
+                ),
+            )
+        }
+        // A remembered launch default the catalog no longer offers.
+        val prefs = FakePrefs(
+            stored = NewSessionPrefsData(
+                launchSettings = mapOf("m1" to mapOf("claude" to PreferredLaunchSettings(model = gone))),
+            ),
+        )
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+
+        assertEquals(gone, vm.uiState.value.form.model)
+        val options = vm.uiState.value.modelOptions.orEmpty()
+        assertEquals(listOf("auto", gone, "src_aaaaaaaa:made-up-big"), options.map { it.value })
+        assertEquals("made-up-gone (no longer listed)", options[1].label)
+        assertTrue(options[1].enabled)
+        assertEquals(gone, NewSessionLogic.buildSpawnRequest(vm.uiState.value.form, codexFastTierVisible = false).model)
     }
 
     @Test

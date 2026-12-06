@@ -48,6 +48,7 @@ import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.OpencodeModelsResponse
 import app.hapi.protocol.wire.OpencodeModelVariantsResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.PiModelsResponse
 import app.hapi.protocol.wire.DshModelsResponse
 import app.hapi.protocol.wire.HermesModelsResponse
@@ -903,6 +904,15 @@ class HapiApi internal constructor(
     /** `GET /api/machines/:id/pi-models`. */
     suspend fun getMachinePiModels(machineId: String): PiModelsResponse =
         request("GET", url("api", "machines", machineId, "pi-models").build())
+
+    /**
+     * `GET /api/machines/:id/claude-models` — the machine's Claude model
+     * list (RPC-wrapped). From the hub's model catalog its rows are
+     * `src_xxxxxxxx:` values, each with its gateway and whether this machine
+     * can reach it (`catalogRevision` present).
+     */
+    override suspend fun getMachineClaudeModels(machineId: String): ClaudeModelsResponse =
+        request("GET", url("api", "machines", machineId, "claude-models").build())
 
     /**
      * `GET /api/machines/:id/dsh-models` — pre-spawn DSH model catalog

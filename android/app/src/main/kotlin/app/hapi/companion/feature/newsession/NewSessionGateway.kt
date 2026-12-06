@@ -21,6 +21,7 @@ import app.hapi.protocol.wire.MachineListDirectoryResponse
 import app.hapi.protocol.wire.MachinePathsExistsResponse
 import app.hapi.protocol.wire.OpencodeModelsResponse
 import app.hapi.protocol.wire.OpencodeModelVariantsResponse
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.PiModelsResponse
 import app.hapi.protocol.wire.LocalImportFlavor
 import app.hapi.protocol.wire.LocalImportRequest
@@ -72,6 +73,14 @@ interface NewSessionGateway : LocalImportGateway {
 
     /** `GET /api/machines/:id/pi-models`. */
     suspend fun piModels(machineId: String): PiModelsResponse
+
+    /**
+     * `GET /api/machines/:id/claude-models` — the machine's Claude model
+     * list (web `useClaudeModels` in the create form). A stand-in that does
+     * not know it answers that it is unsupported: the built-in list stands.
+     */
+    suspend fun claudeModels(machineId: String): ClaudeModelsResponse =
+        ClaudeModelsResponse(success = false, error = "Unsupported")
 
     /**
      * `GET /api/machines/:id/dsh-models` — machine-scoped DSH probe (spawns
@@ -217,6 +226,9 @@ class ApiNewSessionGateway(private val api: HapiApi) : NewSessionGateway {
 
     override suspend fun piModels(machineId: String): PiModelsResponse =
         api.getMachinePiModels(machineId)
+
+    override suspend fun claudeModels(machineId: String): ClaudeModelsResponse =
+        api.getMachineClaudeModels(machineId)
 
     override suspend fun dshModels(machineId: String): DshModelsResponse =
         api.getMachineDshModels(machineId)
