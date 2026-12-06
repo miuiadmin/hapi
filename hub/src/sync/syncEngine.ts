@@ -6443,7 +6443,11 @@ export class SyncEngine {
     private async renewRelayPlan(sessionId: string): Promise<void> {
         const outcome = await this.pushCurrentPlan(sessionId, true)
         if (outcome !== 'refused') return
-        console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more and its process could not be given a new plan; the prompt goes out as it is`)
+        // The plan carried a token minted for this push, and the hub holds it now; the process did not take the
+        // plan and goes on with the swept one. Withdrawn again, so that the next prompt finds no token and tries
+        // once more — instead of taking the hub's for the process's and leaving every call refused.
+        this.modelRelay?.revokeSession(sessionId)
+        console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more and its process could not be given a new plan; the prompt goes out as it is, and the new plan is tried again on the next`)
     }
 
     /**

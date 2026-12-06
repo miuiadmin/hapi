@@ -528,7 +528,39 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(said).toContain(`session ${row.id}`)
             expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'still here?' })])
         })
-    })
+
+        it('a renewal the process did not take is tried again on the next prompt', async () => {
+            const h = make()
+            const { row, token, nightPasses } = await relayed(h, 'idle-transient')
+            await token()
+            nightPasses()
+            expect(h.engine.getModelRelay()!.touch(row.id)).toBe(false)
+
+            // The first push after that is lost on the way (the process did not answer in time).
+            let pushes = 0
+            h.gateway.requestSessionConfig = (async () => { pushes += 1; throw new Error('RPC timed out') }) as never
+            const warn = spyOn(console, 'warn').mockImplementation(() => {})
+            try {
+                await h.engine.sendMessage(row.id, { text: 'good morning' })
+            } finally {
+                warn.mockRestore()
+            }
+            expect(pushes).toBe(1)
+            // The prompt went out all the same.
+            expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'good morning' })])
+
+            // The process still holds the swept token: the next prompt tries once more, and this time it is taken.
+            h.gateway.requestSessionConfig = (async (sessionId: string, config: unknown, extra: unknown) => {
+                pushes += 1
+                h.configured.push({ sessionId, config, extra })
+                return { applied: { model: 'shared-model' } }
+            }) as never
+            await h.engine.sendMessage(row.id, { text: 'still there?' })
+            expect(pushes).toBe(2)
+            // And once it is taken, no more: the hub has the token the process holds.
+            await h.engine.sendMessage(row.id, { text: 'third' })
+            expect(pushes).toBe(2)
+        })    })
 
     describe('the create route of the web', () => {
         /** The hub's route as the page calls it: `POST /api/machines/:id/spawn`. */
