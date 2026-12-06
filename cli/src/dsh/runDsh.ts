@@ -187,6 +187,11 @@ export async function runDsh(opts: {
     // turns carry no model field), null = the picker's explicit "Default"
     // reset, string = a concrete model. Only the config RPC ever sets null.
     let currentModel: string | null | undefined = opts.model
+    // Whether a model was picked for this session after the spawn (by the hub,
+    // through set-session-config — a concrete model, or the explicit "Default").
+    // Until one is, the model the backend reports when it comes up is the
+    // session's; once one is, what the backend reports is not adopted over it.
+    let modelPickedAfterSpawn = false
     // Reasoning-effort preference (undefined until the picker is used; null =
     // the "Default" reset, mapped to DSH's '' = Provider default). A spawn-time
     // --model-reasoning-effort seeds it so the first queued turn applies it
@@ -234,7 +239,10 @@ export async function runDsh(opts: {
                     revision: config.launch.catalogRevision,
                 })
             }
-            if (config.model !== undefined) currentModel = config.model
+            if (config.model !== undefined) {
+                currentModel = config.model
+                modelPickedAfterSpawn = true
+            }
             if (config.modelReasoningEffort !== undefined) currentReasoningEffort = config.modelReasoningEffort
             // Runtime permission-mode switching (mode picker in the web/mobile
             // UI); the applied mode is what the ACP permission bridge consults
@@ -314,6 +322,15 @@ export async function runDsh(opts: {
             syncSessionMode()
         },
         onConfigDiscovered: (model) => {
+            // The backend starts on the first turn and reports the model it came
+            // up on. That is the session's model only while nobody has picked
+            // one since the spawn: a model the hub picked before the backend
+            // was there is kept — the first turn was queued with it and runs on
+            // it, every turn after must too, and the keepalive must say so.
+            // (It used to be adopted whatever had been picked: the turn after
+            // the first quietly went back to the machine's own default, and the
+            // hub row followed.)
+            if (modelPickedAfterSpawn) return
             // Discovery reporting no model leaves the preference unset — an
             // ordinary turn must not turn into a "Default" reset request.
             currentModel = model ?? undefined

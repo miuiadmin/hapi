@@ -148,11 +148,16 @@ describe('runDsh', () => {
     type LauncherOpts = {
         onEffortRollback?: (effort: string | null | undefined) => void
         onEffortDiscovered?: (effort: string) => void
+        onModelRollback?: (model: string | null) => void
         onConfigDiscovered?: (model: string | null) => void
+    }
+    type ConfigRpcOpts = {
+        onApply: (config: Record<string, unknown>) => Promise<void>
+        onAfterApply?: () => void
     }
 
     /** A fresh (not resumed) DSH session; returns what the launcher was built with. */
-    async function launchFresh(opts: { modelReasoningEffort?: string } = {}): Promise<LauncherOpts> {
+    async function launchFresh(opts: { modelReasoningEffort?: string; model?: string } = {}): Promise<LauncherOpts> {
         harness.bootstrapSession.mockResolvedValue({
             api: {},
             session: harness.session,
@@ -179,6 +184,70 @@ describe('runDsh', () => {
             push.mockRestore()
         }
     }
+
+    describe('the model the backend reports when the first turn starts it', () => {
+        const PICKED = '["hapi-bbbbbbbb","sonnet-x"]'
+        const LATER_PICK = '["hapi-cccccccc","claude-x"]'
+        const OWN_DEFAULT = '["deepseek-official","deepseek-v4-flash"]'
+
+        /** What the registered config RPC does with a `set-session-config` from the hub. */
+        async function hubSets(config: Record<string, unknown>): Promise<void> {
+            const rpcOpts = harness.registerSessionConfigRpc.mock.calls.at(-1)![0] as ConfigRpcOpts
+            await rpcOpts.onApply(config)
+            await rpcOpts.onAfterApply?.()
+        }
+
+        it('a model picked before the backend came up stays picked: the first turn runs on it (it was queued with it), and so does the next one, and the keepalive says so', async () => {
+            // The commonest way a session begins: create it, pick a model from the menu, send the first turn.
+            // dsh starts on that first turn — until then there is no backend to switch.
+            const launcherOpts = await launchFresh()
+            await hubSets({ model: PICKED })
+            expect(lastKeepAliveRuntime().model).toBe(PICKED)
+            // The first turn starts the backend; dsh came up on its own default and the launcher reports it.
+            launcherOpts.onConfigDiscovered?.(OWN_DEFAULT)
+            expect(queuedMode().model).toBe(PICKED)
+            expect(lastKeepAliveRuntime().model).toBe(PICKED)
+            // The turn after, with nothing in between: still the picked model.
+            expect(queuedMode().model).toBe(PICKED)
+            expect(lastKeepAliveRuntime().model).toBe(PICKED)
+        })
+
+        it('nor does the spawn-time model replace a later pick when the backend comes up on it', async () => {
+            // Started on one catalog model, switched to another before the first turn: the backend comes up
+            // on the spawn-time one (the launcher applied it) and reports it — the later pick is the session's.
+            const launcherOpts = await launchFresh({ model: PICKED })
+            await hubSets({ model: LATER_PICK })
+            launcherOpts.onConfigDiscovered?.(PICKED)
+            expect(queuedMode().model).toBe(LATER_PICK)
+            expect(lastKeepAliveRuntime().model).toBe(LATER_PICK)
+        })
+
+        it('an explicit "Default" picked before the backend came up stays what the next turn asks for', async () => {
+            const launcherOpts = await launchFresh({ model: PICKED })
+            await hubSets({ model: null })
+            launcherOpts.onConfigDiscovered?.(PICKED)
+            expect(queuedMode().model).toBeNull()
+        })
+
+        it('with nobody having picked after the spawn, the model the backend came up on is the session\'s, as before', async () => {
+            const fromDefault = await launchFresh()
+            fromDefault.onConfigDiscovered?.(OWN_DEFAULT)
+            expect(queuedMode().model).toBe(OWN_DEFAULT)
+            expect(lastKeepAliveRuntime().model).toBe(OWN_DEFAULT)
+
+            const fromSpawnModel = await launchFresh({ model: PICKED })
+            fromSpawnModel.onConfigDiscovered?.(PICKED)
+            expect(queuedMode().model).toBe(PICKED)
+        })
+
+        it('a switch that failed mid-session is still reported as what the session runs on', async () => {
+            const launcherOpts = await launchFresh()
+            await hubSets({ model: PICKED })
+            launcherOpts.onModelRollback?.(OWN_DEFAULT)
+            expect(queuedMode().model).toBe(OWN_DEFAULT)
+            expect(lastKeepAliveRuntime().model).toBe(OWN_DEFAULT)
+        })
+    })
 
     it('seeds a spawn-time reasoning effort into the hub row and every queued turn', async () => {
         const launcherOpts = await launchFresh({ modelReasoningEffort: 'max' })

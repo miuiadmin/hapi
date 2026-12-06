@@ -424,6 +424,101 @@ describe('runClaude model catalog launch plan', () => {
         expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: false, modelRelay: false } })
     })
 
+    describe('a model picked for a Claude session', () => {
+        /** Starts runClaude and waits for its handlers, before any Claude Code is there (the launcher reports a live session later). */
+        async function startBeforeClaudeCode(workDir: string, model?: string): Promise<{ loopOpts: any; announce: (spawnModel?: string) => Promise<Session> }> {
+            const runPromise = runClaude({ workingDirectory: workDir, startedBy: 'runner', startingMode: 'remote', ...(model ? { model } : {}) })
+            runPromise.catch((error) => { harness.runError = error })
+            await vi.waitFor(() => {
+                if (harness.runError) throw harness.runError
+                expect(harness.loopOpts.length).toBeGreaterThan(previousLoopCount)
+                expect(harness.rpcHandlers.get(RPC_METHODS.SetSessionConfig)).toBeDefined()
+            }, { timeout: 10_000, interval: 25 })
+            const loopOpts = harness.loopOpts[harness.loopOpts.length - 1]
+            const announce = async (spawnModel?: string): Promise<Session> => {
+                // What the launcher does when Claude Code is up: a session object carrying the model it was started with.
+                const liveSession = new Session({
+                    api: {} as never,
+                    client: harness.sessionStub,
+                    path: workDir,
+                    logPath: '/tmp/hapi-claude-picked-model.log',
+                    sessionId: null,
+                    claudeEnvVars: {},
+                    mcpServers: {},
+                    messageQueue: new MessageQueue2<EnhancedMode>((mode) => JSON.stringify(mode)),
+                    onModeChange: () => {},
+                    allowedTools: [],
+                    mode: 'remote',
+                    startedBy: 'runner',
+                    startingMode: 'remote',
+                    hookSettingsPath: '/tmp/hapi-claude-picked-model-hooks.json',
+                    permissionMode: 'default',
+                    ...(spawnModel !== undefined ? { model: spawnModel } : {}),
+                })
+                liveSession.stopKeepAlive()
+                loopOpts.onSessionReady(liveSession)
+                // User messages stay deferred until the pipeline is ready: prove it with a probe, then drop the probe.
+                await vi.waitFor(() => {
+                    harness.getUserMessageHandler()!({ content: { text: 'probe', attachments: [] } }, 'local-probe')
+                    expect(loopOpts.messageQueue.queue.length).toBeGreaterThan(0)
+                }, { timeout: 5_000, interval: 10 })
+                loopOpts.messageQueue.queue.length = 0
+                return liveSession
+            }
+            return { loopOpts, announce }
+        }
+        const turn = (text: string): Record<string, unknown> => {
+            const push = vi.spyOn(MessageQueue2.prototype, 'push')
+            try {
+                harness.getUserMessageHandler()!({ content: { text, attachments: [] } }, `local-${text}`)
+                return push.mock.calls[0]![1] as Record<string, unknown>
+            } finally {
+                push.mockRestore()
+            }
+        }
+
+        it('picked before Claude Code was started stays for the turn after and the keepalive: what the session reports when it comes up does not replace it', async () => {
+            // Create a session, pick a model, send the first turn: Claude Code starts on that turn.
+            const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-picked-'))
+            dirs.push(workDir)
+            const { loopOpts, announce } = await startBeforeClaudeCode(workDir)
+            const setConfig = harness.rpcHandlers.get(RPC_METHODS.SetSessionConfig)!
+            await setConfig({ model: 'made-up-model-b' })
+            // Claude Code comes up (on nothing in particular: no model was named at the spawn) and the session object says so.
+            const liveSession = await announce()
+            expect(liveSession.getModel()).toBe('made-up-model-b')
+            expect(turn('first').model).toBe('made-up-model-b')
+            expect(turn('second').model).toBe('made-up-model-b')
+            expect(liveSession.getModel()).toBe('made-up-model-b')
+            void loopOpts
+        })
+
+        it('picked after Claude Code was up is what the next turns run on', async () => {
+            const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-picked-later-'))
+            dirs.push(workDir)
+            const { announce } = await startBeforeClaudeCode(workDir)
+            const liveSession = await announce()
+            const setConfig = harness.rpcHandlers.get(RPC_METHODS.SetSessionConfig)!
+            await setConfig({ model: 'made-up-model-c' })
+            expect(turn('first').model).toBe('made-up-model-c')
+            expect(turn('second').model).toBe('made-up-model-c')
+            expect(liveSession.getModel()).toBe('made-up-model-c')
+        })
+
+        it('a later pick is not replaced by the model named at the spawn when Claude Code comes up on it', async () => {
+            const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-picked-over-spawn-'))
+            dirs.push(workDir)
+            const { announce } = await startBeforeClaudeCode(workDir, 'made-up-model-at-spawn')
+            const setConfig = harness.rpcHandlers.get(RPC_METHODS.SetSessionConfig)!
+            await setConfig({ model: 'made-up-model-d' })
+            // Claude Code comes up on the spawn-time model — the session object is created with it.
+            const liveSession = await announce('made-up-model-at-spawn')
+            expect(turn('first').model).toBe('made-up-model-d')
+            expect(turn('second').model).toBe('made-up-model-d')
+            expect(liveSession.getModel()).toBe('made-up-model-d')
+        })
+    })
+
     it('without the runner\'s mark on its environment, a wrapper does not read its standard input: one started by the runner with a pipe that never ends there starts as before', async () => {
         // The mark is how the runner says the plan is on standard input. Without it — a wrapper started by
         // anything else, or a test — standard input is nobody's to read, however it is shaped. (The three
