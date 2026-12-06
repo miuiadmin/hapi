@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { ModelCatalogMachineStatus, ModelCatalogModel, ModelCatalogSourceView, ModelCatalogStatusResponse } from '@hapi/protocol/modelCatalog'
 import { useAppContext } from '@/lib/app-context'
 import { useTranslation } from '@/lib/use-translation'
@@ -60,6 +60,14 @@ export function catalogState(status: ModelCatalogStatusResponse | null | undefin
     return { kind: 'unknown' }
 }
 
+/**
+ * When any of a machine's gateways was last tried from it, as the hub's status
+ * has it (-1 when none was): what a note under the machine is true against.
+ */
+function lastTriedAt(machine: ModelCatalogMachineStatus): number {
+    return Object.values(machine.reachability).reduce((latest, entry) => Math.max(latest, entry.checkedAt ?? -1), -1)
+}
+
 /** What the page is about to delete, once the owner says so. */
 type DeleteTarget =
     | { kind: 'source'; source: ModelCatalogSourceView }
@@ -103,8 +111,9 @@ export default function SettingsModelsPage() {
     const [acknowledgeError, setAcknowledgeError] = useState<string | null>(null)
     const [machineAction, setMachineAction] = useState<MachineAction | null>(null)
     const [machineError, setMachineError] = useState<{ machineId: string; message: string } | null>(null)
-    // Said under a machine's row when the hub did not carry out an action of the page and it is not a failure.
-    const [machineNote, setMachineNote] = useState<{ machineId: string; message: string } | null>(null)
+    // Said under a machine's row when the hub did not carry out an action of the page and it is not a failure: with
+    // the machine's last check as the status had it then, so the note goes once the status shows a later one.
+    const [machineNote, setMachineNote] = useState<{ machineId: string; message: string; lastTriedAt: number } | null>(null)
     // Machine names in the sentence of the page's own language ("Home and Company" / "家里和公司").
     const listNames = useMemo(() => {
         try {
@@ -120,6 +129,14 @@ export default function SettingsModelsPage() {
     const catalog = status?.catalog ?? null
     const machines: readonly ModelCatalogMachineStatus[] = status?.machines ?? []
     const tickPending = mutations.setShown.isPending
+
+    // The note says the machine's runner is "not back yet" and that its gateways are "tried again on their own": once
+    // the status shows they were tried since, it is no longer true and goes. A failure's words stay: that attempt did fail.
+    useEffect(() => {
+        if (!machineNote) return
+        const machine = machines.find((candidate) => candidate.machineId === machineNote.machineId)
+        if (machine && lastTriedAt(machine) !== machineNote.lastTriedAt) setMachineNote(null)
+    }, [machines, machineNote])
     const line = status ? statusLine(t, listNames, status) : null
 
     function runMachineAction(action: MachineAction) {
@@ -130,7 +147,10 @@ export default function SettingsModelsPage() {
         call.mutateAsync(action.machineId).catch((error: unknown) => {
             // A refusal that is not a failure (the machine's runner is not back yet) is a note under the row; the rest an error.
             const outcome = machineActionOutcome(t, error, t('modelCatalog.machine.actionFailed'))
-            if (outcome.kind === 'note') setMachineNote({ machineId: action.machineId, message: outcome.message })
+            if (outcome.kind === 'note') {
+                const machine = machines.find((candidate) => candidate.machineId === action.machineId)
+                setMachineNote({ machineId: action.machineId, message: outcome.message, lastTriedAt: machine ? lastTriedAt(machine) : -1 })
+            }
             else setMachineError({ machineId: action.machineId, message: outcome.message })
         }).finally(() => {
             setMachineAction((current) => (current === action ? null : current))

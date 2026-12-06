@@ -1132,6 +1132,59 @@ describe('SettingsModelsPage (the tick list)', () => {
         await waitFor(() => expect(within(row).getByRole('button', { name: 'Test connection' })).toBeEnabled())
     })
 
+    it('takes the note that a machine\'s runner is not back yet away once the hub\'s status shows its gateways were tried since', async () => {
+        // The note says "not back yet" and "tried again on their own": once the hub's status shows a later check of the
+        // machine's gateways (the runner came back and the hub tried them), it is no longer true and goes by itself.
+        const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        const { queryClient } = renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+        expect(await within(machineBlock('Home Mac')).findByRole('status')).toHaveTextContent('runner is not connected yet')
+
+        // The page polls the status; the next answer has the machine's gateways checked later than before.
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: { src_home001: { claude: ok, dsh: ok, checkedAt: 9000 }, src_work001: { claude: unreachable, dsh: noKey, checkedAt: 9000 } } }, WORK_MAC],
+        }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(getModelCatalog).toHaveBeenCalledTimes(2))
+
+        await waitFor(() => expect(within(machineBlock('Home Mac')).queryByText(/runner is not connected yet/)).toBeNull())
+    })
+
+    it('keeps the note while the hub\'s status shows nothing was tried since, whatever else changed', async () => {
+        const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        const { queryClient } = renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+        expect(await within(machineBlock('Home Mac')).findByRole('status')).toHaveTextContent('runner is not connected yet')
+
+        // A new answer with the same checks (the machine merely changed something else): the note is still true.
+        getModelCatalog.mockResolvedValue(status({ machines: [{ ...HOME_MAC, relayConnected: false }, WORK_MAC] }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(getModelCatalog).toHaveBeenCalledTimes(2))
+
+        expect(within(machineBlock('Home Mac')).getByText(/runner is not connected yet/)).toBeInTheDocument()
+    })
+
+    it('keeps the word of a probe that failed when the hub\'s status moves on: that attempt did fail', async () => {
+        const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (probe-failed)', code: 'probe-failed' })
+        probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))
+        const { queryClient } = renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Test connection' }))
+        expect(await within(machineBlock('Home Mac')).findByRole('alert')).toHaveTextContent('(probe-failed)')
+
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: { ...HOME_MAC.reachability, src_home001: { claude: ok, dsh: ok, checkedAt: 9000 } } }, WORK_MAC],
+        }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(getModelCatalog).toHaveBeenCalledTimes(2))
+
+        expect(within(machineBlock('Home Mac')).getByRole('alert')).toHaveTextContent('(probe-failed)')
+    })
+
     it('still says a probe that failed for any other reason as a failure', async () => {
         const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (probe-failed)', code: 'probe-failed' })
         probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))
