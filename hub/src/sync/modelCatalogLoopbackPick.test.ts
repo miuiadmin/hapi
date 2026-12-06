@@ -97,6 +97,7 @@ function make(addresses: { home: string; work: string } = { home: LOOP, work: LO
     }
     return { dir, engine, gateway, sent, pushed, catalog, sourcesAt, session, lastSpawnOn, letTheTokenExpire, clock }
 }
+type Harness = ReturnType<typeof make>
 
 const reopen = async (engine: SyncEngine, sessionId: string): Promise<{ type: string }> => {
     ;(engine.getSession(sessionId) as { active: boolean }).active = false
@@ -119,7 +120,7 @@ describe('a session of one machine on a loopback gateway of another', () => {
     })
 
     /** Two machines, each with a gateway on the same loopback address: two gateways, each its machine's own service. */
-    async function twoGateways(): Promise<ReturnType<typeof make> & { homeLoop: string; workLoop: string }> {
+    async function twoGateways(): Promise<{ h: Harness; homeLoop: string; workLoop: string }> {
         const h = make()
         await h.engine.getModelCatalog().collectMachine('m-home')
         await h.engine.getModelCatalog().collectMachine('m-work')
