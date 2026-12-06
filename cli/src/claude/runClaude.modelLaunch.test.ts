@@ -75,6 +75,15 @@ const harness = vi.hoisted(() => {
     }
 })
 
+// The wrapper tells the runner on its standard error once it has read its plan; in these tests nobody listens.
+vi.mock('@/agentModelConfig/sessionLaunch', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/agentModelConfig/sessionLaunch')>()
+    return {
+        ...actual,
+        readSessionLaunch: (source: Parameters<typeof actual.readSessionLaunch>[0] = {}) => actual.readSessionLaunch({ ...source, planRead: () => undefined }),
+    }
+})
+
 vi.mock('@/agent/sessionFactory', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/agent/sessionFactory')>()
     return {
@@ -603,6 +612,74 @@ describe('runClaude model catalog launch plan', () => {
 
     describe('a plan of this build (no key in it)', () => {
         const TOKEN = 'sess-token-0123456789abcdef'
+
+        /** A port nobody listens on (a connection is refused at once), and a stand-in for the hub's entry that answers plainly and remembers each call. */
+        async function hubEntries(): Promise<{ dead: string; live: string; seen: Array<{ path: string; auth?: string }>; close: () => Promise<void> }> {
+            const refusal = createServer()
+            await new Promise<void>((resolve) => refusal.listen(0, '127.0.0.1', () => resolve()))
+            const dead = `http://127.0.0.1:${(refusal.address() as AddressInfo).port}`
+            await new Promise<void>((resolve) => refusal.close(() => resolve()))
+            const seen: Array<{ path: string; auth?: string }> = []
+            const liveServer = createServer((req, res) => {
+                req.on('data', () => {})
+                req.on('end', () => {
+                    seen.push({ path: req.url ?? '', auth: req.headers.authorization })
+                    res.writeHead(200, { 'content-type': 'application/json' })
+                    res.end('{}')
+                })
+            })
+            await new Promise<void>((resolve) => liveServer.listen(0, '127.0.0.1', () => resolve()))
+            const live = `http://127.0.0.1:${(liveServer.address() as AddressInfo).port}`
+            return { dead, live, seen, close: () => new Promise<void>((resolve) => liveServer.close(() => resolve())) }
+        }
+
+        it('a session started without a plan, the runner on a fallback entry, that is switched later to a gateway of another machine: its calls go on to the next entry when the one they are built on cannot be connected to', async () => {
+            // The runner named its entry and the whole table when it started this wrapper — with no plan to hand over.
+            const entries = await hubEntries()
+            process.env[HAPI_HUB_ENTRY_ENV] = entries.dead
+            process.env[HAPI_HUB_ENTRIES_ENV] = JSON.stringify([entries.dead, entries.live])
+            const proxies: SessionModelProxy[] = []
+            const realStart = SessionModelProxy.start.bind(SessionModelProxy)
+            const startSpy = vi.spyOn(SessionModelProxy, 'start').mockImplementation(async (options) => {
+                const instance = await realStart(options)
+                proxies.push(instance)
+                return instance
+            })
+            try {
+                const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-later-plan-'))
+                dirs.push(workDir)
+                await startWrapper({ workingDirectory: workDir, startedBy: 'runner', startingMode: 'remote' })
+                // No plan came at the start: nothing is up yet.
+                expect(proxies).toEqual([])
+
+                // Later the hub's catalog is on, and the session is switched to a model on another machine's gateway: a plan with a relay.
+                const setConfig = harness.rpcHandlers.get(RPC_METHODS.SetSessionConfig)!
+                await setConfig({
+                    model: 'made-up-model',
+                    launch: {
+                        catalogRevision: 2,
+                        claude: { sourceId: 'src_bbbbbbbb', baseUrl: 'https://gw-b.example.com', env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'made-up-model' }, keyHere: false },
+                        relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
+                    },
+                })
+                expect(proxies).toHaveLength(1)
+                const proxy = proxies[0]!
+                // Built on the entry the runner was on (it refuses just now), with the whole table to fall back on.
+                expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+                const response = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+                    body: '{"model":"made-up-model"}',
+                })
+                expect(response.status).toBe(200)
+                expect(entries.seen).toEqual([{ path: '/cli/model-call/claude/src_bbbbbbbb/v1/messages', auth: `Bearer ${TOKEN}` }])
+                expect([...proxy.entriesSetAsideUntil().keys()]).toEqual([entries.dead])
+            } finally {
+                startSpy.mockRestore()
+                for (const proxy of proxies) await proxy.close()
+                await entries.close()
+            }
+        })
 
         /** Starts the wrapper with `plan` on its standard input; returns what the session proxy was started with and what each hook settings file says. */
         async function startWithPlan(plan: unknown) {

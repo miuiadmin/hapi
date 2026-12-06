@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { applySpawnHardening } from '@/utils/spawnHappyCLI'
 import { handLaunchPlanToWrapper, launchPlanMark, launchPlanStdio } from './launchHandover'
+import { LAUNCH_PLAN_READ_PREFIX } from './sessionLaunch'
 
 /**
  * Not a test: the runner's side of the handover as it runs for real — on
@@ -10,6 +11,8 @@ import { handLaunchPlanToWrapper, launchPlanMark, launchPlanStdio } from './laun
  * `launchHandover.bun.test.ts`. Starts wrappers the way `run.ts` does (the
  * exec chain of `spawnHappyCLI`, detached, the plan's pipe on standard
  * input) and says what became of each in one line of JSON on stdout.
+ * The wrappers that read their plan say so on standard error, the line the
+ * real wrapper writes once it has read (`${LAUNCH_PLAN_READ_PREFIX} …`).
  */
 
 const uncaught: string[] = []
@@ -26,15 +29,19 @@ function startWrapper(script: string, plan: unknown): ReturnType<typeof spawn> {
     })
 }
 
-/** A wrapper that reads its standard input to its end (after `delayMs`) and says what it got. */
+/** A wrapper that reads its standard input to its end (after `delayMs`), tells the runner so on standard error as the real wrapper does, and says what it got. */
 function readerScript(delayMs: number): string {
     return `const hadMark = process.env.HAPI_MODEL_LAUNCH_VIA_STDIN === '1';
 await new Promise((r) => setTimeout(r, ${delayMs}));
 const chunks = []; for await (const c of process.stdin) chunks.push(c);
 const text = Buffer.concat(chunks).toString('utf8');
+process.stderr.write('[model-launch] launch plan read from standard input: ' + Buffer.byteLength(text) + ' bytes\\n');
 let parsed = false, tokenLength = -1; try { parsed = true; tokenLength = JSON.parse(text).relay.token.length } catch {}
 console.log(JSON.stringify({ hadMark, bytes: Buffer.byteLength(text), parsed, tokenLength }));`
 }
+
+/** A wrapper that reads the first `limit` bytes of its plan and then goes (as one that dies while it boots does); says how much it got to the file named by OUT. */
+const partialReaderScript = (limit: number): string => `let got = 0; try { for await (const x of process.stdin) { got += x.length; if (got >= ${limit}) { require('node:fs').writeFileSync(process.env.OUT, String(got)); process.exit(0) } } } catch (e) {}`
 
 function collect(child: ReturnType<typeof spawn>): { stdout: Promise<string>; exited: Promise<number | null> } {
     let stdout = ''
@@ -71,21 +78,53 @@ const out: { [key: string]: unknown } = { runtime: `Bun ${Bun.version}` }
 // B. A plan far bigger than any pipe buffer (3 MB), read by a wrapper that starts reading at once.
 {
     const token = 't'.repeat(3_000_000)
+    const warns: string[] = []
     const child = startWrapper(readerScript(0), {})
-    const { stdout } = collect(child)
-    handLaunchPlanToWrapper(child, { relay: { token } }, { warn: () => undefined })
+    const { stdout, exited } = collect(child)
+    handLaunchPlanToWrapper(child, { relay: { token } }, { warn: (line: string) => { warns.push(line) } })
     out.B = JSON.parse((await stdout).trim())
     out.BExpected = Buffer.byteLength(JSON.stringify({ relay: { token } }))
+    await exited
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    // It read the whole plan and said so: nothing is said when it goes.
+    out.Bwarns = warns
 }
 
 // D. A wrapper that boots for a while before it reads (as a real wrapper loads its module graph): all of the plan is there.
 {
     const token = 'u'.repeat(1_500_000)
+    const warns: string[] = []
     const child = startWrapper(readerScript(1200), {})
-    const { stdout } = collect(child)
-    handLaunchPlanToWrapper(child, { relay: { token } }, { warn: () => undefined })
+    const { stdout, exited } = collect(child)
+    handLaunchPlanToWrapper(child, { relay: { token } }, { warn: (line: string) => { warns.push(line) } })
     out.D = JSON.parse((await stdout).trim())
     out.DExpected = Buffer.byteLength(JSON.stringify({ relay: { token } }))
+    await exited
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    out.Dwarns = warns
+}
+
+// M. The wrapper reads the first 100 KB of a 3 MB plan and goes — as one that dies while it boots does. Started as the
+// runner starts wrappers (standard output and error are pipes the runner reads): on Bun 1.3.14 the write is then
+// reported as finished, with no error, so the stream alone says nothing.
+{
+    const token = 't'.repeat(3_000_000)
+    const warns: string[] = []
+    const outFile = join(import.meta.dir, `.launch-handover-mid-read.txt`)
+    rmSync(outFile, { force: true })
+    const hardened = applySpawnHardening(process.execPath, ['-e', partialReaderScript(100_000)], { lowerPriority: true })
+    const child = spawn(hardened.command, hardened.args, {
+        stdio: [launchPlanStdio({}), 'pipe', 'pipe'],
+        detached: true,
+        env: { ...process.env, ...launchPlanMark({}), OUT: outFile },
+    })
+    const { exited } = collect(child)
+    handLaunchPlanToWrapper(child, { relay: { token } }, { warn: (line: string) => { warns.push(line) } })
+    await exited
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    out.M = { wrapperGot: existsSync(outFile) ? Number(readFileSync(outFile, 'utf8')) : null, warns }
+    out.MExpected = Buffer.byteLength(JSON.stringify({ relay: { token } }))
+    rmSync(outFile, { force: true })
 }
 
 // C. The spawn itself fails (no such program): with a pipe on standard input, as run.ts has it before it knows.

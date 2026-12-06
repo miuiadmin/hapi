@@ -40,6 +40,24 @@ export const HAPI_MODEL_LAUNCH_ENV = 'HAPI_MODEL_LAUNCH'
  */
 export const HAPI_MODEL_LAUNCH_VIA_STDIN_ENV = 'HAPI_MODEL_LAUNCH_VIA_STDIN'
 
+/**
+ * What the wrapper writes on its standard error once it has read its plan
+ * from standard input, followed by how many bytes came (or "could not be
+ * read"). The runner collects that standard error and goes by it: on Bun
+ * (1.3.14, measured) a write into a pipe whose reader went away half-way is
+ * reported as finished, with no error, so the stream alone cannot tell the
+ * runner whether the plan arrived — only the wrapper can.
+ */
+export const LAUNCH_PLAN_READ_PREFIX = '[model-launch] launch plan read from standard input'
+
+function tellTheRunnerThePlanIsRead(status: string): void {
+    try {
+        process.stderr.write(`${LAUNCH_PLAN_READ_PREFIX}: ${status}\n`)
+    } catch {
+        // Nobody is listening (started by hand, or the error pipe is gone): nothing depends on it here.
+    }
+}
+
 /** The most that is read from a wrapper's standard input as a plan. */
 export const SESSION_LAUNCH_MAX_BYTES = 64 * 1024 * 1024
 
@@ -51,6 +69,12 @@ export const HAPI_HUB_ENTRY_ENV = 'HAPI_HUB_ENTRY'
 export interface SessionLaunchSource {
     /** The runner's pipe: `process.stdin`, unless a test hands in another stream. */
     input?: Readable
+    /**
+     * Told, once standard input has been read, how many bytes of the plan
+     * came (null: it could not be read). By default the runner is told, on
+     * this process's standard error (`LAUNCH_PLAN_READ_PREFIX`).
+     */
+    planRead?: (bytes: number | null) => void
     env?: NodeJS.ProcessEnv
 }
 
@@ -104,6 +128,9 @@ export async function readSessionLaunch(source: SessionLaunchSource = {}): Promi
             // A keyboard is never read, whatever the environment says.
             if (!(input as { isTTY?: boolean }).isTTY) {
                 raw = await readPlanFromInput(input)
+                ;(source.planRead ?? ((bytes: number | null) => tellTheRunnerThePlanIsRead(bytes === null ? 'could not be read' : `${bytes} bytes`)))(
+                    typeof raw === 'string' ? Buffer.byteLength(raw) : null
+                )
                 if (raw === '') {
                     // The runner said the plan would be here and nothing came (it went before the write, or the write broke): said, not passed over in silence.
                     logger.warn('[model-launch] Starting without the hub\'s launch plan: the runner said it would be on standard input, but nothing came')

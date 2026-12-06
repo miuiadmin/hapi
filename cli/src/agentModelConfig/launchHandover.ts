@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import { buildHubEntryRotation } from '@/api/apiMachine'
 import { logger } from '@/ui/logger'
-import { HAPI_MODEL_LAUNCH_VIA_STDIN_ENV } from './sessionLaunch'
+import { HAPI_MODEL_LAUNCH_VIA_STDIN_ENV, LAUNCH_PLAN_READ_PREFIX } from './sessionLaunch'
 
 /**
  * How the runner hands a session's wrapper the hub's launch plan.
@@ -48,7 +48,7 @@ export function launchPlanMark(launch: unknown): Record<string, string> {
  * one — the end callback comes at once and the write is simply not finished.
  */
 export function handLaunchPlanToWrapper(
-    child: Pick<ChildProcess, 'stdin'>,
+    child: Pick<ChildProcess, 'stdin' | 'stderr' | 'once'>,
     launch: unknown,
     log: Pick<typeof logger, 'warn'> = logger
 ): void {
@@ -84,6 +84,29 @@ export function handLaunchPlanToWrapper(
         endThePipeAnyway()
         giveUp(describe(error as NodeJS.ErrnoException))
         return
+    }
+    // Whether the plan reached the wrapper is for the wrapper to say — on its standard error, which the runner
+    // collects — because the stream cannot: Bun (1.3.14, measured) reports a write as finished, with no error,
+    // when the wrapper went half-way through reading it. A wrapper that goes without having said it, or having
+    // read less than the whole plan, is said here.
+    const stderr = child.stderr
+    if (stderr) {
+        let read: number | 'could not be read' | null = null
+        let tail = ''
+        stderr.on('data', (chunk: Buffer | string) => {
+            if (read !== null) return
+            // The line may come in pieces: only its end has to be recognised.
+            tail = (tail + String(chunk)).slice(-1024)
+            const match = PLAN_READ_LINE.exec(tail)
+            if (match) read = match[1] === undefined ? 'could not be read' : Number(match[1])
+        })
+        child.once('close', () => {
+            // Whatever the stream said, a wrapper that is gone will not read the rest: nothing is left to wait for.
+            written()
+            if (read === null) giveUp('the wrapper went before it had read it')
+            else if (read === 'could not be read') giveUp('the wrapper could not read its standard input')
+            else if (read !== Buffer.byteLength(text)) giveUp(`the wrapper read ${read} of ${Buffer.byteLength(text)} bytes`)
+        })
     }
     try {
         stdin.end(text, (error?: Error | null) => {
@@ -122,6 +145,9 @@ export async function waitForLaunchHandovers(maxWaitMs: number = DEFAULT_HANDOVE
     })
     return Promise.race([Promise.all([...unflushedHandovers]).then(() => 'flushed' as const), timeout])
 }
+
+/** The wrapper's word that it has read its plan (`LAUNCH_PLAN_READ_PREFIX`), with how many bytes came — or that it could not read. */
+const PLAN_READ_LINE = new RegExp(`${LAUNCH_PLAN_READ_PREFIX.replace(/[[\]/]/g, '\\$&')}: (?:(\\d+) bytes|could not be read)`)
 
 /** An error's code, or its name: never its message, which may quote what was being written. */
 function describe(error: NodeJS.ErrnoException): string {
