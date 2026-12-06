@@ -6,7 +6,7 @@ import { ApiError, type ApiClient } from '@/api/client'
 import { invalidateModelCatalogPickerQueries } from '@/hooks/queries/useModelCatalog'
 import { I18nProvider } from '@/lib/i18n-context'
 import { queryKeys } from '@/lib/query-keys'
-import { BranchConversationDialog } from './BranchConversationDialog'
+import { BranchConversationDialog, branchRequestModel } from './BranchConversationDialog'
 
 function mount(
     onSubmit = vi.fn().mockResolvedValue(undefined),
@@ -119,6 +119,42 @@ describe('BranchConversationDialog', () => {
         // "Harness default" is the dialog's own first row; the hub's `default` row would say it twice.
         expect(screen.queryAllByRole('option', { name: 'default' })).toHaveLength(0)
         expect(screen.getByRole('option', { name: 'Harness default' })).toBeInTheDocument()
+    })
+
+    it('offers exactly one way to say "default", and it is the dialog\'s own row in the page\'s language', async () => {
+        mount(vi.fn().mockResolvedValue(undefined), { messageLocalId: 'turn-two' }, CATALOG_LIST)
+        await screen.findByRole('group', { name: 'Home gateway' })
+
+        // The new-session form\'s list, which the rows are built with, starts with a "Default" row of its own (`auto`,
+        // in hard-coded English): next to the dialog\'s first row that is a second way to say the same thing, and the
+        // hub knows no model called `auto`.
+        const select = modelSelect()
+        const waysToSayDefault = Array.from(select.options).filter((option) => ['', 'auto', 'default'].includes(option.value))
+        expect(waysToSayDefault).toHaveLength(1)
+        expect(waysToSayDefault[0]).toHaveTextContent('Harness default')
+        expect(screen.queryByRole('option', { name: 'Default' })).toBeNull()
+    })
+
+    it('creates the branch on the default when its own default row stays selected', async () => {
+        const onSubmit = vi.fn().mockResolvedValue(undefined)
+        mount(onSubmit, { messageLocalId: 'turn-two' }, CATALOG_LIST)
+        await screen.findByRole('group', { name: 'Home gateway' })
+
+        expect(modelSelect()).toHaveValue('')
+        fireEvent.change(instruction(), { target: { value: 'Continue' } })
+        fireEvent.click(screen.getByRole('button', { name: 'Create branch' }))
+
+        await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+        expect(onSubmit.mock.calls[0][0].model).toBeUndefined()
+    })
+
+    it('carries no model for any way of saying "default", and the row\'s value for any other', () => {
+        // The dialog\'s own row (empty), the launch form\'s words for it (`auto`), the hub\'s own row (`default`).
+        expect(branchRequestModel('')).toBeUndefined()
+        expect(branchRequestModel('auto')).toBeUndefined()
+        expect(branchRequestModel('default')).toBeUndefined()
+        expect(branchRequestModel('  ')).toBeUndefined()
+        expect(branchRequestModel('src_home001:glm-5.4')).toBe('src_home001:glm-5.4')
     })
 
     it('submits the value of the gateway row it picked', async () => {

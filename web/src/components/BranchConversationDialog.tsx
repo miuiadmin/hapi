@@ -12,6 +12,17 @@ import { formatModelUnavailableReason, modelSwitchRefusalMessage } from '@/lib/m
 import { randomId } from '@/lib/randomId'
 import { useTranslation } from '@/lib/use-translation'
 
+/**
+ * The `model` a branch request carries for the row that is chosen. Nothing for
+ * "the default", whichever way it is said: the dialog's own first row (empty),
+ * the new-session form's word for it (`auto`), the hub's own row (`default`).
+ * The hub knows no model called `auto` and refuses a branch that asks for one.
+ */
+export function branchRequestModel(chosen: string): string | undefined {
+    const value = chosen.trim()
+    return value === '' || value === 'auto' || value === 'default' ? undefined : value
+}
+
 export function BranchConversationDialog(props: {
     api: ApiClient
     machineId: string
@@ -35,6 +46,8 @@ export function BranchConversationDialog(props: {
     // The same list the new-session form and the conversation's picker read: the
     // hub's rows, grouped by gateway, with the ones out of reach marked so.
     const claudeModels = useClaudeModels({ api: props.api, machineId: props.machineId, enabled: agent === 'claude' })
+    // The rows are built as the new-session form builds them, minus that form's own "Default" row (`auto`): the
+    // dialog has its own first row for the default, in the page's language.
     const claudeOptions = useMemo(() => getClaudeLaunchModelOptions(
         claudeModels.availableModels,
         '',
@@ -44,7 +57,7 @@ export function BranchConversationDialog(props: {
             catalogRevision: claudeModels.catalogRevision,
             formatUnavailableReason: (reason) => formatModelUnavailableReason(t, reason),
         }
-    ), [claudeModels.availableModels, claudeModels.catalogRevision, t])
+    ).filter((option) => branchRequestModel(option.value) !== undefined), [claudeModels.availableModels, claudeModels.catalogRevision, t])
     const codexModels = useQuery({
         queryKey: ['branch-models', props.machineId, 'codex'],
         queryFn: async () => {
@@ -62,6 +75,7 @@ export function BranchConversationDialog(props: {
     // A row that went out of reach (or was removed) after it was picked is no
     // longer a choice: the branch would be created on the harness default.
     const chosenModel = model && options.some((option) => option.value === model && !option.disabled) ? model : ''
+    const requestedModel = branchRequestModel(chosenModel)
     // Bucket by group without Object.groupBy (Safari < 17.4), as the new-session form does.
     const groupedOptions = options.reduce<Record<string, ModelSelectorOption[]>>((groups, option) => {
         const group = option.group ?? ''
@@ -74,7 +88,7 @@ export function BranchConversationDialog(props: {
         </option>
     )
     const submit = async () => {
-        const request = { agent, model: chosenModel || undefined, boundary, workspace,
+        const request = { agent, model: requestedModel, boundary, workspace,
             messageLocalId: props.messageLocalId, messageId: props.messageId, instruction: instruction.trim() }
         const fingerprint = JSON.stringify(request)
         const requestId = attempt?.fingerprint === fingerprint ? attempt.requestId : randomId()
