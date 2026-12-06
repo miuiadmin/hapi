@@ -638,6 +638,27 @@ export class ApiClient {
         pool.reportFailure(origin ?? undefined, error)
     }
 
+    /**
+     * Notes with the endpoint pool what a failed request's answer says of the
+     * origin it came through, and says whether the answer was the hub's own. A
+     * 5xx the hub answers with its error body (`{ error, code? }`, as when it
+     * cannot say what state the model list is in) is the hub up and answering:
+     * the origin carried the answer, and it is a success of the transport, not
+     * a failure. The settings page asks for that state every 5 s, and three of
+     * those answers in a row must not move the page to another entry, and back,
+     * re-opening both event streams with each move. A 5xx with any other body
+     * (a proxy's page, or nothing) is the origin failing, as before. The answer
+     * is the error the caller gets either way.
+     */
+    private noteFailedAnswer(origin: string | null, status: number, body: string): boolean {
+        if (isTransportFailureStatus(status) && parseErrorDisplay(body) !== undefined) {
+            this.resolvePool()?.reportSuccess(origin ?? undefined)
+            return true
+        }
+        this.noteTransportResponse(origin, status)
+        return false
+    }
+
     private buildUrl(path: string, transportOrigin?: string | null): string {
         const origin = transportOrigin !== undefined ? transportOrigin : this.getActiveTransportOrigin()
         if (!origin) {
@@ -682,15 +703,16 @@ export class ApiClient {
         const requestOrigin = this.getActiveTransportOrigin()
         // The wait covers the answer's body too: headers that arrive and a body that does not is no answer.
         const wait = beginWait(signal, waitMs, !changesSomething)
+        // Set when the hub answered with a failure of its own: its transport is noted once, with the answer.
+        let hubAnswered = false
         try {
             const res = await fetchThroughAuthProxy(this.buildUrl(path, requestOrigin), {
                 ...rest,
                 headers,
                 ...(wait.signal ? { signal: wait.signal } : {})
             })
-            this.noteTransportResponse(requestOrigin, res.status)
-
             if (res.status === 401) {
+                this.noteTransportResponse(requestOrigin, res.status)
                 wait.stopWaiting()
                 if (attempt === 0 && this.onUnauthorized) {
                     const refreshed = await this.onUnauthorized(rest.keepalive ? { keepalive: true } : undefined)
@@ -704,6 +726,7 @@ export class ApiClient {
 
             if (!res.ok) {
                 const body = await res.text().catch(() => '')
+                hubAnswered = this.noteFailedAnswer(requestOrigin, res.status, body)
                 const code = parseErrorCode(body)
                 throw new ApiError(
                     `HTTP ${res.status} ${res.statusText}: ${body}`,
@@ -713,11 +736,13 @@ export class ApiClient {
                 )
             }
 
+            this.noteTransportResponse(requestOrigin, res.status)
             return await res.json() as T
         } catch (error) {
             // A browser rejects an aborted fetch with its own AbortError; the wait running out is told apart here.
             const thrown = wait.gaveUp() ? new ApiTimeoutError(method, waitMs as number) : error
-            this.noteTransportError(requestOrigin, thrown)
+            // The hub's own failure answer was noted with its status; it is not the origin failing a second time.
+            if (!hubAnswered) this.noteTransportError(requestOrigin, thrown)
             throw thrown
         } finally {
             wait.stopWaiting()

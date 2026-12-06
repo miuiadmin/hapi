@@ -1303,3 +1303,93 @@ describe('ApiClient multi-origin transport failover (OPT-26)', () => {
         }
     })
 })
+
+describe('ApiClient multi-origin transport failover with the hub\'s own 5xx', () => {
+    // The settings page asks for the model catalog's status every 5 s. When the hub cannot read its settings to say
+    // what state the list is in it answers 503 with its own sentence and `catalog-status-unavailable`: the hub is up,
+    // and answered through this origin. Three of those in a row must not read as the origin failing — the pool would
+    // move the page to another entry, and back, and re-open both event streams with each move.
+    const hubSentence = 'The status of the model catalog could not be read: disk I/O error'
+    const ownAnswer = () => new Response(
+        JSON.stringify({ error: hubSentence, code: 'catalog-status-unavailable' }),
+        { status: 503, statusText: 'Service Unavailable' }
+    )
+    const backupHealth = () => new Response(JSON.stringify({ ok: true }), { status: 200 })
+
+    async function poolOver(fetchSpy: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) {
+        const { EndpointPool } = await import('@/lib/endpointPool')
+        return new EndpointPool({
+            logicalHubOrigin: 'https://primary.hub.test',
+            fallbackOrigins: ['https://backup.hub.test'],
+            failoverThreshold: 3,
+            fetchImpl: fetchSpy as unknown as typeof fetch
+        })
+    }
+
+    it('does not count a 503 the hub answers with its own error body toward failover: the origin carried the answer', async () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => (
+            String(input) === 'https://backup.hub.test/health' ? backupHealth() : ownAnswer()
+        ))
+        const pool = await poolOver(fetchSpy)
+        try {
+            const api = new ApiClient('test-token', { baseUrl: 'https://primary.hub.test', endpointPool: pool })
+            for (let i = 0; i < 6; i++) {
+                await expect(api.getModelCatalog()).rejects.toThrow(/could not be read/)
+            }
+            for (let i = 0; i < 6; i++) await Promise.resolve()
+            expect(pool.getActiveOrigin()).toBe('https://primary.hub.test')
+            expect(pool.getConsecutiveFailures()).toBe(0)
+            expect(fetchSpy.mock.calls.some(([input]) => String(input).startsWith('https://backup.hub.test'))).toBe(false)
+        } finally {
+            pool.dispose()
+            fetchSpy.mockRestore()
+        }
+    })
+
+    it('counts a 503 that no hub answered, an empty body or a proxy\'s page, toward failover, as before', async () => {
+        const bodies = ['', '<html><head><title>503 Service Temporarily Unavailable</title></head><body><center><h1>503 Service Temporarily Unavailable</h1></center></body></html>']
+        for (const body of bodies) {
+            const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => (
+                String(input) === 'https://backup.hub.test/health'
+                    ? backupHealth()
+                    : new Response(body, { status: 503, statusText: 'Service Temporarily Unavailable' })
+            ))
+            const pool = await poolOver(fetchSpy)
+            try {
+                const api = new ApiClient('test-token', { baseUrl: 'https://primary.hub.test', endpointPool: pool })
+                for (let i = 0; i < 3; i++) {
+                    await expect(api.getModelCatalog()).rejects.toThrow(/503/)
+                }
+                for (let i = 0; i < 6; i++) await Promise.resolve()
+                expect(pool.getActiveOrigin(), `body ${JSON.stringify(body.slice(0, 20))}`).toBe('https://backup.hub.test')
+            } finally {
+                pool.dispose()
+                fetchSpy.mockRestore()
+            }
+        }
+    })
+
+    it('forgets the origin\'s earlier failures once the hub answers through it, whatever it says', async () => {
+        let attempts = 0
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+            if (String(input) === 'https://backup.hub.test/health') return backupHealth()
+            attempts += 1
+            // Two the origin did not carry, then the hub's own 503: it answered from then on.
+            if (attempts <= 2) throw new TypeError('Failed to fetch')
+            return ownAnswer()
+        })
+        const pool = await poolOver(fetchSpy)
+        try {
+            const api = new ApiClient('test-token', { baseUrl: 'https://primary.hub.test', endpointPool: pool })
+            for (let i = 0; i < 5; i++) {
+                await expect(api.getModelCatalog()).rejects.toThrow()
+            }
+            for (let i = 0; i < 6; i++) await Promise.resolve()
+            expect(pool.getConsecutiveFailures()).toBe(0)
+            expect(pool.getActiveOrigin()).toBe('https://primary.hub.test')
+        } finally {
+            pool.dispose()
+            fetchSpy.mockRestore()
+        }
+    })
+})
