@@ -1673,5 +1673,16 @@
     <string name="model_catalog_reason_machine_old_runner">那台机器的 hapi 要升级</string>
     <string name="model_catalog_reason_started_before_catalog">这个会话是升级前开的，重开一次之后才能切到其他网关的模型</string>
     <string name="model_catalog_reason_started_locally">这个会话是在终端里续开的，重开一次之后才能切到其他网关的模型</string>
+    <string name="model_catalog_reason_model_missing">网关最近没有列出这个模型</string>
+    <string name="model_catalog_reason_catalog_unavailable">模型清单这会儿答不了。稍后再试，或者先选这台机器自己的模型。</string>
+    <string name="model_catalog_fallback_title">跑在别的模型上，不是原定的那个</string>
+    <string name="model_catalog_fallback_body">这次是在 %1$s 上跑的，原定是 %2$s（%3$s）。</string>
+    <string name="model_catalog_fallback_model_on_gateway">%2$s 的 %1$s</string>
+    <string name="model_catalog_fallback_machine_default">这台机器自己的默认模型</string>
+    <string name="model_catalog_plan_stale_title">模型清单变了，重开后生效</string>
+    <string name="model_catalog_plan_stale_body">这个会话还按清单变之前的样子在跑，因为改动没能交给它的进程（%1$s）。重开一次，就按现在的清单跑。</string>
+    <string name="model_catalog_plan_stale_reason_gateway_changed">它的网关换了地址或没了，或者清单被停用了</string>
+    <string name="model_catalog_plan_stale_reason_push_failed">它的进程没收下新的配置</string>
+    <string name="model_catalog_notice_dismiss">忽略</string>
     <string name="new_session_model_not_listed">已不在列表中</string>
 </resources>

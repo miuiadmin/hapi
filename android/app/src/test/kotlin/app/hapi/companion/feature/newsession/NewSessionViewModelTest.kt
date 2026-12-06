@@ -2618,6 +2618,8 @@ class NewSessionViewModelTest {
             "machine-old-runner" to "model_catalog_reason_machine_old_runner",
             "session-started-before-catalog" to "model_catalog_reason_started_before_catalog",
             "session-started-locally" to "model_catalog_reason_started_locally",
+            "model-missing" to "model_catalog_reason_model_missing",
+            "catalog-unavailable" to "model_catalog_reason_catalog_unavailable",
             "not-mounted" to "model_catalog_reason_unavailable",
         )) {
             assertEquals(sentence(key), english.modelUnavailableReason(code), code)
@@ -3793,5 +3795,162 @@ class NewSessionViewModelTest {
     @Test
     fun `claude's unset effort reads Default`() {
         assertEquals(listOf("Default", "Low", "Medium", "High", "XHigh", "Max"), NewSessionCatalogs.CLAUDE_EFFORTS.map { it.label })
+    }
+
+    // ------------------------------------------- a remembered catalog model --
+
+    /**
+     * A Claude model the form remembers (a launch default saved after a
+     * create — here a value of the catalog) is kept by
+     * `resolvePreferredLaunchSettings`, so every list the form can show must
+     * have it as a row: the select reads the first row's label for a
+     * selection no row has, i.e. "Default", while the spawn goes out with the
+     * remembered model. The web's fallback (`getClaudeModelOptions` →
+     * `withCurrentModelOption`) lists the current model as its own row.
+     * Found by the independent review (AND-3).
+     */
+    private fun rememberedCatalogModel(): Pair<String, FakePrefs> {
+        val gone = "src_cccccccc:made-up-gone"
+        return gone to FakePrefs(
+            stored = NewSessionPrefsData(
+                launchSettings = mapOf("m1" to mapOf("claude" to PreferredLaunchSettings(model = gone))),
+            ),
+        )
+    }
+
+    /** The built-in five all stand, in their order, around whatever else the list has. */
+    private fun assertTheBuiltInFiveStand(options: List<OptionItem>) {
+        val builtIn = NewSessionCatalogs.CLAUDE_MODELS.map { it.value }
+        assertEquals(NewSessionCatalogs.CLAUDE_MODELS, options.filter { it.value in builtIn })
+    }
+
+    private suspend fun TestScope.assertRememberedModelIsARow(vm: NewSessionViewModel, gone: String) {
+        assertEquals(gone, vm.uiState.value.form.model)
+        val options = vm.uiState.value.modelOptions.orEmpty()
+        assertTrue(
+            options.any { it.value == gone },
+            "the field reads Default while the form would create on $gone; rows: ${options.map { it.value }}",
+        )
+        assertEquals(gone, NewSessionLogic.buildSpawnRequest(vm.uiState.value.form, codexFastTierVisible = false).model)
+    }
+
+    /**
+     * The refused-create path reads the list again; when that second read
+     * fails (the hub was restarted, the machine's runner did not answer),
+     * the form is left on the built-in list while the pick stays the catalog
+     * value: the same sight as the two tests below, reached through the code
+     * the first round added (AND-3, supplementary path).
+     */
+    @Test
+    fun `a refused create whose second read fails leaves the picked model a visible row`() = runTest {
+        val big = ClaudeModelSummary(
+            value = "src_bbbbbbbb:made-up-big", displayName = "Made-up Big",
+            sourceId = "src_bbbbbbbb", sourceName = "gw-away",
+        )
+        val gateway = FakeGateway().apply {
+            claudeResults = mutableListOf(
+                ClaudeModelsResponse(success = true, catalogRevision = 3, availableModels = listOf(ClaudeModelSummary(value = "default"), big)),
+                // The read after the refusal: the hub answers that it could not list.
+                ClaudeModelsResponse(success = false, error = "Not connected"),
+            )
+            spawnThrows = ApiError(
+                status = 409, code = "model_unavailable",
+                body = """{"error":"This model cannot be used on this machine (machine-offline)","code":"model_unavailable","reasonCode":"machine-offline"}""",
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+        vm.setModel(big.value)
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+
+        vm.create()
+        advanceUntilIdle()
+
+        assertEquals("That machine is offline", vm.uiState.value.spawnError)
+        assertEquals(2, gateway.claudeCalls.size)
+        assertRememberedModelIsARow(vm, big.value)
+    }
+
+    /**
+     * The dsh side of the refused create (the first round's own test covers
+     * claude only): the page's sentence, a second read of the list, the row
+     * greyed out with the hub's code, the pick kept, nothing opened.
+     */
+    @Test
+    fun `a dsh create the hub refused says why, reads the list again, greys the row out and keeps the pick`() = runTest {
+        val picked = """["hapi-bbbbbbbb","made-up-small"]"""
+        val away = DshModelSummary(
+            modelId = picked, name = "Made-up Small", sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true,
+        )
+        val gateway = FakeGateway().apply {
+            dshResults = mutableListOf(
+                DshModelsResponse(
+                    success = true, catalogRevision = 5,
+                    availableModels = listOf(DshModelSummary(modelId = """["hapi-aaaaaaaa","made-up-big"]""", name = "Made-up Big", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true), away),
+                ),
+                DshModelsResponse(
+                    success = true, catalogRevision = 6,
+                    availableModels = listOf(
+                        DshModelSummary(modelId = """["hapi-aaaaaaaa","made-up-big"]""", name = "Made-up Big", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+                        away.copy(available = false, unavailableReason = "machine-offline"),
+                    ),
+                ),
+            )
+            spawnThrows = ApiError(
+                status = 409, code = "model_unavailable",
+                body = """{"error":"This model cannot be used on this machine (machine-offline)","code":"model_unavailable","reasonCode":"machine-offline"}""",
+            )
+        }
+        val spawnedIds = mutableListOf<String>()
+        val vmScope = newVmScope()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs(), scope = vmScope)
+        vmScope.launch { vm.spawned.collect(spawnedIds::add) }
+        advanceUntilIdle()
+        vm.setAgent("dsh")
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+        vm.setModel(picked)
+        advanceUntilIdle()
+        assertEquals(1, gateway.dshCalls.size)
+
+        vm.create()
+        advanceUntilIdle()
+
+        assertEquals(1, gateway.spawnCalls.size)
+        assertEquals(picked, gateway.spawnCalls.single().second.model)
+        assertTrue(spawnedIds.isEmpty(), "a refused create opened a session")
+        assertEquals("That machine is offline", vm.uiState.value.spawnError)
+        assertEquals(2, gateway.dshCalls.size, "the list was not read again")
+        assertEquals(picked, vm.uiState.value.form.model, "the pick was moved")
+        val row = vm.uiState.value.modelOptions.orEmpty().firstOrNull { it.value == picked }
+        assertNotNull(row, "the picked model is not a row any more: ${vm.uiState.value.modelOptions?.map { it.value }}")
+        assertFalse(row.enabled)
+        assertEquals("machine-offline", row.unavailableReason)
+    }
+
+    @Test
+    fun `a remembered Claude model stays a visible row when the catalog cannot be read`() = runTest {
+        val (gone, prefs) = rememberedCatalogModel()
+        val gateway = FakeGateway().apply { claudeThrows = ApiError(500, body = "boom") }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        // Nothing is said and the built-in list stands (as the fix intends) — but the selection must be seen.
+        assertTheBuiltInFiveStand(vm.uiState.value.modelOptions.orEmpty())
+        assertRememberedModelIsARow(vm, gone)
+    }
+
+    @Test
+    fun `a remembered Claude model stays a visible row on a hub without the catalog`() = runTest {
+        val (gone, prefs) = rememberedCatalogModel()
+        val gateway = FakeGateway().apply {
+            claudeResults = mutableListOf(
+                ClaudeModelsResponse(success = true, availableModels = listOf(ClaudeModelSummary(value = "sonnet", displayName = "Sonnet"))),
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        assertEquals(1, gateway.claudeCalls.size)
+        assertRememberedModelIsARow(vm, gone)
     }
 }

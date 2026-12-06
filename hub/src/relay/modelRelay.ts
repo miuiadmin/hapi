@@ -379,7 +379,11 @@ export class ModelRelayService {
         // A machine that holds a key and has no relay socket is watched from here: the hub's start, or a
         // change of the catalog, is when "online without its relay socket" begins for it — not only a
         // close seen by this hub. (After the hub's own restart no close was seen, and that is the usual case.)
-        for (const machineId of new Set([...this.holders.values()].flat())) {
+        const holders = new Set([...this.holders.values()].flat())
+        // A machine the catalog no longer has holding a key is no longer watched: with the catalog off nothing is
+        // relayed, and there is no call of a gateway of that machine that would be refused for want of its socket.
+        for (const machineId of [...this.relayDownSince.keys()]) if (!holders.has(machineId)) this.relayDownSince.delete(machineId)
+        for (const machineId of holders) {
             if (!this.sockets.has(machineId) && !this.relayDownSince.has(machineId)) this.relayDownSince.set(machineId, this.now())
         }
     }

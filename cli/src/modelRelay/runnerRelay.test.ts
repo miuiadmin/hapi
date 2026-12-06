@@ -178,6 +178,37 @@ describe('startRunnerRelay', () => {
         return { relay, socket: sockets[sockets.length - 1]! }
     }
 
+    /**
+     * A hub behind its reverse proxy: while it is down every upgrade is answered 502 (Bun's client reports 1002);
+     * once it is up it takes the socket and — as `ModelRelayService.onOpen` does — closes a runner's older
+     * socket with 4001 when a newer one of the same runner opens. `/health` can be held, to be answered by the test.
+     */
+    function proxyHub(): { state: { up: boolean; made: FakeSocket[]; current: FakeSocket | null; asks: number; hold: boolean; answer: (() => void) | null }; socketFactory: NonNullable<RunnerRelayDeps['socketFactory']>; healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> } {
+        const state = { up: false, made: [] as FakeSocket[], current: null as FakeSocket | null, asks: 0, hold: false, answer: null as (() => void) | null }
+        const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+            const socket = new FakeSocket(url, headers)
+            state.made.push(socket)
+            void Promise.resolve().then(() => {
+                if (!state.up) {
+                    socket.closeFromServer(1002, 'Expected 101 status code')
+                    return
+                }
+                const previous = state.current
+                state.current = socket
+                socket.open()
+                if (previous && previous !== socket && previous.readyState === 1) previous.closeFromServer(4001, 'replaced by a newer connection of the same runner')
+            })
+            return socket as unknown as WebSocket
+        }
+        const healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> = () => {
+            state.asks += 1
+            const reply = (): Response => (state.up ? Response.json({ status: 'ok', capabilities: { modelRelay: true } }) : new Response(null, { status: 502 }))
+            if (!state.hold) return Promise.resolve(reply())
+            return new Promise<Response>((resolve) => { state.answer = () => resolve(reply()) })
+        }
+        return { state, socketFactory, healthFetch }
+    }
+
     /** Every audit line so far, as the JSON the runner wrote after its marker. */
     function audits(): Array<Record<string, unknown>> {
         return log.info.mock.calls.map((call) => {
@@ -432,6 +463,7 @@ describe('startRunnerRelay', () => {
                 expect(said).toMatch(/Most likely it is still restarting/)
                 expect(said).not.toMatch(/before calls between runners/)
                 expect(said).not.toContain(HUB_TOKEN)
+                const said2 = (): string => log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')
                 await vi.advanceTimersByTimeAsync(2_000)
                 expect(sockets).toHaveLength(7)
                 refused(sockets[6]!)
@@ -439,7 +471,9 @@ describe('startRunnerRelay', () => {
                 expect(sockets).toHaveLength(7)
                 await vi.advanceTimersByTimeAsync(2_000)
                 expect(sockets).toHaveLength(8)
-                expect(log.warn).toHaveBeenCalledTimes(1)
+                expect(log.warn).toHaveBeenCalledTimes(2)
+                // The second slow refusal — refused for a minute and a half now — is said in full: it may be a hub of a build from before calls between runners.
+                expect(said2()).toMatch(/or it is a hub from before calls between runners/)
                 // A hub that takes it at last ends the streak: the ladder starts over.
                 sockets[7]!.open()
                 sockets[7]!.closeFromServer(1006, '')
@@ -555,6 +589,139 @@ describe('startRunnerRelay', () => {
             // And it opens as it was going to.
             sockets[0]!.open()
             expect(relay.connected()).toBe(true)
+        })
+
+        it('a hub that is up (/health names the relay socket) and yet answers the upgrade with something else for good: the line about a restart is written once — not again every time /health ends the streak and it begins anew', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                // Up from the start as far as /health is concerned; the upgrade is refused every time (a 401 or 403, which Bun reports as 1002).
+                let asks = 0
+                const made: FakeSocket[] = []
+                const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                    const socket = new FakeSocket(url, headers)
+                    made.push(socket)
+                    void Promise.resolve().then(() => socket.closeFromServer(1002, 'Expected 101 status code'))
+                    return socket as unknown as WebSocket
+                }
+                const healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> = () => { asks += 1; return Promise.resolve(Response.json({ status: 'ok', capabilities: { modelRelay: true } })) }
+                relays.push(startRunnerRelay({ machineId: 'machine-1', keys, hubEntry: () => hubEntry, socketFactory, healthFetch }))
+                await vi.advanceTimersByTimeAsync(10 * 60_000)
+                const said = log.warn.mock.calls.map((call) => call.map(String).join(' '))
+                // What the owner is entitled to: a refusal that has gone on for minutes is not called a restart every seventy seconds for ever — once.
+                expect(said.filter((line) => /still restarting/.test(line))).toHaveLength(1)
+                expect(said.every((line) => !line.includes(HUB_TOKEN))).toBe(true)
+                // The retries themselves go on: /health ends the streak each time, so the seconds-long ladder follows each slow try, and the slow rhythm comes back.
+                expect(made.length).toBeGreaterThan(9)
+                expect(asks).toBeGreaterThan(2)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('/health saying the hub has the relay socket ends the streak: the try after a slow one is half a second later, not a minute', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                // Nothing usable from /health while the refusals begin (as with a hub behind a proxy that is down)…
+                let usable = false
+                const made: FakeSocket[] = []
+                const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                    const socket = new FakeSocket(url, headers)
+                    made.push(socket)
+                    void Promise.resolve().then(() => socket.closeFromServer(1002, 'Expected 101 status code'))
+                    return socket as unknown as WebSocket
+                }
+                const healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> = () => Promise.resolve(usable ? Response.json({ status: 'ok', capabilities: { modelRelay: true } }) : new Response(null, { status: 502 }))
+                relays.push(startRunnerRelay({ machineId: 'machine-1', keys, hubEntry: () => hubEntry, socketFactory, healthFetch }))
+                await vi.advanceTimersByTimeAsync(13_000)
+                expect(made).toHaveLength(6)
+                // …and the truth from the slow retry on: the hub has the relay socket, whatever it answers the upgrade.
+                usable = true
+                await vi.advanceTimersByTimeAsync(59_600)
+                expect(made).toHaveLength(7)
+                // Without that word the next try would be two minutes out; with it the streak is over and the ladder starts again.
+                await vi.advanceTimersByTimeAsync(600)
+                expect(made).toHaveLength(8)
+                expect(made[7]!.url).toBe('wss://hub.example.com/api/runner-relay?machineId=machine-1')
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('the hub away for thirteen seconds behind the proxy, the runner\'s own socket coming back at the very moment the slow retry looks at /health: one relay socket — and no new one every half second after it', async () => {
+            vi.useFakeTimers()
+            try {
+                const hub = proxyHub()
+                const relay = startRunnerRelay({ machineId: 'machine-1', keys: keyStore([]), hubEntry: () => hubEntry, socketFactory: hub.socketFactory, healthFetch: hub.healthFetch })
+                relays.push(relay)
+                relay.hubSocket('disconnected', hubEntry)
+                // 0, 0.5, 1.5, 3.5, 7.5, 12.5 s: refused each time; the sixth makes the retries minutes apart.
+                for (const step of [600, 1_100, 2_100, 4_100, 5_100]) await vi.advanceTimersByTimeAsync(step)
+                expect(hub.state.made).toHaveLength(6)
+                // The hub is back after thirteen seconds; the slow retry at 72.5 s looks at /health first — and that look is held for the moment.
+                hub.state.up = true
+                hub.state.hold = true
+                await vi.advanceTimersByTimeAsync(59_500)
+                expect(hub.state.asks).toBe(2)
+                expect(hub.state.made).toHaveLength(6)
+                expect(hub.state.answer).toBeTypeOf('function')
+                // The runner's own socket reaches the hub now and says so: not a second relay socket beside the one the look is about to open.
+                relay.hubSocket('connected', hubEntry)
+                await vi.advanceTimersByTimeAsync(100)
+                expect(hub.state.made).toHaveLength(6)
+                // The look answers: one relay socket, and it stays — the hub has nothing to replace.
+                hub.state.answer!()
+                await vi.advanceTimersByTimeAsync(100)
+                expect(hub.state.made).toHaveLength(7)
+                expect(relay.connected()).toBe(true)
+                await vi.advanceTimersByTimeAsync(5_000)
+                expect(hub.state.made).toHaveLength(7)
+                expect(relay.connected()).toBe(true)
+                expect(audits().filter((audit) => audit.event === 'disconnected').slice(6)).toEqual([])
+                expect(audits().filter((audit) => audit.event === 'reopened')).toEqual([])
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('a call made on that relay socket is answered and is not cut by the runner: the socket is not reopened under it', async () => {
+            vi.useFakeTimers()
+            try {
+                const gw = await startGateway((_req, res) => {
+                    res.writeHead(200, { 'content-type': 'text/event-stream' })
+                    res.write('event: message_start\n')
+                    // Streams until the test ends it.
+                })
+                const hub = proxyHub()
+                const relay = startRunnerRelay({ machineId: 'machine-1', keys: keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')]), hubEntry: () => hubEntry, socketFactory: hub.socketFactory, healthFetch: hub.healthFetch })
+                relays.push(relay)
+                relay.hubSocket('disconnected', hubEntry)
+                for (const step of [600, 1_100, 2_100, 4_100, 5_100]) await vi.advanceTimersByTimeAsync(step)
+                hub.state.up = true
+                hub.state.hold = true
+                await vi.advanceTimersByTimeAsync(59_500)
+                relay.hubSocket('connected', hubEntry)
+                await vi.advanceTimersByTimeAsync(100)
+                hub.state.answer!()
+                await vi.advanceTimersByTimeAsync(100)
+                expect(hub.state.made).toHaveLength(7)
+                // A session elsewhere calls a gateway of this machine: registered and opened on the hub's current socket for this runner.
+                const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+                const current = hub.state.current!
+                current.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+                current.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+                await vi.waitFor(() => expect(current.textFrames().some((frame) => frame.t === 'head' && frame.id === 1)).toBe(true), { timeout: 3000 })
+                // Half a second into the call: still streaming, on the same socket.
+                await vi.advanceTimersByTimeAsync(600)
+                expect(gw.seen).toHaveLength(1)
+                expect(audits().filter((audit) => audit.event === 'call')).toEqual([])
+                expect(hub.state.made).toHaveLength(7)
+                expect(relay.connected()).toBe(true)
+                await gw.closed
+            } finally {
+                vi.useRealTimers()
+            }
         })
 
         it('looks at the hub\'s /health before it tries: a hub that says it has no relay socket is not tried until a later look; one that answers nothing usable is tried as always', async () => {
@@ -673,6 +840,33 @@ describe('startRunnerRelay', () => {
             await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
             expect(socket.closeCalls).toBe(1)
             expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: "the runner's own socket to the hub is back" })
+        })
+
+        it('counts a call whose body is still coming from the hub as under way too: the socket is not reopened under it, and the call is served', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            socket.receiveText('{"t":"ping"}')
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            // A call whose body is on its way: the hub has said 200 to the session and is sending the body in pieces; the first half is in.
+            const body = '{"model":"made-up-model"}'
+            socket.receiveText(JSON.stringify({ t: 'open', id: 5, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: body.length, authStyle: 'x-api-key' }))
+            socket.receiveBinary(bodyFrame(5, body.slice(0, 10)))
+            // The runner's own socket drops and comes back on the same entry while the second half is still coming.
+            relay.hubSocket('disconnected', hubEntry)
+            relay.hubSocket('connected', hubEntry)
+            await new Promise((resolve) => setTimeout(resolve, 300))
+            expect(sockets).toHaveLength(1)
+            // The second half arrives — on the socket the hub is still sending it over — and the call goes to the gateway, once.
+            socket.receiveBinary(bodyFrame(5, body.slice(10)))
+            expect(await waitForEndOf(socket, 5)).toEqual({ t: 'end', id: 5 })
+            expect(gw.seen).toHaveLength(1)
+            expect(gw.seen[0]?.body).toBe(body)
+            await new Promise((resolve) => setTimeout(resolve, 100))
+            expect(sockets).toHaveLength(1)
         })
 
         it('a relay socket from which nothing has come for a while is not waited for: opened again at once, and the calls under way end with it', async () => {

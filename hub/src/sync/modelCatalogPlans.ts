@@ -869,9 +869,13 @@ export function dshPickerRows(
     const namedSourceId = parsed && sourceIdOfCatalogRoute(parsed.route) ? canonicalGatewayId(catalog, sourceIdOfCatalogRoute(parsed.route) as string) : null
     const currentSourceId = namedSourceId ?? plan.sourceId
     const currentModelId = parsed?.modelId
-    const isCurrent = (sourceId: string | null | undefined, modelId: string): { isCurrent?: true } =>
-        sourceId === currentSourceId && modelId === currentModelId ? { isCurrent: true } : {}
     const machine = catalog.machines[machineId]?.dsh
+    // The session's value names a route and a model. Two of a machine's own routes can lead to one gateway and
+    // both list a model of one name: the row is the one on the route the value names, not the other.
+    const ownRouteIds = new Set((machine?.ownRoutes ?? []).map((route) => route.routeId))
+    const namesAnOwnRoute = parsed !== null && ownRouteIds.has(parsed.route)
+    const isCurrent = (sourceId: string | null | undefined, modelId: string, routeId?: string): { isCurrent?: true } =>
+        sourceId === currentSourceId && modelId === currentModelId && (!namesAnOwnRoute || routeId === parsed.route) ? { isCurrent: true } : {}
     const ownId = ownSourceId(catalog, machineId, 'dsh')
 
     // A machine whose own dsh routes another tool wrote. That row is left alone: each of its routes
@@ -886,12 +890,12 @@ export function dshPickerRows(
                     sourceName: route.displayName,
                     ...(route.sourceId ? { sourceId: route.sourceId } : {}),
                     available: true,
-                    ...isCurrent(route.sourceId, modelId),
+                    ...isCurrent(route.sourceId, modelId, route.routeId),
                 })
             }
             let currentListed = false
             for (const model of route.models) {
-                if (isCurrent(route.sourceId, model.id).isCurrent) currentListed = true
+                if (isCurrent(route.sourceId, model.id, route.routeId).isCurrent) currentListed = true
                 push(model.id, model.name ?? model.id)
             }
             // The model the session is on stays listed even when the route no longer lists it.
@@ -914,7 +918,7 @@ export function dshPickerRows(
                 sourceId: entry.sourceId,
                 sourceName: source?.name ?? entry.sourceId,
                 ...withAccess(accessTo(catalog, machineId, entry.sourceId, 'dsh', online), row ?? undefined),
-                ...isCurrent(entry.sourceId, entry.model.id),
+                ...isCurrent(entry.sourceId, entry.model.id, DSH_OWN_ROUTE),
             })
         }
         return rows

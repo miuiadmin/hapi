@@ -692,6 +692,26 @@ describe('model catalog plans', () => {
         expect(own.launch!.dsh!.own!.models.map((model) => model.id)).toContain('own-2499')
     })
 
+    it('lists for dsh on a machine whose routes another tool wrote: the session\'s row is the one its value names, by route and model — two of its routes can lead to one gateway and list a model of one name', () => {
+        const c = withCompany(catalog())
+        c.machines['m-company']!.dsh!.ownRoutes = [
+            { routeId: 'gateway', displayName: 'Company gateway, gpt models', sourceId: COMPANY, models: [{ id: 'gpt-6.1-sol' }] },
+            { routeId: 'gateway-again', displayName: 'Company gateway, once more', sourceId: COMPANY, models: [{ id: 'gpt-6.1-sol' }] },
+        ]
+        const marked = (model: string) => dshPickerRows(c, 'm-company', allOnline, { model }).filter((row) => row.isCurrent).map((row) => row.modelId)
+        // One row carries the mark: the route the value names, not the other that leads to the same model.
+        expect(marked(dshModelValue('gateway', 'gpt-6.1-sol'))).toEqual([dshModelValue('gateway', 'gpt-6.1-sol')])
+        expect(marked(dshModelValue('gateway-again', 'gpt-6.1-sol'))).toEqual([dshModelValue('gateway-again', 'gpt-6.1-sol')])
+        // The same model name on a gateway under the pointed fixed route: neither stands in for the other.
+        c.sources.push(source('src_10000001', 'Another gateway', 'https://another.example.com', { dsh: {} }))
+        c.models.push(row('m_00000030', 'src_10000001', 'gpt-6.1-sol', ['dsh'], true))
+        c.machines['m-another'] = { name: 'Another', collectedAt: 9, dsh: { status: 'routes', defaultModelId: null, ownRoutes: [{ routeId: 'r', displayName: 'Another gateway', sourceId: 'src_10000001', models: [{ id: 'gpt-6.1-sol' }] }] } }
+        expect(marked(dshModelValue('gateway', 'gpt-6.1-sol'))).toEqual([dshModelValue('gateway', 'gpt-6.1-sol')])
+        expect(marked(dshModelValue('deepseek-official', 'gpt-6.1-sol'))).toEqual([dshModelValue('deepseek-official', 'gpt-6.1-sol')])
+        // No model named: nothing marked, as before.
+        expect(marked('')).toEqual([])
+    })
+
     it("keeps the model a dsh session is on under the gateway it is on — greyed, with the reason, while that gateway's key holder is away — instead of listing it under the machine's own gateway as usable", () => {
         const pick = dshModelValue('hapi-cccccccc', 'deepseek-reasoner')
         const away = dshPickerRows(catalog(), 'm-home', online('m-home'), { model: pick, modelSourceId: DS })

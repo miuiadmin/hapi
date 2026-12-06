@@ -1664,5 +1664,16 @@
     <string name="model_catalog_reason_machine_old_runner">На той машине нужно обновить hapi</string>
     <string name="model_catalog_reason_started_before_catalog">Этот сеанс был начат до того, как появился список моделей. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
     <string name="model_catalog_reason_started_locally">Этот сеанс был возобновлён из терминала. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
-    <string name="new_session_model_not_listed">больше нет в списке</string>
+    <string name="model_catalog_reason_model_missing">В прошлый раз шлюз не указал эту модель</string>
+    <string name="model_catalog_reason_catalog_unavailable">Список моделей сейчас не может ответить. Попробуйте чуть позже или выберите собственную модель этой машины.</string>
+    <string name="model_catalog_fallback_title">Работает на другой модели, не на запланированной</string>
+    <string name="model_catalog_fallback_body">Сейчас работает на %1$s; планировалась %2$s (%3$s).</string>
+    <string name="model_catalog_fallback_model_on_gateway">%1$s на %2$s</string>
+    <string name="model_catalog_fallback_machine_default">стандартная модель этой машины</string>
+    <string name="model_catalog_plan_stale_title">Список моделей изменился; переоткройте, чтобы применить</string>
+    <string name="model_catalog_plan_stale_body">Этот сеанс всё ещё работает по списку до изменения, потому что изменение не удалось передать его процессу (%1$s). Переоткройте его один раз, и он будет работать по текущему списку.</string>
+    <string name="model_catalog_plan_stale_reason_gateway_changed">его шлюз сменил адрес или был удалён, либо список выключили</string>
+    <string name="model_catalog_plan_stale_reason_push_failed">его процесс не принял новые настройки</string>
+    <string name="model_catalog_notice_dismiss">Скрыть</string>
+    <string name="new_session_model_not_listed">больше не в списке</string>
 </resources>

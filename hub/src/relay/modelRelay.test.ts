@@ -1318,6 +1318,29 @@ describe('what the hub says of the relay when nobody asks', () => {
         expect(notes[1]).toMatch(/for 6 minutes without its relay socket connected/)
     })
 
+    it('is not said on and on once the catalog is switched off — nothing is relayed then — nor for a machine the catalog no longer has holding a key', async () => {
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: () => true, notify: (message) => { notes.push(message) } })
+        // Three holders of keys, none with a relay socket, all online: said once each.
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes.filter((message) => /relay socket/.test(message)).map((message) => message.match(/machine (\S+)/)![1]).sort()).toEqual(['m-ds', 'm-home', 'm-work'])
+        // The owner switches the catalog off: what the catalog service does.
+        h.relay.setCatalog(null)
+        h.relay.revokeAll()
+        notes.length = 0
+        h.clock.now += 31 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        // The catalog back, without the company machine holding anything: it is not news any more; the other two still are, once.
+        const whole = catalog()
+        h.relay.setCatalog({ ...whole, machines: { ...whole.machines, 'm-work': { name: 'Work', collectedAt: 1 } }, sources: whole.sources.map((source) => (source.id === WORK ? { ...source, claude: undefined } : source)) } as unknown as ModelCatalog)
+        notes.length = 0
+        h.clock.now += 31 * MINUTE
+        await look()
+        expect(notes.filter((message) => /relay socket/.test(message)).map((message) => message.match(/machine (\S+)/)![1]).sort()).toEqual(['m-ds', 'm-home'])
+    })
+
     it('a machine is named as the hub names it, with its id, in what is sent: nothing else of it', async () => {
         const notes: string[] = []
         const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => machineId === 'm-work' || machineId === 'm-ds', machineName: (machineId) => (machineId === 'm-work' ? 'Work laptop' : null), notify: (message) => { notes.push(message) } })
