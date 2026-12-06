@@ -32,7 +32,7 @@ const FINAL: Array<[string, string]> = [
     [P + 'invalid x-api-key', 'authentication'],
     [P + '403 permission_error: Insufficient Balance', 'authentication'],
     [P + 'lab API error (401): {"type":"authentication_error","message":"invalid x-api-key"}', 'authentication'],
-    ['{"error":{"message":"kiro upstream HTTP 402: {"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"}}', 'limit'],
+    ['{"error":{"message":"made-up-upstream upstream HTTP 402: {"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"}}', 'limit'],
     [P + 'Discovery Engine :streamGenerateContent 返回 HTTP 429: [429] Resource exhausted.', 'limit'],
     [P + 'Number of requests has exceeded your rate limit', 'limit'],
     // rate limits: dsh already retried these its full budget inside the turn
@@ -41,7 +41,7 @@ const FINAL: Array<[string, string]> = [
     [P + '429 {"error":{"message":"Too many requests, please try again later."}}', 'limit'],
     [P + 'HTTP 429 {"message":"Requests are throttled. Please try again later."}', 'limit'],
     // the request itself is rejected
-    ['gateway-copy-3 API error (400): {"message":"***.BadRequestError: OpenAIException - {"error":{"message":"Unsupported value: \'none\' is not supported with the \'gpt-5.2\' model. Supported values are: \'low\', \'medium\', \'high\', \'xhigh\', and \'max\'.","type":"invalid_request_error","param":"reasoning.effort","code":"unsupported_value"}}}', 'rejected request'],
+    ['made-up-route-1 API error (400): {"message":"***.BadRequestError: OpenAIException - {"error":{"message":"Unsupported value: \'none\' is not supported with the \'gpt-5.2\' model. Supported values are: \'low\', \'medium\', \'high\', \'xhigh\', and \'max\'.","type":"invalid_request_error","param":"reasoning.effort","code":"unsupported_value"}}}', 'rejected request'],
     [P + '400 invalid_request_error: messages: text content blocks must be non-empty', 'rejected request'],
     [P + 'lab API error (400): {"type":"invalid_request_error","message":"messages: text content blocks must be non-empty"}', 'rejected request'],
     [P + '404 not_found_error: model: lab-ok', 'rejected request'],
@@ -58,7 +58,7 @@ const FINAL: Array<[string, string]> = [
     [P + 'prompt is too long: 257040 tokens > 200000 maximum', 'context'],
     [P + 'lab API error (400): {"type":"invalid_request_error","message":"prompt is too long: 257040 tokens > 200000 maximum"}', 'context'],
     [P + "This model's maximum context length is 131072 tokens. However, you requested 140000 tokens.", 'context'],
-    [P + 'Cannot switch to gateway-copy-3/gpt-5.2-astr: context compaction failed: {"error":{"message":"kiro upstream HTTP 402: …', 'context'],
+    [P + 'Cannot switch to made-up-route-1/gpt-5.2-astr: context compaction failed: {"error":{"message":"made-up-upstream upstream HTTP 402: …', 'context'],
     [P + 'ContextWindowExceededError: upstream request timed out after 300000 ms', 'context'],
     // the provider declined on policy: sending the same request again is not hapi's call
     [P + 'Response incomplete: content_filter', 'content policy'],
@@ -219,19 +219,19 @@ describe('describeDshTurnFailure', () => {
 })
 
 describe('dshTurnFailureHint', () => {
-    const EFFORT_OFF = P + `gateway-copy-3 API error (400): {"error":{"message":"Unsupported value: 'none' is not supported with the 'gpt-6.1-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
+    const EFFORT_OFF = P + `made-up-route-1 API error (400): {"error":{"message":"Unsupported value: 'none' is not supported with the 'gpt-6.1-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
 
     it('says in one line what to do about a failure whose cause is known', () => {
         const cases: Array<[string, RegExp]> = [
             [EFFORT_OFF, /推理档位.*(low|medium|high)/],
             [P + 'Insufficient Balance (request_id: 7c3b1e62)', /余额不足.*(充值|换一条路由)/],
             // the compaction that failed here was a request to a route that is out of budget
-            [P + 'Cannot switch to gateway-copy-3/gpt-6.1-sol: context compaction failed: lab API error (402): {"message":"You have reached the limit."}', /余额不足/],
-            [P + '{"error":{"message":"kiro upstream HTTP 402: {"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"}}', /请求次数.*用完.*换一条路由/],
+            [P + 'Cannot switch to made-up-route-1/gpt-6.1-sol: context compaction failed: lab API error (402): {"message":"You have reached the limit."}', /余额不足/],
+            [P + '{"error":{"message":"made-up-upstream upstream HTTP 402: {"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"}}', /请求次数.*用完.*换一条路由/],
             [P + '429 {"error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit"}}', /限流/],
             [P + 'invalid_request_error: litellm.ContextWindowExceededError … Your input exceeds the context window of this model', /上下文上限.*新会话/],
             [P + 'pi-ai detected context overflow for model "gpt-6.1-sol"', /上下文上限.*新会话/],
-            [P + 'Cannot switch to gateway-copy-3/gpt-6.1-sol: context compaction failed: no safe compaction range', /上下文上限.*新会话/],
+            [P + 'Cannot switch to made-up-route-1/gpt-6.1-sol: context compaction failed: no safe compaction range', /上下文上限.*新会话/],
             [P + 'Response incomplete: content_filter', /内容安全.*(换个说法|换一家)/],
             [P + 'Provider stopped with: PROHIBITED_CONTENT', /内容安全/],
             [P + '401 authentication_error: invalid x-api-key', /钥匙/],
