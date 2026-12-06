@@ -112,4 +112,67 @@ class HubSettingsDecodingTest {
         )
         assertEquals("{}", json)
     }
+
+    // ---------------------------------------------------- batch 53: the rest of the page's switches --
+
+    /** A hub that predates these omits them: null, and the page hides that part. */
+    @Test
+    fun `decodes bots-only peer tools, the input-translation default and the telemetry level`() {
+        val settings = HapiJson.decodeFromString(
+            HubSettings.serializer(),
+            """
+            {
+              "sessionSummaryContract": false,
+              "sessionSummaryInChat": false,
+              "peerToolsBotsOnly": true,
+              "translateInputByDefault": true,
+              "telemetryLevel": 1,
+              "telemetryLevelSource": "env"
+            }
+            """,
+        )
+        assertEquals(true, settings.peerToolsBotsOnly)
+        assertEquals(true, settings.translateInputByDefault)
+        assertEquals(1, settings.telemetryLevel)
+        assertEquals("env", settings.telemetryLevelSource)
+        val older = HapiJson.decodeFromString(
+            HubSettings.serializer(),
+            """{"sessionSummaryContract": true, "sessionSummaryInChat": true}""",
+        )
+        assertNull(older.peerToolsBotsOnly)
+        assertNull(older.translateInputByDefault)
+        assertNull(older.telemetryLevel)
+        assertNull(older.telemetryLevelSource)
+    }
+
+    @Test
+    fun `a change carries only what it names - telemetry off included`() {
+        assertEquals(
+            """{"telemetryLevel":0}""",
+            HapiJson.encodeToString(UpdateHubSettingsRequest.serializer(), UpdateHubSettingsRequest(telemetryLevel = 0)),
+        )
+        assertEquals(
+            """{"peerToolsBotsOnly":true}""",
+            HapiJson.encodeToString(UpdateHubSettingsRequest.serializer(), UpdateHubSettingsRequest(peerToolsBotsOnly = true)),
+        )
+        assertEquals(
+            """{"translateInputByDefault":false}""",
+            HapiJson.encodeToString(UpdateHubSettingsRequest.serializer(), UpdateHubSettingsRequest(translateInputByDefault = false)),
+        )
+    }
+
+    @Test
+    fun `the features carry the GitHub PR awareness, and a change to it goes alone`() {
+        val features = HapiJson.decodeFromString(
+            FeaturesResponse.serializer(),
+            """{"githubPrAwareness": {"enabled": true, "source": "env"}, "prChipDisplay": {"mode": "compact"}}""",
+        )
+        assertEquals(GithubPrAwarenessFeature(enabled = true, source = "env"), features.githubPrAwareness)
+        val without = HapiJson.decodeFromString(FeaturesResponse.serializer(), """{"inputTranslation": {"available": false}}""")
+        assertNull(without.githubPrAwareness)
+        assertEquals(
+            """{"githubPrAwareness":false}""",
+            HapiJson.encodeToString(UpdateFeaturesRequest.serializer(), UpdateFeaturesRequest(githubPrAwareness = false)),
+        )
+    }
 }

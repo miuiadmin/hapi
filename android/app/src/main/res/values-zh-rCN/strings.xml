@@ -1639,4 +1639,22 @@
     <string name="tasks_run_failed_reason_prompt_not_taken">代理未接走这条消息</string>
     <string name="tasks_run_failed_reason_send_failed">发送失败</string>
     <string name="tasks_cancel_unconfirmed">取消尚未确认</string>
+
+    <!-- The hub's switches on the General page (batch 53; web `settings.general.githubPrAwareness*`, `.inputTranslation*`, `.peerTools*`, `.developerMode*`, `.sessionSummary.description`, `.sessionTitles.description`). -->
+    <string name="settings_github_pr_awareness">GitHub PR 感知</string>
+    <string name="settings_github_pr_awareness_desc">显示 PR 标签，并允许会话关联到 GitHub 拉取请求。默认关闭。</string>
+    <string name="settings_github_pr_awareness_env_pinned">由 HAPI_GITHUB_PR_AWARENESS 固定</string>
+    <string name="settings_section_input_translation">输入翻译</string>
+    <string name="settings_translate_input_by_default">默认将我的消息翻译为英文</string>
+    <string name="settings_translate_input_by_default_desc">对所有未单独设置的会话生效。可通过输入框上方的 EN 按钮或 ⋮ 菜单为单个会话切换。</string>
+    <string name="settings_peer_tools_description">控制智能体能否浏览或联系同一 hub 上的其他会话。</string>
+    <string name="settings_peer_tools_bots_only">bot 仍可使用</string>
+    <string name="settings_peer_tools_bots_only_desc">只有 bot 的主对话拿得到这四个工具，别的会话照旧。</string>
+    <string name="settings_section_developer_mode">开发者模式</string>
+    <string name="settings_developer_mode_description">用于性能分析与排障的自愿共享诊断；不开启则零采集、零上传。</string>
+    <string name="settings_telemetry">共享诊断遥测</string>
+    <string name="settings_telemetry_desc">默认关闭。开启后本设备与 hub 会记录性能计时（接口耗时、P95/P99）、异常与会话浏览元数据，并上传到你的 hub 供分析。绝不采集消息正文与标题；凭据在上传前已剥离。等级：1 元数据 / 2 详细 / 3 调试（24 小时后自动关闭）。</string>
+    <string name="settings_telemetry_env_pinned">等级被 hub 上的 HAPI_TELEMETRY_LEVEL 环境变量钉死。</string>
+    <string name="settings_summaries_description">选择是否让受支持的智能体输出状态摘要，以及是否在聊天中显示。</string>
+    <string name="settings_titles_description">控制智能体会话的标题更新方式。</string>
 </resources>

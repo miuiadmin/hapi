@@ -3,6 +3,8 @@ package app.hapi.companion.feature.settings
 import app.hapi.data.api.ApiError
 import app.hapi.data.auth.JwtPeek
 import app.hapi.protocol.wire.HubHealthResponse
+import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.UpdateFeaturesRequest
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.protocol.wire.HubSettings
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
@@ -45,6 +47,13 @@ sealed interface HubSettingsState {
     data class Failed(val message: String?) : HubSettingsState
 }
 
+/** [FeaturesResponse] as the General page holds it (web `useFeatures`). */
+sealed interface HubFeaturesState {
+    data object Loading : HubFeaturesState
+    data class Loaded(val features: FeaturesResponse) : HubFeaturesState
+    data class Failed(val message: String?) : HubFeaturesState
+}
+
 /**
  * Settings-home state: appearance + language prefs (DataStore-backed), the
  * owner gate, and the About hub probe. Plain constructor for JVM tests;
@@ -71,6 +80,10 @@ class SettingsViewModel(
     probeHealth: Boolean = true,
     private val fetchCursorRetry: (suspend () -> Boolean?)? = null,
     private val updateCursorRetry: (suspend (Boolean) -> Boolean?)? = null,
+    /** `GET /api/features` — the GitHub PR awareness; null where there is none to ask. */
+    private val fetchFeatures: (suspend () -> FeaturesResponse)? = null,
+    /** `PATCH /api/features`. */
+    private val patchFeatures: (suspend (UpdateFeaturesRequest) -> FeaturesResponse)? = null,
 ) {
 
     val themeSettings: StateFlow<ThemeSettings> = themePrefs.settings
@@ -96,6 +109,17 @@ class SettingsViewModel(
     /** Last save failure, for a snackbar; null clears on the next success. */
     val hubSettingsSaveError = MutableStateFlow<String?>(null)
 
+    private val mutableHubFeatures = MutableStateFlow<HubFeaturesState?>(null)
+
+    /** The hub's features, once the owner check passes; null before that or where there is none to ask. */
+    val hubFeatures: StateFlow<HubFeaturesState?> = mutableHubFeatures.asStateFlow()
+
+    /** The GitHub PR awareness switch is out with a change. */
+    val githubPrAwarenessPending = MutableStateFlow(false)
+
+    /** Why the last change to the GitHub PR awareness failed; null clears on the next success. */
+    val githubPrAwarenessError = MutableStateFlow<String?>(null)
+
     @Volatile private var hubSettingsMutationInFlight = false
     private val retrySetting = MutableStateFlow(CursorRetrySetting())
     val cursorRetry: StateFlow<CursorRetrySetting> = retrySetting.asStateFlow()
@@ -112,6 +136,46 @@ class SettingsViewModel(
             if (isOwner.value) loadHubSettings() else mutableIsOwner.collect { owner ->
                 if (owner && mutableHubSettings.value == null) loadHubSettings()
             }
+        }
+        scope.launch {
+            if (isOwner.value) loadHubFeatures() else mutableIsOwner.collect { owner ->
+                if (owner && mutableHubFeatures.value == null) loadHubFeatures()
+            }
+        }
+    }
+
+    /**
+     * The hub's GitHub PR awareness, on or off (web `usePatchFeatures`). Success replaces the features
+     * with the hub's answer and clears the error; failure keeps the last known value and surfaces the
+     * message under the switch. One change at a time: a second tap while one is out is dropped.
+     */
+    fun setGithubPrAwareness(enabled: Boolean) {
+        val patch = patchFeatures ?: return
+        if (!mutableIsOwner.value || githubPrAwarenessPending.value) return
+        githubPrAwarenessPending.value = true
+        scope.launch {
+            try {
+                mutableHubFeatures.value = HubFeaturesState.Loaded(patch(UpdateFeaturesRequest(enabled)))
+                githubPrAwarenessError.value = null
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                githubPrAwarenessError.value = e.message ?: e.javaClass.simpleName
+            } finally {
+                githubPrAwarenessPending.value = false
+            }
+        }
+    }
+
+    private suspend fun loadHubFeatures() {
+        val fetch = fetchFeatures ?: return
+        mutableHubFeatures.value = HubFeaturesState.Loading
+        mutableHubFeatures.value = try {
+            HubFeaturesState.Loaded(fetch())
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            HubFeaturesState.Failed(e.message)
         }
     }
 

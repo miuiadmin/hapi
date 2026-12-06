@@ -5,6 +5,8 @@ import app.hapi.data.auth.HubCredentials
 import app.hapi.data.auth.InMemoryCredentialStore
 import app.hapi.data.fakeJwt
 import app.hapi.protocol.wire.ApprovePermissionRequest
+import app.hapi.protocol.wire.GithubPrAwarenessFeature
+import app.hapi.protocol.wire.UpdateFeaturesRequest
 import app.hapi.protocol.wire.SendMessageRequest
 import app.hapi.protocol.wire.SpawnSessionRequest
 import kotlin.test.AfterTest
@@ -67,6 +69,16 @@ class HapiApiTest {
         assertEquals("PUT", req.method)
         assertEquals("/api/hub-settings", req.path)
         assertEquals("""{"autoBridgeTransientModelErrors":true}""", req.body.readUtf8())
+    }
+
+    @Test fun githubPrAwarenessGoesAloneAndTheHubAnswersWithItsFeatures() {
+        server.enqueue(ok("""{"githubPrAwareness":{"enabled":true,"source":"file"},"prChipDisplay":{"mode":"compact"}}"""))
+        val features = runBlocking { session.api.patchFeatures(UpdateFeaturesRequest(true)) }
+        assertEquals(GithubPrAwarenessFeature(enabled = true, source = "file"), features.githubPrAwareness)
+        val req = server.takeRequest()
+        assertEquals("PATCH", req.method)
+        assertEquals("/api/features", req.path)
+        assertEquals("""{"githubPrAwareness":true}""", req.body.readUtf8())
     }
 
     @Test

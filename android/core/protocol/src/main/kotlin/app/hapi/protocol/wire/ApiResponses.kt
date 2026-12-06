@@ -205,10 +205,9 @@ data class CancelMessageResponse(
  * owner-only (PUT 403s otherwise). Values apply to new/resumed sessions
  * hub-side.
  *
- * Upstream carries only the two sessionSummary fields; [autoTitlePerTurn]
- * and [disablePeerTools] are fork extensions (not yet merged upstream) —
- * nullable so an upstream hub (which omits them) still parses, and the UI
- * hides those sections when null.
+ * Upstream carries only the two sessionSummary fields; [autoTitlePerTurn],
+ * [disablePeerTools], [peerToolsBotsOnly] and the rest are nullable so a hub
+ * that omits them still parses, and the UI hides those parts when null.
  */
 @Serializable
 data class HubSettings(
@@ -219,6 +218,14 @@ data class HubSettings(
     val autoTitlePerTurn: Boolean? = null,
     /** Hide peer-session tools (list_peers / inspect_peer / ping_peer) (fork ext, default off). */
     val disablePeerTools: Boolean? = null,
+    /** With [disablePeerTools], still give the peer-session tools to bots' home chats (default off; a hub that predates it omits it). */
+    val peerToolsBotsOnly: Boolean? = null,
+    /** Translate user prompts to English in sessions without an explicit choice of their own (default off; omitted by an older hub). */
+    val translateInputByDefault: Boolean? = null,
+    /** Developer-mode telemetry level: 0 off (the default, opt-in only), 1 metadata, 2 detailed, 3 debug. */
+    val telemetryLevel: Int? = null,
+    /** Where the level came from: `env` (pinned, not to be changed here), `file` or `default`. */
+    val telemetryLevelSource: String? = null,
     /**
      * What new sessions start on when the caller says nothing (`ResolvedPeerSpawnDefaultsSchema`; Settings →
      * General): the hub resolves them, so all three are set — the stock ones are the agent `claude`, the permission
@@ -249,6 +256,10 @@ data class UpdateHubSettingsRequest(
     val sessionSummaryInChat: Boolean? = null,
     val autoTitlePerTurn: Boolean? = null,
     val disablePeerTools: Boolean? = null,
+    val peerToolsBotsOnly: Boolean? = null,
+    val translateInputByDefault: Boolean? = null,
+    /** 0 turns it off; 1 is what the page's switch turns on (web: "L2/L3 stay reachable via the API for debugging"). */
+    val telemetryLevel: Int? = null,
 )
 
 @Serializable
@@ -781,15 +792,31 @@ data class InputTranslationFeature(
 
 /**
  * `GET /api/features` — only the fields a native client branches on;
- * `ignoreUnknownKeys` drops the rest (`githubPrAwareness`, `prChipDisplay`).
+ * `ignoreUnknownKeys` drops the rest (`prChipDisplay`).
  * [inputTranslation] is optional on the wire; absent ⇒ unavailable.
  */
 @Serializable
 data class FeaturesResponse(
     val inputTranslation: InputTranslationFeature? = null,
+    /** The hub's GitHub PR awareness; absent when it does not know the feature. */
+    val githubPrAwareness: GithubPrAwarenessFeature? = null,
 ) {
     val inputTranslationAvailable: Boolean get() = inputTranslation?.available == true
 }
+
+/** `githubPrAwareness` in `GET /api/features`: whether PR chips show and sessions may link to pull requests, and where that comes from. */
+@Serializable
+data class GithubPrAwarenessFeature(
+    val enabled: Boolean,
+    /** `env` (pinned by `HAPI_GITHUB_PR_AWARENESS`, not to be changed here), `file` or `default`. */
+    val source: String,
+)
+
+/** `PATCH /api/features` body (web `patchFeatures`): the GitHub PR awareness, on or off. */
+@Serializable
+data class UpdateFeaturesRequest(
+    val githubPrAwareness: Boolean,
+)
 
 /**
  * `POST /api/voice/transcription/realtime-token` body (web client.ts

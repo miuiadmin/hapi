@@ -66,6 +66,9 @@ fun SettingsGeneralScreen(
     val hubInfo by viewModel.hubInfo.collectAsState()
     val hubSettings by viewModel.hubSettings.collectAsState()
     val hubSettingsSaveError by viewModel.hubSettingsSaveError.collectAsState()
+    val hubFeatures by viewModel.hubFeatures.collectAsState()
+    val githubPrAwarenessPending by viewModel.githubPrAwarenessPending.collectAsState()
+    val githubPrAwarenessError by viewModel.githubPrAwarenessError.collectAsState()
     val dictationState by dictation.state.collectAsState()
 
     LaunchedEffect(dictation) { dictation.start() }
@@ -80,6 +83,10 @@ fun SettingsGeneralScreen(
         hubSettings = hubSettings,
         hubSettingsSaveError = hubSettingsSaveError,
         onUpdateHubSettings = viewModel::updateHubSettings,
+        hubFeatures = hubFeatures,
+        githubPrAwarenessPending = githubPrAwarenessPending,
+        githubPrAwarenessError = githubPrAwarenessError,
+        onSetGithubPrAwareness = viewModel::setGithubPrAwareness,
         dictationState = dictationState,
         onSetDictationProvider = dictation::setProvider,
         onSetDictationLanguage = dictation::setLanguage,
@@ -108,6 +115,10 @@ internal fun SettingsGeneralContent(
     hubSettings: HubSettingsState?,
     hubSettingsSaveError: String?,
     onUpdateHubSettings: (UpdateHubSettingsRequest) -> Unit,
+    hubFeatures: HubFeaturesState? = null,
+    githubPrAwarenessPending: Boolean = false,
+    githubPrAwarenessError: String? = null,
+    onSetGithubPrAwareness: (Boolean) -> Unit = {},
     dictationState: DictationSettingsUiState,
     onSetDictationProvider: (String) -> Unit,
     onSetDictationLanguage: (String?) -> Unit,
@@ -224,13 +235,50 @@ internal fun SettingsGeneralContent(
             )
         }
 
+        // Web: the owner's GitHub PR awareness, from the hub's features — where the hub's environment pins it, the
+        // switch stays as it is and says so.
+        if (isOwner) {
+            val awareness = (hubFeatures as? HubFeaturesState.Loaded)?.features?.githubPrAwareness
+            val awarenessError = githubPrAwarenessError
+            SettingsSection(title = stringResource(R.string.settings_github_pr_awareness)) {
+                SettingsSwitchRow(
+                    label = stringResource(R.string.settings_github_pr_awareness),
+                    description = when {
+                        awarenessError != null -> awarenessError
+                        awareness?.source == "env" -> stringResource(R.string.settings_github_pr_awareness_env_pinned)
+                        else -> stringResource(R.string.settings_github_pr_awareness_desc)
+                    },
+                    checked = awareness?.enabled == true,
+                    enabled = awareness != null && awareness.source != "env" && !githubPrAwarenessPending,
+                    onCheckedChange = onSetGithubPrAwareness,
+                )
+            }
+        }
+
         if (isOwner && hubSettings is HubSettingsState.Loaded) {
             val settings = (hubSettings as HubSettingsState.Loaded).settings
+
+            // Web: only where the hub has a translation provider; a hub that predates the setting omits it.
+            if ((hubFeatures as? HubFeaturesState.Loaded)?.features?.inputTranslationAvailable == true) {
+                settings.translateInputByDefault?.let { translate ->
+                    SettingsSection(title = stringResource(R.string.settings_section_input_translation)) {
+                        SettingsSwitchRow(
+                            label = stringResource(R.string.settings_translate_input_by_default),
+                            description = stringResource(R.string.settings_translate_input_by_default_desc),
+                            checked = translate,
+                            enabled = true,
+                            onCheckedChange = { checked ->
+                                onUpdateHubSettings(UpdateHubSettingsRequest(translateInputByDefault = checked))
+                            },
+                        )
+                    }
+                }
+            }
 
             // Web twin: settings/general.tsx — sections render only when
             // the query has data; the fork's extra fields are absent on
             // upstream hubs (null ⇒ hide, matching upstream web).
-            SettingsSection(title = stringResource(R.string.settings_section_summaries)) {
+            SettingsSection(title = stringResource(R.string.settings_section_summaries), description = stringResource(R.string.settings_summaries_description)) {
                 SettingsSwitchRow(
                     label = stringResource(R.string.settings_summary_contract),
                     description = stringResource(R.string.settings_summary_contract_desc),
@@ -257,7 +305,7 @@ internal fun SettingsGeneralContent(
             }
 
             settings.autoTitlePerTurn?.let { autoTitle ->
-                SettingsSection(title = stringResource(R.string.settings_section_titles)) {
+                SettingsSection(title = stringResource(R.string.settings_section_titles), description = stringResource(R.string.settings_titles_description)) {
                     SettingsSwitchRow(
                         label = stringResource(R.string.settings_auto_title_per_turn),
                         description = stringResource(R.string.settings_auto_title_per_turn_desc),
@@ -273,7 +321,10 @@ internal fun SettingsGeneralContent(
             }
 
             settings.disablePeerTools?.let { disablePeerTools ->
-                SettingsSection(title = stringResource(R.string.settings_section_peer_tools)) {
+                SettingsSection(
+                    title = stringResource(R.string.settings_section_peer_tools),
+                    description = stringResource(R.string.settings_peer_tools_description),
+                ) {
                     SettingsSwitchRow(
                         label = stringResource(R.string.settings_disable_peer_tools),
                         description = stringResource(R.string.settings_disable_peer_tools_desc),
@@ -283,6 +334,39 @@ internal fun SettingsGeneralContent(
                             onUpdateHubSettings(
                                 UpdateHubSettingsRequest(disablePeerTools = checked),
                             )
+                        },
+                    )
+                    // Web: only meaningful while the tools are off for everyone else; one field per request.
+                    if (disablePeerTools) {
+                        SettingsDivider()
+                        SettingsSwitchRow(
+                            label = stringResource(R.string.settings_peer_tools_bots_only),
+                            description = stringResource(R.string.settings_peer_tools_bots_only_desc),
+                            // A hub that predates the field omits it; that reads as off.
+                            checked = settings.peerToolsBotsOnly == true,
+                            enabled = true,
+                            onCheckedChange = { checked ->
+                                onUpdateHubSettings(UpdateHubSettingsRequest(peerToolsBotsOnly = checked))
+                            },
+                        )
+                    }
+                }
+            }
+
+            settings.telemetryLevel?.let { level ->
+                // Web: an opt-in switch — on is level 1, off is 0; where the hub's environment pins the level, it says so.
+                val pinned = settings.telemetryLevelSource == "env"
+                SettingsSection(
+                    title = stringResource(R.string.settings_section_developer_mode),
+                    description = stringResource(R.string.settings_developer_mode_description),
+                ) {
+                    SettingsSwitchRow(
+                        label = stringResource(R.string.settings_telemetry),
+                        description = stringResource(if (pinned) R.string.settings_telemetry_env_pinned else R.string.settings_telemetry_desc),
+                        checked = level > 0,
+                        enabled = !pinned,
+                        onCheckedChange = { checked ->
+                            onUpdateHubSettings(UpdateHubSettingsRequest(telemetryLevel = if (checked) 1 else 0))
                         },
                     )
                 }

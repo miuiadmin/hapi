@@ -1170,6 +1170,8 @@ private class SettingsViewModelHolder(
         fetchHealth = { hubGraph.session.api.health() },
         fetchHubSettings = { hubGraph.session.api.getHubSettings() },
         putHubSettings = { request -> hubGraph.session.api.updateHubSettings(request) },
+        fetchFeatures = { hubGraph.session.api.getFeatures() },
+        patchFeatures = { request -> hubGraph.session.api.patchFeatures(request) },
         scope = scope,
         probeHealth = probeHealth,
         fetchCursorRetry = { hubGraph.session.api.getPublicHubSettings().autoBridgeTransientModelErrors },

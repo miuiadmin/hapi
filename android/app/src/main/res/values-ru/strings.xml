@@ -1630,4 +1630,22 @@
     <string name="tasks_run_failed_reason_prompt_not_taken">агент не принял сообщение</string>
     <string name="tasks_run_failed_reason_send_failed">сообщение не было отправлено</string>
     <string name="tasks_cancel_unconfirmed">Отмена ещё не подтверждена</string>
+
+    <!-- The hub's switches on the General page (batch 53; web `settings.general.githubPrAwareness*`, `.inputTranslation*`, `.peerTools*`, `.developerMode*`, `.sessionSummary.description`, `.sessionTitles.description`). -->
+    <string name="settings_github_pr_awareness">GitHub PR awareness</string>
+    <string name="settings_github_pr_awareness_desc">Show PR chips and let sessions attach to GitHub pull requests. Off by default.</string>
+    <string name="settings_github_pr_awareness_env_pinned">Pinned by HAPI_GITHUB_PR_AWARENESS</string>
+    <string name="settings_section_input_translation">Перевод ввода</string>
+    <string name="settings_translate_input_by_default">По умолчанию переводить мои сообщения на английский</string>
+    <string name="settings_translate_input_by_default_desc">Действует во всех сессиях, где вы не задали это вручную. Для отдельной сессии используйте кнопку EN над полем ввода или меню ⋮.</string>
+    <string name="settings_peer_tools_description">Control whether agents can browse or contact other sessions on this hub.</string>
+    <string name="settings_peer_tools_bots_only">Ботам всё равно разрешить</string>
+    <string name="settings_peer_tools_bots_only_desc">Только главный диалог бота получает эти четыре инструмента; остальные сессии остаются без них.</string>
+    <string name="settings_section_developer_mode">Developer mode</string>
+    <string name="settings_developer_mode_description">Opt-in diagnostics for performance analysis and troubleshooting. Nothing is collected while it stays off.</string>
+    <string name="settings_telemetry">Share diagnostic telemetry</string>
+    <string name="settings_telemetry_desc">Off by default. When enabled, this device and the hub record performance timings (API latency, P95/P99), errors and session navigation metadata, and upload them to your hub for analysis. Message content and titles are never collected; credentials are stripped before upload. Levels: 1 metadata / 2 detailed / 3 debug (auto-off after 24h).</string>
+    <string name="settings_telemetry_env_pinned">The level is pinned by the HAPI_TELEMETRY_LEVEL environment variable on the hub.</string>
+    <string name="settings_summaries_description">Выберите, будут ли поддерживаемые агенты формировать сводки статуса и отображаться ли они в чате.</string>
+    <string name="settings_titles_description">Control how agent sessions get their titles.</string>
 </resources>

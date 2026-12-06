@@ -6,6 +6,9 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.protocol.wire.HubHealthResponse
 import app.hapi.protocol.wire.HubSettings
+import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.GithubPrAwarenessFeature
+import app.hapi.protocol.wire.UpdateFeaturesRequest
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
 import java.io.File
 import java.util.Base64
@@ -18,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -38,6 +42,10 @@ class SettingsViewModelTest {
 
     @get:Rule
     val tmp = TemporaryFolder()
+
+    /** What the fake hub was asked to change; a test fills [gate] to hold a change mid-flight. */
+    private val asked = mutableListOf<UpdateFeaturesRequest>()
+    private val gate = CompletableDeferred<Unit>()
 
     // ------------------------------------------------------------- gating --
 
@@ -80,6 +88,8 @@ class SettingsViewModelTest {
         },
         fetchCursorRetry: (suspend () -> Boolean?)? = null,
         updateCursorRetry: (suspend (Boolean) -> Boolean?)? = null,
+        fetchFeatures: (suspend () -> FeaturesResponse)? = null,
+        patchFeatures: (suspend (UpdateFeaturesRequest) -> FeaturesResponse)? = null,
         assertions: suspend TestScope.(SettingsViewModel) -> Unit,
     ) = runTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
@@ -97,6 +107,8 @@ class SettingsViewModelTest {
                 putHubSettings = putHubSettings,
                 fetchCursorRetry = fetchCursorRetry,
                 updateCursorRetry = updateCursorRetry,
+                fetchFeatures = fetchFeatures,
+                patchFeatures = patchFeatures,
                 scope = scope,
             )
             advanceUntilIdle()
@@ -332,5 +344,87 @@ class SettingsViewModelTest {
             ColorThemePreset.NORD,
             viewModel.themeSettings.value.preset,
         )
+    }
+
+    // ------------------------------------------------- the hub's features (batch 53) --
+
+    private fun awareness(on: Boolean, source: String = "default") = FeaturesResponse(githubPrAwareness = GithubPrAwarenessFeature(on, source))
+
+    @Test
+    fun `the owner loads the hub's features and a change to the PR awareness replaces them`() = runWithViewModel(
+        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        fetchFeatures = { awareness(false) },
+        patchFeatures = { request -> asked += request; awareness(request.githubPrAwareness, source = "file") },
+    ) { vm ->
+        advanceUntilIdle()
+        assertEquals(HubFeaturesState.Loaded(awareness(false)), vm.hubFeatures.value)
+
+        vm.setGithubPrAwareness(true)
+        advanceUntilIdle()
+
+        assertEquals(listOf(UpdateFeaturesRequest(true)), asked)
+        assertEquals(HubFeaturesState.Loaded(awareness(true, source = "file")), vm.hubFeatures.value)
+        assertFalse(vm.githubPrAwarenessPending.value)
+        assertNull(vm.githubPrAwarenessError.value)
+    }
+
+    @Test
+    fun `a refused change keeps the PR awareness and says why`() = runWithViewModel(
+        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        fetchFeatures = { awareness(true) },
+        patchFeatures = { throw IllegalStateException("database is locked") },
+    ) { vm ->
+        advanceUntilIdle()
+
+        vm.setGithubPrAwareness(false)
+        advanceUntilIdle()
+
+        assertEquals(HubFeaturesState.Loaded(awareness(true)), vm.hubFeatures.value)
+        assertEquals("database is locked", vm.githubPrAwarenessError.value)
+        assertFalse(vm.githubPrAwarenessPending.value)
+    }
+
+    @Test
+    fun `a second tap on the PR awareness while a change is out is dropped`() = runWithViewModel(
+        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        fetchFeatures = { awareness(false) },
+        patchFeatures = { request -> asked += request; gate.await(); awareness(request.githubPrAwareness) },
+    ) { vm ->
+        advanceUntilIdle()
+
+        vm.setGithubPrAwareness(true)
+        vm.setGithubPrAwareness(false)
+        advanceUntilIdle()
+
+        assertEquals(listOf(UpdateFeaturesRequest(true)), asked)
+        assertTrue(vm.githubPrAwarenessPending.value)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(vm.githubPrAwarenessPending.value)
+    }
+
+    @Test
+    fun `features that cannot be read are Failed, and the switch waits`() = runWithViewModel(
+        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        fetchFeatures = { throw IllegalStateException("boom") },
+        patchFeatures = { request -> awareness(request.githubPrAwareness) },
+    ) { vm ->
+        advanceUntilIdle()
+
+        assertEquals(HubFeaturesState.Failed("boom"), vm.hubFeatures.value)
+    }
+
+    @Test
+    fun `non-owner never asks for the features`() = runWithViewModel(
+        jwt = fakeJwt(ns = "other"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        fetchFeatures = { asked += UpdateFeaturesRequest(false); awareness(true) },
+        patchFeatures = { request -> asked += request; awareness(request.githubPrAwareness) },
+    ) { vm ->
+        advanceUntilIdle()
+
+        assertNull(vm.hubFeatures.value)
+        vm.setGithubPrAwareness(true)
+        advanceUntilIdle()
+        assertEquals(emptyList<UpdateFeaturesRequest>(), asked)
     }
 }

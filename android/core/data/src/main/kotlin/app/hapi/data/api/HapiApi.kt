@@ -80,6 +80,7 @@ import app.hapi.protocol.wire.ForkConversationRequest
 import app.hapi.protocol.wire.ForkConversationResponse
 import app.hapi.protocol.wire.SetSessionTranslateInputRequest
 import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.UpdateFeaturesRequest
 import app.hapi.protocol.wire.HubSettingsResponse
 import app.hapi.protocol.wire.ReopenSessionResponse
 import app.hapi.protocol.wire.ResumeSessionRequest
@@ -588,6 +589,10 @@ class HapiApi internal constructor(
     /** `GET /api/features`. */
     override suspend fun getFeatures(): FeaturesResponse =
         request("GET", url("api", "features").build())
+
+    /** `PATCH /api/features` (web `patchFeatures`): the GitHub PR awareness, on or off; the hub answers with its features. */
+    suspend fun patchFeatures(request: UpdateFeaturesRequest): FeaturesResponse =
+        request("PATCH", url("api", "features").build(), request.toJsonBody())
 
     /** `GET /api/hub-settings` as every namespace may read it (the few fields the chat branches on). */
     override suspend fun getPublicHubSettings(): HubSettingsResponse =
