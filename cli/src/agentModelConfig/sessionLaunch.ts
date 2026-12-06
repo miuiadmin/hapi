@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { writeSync } from 'node:fs'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -50,11 +51,24 @@ export const HAPI_MODEL_LAUNCH_VIA_STDIN_ENV = 'HAPI_MODEL_LAUNCH_VIA_STDIN'
  */
 export const LAUNCH_PLAN_READ_PREFIX = '[model-launch] launch plan read from standard input'
 
+/** Whether the standard error stream's errors are already swallowed in this process (done once). */
+let stderrErrorsSwallowed = false
+
 function tellTheRunnerThePlanIsRead(status: string): void {
+    // Written to the descriptor synchronously, inside the try: when the runner went before this was
+    // read — a small plan sits in the pipe's buffer at once, and the runner may stop, hand over or
+    // crash in the seconds the wrapper takes to load — the pipe is broken, and a synchronous write
+    // throws here, where it is caught. The stream's write would have come back as an uncaught EPIPE
+    // event, before any crash handler of the session's is registered, and taken the session down.
+    // The stream's own errors are swallowed for good too, once, in case anything else writes to it.
+    if (!stderrErrorsSwallowed) {
+        stderrErrorsSwallowed = true
+        process.stderr.on('error', () => undefined)
+    }
     try {
-        process.stderr.write(`${LAUNCH_PLAN_READ_PREFIX}: ${status}\n`)
+        writeSync(2, `${LAUNCH_PLAN_READ_PREFIX}: ${status}\n`)
     } catch {
-        // Nobody is listening (started by hand, or the error pipe is gone): nothing depends on it here.
+        // Nobody is listening (started by hand, or the runner went): nothing depends on it here.
     }
 }
 

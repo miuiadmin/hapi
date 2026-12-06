@@ -22,6 +22,42 @@ async function runOnBun(): Promise<Record<string, any>> {
     return JSON.parse(line)
 }
 
+/** A runner that started a wrapper with a small plan and then went at once, or stopped as a stopping runner does: what became of each, on Bun. */
+async function runnerThenWrapper(mode: 'exit-at-once' | 'wait'): Promise<{ report: Record<string, any>; lines: string[] }> {
+    const { mkdtempSync, readFileSync, rmSync, existsSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const dir = mkdtempSync(join(tmpdir(), 'hapi-gone-runner-'))
+    const out = join(dir, 'wrapper.txt')
+    const runner = spawn(process.env.HAPI_BUN_EXEC ?? 'bun', ['run', join(here, 'launchHandover.goneRunner.fixture.ts')], {
+        cwd: cliRoot,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, OUT: out, RUNNER_MODE: mode },
+    })
+    let stdout = ''
+    let stderr = ''
+    runner.stdout!.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
+    runner.stderr!.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8') })
+    const code = await new Promise<number | null>((resolve, reject) => {
+        runner.once('exit', resolve)
+        runner.once('error', reject)
+    })
+    const line = stdout.split('\n').find((candidate) => candidate.startsWith('{"runtime"'))
+    if (code !== 0 || !line) throw new Error(`the runner on Bun did not report (exit ${code}): ${stderr.slice(-600) || stdout.slice(-600)}`)
+    const report = JSON.parse(line) as Record<string, any>
+    // The wrapper reads its plan once its module graph is loaded, goes on for a while, and then exits: wait for its exit.
+    const deadline = Date.now() + 30_000
+    let lines: string[] = []
+    while (Date.now() < deadline) {
+        if (existsSync(out)) {
+            lines = readFileSync(out, 'utf8').split('\n').filter((candidate) => candidate.length > 0)
+            if (lines.some((candidate) => candidate.startsWith('wrapper exit'))) break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    rmSync(dir, { recursive: true, force: true })
+    return { report, lines }
+}
+
 describe('the runner\'s side of the handover, on Bun (where the runners run)', () => {
     it('a wrapper that is gone at once, a plan bigger than any pipe buffer, a slow-booting wrapper, a spawn that fails', async () => {
         const report = await runOnBun()
@@ -69,5 +105,28 @@ describe('the runner\'s side of the handover, on Bun (where the runners run)', (
         expect(report.M.warns[0]).toContain('before it had read')
         expect(report.M.warns[0]).not.toContain('tttt')
         expect(report.uncaught).toEqual([])
+    }, 60_000)
+
+    it('a wrapper that reads its plan after the runner went at once — a small plan sits in the pipe while the wrapper loads — goes on to start the session: the word it writes to a standard error nobody reads any more does not take it down', async () => {
+        const { report, lines } = await runnerThenWrapper('exit-at-once')
+        expect(report.runtime).toMatch(/^Bun /)
+        expect(report.outcome).toBe('not waited')
+        // It read the whole plan and went past the read…
+        expect(lines, lines.join(' | ')).toContain('wrapper read')
+        expect(lines.some((candidate) => candidate.startsWith('wrapper readSessionLaunch returned')), lines.join(' | ')).toBe(true)
+        // …and what the real wrapper does after it — everything of the session — is not cut short by the receipt it writes.
+        expect(lines, lines.join(' | ')).toContain('wrapper alive 800 ms after the plan was read')
+        expect(lines, lines.join(' | ')).toContain('wrapper alive 2 s after the plan was read')
+        expect(lines.at(-1)).toBe('wrapper exit 0')
+    }, 60_000)
+
+    it('a runner that stops waits until the wrapper has read its plan — not only until the stream says the plan is written, which on Bun is at once for a small plan', async () => {
+        const { report, lines } = await runnerThenWrapper('wait')
+        expect(report.outcome).toBe('flushed')
+        // The wrapper reads its plan 700 ms in; the runner was there to hear it. (The fixture's cap is wide, so that a loaded machine cannot time it out: the product's three seconds are the unit tests' to check.)
+        expect(report.waitedMs).toBeGreaterThanOrEqual(600)
+        expect(report.waitedMs).toBeLessThan(15_000)
+        expect(lines, lines.join(' | ')).toContain('wrapper alive 800 ms after the plan was read')
+        expect(lines.at(-1)).toBe('wrapper exit 0')
     }, 60_000)
 })

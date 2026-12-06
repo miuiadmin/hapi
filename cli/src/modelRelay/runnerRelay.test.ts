@@ -869,6 +869,50 @@ describe('startRunnerRelay', () => {
             expect(sockets).toHaveLength(1)
         })
 
+        it('counts a registration still being read as under way too: a call with no body that waits for it keeps the relay socket from being opened again under it, and is served on it', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            // The reading of the keys for the registration is held until the test lets it go.
+            let letGo!: () => void
+            const heldBack = new Promise<void>((resolve) => { letGo = resolve })
+            const read = keys.held.getMockImplementation()!
+            let holdNextRead = false
+            keys.held.mockImplementation(async () => {
+                if (holdNextRead) {
+                    holdNextRead = false
+                    await heldBack
+                }
+                return read()
+            })
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            socket.receiveText('{"t":"ping"}')
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            holdNextRead = true
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            // The hub opens a call with no body right behind it. Nothing of that call is anywhere yet — no body of its own, not streaming — it waits for the registration.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 5, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            await new Promise((resolve) => setTimeout(resolve, 100))
+            expect(audits().filter((audit) => audit.event === 'session-admitted')).toEqual([])
+
+            // The runner's own socket to the hub drops and comes back on the same entry while the registration is still being read.
+            relay.hubSocket('disconnected', hubEntry)
+            relay.hubSocket('connected', hubEntry)
+            await new Promise((resolve) => setTimeout(resolve, 400))
+            // The socket the hub is still talking on is not opened again under the call.
+            expect(sockets).toHaveLength(1)
+            expect(socket.closeCalls).toBe(0)
+            expect(gw.seen).toEqual([])
+
+            // The reading is done: the call goes to the gateway on the socket it came on, and once it is over the relay socket is opened again.
+            letGo()
+            expect(await waitForEndOf(socket, 5)).toEqual({ t: 'end', id: 5 })
+            expect(gw.seen).toHaveLength(1)
+            await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
+            expect(socket.closeCalls).toBe(1)
+            expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: "the runner's own socket to the hub is back" })
+        })
+
         it('a relay socket from which nothing has come for a while is not waited for: opened again at once, and the calls under way end with it', async () => {
             const { gateway } = await streamingGateway()
             const keys = keyStore([dshKey(gateway.baseUrl, 'sk-dsh-real')])
