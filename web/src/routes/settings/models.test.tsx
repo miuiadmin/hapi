@@ -424,6 +424,19 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(screen.getByRole('checkbox', { name: 'glm-5.3-flash' })).toBeInTheDocument()
     })
 
+    it('says of a ticked model the gateway did not list last time, which is why it is still here', async () => {
+        getModelCatalog.mockResolvedValue(status({ catalog: { revision: 3, updatedAt: 1000, sources: [HOME, WORK], models: MODELS.map((entry) => (entry.id === 'm_glm54001' ? { ...entry, missing: true } : entry)) } }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('GLM-5.4').closest('div.flex.items-start') as HTMLElement
+        expect(within(glmRow).getByText('Not listed by the gateway last time')).toBeInTheDocument()
+        // Still ticked, still in the pickers: the owner chose it.
+        expect(checkbox('GLM-5.4')).toBeChecked()
+        const otherRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        expect(within(otherRow).queryByText('Not listed by the gateway last time')).toBeNull()
+    })
+
     it('says next to each model which machines can use it', async () => {
         renderPage()
         await screen.findByRole('region', { name: 'Home gateway' })

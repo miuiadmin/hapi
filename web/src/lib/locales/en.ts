@@ -1512,6 +1512,7 @@ export default {
   'modelCatalog.deleteModelTitle': 'Delete this model?',
   'modelCatalog.deleteModelBody': '{name} is removed from the list on every machine. This cannot be undone.',
   'modelCatalog.error.nameTaken': 'Another gateway already has this name.',
+  'modelCatalog.model.missing': 'Not listed by the gateway last time',
   'composer.modelPicker.showMore': 'Show more models…',
   'composer.modelPicker.groupUnreachable': 'Cannot connect · {count}',
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count}',

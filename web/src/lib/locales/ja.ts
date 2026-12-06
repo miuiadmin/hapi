@@ -1418,6 +1418,7 @@ export default {
   'modelCatalog.deleteModelTitle': 'このモデルを削除しますか？',
   'modelCatalog.deleteModelBody': '{name} はすべてのマシンの一覧から取り除かれます。元に戻せません。',
   'modelCatalog.error.nameTaken': '同じ名前のゲートウェイがすでにあります。',
+  'modelCatalog.model.missing': '前回ゲートウェイに一覧されていませんでした',
   'composer.modelPicker.showMore': '他のモデルを表示…',
   'composer.modelPicker.groupUnreachable': '接続できません · {count}',
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count} 件',

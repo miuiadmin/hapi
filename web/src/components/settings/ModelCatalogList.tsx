@@ -217,6 +217,12 @@ function ModelRow(props: {
                         {hasCustomName ? (
                             <span className="break-all font-mono text-xs text-[var(--app-hint)]">{model.model}</span>
                         ) : null}
+                        {/* Ticked by the owner, so it stays, though the gateway did not list it the last time it was read. */}
+                        {model.missing ? (
+                            <span className="rounded border border-[var(--app-border)] px-1.5 py-0.5 text-[11px] leading-tight text-[var(--app-hint)]">
+                                {t('modelCatalog.model.missing')}
+                            </span>
+                        ) : null}
                         {!props.agentFilter && model.agents.length === 1 ? (
                             <span className="rounded border border-[var(--app-border)] px-1.5 py-0.5 text-[11px] leading-tight text-[var(--app-hint)]">
                                 {t(`settings.models.flavor.${model.agents[0]}`)}

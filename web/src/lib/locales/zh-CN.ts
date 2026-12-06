@@ -1510,6 +1510,7 @@ export default {
   'modelCatalog.deleteModelTitle': '删除这个模型？',
   'modelCatalog.deleteModelBody': '{name} 会从每台机器的清单里去掉。删了就回不来。',
   'modelCatalog.error.nameTaken': '已经有别的网关叫这个名字了。',
+  'modelCatalog.model.missing': '网关上一次没有列出它',
   'composer.modelPicker.showMore': '显示更多模型…',
   'composer.modelPicker.groupUnreachable': '连不上 · {count} 个',
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count} 个',

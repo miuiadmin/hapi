@@ -1336,6 +1336,7 @@ export default {
   'modelCatalog.deleteModelTitle': 'Удалить эту модель?',
   'modelCatalog.deleteModelBody': '{name} будет удалён из списка на всех машинах. Это нельзя отменить.',
   'modelCatalog.error.nameTaken': 'Другой шлюз уже называется так.',
+  'modelCatalog.model.missing': 'В прошлый раз шлюз его не указал',
   'composer.modelPicker.showMore': 'Другие модели…',
   'composer.modelPicker.groupUnreachable': 'Нет соединения · {count}',
   'composer.modelPicker.groupUnreachableReason': '{reason} · {count}',
