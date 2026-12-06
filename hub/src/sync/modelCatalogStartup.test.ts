@@ -415,6 +415,45 @@ describe('the model catalog and the hub starting', () => {
             // Nothing was written: the catalog is still on disk as it was.
             expect(JSON.parse(await Bun.file(getSettingsFile(dir)).text()).modelCatalog.revision).toBe(1)
         })
+
+        it('sets a stored catalog it cannot read aside only once the keys were taken out: on a broken hub it stays where it is, keys and all', async () => {
+            const dir = tmpDir()
+            // What a hub from before the keys were taken out stored, made unreadable to this version by one field of the wrong
+            // type (the migration does not need the catalog to parse: it takes the keys out of the raw object — and that is what failed).
+            const raw = {
+                revision: 1,
+                updatedAt: 1,
+                sources: [{ id: 'src_aaaaaaaa', name: 'Mine', baseUrl: 'https://gw.example.com', discoveredAt: 'not-a-number', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'a-made-up-key-0001', keyEdited: true, context1m: false } }],
+                models: [],
+                machines: {},
+            }
+            writeFileSync(getSettingsFile(dir), JSON.stringify({ modelCatalog: raw }))
+            __resetSettingsReadCacheForTests()
+            const said: string[] = []
+            const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { said.push(args.map(String).join(' ')) })
+            // As the hub starts: the service is made (its first read begins at once), and the start marks it broken.
+            const service = new ModelCatalogService(serviceDeps(dir))
+            service.markBroken('migration-failed')
+            try {
+                expect(await service.ensureLoaded()).toBeNull()
+                // The read the constructor began is under way still (`ensureLoaded` does not wait for it once broken): let it land.
+                await delay(300)
+            } finally {
+                spy.mockRestore()
+            }
+
+            expect(await service.status()).toMatchObject({ broken: 'migration-failed', catalog: null, unreadable: false })
+            expect(said.join('\n')).not.toContain('set aside')
+            // Nothing of the catalog was written anywhere: not under the key for catalogs that could not be read (where the
+            // migration never looks), and the catalog itself is as it was — the one place the owner was told the keys are.
+            const onDisk = await Bun.file(getSettingsFile(dir)).text()
+            const settings = JSON.parse(onDisk) as Record<string, unknown>
+            expect(settings.modelCatalogUnreadable).toBeUndefined()
+            expect(JSON.stringify(settings.modelCatalog)).toBe(JSON.stringify(raw))
+            // There is nothing to acknowledge on a broken hub: like every other change it is refused, and writes nothing.
+            await expect(service.acknowledgeUnreadable()).rejects.toMatchObject({ code: 'catalog-broken' })
+            expect(await Bun.file(getSettingsFile(dir)).text()).toBe(onDisk)
+        })
     })
     })
 })

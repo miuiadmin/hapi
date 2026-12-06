@@ -249,6 +249,7 @@ export class ModelCatalogService {
     markBroken(reason: NonNullable<ModelCatalogStatusResponse['broken']>): void {
         this.broken = reason
         this.catalog = null
+        this.unreadablePending = false
         this.deps.relay?.setCatalog(null)
     }
 
@@ -269,7 +270,11 @@ export class ModelCatalogService {
                 let read: ModelCatalog | null = null
                 if (dataDir) {
                     const state = await readModelCatalogState(dataDir)
-                    if (state.kind === 'ok') read = state.catalog
+                    // Marked broken while this read was under way (the hub's start could not take the stored keys out):
+                    // the catalog is not touched. One that cannot be read is not set aside either — it may be the very
+                    // one that still holds the keys, and the migration, when it is tried again, only looks at the catalog itself.
+                    if (this.broken) read = null
+                    else if (state.kind === 'ok') read = state.catalog
                     else if (state.kind === 'unreadable') {
                         // Said with where it does not fit the contract, never with what is in it; set aside whole.
                         console.error(`[MODEL CATALOG] the stored catalog cannot be read (it does not fit the contract at ${state.paths.slice(0, 5).join(', ')}); it is set aside under "modelCatalogUnreadable", and nothing is written in its place until this is acknowledged on the page`)
@@ -782,6 +787,8 @@ export class ModelCatalogService {
 
     /** The owner saw that the stored catalog could not be read: the set-aside copy stays, and the hub may write a new catalog. */
     async acknowledgeUnreadable(): Promise<ModelCatalogStatusResponse> {
+        // Nothing to acknowledge on a broken hub: the catalog was not touched, so nothing was set aside.
+        this.assertServable()
         const dataDir = this.deps.dataDir()
         if (dataDir) await acknowledgeUnreadableCatalog(dataDir)
         this.unreadablePending = false
