@@ -337,6 +337,21 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect(engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
     })
 
+    it('a running session picked onto a model only the sleeping machine\'s gateway has: refused, not swapped without a word', async () => {
+        const { engine, sourceAt, session, configured, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const row = session('picked-by-bare-name', 'claude')
+        ;(engine.getSession(row.id) as { active: boolean }).active = true
+        workOffline()
+
+        // `work-only` is a model of the catalog (the other gateway's), picked just now by its name.
+        await expect(engine.applySessionConfig(row.id, { model: 'work-only' })).rejects.toMatchObject({ reasonCode: 'machine-offline' })
+        expect(configured).toHaveLength(0)
+        expect(engine.getSession(row.id)?.model).not.toBe('home-only')
+        expect(fallbackNote(engine, row.id)).toBeUndefined()
+    })
+
     it('picking a model for the session clears the note', async () => {
         const { engine, sourceAt, session, workOffline } = make()
         await engine.getModelCatalog().collectMachine('m-home')

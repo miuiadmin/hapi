@@ -258,7 +258,8 @@ function resolveClaudeTarget(
     machineId: string,
     model: string | null | undefined,
     modelSourceId: string | null | undefined,
-    online: OnlineLookup
+    online: OnlineLookup,
+    purpose: 'spawn' | 'switch' = 'spawn'
 ): { target: ClaudeTarget | null; unavailable?: { model: string; reasonCode: string }; fallback?: string; fallbackReason?: string } {
     const machine = catalog.machines[machineId]
     const ownId = ownSourceId(catalog, machineId, 'claude')
@@ -340,6 +341,8 @@ function resolveClaudeTarget(
         // session starts on what that gateway starts on, and the plan says so.
         const reason = away ? awayReason() : outOfReachReason(askedModel)
         if (reason) {
+            // Picked just now: refused, as any other model this machine cannot use is (dsh's routes are). Only a session that already has the model is started on something else.
+            if (purpose === 'switch') return { target: null, unavailable: { model: askedModel, reasonCode: reason } }
             const source = usable(ownId) ?? defaultSource(catalog, machineId, 'claude', online)
             if (!source) return { target: null }
             return { target: gatewayDefault(source), fallbackReason: reason }
@@ -569,7 +572,7 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     }
 
     if (agent === 'claude') {
-        const resolved = resolveClaudeTarget(catalog, machineId, input.model, input.modelSourceId, online)
+        const resolved = resolveClaudeTarget(catalog, machineId, input.model, input.modelSourceId, online, input.purpose ?? 'spawn')
         if (resolved.unavailable) {
             return { sourceId: null, ownGateway: false, unavailable: resolved.unavailable }
         }
