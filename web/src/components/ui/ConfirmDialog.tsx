@@ -6,6 +6,7 @@ import {
     DialogTitle,
     DialogDescription
 } from '@/components/ui/dialog'
+import { apiErrorMessage } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/lib/use-translation'
 
@@ -71,10 +72,8 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
             await onConfirm()
             if (!keepOpenAfterConfirm) onClose()
         } catch (err) {
-            const message =
-                err instanceof Error && err.message
-                    ? err.message
-                    : t('dialog.error.default')
+            // The hub's reason when it gave one; never the HTTP status line with the raw body.
+            const message = apiErrorMessage(err, t('dialog.error.default'))
             if (openRef.current) {
                 setError(message)
             } else {
