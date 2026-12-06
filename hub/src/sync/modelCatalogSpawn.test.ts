@@ -47,10 +47,14 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         const dir = mkdtempSync(join(tmpdir(), 'hapi-catalog-spawn-'))
         dirs.push(dir)
         const store = new Store(':memory:')
-        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        // What a prompt out to a session's process touches of the hub's sockets: nothing that matters here.
+        const io = { emit() {}, of: () => ({ to: () => ({ emit() {} }) }) }
+        const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
         engine.stop()
         engine.setSettingsDataDirForTests(dir)
-        engine.setModelRelay(new ModelRelayService({ dataDir: dir }))
+        // The relay's clock is the test's: a token can be made to lie unused for longer than it is kept.
+        const clock = { now: 1_000_000 }
+        engine.setModelRelay(new ModelRelayService({ dataDir: dir, now: () => clock.now, tokenIdleMs: 60_000 }))
         const gateway = (engine as unknown as { rpcGateway: RpcGateway }).rpcGateway
         gateway.collectModelSetup = async (machineId: string) => structuredClone(report(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? workAddress : HOME)) as never
         gateway.probeModelSources = async (_machineId: string, request: ProbeModelSourcesRequest) => ({
@@ -90,7 +94,7 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         }
         const workOnline = (): void => { engine.handleMachineAlive({ machineId: 'm-work', time: Date.now() }) }
         const spawns = (): Sent[] => sent.filter((call) => call.method.endsWith(':spawn-happy-session'))
-        return { dir, store, engine, gateway, sent, configured, sourceAt, session, workOffline, workOnline, spawns }
+        return { dir, store, engine, gateway, sent, configured, sourceAt, session, workOffline, workOnline, spawns, clock }
     }
 
     const lastSpawn = (spawns: Sent[]) => spawns.at(-1)!.params as { model?: string; launch?: ModelLaunchPlan; sessionId?: string }
@@ -305,5 +309,84 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect(second).not.toBe(first)
         engine.handleSessionEnd({ sid: live.id, time: Date.now(), reason: 'handoff' })
         expect((await callWith(second)).status).toBe(503)
+    })
+
+    describe('a live session whose token lay unused too long', () => {
+        /** The prompts the hub stored for the session, as the agent will get them. */
+        const promptsOf = (h: ReturnType<typeof make>, sessionId: string): Array<{ type: string; text: string }> =>
+            h.store.messages.getAllMessages(sessionId).map((message) => (message.content as { content: { type: string; text: string } }).content)
+        /** A running session on the other machine's model, with the token its plan carried. */
+        const relayed = async (h: ReturnType<typeof make>, key: string) => {
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const row = h.session(key, 'claude')
+            const token = async (): Promise<string> => {
+                ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+                await h.engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })
+                return ((h.configured.at(-1)!.extra as { launch: ModelLaunchPlan }).launch.relay!.token)
+            }
+            /** The hub's ten-minute sweep, after a night in which nobody used the session. */
+            const nightPasses = (): void => { h.clock.now += 13 * 60 * 60_000; h.engine.getModelRelay()!.sweep() }
+            return { row, token, nightPasses, workId }
+        }
+
+        it('gets a new plan, with a new token, pushed to its process before the prompt goes out', async () => {
+            const h = make()
+            const { row, token, nightPasses, workId } = await relayed(h, 'idle-relayed')
+            const first = await token()
+            let promptsStoredWhenPushed = -1
+            h.gateway.requestSessionConfig = (async (sessionId: string, config: unknown, extra: unknown) => {
+                promptsStoredWhenPushed = h.store.messages.getAllMessages(sessionId).length
+                h.configured.push({ sessionId, config, extra })
+                return { applied: { model: 'shared-model' } }
+            }) as never
+            nightPasses()
+
+            await h.engine.sendMessage(row.id, { text: 'good morning' })
+            const pushed = h.configured.at(-1)!
+            // The same model, a plan for the same gateway, and a token that is not the swept one.
+            expect(pushed.config).toEqual({})
+            const launch = (pushed.extra as { launch: ModelLaunchPlan; respawn?: boolean }).launch
+            expect(launch.claude).toMatchObject({ sourceId: workId, env: { ANTHROPIC_MODEL: 'shared-model' } })
+            expect(launch.relay?.token).toEqual(expect.stringMatching(/^[A-Za-z0-9_-]{16,}$/))
+            expect(launch.relay?.token).not.toBe(first)
+            expect((pushed.extra as { respawn?: boolean }).respawn).toBeUndefined()
+            // Pushed first; the prompt was stored after that.
+            expect(promptsStoredWhenPushed).toBe(0)
+            expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'good morning' })])
+        })
+
+        it('a session on its machine\'s own gateway is left alone', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const homeId = await h.sourceAt(HOME)
+            const row = h.session('idle-own-gateway', 'claude')
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            await h.engine.applySessionConfig(row.id, { model: `${homeId}:shared-model` })
+            const pushes = h.configured.length
+            h.clock.now += 13 * 60 * 60_000
+            h.engine.getModelRelay()!.sweep()
+
+            await h.engine.sendMessage(row.id, { text: 'hello' })
+            expect(h.configured).toHaveLength(pushes)
+            expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'hello' })])
+        })
+
+        it('a process that cannot be given the plan does not hold the prompt back', async () => {
+            const h = make()
+            const { row, token, nightPasses } = await relayed(h, 'idle-old-process')
+            await token()
+            nightPasses()
+            h.gateway.requestSessionConfig = (async () => { throw new Error('RPC handler not registered: set-session-config') }) as never
+            const warn = spyOn(console, 'warn').mockImplementation(() => {})
+
+            await h.engine.sendMessage(row.id, { text: 'still here?' })
+            const said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+            warn.mockRestore()
+            expect(said).toContain(`session ${row.id}`)
+            expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'still here?' })])
+        })
     })
 })

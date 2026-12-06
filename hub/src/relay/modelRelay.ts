@@ -208,10 +208,16 @@ export class ModelRelayService {
         return token
     }
 
-    /** The session was used just now (a prompt reached it), so its token is not idle. */
-    touch(sessionId: string): void {
+    /**
+     * The session was used just now (a prompt reached it), so its token is
+     * not idle. Whether the hub still has a token for the session: false when
+     * it was swept for lying unused, withdrawn, or never given.
+     */
+    touch(sessionId: string): boolean {
         const record = this.sessions.get(sessionId)
-        if (record) record.lastUsedAt = this.now()
+        if (!record) return false
+        record.lastUsedAt = this.now()
+        return true
     }
 
     /** The session ended: every token it was given is refused from now on, here and on the runners. */

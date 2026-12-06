@@ -3673,8 +3673,10 @@ export class SyncEngine {
             deliveryMode?: MessageDeliveryMode
         }
     ): Promise<{ cancelledBeforeArrival: true } | void> {
-        // The session is in use: the token it reaches other machines' gateways with is not idle.
-        this.modelRelay?.touch(sessionId)
+        // The session is in use: the token it reaches other machines' gateways with is not idle. When the hub
+        // has none for it any more (it lay unused past the relay's limit), the session's process is given a new
+        // plan first, or every call it makes to the hub's entry would be refused.
+        if (!this.modelRelay?.touch(sessionId)) await this.renewRelayPlan(sessionId)
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
@@ -6342,6 +6344,31 @@ export class SyncEngine {
         this.sessionCache.applySessionConfig(sessionId, applied)
         if (planned) this.noteModelSwitch(sessionId, planned)
         this.releaseSessionModelCatalog(sessionId, config)
+    }
+
+    /**
+     * A running session that reaches other machines' gateways through the
+     * hub's entry, and whose token the hub no longer has: its process is given
+     * the plan for the model it is on once more — the token in it is new, and
+     * the process takes it as it takes a model switch, without changing the
+     * model. Nothing is done for a session whose plan needs no token (its
+     * gateway is on its own machine), and when the plan cannot be given, the
+     * prompt goes out as it would have: a token that is not there fails no
+     * worse for one line in the log.
+     */
+    private async renewRelayPlan(sessionId: string): Promise<void> {
+        const session = this.sessionCache.getSession(sessionId)
+        const machineId = session?.metadata?.machineId
+        const agent = session?.metadata?.flavor ?? 'claude'
+        if (!session?.active || !machineId || (agent !== 'claude' && agent !== 'dsh')) return
+        if (session.metadata?.capabilities?.modelRelay !== true) return
+        const plan = await this.modelCatalog.planFor({ machineId, agent, model: session.model ?? null, sessionId, purpose: 'spawn' })
+        if (!plan?.launch?.relay || plan.fallback || plan.unavailable) return
+        try {
+            await this.rpcGateway.requestSessionConfig(sessionId, {}, { launch: plan.launch })
+        } catch (error) {
+            console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more and its process could not be given a new plan; the prompt goes out as it is (${error instanceof Error ? error.message : String(error)})`)
+        }
     }
 
     /** A model was picked for the session: it says which gateway that model is on, and nothing stands in for it. */
