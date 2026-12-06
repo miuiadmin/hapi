@@ -924,6 +924,15 @@ export function readdressSource(catalog: ModelCatalog, sourceId: string, baseUrl
     return { moved: true }
 }
 
+/**
+ * The gateway an id stands for, as the catalog holds it now: an id that was
+ * merged into another gateway on read (a former id of it) is that gateway's;
+ * any other id is itself.
+ */
+export function canonicalGatewayId(catalog: ModelCatalog, id: string): string {
+    if (catalog.sources.some((source) => source.id === id)) return id
+    return catalog.sources.find((source) => source.formerIds?.includes(id))?.id ?? id
+}
 
 /** Every machine that holds a key for a gateway, for either agent, in the order of the catalog's records. */
 export function machinesHoldingOf(catalog: ModelCatalog, sourceId: string): string[] {
@@ -1123,6 +1132,9 @@ function mergeByAddress(catalog: ModelCatalog): void {
         if (isAutoName(keep) && !isAutoName(gone)) keep.name = gone.name
         else if (isAutoName(keep) && isAutoName(gone) && !keep.name.endsWith('的网关') && gone.name.endsWith('的网关')) keep.name = gone.name
         if (keep.discoveredAt === null) keep.discoveredAt = gone.discoveredAt
+        // Sessions and tokens that name the gateway that was merged away mean the one that remains.
+        keep.formerIds = [...new Set([...(keep.formerIds ?? []), gone.id, ...(gone.formerIds ?? [])])]
+        if (keep.formerIds.length === 0) delete keep.formerIds
         const goneRows = catalog.models.filter((row) => row.sourceId === gone.id)
         for (const row of goneRows) {
             const into = catalog.models.find((candidate) => candidate !== row && candidate.sourceId === keep.id && candidate.model === row.model)

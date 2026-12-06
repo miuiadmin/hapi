@@ -4,7 +4,13 @@ import {
     MODEL_CATALOG_READ_VERSION,
     MODEL_RELAY_AUDIT_DAYS,
     ModelLaunchPlanSchema,
+    catalogRouteName,
+    claudeCatalogValue,
     claudeModelString,
+    dshModelValue,
+    parseClaudeCatalogValue,
+    parseDshModelValue,
+    sourceIdOfCatalogRoute,
     type AddModelCatalogModelRequest,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
@@ -26,6 +32,7 @@ import {
 import type { ClaudeModelsResponse, DshModelsResponse } from '@hapi/protocol/apiTypes'
 import {
     acknowledgeUnreadableCatalog,
+    canonicalGatewayId,
     disableModelCatalog,
     machineReportOf,
     machinesHoldingOf,
@@ -627,7 +634,9 @@ export class ModelCatalogService {
     async discover(sourceId: string, machineId?: string): Promise<void> {
         this.assertServable()
         const catalog = await this.load()
-        if (!catalog || !catalog.sources.some((source) => source.id === sourceId)) {
+        if (!catalog) throw new ModelCatalogError('gateway-not-found', 'This gateway is not in the catalog')
+        sourceId = canonicalGatewayId(catalog, sourceId)
+        if (!catalog.sources.some((source) => source.id === sourceId)) {
             throw new ModelCatalogError('gateway-not-found', 'This gateway is not in the catalog')
         }
         const holdsKey = (id: string): boolean => {
@@ -665,6 +674,41 @@ export class ModelCatalogService {
     // Sessions
     // -----------------------------------------------------------------------
 
+    /**
+     * The gateway a session names, as the catalog holds it now. An id that was
+     * merged into another gateway when the catalog was read is that gateway's
+     * (a former id of it). And a loopback gateway that was one for two machines
+     * and is now split: a session of the second machine's, started when there
+     * was one, means the one on its own machine — when the session is being
+     * started again on what it already has, not when the owner picks just now.
+     */
+    private gatewayNamed(catalog: ModelCatalog, machineId: string, sourceId: string | null | undefined, ownLoopbackOfThisMachine: boolean): string | null {
+        if (!sourceId) return null
+        const id = canonicalGatewayId(catalog, sourceId)
+        if (!ownLoopbackOfThisMachine) return id
+        const named = catalog.sources.find((candidate) => candidate.id === id)
+        if (named?.machineId !== undefined && named.machineId !== machineId) {
+            const own = catalog.sources.find((candidate) => candidate.machineId === machineId && normalizeGatewayUrl(candidate.baseUrl) === normalizeGatewayUrl(named.baseUrl))
+            if (own) return own.id
+        }
+        return id
+    }
+
+    /** A session's model value with the gateway it names put as the catalog holds it now. */
+    private modelNamed(catalog: ModelCatalog, machineId: string, model: string | null | undefined, ownLoopbackOfThisMachine: boolean): string | null | undefined {
+        if (typeof model !== 'string') return model
+        const claude = parseClaudeCatalogValue(model)
+        if (claude) {
+            const id = this.gatewayNamed(catalog, machineId, claude.sourceId, ownLoopbackOfThisMachine)
+            return id === claude.sourceId ? model : claudeCatalogValue(id!, claude.model)
+        }
+        const dsh = parseDshModelValue(model)
+        const sourceId = dsh ? sourceIdOfCatalogRoute(dsh.route) : null
+        if (!dsh || !sourceId) return model
+        const id = this.gatewayNamed(catalog, machineId, sourceId, ownLoopbackOfThisMachine)
+        return id === sourceId ? model : dshModelValue(catalogRouteName(id!), dsh.modelId)
+    }
+
     async planFor(ctx: SpawnPlanContext): Promise<CatalogPlan | null> {
         if (ctx.agent !== 'claude' && ctx.agent !== 'dsh') return null
         const catalog = await this.load()
@@ -672,12 +716,14 @@ export class ModelCatalogService {
         const session = ctx.sessionId ? this.deps.getSession(ctx.sessionId) : undefined
         // A token belongs to a session: with no session to give it to, only what is on this machine can be used.
         const online = ctx.sessionId ? this.isOnline : (): boolean => false
+        // What the session names, as the catalog holds it now (a gateway merged away on read; see `gatewayNamed`).
+        const startingAnew = (ctx.purpose ?? 'spawn') !== 'switch'
         const plan = buildModelLaunchPlan({
             catalog,
             machineId: ctx.machineId,
             agent: ctx.agent,
-            model: ctx.model ?? null,
-            modelSourceId: session?.metadata?.modelSourceId ?? null,
+            model: this.modelNamed(catalog, ctx.machineId, ctx.model ?? null, startingAnew),
+            modelSourceId: this.gatewayNamed(catalog, ctx.machineId, session?.metadata?.modelSourceId ?? null, startingAnew),
             online,
             purpose: ctx.purpose ?? 'spawn',
             // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
@@ -731,7 +777,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: claudePickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: claudePickerRows(catalog, machineId, this.isOnline, this.asTheCatalogNames(catalog, machineId, current)),
         }
     }
 
@@ -744,8 +790,16 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: dshPickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: dshPickerRows(catalog, machineId, this.isOnline, this.asTheCatalogNames(catalog, machineId, current)),
         }
+    }
+
+    /** A session's current model with the gateway it names put as the catalog holds it now, so its row is the one marked current. */
+    private asTheCatalogNames(catalog: ModelCatalog, machineId: string, current?: CurrentModel): CurrentModel | undefined {
+        if (!current) return current
+        const model = this.modelNamed(catalog, machineId, current.model, true)
+        const modelSourceId = this.gatewayNamed(catalog, machineId, current.modelSourceId, true)
+        return model === current.model && modelSourceId === (current.modelSourceId ?? null) ? current : { ...current, model, modelSourceId }
     }
 
     // -----------------------------------------------------------------------
@@ -839,7 +893,7 @@ export class ModelCatalogService {
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
-            const source = next.sources.find((candidate) => candidate.id === sourceId)
+            const source = next.sources.find((candidate) => candidate.id === canonicalGatewayId(next, sourceId))
             if (!source) throw new Error('Gateway not found')
             if (patch.name && gatewayNameTaken(next, patch.name, sourceId)) {
                 throw new ModelCatalogError('name-taken', `Another gateway is named "${patch.name}" already`)
@@ -868,6 +922,7 @@ export class ModelCatalogService {
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
+            sourceId = canonicalGatewayId(next, sourceId)
             const source = next.sources.find((candidate) => candidate.id === sourceId)
             if (!source) throw new Error('Gateway not found')
             const holders = machinesHoldingOf(next, sourceId)

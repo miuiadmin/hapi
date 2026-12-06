@@ -705,5 +705,76 @@ describe('what the page can see', () => {
             expect(storedSettings(h).modelCatalog).toBeUndefined()
         })
     })
+
+    describe('a session that names a gateway id this version merged away on read', () => {
+        const MERGED = {
+            revision: 3, updatedAt: 1,
+            sources: [
+                { id: 'src_aaaaaaaa', name: 'Home GW', baseUrl: 'https://gw.example.com', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+                { id: 'src_bbbbbbbb', name: 'Work GW', baseUrl: 'https://GW.example.com/', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+            ],
+            models: [
+                { id: 'm_00000001', sourceId: 'src_aaaaaaaa', model: 'home-1', agents: ['claude'], shownInPicker: true, origin: 'machine' },
+                { id: 'm_00000002', sourceId: 'src_bbbbbbbb', model: 'work-1', agents: ['claude'], shownInPicker: true, origin: 'machine' },
+            ],
+            machines: {
+                'm-home': { name: 'Home', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'home-1' }, ownSourceId: 'src_aaaaaaaa' } },
+                'm-work': { name: 'Work', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'work-1' }, ownSourceId: 'src_bbbbbbbb' } },
+            },
+        }
+
+        it('still has its gateway: the merged-away id is kept as a former id of the gateway it became part of', async () => {
+            const h = await setup()
+            writeSettings(h, { modelCatalog: MERGED })
+            h.service = await restart(h)
+            const status = await h.service.status()
+            expect(status.catalog?.sources).toHaveLength(1)
+            expect(status.catalog?.sources[0]).toMatchObject({ id: 'src_aaaaaaaa', formerIds: ['src_bbbbbbbb'] })
+            // A session on work, started before the upgrade, names the gateway id that was merged away.
+            const resumed = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_bbbbbbbb', 'work-1'), sessionId: 'sess-work', purpose: 'spawn' })
+            // The key is on this machine: the session starts on its own gateway as it did before the merge.
+            expect(resumed?.unavailable).toBeUndefined()
+            expect(resumed?.ownGateway).toBe(true)
+            expect(resumed?.sourceId).toBe('src_aaaaaaaa')
+            expect(resumed?.launch?.claude).toMatchObject({ sourceId: 'src_aaaaaaaa', keyHere: true })
+            expect(h.tokens).toEqual([])
+            // Picked by its former id just now: the same gateway (which home holds a key for, both machines having been merged into one).
+            const picked = await h.service.planFor({ machineId: 'm-home', agent: 'claude', model: claudeCatalogValue('src_bbbbbbbb', 'work-1'), sessionId: 'sess-home', purpose: 'switch' })
+            expect(picked).toMatchObject({ sourceId: 'src_aaaaaaaa', ownGateway: true })
+            expect(picked?.unavailable).toBeUndefined()
+            expect(picked?.launch?.claude).toMatchObject({ sourceId: 'src_aaaaaaaa', keyHere: true })
+            // The picker marks the session's model — named by the former id — as its current one.
+            const rows = (await h.service.listClaudeModels('m-work', { model: claudeCatalogValue('src_bbbbbbbb', 'work-1'), modelSourceId: 'src_bbbbbbbb' }))!.availableModels!
+            expect(rows.some((row) => row.isCurrent && row.value === claudeCatalogValue('src_aaaaaaaa', 'work-1'))).toBe(true)
+        })
+
+        it('a session on the second of two machines that shared one loopback gateway still runs on the gateway of its own machine', async () => {
+            const h = await setup()
+            writeSettings(h, {
+                modelCatalog: {
+                    revision: 3, updatedAt: 1,
+                    sources: [{ id: 'src_cccccccc', name: 'Local', baseUrl: 'http://127.0.0.1:4000', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null }],
+                    models: [{ id: 'm_00000003', sourceId: 'src_cccccccc', model: 'local-1', agents: ['claude'], shownInPicker: true, origin: 'machine' }],
+                    machines: {
+                        'm-home': { name: 'Home', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'local-1' }, ownSourceId: 'src_cccccccc' } },
+                        'm-work': { name: 'Work', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'local-1' }, ownSourceId: 'src_cccccccc' } },
+                    },
+                },
+            })
+            h.service = await restart(h)
+            expect((await h.service.status()).catalog?.sources).toHaveLength(2)
+            // A session on work, started before the upgrade, names the one gateway there was: on work it is work's own.
+            const resumed = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_cccccccc', 'local-1'), sessionId: 'sess-work', purpose: 'spawn' })
+            expect(resumed?.ownGateway).toBe(true)
+            expect(resumed?.unavailable).toBeUndefined()
+            expect(h.tokens).toEqual([])
+            // Home asleep: the session on work still starts, the key being work's own.
+            h.machines.get('m-home')!.active = false
+            const alone = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_cccccccc', 'local-1'), sessionId: 'sess-work-2', purpose: 'spawn' })
+            expect(alone?.unavailable).toBeUndefined()
+            expect(alone?.ownGateway).toBe(true)
+        })
+    })
+
 })
 })
