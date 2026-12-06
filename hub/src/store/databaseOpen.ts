@@ -19,6 +19,9 @@ export interface OpenPatience {
 
 const defaultPause = (attempt: number): number => Math.min(5_000, 500 * 2 ** (attempt - 1))
 
+/** A span for the log: `0.5 s`, `1 s`, `13 s` — not `1 s` for half of one. */
+const seconds = (ms: number): string => `${ms % 1000 === 0 ? ms / 1000 : (ms / 1000).toFixed(1)} s`
+
 /**
  * Opens the database and says its first words to it; and when that fails only because the database is in another
  * process's hands — a maintenance job trimming it while the hub starts — closes the connection, waits, and tries
@@ -47,7 +50,7 @@ export function openWithPatience(open: () => Database, prepare: (db: Database) =
             failure = error
         }
         if (failure === undefined) {
-            if (attempt > 1) say(`[STORE] the database is ready after ${Math.round(waitedMs / 1000)} s of waiting for another process's lock (${attempt} attempts)`)
+            if (attempt > 1) say(`[STORE] the database is ready after ${seconds(waitedMs)} of waiting for another process's lock (${attempt} attempts)`)
             return db
         }
         try {
@@ -55,14 +58,13 @@ export function openWithPatience(open: () => Database, prepare: (db: Database) =
         } catch {
             // A connection that could not be prepared; nothing is held open on purpose.
         }
-        const waited = Math.round(waitedMs / 1000)
         if (!isLockError(failure) || waitedMs >= maxWaitMs) {
-            if (attempt > 1) say(`[STORE] giving up on the database after ${waited} s of waiting for another process's lock (${attempt} attempts): ${lockCode(failure)}`)
+            if (attempt > 1) say(`[STORE] giving up on the database after ${seconds(waitedMs)} of waiting for another process's lock (${attempt} attempts): ${lockCode(failure)}`)
             throw failure
         }
         const pause = Math.max(0, Math.min(pauseMs(attempt), maxWaitMs - waitedMs))
         if (attempt === 1 || now() - lastSaidAt >= sayEveryMs) {
-            say(`[STORE] the database is locked by another process while the hub starts (${lockCode(failure)}); trying again in ${Math.round(pause / 1000)} s${attempt > 1 ? ` (${waited} s waited so far)` : ''}`)
+            say(`[STORE] the database is locked by another process while the hub starts (${lockCode(failure)}); trying again in ${seconds(pause)}${attempt > 1 ? ` (${seconds(waitedMs)} waited so far)` : ''}`)
             lastSaidAt = now()
         }
         sleep(pause)

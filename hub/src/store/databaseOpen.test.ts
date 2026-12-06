@@ -94,9 +94,12 @@ describe('opening the database while another process holds it', () => {
         expect(db as unknown as FakeDatabase).toBe(made[5])
         expect(sleeps).toEqual([500, 1_000, 2_000, 4_000, 5_000])
         // Said when the waiting begins, then at most every ten seconds of it, then how it ended.
-        expect(said[0]).toContain('[STORE] the database is locked by another process while the hub starts (SQLITE_BUSY); trying again in 1 s')
-        expect(said.filter((line) => line.includes('trying again')).length).toBeLessThan(5)
-        expect(said.at(-1)).toBe('[STORE] the database is ready after 13 s of waiting for another process\'s lock (6 attempts)')
+        // Half a second is said as half: `0.5 s`; then `1 s`, `2 s` …
+        expect(said[0]).toBe('[STORE] the database is locked by another process while the hub starts (SQLITE_BUSY); trying again in 0.5 s')
+        // One line at most every ten seconds of waiting: the failures at 0.5 s, 1.5 s and 3.5 s say nothing.
+        expect(said).toHaveLength(2)
+        expect(said.filter((line) => line.includes('trying again')).length).toBe(1)
+        expect(said.at(-1)).toBe('[STORE] the database is ready after 12.5 s of waiting for another process\'s lock (6 attempts)')
     })
 
     it('an error that is not about a lock is thrown at once, as it always was: one connection, closed, nothing waited, no waiting announced', () => {
@@ -125,11 +128,11 @@ describe('opening the database while another process holds it', () => {
             prepare as unknown as (db: Database) => void,
             { sleep: (ms) => { sleeps.push(ms); clock += ms }, say: (line) => said.push(line), now: () => clock, maxWaitMs: 1_500 },
         )).toThrow('database is locked')
-        // 500 ms, then 1 000 ms: fifteen hundred waited, and the third failure is the last.
+        // 500 ms, then 1 000 ms: 1.5 s waited, and the third failure is the last.
         expect(sleeps).toEqual([500, 1_000])
         expect(made).toHaveLength(3)
         expect(made.every((connection) => connection.closed)).toBe(true)
-        expect(said.at(-1)).toBe('[STORE] giving up on the database after 2 s of waiting for another process\'s lock (3 attempts): SQLITE_BUSY')
+        expect(said.at(-1)).toBe('[STORE] giving up on the database after 1.5 s of waiting for another process\'s lock (3 attempts): SQLITE_BUSY')
     })
 
     it('the last pause is no longer than what is left to wait', () => {
@@ -212,7 +215,8 @@ describe('the hub starting on a database that is being written by another proces
         expect(tookMs).toBeGreaterThanOrEqual(2_600)
         expect(tookMs).toBeLessThan(6_000)
         expect(said[0]).toContain('[STORE] the database is locked by another process while the hub starts (SQLITE_BUSY)')
-        expect(said.at(-1)).toMatch(/the database is ready after \d+ s of waiting/)
+        // 0.5 s, 1 s and then 5 s pauses around three failures of 800 ms each: said to the tenth of a second.
+        expect(said.at(-1)).toMatch(/^\[STORE\] the database is ready after \d+(\.\d)? s of waiting for another process's lock \((3|4) attempts\)$/)
         expect((db.query('SELECT count(*) AS n FROM t').get() as { n: number }).n).toBeGreaterThanOrEqual(1)
         db.close()
         for (const holder of holders.splice(0)) await holder.exited
