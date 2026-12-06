@@ -116,11 +116,14 @@ export function ModelFallbackNotice(props: {
     const [closed, setClosed] = useState<{ fallbackAt: number | null; staleAt: number | null }>({ fallbackAt: null, staleAt: null })
     if (!fallback && !stale) return null
 
+    // A model the hub recorded, with its gateway's name when the page knows it. The hub records no model
+    // (`to` empty) when it started the session on the machine's own default (a dsh session brought back to
+    // the machine's fixed route): that is said in words, not left blank.
     const withGateway = (model: string, sourceId: string | null): string => {
+        const name = sessionModelName(model).trim()
+        if (!name) return t('modelCatalog.fallback.machineDefault')
         const gateway = sourceId ? props.gatewayNameOf?.(sourceId) ?? null : null
-        return gateway
-            ? t('modelCatalog.fallback.modelOnGateway', { model: sessionModelName(model), gateway })
-            : sessionModelName(model)
+        return gateway ? t('modelCatalog.fallback.modelOnGateway', { model: name, gateway }) : name
     }
 
     return (

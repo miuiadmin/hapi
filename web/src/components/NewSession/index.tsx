@@ -971,6 +971,14 @@ export function NewSession(props: {
             }))
         ]
     }, [dshModelsState.availableModels, dshModelsState.catalogRevision, t])
+    // Why the row of the chosen model (Claude or dsh) says it cannot be used where the session would start: the
+    // machine holding its gateway's key is away, its hapi is too old. Creating would only be refused (409), so the
+    // form says it and Create waits for another model.
+    const chosenModelOutOfReach = agent === 'claude'
+        ? claudeModelOptions?.find((option) => option.value === model)?.disabledReason
+        : agent === 'dsh'
+            ? dshModelOptions.find((option) => option.value === (dshSelectedModel ?? 'auto'))?.disabledReason
+            : undefined
     const claudeEffortOptions = useMemo(() => {
         const levels = getClaudeEffortLevelsForModel(model === 'auto' ? null : model, claudeModelsState.availableModels)
         return levels
@@ -2609,6 +2617,7 @@ export function NewSession(props: {
         && !isLaunchPreferenceValidationPending
         && !fastModeSelectionPending
         && !hubDefaultsPending
+        && chosenModelOutOfReach === undefined
     )
 
     return (
@@ -2760,9 +2769,11 @@ export function NewSession(props: {
                     options={dshModelOptions}
                     isDisabled={isFormDisabled}
                     isLoading={dshModelsState.isLoading}
-                    error={dshModelsState.error
-                        ? `${t('newSession.model.loadFailed')}: ${dshModelsState.error}`
-                        : null}
+                    error={chosenModelOutOfReach
+                        ? t('newSession.model.outOfReach', { reason: chosenModelOutOfReach })
+                        : dshModelsState.error
+                            ? `${t('newSession.model.loadFailed')}: ${dshModelsState.error}`
+                            : null}
                     onModelChange={(value) => {
                         editedModelRef.current = true
                         setDshSelectedModel(value === 'auto' ? null : value)
@@ -2872,7 +2883,9 @@ export function NewSession(props: {
                             || (agent === 'copilot' && copilotModelsState.isLoading)
                             || (agent === 'kimi' && kimiModelsState.isLoading)
                             || (agent === 'pi' && piModelsState.isLoading)}
-                        error={agent === 'codex' && codexModelsState.error
+                        error={chosenModelOutOfReach
+                            ? t('newSession.model.outOfReach', { reason: chosenModelOutOfReach })
+                            : agent === 'codex' && codexModelsState.error
                             ? `${t('newSession.model.loadFailed')}: ${codexModelsState.error}`
                             : agent === 'grok' && grokModelsState.error
                                 ? `${t('newSession.model.loadFailed')}: ${grokModelsState.error}`

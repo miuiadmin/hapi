@@ -45,6 +45,7 @@ const mocks = vi.hoisted(() => ({
     piModelsLoading: false,
     piModelsError: null as string | null,
     claudeModels: [] as ClaudeModelSummary[],
+    claudeCatalogRevision: undefined as number | undefined,
     nextModelValue: 'gpt-5.6-terra',
     refetchSessions: vi.fn(),
     addToast: vi.fn()
@@ -131,7 +132,7 @@ vi.mock('@/hooks/queries/useAgyModels', () => ({
     })
 }))
 vi.mock('@/hooks/queries/useClaudeModels', () => ({
-    useClaudeModels: () => ({ availableModels: mocks.claudeModels })
+    useClaudeModels: () => ({ availableModels: mocks.claudeModels, catalogRevision: mocks.claudeCatalogRevision })
 }))
 vi.mock('@/hooks/queries/useDshModels', () => ({
     useDshModelsForMachine: () => ({
@@ -320,7 +321,8 @@ vi.mock('./EffortField', () => ({
 vi.mock('./ModelSelector', () => ({
     ModelSelector: (props: {
         model: string
-        options?: Array<{ value: string; label: string }>
+        options?: Array<{ value: string; label: string; disabled?: boolean }>
+        error?: string | null
         onModelChange: (model: string) => void
     }) => (
         <>
@@ -328,6 +330,9 @@ vi.mock('./ModelSelector', () => ({
                 {props.model}
             </button>
             <div data-testid="model-options">{props.options?.map((option) => option.label).join(',')}</div>
+            <div data-testid="model-options-disabled">{props.options?.filter((option) => option.disabled).map((option) => option.value).join(',')}</div>
+            {/* What the real selector says under its list when the list could not be read, or the chosen model cannot be used. */}
+            {props.error ? <div data-testid="model-error">{props.error}</div> : null}
         </>
     )
 }))
@@ -420,6 +425,7 @@ describe('NewSession launch preferences', () => {
         mocks.piModelsLoading = false
         mocks.piModelsError = null
         mocks.claudeModels = []
+        mocks.claudeCatalogRevision = undefined
         mocks.nextModelValue = 'gpt-5.6-terra'
         mocks.refetchSessions.mockReset()
         mocks.refetchSessions.mockResolvedValue(undefined)
@@ -828,6 +834,44 @@ describe('NewSession launch preferences', () => {
         expect(screen.getByTestId('create')).toBeInTheDocument()
         // The list is asked for again, so the row that went out of reach says so.
         await waitFor(() => expect(view.client.getQueryState(queryKeys.machineClaudeModels('machine-1'))?.isInvalidated).toBe(true))
+    })
+
+    it('does not let a session be created on a model the machine cannot use now, and says why until another is picked', async () => {
+        // The list came back from the hub with a row that is out of reach: the machine holding its gateway's key is away.
+        mocks.claudeCatalogRevision = 7
+        mocks.claudeModels = [
+            { value: 'default', displayName: 'Default (recommended)' },
+            { value: 'src_home001:glm-5.4', displayName: 'GLM-5.4', sourceId: 'src_home001', sourceName: 'Home gateway', available: true },
+            { value: 'src_work0001:qwen4-max', displayName: 'Qwen4 Max', sourceId: 'src_work0001', sourceName: 'Work gateway', available: false, unavailableReason: 'machine-offline' },
+        ]
+        mocks.nextModelValue = 'src_home001:glm-5.4'
+        savePreferredAgent('claude')
+        savePreferredLaunchSettings('machine-1', 'claude', {
+            model: 'src_work0001:qwen4-max', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default'
+        })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('src_work0001:qwen4-max'))
+        // The form would only be refused (409); it says so instead, and Create waits.
+        // The row itself is greyed (the real selector shows its reason beside it); under the list the form says why Create waits.
+        await waitFor(() => expect(screen.getByTestId('model-options-disabled')).toHaveTextContent('src_work0001:qwen4-max'))
+        await waitFor(() => expect(screen.getByTestId('create')).toBeDisabled())
+        expect(screen.getByTestId('model-error')).toHaveTextContent('newSession.model.outOfReach')
+
+        // Another model picked: Create is back, and nothing more is said.
+        fireEvent.click(screen.getByTestId('model'))
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        await waitFor(() => expect(screen.queryByTestId('model-error')).toBeNull())
+        expect(mocks.spawnSession).not.toHaveBeenCalled()
     })
 
     it('keeps the hub\'s sentence for any other refusal of a new session', async () => {

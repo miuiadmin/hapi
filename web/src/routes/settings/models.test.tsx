@@ -12,6 +12,7 @@ import { ApiError } from '@/api/client'
 import { formatCallTime } from '@/components/settings/ModelCatalogCalls'
 import { MODEL_CALLS_POLL_MS } from '@/hooks/queries/useModelCatalog'
 import { I18nProvider } from '@/lib/i18n-context'
+import { MODEL_CALL_REASON_CODES } from '@hapi/protocol/modelCatalog'
 import { en } from '@/lib/locales'
 import { queryKeys } from '@/lib/query-keys'
 import SettingsModelsPage from './models'
@@ -555,6 +556,33 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(rows[8]).toHaveTextContent('the session gave the call up')
     })
 
+    it('says every code the hub keeps a row for in the page\'s own words: no raw key, no hub English', async () => {
+        // Every row of the page's table of code → sentence, rendered: a key that points at nothing shows as the
+        // hub's sentence or as the key, and one that points at another code's sentence shows that sentence.
+        const countedOnly = ['no-token', 'rate-limited-session', 'rate-limited-address']
+        const codes = MODEL_CALL_REASON_CODES.filter((code) => !countedOnly.includes(code))
+        getModelCatalogCalls.mockResolvedValue({
+            retainedDays: 7,
+            calls: codes.map((code, index) => ({
+                at: Date.UTC(2026, 11, 5, 6, 40, 0) - index * 1000, sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac',
+                gateway: 'src_work001', model: 'qwen4-max', end: code === 'cancelled' ? 'cancelled' : 'error',
+                reason: `hub words for ${code}`, reasonCode: code, status: null, bytesIn: 2_048, bytesOut: 0, ms: 700,
+            })),
+        })
+        renderPage()
+        const rows = await within(await screen.findByTestId('model-calls-home-mac')).findAllByTestId('model-call-row')
+        expect(rows).toHaveLength(codes.length)
+
+        const english: Record<string, string> = en
+        codes.forEach((code, index) => {
+            const sentence = english[`modelCatalog.calls.reason.${code}`]
+            expect(sentence, `en has a sentence for ${code}`).toBeTruthy()
+            expect(rows[index]).toHaveTextContent(sentence!)
+            expect(rows[index]).not.toHaveTextContent('modelCatalog.')
+            expect(rows[index]).not.toHaveTextContent(`hub words for ${code}`)
+        })
+    })
+
     it('never draws a call the gateway answered with an error as done', async () => {
         getModelCatalogCalls.mockImplementation(async (machineId: string) => (machineId === 'home-mac' ? CODED_CALLS : WORK_CALLS))
         renderPage()
@@ -737,6 +765,40 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(screen.getByRole('region', { name: 'Work gateway', hidden: true })).toBeInTheDocument()
         fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
         await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
+    })
+
+    it('does not show the refusal of one deletion inside the dialog of another opened after the first was closed', async () => {
+        // The hub's answer to deleting the gateway takes a while, and then refuses.
+        let refuseGateway!: (error: Error) => void
+        deleteModelCatalogSource.mockImplementation(() => new Promise((_, reject) => { refuseGateway = reject }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        // Ask to delete the gateway, confirm, and close the dialog while the answer is still out.
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Delete gateway' }))
+        const gatewayDialog = await screen.findByRole('dialog', { name: 'Delete this gateway?' })
+        fireEvent.click(within(gatewayDialog).getByRole('button', { name: 'Delete' }))
+        await waitFor(() => expect(deleteModelCatalogSource).toHaveBeenCalledTimes(1))
+        fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' })
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+        // Now ask to delete a model: a dialog of its own.
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Delete model' }))
+        const modelDialog = await screen.findByRole('dialog', { name: 'Delete this model?' })
+
+        // The gateway's refusal arrives now. It belongs under the list (its own dialog is gone), not in the model's dialog.
+        const body = JSON.stringify({ error: 'Home Mac and Company Mac still hold a key of this gateway', code: 'gateway-in-use' })
+        await act(async () => { refuseGateway(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'gateway-in-use', body)) })
+
+        expect(modelDialog).toHaveTextContent('Delete this model?')
+        expect(modelDialog).not.toHaveTextContent('still hold a key of this gateway')
+        expect(document.body).toHaveTextContent('Home Mac and Company Mac still hold a key of this gateway')
+        // Once the model's dialog is closed, the refusal is there under the list, in the page's own place for it.
+        fireEvent.click(within(modelDialog).getByRole('button', { name: 'Cancel' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(screen.getByRole('alert')).toHaveTextContent('Home Mac and Company Mac still hold a key of this gateway')
         expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
     })
 
