@@ -645,6 +645,10 @@ describe('SettingsModelsPage (the tick list)', () => {
 
         // The confirmation says it stays off.
         expect(dialog).toHaveTextContent('It stays off')
+        // And what happens to a session that is on another machine's gateway right now: cut off, failing after that, switch back or reopen.
+        expect(dialog).toHaveTextContent('interrupted')
+        expect(dialog).toHaveTextContent('switched back to a model of its own machine or reopened')
+        expect(dialog).not.toHaveTextContent('not touched')
         fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }))
         await waitFor(() => expect(deleteModelCatalog).toHaveBeenCalledTimes(1))
         expect(await screen.findByText('The model list is turned off')).toBeInTheDocument()

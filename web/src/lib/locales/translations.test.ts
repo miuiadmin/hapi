@@ -487,6 +487,27 @@ describe('model settings copy', () => {
         expect(zhCN['settings.models.disable.button']).toBe('停用')
     })
 
+    it('says of turning the list off what happens to sessions on another machine\'s gateway, and where the keys are, in every locale', () => {
+        // Turning the list off revokes every session token: a session that is on another machine's gateway is cut off mid-turn and fails after that.
+        // The confirmation used to say running sessions are not touched, and the docs that the hub keeps the keys.
+        const marks: Record<string, { cut: string; stops: string; untouched: string; keys: string }> = {
+            en: { cut: 'interrupted', stops: 'stop working', untouched: 'not touched', keys: 'keys never leave' },
+            'zh-CN': { cut: '打断', stops: '报错', untouched: '不受影响', keys: '钥匙一直在' },
+            ja: { cut: '中断', stops: '動きません', untouched: '影響しません', keys: '鍵は常に' },
+            ru: { cut: 'прерываются', stops: 'перестанут работать', untouched: 'не затрагиваются', keys: 'ключи всегда остаются' },
+        }
+        for (const [locale, dict] of locales) {
+            const mark = marks[locale]
+            const body = dict['settings.models.disable.confirmBody']
+            const hint = dict['settings.models.disable.hint']
+            expect(body, `${locale} confirmBody says the sessions are cut off`).toContain(mark.cut)
+            expect(body, `${locale} confirmBody no longer says running sessions are not touched`).not.toContain(mark.untouched)
+            expect(body, `${locale} confirmBody says where the keys are`).toContain(mark.keys)
+            expect(hint, `${locale} hint says those sessions stop working`).toContain(mark.stops)
+            expect(hint, `${locale} hint no longer says running sessions are not touched`).not.toContain(mark.untouched)
+        }
+    })
+
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {
         const forbidden = ['环境变量', '默认值', '覆盖', '空跑', 'override', 'dry-run', 'environment variable', 'ANTHROPIC_', 'DEEPSEEK_']
         for (const [locale, dict] of [['en', english], ...dictionaries] as Array<[string, Record<string, string>]>) {
