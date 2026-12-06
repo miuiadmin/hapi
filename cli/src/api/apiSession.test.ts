@@ -3406,3 +3406,71 @@ describe('ApiSessionClient RPC handlers across a reconnect the hub forced', () =
         client.close()
     })
 })
+
+describe('ApiSessionClient hub entry switch while a REST call is in flight on the entry being left', () => {
+    const SESSION = '11111111-1111-4111-8111-111111111111'
+    /** How many REST reads the hub has answered so far. */
+    let answered: number
+    beforeEach(() => {
+        axiosHarness.get.mockReset()
+        axiosHarness.post.mockReset()
+        answered = 0
+        // The hub answers on a later tick, the way an answer over the network arrives — never within the asker's own turn.
+        axiosHarness.get.mockImplementation(async (url: string) => {
+            await new Promise((resolve) => setTimeout(resolve, 1))
+            answered += 1
+            return url.endsWith(`/cli/sessions/${SESSION}`)
+                ? { data: { session: { metadataVersion: 0, metadata: null } } }
+                : { data: { messages: [] } }
+        })
+    })
+    afterEach(() => {
+        axiosHarness.get.mockReset()
+        axiosHarness.post.mockReset()
+    })
+
+    it('an entry switch made while a reconnect is still fetching the metadata on the old entry is final: the old entry\'s late answer does not pull the session back, and the socket is built once', async () => {
+        const { HubEntryManager } = await import('./hubEntryManager')
+        socketHarness.sockets.length = 0
+        const manager = new HubEntryManager({
+            primaryUrl: 'https://primary.example',
+            fallbackUrlsEnv: 'https://fallback-a.example',
+            enablePrimaryProbe: false,
+            stateFilePath: null,
+        })
+        const switches: string[] = []
+        manager.onChange((entry, reason) => switches.push(`${reason} -> ${entry}`))
+        const client = new ApiSessionClient('token', createSession(), { hubEntryManager: manager })
+        const primary = socketHarness.sockets[0]!
+        // The harness's socket connected in the constructor. A second connect on it is a reconnect, which fetches the
+        // session's metadata from the hub: a REST call to the primary is in flight.
+        primary.triggerConnect()
+        expect(axiosHarness.get).toHaveBeenCalledTimes(1)
+
+        // The entry moves to the fallback while that call is in flight — a connect-failure rotation here; the
+        // runner's record (SIGUSR2 → wake) arrives the same way. The socket is built once, for the fallback, and its
+        // connect asks for the metadata there too.
+        expect(manager.selectEntry('https://fallback-a.example', 'connect-failure')).toBe(true)
+        expect(socketHarness.sockets).toHaveLength(2)
+        const fallback = socketHarness.sockets[1]!
+        expect(fallback.url).toBe('https://fallback-a.example/cli')
+        expect(primary.closed).toBe(true)
+        expect(axiosHarness.get).toHaveBeenCalledTimes(2)
+
+        // Both answers arrive. Before, the primary's answer put the primary back, the socket was rebuilt for it and
+        // its connect asked on the primary; the fallback's answer then put the fallback back, and so on — the socket
+        // rebuilt on every switch, for as long as both entries kept answering (with a socket that connects at once
+        // and answers that arrive in the same turn, that was a loop that never let the event loop run).
+        await vi.waitFor(() => expect(answered).toBe(2))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(answered).toBe(2)
+        expect(switches).toEqual(['connect-failure -> https://fallback-a.example'])
+        expect(manager.getActiveBaseUrl()).toBe('https://fallback-a.example')
+        expect(client.currentHubEntry()).toBe('https://fallback-a.example')
+        expect(socketHarness.sockets).toHaveLength(2)
+        expect(fallback.connectCalls).toBe(1)
+
+        client.close()
+        manager.dispose()
+    })
+})

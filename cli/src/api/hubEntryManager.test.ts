@@ -347,6 +347,85 @@ describe('HubEntryManager', () => {
         manager.dispose()
     })
 
+    it('does not put the entry back when the entry a call started on answers after the entry was moved elsewhere meanwhile', async () => {
+        // The entry is moved while calls are in flight all the time: the runner's record arrives (SIGUSR2), the
+        // socket gives up on an entry, a connection flaps, the primary probe brings the primary back. A call sent
+        // on the old entry before that is still in flight, and it can still succeed.
+        const manager = new HubEntryManager({
+            primaryUrl: 'https://primary.example',
+            fallbackUrlsEnv: 'https://fallback-a.example',
+            enablePrimaryProbe: false,
+        })
+        const changes: Array<{ entry: string; reason: HubEntryChangeReason }> = []
+        manager.onChange((entry, reason) => changes.push({ entry, reason }))
+
+        let answerFromPrimary!: (value: unknown) => void
+        const primaryAnswer = new Promise((resolve) => { answerFromPrimary = resolve })
+        const asked: string[] = []
+        const callMadeOnThePrimary = manager.executeRestWithFailover(async (baseUrl) => {
+            asked.push(baseUrl)
+            return await primaryAnswer
+        })
+        expect(asked).toEqual(['https://primary.example'])
+
+        // The entry moves to the fallback while that call is in flight; a call made on the fallback is in flight too.
+        expect(manager.selectEntry('https://fallback-a.example', 'external-sync')).toBe(true)
+        let answerFromFallback!: (value: unknown) => void
+        const fallbackAnswer = new Promise((resolve) => { answerFromFallback = resolve })
+        const callMadeOnTheFallback = manager.executeRestWithFailover(async (baseUrl) => {
+            asked.push(baseUrl)
+            return await fallbackAnswer
+        })
+        expect(asked).toEqual(['https://primary.example', 'https://fallback-a.example'])
+
+        // The primary answers first and the fallback after it. Both answers are returned to their callers; neither
+        // is news about which entry to be on. Before, the primary's answer put the primary back and the
+        // fallback's put the fallback back, and a socket rebuilt on each switch asked again, so two entries
+        // answering took turns at moving the entry for good.
+        answerFromPrimary({ ok: true, from: 'https://primary.example' })
+        answerFromFallback({ ok: true, from: 'https://fallback-a.example' })
+        expect(await callMadeOnThePrimary).toEqual({ ok: true, from: 'https://primary.example' })
+        expect(await callMadeOnTheFallback).toEqual({ ok: true, from: 'https://fallback-a.example' })
+
+        expect(manager.getActiveBaseUrl()).toBe('https://fallback-a.example')
+        expect(changes).toEqual([{ entry: 'https://fallback-a.example', reason: 'external-sync' }])
+
+        manager.dispose()
+    })
+
+    it('promotes the entry a call failed over to only while the entry the call started on is still the active one', async () => {
+        const manager = new HubEntryManager({
+            primaryUrl: 'https://primary.example',
+            fallbackUrlsEnv: 'https://fallback-a.example,https://fallback-b.example',
+            enablePrimaryProbe: false,
+        })
+        const changes: Array<{ entry: string; reason: HubEntryChangeReason }> = []
+        manager.onChange((entry, reason) => changes.push({ entry, reason }))
+
+        // The primary fails with a network error, so the call goes on to fallback-a, which takes its time.
+        let answerFromA!: (value: unknown) => void
+        const answerA = new Promise((resolve) => { answerFromA = resolve })
+        const attempted: string[] = []
+        const call = manager.executeRestWithFailover(async (baseUrl) => {
+            attempted.push(baseUrl)
+            if (baseUrl === 'https://primary.example') {
+                throw Object.assign(new Error('connect ECONNREFUSED'), { isAxiosError: true, code: 'ECONNREFUSED' })
+            }
+            return await answerA
+        })
+        await vi.waitFor(() => expect(attempted).toEqual(['https://primary.example', 'https://fallback-a.example']))
+
+        // Meanwhile the entry is moved to fallback-b (the runner's record, say). fallback-a's answer then arrives:
+        // the call gets its answer, and the entry stays where that newer decision put it.
+        expect(manager.selectEntry('https://fallback-b.example', 'external-sync')).toBe(true)
+        answerFromA({ ok: true, from: 'https://fallback-a.example' })
+        expect(await call).toEqual({ ok: true, from: 'https://fallback-a.example' })
+        expect(manager.getActiveBaseUrl()).toBe('https://fallback-b.example')
+        expect(changes).toEqual([{ entry: 'https://fallback-b.example', reason: 'external-sync' }])
+
+        manager.dispose()
+    })
+
     it('atomically persists active-hub-entry.json and syncs newer runner updates without reverting local failover on stale files', () => {
         const tmpDir = mkdtempSync(join(tmpdir(), 'hapi-hub-entry-'))
         const stateFile = join(tmpDir, 'active-hub-entry.json')
