@@ -602,7 +602,19 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             // And once it is taken, no more: the hub has the token the process holds.
             await h.engine.sendMessage(row.id, { text: 'third' })
             expect(pushes).toBe(2)
-        })    })
+        })
+
+        it('and while the hub still holds the token the process has, a prompt pushes nothing', async () => {
+            const h = make()
+            const { row, token } = await relayed(h, 'token-kept')
+            await token()
+            // The Claude wrapper restarts Claude Code before the next message whenever a plan arrives: a plan is pushed only when it carries a new token.
+            await h.engine.sendMessage(row.id, { text: 'one' })
+            await h.engine.sendMessage(row.id, { text: 'two' })
+            expect(h.configured.slice(1)).toHaveLength(0)
+            expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'one' }), expect.objectContaining({ text: 'two' })])
+        })
+    })
 
     describe('the create route of the web', () => {
         /** The hub's route as the page calls it: `POST /api/machines/:id/spawn`. */
