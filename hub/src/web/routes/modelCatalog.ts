@@ -56,7 +56,12 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
         const engine = catalog(c, getSyncEngine)
         if (engine instanceof Response) return engine
         c.header('Cache-Control', 'no-store')
-        return c.json(await engine.getModelCatalog().status())
+        try {
+            return c.json(await engine.getModelCatalog().status())
+        } catch (error) {
+            // The page must learn why it cannot be told: not a bare 500.
+            return c.json({ error: `The status of the model catalog could not be read: ${error instanceof Error ? error.message : String(error)}`, code: 'catalog-status-unavailable' }, 503)
+        }
     })
 
     /** The hub's record of the calls that went through its entry — of one machine when `machineId` names it. Never a key, a token, or content. */

@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
+import { setSettingsLockMaxAttemptsForTests } from '@hapi/protocol/settingsFileLock'
 import {
     MODEL_LAUNCH_LIMITS,
     ModelLaunchPlanSchema,
@@ -50,6 +51,8 @@ interface Harness {
     listed: Record<string, { claude?: string[]; dsh?: string[] }>
     tokens: number[]
     changed: number
+    /** How many times a runner was asked about its machine. */
+    reads: number
     clock: { now: number }
     deps: ModelCatalogServiceDeps
 }
@@ -78,12 +81,14 @@ async function setup(): Promise<Harness> {
         listed: {},
         tokens: [],
         changed: 0,
+        reads: 0,
         clock: { now: 1_000 },
         deps: null as unknown as ModelCatalogServiceDeps,
     }
     h.deps = {
         dataDir: () => dir,
         collect: async (machineId: string, _request: CollectModelSetupRequest) => {
+            h.reads += 1
             const report = h.reports[machineId] ?? claudeOn(HOME_URL)
             if (report instanceof Error) throw report
             return structuredClone(report)
@@ -120,6 +125,19 @@ async function setup(): Promise<Harness> {
 }
 
 const stored = (h: Harness): ModelCatalog => JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')).modelCatalog as ModelCatalog
+const storedSettings = (h: Harness): Record<string, unknown> => JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')) as Record<string, unknown>
+/** The settings file replaced behind the read cache's back, as a hub that ran before left it. */
+const writeSettings = (h: Harness, settings: Record<string, unknown>): void => {
+    writeFileSync(getSettingsFile(h.dir), JSON.stringify(settings))
+    __resetSettingsReadCacheForTests()
+}
+/** The hub starts again on the same files: a new service over the same directory. */
+const restart = async (h: Harness): Promise<ModelCatalogService> => {
+    __resetSettingsReadCacheForTests()
+    const again = new ModelCatalogService(h.deps)
+    await again.ensureLoaded()
+    return again
+}
 const sourceAt = async (h: Harness, baseUrl: string) => (await h.service.status()).catalog!.sources.find((source) => source.baseUrl === baseUrl)!
 const rowOf = async (h: Harness, model: string, sourceId?: string) =>
     (await h.service.status()).catalog!.models.find((row) => row.model === model && (sourceId === undefined || row.sourceId === sourceId))!
@@ -365,6 +383,26 @@ describe('what the hub hands out', () => {
         expect(pickPlanModels(['a', 'b', 'c'], () => false, () => true, 500)).toEqual(['a', 'b', 'c'])
     })
 
+        it('does not hand out a plan that does not fit the contract — whatever makes it not fit — and asks for no token for it', async () => {
+            const h = await setupWith(200)
+            const errors: string[] = []
+            const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+            // The plan is checked by the contract before it goes out; here the check says no, as it would for a plan too large to carry.
+            h.service = new ModelCatalogService({ ...h.deps, launchPlanParses: () => false })
+            try {
+                const plan = await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 'sess-1', purpose: 'spawn' })
+                expect(plan).toEqual({ sourceId: null, ownGateway: false })
+                expect(h.tokens).toEqual([])
+                expect(errors.join('\n')).toContain('does not fit the contract')
+            } finally {
+                spy.mockRestore()
+            }
+            // The same catalog, checked by the contract itself: the plan goes out, and a token is asked for it.
+            h.service = new ModelCatalogService(h.deps)
+            expect((await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 'sess-1', purpose: 'spawn' }))?.launch).toBeDefined()
+            expect(h.tokens).toHaveLength(1)
+        })
+
     it('offers another machine\'s loopback gateway through the hub while the machine holding its key is connected, and probes it only from that machine', async () => {
         const h = await setup()
         h.reports['m-home'] = claudeOn('http://127.0.0.1:4000', ['home-local-1'])
@@ -438,18 +476,38 @@ describe('what the page can see', () => {
         expect(failed.collectedAt).toBe(first.collectedAt)
         // Said with what the machine was read from last, so the hub restart keeps it.
         expect(stored(h).machines['m-home']?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
-        h.service = new ModelCatalogService(h.deps)
-        await h.service.ensureLoaded()
-        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
 
-        // A read that succeeds clears it.
+        // A read that succeeds clears it — in the same hub process, not only by way of a restart.
         delete h.reports['m-home']
+        h.clock.now += 1000
         await h.service.collectMachine('m-home')
         const good = (await h.service.status()).machines.find((row) => row.machineId === 'm-home')!
         expect(good.lastReadError).toBeNull()
         expect(stored(h).machines['m-home']?.lastReadError).toBeUndefined()
+
+        // Said with what the machine was read from last, so the hub's restart keeps it.
+        h.reports['m-home'] = timeout
+        h.clock.now += 1000
+        await refusal(h.service.collectMachine('m-home', { byOwner: true }))
+        h.service = await restart(h)
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
+        delete h.reports['m-home']
+        await h.service.collectMachine('m-home')
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toBeNull()
         // A machine that cannot be read, and one whose read is under way, are said too.
         expect(await refusal(h.service.collectMachine('m-old', { byOwner: true }))).toMatchObject({ code: 'not-capable' })
+    })
+
+    it('clears the failure of a machine whose very first read failed once its second read succeeds', async () => {
+        const h = await setup()
+        const timeout = Object.assign(new Error('the runner did not answer within 20000 ms'), { name: 'RpcTimeoutError' })
+        h.reports['m-work'] = timeout
+        await refusal(h.service.collectMachine('m-work', { byOwner: true }))
+        const rowOf = async () => (await h.service.status()).machines.find((row) => row.machineId === 'm-work')!
+        expect((await rowOf()).lastReadError).toMatchObject({ code: 'timeout' })
+        delete h.reports['m-work']
+        await h.service.collectMachine('m-work')
+        expect((await rowOf()).lastReadError).toBeNull()
     })
 
     it('answers an error, not a success, when there is no machine to discover a gateway\'s models from', async () => {
@@ -535,6 +593,205 @@ describe('what the page can see', () => {
         expect((await h.service.status()).catalog?.sources).toHaveLength(1)
         const kept = JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')) as { modelCatalogUnreadable?: unknown[] }
         expect(kept.modelCatalogUnreadable).toHaveLength(1)
+    })
+
+    it('a loopback gateway moved to a public address is no longer bound to the machine that reported it: every holder can try it', async () => {
+        const h = await setup()
+        h.reports['m-home'] = claudeOn('http://127.0.0.1:4000', ['local-1'])
+        await h.service.collectMachine('m-home')
+        const local = await sourceAt(h, 'http://127.0.0.1:4000')
+        expect(local.machineId).toBe('m-home')
+        // The owner moves it to where the gateway now lives.
+        await h.service.updateSource(local.id, { baseUrl: 'https://moved.example.com' })
+        // Another machine is read and found to use that address too.
+        h.reports['m-work'] = claudeOn('https://moved.example.com', ['pub-1'])
+        await h.service.collectMachine('m-work')
+        expect((await h.service.status()).catalog?.sources.filter((source) => source.baseUrl.includes('moved.example.com'))).toHaveLength(1)
+        const moved = (await h.service.status()).catalog!.sources.find((source) => source.id === local.id)!
+        expect(moved.machineId).toBeUndefined()
+        // Work holds a key for it now, so work tries it from itself.
+        h.probes.length = 0
+        expect(await h.service.probeMachine('m-work', true)).toEqual({ ok: true })
+        expect(h.probes.flatMap((call) => call.request.sources.map((source) => source.id))).toContain(local.id)
+        // Moved to another address of its own machine instead, it stays that machine's.
+        await h.service.updateSource(local.id, { baseUrl: 'http://127.0.0.1:5000' })
+        expect((await h.service.status()).catalog?.sources.find((source) => source.id === local.id)).toMatchObject({ machineId: 'm-home', baseUrl: 'http://127.0.0.1:5000' })
+    })
+
+    describe('a catalog set aside as unreadable, across a hub restart', () => {
+        const UNREADABLE = { revision: 41, updatedAt: 1, sources: [{ id: 'src_aaaaaaaa', name: 'Mine', baseUrl: 'https://user:pw@127.0.0.1:1', discoveredAt: null }], models: [], machines: {} }
+
+        /** The hub finds a catalog it cannot read, sets it aside, and is restarted. */
+        async function setAsideThenRestart(): Promise<Harness> {
+            const h = await setup()
+            writeSettings(h, { modelCatalog: UNREADABLE })
+            const spy = spyOn(console, 'error').mockImplementation(() => undefined)
+            try {
+                h.service = new ModelCatalogService(h.deps)
+                await h.service.ensureLoaded()
+                expect((await h.service.status()).unreadable).toBe(true)
+                h.service = await restart(h)
+                return h
+            } finally {
+                spy.mockRestore()
+            }
+        }
+
+        it('the status still says so, so the page can offer to acknowledge it', async () => {
+            const h = await setAsideThenRestart()
+            const status = await h.service.status()
+            expect(status.catalog).toBeNull()
+            expect(status.disabled).toBe(false)
+            expect(status.unreadable).toBe(true)
+        })
+
+        it('the page\'s read is refused as that: the runner is not asked, and no read failure is recorded', async () => {
+            const h = await setAsideThenRestart()
+            const refused = await refusal(h.service.collectMachine('m-home', { byOwner: true }))
+            expect(h.reads).toBe(0)
+            expect(refused.code).toBe('catalog-unreadable')
+            expect(JSON.stringify(refused)).not.toContain('lastReadError')
+            expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toBeNull()
+        })
+
+        it('a runner that registers is not read, for a catalog that cannot be written', async () => {
+            const h = await setAsideThenRestart()
+            h.service.handleRpcRegister({ machineId: 'm-home', namespace: 'default', method: 'collect-model-setup' } as never)
+            await delay(60)
+            expect(h.reads).toBe(0)
+            expect(storedSettings(h).modelCatalog).toBeUndefined()
+        })
+
+        it('acknowledged before the restart, it is over: the status says so no more, and a machine can be read', async () => {
+            const h = await setAsideThenRestart()
+            await h.service.acknowledgeUnreadable()
+            h.service = await restart(h)
+            expect((await h.service.status()).unreadable).toBe(false)
+            await h.service.collectMachine('m-home')
+            expect(stored(h).sources).toHaveLength(1)
+        })
+
+        it('when the set-aside copy cannot be written at start, the catalog that could not be read is never written over: the catalog is broken until the hub is restarted', async () => {
+            if (process.getuid?.() === 0) return // root writes into a read-only directory anyway
+            const h = await setup()
+            writeSettings(h, { modelCatalog: UNREADABLE })
+            // The hub starts while its settings cannot be written (a full or read-only disk, say).
+            chmodSync(h.dir, 0o500)
+            // The lock is asked for twice only, so the failed write does not take the lock's full five seconds of retries.
+            setSettingsLockMaxAttemptsForTests(2)
+            const errors: string[] = []
+            const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+            h.service = new ModelCatalogService(h.deps)
+            try {
+                await h.service.ensureLoaded()
+            } finally {
+                chmodSync(h.dir, 0o700)
+                setSettingsLockMaxAttemptsForTests(undefined)
+                spy.mockRestore()
+            }
+            // The hub could not set it aside: it does not pretend there is no catalog — it says the catalog is broken, and why.
+            expect(storedSettings(h).modelCatalog).toEqual(UNREADABLE)
+            expect(await h.service.status()).toMatchObject({ broken: 'unreadable-not-set-aside', catalog: null, unreadable: false })
+            expect(errors.join('\n')).toMatch(/could not be set aside/)
+            // The disk is writable again and a runner registers: nothing is written over the old catalog, and nothing is asked of the runner.
+            await h.service.collectMachine('m-home')
+            expect(h.reads).toBe(0)
+            expect(storedSettings(h).modelCatalog).toEqual(UNREADABLE)
+            await expect(h.service.updateSource('src_aaaaaaaa', { name: 'x' })).rejects.toMatchObject({ code: 'catalog-broken' })
+            // The hub restarts with the disk writable: now the catalog is set aside, and the page is told so.
+            h.service = await restart(h)
+            expect(await h.service.status()).toMatchObject({ broken: null, unreadable: true })
+            expect(storedSettings(h).modelCatalogUnreadable as unknown[]).toHaveLength(1)
+            expect(storedSettings(h).modelCatalog).toBeUndefined()
+        })
+    })
+
+    describe('a session that names a gateway id this version merged away on read', () => {
+        const MERGED = {
+            revision: 3, updatedAt: 1,
+            sources: [
+                { id: 'src_aaaaaaaa', name: 'Home GW', baseUrl: 'https://gw.example.com', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+                { id: 'src_bbbbbbbb', name: 'Work GW', baseUrl: 'https://GW.example.com/', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+            ],
+            models: [
+                { id: 'm_00000001', sourceId: 'src_aaaaaaaa', model: 'home-1', agents: ['claude'], shownInPicker: true, origin: 'machine' },
+                { id: 'm_00000002', sourceId: 'src_bbbbbbbb', model: 'work-1', agents: ['claude'], shownInPicker: true, origin: 'machine' },
+            ],
+            machines: {
+                'm-home': { name: 'Home', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'home-1' }, ownSourceId: 'src_aaaaaaaa' } },
+                'm-work': { name: 'Work', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'work-1' }, ownSourceId: 'src_bbbbbbbb' } },
+            },
+        }
+
+        it('still has its gateway: the merged-away id is kept as a former id of the gateway it became part of', async () => {
+            const h = await setup()
+            writeSettings(h, { modelCatalog: MERGED })
+            h.service = await restart(h)
+            const status = await h.service.status()
+            expect(status.catalog?.sources).toHaveLength(1)
+            expect(status.catalog?.sources[0]).toMatchObject({ id: 'src_aaaaaaaa', formerIds: ['src_bbbbbbbb'] })
+            // A session on work, started before the upgrade, names the gateway id that was merged away.
+            const resumed = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_bbbbbbbb', 'work-1'), sessionId: 'sess-work', purpose: 'spawn' })
+            // The key is on this machine: the session starts on its own gateway as it did before the merge.
+            expect(resumed?.unavailable).toBeUndefined()
+            expect(resumed?.ownGateway).toBe(true)
+            expect(resumed?.sourceId).toBe('src_aaaaaaaa')
+            expect(resumed?.launch?.claude).toMatchObject({ sourceId: 'src_aaaaaaaa', keyHere: true })
+            expect(h.tokens).toEqual([])
+            // Picked by its former id just now: the same gateway (which home holds a key for, both machines having been merged into one).
+            const picked = await h.service.planFor({ machineId: 'm-home', agent: 'claude', model: claudeCatalogValue('src_bbbbbbbb', 'work-1'), sessionId: 'sess-home', purpose: 'switch' })
+            expect(picked).toMatchObject({ sourceId: 'src_aaaaaaaa', ownGateway: true })
+            expect(picked?.unavailable).toBeUndefined()
+            expect(picked?.launch?.claude).toMatchObject({ sourceId: 'src_aaaaaaaa', keyHere: true })
+            // The picker marks the session's model — named by the former id — as its current one.
+            const rows = (await h.service.listClaudeModels('m-work', { model: claudeCatalogValue('src_bbbbbbbb', 'work-1'), modelSourceId: 'src_bbbbbbbb' }))!.availableModels!
+            expect(rows.some((row) => row.isCurrent && row.value === claudeCatalogValue('src_aaaaaaaa', 'work-1'))).toBe(true)
+        })
+
+        it('a session on the second of two machines that shared one loopback gateway still runs on the gateway of its own machine', async () => {
+            const h = await setup()
+            writeSettings(h, {
+                modelCatalog: {
+                    revision: 3, updatedAt: 1,
+                    sources: [{ id: 'src_cccccccc', name: 'Local', baseUrl: 'http://127.0.0.1:4000', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null }],
+                    models: [{ id: 'm_00000003', sourceId: 'src_cccccccc', model: 'local-1', agents: ['claude'], shownInPicker: true, origin: 'machine' }],
+                    machines: {
+                        'm-home': { name: 'Home', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'local-1' }, ownSourceId: 'src_cccccccc' } },
+                        'm-work': { name: 'Work', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'local-1' }, ownSourceId: 'src_cccccccc' } },
+                    },
+                },
+            })
+            h.service = await restart(h)
+            expect((await h.service.status()).catalog?.sources).toHaveLength(2)
+            // A session on work, started before the upgrade, names the one gateway there was: on work it is work's own.
+            const resumed = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_cccccccc', 'local-1'), sessionId: 'sess-work', purpose: 'spawn' })
+            expect(resumed?.ownGateway).toBe(true)
+            expect(resumed?.unavailable).toBeUndefined()
+            expect(h.tokens).toEqual([])
+            // Home asleep: the session on work still starts, the key being work's own.
+            h.machines.get('m-home')!.active = false
+            const alone = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue('src_cccccccc', 'local-1'), sessionId: 'sess-work-2', purpose: 'spawn' })
+            expect(alone?.unavailable).toBeUndefined()
+            expect(alone?.ownGateway).toBe(true)
+        })
+    })
+
+    describe('a hub whose start could not take the stored keys out, and whose settings file cannot be read', () => {
+        it('still answers the status, with the reason', async () => {
+            const h = await setup()
+            writeFileSync(getSettingsFile(h.dir), '{ "modelCatalog": { "revision": 1, ')
+            __resetSettingsReadCacheForTests()
+            const spy = spyOn(console, 'error').mockImplementation(() => undefined)
+            try {
+                h.service = new ModelCatalogService(h.deps)
+                h.service.markBroken('migration-failed')
+                await h.service.ensureLoaded()
+                // Whether the owner switched the catalog off cannot be said; the rest can.
+                expect(await h.service.status()).toMatchObject({ broken: 'migration-failed', catalog: null, disabled: null, unreadable: false })
+            } finally {
+                spy.mockRestore()
+            }
+        })
     })
 })
 })

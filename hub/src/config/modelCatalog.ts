@@ -912,7 +912,26 @@ export function readdressSource(catalog: ModelCatalog, sourceId: string, baseUrl
     const other = catalog.sources.find((candidate) => candidate.id !== sourceId && sameGateway(candidate, { ...source, baseUrl: normalized }))
     if (other) return { moved: false, takenBy: other.id }
     source.baseUrl = addressAsWritten(baseUrl)
+    // Which machine a gateway is the own one of follows its address, not the address it used to have: the first
+    // machine that holds its key (several holders on a loopback address are split into one gateway each when
+    // the catalog is read again).
+    if (!isLoopbackGatewayUrl(normalized)) delete source.machineId
+    else {
+        const holders = machinesHoldingOf(catalog, sourceId)
+        if (holders.length > 0) source.machineId = holders[0]
+        else delete source.machineId
+    }
     return { moved: true }
+}
+
+/**
+ * The gateway an id stands for, as the catalog holds it now: an id that was
+ * merged into another gateway on read (a former id of it) is that gateway's;
+ * any other id is itself.
+ */
+export function canonicalGatewayId(catalog: ModelCatalog, id: string): string {
+    if (catalog.sources.some((source) => source.id === id)) return id
+    return catalog.sources.find((source) => source.formerIds?.includes(id))?.id ?? id
 }
 
 /** Every machine that holds a key for a gateway, for either agent, in the order of the catalog's records. */
@@ -1076,7 +1095,8 @@ function splitLoopback(catalog: ModelCatalog): void {
             }
             catalog.sources.push(split)
             for (const row of rows) {
-                const copy: ModelCatalogModel = { ...structuredClone(row), id: derivedId('m', row.id, other), sourceId: id, shownInPicker: true }
+                // Shown on the other machine's gateway when it runs on it — unless the owner decided about the tick.
+                const copy: ModelCatalogModel = { ...structuredClone(row), id: derivedId('m', row.id, other), sourceId: id, shownInPicker: row.tickChosen === true ? row.shownInPicker : true }
                 if (!machineUses(catalog, other, row)) continue
                 catalog.models.push(copy)
             }
@@ -1113,6 +1133,9 @@ function mergeByAddress(catalog: ModelCatalog): void {
         if (isAutoName(keep) && !isAutoName(gone)) keep.name = gone.name
         else if (isAutoName(keep) && isAutoName(gone) && !keep.name.endsWith('的网关') && gone.name.endsWith('的网关')) keep.name = gone.name
         if (keep.discoveredAt === null) keep.discoveredAt = gone.discoveredAt
+        // Sessions and tokens that name the gateway that was merged away mean the one that remains.
+        keep.formerIds = [...new Set([...(keep.formerIds ?? []), gone.id, ...(gone.formerIds ?? [])])]
+        if (keep.formerIds.length === 0) delete keep.formerIds
         const goneRows = catalog.models.filter((row) => row.sourceId === gone.id)
         for (const row of goneRows) {
             const into = catalog.models.find((candidate) => candidate !== row && candidate.sourceId === keep.id && candidate.model === row.model)
@@ -1121,7 +1144,10 @@ function mergeByAddress(catalog: ModelCatalog): void {
             Object.assign(into, {
                 ...into,
                 agents: [...new Set([...into.agents, ...row.agents])].sort(),
-                shownInPicker: into.shownInPicker || row.shownInPicker,
+                // The owner's tick is theirs: a side they decided about says what is shown (the kept gateway's side, if both did).
+                shownInPicker: row.tickChosen === true && into.tickChosen !== true
+                    ? row.shownInPicker
+                    : (into.tickChosen === true ? into.shownInPicker : (into.shownInPicker || row.shownInPicker)),
                 tickChosen: into.tickChosen === true || row.tickChosen === true ? true : (into.tickChosen ?? row.tickChosen),
                 origin: rank[into.origin] <= rank[row.origin] ? into.origin : row.origin,
                 name: into.name ?? row.name,

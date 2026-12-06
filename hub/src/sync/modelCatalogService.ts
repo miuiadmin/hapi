@@ -4,7 +4,13 @@ import {
     MODEL_CATALOG_READ_VERSION,
     MODEL_RELAY_AUDIT_DAYS,
     ModelLaunchPlanSchema,
+    catalogRouteName,
+    claudeCatalogValue,
     claudeModelString,
+    dshModelValue,
+    parseClaudeCatalogValue,
+    parseDshModelValue,
+    sourceIdOfCatalogRoute,
     type AddModelCatalogModelRequest,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
@@ -26,6 +32,7 @@ import {
 import type { ClaudeModelsResponse, DshModelsResponse } from '@hapi/protocol/apiTypes'
 import {
     acknowledgeUnreadableCatalog,
+    canonicalGatewayId,
     disableModelCatalog,
     machineReportOf,
     machinesHoldingOf,
@@ -33,6 +40,7 @@ import {
     mergeCollectedSetup,
     mergeProbedModels,
     readModelCatalogDisabled,
+    readModelCatalogUnreadable,
     readdressSource,
     gatewayNameTaken,
     normalizeGatewayUrl,
@@ -100,6 +108,11 @@ export interface ModelCatalogServiceDeps {
     /** Calls between runners: gives a session its token for the gateways whose key is on another machine. Absent in a hub without the relay. */
     relay?: ModelRelayService | null
     now?: () => number
+    /**
+     * Whether a launch plan fits the contract, as the hub checks every plan before it hands it out. Default: the
+     * contract's own schema. Given so that what happens to a plan that does not fit can be told apart from the plans.
+     */
+    launchPlanParses?: (launch: ModelLaunchPlan) => boolean
 }
 
 export interface SpawnPlanContext {
@@ -249,6 +262,7 @@ export class ModelCatalogService {
     markBroken(reason: NonNullable<ModelCatalogStatusResponse['broken']>): void {
         this.broken = reason
         this.catalog = null
+        this.unreadablePending = false
         this.deps.relay?.setCatalog(null)
     }
 
@@ -269,7 +283,11 @@ export class ModelCatalogService {
                 let read: ModelCatalog | null = null
                 if (dataDir) {
                     const state = await readModelCatalogState(dataDir)
-                    if (state.kind === 'ok') read = state.catalog
+                    // Marked broken while this read was under way (the hub's start could not take the stored keys out):
+                    // the catalog is not touched. One that cannot be read is not set aside either — it may be the very
+                    // one that still holds the keys, and the migration, when it is tried again, only looks at the catalog itself.
+                    if (this.broken) read = null
+                    else if (state.kind === 'ok') read = state.catalog
                     else if (state.kind === 'unreadable') {
                         // Said with where it does not fit the contract, never with what is in it; set aside whole.
                         console.error(`[MODEL CATALOG] the stored catalog cannot be read (it does not fit the contract at ${state.paths.slice(0, 5).join(', ')}); it is set aside under "modelCatalogUnreadable", and nothing is written in its place until this is acknowledged on the page`)
@@ -277,7 +295,11 @@ export class ModelCatalogService {
                             await setUnreadableCatalogAside(dataDir, state.raw, this.now)
                             this.unreadablePending = true
                         } catch (error) {
-                            this.warn(`could not set the unreadable catalog aside: ${describe(error)}`)
+                            // Not set aside, and not "there is no catalog" either: the old one is still where it was, and the
+                            // next write would go over it. The catalog is broken until the hub is restarted with its settings
+                            // writable again (the start then sets it aside).
+                            console.error(`[MODEL CATALOG] the stored catalog cannot be read, and could not be set aside (${describe(error)}): the catalog is not served, and nothing is written over the old one, until the hub is restarted with its settings writable again`)
+                            this.markBroken('unreadable-not-set-aside')
                         }
                     }
                 }
@@ -298,6 +320,23 @@ export class ModelCatalogService {
     private async isSwitchedOff(): Promise<boolean> {
         const dataDir = this.deps.dataDir()
         return dataDir ? await readModelCatalogDisabled(dataDir) : false
+    }
+
+    /**
+     * A catalog that could not be read was set aside and the owner has not
+     * acknowledged it. Kept in memory while the hub runs, and read from the
+     * settings file otherwise — so a hub that restarts still knows, and still
+     * writes nothing in its place.
+     */
+    private async isUnreadable(): Promise<boolean> {
+        if (this.unreadablePending) return true
+        const dataDir = this.deps.dataDir()
+        if (!dataDir) return false
+        try {
+            return await readModelCatalogUnreadable(dataDir)
+        } catch {
+            return false
+        }
     }
 
     private async commit(mutate: CatalogMutation): Promise<ModelCatalog | null> {
@@ -461,8 +500,8 @@ export class ModelCatalogService {
             409,
             { lastReadError: { at: this.now(), code } },
         )
-        if (this.broken || this.unreadablePending) {
-            // Asked for from the page: said. Otherwise simply nothing.
+        if (this.broken || await this.isUnreadable()) {
+            // Asked for from the page: said. Otherwise simply nothing — the runner is not asked.
             if (options.byOwner) {
                 if (this.broken) this.assertServable()
                 throw unreadableRefused()
@@ -486,7 +525,11 @@ export class ModelCatalogService {
             const name = machineName(machine)
             await this.commit((current) => ({ catalog: mergeCollectedSetup(current, machineId, name, report, this.now(), { ...(fingerprint ? { setupFingerprint: fingerprint } : {}), readWith: MODEL_CATALOG_READ_VERSION }), result: null, ...(switchedOn ? { switchedOnByOwner: true } : {}) }))
             read = true
+            // Read: an earlier failure is no longer "the last read".
+            this.lastReadErrors.delete(machineId)
         } catch (error) {
+            // Refused because a catalog that could not be read waits for the owner: not a failure of the runner's.
+            if (error instanceof ModelCatalogError && error.code === 'catalog-unreadable') throw error
             const code = readErrorCode(error)
             this.warn(`could not read the gateways and models of machine ${machineId}: ${describe(error)}`)
             await this.noteReadError(machineId, code)
@@ -591,7 +634,9 @@ export class ModelCatalogService {
     async discover(sourceId: string, machineId?: string): Promise<void> {
         this.assertServable()
         const catalog = await this.load()
-        if (!catalog || !catalog.sources.some((source) => source.id === sourceId)) {
+        if (!catalog) throw new ModelCatalogError('gateway-not-found', 'This gateway is not in the catalog')
+        sourceId = canonicalGatewayId(catalog, sourceId)
+        if (!catalog.sources.some((source) => source.id === sourceId)) {
             throw new ModelCatalogError('gateway-not-found', 'This gateway is not in the catalog')
         }
         const holdsKey = (id: string): boolean => {
@@ -629,6 +674,41 @@ export class ModelCatalogService {
     // Sessions
     // -----------------------------------------------------------------------
 
+    /**
+     * The gateway a session names, as the catalog holds it now. An id that was
+     * merged into another gateway when the catalog was read is that gateway's
+     * (a former id of it). And a loopback gateway that was one for two machines
+     * and is now split: a session of the second machine's, started when there
+     * was one, means the one on its own machine — when the session is being
+     * started again on what it already has, not when the owner picks just now.
+     */
+    private gatewayNamed(catalog: ModelCatalog, machineId: string, sourceId: string | null | undefined, ownLoopbackOfThisMachine: boolean): string | null {
+        if (!sourceId) return null
+        const id = canonicalGatewayId(catalog, sourceId)
+        if (!ownLoopbackOfThisMachine) return id
+        const named = catalog.sources.find((candidate) => candidate.id === id)
+        if (named?.machineId !== undefined && named.machineId !== machineId) {
+            const own = catalog.sources.find((candidate) => candidate.machineId === machineId && normalizeGatewayUrl(candidate.baseUrl) === normalizeGatewayUrl(named.baseUrl))
+            if (own) return own.id
+        }
+        return id
+    }
+
+    /** A session's model value with the gateway it names put as the catalog holds it now. */
+    private modelNamed(catalog: ModelCatalog, machineId: string, model: string | null | undefined, ownLoopbackOfThisMachine: boolean): string | null | undefined {
+        if (typeof model !== 'string') return model
+        const claude = parseClaudeCatalogValue(model)
+        if (claude) {
+            const id = this.gatewayNamed(catalog, machineId, claude.sourceId, ownLoopbackOfThisMachine)
+            return id === claude.sourceId ? model : claudeCatalogValue(id!, claude.model)
+        }
+        const dsh = parseDshModelValue(model)
+        const sourceId = dsh ? sourceIdOfCatalogRoute(dsh.route) : null
+        if (!dsh || !sourceId) return model
+        const id = this.gatewayNamed(catalog, machineId, sourceId, ownLoopbackOfThisMachine)
+        return id === sourceId ? model : dshModelValue(catalogRouteName(id!), dsh.modelId)
+    }
+
     async planFor(ctx: SpawnPlanContext): Promise<CatalogPlan | null> {
         if (ctx.agent !== 'claude' && ctx.agent !== 'dsh') return null
         const catalog = await this.load()
@@ -636,12 +716,14 @@ export class ModelCatalogService {
         const session = ctx.sessionId ? this.deps.getSession(ctx.sessionId) : undefined
         // A token belongs to a session: with no session to give it to, only what is on this machine can be used.
         const online = ctx.sessionId ? this.isOnline : (): boolean => false
+        // What the session names, as the catalog holds it now (a gateway merged away on read; see `gatewayNamed`).
+        const startingAnew = (ctx.purpose ?? 'spawn') !== 'switch'
         const plan = buildModelLaunchPlan({
             catalog,
             machineId: ctx.machineId,
             agent: ctx.agent,
-            model: ctx.model ?? null,
-            modelSourceId: session?.metadata?.modelSourceId ?? null,
+            model: this.modelNamed(catalog, ctx.machineId, ctx.model ?? null, startingAnew),
+            modelSourceId: this.gatewayNamed(catalog, ctx.machineId, session?.metadata?.modelSourceId ?? null, startingAnew),
             online,
             purpose: ctx.purpose ?? 'spawn',
             // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
@@ -649,9 +731,10 @@ export class ModelCatalogService {
         })
         // A plan the contract would refuse is never handed out: the runner would refuse the whole session
         // ("Invalid session launch plan"). Checked before a session token is asked for.
-        if (plan.launch && !ModelLaunchPlanSchema.safeParse(plan.launch).success) {
-            const issues = ModelLaunchPlanSchema.safeParse(plan.launch)
-            const why = issues.success ? '' : (issues.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).slice(0, 3).join('; '))
+        const fitsContract = this.deps.launchPlanParses ?? ((launch: ModelLaunchPlan) => ModelLaunchPlanSchema.safeParse(launch).success)
+        if (plan.launch && !fitsContract(plan.launch)) {
+            const parsed = ModelLaunchPlanSchema.safeParse(plan.launch)
+            const why = parsed.success ? 'it did not pass the check the hub was given' : (parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).slice(0, 3).join('; '))
             console.error(`[MODEL CATALOG] the launch plan for a ${ctx.agent} session on machine ${ctx.machineId} does not fit the contract (${why}); it is not handed out and the session starts as without the catalog`)
             return { sourceId: null, ownGateway: false }
         }
@@ -694,7 +777,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: claudePickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: claudePickerRows(catalog, machineId, this.isOnline, this.asTheCatalogNames(catalog, machineId, current)),
         }
     }
 
@@ -707,8 +790,16 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: dshPickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: dshPickerRows(catalog, machineId, this.isOnline, this.asTheCatalogNames(catalog, machineId, current)),
         }
+    }
+
+    /** A session's current model with the gateway it names put as the catalog holds it now, so its row is the one marked current. */
+    private asTheCatalogNames(catalog: ModelCatalog, machineId: string, current?: CurrentModel): CurrentModel | undefined {
+        if (!current) return current
+        const model = this.modelNamed(catalog, machineId, current.model, true)
+        const modelSourceId = this.gatewayNamed(catalog, machineId, current.modelSourceId, true)
+        return model === current.model && modelSourceId === (current.modelSourceId ?? null) ? current : { ...current, model, modelSourceId }
     }
 
     // -----------------------------------------------------------------------
@@ -753,15 +844,25 @@ export class ModelCatalogService {
                 holds: catalog ? this.holdsOf(catalog, machineId) : { claude: null, dsh: [] },
             })
         }
+        // Whether the owner switched the catalog off, and whether a catalog waits to be acknowledged, is in the settings file.
+        // The page must learn why a broken catalog is not served even when that file cannot be read: best effort then.
+        let disabled: boolean | null = null
+        let unreadable = this.unreadablePending
+        try {
+            disabled = await this.isSwitchedOff()
+            unreadable = unreadable || await this.isUnreadable()
+        } catch (error) {
+            if (!this.broken) throw error
+        }
         return {
             catalog: catalog
                 // A gateway as it is stored: nothing in it is a secret, and no key is shown — there is none to show.
                 ? { revision: catalog.revision, updatedAt: catalog.updatedAt, sources: catalog.sources.map((source) => ({ ...source })), models: catalog.models.map((model) => ({ ...model })) }
                 : null,
             machines: rows,
-            disabled: await this.isSwitchedOff(),
+            disabled,
             broken: this.broken,
-            unreadable: this.unreadablePending,
+            unreadable,
         }
     }
 
@@ -782,6 +883,8 @@ export class ModelCatalogService {
 
     /** The owner saw that the stored catalog could not be read: the set-aside copy stays, and the hub may write a new catalog. */
     async acknowledgeUnreadable(): Promise<ModelCatalogStatusResponse> {
+        // Nothing to acknowledge on a broken hub: the catalog was not touched, so nothing was set aside.
+        this.assertServable()
         const dataDir = this.deps.dataDir()
         if (dataDir) await acknowledgeUnreadableCatalog(dataDir)
         this.unreadablePending = false
@@ -800,7 +903,7 @@ export class ModelCatalogService {
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
-            const source = next.sources.find((candidate) => candidate.id === sourceId)
+            const source = next.sources.find((candidate) => candidate.id === canonicalGatewayId(next, sourceId))
             if (!source) throw new Error('Gateway not found')
             if (patch.name && gatewayNameTaken(next, patch.name, sourceId)) {
                 throw new ModelCatalogError('name-taken', `Another gateway is named "${patch.name}" already`)
@@ -829,6 +932,7 @@ export class ModelCatalogService {
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
+            sourceId = canonicalGatewayId(next, sourceId)
             const source = next.sources.find((candidate) => candidate.id === sourceId)
             if (!source) throw new Error('Gateway not found')
             const holders = machinesHoldingOf(next, sourceId)

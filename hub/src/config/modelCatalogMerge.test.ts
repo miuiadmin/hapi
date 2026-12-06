@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ModelCatalog } from '@hapi/protocol/modelCatalog'
-import { keyHoldersOf, mergeCollectedSetup, readModelCatalog, type MachineReport } from './modelCatalog'
+import { canonicalGatewayId, keyHoldersOf, mergeCollectedSetup, readModelCatalog, type MachineReport } from './modelCatalog'
 import { __resetSettingsReadCacheForTests, getSettingsFile } from './settings'
 
 /**
@@ -111,5 +111,68 @@ describe('a catalog stored by an earlier version, read now', () => {
         // Read again: the same ids — the split does not depend on when it is read.
         const again = read({ modelCatalog: split })!
         expect(again.sources.map((source) => [source.id, source.machineId])).toEqual(split.sources.map((source) => [source.id, source.machineId]))
+        // No alias for the id the second machine's gateway was split off: that id is the first machine's gateway still.
+        expect(split.sources.every((source) => source.formerIds === undefined)).toBe(true)
     })
+
+    it('keeps the id each spelling was merged away under as a former id of the gateway it became part of, and names the gateway such an id stands for', () => {
+        const catalog: ModelCatalog = {
+            revision: 7, updatedAt: 1,
+            sources: [
+                { id: 'src_aaaaaaaa', name: 'My gateway', baseUrl: 'https://gw.example.com', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+                { id: 'src_bbbbbbbb', name: 'gw.example.com', baseUrl: 'https://GW.example.com/', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: true }, discoveredAt: null },
+                { id: 'src_cccccccc', name: 'gw.example.com (2)', baseUrl: 'https://gw.example.com:443', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+                { id: 'src_dddddddd', name: 'Other', baseUrl: 'https://other.example.com', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null, formerIds: ['src_eeeeeeee'] },
+            ],
+            models: [], machines: {},
+        }
+        const merged = read({ modelCatalog: catalog })!
+        expect(merged.sources.map((source) => source.id)).toEqual(['src_aaaaaaaa', 'src_dddddddd'])
+        // The ids merged into the first gateway, in the order they went; a gateway nothing was merged into keeps what it had.
+        expect(merged.sources[0]!.formerIds).toEqual(['src_bbbbbbbb', 'src_cccccccc'])
+        expect(merged.sources[1]!.formerIds).toEqual(['src_eeeeeeee'])
+        // What an id stands for: a former id is the gateway it became part of; anything else is itself.
+        for (const former of ['src_bbbbbbbb', 'src_cccccccc']) expect(canonicalGatewayId(merged, former)).toBe('src_aaaaaaaa')
+        expect(canonicalGatewayId(merged, 'src_aaaaaaaa')).toBe('src_aaaaaaaa')
+        expect(canonicalGatewayId(merged, 'src_eeeeeeee')).toBe('src_dddddddd')
+        expect(canonicalGatewayId(merged, 'src_dddddddd')).toBe('src_dddddddd')
+        expect(canonicalGatewayId(merged, 'src_zzzzzzzz')).toBe('src_zzzzzzzz')
+        // A catalog without former ids: every id is its own.
+        const plain = mergeCollectedSetup(null, 'home', 'Home', claudeOn('https://home.example.com'), 1, { readWith: 3 })
+        expect(canonicalGatewayId(plain, plain.sources[0]!.id)).toBe(plain.sources[0]!.id)
+    })
+
+    it("keeps the owner's untick when two spellings are merged: the other spelling having the model in use does not tick it", () => {
+        const catalog: ModelCatalog = {
+            revision: 3, updatedAt: 1,
+            sources: [
+                { id: 'src_aaaaaaaa', name: 'Home GW', baseUrl: 'https://gw.example.com', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+                { id: 'src_bbbbbbbb', name: 'Work GW', baseUrl: 'https://GW.example.com/', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+            ],
+            models: [
+                // The owner unticked x on the first spelling.
+                { id: 'm_00000001', sourceId: 'src_aaaaaaaa', model: 'x', agents: ['claude'], shownInPicker: false, tickChosen: true, origin: 'machine' },
+                // Work runs on x, filed under the other spelling.
+                { id: 'm_00000002', sourceId: 'src_bbbbbbbb', model: 'x', agents: ['claude'], shownInPicker: true, origin: 'machine' },
+            ],
+            machines: {
+                'm-home': { name: 'Home', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'x' }, ownSourceId: 'src_aaaaaaaa' } },
+                'm-work': { name: 'Work', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'x' }, ownSourceId: 'src_bbbbbbbb' } },
+            },
+        }
+        const merged = read({ modelCatalog: catalog })!
+        const row = merged.models.find((model) => model.model === 'x')!
+        expect(merged.models.filter((model) => model.model === 'x')).toHaveLength(1)
+        expect(row).toMatchObject({ shownInPicker: false, tickChosen: true })
+        // And a later read of a machine that runs on it does not tick it either: the tick is the owner's.
+        const again = mergeCollectedSetup(merged, 'm-work', 'Work', claudeOn('https://gw.example.com', 'x'), 2, { readWith: 3 })
+        expect(again.models.find((model) => model.model === 'x')).toMatchObject({ shownInPicker: false, tickChosen: true })
+        // The other way round: ticked by the owner on one side, in use on the other: shown, as the owner decided.
+        const ticked: ModelCatalog = { ...catalog, models: [{ ...catalog.models[0]!, shownInPicker: true }, { ...catalog.models[1]!, shownInPicker: false }] }
+        expect(read({ modelCatalog: ticked })!.models.find((model) => model.model === 'x')).toMatchObject({ shownInPicker: true, tickChosen: true })
+        // Neither side decided: in use on either is enough, as before.
+        const undecided: ModelCatalog = { ...catalog, models: [{ ...catalog.models[0]!, tickChosen: undefined }, { ...catalog.models[1]!, shownInPicker: false }] }
+        expect(read({ modelCatalog: undecided })!.models.find((model) => model.model === 'x')?.shownInPicker).toBe(false)
+    })
+
 })

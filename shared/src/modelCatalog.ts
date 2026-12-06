@@ -186,6 +186,13 @@ export const ModelCatalogSourceSchema = z.object({
      * other gateway.
      */
     machineId: z.string().min(1).max(128).optional(),
+    /**
+     * Ids of gateways that were merged into this one when the catalog was
+     * read (the same address, spelled another way): their models, sessions
+     * and tokens are this gateway's. A session or a token that names one of
+     * these means this gateway.
+     */
+    formerIds: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).max(64).optional(),
     /** Set once a machine was read that holds a Claude Code key for this gateway. */
     claude: z.object({
         /** Which environment variable Claude Code reads the key from on the machines that use this gateway. */
@@ -706,15 +713,23 @@ export const ModelCatalogStatusResponseSchema = z.object({
      * restarts does not bring it back, and machines answer the model lists
      * themselves again. Only reading a machine from the page switches it on.
      */
-    disabled: z.boolean(),
     /**
-     * Why the catalog is not served at all, or `null` when it is.
-     * `migration-failed`: the hub's start could not take the keys an earlier
-     * version stored out of its settings file (tried twice) — the catalog is
-     * then neither read, changed, planned nor relayed until that is fixed and
-     * the hub restarted; every other change answers 503 `catalog-broken`.
+     * The owner switched the catalog off. `null` when the hub cannot say —
+     * the catalog is broken and the settings file cannot be read.
      */
-    broken: z.enum(['migration-failed']).nullable(),
+    disabled: z.boolean().nullable(),
+    /**
+     * Why the catalog is not served at all, or `null` when it is. In either
+     * case the catalog is neither read, changed, planned nor relayed until
+     * the hub is restarted with the cause fixed; every change answers 503
+     * `catalog-broken`.
+     * `migration-failed`: the hub's start could not take the keys an earlier
+     * version stored out of its settings file (tried twice).
+     * `unreadable-not-set-aside`: a stored catalog cannot be read and could
+     * not be set aside either (the settings file could not be written); the
+     * catalog is left whole where it is, and nothing is written over it.
+     */
+    broken: z.enum(['migration-failed', 'unreadable-not-set-aside']).nullable(),
     /**
      * A catalog stored in the settings file could not be read (a later build
      * changed its shape, or one entry does not fit the contract). It was set
