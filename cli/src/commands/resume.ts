@@ -374,10 +374,31 @@ export function askToResumeAnyway(
  * says not to ask says yes; where nobody can be asked (no terminal) the
  * answer is no. `asked` says whether the question was put at all.
  */
-export async function confirmCatalogModelResume(args: readonly string[], ask: () => Promise<boolean> = askToResumeAnyway): Promise<{ confirmed: boolean; asked: boolean }> {
-    if (args.some((arg) => RESUME_DONT_ASK_FLAGS.has(arg))) return { confirmed: true, asked: false }
+export async function confirmCatalogModelResume(
+    args: readonly string[],
+    ask: () => Promise<boolean> = askToResumeAnyway,
+    dontAsk: boolean = args.some((arg) => RESUME_DONT_ASK_FLAGS.has(arg))
+): Promise<{ confirmed: boolean; asked: boolean }> {
+    if (dontAsk) return { confirmed: true, asked: false }
     if (!process.stdin.isTTY) return { confirmed: false, asked: false }
     return { confirmed: await ask(), asked: true }
+}
+
+export interface CatalogModelResumeOptions {
+    /**
+     * Whether the flags that say not to ask were given. By default that is
+     * read from `args`; a command that consumes those flags itself says so.
+     */
+    dontAsk?: boolean
+    /** The command that resumes the session here without asking: said when nobody could be asked. */
+    wayOn?: string
+}
+
+/** The flags that say not to ask among what a command was given — only what came before `--`, since what follows is another program's. */
+export function dontAskFlagGiven(commandArgs: readonly string[]): boolean {
+    const separator = commandArgs.indexOf('--')
+    const own = separator === -1 ? commandArgs : commandArgs.slice(0, separator)
+    return own.some((arg) => RESUME_DONT_ASK_FLAGS.has(arg))
 }
 
 /**
@@ -385,17 +406,17 @@ export async function confirmCatalogModelResume(args: readonly string[], ask: ()
  * catalog, and say whether to go on: only once that is confirmed. Without a
  * terminal to confirm on the session is not resumed, and the way on is said.
  */
-export async function checkCatalogModelBeforeLocalResume(target: LocalResumeTarget, args: readonly string[]): Promise<boolean> {
+export async function checkCatalogModelBeforeLocalResume(target: LocalResumeTarget, args: readonly string[], options: CatalogModelResumeOptions = {}): Promise<boolean> {
     const onCatalog = catalogModelValue(target.flavor, target.model)
     if (!onCatalog) return true
     console.log(chalk.yellow(catalogModelNotice(target.sessionId, onCatalog)))
-    const { confirmed, asked } = await confirmCatalogModelResume(args)
+    const { confirmed, asked } = await confirmCatalogModelResume(args, askToResumeAnyway, options.dontAsk ?? dontAskFlagGiven(args))
     if (confirmed) return true
     if (asked) {
         console.log(chalk.gray('Not resumed.'))
         return false
     }
-    throw new Error(`Not resumed: no terminal to confirm on. To resume it here anyway: hapi resume ${target.sessionId} --yolo`)
+    throw new Error(`Not resumed: no terminal to confirm on. To resume it here anyway: ${options.wayOn ?? `hapi resume ${target.sessionId} --yolo`}`)
 }
 
 export const resumeCommand: CommandDefinition = {
