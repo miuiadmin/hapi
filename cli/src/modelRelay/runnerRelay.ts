@@ -46,7 +46,8 @@ export const RELAY_MAX_CONCURRENT_CALLS = 64
  *     so that nothing and nobody else stands between this runner and the
  *     gateway, and a cancel reaches the gateway at once; the hub is told at
  *     once that the call was taken (`ack`), and a gateway that answers nothing
- *     for three minutes, or stops answering for two, is given up on;
+ *     for three minutes, or stops answering for five, is given up on — by this
+ *     file's own waits, not by the runtime's;
  *   · a call is aborted at once when the hub says so; one audit line per call
  *     in this runner's log — never a key or a token;
  *   · the socket does not take its being open for granted: it follows the
@@ -111,6 +112,15 @@ function audit(fields: Record<string, unknown>): void {
 
 /** Response headers that described the transport in between or the gateway's own encoding, which the fetch here has undone. */
 const NOT_FORWARDED_RESPONSE_HEADERS: ReadonlySet<string> = new Set(['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'content-length', 'content-encoding'])
+
+/**
+ * Bun's `fetch` keeps an idle timer on the socket of a request: when nothing has moved on it for five minutes — counted
+ * in whole minutes, so 241 to 300 s after the last byte (Bun 1.3.14, measured) — the request fails with a timeout.
+ * That is another wait on a gateway that has gone quiet: it comes before this file's own, or level with it, and says
+ * the gateway could not be reached. It is switched off for this one request, so that the two waits a call has are the
+ * ones below: the answer's first byte, and its silences. A `fetch` that does not know the option ignores it.
+ */
+const withoutTheRuntimeIdleTimer: { timeout?: false } = { timeout: false }
 
 const withStreamId = (id: number, bytes: Uint8Array): Uint8Array => {
     const out = new Uint8Array(4 + bytes.byteLength)
@@ -501,6 +511,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             }, ttfbTimeoutMs)
             ttfbTimer.unref?.()
             const upstream = await fetchImpl(`${source.gatewayBase}${frame.path}`, {
+                ...withoutTheRuntimeIdleTimer,
                 method: frame.method,
                 headers: upstreamHeaders,
                 body: requestBody.byteLength ? new Uint8Array(requestBody.buffer as ArrayBuffer, requestBody.byteOffset, requestBody.byteLength) : undefined,

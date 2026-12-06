@@ -2384,7 +2384,7 @@ describe('startRunnerRelay', () => {
          */
         function slowGateway() {
             const state = { say: (_text: string) => {}, finish: () => {}, letGo: false }
-            const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+            const asked = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
                 const signal = init?.signal ?? null
                 const stream = new ReadableStream<Uint8Array>({
                     start(controller) {
@@ -2397,8 +2397,8 @@ describe('startRunnerRelay', () => {
                     },
                 })
                 return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
-            }) as unknown as typeof globalThis.fetch
-            return { fetchImpl, state }
+            })
+            return { fetchImpl: asked as unknown as typeof globalThis.fetch, asked, state }
         }
 
         /** Lets the runner get on with what it was told without moving the clock. */
@@ -2428,6 +2428,8 @@ describe('startRunnerRelay', () => {
         async function begunCall(socket: FakeSocket, source: ReturnType<typeof gateway>, slow: ReturnType<typeof slowGateway>, standing: number, id: number): Promise<void> {
             socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
             await until(() => socket.textFrames().some((frame) => frame.t === 'head' && frame.id === id))
+            // The runtime's own idle timer on the request's socket is switched off: were it not, it would end a silent answer before this watch (see runnerUpstreamOnBun.bun.test.ts, which runs the real fetch).
+            expect(slow.asked.mock.calls[0]?.[1]).toMatchObject({ timeout: false })
             slow.state.say('event: message_start\n')
             await flush()
             expect(new TextDecoder().decode(socket.payloadOf(id))).toBe('event: message_start\n')
