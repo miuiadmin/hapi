@@ -760,9 +760,17 @@ export function extractSearchableMessageText(
     return null
 }
 
-/** Output a reader can consume. Bookkeeping, reasoning and tool traffic do not
- * create unread activity. Run at durable ingest, never on heartbeat/metadata. */
+/** Output a reader can consume. Bookkeeping, reasoning, live stream snapshots
+ * and tool traffic do not create unread activity. Run at durable ingest,
+ * never on heartbeat/metadata. */
 export function hasUnreadMessageContent(value: unknown): boolean {
+    if (
+        isLiveStreamSnapshot(value)
+        || getTextLiveStreamId(value) !== null
+        || getLiveReasoningStreamId(value) !== null
+    ) {
+        return false
+    }
     const record = unwrapRoleWrappedRecordEnvelope(value)
     if (record?.role !== 'agent' || !isObject(record.content)) return false
     const content = record.content

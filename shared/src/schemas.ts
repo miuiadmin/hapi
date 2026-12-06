@@ -518,7 +518,9 @@ export type AgentStateRequest = z.infer<typeof AgentStateRequestSchema>
 export const AgentStateCompletedRequestSchema = z.object({
     tool: z.string(),
     toolCallId: z.string().optional(),
-    arguments: z.unknown(),
+    arguments: z.unknown().optional(),
+    // Set by hub client projection when large non-interactive tool arguments are omitted.
+    argumentsOmitted: z.boolean().optional(),
     createdAt: z.number().nullish(),
     completedAt: z.number().nullish(),
     status: z.enum(['canceled', 'denied', 'approved', 'resolved']),

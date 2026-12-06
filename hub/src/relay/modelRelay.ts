@@ -113,11 +113,30 @@ interface Stream {
     acked: boolean
     /** The gateway's head came: the wait for a first byte is over. */
     headReceived: boolean
+    sendingInitialBody: boolean
+    initialBodySendFailed: boolean
     keepAlive?: ReturnType<typeof setInterval>
     cap?: ReturnType<typeof setTimeout>
     ackTimer?: ReturnType<typeof setTimeout>
     ttfbTimer?: ReturnType<typeof setTimeout>
     dataIdleTimer?: ReturnType<typeof setTimeout>
+}
+interface BodyStreamQueue {
+    stream: Stream
+    body: Uint8Array
+    offset: number
+}
+interface SocketSendQueue {
+    /** High-priority control frames (ping, pong, ack, abort, open, register, revoke). */
+    control: string[]
+    /** Round-robin ring of streams with pending 64 KiB request body chunks. */
+    bodyStreams: BodyStreamQueue[]
+    /** Next stream index in `bodyStreams` for fair round-robin scheduling. */
+    rrCursor: number
+    /** Scheduled timer for the next micro-batch drain, if pending. */
+    timer: ReturnType<typeof setTimeout> | null
+    /** Re-entrancy guard while flushing. */
+    draining: boolean
 }
 /** What the hub watches on one relay socket to know whether the runner behind it is there. */
 interface SocketWatchdogState {
@@ -194,12 +213,21 @@ const MODEL_RELAY_DRAIN_TIMEOUT_MS = 60_000
 const DEFAULT_STREAM_HIGH_WATER_MARK_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_WS_BUFFERED_BYTES = 16 * 1024 * 1024
 const DEFAULT_SAVE_DEBOUNCE_MS = 250
+/** Number of 64 KiB body chunks written per round-robin micro-batch before yielding to control frames & timers. */
+const DEFAULT_BODY_BATCH_CHUNKS = 4
 const RELAY_REPLACED_CLOSE_REASON = 'replaced by a newer connection of the same runner'
 const MACHINE_ID = /^[A-Za-z0-9_-]{1,128}$/
 const HOP_BY_HOP = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'content-length', 'proxy-authorization'])
 const TOKEN_PLACES = ['authorization', 'x-api-key', 'x-goog-api-key']
 const sha = (value: string): string => createHash('sha256').update(value).digest('hex')
 const utf8 = new TextEncoder()
+
+function parsePositiveMsEnv(name: string): number | undefined {
+    const raw = process.env[name]
+    if (!raw) return undefined
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined
+}
 
 export interface ModelRelayDeps {
     /** Whether `machineId` is a machine this hub knows (a runner may only open a relay socket for itself). */
@@ -250,6 +278,8 @@ export interface ModelRelayDeps {
     streamHighWaterMarkBytes?: number
     /** How much may wait on one runner socket before a call is not handed to it. */
     maxWsBufferedBytes?: number
+    /** Max 64 KiB request-body chunks sent per micro-batch before yielding for control frames. */
+    bodyBatchChunks?: number
     /** Writes of the token file and the record of calls wait this long for more to write with them. */
     saveDebounceMs?: number
     now?: () => number
@@ -270,6 +300,8 @@ export class ModelRelayService {
     private readonly sockets = new Map<string, RelaySocket>()
     /** Per relay socket: what the hub watches to know the runner is there. */
     private readonly socketState = new Map<RelaySocket, SocketWatchdogState>()
+    /** Per-socket priority control + round-robin body chunk send queues. */
+    private readonly sendQueues = new Map<RelaySocket, SocketSendQueue>()
     /** A replaced runner socket that still answers calls, and when it is let go of. */
     private readonly draining = new Map<RelaySocket, ReturnType<typeof setTimeout>>()
     private readonly sessions = new Map<string, SessionRecord>()
@@ -316,6 +348,7 @@ export class ModelRelayService {
     private readonly dataIdleTimeoutMs: number
     private readonly streamHighWaterMarkBytes: number
     private readonly maxWsBufferedBytes: number
+    private readonly bodyBatchChunks: number
     private readonly saveDebounceMs: number
     private nextId = 1
     private timers: Array<ReturnType<typeof setInterval>> = []
@@ -338,12 +371,13 @@ export class ModelRelayService {
         this.pingMs = deps.pingMs ?? MODEL_RELAY_PING_MS
         this.pongTimeoutMs = deps.pongTimeoutMs ?? MODEL_RELAY_PONG_TIMEOUT_MS
         this.enforceAppPong = deps.pongTimeoutMs !== undefined
-        this.ackTimeoutMs = deps.ackTimeoutMs ?? MODEL_RELAY_ACK_TIMEOUT_MS
+        this.ackTimeoutMs = deps.ackTimeoutMs ?? parsePositiveMsEnv('HAPI_MODEL_RELAY_ACK_TIMEOUT_MS') ?? MODEL_RELAY_ACK_TIMEOUT_MS
         this.enforceAckTimeout = deps.ackRequired ?? deps.ackTimeoutMs !== undefined
         this.ttfbTimeoutMs = deps.ttfbTimeoutMs ?? MODEL_RELAY_TTFB_TIMEOUT_MS
-        this.dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+        this.dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? parsePositiveMsEnv('HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS') ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
         this.streamHighWaterMarkBytes = deps.streamHighWaterMarkBytes ?? DEFAULT_STREAM_HIGH_WATER_MARK_BYTES
         this.maxWsBufferedBytes = deps.maxWsBufferedBytes ?? DEFAULT_MAX_WS_BUFFERED_BYTES
+        this.bodyBatchChunks = Math.max(1, Math.floor(deps.bodyBatchChunks ?? DEFAULT_BODY_BATCH_CHUNKS))
         this.saveDebounceMs = deps.saveDebounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS
         const dir = deps.dataDir
         this.tokenFile = dir ? `${dir}/model-relay-tokens.json` : undefined
@@ -778,6 +812,7 @@ export class ModelRelayService {
     onClose(ws: RelaySocket, code: number, reason: string): void {
         clearInterval(ws.data.relayPing)
         this.socketState.delete(ws)
+        this.clearSocketQueue(ws)
         const drainTimer = this.draining.get(ws)
         if (drainTimer) {
             clearTimeout(drainTimer)
@@ -870,7 +905,24 @@ export class ModelRelayService {
         let stream!: Stream
         const answer = new ReadableStream<Uint8Array>({
             start: (controller) => {
-                stream = { id, ws: holder, sessionId: found.sessionId, gateway, caller, model, controller, bytesIn: body.byteLength, bytesOut: 0, startedAt: this.now(), done: false, status: null, acked: false, headReceived: false }
+                stream = {
+                    id,
+                    ws: holder,
+                    sessionId: found.sessionId,
+                    gateway,
+                    caller,
+                    model,
+                    controller,
+                    bytesIn: body.byteLength,
+                    bytesOut: 0,
+                    startedAt: this.now(),
+                    done: false,
+                    status: null,
+                    acked: false,
+                    headReceived: false,
+                    sendingInitialBody: false,
+                    initialBodySendFailed: false,
+                }
             },
             // The session went away: tell the runner at once.
             cancel: () => this.abortAt(stream, 'cancelled'),
@@ -886,13 +938,24 @@ export class ModelRelayService {
             if (!HOP_BY_HOP.has(lower) && !TOKEN_PLACES.includes(lower)) headers[lower] = value
         })
         this.streams.set(id, stream)
-        const told = this.send(holder, { t: 'open', id, session: found.sessionId, tokenHash: found.token.hash, authStyle, source: gateway, method: req.method, path: rest, headers, bodyBytes: body.byteLength })
-        // Chunk request bodies at 64 KiB so multi-megabyte prompts stay well
-        // below Cloudflare's 1 MiB single WS frame cap and never head-of-line
-        // block control frames (abort/ping) on the shared relay socket.
-        let handed = told
-        for (let offset = 0; handed && offset < body.byteLength; offset += MODEL_RELAY_BODY_CHUNK_BYTES) {
-            handed = this.send(holder, this.withStreamId(id, body.subarray(offset, Math.min(offset + MODEL_RELAY_BODY_CHUNK_BYTES, body.byteLength))))
+        const openSent = this.enqueueControl(holder, JSON.stringify({
+            t: 'open',
+            id,
+            session: found.sessionId,
+            tokenHash: found.token.hash,
+            authStyle,
+            source: gateway,
+            method: req.method,
+            path: rest,
+            headers,
+            bodyBytes: body.byteLength,
+        }))
+        let handed = openSent
+        if (handed && body.byteLength > 0) {
+            stream.sendingInitialBody = true
+            handed = this.enqueueBody(holder, stream, body)
+            stream.sendingInitialBody = false
+            if (stream.initialBodySendFailed) handed = false
         }
         if (!handed) {
             // Bun dropped a frame: the runner has half a call at most. The call is ended here and now,
@@ -913,39 +976,10 @@ export class ModelRelayService {
                 },
             })
         }
-        stream.keepAlive = setInterval(() => this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.KEEP_ALIVE, {})), MODEL_RELAY_KEEP_ALIVE_MS)
-        stream.ackTimer = setTimeout(() => {
-            if (stream.done || stream.acked || stream.headReceived) return
-            const state = this.socketState.get(holder)
-            if (holder.readyState !== 1 || state?.supportsProtocolV2 || this.enforceAckTimeout) {
-                this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key did not acknowledge the call in time" }))
-                this.abortAt(stream, 'error', 'runner ack timeout', 'runner-ack-timeout')
-                this.closeController(stream)
-                return
-            }
-            // Legacy runner compatibility: probe transport liveness instead of killing slow prefills.
-            try {
-                holder.ping()
-            } catch {
-                this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key went away" }))
-                this.abortAt(stream, 'error', 'runner went away', 'holder-went-away')
-                this.closeController(stream)
-            }
-        }, this.ackTimeoutMs)
-        stream.ackTimer.unref?.()
-        stream.ttfbTimer = setTimeout(() => {
-            if (stream.done || stream.headReceived) return
-            this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway did not respond within ${Math.round(this.ttfbTimeoutMs / 1000)} s` }))
-            this.abortAt(stream, 'error', `ttfb timeout (${this.ttfbTimeoutMs} ms)`, 'gateway-first-byte-timeout')
-            this.closeController(stream)
-        }, this.ttfbTimeoutMs)
-        stream.ttfbTimer.unref?.()
-        stream.cap = setTimeout(() => {
-            if (stream.done) return
-            this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the call ran past the hub's limit of ${Math.round(this.maxCallMs / 1000)} s` }))
-            this.abortAt(stream, 'error', `over the hub's limit of ${this.maxCallMs} ms`, 'hub-time-limit')
-            this.closeController(stream)
-        }, this.maxCallMs)
+        // Start ACK_TIMEOUT immediately after `open` is sent — do not wait for
+        // multi-MiB request bodies to finish streaming (the v2 runner ACKs on
+        // `open` receipt before reading the body).
+        this.startStreamTimers(stream, holder)
         req.signal.addEventListener('abort', () => this.abortAt(stream, 'cancelled'))
 
         return new Response(answer, {
@@ -1034,14 +1068,197 @@ export class ModelRelayService {
 
     /**
      * A frame to a runner that must reach it (a registration, a withdrawal), and whether it is on its
-     * way. Bun's `send` answers 0 for a message it dropped (too much waiting on that socket already)
-     * and throws on a socket that is no longer open; either way the runner will not get it, and the
-     * socket is closed so that the runner connects again — its `onOpen` tells it every token anew.
+     * way. Enqueued on the high-priority control lane so it jumps ahead of any queued request body
+     * chunks. If Bun drops it, close the socket so the runner reconnects cleanly.
      */
     private tell(ws: RelaySocket, frame: Record<string, unknown>): boolean {
-        const queued = this.send(ws, frame)
+        const queued = this.enqueueControl(ws, JSON.stringify(frame))
         if (!queued) this.dropConnection(ws)
         return queued
+    }
+
+    private getSocketQueue(ws: RelaySocket): SocketSendQueue {
+        let queue = this.sendQueues.get(ws)
+        if (!queue) {
+            queue = {
+                control: [],
+                bodyStreams: [],
+                rrCursor: 0,
+                timer: null,
+                draining: false,
+            }
+            this.sendQueues.set(ws, queue)
+        }
+        return queue
+    }
+
+    private clearSocketQueue(ws: RelaySocket): void {
+        const queue = this.sendQueues.get(ws)
+        if (!queue) return
+        if (queue.timer) {
+            clearTimeout(queue.timer)
+            queue.timer = null
+        }
+        queue.control.length = 0
+        queue.bodyStreams.length = 0
+        this.sendQueues.delete(ws)
+    }
+
+    private dropStreamBody(ws: RelaySocket, streamId: number): void {
+        const queue = this.sendQueues.get(ws)
+        if (!queue || queue.bodyStreams.length === 0) return
+        const idx = queue.bodyStreams.findIndex((entry) => entry.stream.id === streamId)
+        if (idx === -1) return
+        queue.bodyStreams.splice(idx, 1)
+        if (queue.bodyStreams.length === 0) {
+            queue.rrCursor = 0
+            if (queue.timer) {
+                clearTimeout(queue.timer)
+                queue.timer = null
+            }
+        } else if (idx < queue.rrCursor) {
+            queue.rrCursor -= 1
+        } else {
+            queue.rrCursor %= queue.bodyStreams.length
+        }
+    }
+
+    /**
+     * Enqueue a high-priority control frame (ping/pong/ack/abort/open/register/revoke)
+     * and flush the control lane immediately so control frames always jump ahead of
+     * any queued request body chunks.
+     */
+    private enqueueControl(ws: RelaySocket, payload: string): boolean {
+        if (ws.readyState !== 1) return false
+        const queue = this.getSocketQueue(ws)
+        queue.control.push(payload)
+        return this.flushControl(ws, queue)
+    }
+
+    private flushControl(ws: RelaySocket, queue: SocketSendQueue): boolean {
+        let lastOk = true
+        while (queue.control.length > 0) {
+            const frame = queue.control.shift()!
+            lastOk = this.sendRaw(ws, frame)
+            if (!lastOk) break
+        }
+        return lastOk
+    }
+
+    private enqueueBody(ws: RelaySocket, stream: Stream, body: Uint8Array): boolean {
+        if (body.byteLength === 0) return true
+        const queue = this.getSocketQueue(ws)
+        queue.bodyStreams.push({ stream, body, offset: 0 })
+        // If another micro-batch drain is already scheduled on this socket, join
+        // its round-robin ring instead of bursting extra synchronous chunks.
+        if (queue.timer === null && !queue.draining) {
+            this.drainSocketQueue(ws, queue)
+        }
+        return !stream.initialBodySendFailed
+    }
+
+    private drainSocketQueue(ws: RelaySocket, queue: SocketSendQueue): void {
+        if (queue.draining) return
+        queue.draining = true
+        try {
+            this.flushControl(ws, queue)
+            let sentChunks = 0
+            while (sentChunks < this.bodyBatchChunks && queue.bodyStreams.length > 0) {
+                // Control frames always preempt every body chunk.
+                this.flushControl(ws, queue)
+                if (ws.readyState !== 1) break
+                const index = queue.rrCursor % queue.bodyStreams.length
+                const entry = queue.bodyStreams[index]!
+                if (entry.stream.done || entry.offset >= entry.body.byteLength) {
+                    queue.bodyStreams.splice(index, 1)
+                    queue.rrCursor = queue.bodyStreams.length === 0 ? 0 : index % queue.bodyStreams.length
+                    continue
+                }
+                const nextOffset = Math.min(entry.offset + MODEL_RELAY_BODY_CHUNK_BYTES, entry.body.byteLength)
+                const chunk = entry.body.subarray(entry.offset, nextOffset)
+                if (!this.sendRaw(ws, this.withStreamId(entry.stream.id, chunk))) {
+                    queue.bodyStreams.splice(index, 1)
+                    queue.rrCursor = queue.bodyStreams.length === 0 ? 0 : index % queue.bodyStreams.length
+                    if (entry.stream.sendingInitialBody) {
+                        entry.stream.initialBodySendFailed = true
+                    } else {
+                        this.emit(entry.stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key could not be reached just now" }))
+                        this.finish(entry.stream, 'error', 'a frame to the holder was dropped', 'holder-frame-dropped')
+                        this.closeController(entry.stream)
+                        this.dropConnection(ws)
+                    }
+                    break
+                }
+                entry.offset = nextOffset
+                sentChunks += 1
+                if (entry.offset >= entry.body.byteLength) {
+                    queue.bodyStreams.splice(index, 1)
+                    queue.rrCursor = queue.bodyStreams.length === 0 ? 0 : index % queue.bodyStreams.length
+                } else {
+                    queue.rrCursor = (index + 1) % queue.bodyStreams.length
+                }
+            }
+            this.flushControl(ws, queue)
+            if (queue.bodyStreams.length > 0 && ws.readyState === 1 && queue.timer === null) {
+                queue.timer = setTimeout(() => {
+                    queue.timer = null
+                    this.drainSocketQueue(ws, queue)
+                }, 0)
+                queue.timer.unref?.()
+            }
+        } finally {
+            queue.draining = false
+        }
+    }
+
+    private startStreamTimers(stream: Stream, ws: RelaySocket): void {
+        stream.keepAlive = setInterval(() => this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.KEEP_ALIVE, {})), MODEL_RELAY_KEEP_ALIVE_MS)
+        if (!stream.acked && !stream.headReceived) {
+            stream.ackTimer = setTimeout(() => {
+                if (stream.done || stream.acked || stream.headReceived) return
+                const state = this.socketState.get(ws)
+                if (ws.readyState !== 1 || state?.supportsProtocolV2 || this.enforceAckTimeout) {
+                    this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key did not acknowledge the call in time" }))
+                    this.abortAt(stream, 'error', 'runner ack timeout', 'runner-ack-timeout')
+                    this.closeController(stream)
+                    return
+                }
+                // Legacy runner compatibility: probe transport liveness instead of killing slow prefills.
+                try {
+                    ws.ping()
+                } catch {
+                    this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key went away" }))
+                    this.abortAt(stream, 'error', 'runner went away', 'holder-went-away')
+                    this.closeController(stream)
+                }
+            }, this.ackTimeoutMs)
+            stream.ackTimer.unref?.()
+        }
+        stream.ttfbTimer = setTimeout(() => {
+            if (stream.done || stream.headReceived) return
+            this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway did not respond within ${Math.round(this.ttfbTimeoutMs / 1000)} s` }))
+            this.abortAt(stream, 'error', `ttfb timeout (${this.ttfbTimeoutMs} ms)`, 'gateway-first-byte-timeout')
+            this.closeController(stream)
+        }, this.ttfbTimeoutMs)
+        stream.ttfbTimer.unref?.()
+        stream.cap = setTimeout(() => {
+            if (stream.done) return
+            this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the call ran past the hub's limit of ${Math.round(this.maxCallMs / 1000)} s` }))
+            this.abortAt(stream, 'error', `over the hub's limit of ${this.maxCallMs} ms`, 'hub-time-limit')
+            this.closeController(stream)
+        }, this.maxCallMs)
+    }
+
+    private clearStreamTimers(stream: Stream): void {
+        clearInterval(stream.keepAlive)
+        clearTimeout(stream.cap)
+        clearTimeout(stream.ackTimer)
+        clearTimeout(stream.ttfbTimer)
+        clearTimeout(stream.dataIdleTimer)
+    }
+
+    private sendRaw(ws: RelaySocket, frame: string | Uint8Array): boolean {
+        try { return ws.send(frame) !== 0 } catch { return false }
     }
 
     /**
@@ -1052,7 +1269,8 @@ export class ModelRelayService {
      * socket that is gone, and for a message with nothing in it (which nothing here sends).
      */
     private send(ws: RelaySocket, frame: Record<string, unknown> | Uint8Array): boolean {
-        try { return ws.send(frame instanceof Uint8Array ? frame : JSON.stringify(frame)) !== 0 } catch { return false }
+        if (frame instanceof Uint8Array) return this.sendRaw(ws, frame)
+        return this.enqueueControl(ws, JSON.stringify(frame))
     }
 
     private dropConnection(ws: RelaySocket, code = 4002, reason = 'the hub could not get a frame through'): void {
@@ -1198,11 +1416,8 @@ export class ModelRelayService {
         if (stream.done) return
         stream.done = true
         this.streams.delete(stream.id)
-        clearInterval(stream.keepAlive)
-        clearTimeout(stream.cap)
-        clearTimeout(stream.ackTimer)
-        clearTimeout(stream.ttfbTimer)
-        clearTimeout(stream.dataIdleTimer)
+        this.dropStreamBody(stream.ws, stream.id)
+        this.clearStreamTimers(stream)
         this.audit.add({
             at: this.now(),
             sessionId: stream.sessionId,

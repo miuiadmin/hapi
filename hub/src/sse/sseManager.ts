@@ -4,6 +4,7 @@ import { stripLargeInlineImagePreview } from '../sync/attachmentPreviews'
 import type { SyncEvent } from '../sync/syncEngine'
 import type { VisibilityState } from '../visibility/visibilityTracker'
 import type { VisibilityTracker } from '../visibility/visibilityTracker'
+import { toSummaryOnlySessionUpdatedEvent } from '../web/clientSession'
 
 export type SSESubscription = {
     id: string
@@ -387,10 +388,16 @@ export class SSEManager {
                     }
                     newestSnapshotSlot.set(snapshotKey, replay.length)
                 }
+                const replayEvent = connection.summaryOnly && entry.event.type === 'session-updated'
+                    ? toSummaryOnlySessionUpdatedEvent(entry.event)
+                    : entry.event
+                const replaySerialized = replayEvent === entry.event
+                    ? entry.serialized
+                    : JSON.stringify(replayEvent)
                 replay.push({
-                    event: entry.event,
+                    event: replayEvent,
                     eventId: this.eventIdFor(entry.seq, connection.namespace),
-                    serialized: entry.serialized
+                    serialized: replaySerialized
                 })
             }
         }
@@ -567,6 +574,9 @@ export class SSEManager {
         const eventBytes = serialized.length * 2
         let hiddenMarker: SyncEvent | null = null
         let hiddenMarkerSerialized = ''
+        let summaryOnlyEvent: SyncEvent | null = null
+        let summaryOnlySerialized = ''
+        let summaryOnlyBytes = 0
         for (const connection of this.connections.values()) {
             if (!this.shouldSend(connection, broadcastEvent)) {
                 continue
@@ -617,6 +627,21 @@ export class SSEManager {
                     || connection.inflightBytes >= PENDING_COMPACT_MIN_BYTES)
             ) {
                 connection.pending = []
+            }
+
+            if (connection.summaryOnly && broadcastEvent.type === 'session-updated') {
+                if (summaryOnlyEvent === null) {
+                    summaryOnlyEvent = toSummaryOnlySessionUpdatedEvent(broadcastEvent)
+                    if (summaryOnlyEvent === broadcastEvent) {
+                        summaryOnlySerialized = serialized
+                        summaryOnlyBytes = eventBytes
+                    } else {
+                        summaryOnlySerialized = JSON.stringify(summaryOnlyEvent)
+                        summaryOnlyBytes = summaryOnlySerialized.length * 2
+                    }
+                }
+                this.deliverTo(connection, summaryOnlyEvent, eventId, summaryOnlySerialized, summaryOnlyBytes)
+                continue
             }
 
             this.deliverTo(connection, broadcastEvent, eventId, serialized, eventBytes)

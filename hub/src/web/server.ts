@@ -1,4 +1,4 @@
-import { Hono } from 'hono'
+import { Hono, type MiddlewareHandler } from 'hono'
 import { compress } from 'hono/compress'
 import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
@@ -52,7 +52,11 @@ import { MODEL_RELAY_MAX_BODY_BYTES, MODEL_RELAY_RUNNER_PATH } from '@hapi/proto
 import type { ModelRelayService } from '../relay/modelRelay'
 import { createWorkGraphRoutes } from './routes/workGraph'
 import { createTelemetryRoutes } from './routes/telemetry'
-import { createPerfTimingMiddleware } from './perfTimingMiddleware'
+import {
+    createPerfTimingMiddleware,
+    isLowValueEndpointPath,
+    shouldSkipLowValueRequest
+} from './perfTimingMiddleware'
 import type { SSEManager } from '../sse/sseManager'
 import type { VisibilityTracker } from '../visibility/visibilityTracker'
 import type { Server as BunServer, ServerWebSocket } from 'bun'
@@ -343,6 +347,33 @@ async function serveEmbeddedAsset(
     })
 }
 
+export function createFilteredRequestLogger(
+    printFn: (str: string, ...rest: string[]) => void = console.log,
+    options?: { now?: () => number }
+): MiddlewareHandler<WebAppEnv> {
+    const honoLogger = logger(printFn)
+    const now = options?.now ?? (() => performance.now())
+    return async (c, next) => {
+        const path = c.req.path
+        if (!isLowValueEndpointPath(path)) {
+            return honoLogger(c, next)
+        }
+        const startedAt = now()
+        try {
+            await next()
+        } finally {
+            const totalMs = now() - startedAt
+            const status = c.res?.status ?? 0
+            if (!shouldSkipLowValueRequest(path, status, totalMs)) {
+                const elapsed = totalMs < 1000
+                    ? `${Math.round(totalMs)}ms`
+                    : `${(totalMs / 1000).toFixed(2)}s`
+                printFn(`--> ${c.req.method} ${path} ${status} ${elapsed}`)
+            }
+        }
+    }
+}
+
 export function createWebApp(options: {
     getSyncEngine: () => SyncEngine | null
     getSseManager: () => SSEManager | null
@@ -370,7 +401,7 @@ export function createWebApp(options: {
         options.store.telemetry.recordHubSample(sample)
     }))
 
-    app.use('*', logger())
+    app.use('*', createFilteredRequestLogger())
 
     const configuration = getConfiguration()
     const corsOrigins = options.corsOrigins ?? configuration.corsOrigins

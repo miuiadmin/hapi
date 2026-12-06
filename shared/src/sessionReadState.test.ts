@@ -14,6 +14,31 @@ describe('read activity contract', () => {
         expect(hasUnreadMessageContent({ role: 'user', content: { type: 'text', text: 'Prompt' } })).toBe(false)
     })
 
+    it('excludes live text snapshots and live reasoning snapshots while accepting settled snapshots (R3-05)', () => {
+        const agent = (data: unknown) => ({ role: 'agent', content: { type: 'codex', data } })
+        // Live text snapshots (codex + direct text envelope) must NOT trigger unread / content_revision bumps.
+        expect(hasUnreadMessageContent(agent({
+            type: 'message', id: 'stream-1', message: 'streaming chunk', streamSnapshot: true, live: true
+        }))).toBe(false)
+        expect(hasUnreadMessageContent(agent({
+            type: 'message', id: 'stream-1', message: 'streaming chunk', live: true
+        }))).toBe(false)
+        expect(hasUnreadMessageContent({
+            role: 'agent', content: { type: 'text', text: 'streaming chunk', streamId: 'stream-2', streamSnapshot: true, live: true }
+        })).toBe(false)
+        // Live reasoning snapshots must NOT trigger unread / content_revision bumps.
+        expect(hasUnreadMessageContent(agent({
+            type: 'reasoning', id: 'reason-1', message: 'thinking...', live: true
+        }))).toBe(false)
+        // Settled text snapshot (no live:true) MUST trigger unread / content_revision once.
+        expect(hasUnreadMessageContent(agent({
+            type: 'message', id: 'stream-1', message: 'final settled answer', streamSnapshot: true
+        }))).toBe(true)
+        expect(hasUnreadMessageContent(agent({
+            type: 'message', id: 'stream-1', message: 'final settled answer', streamSnapshot: true, live: false
+        }))).toBe(true)
+    })
+
     it('matches Claude visible text and failures while excluding hidden transcript records', () => {
         const output = (data: unknown) => ({ role: 'agent', content: { type: 'output', data } })
         const answer = { type: 'assistant', message: { content: [{ type: 'text', text: 'answer' }] } }

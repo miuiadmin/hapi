@@ -10,7 +10,9 @@ import {
     DSH_PROTOCOLS,
     MODEL_CALL_PREFIX,
     MODEL_CATALOG_READ_VERSION,
+    MODEL_RELAY_ACK_TIMEOUT_MS,
     MODEL_RELAY_AUDIT_DAYS,
+    MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_MAX_CALL_MS,
@@ -312,6 +314,8 @@ describe('model catalog contract', () => {
         expect(MODEL_RELAY_MAX_CALL_MS).toBe(30 * 60_000)
         expect(MODEL_RELAY_TOKEN_IDLE_MS).toBe(12 * 60 * 60_000)
         expect(MODEL_RELAY_MAX_BODY_BYTES).toBe(32 * 1024 * 1024)
+        expect(MODEL_RELAY_ACK_TIMEOUT_MS).toBe(30_000)
+        expect(MODEL_RELAY_DATA_IDLE_TIMEOUT_MS).toBe(360_000)
         expect(MODEL_RELAY_AUDIT_DAYS).toBe(7)
     })
 

@@ -1059,7 +1059,7 @@ export const MODEL_RELAY_PONG_TIMEOUT_MS = 30_000
  * build from before this never says ack: for it the wait ends with a WebSocket ping — asking whether
  * the socket is still there — and the call goes on.
  */
-export const MODEL_RELAY_ACK_TIMEOUT_MS = 10_000
+export const MODEL_RELAY_ACK_TIMEOUT_MS = 30_000
 /**
  * How long the hub and the runner each wait for the gateway's answer to begin (covers long-thinking
  * model prefill); after it the call is an error, `gateway-first-byte-timeout`.
@@ -1069,7 +1069,7 @@ export const MODEL_RELAY_TTFB_TIMEOUT_MS = 180_000
  * The longest silence allowed inside the gateway's answer once it began; after it the call is an
  * error, `gateway-stream-idle-timeout`.
  */
-export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 120_000
+export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 360_000
 /** The request body goes to the runner in binary frames of this many bytes, each in front of its stream id: no single WebSocket frame is anywhere near a CDN's one-megabyte limit, and a big body never holds up the small frames behind it. */
 export const MODEL_RELAY_BODY_CHUNK_BYTES = 64 * 1024
 /** Where a runner keeps its relay socket to the hub. */

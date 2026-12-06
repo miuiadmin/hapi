@@ -86,7 +86,8 @@ export function createMachinesRoutes(
 
         const namespace = c.get('namespace')
         const machines = engine.getOnlineMachinesByNamespace(namespace)
-        return jsonWithWeakEtag(c, { machines })
+        const etagMachines = machines.map(({ activeAt: _volatileActiveAt, ...stable }) => stable)
+        return jsonWithWeakEtag(c, { machines }, { etagSource: etagMachines })
     })
 
     app.get('/machines/:id/usage-query/settings', async (c) => {

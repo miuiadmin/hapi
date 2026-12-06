@@ -1152,4 +1152,168 @@ describe('SSEManager OPT-24c hardening (heartbeat close, in-place ring folding, 
         expect(manager.hasSubscription('hung-drain')).toBe(false)
         expect(closed).toBe(1)
     })
+
+    it('slims session-updated broadcasts and replays for summaryOnly=1 subscribers while preserving full payloads for detail subscribers (R3-05)', () => {
+        const manager = new SSEManager(0, new VisibilityTracker())
+        const summaryReceived: Array<{ event: SyncEvent; eventId?: string; serialized?: string }> = []
+        const detailReceived: Array<{ event: SyncEvent; serialized?: string }> = []
+
+        manager.subscribe({
+            id: 'global-summary',
+            namespace: 'default',
+            all: true,
+            summaryOnly: true,
+            visibility: 'visible',
+            send: (event, eventId, serialized) => {
+                summaryReceived.push({ event, eventId, serialized })
+            },
+            sendHeartbeat: () => {}
+        })
+        manager.subscribe({
+            id: 'session-detail',
+            namespace: 'default',
+            all: false,
+            sessionId: 's1',
+            visibility: 'visible',
+            send: (event, _eventId, serialized) => {
+                detailReceived.push({ event, serialized })
+            },
+            sendHeartbeat: () => {}
+        })
+
+        // Seed cursor before fat updates so we can also test replay slimming.
+        manager.broadcast({ type: 'session-updated', sessionId: 's0', namespace: 'default' })
+        const cursor = summaryReceived[0]?.eventId!
+
+        const fatFullEvent: SyncEvent = {
+            type: 'session-updated',
+            sessionId: 's1',
+            namespace: 'default',
+            data: {
+                id: 's1',
+                namespace: 'default',
+                seq: 1,
+                createdAt: 100,
+                updatedAt: 200,
+                active: true,
+                activeAt: 200,
+                metadataVersion: 2,
+                agentStateVersion: 3,
+                thinking: false,
+                thinkingAt: 0,
+                model: null,
+                modelReasoningEffort: null,
+                effort: null,
+                serviceTier: null,
+                metadata: {
+                    path: '/work/repo',
+                    host: 'dev.example.com',
+                    tools: Array.from({ length: 100 }, (_, i) => `tool_${i}`),
+                    conversationHistoryEntryIds: { a: 'e1' },
+                    happyHomeDir: '/tmp/hapi'
+                },
+                agentState: {
+                    controlledByUser: false,
+                    requests: {
+                        pending1: { tool: 'AskUserQuestion', arguments: { q: 'continue?' }, createdAt: 10 }
+                    },
+                    completedRequests: {
+                        done1: { tool: 'Write', arguments: { content: 'x'.repeat(4096) }, status: 'approved', completedAt: 5 }
+                    }
+                }
+            }
+        }
+
+        const fatPatchEvent: SyncEvent = {
+            type: 'session-updated',
+            sessionId: 's1',
+            namespace: 'default',
+            data: {
+                metadata: {
+                    version: 3,
+                    value: {
+                        path: '/work/repo',
+                        host: 'dev.example.com',
+                        tools: ['Read', 'Write'],
+                        conversationHistoryTurns: { t1: 'turn-1' }
+                    }
+                },
+                agentState: {
+                    version: 4,
+                    value: {
+                        controlledByUser: false,
+                        requests: {
+                            pending2: { tool: 'Bash', arguments: { cmd: 'ls' }, createdAt: 20 }
+                        },
+                        completedRequests: {
+                            done2: { tool: 'Bash', arguments: { cmd: 'y'.repeat(4096) }, status: 'approved', completedAt: 15 }
+                        }
+                    }
+                }
+            }
+        }
+
+        manager.broadcast(fatFullEvent)
+        manager.broadcast(fatPatchEvent)
+
+        // Live summaryOnly=1 delivery stripped CLI metadata, tools, and completedRequests.
+        expect(summaryReceived).toHaveLength(3)
+        const summaryFull = JSON.parse(summaryReceived[1]!.serialized!) as {
+            data: { metadata: Record<string, unknown>; agentState: Record<string, unknown> }
+        }
+        expect(summaryFull.data.metadata.tools).toBeUndefined()
+        expect(summaryFull.data.metadata.conversationHistoryEntryIds).toBeUndefined()
+        expect(summaryFull.data.metadata.happyHomeDir).toBeUndefined()
+        expect(summaryFull.data.metadata.path).toBe('/work/repo')
+        expect(summaryFull.data.agentState.completedRequests).toBeUndefined()
+        expect(summaryFull.data.agentState.requests).toEqual({
+            pending1: { tool: 'AskUserQuestion', arguments: { q: 'continue?' }, createdAt: 10 }
+        })
+
+        const summaryPatch = JSON.parse(summaryReceived[2]!.serialized!) as {
+            data: {
+                metadata: { version: number; value: Record<string, unknown> }
+                agentState: { version: number; value: Record<string, unknown> }
+            }
+        }
+        expect(summaryPatch.data.metadata.version).toBe(3)
+        expect(summaryPatch.data.metadata.value.tools).toBeUndefined()
+        expect(summaryPatch.data.metadata.value.conversationHistoryTurns).toBeUndefined()
+        expect(summaryPatch.data.agentState.version).toBe(4)
+        expect(summaryPatch.data.agentState.value.completedRequests).toBeUndefined()
+        expect(summaryPatch.data.agentState.value.requests).toEqual({
+            pending2: { tool: 'Bash', arguments: { cmd: 'ls' }, createdAt: 20 }
+        })
+
+        // Wire size for summaryOnly=1 is substantially smaller than detail stream.
+        expect(summaryReceived[1]!.serialized!.length).toBeLessThan(detailReceived[0]!.serialized!.length * 0.25)
+
+        // Non-summaryOnly detail subscriber still received full payload intact.
+        const detailFull = JSON.parse(detailReceived[0]!.serialized!) as {
+            data: { metadata: { tools: string[] }; agentState: { completedRequests: Record<string, unknown> } }
+        }
+        expect(detailFull.data.metadata.tools).toHaveLength(100)
+        expect(detailFull.data.agentState.completedRequests.done1).toBeDefined()
+
+        // Reconnect replay for a summaryOnly=1 subscriber also applies slimming.
+        const replayed = manager.subscribe({
+            id: 'global-summary-reconnected',
+            namespace: 'default',
+            all: true,
+            summaryOnly: true,
+            resumeFrom: cursor,
+            visibility: 'visible',
+            send: () => {},
+            sendHeartbeat: () => {}
+        })
+        expect(replayed.resume).toBe('ok')
+        expect(replayed.replay).toHaveLength(2)
+        const replayedFull = JSON.parse(replayed.replay[0]!.serialized) as {
+            data: { metadata: Record<string, unknown>; agentState: Record<string, unknown> }
+        }
+        expect(replayedFull.data.metadata.tools).toBeUndefined()
+        expect(replayedFull.data.agentState.completedRequests).toBeUndefined()
+
+        manager.stop()
+    })
 })

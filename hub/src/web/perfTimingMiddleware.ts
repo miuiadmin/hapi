@@ -22,6 +22,27 @@ import type { WebAppEnv } from './middleware/auth'
  * telemetry must never break or slow a request.
  */
 
+export const LOW_VALUE_REQUEST_SLOW_MS = 500
+
+/**
+ * High-frequency, low-signal endpoints whose fast successful responses
+ * (`status < 400` and `< 500ms`) are skipped from request logs and
+ * `perf_samples` writes; errors (`>= 400` or status 0) and slow requests
+ * (`>= 500ms`) are still logged and recorded.
+ */
+export function isLowValueEndpointPath(path: string): boolean {
+    return path === '/cli/features'
+        || path === '/health'
+        || path.startsWith('/health/')
+        || path === '/assets'
+        || path.startsWith('/assets/')
+}
+
+export function shouldSkipLowValueRequest(path: string, status: number, totalMs: number): boolean {
+    if (!isLowValueEndpointPath(path)) return false
+    return status > 0 && status < 400 && totalMs < LOW_VALUE_REQUEST_SLOW_MS
+}
+
 export function isHubPerfRecordablePath(path: string): boolean {
     if (path === '/health' || path.startsWith('/health/')) return false
     if (path === '/socket.io' || path.startsWith('/socket.io/')) return false
@@ -38,11 +59,13 @@ function contentLengthToBytes(raw: string | null | undefined): number | undefine
 }
 
 export function createPerfTimingMiddleware(
-    record: (sample: HubPerfSampleInput) => void
+    record: (sample: HubPerfSampleInput) => void,
+    options?: { now?: () => number }
 ): MiddlewareHandler<WebAppEnv> {
+    const now = options?.now ?? (() => performance.now())
     return async (c, next) => {
         const startedTs = Date.now()
-        const startedAt = performance.now()
+        const startedAt = now()
         try {
             await next()
         } finally {
@@ -60,20 +83,26 @@ export function createPerfTimingMiddleware(
                     }
                 }
                 const path = c.req.path
+                const status = c.res?.status ?? 0
+                const totalMs = now() - startedAt
+                const lowValue = isLowValueEndpointPath(path)
+                const shouldRecord = lowValue
+                    ? !shouldSkipLowValueRequest(path, status, totalMs)
+                    : isHubPerfRecordablePath(path)
                 // OPTIONS is the CORS preflight, not a business request —
                 // recording it would pollute the perf statistics (review
                 // finding #5). The trace echo above stays unconditional.
                 if (
                     c.req.method !== 'OPTIONS'
                     && !c.req.header(TELEMETRY_SELF_HEADER)
-                    && isHubPerfRecordablePath(path)
+                    && shouldRecord
                 ) {
                     record({
                         ts: startedTs,
                         method: c.req.method,
                         path,
-                        status: c.res?.status ?? 0,
-                        totalMs: performance.now() - startedAt,
+                        status,
+                        totalMs,
                         traceId: traceId ? traceId.slice(0, 64) : undefined,
                         reqBytes: contentLengthToBytes(c.req.header('content-length')),
                         resBytes: contentLengthToBytes(c.res?.headers.get('content-length')),

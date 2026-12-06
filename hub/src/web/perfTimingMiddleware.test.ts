@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'bun:test'
 import { Hono } from 'hono'
 import type { WebAppEnv } from './middleware/auth'
-import { createPerfTimingMiddleware, isHubPerfRecordablePath } from './perfTimingMiddleware'
+import {
+    createPerfTimingMiddleware,
+    isHubPerfRecordablePath,
+    isLowValueEndpointPath,
+    shouldSkipLowValueRequest
+} from './perfTimingMiddleware'
+import { createFilteredRequestLogger } from './server'
 import type { HubPerfSampleInput } from '../store/telemetry'
 
 describe('isHubPerfRecordablePath (skip rules, ruling §3.4 #11)', () => {
@@ -157,5 +163,83 @@ describe('createPerfTimingMiddleware', () => {
         await app.request('/api/sessions')
         expect(recorded).toHaveLength(1)
         expect(recorded[0]).toMatchObject({ method: 'GET', path: '/api/sessions' })
+    })
+
+    it('skips fast <400 /cli/features, /health, and /assets/* from perf_samples and logs, but keeps >=400 and >=500ms (R3-04)', async () => {
+        expect(isLowValueEndpointPath('/cli/features')).toBe(true)
+        expect(isLowValueEndpointPath('/health')).toBe(true)
+        expect(isLowValueEndpointPath('/assets/index-abc.js')).toBe(true)
+        expect(isLowValueEndpointPath('/api/sessions')).toBe(false)
+        expect(shouldSkipLowValueRequest('/cli/features', 200, 12)).toBe(true)
+        expect(shouldSkipLowValueRequest('/cli/features', 304, 499)).toBe(true)
+        expect(shouldSkipLowValueRequest('/cli/features', 401, 5)).toBe(false)
+        expect(shouldSkipLowValueRequest('/cli/features', 200, 500)).toBe(false)
+        expect(shouldSkipLowValueRequest('/cli/features', 0, 1)).toBe(false)
+
+        let fakeNow = 1000
+        let stepMs = 10
+        const advancingClock = () => {
+            const current = fakeNow
+            fakeNow += stepMs
+            return current
+        }
+
+        const recorded: HubPerfSampleInput[] = []
+        const logged: string[] = []
+        const app = new Hono<WebAppEnv>()
+        app.use('*', createPerfTimingMiddleware((sample) => {
+            recorded.push(sample)
+        }, { now: advancingClock }))
+        app.use('*', createFilteredRequestLogger((line) => {
+            logged.push(line)
+        }, { now: advancingClock }))
+        app.get('/cli/features', (c) => c.json({ ok: true }, c.req.query('fail') ? 500 : 200))
+        app.get('/health', (c) => c.json({ status: 'ok' }, c.req.query('fail') ? 503 : 200))
+        app.get('/assets/app.js', (c) => c.text('console.log(1)', c.req.query('fail') ? 404 : 200))
+        app.get('/api/sessions', (c) => c.json({ sessions: [] }))
+
+        // 1) Fast <400 low-value endpoints -> skipped from BOTH perf_samples and request logs.
+        stepMs = 10
+        await app.request('/cli/features')
+        await app.request('/health')
+        await app.request('/assets/app.js')
+        expect(recorded).toHaveLength(0)
+        expect(logged).toHaveLength(0)
+
+        // 2) Error (>=400) low-value endpoints -> recorded AND logged.
+        await app.request('/cli/features?fail=1')
+        await app.request('/health?fail=1')
+        await app.request('/assets/app.js?fail=1')
+        expect(recorded.map((s) => [s.path, s.status])).toEqual([
+            ['/cli/features', 500],
+            ['/health', 503],
+            ['/assets/app.js', 404]
+        ])
+        expect(logged).toHaveLength(3)
+        expect(logged[0]).toContain('/cli/features 500')
+        expect(logged[1]).toContain('/health 503')
+        expect(logged[2]).toContain('/assets/app.js 404')
+
+        // 3) Slow (>=500ms) 200 low-value endpoints -> recorded AND logged.
+        recorded.length = 0
+        logged.length = 0
+        // Each middleware reads now() at start and end; with nested middlewares
+        // the inner middleware advances clock by stepMs, so stepMs = 500 ensures
+        // both middlewares observe >= 500ms.
+        stepMs = 500
+        await app.request('/cli/features')
+        await app.request('/health')
+        await app.request('/assets/app.js')
+        expect(recorded.map((s) => s.path)).toEqual(['/cli/features', '/health', '/assets/app.js'])
+        expect(logged).toHaveLength(3)
+
+        // 4) Normal API endpoints still record and log when fast.
+        recorded.length = 0
+        logged.length = 0
+        stepMs = 5
+        await app.request('/api/sessions')
+        expect(recorded).toHaveLength(1)
+        expect(recorded[0]!.path).toBe('/api/sessions')
+        expect(logged.length).toBeGreaterThanOrEqual(1)
     })
 })

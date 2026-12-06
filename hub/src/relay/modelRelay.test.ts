@@ -170,6 +170,7 @@ function make(options: {
     dataIdleTimeoutMs?: number
     streamHighWaterMarkBytes?: number
     maxWsBufferedBytes?: number
+    bodyBatchChunks?: number
     isKnownMachine?: (machineId: string) => boolean
     isMachineOnline?: (machineId: string) => boolean
     machineName?: (machineId: string) => string | null
@@ -189,6 +190,7 @@ function make(options: {
         ...(options.dataIdleTimeoutMs === undefined ? {} : { dataIdleTimeoutMs: options.dataIdleTimeoutMs }),
         ...(options.streamHighWaterMarkBytes === undefined ? {} : { streamHighWaterMarkBytes: options.streamHighWaterMarkBytes }),
         ...(options.maxWsBufferedBytes === undefined ? {} : { maxWsBufferedBytes: options.maxWsBufferedBytes }),
+        ...(options.bodyBatchChunks === undefined ? {} : { bodyBatchChunks: options.bodyBatchChunks }),
         ...(options.isKnownMachine === undefined ? {} : { isKnownMachine: options.isKnownMachine }),
         ...(options.isMachineOnline === undefined ? {} : { isMachineOnline: options.isMachineOnline }),
         ...(options.machineName === undefined ? {} : { machineName: options.machineName }),
@@ -1038,6 +1040,124 @@ describe('the entry a session calls', () => {
         expect(said(work).some((f) => f.t === 'abort' && f.id === 1 && f.reason === 'cancelled by the session')).toBe(true)
         expect(rows(h).map((row) => [row.end, row.reasonCode, row.reason])).toEqual([['cancelled', 'cancelled', 'caller too slow (backpressure limit exceeded)']])
         await res.body!.cancel().catch(() => {})
+    })
+
+    it('starts ACK_TIMEOUT immediately after open and lets runner ACK before multi-chunk body finishes streaming (R3-01)', async () => {
+        const h = make({ tokenIdleMs: 60_000, ackTimeoutMs: 40, ttfbTimeoutMs: 500, bodyBatchChunks: 1 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const largeBody = 'a'.repeat(5 * 64 * 1024) // 5 chunks -> 1 chunk synchronously, 4 deferred ticks
+
+        const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: largeBody }), 'claude', WORK, MESSAGES)
+        expect(res.status).toBe(200)
+        // `open` was sent first, and only the first micro-batch (1 chunk) has been written synchronously.
+        expect(said(work).some((f) => f.t === 'open' && f.id === 1)).toBe(true)
+        expect(sent(work)).toHaveLength(1)
+
+        // Runner immediately ACKs on receiving `open` (before chunks 2..5 finish).
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'ack', id: 1 }))
+
+        // Wait past ackTimeoutMs while the remaining body chunks finish draining.
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        expect(sent(work)).toHaveLength(5)
+        // Stream survived past ackTimeoutMs because ACK arrived right after `open`.
+        expect(said(work).some((f) => f.t === 'abort')).toBe(false)
+
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200, headers: {} }))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect((await readAnswer(res.body!)).ended).toBe(true)
+    })
+
+    it('interleaves multi-stream 64 KiB body chunks round-robin and always lets control frames preempt queued body chunks (R3-01)', async () => {
+        const h = make({ tokenIdleMs: 60_000, bodyBatchChunks: 2 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const bodyA = 'A'.repeat(6 * 64 * 1024) // 6 chunks
+        const bodyB = 'B'.repeat(4 * 64 * 1024) // 4 chunks
+
+        // Stream 1 sends `open` + first micro-batch (2 chunks), leaving 4 chunks queued.
+        const res1 = await call(h, request(token, 'claude', WORK, MESSAGES, { body: bodyA }), 'claude', WORK, MESSAGES)
+        expect(res1.status).toBe(200)
+        expect(sent(work)).toHaveLength(2)
+
+        // While Stream 1 still has 4 body chunks pending, control frames (`pong` and Stream 2 `open`) preempt immediately!
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'ping', ts: 777 }))
+        const res2 = await call(h, request(token, 'claude', WORK, MESSAGES, { body: bodyB }), 'claude', WORK, MESSAGES)
+        expect(res2.status).toBe(200)
+
+        // Verify `pong` and Stream 2 `open` landed on the wire BEFORE Stream 1's remaining 4 chunks.
+        const wireOrder = work.sent.map((frame) => {
+            if (typeof frame === 'string') {
+                const parsed = JSON.parse(frame) as { t: string; id?: number }
+                return parsed.id !== undefined ? `${parsed.t}:${parsed.id}` : parsed.t
+            }
+            const streamId = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(0)
+            return `body:${streamId}`
+        })
+        const pongIdx = wireOrder.indexOf('pong')
+        const open2Idx = wireOrder.indexOf('open:2')
+        expect(pongIdx).toBeGreaterThan(-1)
+        expect(open2Idx).toBeGreaterThan(pongIdx)
+        // Only 2 body chunks (both from stream 1) were sent before `pong` and `open:2`.
+        expect(wireOrder.slice(0, open2Idx).filter((item) => item.startsWith('body:'))).toEqual(['body:1', 'body:1'])
+
+        // Let the round-robin scheduler drain all remaining chunks (4 from stream 1, 4 from stream 2).
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        const bodyOrderAfterOpen2 = work.sent.slice(open2Idx + 1)
+            .filter((frame): frame is Uint8Array => typeof frame !== 'string')
+            .map((frame) => new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(0))
+        expect(bodyOrderAfterOpen2).toEqual([1, 2, 1, 2, 1, 2, 1, 2])
+
+        await res1.body!.cancel()
+        await res2.body!.cancel()
+    })
+
+    it('drops remaining queued body chunks immediately when a stream is cancelled mid-transfer (R3-01)', async () => {
+        const h = make({ tokenIdleMs: 60_000, bodyBatchChunks: 1 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const hugeBody = 'Z'.repeat(8 * 64 * 1024) // 8 chunks
+
+        const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: hugeBody }), 'claude', WORK, MESSAGES)
+        expect(sent(work)).toHaveLength(1)
+
+        // Cancel immediately before remaining 7 chunks flush.
+        await res.body!.cancel()
+        await new Promise((resolve) => setTimeout(resolve, 30))
+
+        // Abort frame was sent immediately and no further body chunks were flushed after cancellation.
+        expect(said(work).some((f) => f.t === 'abort' && f.id === 1)).toBe(true)
+        expect(sent(work)).toHaveLength(1)
+    })
+
+    it('supports env overrides for ACK and data idle timeouts while preserving deps precedence (R3-01)', async () => {
+        const prevAck = process.env.HAPI_MODEL_RELAY_ACK_TIMEOUT_MS
+        const prevIdle = process.env.HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+        process.env.HAPI_MODEL_RELAY_ACK_TIMEOUT_MS = '45'
+        process.env.HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = '55'
+        try {
+            const h = make({ tokenIdleMs: 60_000 })
+            const work = h.connect('m-work')
+            const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+            // Enable v2 protocol on the socket via pong so ACK timeout is enforced.
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'pong', ts: 1 }))
+
+            const res1 = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+            const ans1 = await readAnswer(res1.body!, { timeoutMs: 500 })
+            expect(ans1.ended).toBe(true)
+            expect(said(work).some((f) => f.t === 'abort' && f.reason === 'runner ack timeout')).toBe(true)
+
+            const res2 = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 2, status: 200, headers: {} }))
+            const ans2 = await readAnswer(res2.body!, { timeoutMs: 500 })
+            expect(ans2.ended).toBe(true)
+            expect(said(work).some((f) => f.t === 'abort' && f.reason === 'stream idle timeout (55 ms)')).toBe(true)
+        } finally {
+            if (prevAck === undefined) delete process.env.HAPI_MODEL_RELAY_ACK_TIMEOUT_MS
+            else process.env.HAPI_MODEL_RELAY_ACK_TIMEOUT_MS = prevAck
+            if (prevIdle === undefined) delete process.env.HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+            else process.env.HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = prevIdle
+        }
     })
 })
 
