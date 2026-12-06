@@ -199,6 +199,11 @@ private actor NewSessionDirectoryHTTP: HTTPPerforming {
             data = try HapiJSON.encoder.encode(Roster(machines: machines))
         } else if url.path.hasSuffix("/agent-availability") {
             data = Data(#"{"agents":[{"agent":"claude","available":true}]}"#.utf8)
+        } else if request.httpMethod == "GET", ["/api/machines/m1/claude-models", "/api/machines/m2/claude-models"].contains(url.path) {
+            // This directory fixture represents a runner with no additional
+            // model presets. Keep the existing local presets and reject any
+            // other unexpected route below.
+            data = try HapiJSON.encoder.encode(ClaudeModelsResponse(success: true, availableModels: []))
         } else if url.path.hasSuffix("/list-directory") {
             data = Data(#"{"success":true,"entries":[]}"#.utf8)
         } else if url.path.hasSuffix("/paths/exists") {

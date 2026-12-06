@@ -16,7 +16,6 @@ final class TranscriptTypographyTests: XCTestCase {
         let rows = (0..<80).map {
             Row(id: String($0), text: "Message \($0) · 中英文阅读。" + String(repeating: "Dynamic Type keeps long answers readable. ", count: 3))
         }
-        var size = DynamicTypeSize.large
         var weight: LegibilityWeight? = .regular
         var width: CGFloat = 390
         var version = 0
@@ -54,14 +53,20 @@ final class TranscriptTypographyTests: XCTestCase {
             .overlay { Probe(driver: driver).frame(width: 0, height: 0) }
             .frame(width: driver.width, height: 700)
             .hapiTypography()
-            .environment(\.dynamicTypeSize, driver.size)
             .environment(\.legibilityWeight, driver.weight)
         }
     }
 
-    private func host(_ driver: Driver) throws -> (UIWindow, UICollectionView) {
+    private func setDynamicTypeSize(_ size: DynamicTypeSize, in window: UIWindow) {
+        // Match a system text-size change: a SwiftUI-only override does not
+        // reliably reach the UIKit representable's environment on iOS 27.
+        window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategory(size)
+    }
+
+    private func host(_ driver: Driver, size: DynamicTypeSize = .large) throws -> (UIWindow, UICollectionView) {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
+        setDynamicTypeSize(size, in: window)
         let host = UIHostingController(rootView: Harness(driver: driver))
         window.rootViewController = host
         window.makeKeyAndVisible()
@@ -109,7 +114,7 @@ final class TranscriptTypographyTests: XCTestCase {
         return [
             "phase": phase,
             "elapsedMilliseconds": elapsedMilliseconds,
-            "dynamicTypeSize": String(describing: driver.size),
+            "dynamicTypeSize": view.traitCollection.preferredContentSizeCategory.rawValue,
             "bodySize": (driver.typography.map { Double($0.bodySize) } as Any?) ?? NSNull(),
             "layoutVersions": Array(driver.layouts.suffix(12)),
             "visibleRows": visibleRows,
@@ -151,9 +156,14 @@ final class TranscriptTypographyTests: XCTestCase {
         let cell = try await browse(view, index: 25)
         let oldHeight = cell.frame.height
         let offset = cell.frame.minY - view.contentOffset.y
-        driver.size = .xxxLarge
-        await settle { (driver.typography?.bodySize ?? 0) > 16 && cell.frame.height > oldHeight }
-        XCTAssertEqual(cell.frame.minY - view.contentOffset.y, offset, accuracy: 1)
+        let indexPath = IndexPath(item: 25, section: 0)
+        setDynamicTypeSize(.xxxLarge, in: window)
+        await settle {
+            (driver.typography?.bodySize ?? 0) > 16
+                && (view.cellForItem(at: indexPath)?.frame.height ?? 0) > oldHeight
+        }
+        let resized = try XCTUnwrap(view.cellForItem(at: indexPath))
+        XCTAssertEqual(resized.frame.minY - view.contentOffset.y, offset, accuracy: 1)
         let typography = try XCTUnwrap(driver.typography)
         XCTAssertEqual(typography.inlineCodeSize / typography.bodySize, 15 / 16, accuracy: 0.001)
         let recycled = try await browse(view, index: 60)
@@ -165,30 +175,47 @@ final class TranscriptTypographyTests: XCTestCase {
         let (window, view) = try host(driver)
         defer { window.isHidden = true }
         await settle { driver.layouts.contains(0) }
-        driver.size = .accessibility5
+        let indexPath = IndexPath(item: 79, section: 0)
+        setDynamicTypeSize(.accessibility5, in: window)
         driver.weight = .bold
-        await settle { (driver.typography?.bodySize ?? 0) > 40 && driver.typography?.boldText == true }
+        await settle {
+            (driver.typography?.bodySize ?? 0) > 40 && driver.typography?.boldText == true
+                && (view.cellForItem(at: indexPath)?.frame.height ?? 0) > 500
+        }
         XCTAssertEqual(view.contentOffset.y, view.contentSize.height - view.bounds.height, accuracy: 1)
-        let cell = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 79, section: 0)))
-        XCTAssertGreaterThan(cell.frame.height, 500)
-        driver.size = .large
-        await settle { driver.typography?.bodySize == 16 }
+        let tallHeight = try XCTUnwrap(view.cellForItem(at: indexPath)).frame.height
+        XCTAssertGreaterThan(tallHeight, 500)
+        setDynamicTypeSize(.large, in: window)
+        await settle {
+            guard let height = view.cellForItem(at: indexPath)?.frame.height else { return false }
+            return driver.typography?.bodySize == 16 && height < tallHeight
+        }
         XCTAssertEqual(view.contentOffset.y, view.contentSize.height - view.bounds.height, accuracy: 1)
     }
 
     func testShrinkingTextClampsAnOffsetBeyondTheNewRowHeight() async throws {
         let driver = Driver()
-        driver.size = .accessibility5
-        let (window, view) = try host(driver)
+        let (window, view) = try host(driver, size: .accessibility5)
         defer { window.isHidden = true }
         await settle { driver.layouts.contains(0) }
         let cell = try await browse(view, index: 25)
-        view.contentOffset.y = cell.frame.minY + 400
+        // Keep the reading point inside row 25 on both phone and tablet, but
+        // far enough in that shrinking past it must clamp the reading anchor.
+        let deepOffset = min(400, cell.frame.height / 2)
+        XCTAssertGreaterThan(deepOffset, 100)
+        let indexPath = IndexPath(item: 25, section: 0)
+        view.contentOffset.y = cell.frame.minY + deepOffset
         view.layoutIfNeeded()
         await settle()
-        driver.size = .large
-        await settle { driver.typography?.bodySize == 16 }
-        let resized = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0)))
+        let anchor = try XCTUnwrap(view.cellForItem(at: indexPath))
+        XCTAssertEqual(view.contentOffset.y - anchor.frame.minY, deepOffset, accuracy: 1)
+        setDynamicTypeSize(.large, in: window)
+        await settle {
+            guard let height = view.cellForItem(at: indexPath)?.frame.height else { return false }
+            return driver.typography?.bodySize == 16 && height < deepOffset
+        }
+        let resized = try XCTUnwrap(view.cellForItem(at: indexPath))
+        XCTAssertLessThan(resized.frame.height, deepOffset)
         XCTAssertEqual(resized.frame.maxY - view.contentOffset.y, 1, accuracy: 1)
     }
 
