@@ -229,6 +229,19 @@ class HapiApi internal constructor(
         .callTimeout(callTimeouts.writeMs, TimeUnit.MILLISECONDS)
         .build()
 
+    /**
+     * Model switch client (40 s total call timeout, shares pool & dispatcher).
+     * Longer than [writeClient] because the hub's `POST /sessions/:id/model`
+     * answers no earlier than the session's process does: up to its 4 s
+     * capability wait plus the 30 s deadline of the config RPC it sends
+     * (`SyncEngine.CAPABILITY_WAIT_MS` + `DEFAULT_RPC_TIMEOUT_MS`). A client
+     * that gave up at 30 s reported a switch as not confirmed while the hub
+     * went on to apply it (MS-hubclients-1).
+     */
+    internal val modelSwitchClient: OkHttpClient = client.newBuilder()
+        .callTimeout(callTimeouts.modelSwitchMs, TimeUnit.MILLISECONDS)
+        .build()
+
     /** Auth write operations client (`POST /api/auth`, passkey login, 30 s total call timeout). */
     private val authWriteClient: OkHttpClient = authClient.newBuilder()
         .callTimeout(callTimeouts.writeMs, TimeUnit.MILLISECONDS)
@@ -256,6 +269,8 @@ class HapiApi internal constructor(
         ARCHIVE,
         /** Visibility heartbeats (5 s). */
         VISIBILITY,
+        /** Model switches: outlast the hub's 4 s capability wait + 30 s config RPC (40 s). */
+        MODEL_SWITCH,
         /** Large uploads / exports (exempt from callTimeout). */
         EXEMPT,
     }
@@ -268,6 +283,7 @@ class HapiApi internal constructor(
         CallTimeoutTier.MESSAGES -> messagesClient to callTimeouts.messagesMs
         CallTimeoutTier.ARCHIVE -> archiveClient to callTimeouts.archiveMs
         CallTimeoutTier.VISIBILITY -> visibilityClient to callTimeouts.visibilityMs
+        CallTimeoutTier.MODEL_SWITCH -> modelSwitchClient to callTimeouts.modelSwitchMs
         CallTimeoutTier.EXEMPT -> exemptClient to null
         CallTimeoutTier.DEFAULT -> {
             if (method.equals("GET", ignoreCase = true)) {
@@ -798,12 +814,15 @@ class HapiApi internal constructor(
         )
     }
 
-    /** `POST /api/sessions/:id/model` — string id, or null to clear back to the agent default. */
+    /**
+     * `POST /api/sessions/:id/model` — string id, or null to clear back to the agent default.
+     * Waits on the model switch budget ([HapiCallTimeouts.modelSwitchMs]), not the write one.
+     */
     override suspend fun setModel(sessionId: String, model: String?) {
         setModelElement(sessionId, model?.let(::JsonPrimitive) ?: JsonNull)
     }
 
-    /** `POST /api/sessions/:id/model` — `{provider, modelId}` variant (pi). */
+    /** `POST /api/sessions/:id/model` — `{provider, modelId}` variant (pi), on the same budget. */
     suspend fun setModel(sessionId: String, provider: String, modelId: String) {
         setModelElement(
             sessionId,
@@ -819,10 +838,15 @@ class HapiApi internal constructor(
             "POST",
             url("api", "sessions", sessionId, "model").build(),
             jsonBody(buildJsonObject { put("model", model) }),
+            tier = CallTimeoutTier.MODEL_SWITCH,
         )
     }
 
-    /** `POST /api/sessions/:id/model-reasoning-effort` (codex, opencode) — null clears. */
+    /**
+     * `POST /api/sessions/:id/model-reasoning-effort` (codex, opencode) — null clears.
+     * Not a model pick: the hub passes it to the process without the capability wait,
+     * so it stays on the write budget.
+     */
     override suspend fun setModelReasoningEffort(sessionId: String, modelReasoningEffort: String?) {
         request<Unit>(
             "POST",
@@ -1559,6 +1583,7 @@ class HapiApi internal constructor(
  * Graded per-endpoint OkHttp `callTimeout` budgets for [HapiApi]:
  * - [messagesMs] (20 s): message page / context reads
  * - [writeMs] (30 s): regular write operations
+ * - [modelSwitchMs] (40 s): model switches — see [MODEL_SWITCH_CALL_TIMEOUT_MS]
  * - [archiveMs] (120 s): session archive
  * - [visibilityMs] (5 s): visibility heartbeats
  * Large uploads and session exports are explicitly exempt (`callTimeout = 0`).
@@ -1566,12 +1591,29 @@ class HapiApi internal constructor(
 internal data class HapiCallTimeouts(
     val messagesMs: Long = MESSAGES_CALL_TIMEOUT_MS,
     val writeMs: Long = WRITE_CALL_TIMEOUT_MS,
+    val modelSwitchMs: Long = MODEL_SWITCH_CALL_TIMEOUT_MS,
     val archiveMs: Long = ARCHIVE_CALL_TIMEOUT_MS,
     val visibilityMs: Long = VISIBILITY_CALL_TIMEOUT_MS,
 ) {
     companion object {
         const val MESSAGES_CALL_TIMEOUT_MS: Long = 20_000L
         const val WRITE_CALL_TIMEOUT_MS: Long = 30_000L
+
+        /**
+         * The client's budget for `POST /api/sessions/:id/model`, which must
+         * outlast the hub's slowest ordinary path for it. For a model of
+         * another machine's gateway picked while the session's process has not
+         * said what it can do yet, the hub first waits up to 4 s for those
+         * flags (`hub/src/sync/syncEngine.ts` `CAPABILITY_WAIT_MS`), then
+         * sends `set-session-config` and waits out that RPC's own 30 s
+         * deadline (`shared/src/rpcMethods.ts` `DEFAULT_RPC_TIMEOUT_MS`):
+         * 34 s before it answers either way. 40 s = 4 + 30 + margin, so the
+         * client reads the hub's own answer (applied, or refused) instead of
+         * timing out first and reporting a switch as not confirmed that the
+         * hub then applies (MS-hubclients-1).
+         */
+        const val MODEL_SWITCH_CALL_TIMEOUT_MS: Long = 40_000L
+
         const val ARCHIVE_CALL_TIMEOUT_MS: Long = 120_000L
         const val VISIBILITY_CALL_TIMEOUT_MS: Long = 5_000L
 
