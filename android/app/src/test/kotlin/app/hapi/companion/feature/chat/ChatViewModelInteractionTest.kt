@@ -3127,6 +3127,127 @@ class ChatViewModelInteractionTest {
         assertEquals(listOf(false, true), config.modelOptions?.map { it.isCurrent })
     }
 
+    /**
+     * The list was read once, with the hub's mark on the row the session was
+     * on then. A switch to another row succeeds: the sheet stays open, and
+     * its radio must move to the row switched to (the web reads the list
+     * again after a successful switch, so the hub's mark moves; the app keeps
+     * the list for the screen, so a mark taken as it stands is the mark of
+     * the model before). Found by the independent review (AND-4).
+     */
+    @Test
+    fun `after a dsh model switch succeeds the session's row is the one switched to, and stays so when the sheet opens again`() = runTest {
+        val from = """["hapi-11111111","made-up-model"]"""
+        val to = """["hapi-22222222","made-up-small"]"""
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = from))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = from, name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true, isCurrent = true,
+                ),
+                DshModelSummary(
+                    modelId = to, name = "Made-up Small",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+        assertEquals(listOf(false, true, false), harness.viewModel.config.value.modelOptions?.map { it.isCurrent })
+
+        harness.viewModel.setModel(to)
+        harness.api.configCalls.first { "model:$to" in it }
+        testScheduler.runCurrent()
+        // The switch went through: the session is on the new value.
+        assertEquals(to, harness.sessionStore.currentDetail(IX_SESSION)?.model)
+
+        val marks = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, marks[to], "the row switched to is not marked as the session's: $marks")
+        assertEquals(false, marks[from], "the row the hub marked when the list was read is still marked: $marks")
+
+        // Closing and opening the sheet again does not read the list again either (one read per screen).
+        harness.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        val again = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, again[to], "after the sheet is opened again: $again")
+    }
+
+    /**
+     * The other way round: a session switched back to Default has the Default
+     * row as its own, whatever the hub marked when the list was read (AND-4).
+     */
+    @Test
+    fun `after a dsh session is switched back to Default the Default row is the one marked`() = runTest {
+        val from = """["hapi-11111111","made-up-model"]"""
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = from))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = from, name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true, isCurrent = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+
+        harness.viewModel.setModel(null)
+        harness.api.configCalls.first { "model:null" in it }
+        testScheduler.runCurrent()
+        assertEquals(null, harness.sessionStore.currentDetail(IX_SESSION)?.model)
+
+        val marks = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, marks[null], "the session is on Default but the Default row is not the one marked: $marks")
+    }
+
+    /**
+     * The control: the Claude sheet finds the session's row by the session's
+     * own value and does not lean on a mark read with the list, so after a
+     * switch to another catalog row the radio is on the row switched to.
+     */
+    @Test
+    fun `after a claude model switch succeeds the session's row is the one switched to`() = runTest {
+        val from = "src_aaaaaaaa:made-up-big"
+        val to = "src_aaaaaaaa:made-up-mid"
+        val session = detail(flavor = "claude", model = from, machineId = "m1").copy(
+            metadata = SessionMetadata(
+                path = "/repo/app", host = "devbox", flavor = "claude", machineId = "m1", modelSourceId = "src_aaaaaaaa",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true,
+            catalogRevision = 3,
+            availableModels = listOf(
+                ClaudeModelSummary(value = "default", displayName = "Made-up Default"),
+                ClaudeModelSummary(value = from, displayName = "Made-up Big", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+                ClaudeModelSummary(value = to, displayName = "Made-up Mid", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions?.any { o -> o.group != null } == true }
+
+        harness.viewModel.setModel(to)
+        harness.api.configCalls.first { "model:$to" in it }
+        testScheduler.runCurrent()
+        assertEquals(to, harness.sessionStore.currentDetail(IX_SESSION)?.model)
+
+        val marks = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, marks[to], "the row switched to is not marked as the session's: $marks")
+        assertEquals(false, marks[from], "the row the session has left is still marked: $marks")
+    }
+
     @Test
     fun `claude rows from the hub's catalog replace the aliases in the sheet, each under its gateway and the unreachable ones disabled`() = runTest {
         val session = detail(flavor = "claude", model = "made-up-big", machineId = "m1").copy(

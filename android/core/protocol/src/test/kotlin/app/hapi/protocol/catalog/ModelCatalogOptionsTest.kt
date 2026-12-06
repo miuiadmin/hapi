@@ -63,6 +63,34 @@ class ModelCatalogOptionsTest {
     }
 
     @Test
+    fun `the session's own value names its row first, whatever the hub marked when the list was read`() {
+        // The list was read with the session on `home`; the session then moved to `away` (the app reads once per screen).
+        val readOnce = listOf(home.copy(isCurrent = true), away)
+        assertEquals(listOf(false, false, true), ModelCatalog.dshModelOptions(readOnce, catalogRevision = 7, currentModel = away.modelId)!!.map { it.isCurrent })
+        // Back to Default: the Default row is the session's; the row the hub marked is not any more.
+        assertEquals(listOf(true, false, false), ModelCatalog.dshModelOptions(readOnce, catalogRevision = 7, currentModel = null)!!.map { it.isCurrent })
+        assertEquals(listOf(true, false, false), ModelCatalog.dshModelOptions(readOnce, catalogRevision = 7, currentModel = "default")!!.map { it.isCurrent })
+        // Two rows the hub marked alike (same-named models on two routes of the machine's own): the value picks one.
+        val twin = away.copy(modelId = """["hapi-33333333","made-up-model"]""", name = "Made-up", isCurrent = true)
+        assertEquals(
+            listOf(false, false, false, true),
+            ModelCatalog.dshModelOptions(listOf(home.copy(isCurrent = true), away, twin), catalogRevision = 7, currentModel = twin.modelId)!!.map { it.isCurrent },
+        )
+        // An alias-like value no row has changes nothing: the hub's mark still decides (below).
+    }
+
+    @Test
+    fun `the hub's mark still stands when the session's value names no row`() {
+        // The stored value is under a route the list no longer uses: only the hub's mark knows the row, and no row of its own is added.
+        val marked = away.copy(isCurrent = true)
+        val options = ModelCatalog.dshModelOptions(
+            listOf(home, marked), catalogRevision = 7, currentModel = """["deepseek-official","made-up-model"]""",
+        )!!
+        assertEquals(listOf(false, false, true), options.map { it.isCurrent })
+        assertEquals(listOf(null, home.modelId, away.modelId), options.map { it.value })
+    }
+
+    @Test
     fun `without the hub's mark the session's value names the row`() {
         val options = ModelCatalog.dshModelOptions(listOf(home, away, awaySecond), catalogRevision = 7, currentModel = away.modelId)!!
         assertEquals(listOf(false, false, true, false), options.map { it.isCurrent })
