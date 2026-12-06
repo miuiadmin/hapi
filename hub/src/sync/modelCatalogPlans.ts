@@ -445,22 +445,46 @@ function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machine
     }
 }
 
+/**
+ * What the contract lets a model of a plan say of itself (`DshModelEntrySchema`).
+ * The catalog keeps a model's definition as the route that filed it gave it,
+ * and a machine's own as the machine told dsh — neither is checked against
+ * these — while a plan with a value past one is refused whole. So a plan
+ * leaves such a value out: no bound is better than one the runner will not
+ * take.
+ */
+const MODEL_BOUNDS = { name: 256, contextWindow: 100_000_000, maxTokens: 10_000_000 } as const
+const boundWithin = (value: unknown, cap: number): number | undefined =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= cap ? value : undefined
+const nameWithin = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() && value.trim().length <= MODEL_BOUNDS.name ? value : undefined
+
+/** A model's definition as a plan may carry it. */
+function planModelEntry(entry: DshModelEntry): DshModelEntry {
+    const name = nameWithin(entry.name)
+    const contextWindow = boundWithin(entry.contextWindow, MODEL_BOUNDS.contextWindow)
+    const maxTokens = boundWithin(entry.maxTokens, MODEL_BOUNDS.maxTokens)
+    return {
+        id: entry.id,
+        ...(name ? { name } : {}),
+        ...(contextWindow ? { contextWindow } : {}),
+        ...(maxTokens ? { maxTokens } : {}),
+    }
+}
+
 /** A model as the fixed route's plugin takes it: its id and name, and the two limits every route agrees on. */
 function fixedRouteModel(catalog: ModelCatalog, row: ModelCatalogModel): DshModelEntry {
     // What a machine that runs the model on its own fixed route told dsh about it, else what a route that filed its gateway did.
     const own = Object.values(catalog.machines).find((machine) => machine.dsh?.ownSourceId === row.sourceId)?.dsh?.ownModels?.find((entry) => entry.id === row.model)
     const defined = row.dshModel
-    const positive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-    const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined)
-    const contextWindow = positive(defined?.contextWindow) ? defined.contextWindow : positive(own?.contextWindow) ? own.contextWindow : undefined
-    const maxTokens = positive(defined?.maxTokens) ? defined.maxTokens : positive(own?.maxTokens) ? own.maxTokens : undefined
-    const name = row.name ?? text(own?.name) ?? text(defined?.name)
-    return {
+    return planModelEntry({
         id: row.model,
-        ...(name ? { name } : {}),
-        ...(contextWindow ? { contextWindow } : {}),
-        ...(maxTokens ? { maxTokens } : {}),
-    }
+        ...(row.name ?? nameWithin(own?.name) ?? nameWithin(defined?.name) ? { name: row.name ?? nameWithin(own?.name) ?? nameWithin(defined?.name)! } : {}),
+        ...(boundWithin(defined?.contextWindow, MODEL_BOUNDS.contextWindow) ?? boundWithin(own?.contextWindow, MODEL_BOUNDS.contextWindow)
+            ? { contextWindow: boundWithin(defined?.contextWindow, MODEL_BOUNDS.contextWindow) ?? boundWithin(own?.contextWindow, MODEL_BOUNDS.contextWindow)! } : {}),
+        ...(boundWithin(defined?.maxTokens, MODEL_BOUNDS.maxTokens) ?? boundWithin(own?.maxTokens, MODEL_BOUNDS.maxTokens)
+            ? { maxTokens: boundWithin(defined?.maxTokens, MODEL_BOUNDS.maxTokens) ?? boundWithin(own?.maxTokens, MODEL_BOUNDS.maxTokens)! } : {}),
+    })
 }
 
 /**
@@ -541,7 +565,7 @@ function dshOwnRoute(catalog: ModelCatalog, machineId: string, current?: string)
     return {
         config: machine.ownLlmConfig,
         models: withinPlanLimit(rows, (model) => model.model === current, (model) => model.shownInPicker, MODEL_LAUNCH_LIMITS.routeModels)
-            .map((model) => own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) }),
+            .map((model) => planModelEntry(own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) })),
     }
 }
 

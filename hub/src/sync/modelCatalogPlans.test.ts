@@ -551,6 +551,25 @@ describe('model catalog plans', () => {
         expect(noCurrent).toHaveLength(500)
     })
 
+    it('what a model of the fixed route or of the machine\'s own route says of itself is kept within what a plan may say: a bound past the contract\'s is left out', () => {
+        const c = withCompany(catalog())
+        // A gateway listed a model with a context window no plan may carry (the catalog takes the definition as the route has it).
+        const big = c.models.find((model) => model.id === 'm_00000001')!
+        big.dshModel = { id: 'glm-5.4', name: 'GLM 5.4', contextWindow: 1_000_000_000, maxTokens: 20_000_000 }
+        // And a machine told dsh as much of one of its own.
+        c.machines['m-home']!.dsh!.ownModels = [{ id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 5_000_000_000 }]
+        const fixed = companyPlan(c, dshModelValue('deepseek-official', 'glm-5.4'), 'spawn', online('m-company'))
+        // The hub hands out no plan the contract refuses — so the plan itself must fit.
+        expect(ModelLaunchPlanSchema.safeParse(fixed.launch).success).toBe(true)
+        expect(fixed.launch?.dsh?.fixed?.models.find((entry) => entry.model.id === 'glm-5.4')?.model).toEqual({ id: 'glm-5.4', name: 'GLM 5.4' })
+        const own = buildModelLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: dshModelValue('deepseek-official', 'glm-5.3'), modelSourceId: null, online: allOnline, purpose: 'spawn' })!
+        expect(ModelLaunchPlanSchema.safeParse(own.launch).success).toBe(true)
+        expect(own.launch?.dsh?.own?.models.find((entry) => entry.id === 'glm-5.3')).toEqual({ id: 'glm-5.3', name: 'GLM-5.3' })
+        // A bound within the contract's is kept.
+        big.dshModel = { id: 'glm-5.4', contextWindow: 100_000_000, maxTokens: 10_000_000 }
+        expect(companyPlan(c, dshModelValue('deepseek-official', 'glm-5.4'))?.launch?.dsh?.fixed?.models.find((entry) => entry.model.id === 'glm-5.4')?.model).toEqual({ id: 'glm-5.4', contextWindow: 100_000_000, maxTokens: 10_000_000 })
+    })
+
     it('on a machine whose dsh routes another tool wrote: a model of the fixed route whose gateway is out of reach is said to be, so that a new session is not started on it', () => {
         const c = withCompany(catalog())
         const on = dshModelValue('deepseek-official', 'glm-5.4')

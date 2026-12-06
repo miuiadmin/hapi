@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { Hono } from 'hono'
-import { dshModelValue } from '@hapi/protocol/modelCatalog'
+import { ModelLaunchPlanSchema, dshModelValue } from '@hapi/protocol/modelCatalog'
 import type { WebAppEnv } from '../web/middleware/auth'
 import { createMachinesRoutes } from '../web/routes/machines'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -212,6 +212,33 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         // Started on the other gateway's model: the row says which gateway, so that a reopen does not take it to the home one.
         expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: workId, env: { ANTHROPIC_MODEL: 'shared-model' } })
         expect(engine.getSession(result.sessionId)?.metadata?.modelSourceId).toBe(workId)
+    })
+
+    it('a new dsh session of a machine with fixed routes names a model whose definition is past the contract: started with the plan, not with the catalog\'s value', async () => {
+        const { engine, gateway, spawns } = make()
+        const HOME_GW = 'https://home-gw.example.com', WORK_GW = 'https://work-gw.example.com'
+        // Machines whose dsh routes are their own: a fixed route of their own, and one route with a key — the work machine's lists a model with a bound no plan may carry.
+        const routesReport = (which: 'home' | 'work', gatewayUrl: string, models: Array<Record<string, unknown>>): CollectModelSetupV2Response => ({
+            claude: { status: 'managed', baseUrl: which === 'work' ? WORK : HOME, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: `${which}-only` } },
+            dsh: {
+                status: 'routes', baseUrl: null, hasKey: false, defaultModelId: null, models: [],
+                ownLlmConfig: { baseURL: 'https://own.example.com', maxTokens: 8192 },
+                routes: [{ routeId: 'llm-pi-ai', displayName: `${which} AI`, api: 'anthropic-messages', baseUrl: gatewayUrl, hasKey: true, machineLocal: false, models }],
+            },
+        })
+        gateway.collectModelSetup = async (machineId: string) => structuredClone(routesReport(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? WORK_GW : HOME_GW, machineId === 'm-work' ? [{ id: 'big-ctx', name: 'Big', contextWindow: 1_000_000_000 }] : [{ id: 'home-ds', name: 'Home DS' }])) as never
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+
+        const result = await engine.spawnSession('m-home', '/tmp/project', 'dsh', dshModelValue('deepseek-official', 'big-ctx'),
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            undefined, undefined, 'remote', 'default', undefined, { reservedSessionId: 'a0000000-0000-4000-8000-00000000000a' })
+        expect(result.type).toBe('success')
+        const spawn = lastSpawn(spawns())
+        // With the plan that puts the model under the fixed route (its bound left out), never the catalog's value as a model dsh does not know.
+        // The machine's own gateway's model is not under the route in a session of the hub's; the other one is, without the bound.
+        expect(spawn.launch?.dsh?.fixed?.models).toEqual([{ sourceId: expect.any(String), model: { id: 'big-ctx', name: 'Big' } }])
+        expect(ModelLaunchPlanSchema.safeParse(spawn.launch).success).toBe(true)
     })
 
     it('a new session that names a gateway out of reach just now is not started at all, and says why', async () => {
