@@ -42,7 +42,10 @@ export function launchPlanMark(launch: unknown): Record<string, string> {
  * A pipe that cannot take the plan (the wrapper went already; the write
  * broke) is said in one line that quotes nothing of the plan, and the session
  * is left to start: without a plan, on what the machine has. It must not fail
- * the start of the session.
+ * the start of the session. The write is looked at two ways, because the
+ * runtimes say it differently: Node reports a pipe whose reader is gone as
+ * an `error` on the stream; Bun (1.3.14, measured) neither throws nor emits
+ * one — the end callback comes at once and the write is simply not finished.
  */
 export function handLaunchPlanToWrapper(
     child: Pick<ChildProcess, 'stdin'>,
@@ -51,21 +54,38 @@ export function handLaunchPlanToWrapper(
 ): void {
     const stdin = child.stdin
     if (!stdin) return
-    // A stream with no listener for its error event throws on one, which would take the runner down.
-    stdin.on('error', (error: NodeJS.ErrnoException) => {
-        log.warn(`[RUNNER RUN] The session's launch plan could not be handed over on the session's standard input (${describe(error)}); the session starts without a plan`)
-    })
-    try {
-        stdin.end(JSON.stringify(launch))
-    } catch (error) {
-        // The pipe is ended whatever happened: the wrapper reads it to its end before it does anything,
-        // and must not be left waiting for an end that never comes.
+    let givenUp = false
+    const giveUp = (why: string): void => {
+        if (givenUp) return
+        givenUp = true
+        log.warn(`[RUNNER RUN] The session's launch plan could not be handed over on the session's standard input (${why}); the session starts without a plan`)
+    }
+    const endThePipeAnyway = (): void => {
+        // The wrapper reads its standard input to its end before it does anything else, and must not be left
+        // waiting for an end that never comes.
         try {
             stdin.end()
         } catch {
             // Already closed.
         }
-        log.warn(`[RUNNER RUN] The session's launch plan could not be handed over on the session's standard input (${describe(error as NodeJS.ErrnoException)}); the session starts without a plan`)
+    }
+    // A stream with no listener for its error event throws on one, which would take the runner down.
+    stdin.on('error', (error: NodeJS.ErrnoException) => giveUp(describe(error)))
+    let text: string
+    try {
+        text = JSON.stringify(launch)
+    } catch (error) {
+        endThePipeAnyway()
+        giveUp(describe(error as NodeJS.ErrnoException))
+        return
+    }
+    try {
+        stdin.end(text, () => {
+            if (!stdin.writableFinished) giveUp('the pipe closed before the plan was written')
+        })
+    } catch (error) {
+        endThePipeAnyway()
+        giveUp(describe(error as NodeJS.ErrnoException))
     }
 }
 
