@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -493,6 +495,61 @@ describe('runClaude model catalog launch plan', () => {
             expect(JSON.stringify(process.env)).not.toContain(TOKEN)
             // The entry is no secret and stays for the plans a model switch brings.
             expect(process.env[HAPI_HUB_ENTRY_ENV]).toBe('https://hub.example.com/')
+        })
+
+        it('a second plan with another session token for the same gateway, sent by set-session-config: what the proxy sends on carries the new token, and the old one is used no more', async () => {
+            // A stand-in for the hub's entry: it remembers the token each call carried.
+            const seen: string[] = []
+            const entry: Server = createServer((req, res) => {
+                req.on('data', () => {})
+                req.on('end', () => {
+                    seen.push(req.headers.authorization ?? '')
+                    res.writeHead(200, { 'content-type': 'application/json' })
+                    res.end('{}')
+                })
+            })
+            await new Promise<void>((resolve) => entry.listen(0, '127.0.0.1', () => resolve()))
+            const entryUrl = `http://127.0.0.1:${(entry.address() as AddressInfo).port}`
+            process.env[HAPI_HUB_ENTRY_ENV] = entryUrl
+            const TOKEN_B = 'sess-token-bbbbbbbbbbbbbbbb'
+            const plan = (token: string) => ({
+                catalogRevision: 1,
+                claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw-a.example.com', env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]' }, keyHere: false },
+                relay: { token, sources: ['src_aaaaaaaa'] },
+            })
+            stubStdin([JSON.stringify(plan(TOKEN))])
+            const proxies: SessionModelProxy[] = []
+            const realStart = SessionModelProxy.start.bind(SessionModelProxy)
+            const startSpy = vi.spyOn(SessionModelProxy, 'start').mockImplementation(async (options) => {
+                const instance = await realStart(options)
+                proxies.push(instance)
+                return instance
+            })
+            try {
+                await startWrapper({ workingDirectory: mkdtempSync(join(tmpdir(), 'hapi-claude-token-')), startedBy: 'runner', startingMode: 'remote', model: 'glm-5.4[1m]' })
+                dirs.push(harness.generatedCalls[0].path.slice(0, harness.generatedCalls[0].path.lastIndexOf('/')))
+                const proxy = proxies[0]!
+                // What Claude Code sends: a call to the session's proxy, with the proxy's own token.
+                const through = () => fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+                    body: '{"model":"glm-5.4[1m]"}',
+                })
+                expect((await through()).status).toBe(200)
+                expect(seen).toEqual([`Bearer ${TOKEN}`])
+
+                // The hub sends a second plan: same gateway, another session token (a renewed one).
+                const setConfig = harness.rpcHandlers.get(RPC_METHODS.SetSessionConfig)!
+                await setConfig({ launch: plan(TOKEN_B) })
+
+                expect((await through()).status).toBe(200)
+                expect((await through()).status).toBe(200)
+                expect(seen).toEqual([`Bearer ${TOKEN}`, `Bearer ${TOKEN_B}`, `Bearer ${TOKEN_B}`])
+            } finally {
+                startSpy.mockRestore()
+                for (const proxy of proxies) await proxy.close()
+                await new Promise<void>((resolve) => entry.close(() => resolve()))
+            }
         })
 
         it('a plan this machine cannot start as asked means no plan: the session runs on what the machine has, with no env block at all', async () => {

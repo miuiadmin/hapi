@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
 import { parse as parseYaml } from 'yaml'
 import { RPC_METHODS } from '@hapi/protocol'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
 import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
-import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution'
+import { HAPI_HUB_ENTRIES_ENV, resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution'
 
 const harness = vi.hoisted(() => {
     const session = {
@@ -433,6 +435,86 @@ describe('runDsh', () => {
         } finally {
             startSpy.mockRestore()
             delete process.env.HAPI_DSH_KEY_bbbbbbbb
+        }
+    })
+
+    it('a second plan with another session token for the same gateway, sent by set-session-config: what the proxy sends on carries the new token, and the old one is used no more', async () => {
+        const TOKEN = 'sess-token-0123456789abcdef'
+        const TOKEN_B = 'sess-token-bbbbbbbbbbbbbbbb'
+        // A stand-in for the hub's entry: it remembers the token each call carried.
+        const seen: string[] = []
+        const entry: Server = createServer((req, res) => {
+            req.on('data', () => {})
+            req.on('end', () => {
+                seen.push((req.headers['x-api-key'] as string | undefined) ?? '')
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end('{}')
+            })
+        })
+        await new Promise<void>((resolve) => entry.listen(0, '127.0.0.1', () => resolve()))
+        process.env[HAPI_HUB_ENTRY_ENV] = `http://127.0.0.1:${(entry.address() as AddressInfo).port}`
+        const plan = (token: string) => ({
+            catalogRevision: 1,
+            dsh: {
+                routes: [{
+                    route: 'hapi-bbbbbbbb',
+                    displayName: 'Gateway B',
+                    sourceId: 'src_bbbbbbbb',
+                    baseUrl: 'https://gw-b.example.com/v1',
+                    apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                    models: [{ id: 'm1' }],
+                    keyHere: false,
+                }],
+            },
+            relay: { token, sources: ['src_bbbbbbbb'] },
+        })
+        stubStdin([JSON.stringify(plan(TOKEN))])
+        const proxies: SessionModelProxy[] = []
+        const realStart = SessionModelProxy.start.bind(SessionModelProxy)
+        const startSpy = vi.spyOn(SessionModelProxy, 'start').mockImplementation(async (options) => {
+            const instance = await realStart(options)
+            proxies.push(instance)
+            return instance
+        })
+        try {
+            let resolveLaunch!: () => void
+            harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
+                resolveLaunch = resolve
+            }))
+            harness.bootstrapSession.mockResolvedValue({
+                api: {},
+                session: harness.session,
+                sessionInfo: { id: 'hapi-session-dsh', metadata: {} },
+                metadata: {},
+            })
+            const runPromise = runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project' })
+            await vi.waitFor(() => {
+                expect(harness.launcherConstructor).toHaveBeenCalled()
+            })
+            const proxy = proxies[0]!
+            // What dsh sends: a call to the session's proxy on the route, with the proxy's own token.
+            const through = () => fetch(`${proxy.dshRouteBaseUrl('hapi-bbbbbbbb')}/v1/messages`, {
+                method: 'POST',
+                headers: { 'x-api-key': proxy.token, 'content-type': 'application/json' },
+                body: '{"model":"m1"}',
+            })
+            expect((await through()).status).toBe(200)
+            expect(seen).toEqual([TOKEN])
+
+            // The hub sends a second plan: same gateway, another session token (a renewed one). The config RPC
+            // (mocked here) resolves it for this machine before it reaches onApply, as the real one does.
+            const rpcOpts = harness.registerSessionConfigRpc.mock.calls.at(-1)![0] as { onApply: (config: Record<string, unknown>) => Promise<void> }
+            await rpcOpts.onApply({ launch: await resolveLaunchForThisWrapper(plan(TOKEN_B)) })
+
+            expect((await through()).status).toBe(200)
+            expect((await through()).status).toBe(200)
+            expect(seen).toEqual([TOKEN, TOKEN_B, TOKEN_B])
+            resolveLaunch()
+            await runPromise
+        } finally {
+            startSpy.mockRestore()
+            for (const proxy of proxies) await proxy.close()
+            await new Promise<void>((resolve) => entry.close(() => resolve()))
         }
     })
 
