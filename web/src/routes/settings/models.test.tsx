@@ -1363,3 +1363,142 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(await screen.findByRole('region', { name: 'Home gateway' })).toBeInTheDocument()
     })
 })
+
+// Guards for the notes under a machine's row and under a gateway's card (independent review 5): what each is true
+// against, and what must not take it away. The product was right; these stand where no committed test did.
+describe('SettingsModelsPage (what the notes are true against)', () => {
+    const CARD_NOTE = /has no runner connected yet/
+    const MACHINE_NOTE = /runner is not connected yet/
+    const readButton = (card: HTMLElement) => within(card).getByRole('button', { name: 'Read the gateway model list' })
+    function notRegistered(what: string) {
+        const body = JSON.stringify({ error: `${what} (handlers-not-registered)`, code: 'handlers-not-registered' })
+        return new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body)
+    }
+    /** The page reads the status again (as it does every 5 s) and is drawn with the answer. */
+    const refetched = async (queryClient: QueryClient, updateCount: number) => {
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.dataUpdateCount).toBe(updateCount))
+        await act(async () => {})
+    }
+
+    beforeEach(() => {
+        vi.clearAllMocks()
+        getModelCatalog.mockResolvedValue(status())
+        getModelCatalogCalls.mockResolvedValue(WORK_CALLS)
+        updateModelCatalogSource.mockResolvedValue(status())
+        discoverModelCatalogSource.mockResolvedValue(status())
+        probeModelCatalogMachine.mockResolvedValue(status())
+    })
+    afterEach(cleanup)
+
+    it('is true against a machine that holds a gateway\'s dsh key too, not only the one that holds its Claude Code key', async () => {
+        // The company gateway's Claude Code key is on the company machine; its dsh key is on the home machine as well.
+        // The hub may have asked either; a later check of either means the gateway's list was read again.
+        const homeMac = { ...HOME_MAC, holds: { claude: 'src_home001', dsh: ['src_home001', 'src_work001'] } }
+        const catalog = { revision: 3, updatedAt: 1000, sources: [HOME, { ...WORK, dsh: {} }], models: MODELS }
+        getModelCatalog.mockResolvedValue(status({ catalog, machines: [homeMac, WORK_MAC] }))
+        discoverModelCatalogSource.mockRejectedValue(notRegistered('handlers-not-registered'))
+        const { queryClient } = renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+        fireEvent.click(readButton(work))
+        expect(await within(work).findByRole('status')).toHaveTextContent(CARD_NOTE)
+
+        // Only the home machine was tried since (its check of the home gateway moved); the company machine's did not.
+        getModelCatalog.mockResolvedValue(status({
+            catalog,
+            machines: [{ ...homeMac, reachability: { ...homeMac.reachability, src_home001: { claude: ok, dsh: ok, checkedAt: 9000 } } }, WORK_MAC],
+        }))
+        await refetched(queryClient, 2)
+
+        await waitFor(() => expect(within(work).queryByText(CARD_NOTE)).toBeNull())
+    })
+
+    it('keeps the word of a gateway list that could not be read under its card when the hub\'s status moves on: that attempt did fail', async () => {
+        // The card clears its note by the status; the red words of a read that failed are not a note and stay.
+        const body = JSON.stringify({ error: 'The models of this gateway could not be discovered from machine work-mac (probe-failed)', code: 'probe-failed' })
+        discoverModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))
+        const { queryClient } = renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+        fireEvent.click(readButton(work))
+        expect(await within(work).findByRole('alert')).toHaveTextContent('(probe-failed)')
+
+        getModelCatalog.mockResolvedValue(status({
+            machines: [HOME_MAC, { ...WORK_MAC, reachability: { ...WORK_MAC.reachability, src_work001: { claude: ok, dsh: noKey, checkedAt: 9000 } } }],
+        }))
+        await refetched(queryClient, 2)
+
+        expect(within(work).getByRole('alert')).toHaveTextContent('(probe-failed)')
+        expect(within(work).queryByRole('status')).toBeNull()
+    })
+
+    it('keeps the note under a gateway card while the status cannot be read, and takes it away once it can and shows a later check of the holder', async () => {
+        discoverModelCatalogSource.mockRejectedValue(notRegistered('The models of this gateway could not be discovered from machine work-mac'))
+        const { queryClient } = renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+        fireEvent.click(readButton(work))
+        expect(await within(work).findByRole('status')).toHaveTextContent(CARD_NOTE)
+
+        getModelCatalog.mockRejectedValueOnce(new Error('hub down'))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.status).toBe('error'))
+        await act(async () => {})
+        // The page keeps the status it had, and the card its note.
+        expect(within(work).getByText(CARD_NOTE)).toBeInTheDocument()
+
+        getModelCatalog.mockResolvedValue(status({
+            machines: [HOME_MAC, { ...WORK_MAC, reachability: { ...WORK_MAC.reachability, src_work001: { claude: ok, dsh: noKey, checkedAt: 9000 } } }],
+        }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.status).toBe('success'))
+        await waitFor(() => expect(within(work).queryByText(CARD_NOTE)).toBeNull())
+    })
+
+    it('does not take the note under one gateway card away by another card\'s key-holding machine being tried since: each goes by its own', async () => {
+        // Two cards, two notes: one card's machine being tried says nothing of the other's.
+        discoverModelCatalogSource.mockRejectedValue(notRegistered('handlers-not-registered'))
+        const { queryClient } = renderPage()
+        const home = await screen.findByRole('region', { name: 'Home gateway' })
+        const work = screen.getByRole('region', { name: 'Work gateway' })
+        fireEvent.click(readButton(home))
+        expect(await within(home).findByRole('status')).toHaveTextContent(CARD_NOTE)
+        await waitFor(() => expect(readButton(work)).toBeEnabled())
+        fireEvent.click(readButton(work))
+        expect(await within(work).findByRole('status')).toHaveTextContent(CARD_NOTE)
+
+        // The company machine (which holds the company gateway's key) was tried since; the home machine was not.
+        getModelCatalog.mockResolvedValue(status({
+            machines: [HOME_MAC, { ...WORK_MAC, reachability: { ...WORK_MAC.reachability, src_work001: { claude: ok, dsh: noKey, checkedAt: 9000 } } }],
+        }))
+        await refetched(queryClient, 2)
+        await waitFor(() => expect(within(work).queryByText(CARD_NOTE)).toBeNull())
+        expect(within(home).getByText(CARD_NOTE)).toBeInTheDocument()
+
+        // Then the home machine was too.
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: { src_home001: { claude: ok, dsh: ok, checkedAt: 9000 }, src_work001: { claude: unreachable, dsh: noKey, checkedAt: 9000 } } }, { ...WORK_MAC, reachability: { ...WORK_MAC.reachability, src_work001: { claude: ok, dsh: noKey, checkedAt: 9000 } } }],
+        }))
+        await refetched(queryClient, 3)
+        await waitFor(() => expect(within(home).queryByText(CARD_NOTE)).toBeNull())
+    })
+
+    it('keeps the note under the second machine in the list while the first machine\'s gateways were tried since, and takes it away by its own', async () => {
+        // The note is under the company machine (not the first row): the first machine's checks moving must not take it away.
+        probeModelCatalogMachine.mockRejectedValue(notRegistered('The gateways could not be tried from machine work-mac'))
+        const { queryClient } = renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        fireEvent.click(within(machineRow('Company Mac')).getByRole('button', { name: 'Test connection' }))
+        expect(await within(machineBlock('Company Mac')).findByRole('status')).toHaveTextContent(MACHINE_NOTE)
+
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: { src_home001: { claude: ok, dsh: ok, checkedAt: 9000 }, src_work001: { claude: unreachable, dsh: noKey, checkedAt: 9000 } } }, WORK_MAC],
+        }))
+        await refetched(queryClient, 2)
+        expect(within(machineBlock('Company Mac')).getByText(MACHINE_NOTE)).toBeInTheDocument()
+
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: { src_home001: { claude: ok, dsh: ok, checkedAt: 9000 }, src_work001: { claude: unreachable, dsh: noKey, checkedAt: 9000 } } }, { ...WORK_MAC, reachability: { ...WORK_MAC.reachability, src_work001: { claude: ok, dsh: noKey, checkedAt: 9000 } } }],
+        }))
+        await refetched(queryClient, 3)
+        await waitFor(() => expect(within(machineBlock('Company Mac')).queryByText(MACHINE_NOTE)).toBeNull())
+    })
+})
