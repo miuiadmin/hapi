@@ -406,11 +406,16 @@ internal fun NewSessionContent(
                 val outOfReach = state.modelOutOfReach?.let { reason ->
                     stringResource(R.string.new_session_model_out_of_reach, modelUnavailableReason(context, reason))
                 }
+                // A failed list locks the select of every agent but dsh and Claude (web `NewSession`: their
+                // selects are disabled only while the list loads). For those two the page says the list could
+                // not be read, and the pick can still be changed — back to Default — which is what the hub asks
+                // for when it refuses a create on a model of the catalog it could not place.
+                val failedListLocks = state.modelsError != null && form.agent != "claude" && form.agent != "dsh"
                 SelectRow(
                     label = stringResource(R.string.new_session_model),
                     options = options,
                     selected = form.model,
-                    enabled = !locked && !state.modelsLoading && state.modelsError == null,
+                    enabled = !locked && !state.modelsLoading && !failedListLocks,
                     onSelect = onModelSelected,
                     error = outOfReach ?: state.modelsError,
                     modifier = Modifier.testTag("new-session-model"),
