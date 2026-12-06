@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough, Readable } from 'node:stream'
 import { parse as parseYaml } from 'yaml'
 import type { ModelLaunchPlan, SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
@@ -10,13 +11,15 @@ import {
     HAPI_HUB_ENTRY_ENV,
     HAPI_MODEL_LAUNCH_ENV,
     CATALOG_FIXED_ROUTE_KEY_ENV,
+    SESSION_LAUNCH_MAX_BYTES,
     applyCatalogRouteKeysToEnv,
     applyFixedRouteKeyToEnv,
     buildCatalogDshOverlayYaml,
     catalogDshOverlayPath,
     filterClaudeLaunchEnv,
     fixedRouteRecordPath,
-    readSessionLaunchFromEnv,
+    readPlanFromInput,
+    readSessionLaunch,
     recordFixedRoute,
     writeCatalogDshOverlay,
 } from './sessionLaunch'
@@ -81,38 +84,90 @@ describe('sessionLaunch', () => {
         return configDir
     }
 
-    it('reads, validates, and deletes HAPI_MODEL_LAUNCH from the environment', async () => {
-        const env: NodeJS.ProcessEnv = {
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(samplePlan),
-            OTHER: 'keep',
-        }
-        const plan = await readSessionLaunchFromEnv(env)
+    /** What the runner hands a wrapper it started: its standard input, with the plan written into it and then ended. */
+    const runnerInput = (chunks: string[]): Readable => Readable.from(chunks)
+    const planText = (plan: unknown): string => JSON.stringify(plan)
+    /** A runner-started wrapper reading its standard input; the environment holds only what is said. */
+    const fromRunner = (plan: unknown, env: NodeJS.ProcessEnv = {}, chunks?: string[]) =>
+        readSessionLaunch({ startedBy: 'runner', input: runnerInput(chunks ?? [planText(plan)]), env })
+    /** A wrapper an old runner started: nothing on its standard input. */
+    const fromOldRunner = (env: NodeJS.ProcessEnv) => readSessionLaunch({ startedBy: 'runner', input: runnerInput([]), env })
+
+    it('reads the plan the runner wrote into the wrapper\'s standard input, to its end; nothing of it is in the environment', async () => {
+        const env: NodeJS.ProcessEnv = { OTHER: 'keep' }
+        const text = planText(samplePlan)
+        // The pipe delivers the plan in pieces that cut through a token: only the end of it means it is whole.
+        const plan = await fromRunner(samplePlan, env, [text.slice(0, 20), text.slice(20, 29), text.slice(29, 400), text.slice(400)])
         expect(plan).toEqual(samplePlan)
         expect(HAPI_MODEL_LAUNCH_ENV in env).toBe(false)
         expect(env.OTHER).toBe('keep')
         expect(log.warn).not.toHaveBeenCalled()
     })
 
-    it('deletes invalid or unparseable HAPI_MODEL_LAUNCH, returns null, and says so without quoting it', async () => {
+    it('finds the plan in the environment only during the upgrade window (a runner of the previous build started the wrapper), and deletes it from there', async () => {
+        const env: NodeJS.ProcessEnv = {
+            [HAPI_MODEL_LAUNCH_ENV]: planText(samplePlan),
+            OTHER: 'keep',
+        }
+        expect(await fromOldRunner(env)).toEqual(samplePlan)
+        expect(HAPI_MODEL_LAUNCH_ENV in env).toBe(false)
+        expect(env.OTHER).toBe('keep')
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('once the pipe brought a plan, the environment is not looked at', async () => {
+        const env: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_ENV]: planText({ ...samplePlan, catalogRevision: 99 }) }
+        expect(await fromRunner(samplePlan, env)).toEqual(samplePlan)
+        expect(HAPI_MODEL_LAUNCH_ENV in env).toBe(false)
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('no plan: an empty pipe (a runner with none to give, or one of the previous build) means no plan, and nothing is said', async () => {
+        expect(await fromRunner(undefined, {}, [])).toBeNull()
+        expect(await fromOldRunner({})).toBeNull()
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('a terminal\'s standard input is the user\'s keyboard: not one byte of it is read, whoever says they started the process', async () => {
+        const keyboard = new PassThrough()
+        keyboard.write('ls\n')
+        expect(await readSessionLaunch({ startedBy: 'terminal', input: keyboard, env: {} })).toBeNull()
+        expect(await readSessionLaunch({ startedBy: 'runner', input: Object.assign(keyboard, { isTTY: true }), env: {} })).toBeNull()
+        // Nothing was attached and nothing consumed: the keystroke is still there.
+        expect(keyboard.listenerCount('data')).toBe(0)
+        expect(keyboard.listenerCount('readable')).toBe(0)
+        expect(keyboard.listenerCount('close')).toBe(0)
+        expect(keyboard.destroyed).toBe(false)
+        expect(keyboard.read().toString()).toBe('ls\n')
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('what the pipe brought that is not a plan means no plan: a warning says so without quoting it', async () => {
         const secret = 'sk-in-a-plan-that-is-no-plan'
-        const badJsonEnv: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_ENV]: `{bad ${secret}` }
-        expect(await readSessionLaunchFromEnv(badJsonEnv)).toBeNull()
-        expect(HAPI_MODEL_LAUNCH_ENV in badJsonEnv).toBe(false)
-
-        const badSchemaEnv: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({ catalogRevision: 0, claude: { env: { ANTHROPIC_AUTH_TOKEN: secret } } }) }
-        expect(await readSessionLaunchFromEnv(badSchemaEnv)).toBeNull()
-        expect(HAPI_MODEL_LAUNCH_ENV in badSchemaEnv).toBe(false)
-
-        const emptyEnv: NodeJS.ProcessEnv = {}
-        expect(await readSessionLaunchFromEnv(emptyEnv)).toBeNull()
-
+        expect(await fromRunner(undefined, {}, [`{bad ${secret}`])).toBeNull()
+        expect(String(log.warn.mock.calls[0]![0])).toMatch(/^\[model-launch\] Starting without the hub's launch plan: it could not be read$/)
+        expect(await fromRunner({ catalogRevision: 0, claude: { env: { ANTHROPIC_AUTH_TOKEN: secret } } })).toBeNull()
         expect(log.warn).toHaveBeenCalledTimes(2)
         for (const call of log.warn.mock.calls) {
             expect(String(call[0])).toMatch(/^\[model-launch\] Starting without the hub's launch plan: /)
             expect(String(call[0])).not.toContain(secret)
         }
-        expect(String(log.warn.mock.calls[0]![0])).toMatch(/could not be read$/)
         expect(String(log.warn.mock.calls[1]![0])).toMatch(/Invalid session launch plan$/)
+    })
+
+    it('a pipe that cannot be read, or brings more than is taken, means no plan: said in one line that quotes nothing', async () => {
+        expect(SESSION_LAUNCH_MAX_BYTES).toBe(64 * 1024 * 1024)
+        const broken = new Readable({ read() { this.destroy(Object.assign(new Error('gone'), { code: 'EIO' })) } })
+        expect(await readPlanFromInput(broken, 1024)).toBeNull()
+        expect(String(log.warn.mock.calls[0]![0])).toMatch(/^\[model-launch\] Starting without the hub's launch plan: it could not be read \(EIO\)$/)
+        expect(await readPlanFromInput(runnerInput(['sk-'.repeat(200)]), 512)).toBeNull()
+        expect(String(log.warn.mock.calls[1]![0])).toMatch(/^\[model-launch\] Starting without the hub's launch plan: it is larger than 512 bytes$/)
+        for (const call of log.warn.mock.calls) expect(String(call[0])).not.toContain('sk-')
+        // Reading stops at the limit: the rest of the pipe is not pulled.
+        let pulled = 0
+        const endless = new Readable({ read() { pulled += 1; this.push('x'.repeat(256)) } })
+        expect(await readPlanFromInput(endless, 1024)).toBeNull()
+        expect(pulled).toBeLessThan(64)
     })
 
     it('resolves the hub\'s plan for a Claude gateway this machine holds the key for: the key comes from Claude Code\'s own settings here', async () => {
@@ -120,18 +175,17 @@ describe('sessionLaunch', () => {
         const env: NodeJS.ProcessEnv = {
             CLAUDE_CONFIG_DIR: configDir,
             [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com',
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
-                catalogRevision: 5,
-                claude: {
-                    sourceId: 'src_aaaaaaaa',
-                    baseUrl: 'https://gw.example.com',
-                    env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]', CLAUDE_CODE_USE_BEDROCK: '' },
-                    keyHere: true,
-                },
-            } satisfies ModelLaunchPlan),
         }
 
-        const plan = await readSessionLaunchFromEnv(env)
+        const plan = await fromRunner({
+            catalogRevision: 5,
+            claude: {
+                sourceId: 'src_aaaaaaaa',
+                baseUrl: 'https://gw.example.com',
+                env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]', CLAUDE_CODE_USE_BEDROCK: '' },
+                keyHere: true,
+            },
+        } satisfies ModelLaunchPlan, env)
         expect(plan).toEqual({
             catalogRevision: 5,
             claude: {
@@ -153,21 +207,18 @@ describe('sessionLaunch', () => {
     })
 
     it('resolves the hub\'s plan for a gateway whose key is elsewhere: the hub\'s entry from HAPI_HUB_ENTRY, the session token as the key, framed', async () => {
-        const env: NodeJS.ProcessEnv = {
-            [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com/',
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
-                catalogRevision: 5,
-                claude: {
-                    sourceId: 'src_aaaaaaaa',
-                    baseUrl: 'https://gw.example.com',
-                    env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]' },
-                    keyHere: false,
-                },
-                relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
-            } satisfies ModelLaunchPlan),
-        }
+        const env: NodeJS.ProcessEnv = { [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com/' }
 
-        const plan = await readSessionLaunchFromEnv(env)
+        const plan = await fromRunner({
+            catalogRevision: 5,
+            claude: {
+                sourceId: 'src_aaaaaaaa',
+                baseUrl: 'https://gw.example.com',
+                env: { ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: 'glm-5.4[1m]' },
+                keyHere: false,
+            },
+            relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
+        } satisfies ModelLaunchPlan, env)
         expect(plan).toEqual({
             catalogRevision: 5,
             claude: {
@@ -186,41 +237,34 @@ describe('sessionLaunch', () => {
     })
 
     it('without HAPI_HUB_ENTRY the entry is the hub the CLI is configured with', async () => {
-        const env: NodeJS.ProcessEnv = {
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
-                catalogRevision: 5,
-                claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', env: { ANTHROPIC_MODEL: 'm' }, keyHere: false },
-                relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
-            } satisfies ModelLaunchPlan),
-        }
-        const plan = await readSessionLaunchFromEnv(env)
+        const plan = await fromRunner({
+            catalogRevision: 5,
+            claude: { sourceId: 'src_aaaaaaaa', baseUrl: 'https://gw.example.com', env: { ANTHROPIC_MODEL: 'm' }, keyHere: false },
+            relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
+        } satisfies ModelLaunchPlan)
         expect(plan?.claude?.env.ANTHROPIC_BASE_URL).toBe(`${configuration.apiUrl.replace(/\/+$/, '')}/cli/model-call/claude/src_aaaaaaaa`)
         expect(plan?.claude?.framed).toBe(true)
     })
 
     it('resolves the hub\'s dsh routes: the hub\'s entry for dsh, the session token as each key, framed; the own route as it was', async () => {
-        const env: NodeJS.ProcessEnv = {
-            [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com',
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify({
-                catalogRevision: 7,
-                dsh: {
-                    own: { config: { baseURL: 'https://home.example.com', maxTokens: 256000 }, models: [{ id: 'own-1' }] },
-                    routes: [{
-                        route: 'hapi-bbbbbbbb',
-                        displayName: 'Other Gateway',
-                        sourceId: 'src_bbbbbbbb',
-                        baseUrl: 'https://other.example.com/v1',
-                        apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
-                        api: 'openai-responses',
-                        models: [{ id: 'm1' }],
-                        keyHere: false,
-                    }],
-                },
-                relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
-            } satisfies ModelLaunchPlan),
-        }
-
-        const plan = await readSessionLaunchFromEnv(env)
+        const env: NodeJS.ProcessEnv = { [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com' }
+        const plan = await fromRunner({
+            catalogRevision: 7,
+            dsh: {
+                own: { config: { baseURL: 'https://home.example.com', maxTokens: 256000 }, models: [{ id: 'own-1' }] },
+                routes: [{
+                    route: 'hapi-bbbbbbbb',
+                    displayName: 'Other Gateway',
+                    sourceId: 'src_bbbbbbbb',
+                    baseUrl: 'https://other.example.com/v1',
+                    apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                    api: 'openai-responses',
+                    models: [{ id: 'm1' }],
+                    keyHere: false,
+                }],
+            },
+            relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
+        } satisfies ModelLaunchPlan, env)
         expect(plan).toEqual({
             catalogRevision: 7,
             dsh: {
@@ -279,9 +323,8 @@ describe('sessionLaunch', () => {
             const env: NodeJS.ProcessEnv = {
                 CLAUDE_CONFIG_DIR: machineWithClaudeKey(machineKey),
                 [HAPI_HUB_ENTRY_ENV]: 'https://hub.example.com',
-                [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(hubPlan),
             }
-            expect(await readSessionLaunchFromEnv(env), what).toBeNull()
+            expect(await fromRunner(hubPlan, env), what).toBeNull()
             expect(HAPI_MODEL_LAUNCH_ENV in env, what).toBe(false)
             expect(log.warn, what).toHaveBeenCalledOnce()
             const warning = String(log.warn.mock.calls[0]![0])

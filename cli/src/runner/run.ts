@@ -53,7 +53,9 @@ import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewar
 import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
-import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch';
+import { HAPI_HUB_ENTRY_ENV } from '@/agentModelConfig/sessionLaunch';
+import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanStdio } from '@/agentModelConfig/launchHandover';
+import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution';
 
 /**
  * Strip secret material (`token` and model-catalog `launch` keys) from spawn
@@ -921,12 +923,22 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
 
+        // The hub's entries this session may use: the one its plan is built on first, then the
+        // runner's fallbacks, so that a call the entry cannot take goes on to the next one. Only
+        // named when there is more than one: with the primary alone nothing changes.
+        const hubEntries = options.launch
+          ? hubEntriesForSession({ hubEntry: options.hubEntry, primaryUrl: configuration.apiUrl, fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS })
+          : undefined;
         if (options.launch) {
           extraEnv = {
             ...extraEnv,
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(options.launch),
             // Where the session's calls to the hub's entry go: the entry this runner is on.
-            ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {})
+            // The plan itself is not in here: it carries the session's token, and a process's initial
+            // environment stays readable (ps -E) for as long as the process lives. It goes in over
+            // the child's standard input instead (handLaunchPlanToWrapper below).
+            ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {}),
+            // Hub addresses, no secret: the session's proxy tries them in this order.
+            ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {})
           };
         }
 
@@ -954,7 +966,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         happyProcess = spawnHappyCLI(args, {
           cwd: spawnDirectory,
           detached: true,  // Sessions stay alive when runner stops
-          stdio: ['ignore', 'pipe', 'pipe'],  // Capture stdout/stderr for debugging
+          // Standard input is the pipe the launch plan is written into (with a plan), or nothing.
+          stdio: [launchPlanStdio(options.launch), 'pipe', 'pipe'],  // Capture stdout/stderr for debugging
           // Demote agent children below the runner: during a load storm the
           // runner's event loop must keep winning CPU contention or the whole
           // machine goes dark (2026-11-11 incident). The handoff self-restart
@@ -1006,6 +1019,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
         happyProcess.removeListener('error', captureSpawnErrorBeforePidCheck);
+
+        if (options.launch !== undefined) {
+          // The wrapper reads its standard input to its end before it does anything else; a pipe
+          // that cannot take the plan is logged there and the session starts without one.
+          handLaunchPlanToWrapper(happyProcess, options.launch);
+        }
 
         // The OS process now exists, so this is the point where a new generation
         // invalidates exit evidence left by an older child with the same HAPI ID.

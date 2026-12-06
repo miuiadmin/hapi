@@ -1,5 +1,7 @@
 import chalk from 'chalk'
 import { existsSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { catalogModelValue, type CatalogModelValue } from '@/agentModelConfig/catalogResume'
 import type { LocalResumeTarget, ResumableSession } from '@hapi/protocol'
 import type {
     PermissionModeOf,
@@ -342,6 +344,60 @@ export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarg
     }
 }
 
+/** The flags that say "do not ask" (Claude Code's permission bypass): a session resumed with one of them is not asked about its model either. */
+export const RESUME_DONT_ASK_FLAGS: ReadonlySet<string> = new Set(['--yolo', '--dangerously-skip-permissions'])
+
+/** What is said of a session that is on a model of the hub's catalog before a terminal resumes it. */
+export function catalogModelNotice(sessionId: string, value: CatalogModelValue): string {
+    return `Session ${sessionId} is on "${value.model}", a model of the hub's catalog (gateway ${value.sourceId}; recorded as ${value.stored}). `
+        + 'A terminal cannot start it the way the catalog means it: resumed here, that model goes to this machine\'s own '
+        + `${value.agent} as it is written, which does not know it. `
+        + 'Open the session from hapi\'s web or mobile app instead, or switch its model to one of this machine\'s own first.'
+}
+
+/** Ask on the terminal whether to go on anyway; anything but a yes is a no. */
+export function askToResumeAnyway(
+    input: NodeJS.ReadableStream = process.stdin,
+    output: NodeJS.WritableStream = process.stdout
+): Promise<boolean> {
+    return new Promise((resolve) => {
+        const rl = createInterface({ input, output })
+        rl.question('Resume it here anyway? [y/N] ', (answer) => {
+            rl.close()
+            resolve(/^y(es)?$/i.test(answer.trim()))
+        })
+    })
+}
+
+/**
+ * Whether a session on a catalog model is resumed here anyway: a flag that
+ * says not to ask says yes; where nobody can be asked (no terminal) the
+ * answer is no. `asked` says whether the question was put at all.
+ */
+export async function confirmCatalogModelResume(args: readonly string[], ask: () => Promise<boolean> = askToResumeAnyway): Promise<{ confirmed: boolean; asked: boolean }> {
+    if (args.some((arg) => RESUME_DONT_ASK_FLAGS.has(arg))) return { confirmed: true, asked: false }
+    if (!process.stdin.isTTY) return { confirmed: false, asked: false }
+    return { confirmed: await ask(), asked: true }
+}
+
+/**
+ * Say it when the session to be resumed here is on a model of the hub's
+ * catalog, and say whether to go on: only once that is confirmed. Without a
+ * terminal to confirm on the session is not resumed, and the way on is said.
+ */
+export async function checkCatalogModelBeforeLocalResume(target: LocalResumeTarget, args: readonly string[]): Promise<boolean> {
+    const onCatalog = catalogModelValue(target.flavor, target.model)
+    if (!onCatalog) return true
+    console.log(chalk.yellow(catalogModelNotice(target.sessionId, onCatalog)))
+    const { confirmed, asked } = await confirmCatalogModelResume(args)
+    if (confirmed) return true
+    if (asked) {
+        console.log(chalk.gray('Not resumed.'))
+        return false
+    }
+    throw new Error(`Not resumed: no terminal to confirm on. To resume it here anyway: hapi resume ${target.sessionId} --yolo`)
+}
+
 export const resumeCommand: CommandDefinition = {
     name: 'resume',
     requiresRuntimeAssets: true,
@@ -354,6 +410,7 @@ export const resumeCommand: CommandDefinition = {
             const sessionId = await resolveSessionId(api, machineId, commandArgs)
             const target = await api.getLocalResumeTarget(sessionId)
 
+            if (!(await checkCatalogModelBeforeLocalResume(target, commandArgs))) return
             await prepareLocalResume(api, target, machineId)
             await dispatchLocalResume(target)
         } catch (error) {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { hubEntriesFromEnv, HAPI_HUB_ENTRIES_ENV } from './launchResolution'
 import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
 import {
     SessionModelProxy,
@@ -507,5 +508,273 @@ describe('SessionModelProxy', () => {
         // Nothing in flight any more: nothing to stop, and the proxy still answers.
         expect(proxy.abortInFlight()).toBe(0)
         expect(response.status).toBe(200)
+    })
+})
+
+describe('the hub has more than one entry', () => {
+    const TOKEN = 'sess-token-0123456789abcdef'
+    const servers: Server[] = []
+    const proxies: SessionModelProxy[] = []
+
+    afterEach(async () => {
+        while (proxies.length > 0) {
+            await proxies.pop()!.close()
+        }
+        while (servers.length > 0) {
+            const srv = servers.pop()!
+            await new Promise<void>((resolve) => srv.close(() => resolve()))
+        }
+    })
+
+    /** A port nobody listens on: a connection to it is refused at once. */
+    async function refusedPort(): Promise<string> {
+        const srv = createServer()
+        await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()))
+        const { port } = srv.address() as AddressInfo
+        await new Promise<void>((resolve) => srv.close(() => resolve()))
+        return `http://127.0.0.1:${port}`
+    }
+
+    /** A stand-in for the hub's entry that answers with frames and remembers each call exactly as it arrived. */
+    async function startEntry(answer: (res: ServerResponse, body: Buffer) => void): Promise<{ url: string; seen: Array<{ method: string; url: string; body: Buffer; auth?: string; type?: string }> }> {
+        const seen: Array<{ method: string; url: string; body: Buffer; auth?: string; type?: string }> = []
+        const srv = createServer((req, res) => {
+            const chunks: Buffer[] = []
+            req.on('data', (c: Buffer) => chunks.push(c))
+            req.on('end', () => {
+                const body = Buffer.concat(chunks)
+                seen.push({ method: req.method ?? '', url: req.url ?? '', body, auth: req.headers.authorization, type: req.headers['content-type'] as string | undefined })
+                answer(res, body)
+            })
+        })
+        await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()))
+        servers.push(srv)
+        return { url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, seen }
+    }
+
+    const framedOk = (res: ServerResponse, body: Buffer): void => {
+        res.writeHead(200, { 'content-type': FRAMED })
+        res.write(relayHead(200, { 'content-type': 'application/json' }))
+        res.write(relayFrame(MODEL_RELAY_FRAME.DATA, body))
+        res.write(relayEnd())
+        res.end()
+    }
+
+    /** A fetch that notes every address it is asked for, then does the real thing. */
+    function notingFetch(): { fetch: typeof globalThis.fetch; asked: string[] } {
+        const asked: string[] = []
+        const noted = ((input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+            asked.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+            return fetch(input, init)
+        }) as typeof globalThis.fetch
+        return { fetch: noted, asked }
+    }
+
+    const call = (proxy: SessionModelProxy, body: string) => fetch(`${proxy.claudeBaseUrl}/v1/messages?beta=true`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json', 'anthropic-beta': 'context-1m-2025-08-07' },
+        body,
+    })
+
+    it('a call to an entry that cannot be connected to goes on to the next entry: the first is set aside for a while, the next call goes straight to the second, and after that while the first is tried again', async () => {
+        const dead = await refusedPort()
+        const live = await startEntry(framedOk)
+        const { fetch: noted, asked } = notingFetch()
+        let clock = 1_000_000
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: `${dead}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN },
+            hubEntries: [dead, live.url],
+            entryHoldDownMs: 60_000,
+            now: () => clock,
+            fetch: noted,
+        })
+        proxies.push(proxy)
+        // The body: non-ASCII and long enough to be worth a byte-for-byte comparison.
+        const body = JSON.stringify({ model: 'made-up-model', messages: [{ role: 'user', content: '字节能一样吗 '.repeat(400) }], stream: true })
+
+        // First call: the first entry refuses the connection, the second answers.
+        const first = await call(proxy, body)
+        expect(first.status).toBe(200)
+        expect(await first.json()).toEqual(JSON.parse(body))
+        expect(asked).toEqual([
+            `${dead}/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true`,
+            `${live.url}/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true`,
+        ])
+        // The second entry got the call as the first would have: same path and query, same headers, the session token, and the body to the byte.
+        expect(live.seen).toHaveLength(1)
+        expect(live.seen[0]).toMatchObject({ method: 'POST', url: '/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true', auth: `Bearer ${TOKEN}`, type: 'application/json' })
+        expect(Buffer.compare(live.seen[0]!.body, Buffer.from(body, 'utf8'))).toBe(0)
+        // The first entry is set aside for the while.
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map([[dead, clock + 60_000]]))
+
+        // The next call, within the while: straight to the second entry.
+        clock += 1_000
+        expect((await call(proxy, body)).status).toBe(200)
+        expect(asked.slice(2)).toEqual([`${live.url}/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true`])
+
+        // After the while: the first entry is tried again (and set aside again when it still refuses).
+        clock += 60_001
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+        expect((await call(proxy, body)).status).toBe(200)
+        expect(asked.slice(3)).toEqual([
+            `${dead}/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true`,
+            `${live.url}/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true`,
+        ])
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map([[dead, clock + 60_000]]))
+        expect(live.seen).toHaveLength(3)
+        for (const row of live.seen) expect(Buffer.compare(row.body, Buffer.from(body, 'utf8'))).toBe(0)
+    })
+
+    it('an entry whose address is the beginning of another\'s is not taken for the one an address was built on', async () => {
+        const asked: string[] = []
+        const fake = (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+            const url = String(input)
+            asked.push(url)
+            if (url.startsWith('https://hub.example.com:8443/')) throw Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' })
+            return new Response('{"from":"first"}', { status: 200, headers: { 'content-type': 'application/json' } })
+        }) as typeof globalThis.fetch
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: 'https://hub.example.com:8443/cli/model-call/claude/src_aaaaaaaa', authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN },
+            hubEntries: ['https://hub.example.com', 'https://hub.example.com:8443'],
+            fetch: fake,
+        })
+        proxies.push(proxy)
+
+        const res = await call(proxy, '{}')
+        expect(res.status).toBe(200)
+        expect(await res.json()).toEqual({ from: 'first' })
+        // Built on the second entry: the first is tried next, with the entry exchanged and nothing else changed.
+        expect(asked).toEqual([
+            'https://hub.example.com:8443/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true',
+            'https://hub.example.com/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true',
+        ])
+    })
+
+    it('an entry that answers — even with an error status — is not left for another', async () => {
+        const failing = await startEntry((res) => { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":"overloaded"}') })
+        const other = await startEntry(framedOk)
+        const { fetch: noted, asked } = notingFetch()
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: `${failing.url}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN },
+            hubEntries: [failing.url, other.url],
+            fetch: noted,
+        })
+        proxies.push(proxy)
+
+        // The agent gets the entry's own answer; nothing is set aside and the other entry is never asked.
+        const res = await call(proxy, '{}')
+        expect(res.status).toBe(500)
+        expect(await res.text()).toBe('{"error":"overloaded"}')
+        expect(asked).toEqual([`${failing.url}/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true`])
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+        expect(other.seen).toEqual([])
+    })
+
+    it('a failure the hub frames before any answer began is an answer too: the other entry is not asked', async () => {
+        const failing = await startEntry((res) => { res.writeHead(200, { 'content-type': FRAMED }); res.end(relayFailure("the machine holding this gateway's key went away")) })
+        const other = await startEntry(framedOk)
+        const { fetch: noted, asked } = notingFetch()
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: `${failing.url}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN },
+            hubEntries: [failing.url, other.url],
+            fetch: noted,
+        })
+        proxies.push(proxy)
+
+        const res = await call(proxy, '{}')
+        expect(res.status).toBe(502)
+        expect(asked).toHaveLength(1)
+        expect(other.seen).toEqual([])
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+    })
+
+    it('when every entry refuses, the call fails as it does today, and every entry is set aside', async () => {
+        const deadA = await refusedPort()
+        const deadB = await refusedPort()
+        const { fetch: noted, asked } = notingFetch()
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: `${deadA}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN },
+            hubEntries: [deadA, deadB],
+            fetch: noted,
+        })
+        proxies.push(proxy)
+
+        const res = await call(proxy, '{}')
+        expect(res.status).toBe(502)
+        expect(res.headers.get('x-hapi-session-proxy')).toBe('upstream-failed')
+        expect((await res.json() as { error: { message: string } }).error.message).toBe('Upstream model gateway request failed')
+        expect(asked).toHaveLength(2)
+        expect([...proxy.entriesSetAsideUntil().keys()].sort()).toEqual([deadA, deadB].sort())
+        // The next call within the while tries them all again (nothing else is left) and fails the same way.
+        const again = await call(proxy, '{}')
+        expect(again.status).toBe(502)
+        expect(asked).toHaveLength(4)
+    })
+
+    it('a dsh route and the fixed route go on to the next entry the same way', async () => {
+        const dead = await refusedPort()
+        const live = await startEntry(framedOk)
+        const { fetch: noted, asked } = notingFetch()
+        const proxy = await SessionModelProxy.start({
+            dshRoutes: [{ route: 'hapi-11111111', displayName: 'Elsewhere', baseUrl: `${dead}/cli/model-call/dsh/src_bbbbbbbb`, apiKeyEnv: 'HAPI_DSH_KEY_11111111', apiKey: TOKEN, models: [{ id: 'm1' }] }],
+            hubEntries: [dead, live.url],
+            fetch: noted,
+        })
+        proxies.push(proxy)
+        proxy.setFixedRoute(new Map([['made-up-model', { baseUrl: `${dead}/cli/model-call/dsh/src_cccccccc`, apiKey: TOKEN }]]))
+
+        const [route] = proxy.dshProxyRoutes([{ route: 'hapi-11111111', displayName: 'Elsewhere', baseUrl: `${dead}/cli/model-call/dsh/src_bbbbbbbb`, apiKeyEnv: 'HAPI_DSH_KEY_11111111', apiKey: TOKEN, models: [{ id: 'm1' }] }])
+        const dsh = await fetch(`${route.baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': route.apiKey }, body: '{"model":"m1"}' })
+        expect(dsh.status).toBe(200)
+        expect(live.seen.map((row) => row.url)).toEqual(['/cli/model-call/dsh/src_bbbbbbbb/v1/messages'])
+        // The fixed route: its address is the dead entry's, so the second entry is asked for it too.
+        const fixed = await fetch(`${proxy.fixedRouteBaseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': proxy.token }, body: '{"model":"made-up-model","messages":[]}' })
+        expect(fixed.status).toBe(200)
+        expect(live.seen.map((row) => row.url)).toEqual(['/cli/model-call/dsh/src_bbbbbbbb/v1/messages', '/cli/model-call/dsh/src_cccccccc/v1/messages'])
+        expect(asked[asked.length - 1]).toBe(`${live.url}/cli/model-call/dsh/src_cccccccc/v1/messages`)
+    })
+
+    it('with the one entry it was started with, nothing changes: one attempt, however it fails', async () => {
+        const dead = await refusedPort()
+        const other = await startEntry(framedOk)
+        for (const hubEntries of [undefined, [dead]]) {
+            const { fetch: noted, asked } = notingFetch()
+            const proxy = await SessionModelProxy.start({
+                claude: { baseUrl: `${dead}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: TOKEN },
+                hubEntries,
+                fetch: noted,
+            })
+            proxies.push(proxy)
+            const res = await call(proxy, '{}')
+            expect(res.status).toBe(502)
+            expect(asked).toEqual([`${dead}/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true`])
+            expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+        }
+        // An address that is not one of the entries (a gateway this machine holds the key for) is asked once, whatever the table.
+        const { fetch: noted, asked } = notingFetch()
+        const gw = await refusedPort()
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: `${gw}/v1`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sk-own-key' },
+            hubEntries: [dead, other.url],
+            fetch: noted,
+        })
+        proxies.push(proxy)
+        expect((await call(proxy, '{}')).status).toBe(502)
+        expect(asked).toEqual([`${gw}/v1/v1/messages?beta=true`])
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+        expect(other.seen).toEqual([])
+    })
+
+    it('the table comes from the variable the runner hands over: hub addresses only, trimmed, without their trailing slashes or repeats', () => {
+        expect(HAPI_HUB_ENTRIES_ENV).toBe('HAPI_HUB_ENTRIES')
+        expect(hubEntriesFromEnv({})).toBeUndefined()
+        expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: '' })).toBeUndefined()
+        expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: 'not json' })).toBeUndefined()
+        expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: '{"a":1}' })).toBeUndefined()
+        expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(['https://a.example.com', 7]) })).toBeUndefined()
+        expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(['  https://a.example.com/ ', 'https://b.example.com//', 'https://a.example.com']) }))
+            .toEqual(['https://a.example.com', 'https://b.example.com'])
+        expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(['https://a.example.com']) })).toEqual(['https://a.example.com'])
+        expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(Array.from({ length: 40 }, (_, i) => `https://h${i}.example.com`)) })).toBeUndefined()
     })
 })

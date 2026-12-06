@@ -108,12 +108,17 @@ export function buildHookSettings(
     return settings;
 }
 
+/** Where a session's hook settings files live (one per session wrapper, removed when it closes). */
+export function hookSettingsDir(): string {
+    return join(configuration.happyHomeDir, 'tmp', 'hooks');
+}
+
 export function generateHookSettingsFile(
     port: number,
     token: string,
     options: HookSettingsOptions
 ): string {
-    const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks');
+    const hooksDir = hookSettingsDir();
     mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
     try {
         chmodSync(hooksDir, 0o700);

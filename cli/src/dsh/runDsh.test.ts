@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { parse as parseYaml } from 'yaml'
 import { RPC_METHODS } from '@hapi/protocol'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
+import { configuration } from '@/configuration'
 import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
+import { HAPI_HUB_ENTRIES_ENV, resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution'
 
 const harness = vi.hoisted(() => {
     const session = {
@@ -92,7 +99,14 @@ vi.mock('./dshRemoteLauncher', () => ({
 import { runDsh } from './runDsh'
 
 describe('runDsh', () => {
+    const originalStdin = Object.getOwnPropertyDescriptor(process, 'stdin')
+    /** What the runner starts a wrapper with on its standard input: the plan, then the end of it. An old runner, or none to give: nothing. */
+    const stubStdin = (chunks: string[]) => {
+        Object.defineProperty(process, 'stdin', { value: Readable.from(chunks), writable: true, configurable: true })
+    }
+
     beforeEach(() => {
+        stubStdin([])
         harness.session.rpcHandlerManager.registerHandler.mockClear()
         harness.lifecycleOptions.stopKeepAlive = undefined
         harness.lifecycleOptions.onBeforeClose = undefined
@@ -106,11 +120,11 @@ describe('runDsh', () => {
         harness.launcherConstructor.mockClear()
         harness.launcherUpdateCatalogLaunch.mockClear()
         harness.warns.length = 0
-        delete process.env[HAPI_MODEL_LAUNCH_ENV]
         delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
         delete process.env.HAPI_DSH_KEY_FIXED
+        delete process.env[HAPI_HUB_ENTRIES_ENV]
         harness.bootstrapExistingSession.mockResolvedValue({
             api: {},
             session: harness.session,
@@ -203,14 +217,14 @@ describe('runDsh', () => {
     })
 
     afterEach(() => {
-        delete process.env[HAPI_MODEL_LAUNCH_ENV]
+        Object.defineProperty(process, 'stdin', originalStdin!)
         delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
     })
 
-    it('reads HAPI_MODEL_LAUNCH at startup, starts the per-session proxy, writes a per-session 0600 route table without keys, and handles launch updates in set-session-config', async () => {
-        process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify({
+    it('reads the plan from its standard input at startup, starts the per-session proxy, writes a per-session 0600 route table without keys, and handles launch updates in set-session-config', async () => {
+        stubStdin([JSON.stringify({
             catalogRevision: 1,
             dsh: {
                 routes: [{
@@ -222,7 +236,7 @@ describe('runDsh', () => {
                     models: [{ id: 'm1' }],
                 }],
             },
-        })
+        })])
 
         let resolveLaunch!: () => void
         harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
@@ -241,7 +255,7 @@ describe('runDsh', () => {
             expect(harness.launcherConstructor).toHaveBeenCalled()
         })
 
-        // HAPI_MODEL_LAUNCH deleted from process.env.
+        // Nothing of the plan is in the environment any child would inherit.
         expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
 
         const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as {
@@ -316,8 +330,47 @@ describe('runDsh', () => {
         delete process.env.HAPI_DSH_KEY_cccccccc
     })
 
-    it('advertises modelCatalogLaunch and modelRelay in the session capabilities, keeping the other flags', async () => {
+    it('a wrapper the runner started sweeps what killed wrappers left behind; one started from a terminal leaves them', async () => {
+        // What a wrapper that was killed leaves: its hook settings file and its dsh route table, named with its pid.
+        const gone = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid!
+        const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks')
+        const overlaysDir = join(configuration.happyHomeDir, 'tmp', 'dsh-overlays')
+        mkdirSync(hooksDir, { recursive: true })
+        mkdirSync(overlaysDir, { recursive: true })
+        const hookFile = join(hooksDir, `session-hook-${gone}.json`)
+        const overlayFile = join(overlaysDir, `dsh-catalog-${gone}-0a1b2c3d.yml`)
+        writeFileSync(hookFile, '{}')
+        writeFileSync(overlayFile, 'providers: {}')
+        try {
+            await runDsh({
+                existingSessionId: 'hapi-session-dsh',
+                resumeSessionId: 'dsh-session-1',
+                startedBy: 'terminal',
+                startingMode: 'remote',
+                workingDirectory: '/tmp/project'
+            })
+            // Long enough for a sweep that should not have been asked for to have finished.
+            await new Promise((resolve) => setTimeout(resolve, 500))
+            expect(existsSync(hookFile)).toBe(true)
+            expect(existsSync(overlayFile)).toBe(true)
+
+            await launchFresh()
+            await vi.waitFor(() => {
+                expect(existsSync(hookFile)).toBe(false)
+                expect(existsSync(overlayFile)).toBe(false)
+            }, { timeout: 5_000 })
+        } finally {
+            rmSync(hookFile, { force: true })
+            rmSync(overlayFile, { force: true })
+        }
+    })
+
+    it('advertises modelCatalogLaunch and modelRelay in the session capabilities when the runner brought a plan, keeping the other flags', async () => {
         harness.session.updateMetadata.mockClear()
+        stubStdin([JSON.stringify({
+            catalogRevision: 1,
+            dsh: { own: { config: { baseURL: 'https://home.example.com' }, models: [{ id: 'own-1' }] }, routes: [] },
+        })])
         await launchFresh()
 
         const mutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
@@ -325,6 +378,18 @@ describe('runDsh', () => {
         const next = mutators[0]({ capabilities: { terminal: true }, flavor: 'dsh' })
         expect(next).toEqual({
             capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
+            flavor: 'dsh',
+        })
+    })
+
+    it('says it cannot start from the hub\'s plan, nor relay, when the runner brought no plan (a wrapper started from a terminal says the same), replacing what the hub row remembers', async () => {
+        harness.session.updateMetadata.mockClear()
+        await launchFresh()
+
+        const mutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
+        expect(mutators.length).toBeGreaterThan(0)
+        expect(mutators[0]({ capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'dsh' })).toEqual({
+            capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false },
             flavor: 'dsh',
         })
     })
@@ -338,7 +403,7 @@ describe('runDsh', () => {
             return await realStart(options)
         })
         try {
-            process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify({
+            stubStdin([JSON.stringify({
                 catalogRevision: 1,
                 dsh: {
                     routes: [{
@@ -353,8 +418,9 @@ describe('runDsh', () => {
                     }],
                 },
                 relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
-            })
+            })])
             process.env[HAPI_HUB_ENTRY_ENV] = 'https://hub.example.com/'
+            process.env[HAPI_HUB_ENTRIES_ENV] = JSON.stringify(['https://hub.example.com/', 'https://hub2.example.com'])
 
             let resolveLaunch!: () => void
             harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
@@ -373,6 +439,8 @@ describe('runDsh', () => {
 
             // The proxy holds what the plan became on this machine: the hub's entry for dsh, the session token as the key, marked framed.
             expect(startCalls).toHaveLength(1)
+            // …and the hub's entries as the runner named them, the one this plan is built on first.
+            expect(startCalls[0].hubEntries).toEqual(['https://hub.example.com', 'https://hub2.example.com'])
             expect(startCalls[0].dshRoutes).toEqual([{
                 route: 'hapi-bbbbbbbb',
                 displayName: 'Gateway B',
@@ -408,18 +476,98 @@ describe('runDsh', () => {
         }
     })
 
+    it('a second plan with another session token for the same gateway, sent by set-session-config: what the proxy sends on carries the new token, and the old one is used no more', async () => {
+        const TOKEN = 'sess-token-0123456789abcdef'
+        const TOKEN_B = 'sess-token-bbbbbbbbbbbbbbbb'
+        // A stand-in for the hub's entry: it remembers the token each call carried.
+        const seen: string[] = []
+        const entry: Server = createServer((req, res) => {
+            req.on('data', () => {})
+            req.on('end', () => {
+                seen.push((req.headers['x-api-key'] as string | undefined) ?? '')
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end('{}')
+            })
+        })
+        await new Promise<void>((resolve) => entry.listen(0, '127.0.0.1', () => resolve()))
+        process.env[HAPI_HUB_ENTRY_ENV] = `http://127.0.0.1:${(entry.address() as AddressInfo).port}`
+        const plan = (token: string) => ({
+            catalogRevision: 1,
+            dsh: {
+                routes: [{
+                    route: 'hapi-bbbbbbbb',
+                    displayName: 'Gateway B',
+                    sourceId: 'src_bbbbbbbb',
+                    baseUrl: 'https://gw-b.example.com/v1',
+                    apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                    models: [{ id: 'm1' }],
+                    keyHere: false,
+                }],
+            },
+            relay: { token, sources: ['src_bbbbbbbb'] },
+        })
+        stubStdin([JSON.stringify(plan(TOKEN))])
+        const proxies: SessionModelProxy[] = []
+        const realStart = SessionModelProxy.start.bind(SessionModelProxy)
+        const startSpy = vi.spyOn(SessionModelProxy, 'start').mockImplementation(async (options) => {
+            const instance = await realStart(options)
+            proxies.push(instance)
+            return instance
+        })
+        try {
+            let resolveLaunch!: () => void
+            harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>((resolve) => {
+                resolveLaunch = resolve
+            }))
+            harness.bootstrapSession.mockResolvedValue({
+                api: {},
+                session: harness.session,
+                sessionInfo: { id: 'hapi-session-dsh', metadata: {} },
+                metadata: {},
+            })
+            const runPromise = runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project' })
+            await vi.waitFor(() => {
+                expect(harness.launcherConstructor).toHaveBeenCalled()
+            })
+            const proxy = proxies[0]!
+            // What dsh sends: a call to the session's proxy on the route, with the proxy's own token.
+            const through = () => fetch(`${proxy.dshRouteBaseUrl('hapi-bbbbbbbb')}/v1/messages`, {
+                method: 'POST',
+                headers: { 'x-api-key': proxy.token, 'content-type': 'application/json' },
+                body: '{"model":"m1"}',
+            })
+            expect((await through()).status).toBe(200)
+            expect(seen).toEqual([TOKEN])
+
+            // The hub sends a second plan: same gateway, another session token (a renewed one). The config RPC
+            // (mocked here) resolves it for this machine before it reaches onApply, as the real one does.
+            const rpcOpts = harness.registerSessionConfigRpc.mock.calls.at(-1)![0] as { onApply: (config: Record<string, unknown>) => Promise<void> }
+            await rpcOpts.onApply({ launch: await resolveLaunchForThisWrapper(plan(TOKEN_B)) })
+
+            expect((await through()).status).toBe(200)
+            expect((await through()).status).toBe(200)
+            expect(seen).toEqual([TOKEN, TOKEN_B, TOKEN_B])
+            resolveLaunch()
+            await runPromise
+        } finally {
+            startSpy.mockRestore()
+            for (const proxy of proxies) await proxy.close()
+            await new Promise<void>((resolve) => entry.close(() => resolve()))
+        }
+    })
+
     it('resolves a plan that points this machine\'s fixed route at the session proxy (a machine whose own dsh routes another tool wrote): the route table holds that route and no `llm-pi-ai` row, the machine\'s own route is recorded with the way back, and no token or entry reaches dsh or the disk', async () => {
         const TOKEN = 'sess-token-0123456789abcdef'
         const recordPath = fixedRouteRecordPath()
         try {
-            process.env[HAPI_MODEL_LAUNCH_ENV] = JSON.stringify({
+            stubStdin([JSON.stringify({
                 catalogRevision: 2,
                 dsh: {
                     routes: [],
                     fixed: { original: { maxTokens: 128000, models: [{ id: 'deepseek-v4-flash' }] }, models: [{ sourceId: 'src_aaaaaaaa', model: { id: 'glm-5.4', name: 'GLM 5.4' } }] },
                 },
                 relay: { token: TOKEN, sources: ['src_aaaaaaaa'] },
-            })
+            })])
             process.env[HAPI_HUB_ENTRY_ENV] = 'https://hub.example.com'
 
             let resolveLaunch!: () => void

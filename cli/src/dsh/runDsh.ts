@@ -10,13 +10,15 @@ import {
     applyFixedRouteKeyToEnv,
     cleanupCatalogDshOverlay,
     perSessionCatalogDshOverlayPath,
-    readSessionLaunchFromEnv,
+    readSessionLaunch,
     recordFixedRoute,
     writeCatalogDshOverlay,
 } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig/sessionProxy'
 import { onTurnAborted } from '@/agentModelConfig/turnAbort'
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { hubEntriesFromEnv } from '@/agentModelConfig/launchResolution'
+import { sweepStaleSessionFiles } from '@/agentModelConfig/staleSessionFiles'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
 import type { AgentState, SessionPermissionMode } from '@/api/types'
@@ -53,8 +55,17 @@ export async function runDsh(opts: {
     const startedBy = opts.startedBy ?? 'terminal'
     const startingMode = 'remote' as const
 
-    // Read and immediately delete HAPI_MODEL_LAUNCH: the hub's plan (which carries no key) is not for children.
-    const initialLaunch = await readSessionLaunchFromEnv()
+    // Read the hub's plan (which carries no key). The runner put it on this process's standard input — never in
+    // its environment, which the OS keeps readable for as long as the process lives — and ended it; started any
+    // other way, nothing is read.
+    const initialLaunch = await readSessionLaunch({ startedBy })
+    if (startedBy === 'runner') {
+        // Housekeeping: what wrappers that were killed left under the runner state dir (never throws, never waits).
+        void sweepStaleSessionFiles()
+    }
+    // The hub's entries the runner named for this session (hub addresses, no secret): a call the entry it was
+    // built for cannot take goes on to the next one.
+    const hubEntries = hubEntriesFromEnv()
     let sessionModelProxy: SessionModelProxy | null = null
     // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
     onTurnAborted(() => { sessionModelProxy?.abortInFlight() })
@@ -77,7 +88,10 @@ export async function runDsh(opts: {
         }
         if (dshLaunch.routes.length > 0 || dshLaunch.fixed) {
             if (!sessionModelProxy) {
-                sessionModelProxy = await SessionModelProxy.start(dshLaunch.routes.length > 0 ? { dshRoutes: dshLaunch.routes } : {})
+                sessionModelProxy = await SessionModelProxy.start({
+                    ...(dshLaunch.routes.length > 0 ? { dshRoutes: dshLaunch.routes } : {}),
+                    ...(hubEntries ? { hubEntries } : {}),
+                })
             } else {
                 sessionModelProxy.setDshRoutes(dshLaunch.routes)
             }
@@ -141,14 +155,19 @@ export async function runDsh(opts: {
         }
     }
 
-    // This wrapper can start dsh from the hub's launch plan (extra routes and
+    // This wrapper starts dsh from the hub's launch plan (extra routes and
     // their keys, the machine's own routes carried whole, routes of every
-    // protocol), so the hub may attach one to a model change; a wrapper of an
-    // older CLI generation cannot and would switch the model on the machine's
-    // own gateway. No other write here rebuilds `capabilities`.
+    // protocol), so the hub may attach one to a model change too — but only
+    // when the runner brought it a plan. A wrapper started from a terminal
+    // (`hapi resume`) has none: the session then runs on the machine's own
+    // route, and the hub must not switch it to a gateway of another machine.
+    // Said either way, so that what a wrapper of before claimed for this
+    // session is replaced rather than left standing. No other write here
+    // rebuilds `capabilities`.
+    const startedFromHubPlan = initialLaunch !== null
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: startedFromHubPlan, modelRelay: startedFromHubPlan }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))
