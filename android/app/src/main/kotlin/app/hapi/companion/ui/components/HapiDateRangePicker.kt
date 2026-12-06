@@ -39,6 +39,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -167,7 +168,10 @@ fun HapiDateRangePickerPanel(
         // The tag comes first, so that the node it names is the whole box, its hairline included.
         modifier
             .testTag("hapi-date-picker")
-            .semantics { paneTitle = label }
+            .semantics {
+                paneTitle = label
+                testTagsAsResourceId = true
+            }
             .width(width)
             // `rounded-xl border bg p-3 shadow-xl`: the hairline is part of the box, then the 12px of padding.
             .shadow(16.dp, HapiDatePickerDefaults.Shape, clip = false)

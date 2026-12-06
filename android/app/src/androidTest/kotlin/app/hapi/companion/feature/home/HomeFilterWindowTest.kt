@@ -40,7 +40,9 @@ class HomeFilterWindowTest {
         // The windows on the screen are only listed with this flag. A popup takes the touches of the whole
         // screen, so while the date picker is open the menu under it and the activity under that are not
         // listed, and the picker itself is: which is how its nodes are read.
-        automation.serviceInfo = automation.serviceInfo.also { it.flags = it.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
+        automation.serviceInfo = automation.serviceInfo.also {
+            it.flags = it.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        }
     }
 
     private fun await(description: String, condition: () -> Boolean) {
@@ -61,15 +63,20 @@ class HomeFilterWindowTest {
      * cannot be touched, so it cannot be read: the menu is checked before
      * and after, not during.)
      */
+    private fun descendantsOf(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> = buildList {
+        add(node)
+        repeat(node.childCount) { index -> node.getChild(index)?.let { addAll(descendantsOf(it)) } }
+    }
+
     private fun descendants(): List<AccessibilityNodeInfo> {
-        fun visit(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> = buildList {
-            add(node)
-            repeat(node.childCount) { index -> node.getChild(index)?.let { addAll(visit(it)) } }
-        }
         val roots = ArrayList<AccessibilityNodeInfo>()
         automation.rootInActiveWindow?.let { roots += it }
         for (window in automation.windows) window.root?.let { root -> if (root.windowId !in roots.map { it.windowId }) roots += root }
-        return roots.flatMap(::visit)
+        return roots.flatMap(::descendantsOf)
+    }
+
+    private fun pickerPanel(): AccessibilityNodeInfo? = descendants().firstOrNull {
+        it.viewIdResourceName == "hapi-date-picker" && it.isVisibleToUser
     }
 
     /** Whether the activity's window itself can be touched again: nothing is open over it. */
@@ -200,27 +207,29 @@ class HomeFilterWindowTest {
             //
             // Both come up with a short scale, and are measured where they come to rest (see [boxAtRest]).
             val rowBox = boxAtRest("the menu") { node(dateRow)?.parent?.let(::boxNow) }
+            val viewport = Rect()
+            scenario.onActivity { activity ->
+                val decor = activity.window.decorView
+                val location = IntArray(2)
+                decor.getLocationOnScreen(location)
+                viewport.set(location[0], location[1], location[0] + decor.width, location[1] + decor.height)
+            }
             click(dateRow)
             await("the picker's footer asks for a start") { visible(pickStart) }
-            // The picker's window is the active one. It is 288dp wide, centered on the screen, and 8dp under
-            // the date row (288×298dp for a month of five weeks, 34dp more for six). The emulator's density is
-            // not a whole number, so every measure is allowed its rounding. What is read is the calendar — the
-            // scroll container inside the picker's hairline and padding, 13dp in on every side — and the
-            // picker's box is that, 13dp larger all round.
-            // (It is the scroll container the footer is in: the menu has one of its own.)
-            val inside = boxAtRest("the picker") {
-                val footerNow = node(pickStart)?.let(::boxNow) ?: return@boxAtRest null
-                descendants().filter { it.className == "android.widget.ScrollView" }.mapNotNull(::boxNow).firstOrNull { it.contains(footerNow.left, footerNow.top) }
+            // The panel itself is tagged, including its hairline and padding. Do not infer its box
+            // from a ScrollView in the accessibility tree: Android can also report other windows'
+            // scroll containers, and even a whole-window container can contain the footer's point.
+            val frame = boxAtRest("the picker panel") { pickerPanel()?.let(::boxNow) }
+            val footer = boxAtRest("the picker's footer") {
+                pickerPanel()?.let(::descendantsOf)?.firstOrNull { it.text?.toString() == pickStart }?.let(::boxNow)
             }
-            val footer = boxNow(checkNotNull(node(pickStart)) { "the picker's footer is not on the screen" })!!
-            val frame = Rect(inside.left - px(13f), inside.top - px(13f), inside.right + px(13f), inside.bottom + px(13f))
-            assertEquals("centered on the screen", 62f, dp(frame.left), 1.5f)
+            assertEquals("centered on the screen", dp(viewport.centerX()), dp(frame.centerX()), 1.5f)
             assertEquals("`w-72`", 288f, dp(frame.width()), 1f)
             val firstWeekday = today.withDayOfMonth(1).dayOfWeek.value % 7
             val weeks = (firstWeekday + today.lengthOfMonth() + 6) / 7
             assertEquals("as tall as its month", (298 + 34 * (weeks - 5)).toFloat(), dp(frame.height()), 1.5f)
             assertEquals("8dp under the date row", dp(rowBox.centerY()) + 18f + 8f, dp(frame.top), 1.5f)
-            assertEquals("its text 13dp in", 75f, dp(footer.left), 1.5f)
+            assertEquals("its text 13dp in", 13f, dp(footer.left - frame.left), 1.5f)
 
             // ---- its arrows: a month back by the "previous" one, forward again by the "next" (tapped on
             // their buttons — the clickable around each description). What a button says to accessibility is a
