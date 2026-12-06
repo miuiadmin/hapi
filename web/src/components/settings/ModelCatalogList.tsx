@@ -5,6 +5,7 @@ import type {
     ModelCatalogModel,
     ModelCatalogSourceView,
 } from '@hapi/protocol/modelCatalog'
+import { apiErrorMessage } from '@/api/client'
 import { useTranslation } from '@/lib/use-translation'
 import { formatChipUnavailableReason } from '@/lib/modelCatalogLabels'
 import { ChevronRightIcon } from './SettingsPrimitives'
@@ -127,7 +128,8 @@ function ModelNameEditor(props: {
             await props.onSave(next)
             props.onDone()
         } catch (err) {
-            setError(err instanceof Error && err.message ? err.message : t('modelCatalog.saveError'))
+            // The hub's reason when it gave one, as the gateway card beside it says it; never the HTTP status line.
+            setError(apiErrorMessage(err, t('modelCatalog.saveError')))
         } finally {
             setSaving(false)
         }

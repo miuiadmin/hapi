@@ -8,9 +8,11 @@ import type {
     ModelCatalogSourceView,
     ModelCatalogStatusResponse,
 } from '@hapi/protocol/modelCatalog'
+import { ApiError } from '@/api/client'
 import { formatCallTime } from '@/components/settings/ModelCatalogCalls'
 import { MODEL_CALLS_POLL_MS } from '@/hooks/queries/useModelCatalog'
 import { I18nProvider } from '@/lib/i18n-context'
+import { en } from '@/lib/locales'
 import { queryKeys } from '@/lib/query-keys'
 import SettingsModelsPage from './models'
 
@@ -550,6 +552,43 @@ describe('SettingsModelsPage (the tick list)', () => {
         fireEvent.click(saveButtonOf(nameField))
 
         await waitFor(() => expect(updateModelCatalogModel).toHaveBeenCalledWith('m_glm53001', { name: 'GLM cheap' }))
+    })
+
+    it('says the hub\'s reason when a model cannot be renamed, not the HTTP status line', async () => {
+        // The model was removed elsewhere while its row was still on the page.
+        const body = JSON.stringify({ error: 'Model not found' })
+        updateModelCatalogModel.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'Model not found', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Rename' }))
+        const nameField = screen.getByLabelText('Display name')
+        fireEvent.change(nameField, { target: { value: 'GLM cheap' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('Model not found')
+        expect(alert).not.toHaveTextContent('HTTP')
+        expect(alert).not.toHaveTextContent('{')
+    })
+
+    it('says a sentence of its own when the hub gave no reason at all', async () => {
+        // What a proxy in front of the hub answers is not the hub's JSON.
+        updateModelCatalogModel.mockRejectedValue(new ApiError('HTTP 502 Bad Gateway: <html>Bad Gateway</html>', 502, undefined, '<html>Bad Gateway</html>'))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Rename' }))
+        const nameField = screen.getByLabelText('Display name')
+        fireEvent.change(nameField, { target: { value: 'GLM cheap' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent(en['modelCatalog.saveError'])
+        expect(alert).not.toHaveTextContent('HTTP')
+        expect(alert).not.toHaveTextContent('<html>')
     })
 
     it('adds a model the gateway did not list, by hand', async () => {
