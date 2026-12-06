@@ -256,8 +256,9 @@ describe('runClaude model catalog launch plan', () => {
             model: 'glm-5.4[1m]',
         })
 
-        // Nothing of the plan is in the environment any child would inherit.
+        // Nothing of the plan is in the environment any child would inherit — nor the mark that told this wrapper to read it.
         expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
+        expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in process.env).toBe(false)
         expect(JSON.stringify(process.env)).not.toContain('sk-gw-a-secret')
 
         // Both remote and local hook settings files point at the per-session loopback proxy
@@ -557,8 +558,9 @@ describe('runClaude model catalog launch plan', () => {
                 expect(file).not.toContain('hub.example.com')
             }
             expect(JSON.stringify(process.env)).not.toContain(TOKEN)
-            // The entry is no secret and stays for the plans a model switch brings.
+            // The entry is no secret and stays for the plans a model switch brings; the table was read once and is gone.
             expect(process.env[HAPI_HUB_ENTRY_ENV]).toBe('https://hub.example.com/')
+            expect(HAPI_HUB_ENTRIES_ENV in process.env).toBe(false)
         })
 
         it('a second plan with another session token for the same gateway, sent by set-session-config: what the proxy sends on carries the new token, and the old one is used no more', async () => {

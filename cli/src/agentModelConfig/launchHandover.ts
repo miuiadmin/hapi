@@ -27,7 +27,9 @@ export function launchPlanStdio(launch: unknown): 'pipe' | 'ignore' {
  * standard input (`HAPI_MODEL_LAUNCH_VIA_STDIN=1`, no secret) — only when
  * there is one. The wrapper reads its standard input only when this is set,
  * so that nothing else that pipes into a wrapper, and no wrapper without a
- * plan, ever waits on it.
+ * plan, ever waits on it. It drops the mark as soon as the plan is read:
+ * everything the wrapper starts inherits its environment, and a `hapi` the
+ * session's agent runs must not take the mark for its own.
  */
 export function launchPlanMark(launch: unknown): Record<string, string> {
     return launch === undefined ? {} : { [HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]: '1' }

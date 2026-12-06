@@ -472,9 +472,11 @@ describe('runDsh', () => {
             const routeKey = process.env.HAPI_DSH_KEY_bbbbbbbb
             expect(routeKey).toMatch(/^hapi-proxy-[a-f0-9]{48}$/)
             expect(routeKey).not.toBe(TOKEN)
-            // The plan is gone from the environment; the entry (no secret) stays for later plans.
+            // The plan and the mark are gone from the environment; the entry (no secret) stays for later plans; the table was read once and is gone.
             expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
+            expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in process.env).toBe(false)
             expect(process.env[HAPI_HUB_ENTRY_ENV]).toBe('https://hub.example.com/')
+            expect(HAPI_HUB_ENTRIES_ENV in process.env).toBe(false)
 
             resolveLaunch()
             await runPromise

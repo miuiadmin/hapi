@@ -27,11 +27,16 @@ export const HAPI_MODEL_LAUNCH_ENV = 'HAPI_MODEL_LAUNCH'
 /**
  * How the runner says that the plan is on the wrapper's standard input: it
  * sets this when it starts the wrapper with a pipe there and writes the plan
- * into it. No secret — the wrapper's environment may keep it. The wrapper
- * reads its standard input only when this is set: started any other way
- * (from a terminal, by a test, by anything that does not end what it pipes
- * there), standard input is nobody's to read, and reading it would wait for
- * an end that never comes.
+ * into it. The wrapper reads its standard input only when this is set:
+ * started any other way (from a terminal, by a test, by anything that does
+ * not end what it pipes there), standard input is nobody's to read, and
+ * reading it would wait for an end that never comes.
+ *
+ * No secret, but it must not outlive the reading: it is dropped from the
+ * wrapper's environment as soon as the plan is read, because everything the
+ * wrapper starts inherits that environment — the agent, its Bash tool, and
+ * any `hapi` the agent runs there, which would take the mark for its own and
+ * read its own standard input, a pipe nobody ends.
  */
 export const HAPI_MODEL_LAUNCH_VIA_STDIN_ENV = 'HAPI_MODEL_LAUNCH_VIA_STDIN'
 
@@ -93,10 +98,15 @@ export async function readSessionLaunch(source: SessionLaunchSource = {}): Promi
     const env = source.env ?? process.env
     let raw: unknown = null
     if (env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] === '1') {
-        const input = source.input ?? process.stdin
-        // A keyboard is never read, whatever the environment says.
-        if (!(input as { isTTY?: boolean }).isTTY) {
-            raw = await readPlanFromInput(input)
+        try {
+            const input = source.input ?? process.stdin
+            // A keyboard is never read, whatever the environment says.
+            if (!(input as { isTTY?: boolean }).isTTY) {
+                raw = await readPlanFromInput(input)
+            }
+        } finally {
+            // The mark is for this process alone: nothing it starts may take it for its own.
+            delete env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]
         }
     }
     if (typeof raw !== 'string' || raw.length === 0) {
