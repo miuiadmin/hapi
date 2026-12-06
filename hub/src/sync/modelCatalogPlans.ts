@@ -23,7 +23,7 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import type { ClaudeModelSummary, DshModelSummary } from '@hapi/protocol/apiTypes'
 import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
-import { keyHoldersOf, pickPlanModels } from '../config/modelCatalog'
+import { canonicalGatewayId, keyHoldersOf, pickPlanModels } from '../config/modelCatalog'
 
 /**
  * Pure decisions about the model catalog: which gateways a machine can use,
@@ -95,23 +95,6 @@ export function isActiveFor(catalog: ModelCatalog | null, machineId: string, age
     // `routes`: dsh routes of the machine's own that another tool wrote. The hub answers for that machine
     // too, but only its fixed route is its to fill (see `buildModelLaunchPlan`); that row is never touched.
     return status === 'managed' || status === 'routes' || status === 'unconfigured'
-}
-
-/**
- * The gateway an id names in the catalog as it is now. When the catalog
- * merges two gateways with one address it keeps one id and says which it
- * swallowed (`formerIds`); a session that recorded the other id, or a dsh
- * route named after it, means the gateway that stayed. Anything else is
- * itself. (The catalog package's `canonicalGatewayId`, by this signature; a
- * local copy until it is exported from `config/modelCatalog.ts`.)
- */
-function canonicalGatewayId(catalog: ModelCatalog, id: string): string {
-    for (const source of catalog.sources) {
-        if (source.id === id) return id
-        const former = (source as { formerIds?: unknown }).formerIds
-        if (Array.isArray(former) && former.includes(id)) return source.id
-    }
-    return id
 }
 
 /** The catalog gateway behind the machine's fixed dsh route (its own `llm-deepseek`), on a machine whose dsh the catalog manages. */
