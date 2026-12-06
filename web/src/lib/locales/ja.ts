@@ -1445,6 +1445,7 @@ export default {
   'modelCatalog.calls.end.refused': '拒否',
   'modelCatalog.calls.gatewayStatus': 'ゲートウェイの応答：{status}',
   'modelCatalog.calls.provider': '鍵を持つマシン：{machine}',
+  'modelCatalog.calls.blocked': '入口で止めた呼び出し：有効なセッションなし {refused} 件、レート制限超過 {limited} 件（直近 1 時間：{refusedHour} 件と {limitedHour} 件）。',
   'modelCatalog.calls.reason.token-unknown': 'この呼び出しは開いているセッションのものではありません',
   'modelCatalog.calls.reason.token-expired': 'セッションが長くアイドルでした。次のメッセージで再び使えます',
   'modelCatalog.calls.reason.gateway-not-given': 'このセッションにはそのゲートウェイが与えられていません',

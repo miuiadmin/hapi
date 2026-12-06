@@ -169,7 +169,11 @@ const CODED_CALLS: ModelCallAuditResponse = {
         // The session gave it up.
         { at: Date.UTC(2026, 11, 5, 6, 32, 0), sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac', gateway: 'src_work001', model: 'qwen4-max', end: 'cancelled', reason: 'cancelled', reasonCode: 'cancelled', status: null, bytesIn: 2_048, bytesOut: 0, ms: 100 },
     ],
+    // What the entry did not keep a row for, only counted (for the whole hub, in every machine's answer).
+    refusedWithoutToken: { total: 12, lastHour: 3, byReason: { 'no-token': 9, 'token-unknown': 3 } },
+    rateLimited: { total: 4, lastHour: 0, byScope: { session: 3, address: 1 } },
 }
+const NOTHING_BLOCKED: ModelCallAuditResponse = { ...CODED_CALLS, refusedWithoutToken: { total: 0, lastHour: 0, byReason: {} }, rateLimited: { total: 0, lastHour: 0, byScope: { session: 0, address: 0 } } }
 const chipOf = (row: HTMLElement, label: string) => within(row).getByText(label)
 
 function status(overrides: Partial<ModelCatalogStatusResponse> = {}): ModelCatalogStatusResponse {
@@ -561,6 +565,33 @@ describe('SettingsModelsPage (the tick list)', () => {
         // Said to be done, but the gateway's status is an error.
         expect(chipOf(rows[7]!, 'Failed')).toHaveClass('border-red-500/30')
         expect(within(rows[7]!).queryByText('Done')).toBeNull()
+    })
+
+    it('counts, apart from the rows, the calls the entry blocked: refused for want of a valid session, and rate-limited', async () => {
+        getModelCatalogCalls.mockImplementation(async (machineId: string) => (machineId === 'home-mac' ? CODED_CALLS : WORK_CALLS))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        // Once for the whole hub, not under a machine; in all and in the last hour.
+        const counts = within(callsSection()).getAllByText('Blocked at the entry: 12 without a valid session, 4 over the rate limit (in the last hour: 3 and 0).')
+        expect(counts).toHaveLength(1)
+        expect(counts[0]).toHaveClass('text-[var(--app-hint)]')
+    })
+
+    it('says so, faintly, when nothing was blocked', async () => {
+        getModelCatalogCalls.mockImplementation(async (machineId: string) => (machineId === 'home-mac' ? NOTHING_BLOCKED : WORK_CALLS))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        expect(within(callsSection()).getByText('Blocked at the entry: 0 without a valid session, 0 over the rate limit (in the last hour: 0 and 0).')).toBeInTheDocument()
+    })
+
+    it('counts nothing when the hub keeps no such count', async () => {
+        // A hub from before it counted these: the answer has no such fields, and the page says nothing of them.
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        expect(within(callsSection()).queryByText(/Blocked at the entry/)).toBeNull()
     })
 
     it('says so when a machine has made no calls yet', async () => {

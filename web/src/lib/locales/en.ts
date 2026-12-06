@@ -1539,6 +1539,7 @@ export default {
   'modelCatalog.calls.end.refused': 'Refused',
   'modelCatalog.calls.gatewayStatus': 'the gateway answered {status}',
   'modelCatalog.calls.provider': 'the machine that holds the key: {machine}',
+  'modelCatalog.calls.blocked': 'Blocked at the entry: {refused} without a valid session, {limited} over the rate limit (in the last hour: {refusedHour} and {limitedHour}).',
   'modelCatalog.calls.reason.token-unknown': 'the call did not belong to any open session',
   'modelCatalog.calls.reason.token-expired': 'the session had been idle for too long; its next message makes it work again',
   'modelCatalog.calls.reason.gateway-not-given': 'this session was not given that gateway',

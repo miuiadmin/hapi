@@ -213,9 +213,13 @@ export function ModelCatalogCalls(props: {
     const queryClient = useQueryClient()
     const fetching = useIsFetching({ queryKey: ['model-catalog-calls'] }) > 0
     // The hub keeps one record for every machine, so the answer for the first machine says how
-    // long. It is the same query that machine's own block runs: no request more.
-    const retainedDays = useModelCatalogCalls(props.api, props.machines[0]?.machineId ?? '', { enabled: props.machines.length > 0 })
-        .data?.retainedDays ?? null
+    // long, and carries the hub-wide counts of the calls it did not keep a row for. It is the same
+    // query that machine's own block runs: no request more.
+    const hubRecord = useModelCatalogCalls(props.api, props.machines[0]?.machineId ?? '', { enabled: props.machines.length > 0 }).data ?? null
+    const retainedDays = hubRecord?.retainedDays ?? null
+    // A hub from before it counted these leaves the two out, and the page says nothing of them.
+    const refusedWithoutToken = hubRecord?.refusedWithoutToken
+    const rateLimited = hubRecord?.rateLimited
     return (
         <section aria-label={t('modelCatalog.calls.section')}>
             <div className="mb-2 flex items-start justify-between gap-3">
@@ -235,6 +239,17 @@ export function ModelCatalogCalls(props: {
                 </button>
             </div>
             <div className={`mb-2 text-xs leading-snug ${HINT_CLASS}`}>{t('modelCatalog.calls.description')}</div>
+            {/* What the entry turned away without a row: for the whole hub, in all and in the last hour. Said also when it is nothing. */}
+            {refusedWithoutToken || rateLimited ? (
+                <div data-testid="model-calls-blocked" className={`mb-2 text-xs leading-snug ${HINT_CLASS}`}>
+                    {t('modelCatalog.calls.blocked', {
+                        refused: refusedWithoutToken?.total ?? 0,
+                        limited: rateLimited?.total ?? 0,
+                        refusedHour: refusedWithoutToken?.lastHour ?? 0,
+                        limitedHour: rateLimited?.lastHour ?? 0,
+                    })}
+                </div>
+            ) : null}
             <div className="divide-y divide-[var(--app-divider)] overflow-hidden rounded-xl border border-[var(--app-border)] bg-[var(--app-bg)] shadow-sm">
                 {props.machines.length === 0 ? (
                     <div className={`px-3 py-3 text-sm ${HINT_CLASS}`}>{t('modelCatalog.machine.none')}</div>

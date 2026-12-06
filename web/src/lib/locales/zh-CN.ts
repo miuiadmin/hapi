@@ -1537,6 +1537,7 @@ export default {
   'modelCatalog.calls.end.refused': '被拒',
   'modelCatalog.calls.gatewayStatus': '网关回 {status}',
   'modelCatalog.calls.provider': '持钥匙的机器：{machine}',
+  'modelCatalog.calls.blocked': '在入口被挡掉：{refused} 次没有有效的会话，{limited} 次超过限速（最近一小时：{refusedHour} 次和 {limitedHour} 次）。',
   'modelCatalog.calls.reason.token-unknown': '这通调用不属于任何打开着的会话',
   'modelCatalog.calls.reason.token-expired': '会话闲置太久；发下一句消息就好',
   'modelCatalog.calls.reason.gateway-not-given': '这个会话没有被给这个网关',

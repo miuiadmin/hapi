@@ -1363,6 +1363,7 @@ export default {
   'modelCatalog.calls.end.refused': 'Отклонено',
   'modelCatalog.calls.gatewayStatus': 'шлюз ответил {status}',
   'modelCatalog.calls.provider': 'машина, держащая ключ: {machine}',
+  'modelCatalog.calls.blocked': 'Не пущено на входе: {refused} без действующего сеанса, {limited} сверх лимита (за последний час: {refusedHour} и {limitedHour}).',
   'modelCatalog.calls.reason.token-unknown': 'вызов не принадлежал ни одному открытому сеансу',
   'modelCatalog.calls.reason.token-expired': 'сеанс слишком долго простаивал; следующее сообщение всё исправит',
   'modelCatalog.calls.reason.gateway-not-given': 'этому сеансу этот шлюз не выдан',
