@@ -85,6 +85,14 @@ export function handLaunchPlanToWrapper(
         giveUp(describe(error as NodeJS.ErrnoException))
         return
     }
+    // What makes this handover over: the stream says the plan went into the pipe, and the wrapper has
+    // read it (its word on standard error) or gone. Without a standard error to hear that word on,
+    // the stream's say is all there is.
+    let inPipe = false
+    let readOrGone = !child.stderr
+    const settle = (): void => {
+        if (inPipe && readOrGone) written()
+    }
     // Whether the plan reached the wrapper is for the wrapper to say — on its standard error, which the runner
     // collects — because the stream cannot: Bun (1.3.14, measured) reports a write as finished, with no error,
     // when the wrapper went half-way through reading it. A wrapper that goes without having said it, or having
@@ -98,7 +106,11 @@ export function handLaunchPlanToWrapper(
             // The line may come in pieces: only its end has to be recognised.
             tail = (tail + String(chunk)).slice(-1024)
             const match = PLAN_READ_LINE.exec(tail)
-            if (match) read = match[1] === undefined ? 'could not be read' : Number(match[1])
+            if (match) {
+                read = match[1] === undefined ? 'could not be read' : Number(match[1])
+                readOrGone = true
+                settle()
+            }
         })
         child.once('close', () => {
             // Whatever the stream said, a wrapper that is gone will not read the rest: nothing is left to wait for.
@@ -113,7 +125,8 @@ export function handLaunchPlanToWrapper(
             // Node: the callback gets the error. Bun (1.3.14, measured): no error, and the write is simply not finished.
             if (error) giveUp(describe(error as NodeJS.ErrnoException))
             else if (!stdin.writableFinished) giveUp('the pipe closed before the plan was written')
-            written()
+            inPipe = true
+            settle()
         })
     } catch (error) {
         endThePipeAnyway()
@@ -123,10 +136,13 @@ export function handLaunchPlanToWrapper(
 
 /**
  * How long a runner that is stopping waits, at most, for the plans it is
- * still writing into wrappers' pipes. A runner that exits first leaves the
- * wrapper an empty or cut plan (measured on Bun 1.3.14: nothing at all when
- * it exits at once, the first 512 KB when it exits a moment later), and the
- * session starts without one.
+ * still handing to wrappers. A handover is over when the wrapper has read
+ * its plan — it says so — or went; not when the stream says the plan is
+ * written, which on Bun is at once for a plan that fits the pipe's buffer
+ * while the wrapper has not even loaded. A runner that exits before that
+ * leaves the wrapper an empty or cut plan (measured on Bun 1.3.14: nothing
+ * at all when it exits at once, the first 512 KB when it exits a moment
+ * later), and the session starts without one.
  */
 export const DEFAULT_HANDOVER_FLUSH_WAIT_MS = 3_000
 

@@ -26,6 +26,22 @@ import {
 } from './sessionLaunch'
 
 const log = vi.hoisted(() => ({ warn: vi.fn(), debug: vi.fn(), info: vi.fn() }))
+/** What is written synchronously to the standard error descriptor (how the wrapper tells the runner). */
+const stderrWrites = vi.hoisted(() => [] as string[])
+
+vi.mock('node:fs', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('node:fs')>()
+    return {
+        ...actual,
+        writeSync: (fd: number, data: string | Uint8Array) => {
+            if (fd === 2) {
+                stderrWrites.push(String(data))
+                return String(data).length
+            }
+            return (actual.writeSync as (fd: number, data: string) => number)(fd, String(data))
+        },
+    }
+})
 
 vi.mock('@/ui/logger', () => ({
     logger: log,
@@ -114,34 +130,44 @@ describe('sessionLaunch', () => {
     it('tells the runner, on its standard error, that the plan is read and how many bytes came: the one who can know whether it arrived is this process', async () => {
         // (The runner cannot tell from its side: on Bun a write into a pipe whose reader went away may be reported as finished.)
         const said: Array<number | null> = []
-        const defaultWrite = process.stderr.write.bind(process.stderr)
-        const written: string[] = []
-        vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => { written.push(String(chunk)); return true }) as never)
-        try {
-            const text = planText(samplePlan)
-            const plan = await readSessionLaunch({ input: runnerInput([text]), env: marked(), planRead: (bytes) => { said.push(bytes) } })
-            expect(plan).toEqual(samplePlan)
-            expect(said).toEqual([Buffer.byteLength(text)])
+        stderrWrites.length = 0
+        const text = planText(samplePlan)
+        const plan = await readSessionLaunch({ input: runnerInput([text]), env: marked(), planRead: (bytes) => { said.push(bytes) } })
+        expect(plan).toEqual(samplePlan)
+        expect(said).toEqual([Buffer.byteLength(text)])
 
-            // Over a keyboard nothing is read, so nothing is said; without the mark nothing is read either.
-            await readSessionLaunch({ input: Object.assign(new PassThrough(), { isTTY: true }), env: marked(), planRead: (bytes) => { said.push(bytes) } })
-            await readSessionLaunch({ input: runnerInput([text]), env: { OTHER: 'keep' }, planRead: (bytes) => { said.push(bytes) } })
-            expect(said).toEqual([Buffer.byteLength(text)])
+        // Over a keyboard nothing is read, so nothing is said; without the mark nothing is read either.
+        await readSessionLaunch({ input: Object.assign(new PassThrough(), { isTTY: true }), env: marked(), planRead: (bytes) => { said.push(bytes) } })
+        await readSessionLaunch({ input: runnerInput([text]), env: { OTHER: 'keep' }, planRead: (bytes) => { said.push(bytes) } })
+        expect(said).toEqual([Buffer.byteLength(text)])
 
-            // Nothing came: said too, as nought bytes. Could not be read: said as that.
-            await readSessionLaunch({ input: runnerInput([]), env: marked(), planRead: (bytes) => { said.push(bytes) } })
-            const broken = new Readable({ read() { this.destroy(Object.assign(new Error('gone'), { code: 'EIO' })) } })
-            await readSessionLaunch({ input: broken, env: marked(), planRead: (bytes) => { said.push(bytes) } })
-            expect(said).toEqual([Buffer.byteLength(text), 0, null])
+        // Nothing came: said too, as nought bytes. Could not be read: said as that.
+        await readSessionLaunch({ input: runnerInput([]), env: marked(), planRead: (bytes) => { said.push(bytes) } })
+        const broken = new Readable({ read() { this.destroy(Object.assign(new Error('gone'), { code: 'EIO' })) } })
+        await readSessionLaunch({ input: broken, env: marked(), planRead: (bytes) => { said.push(bytes) } })
+        expect(said).toEqual([Buffer.byteLength(text), 0, null])
 
-            // Said with no one listening in: one line on standard error, naming the bytes and nothing of the plan.
-            expect(written).toEqual([])
-            await readSessionLaunch({ input: runnerInput([text]), env: marked() })
-            expect(written).toEqual([`[model-launch] launch plan read from standard input: ${Buffer.byteLength(text)} bytes\n`])
-        } finally {
-            vi.restoreAllMocks()
-            void defaultWrite
-        }
+        // Said with no one listening in: one line written straight to the standard error descriptor — the runner may
+        // have gone by now, and a write to a broken pipe through the stream would come back as an uncaught error —
+        // naming the bytes and nothing of the plan.
+        expect(stderrWrites).toEqual([])
+        await readSessionLaunch({ input: runnerInput([text]), env: marked() })
+        expect(stderrWrites).toEqual([`[model-launch] launch plan read from standard input: ${Buffer.byteLength(text)} bytes\n`])
+    })
+
+    it('swallows the standard error stream\'s errors, once, so that a broken pipe reported through the stream cannot take the session down', async () => {
+        // A fresh copy of the module, as a wrapper that has just started has it.
+        const before = process.stderr.listenerCount('error')
+        vi.resetModules()
+        const fresh = await import('./sessionLaunch')
+        stderrWrites.length = 0
+        await fresh.readSessionLaunch({ input: runnerInput([planText(samplePlan)]), env: { [HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]: '1' } })
+        await fresh.readSessionLaunch({ input: runnerInput([planText(samplePlan)]), env: { [HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]: '1' } })
+        expect(stderrWrites).toHaveLength(2)
+        expect(process.stderr.listenerCount('error')).toBe(before + 1)
+        // What the stream would have raised after the runner went: swallowed, and swallowed again.
+        expect(() => process.stderr.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))).not.toThrow()
+        expect(() => process.stderr.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))).not.toThrow()
     })
 
     it('the mark is dropped from the environment once read, on every path: with a plan, with nothing coming, over a keyboard', async () => {

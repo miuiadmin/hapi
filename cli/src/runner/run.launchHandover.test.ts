@@ -395,8 +395,9 @@ describe('the runner hands a session its launch plan on standard input', () => {
         expect(mocks.debugs.some((line) => line.includes('Cleanup completed'))).toBe(false)
         expect(exited).toBe(false)
 
-        // The wrapper reads its pipe dry: the whole plan is there, the write finishes, and the runner goes as a stop.
+        // The wrapper reads its pipe dry — the whole plan is there — and says so, as wrappers do; the runner goes as a stop.
         child.stdin.take()
+        child.stderr.emit('data', Buffer.from(`[model-launch] launch plan read from standard input: ${Buffer.byteLength(JSON.stringify(PLAN))} bytes\n`))
         await vi.waitFor(() => { expect(exited).toBe(true) }, { timeout: 5_000 })
         expect(child.stdin.written.join('')).toBe(JSON.stringify(PLAN))
         expect(child.stdin.writableFinished).toBe(true)
