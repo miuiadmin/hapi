@@ -216,7 +216,7 @@ const statusOf = async (response: Response): Promise<number> => {
 }
 const refusal = async (response: Response): Promise<{ status: number; body: { type: string; error: { type: string; message: string; reasonCode?: string } } }> => ({ status: response.status, body: await response.json() as { type: string; error: { type: string; message: string; reasonCode?: string } } })
 const rows = (h: Harness): ModelCallAuditRow[] => h.relay.recentCalls()
-const brief = (row: ModelCallAuditRow) => ({ sessionId: row.sessionId, caller: row.caller, provider: row.provider, gateway: row.gateway, model: row.model, end: row.end, reason: row.reason, bytesIn: row.bytesIn, bytesOut: row.bytesOut })
+const brief = (row: ModelCallAuditRow) => ({ sessionId: row.sessionId, caller: row.caller, provider: row.provider, gateway: row.gateway, model: row.model, end: row.end, reason: row.reason, reasonCode: row.reasonCode ?? null, bytesIn: row.bytesIn, bytesOut: row.bytesOut })
 /** What a row says of why: the hub's sentence and, for the settings page to put in its own words, a code; and what the gateway answered. */
 const why = (row: ModelCallAuditRow) => ({ end: row.end, reason: row.reason, reasonCode: row.reasonCode ?? null, status: row.status ?? null })
 const MESSAGES = '/v1/messages'
@@ -510,13 +510,13 @@ describe('the entry a session calls', () => {
 
         // Each refusal is one row: the session and its machine when the token said which, never a provider, nothing moved, no time taken.
         expect(rows(h).map(brief)).toEqual([
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: 'm-home', gateway: HOME, model: null, end: 'refused', reason: "no machine holding this gateway's key is connected to the hub right now", bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no such gateway', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's2', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the session token expired', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', reasonCode: 'body-too-large', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', reasonCode: 'body-too-large', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: 'm-home', gateway: HOME, model: null, end: 'refused', reason: "no machine holding this gateway's key is connected to the hub right now", reasonCode: 'holder-not-connected', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no such gateway', reasonCode: 'gateway-unknown', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'this session was not given this gateway', reasonCode: 'gateway-not-given', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'this session was not given this gateway', reasonCode: 'gateway-not-given', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's2', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the session token expired', reasonCode: 'token-expired', bytesIn: 0, bytesOut: 0 },
         ])
         expect(rows(h).every((row) => row.end === 'refused' && row.ms === 0 && row.at === h.clock.now)).toBe(true)
         // The three that named no session (no token twice, an unknown one once) are counted instead.
@@ -568,7 +568,7 @@ describe('the entry a session calls', () => {
             ended: true,
         })
         // One row for the call: who asked, who answered, what for, how much, how long; never the token.
-        expect(rows(h).map(brief)).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'ok', reason: null, bytesIn: body.length, bytesOut: 41 }])
+        expect(rows(h).map(brief)).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'ok', reason: null, reasonCode: null, bytesIn: body.length, bytesOut: 41 }])
         expect(rows(h)[0]).toMatchObject({ ms: 7, at: h.clock.now })
         expect(JSON.stringify(rows(h))).not.toContain(token)
         // Over is over: nothing more is taken for that stream.
@@ -642,8 +642,8 @@ describe('the entry a session calls', () => {
         expect(said(work).filter((frame) => frame.t === 'abort').at(-1)).toEqual({ t: 'abort', id: 2, reason: 'cancelled by the session' })
         // Newest first; the one cancelled by the request's abort came last.
         expect(rows(h).map((row) => brief(row))).toEqual([
-            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, bytesIn: BODY.length, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, bytesIn: BODY.length, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, reasonCode: 'cancelled', bytesIn: BODY.length, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, reasonCode: 'cancelled', bytesIn: BODY.length, bytesOut: 0 },
         ])
         expect(rows(h).every((row) => row.ms === 0)).toBe(true)
     })
@@ -711,7 +711,7 @@ describe('what the hub sends a runner', () => {
         expect(await readAnswer(response.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key could not be reached just now" } }], ended: true })
         // The runner is let go of the half call it was handed the only way there is: the connection is closed.
         expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
-        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'error', reason: 'a frame to the holder was dropped', bytesIn: BODY.length, bytesOut: 0 }])
+        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'error', reason: 'a frame to the holder was dropped', reasonCode: 'holder-frame-dropped', bytesIn: BODY.length, bytesOut: 0 }])
         // The runner's closing arrives afterwards: nothing more is written of that call.
         h.disconnect(work, 4002, 'the hub could not get a frame through')
         expect(rows(h)).toHaveLength(1)
@@ -770,7 +770,7 @@ describe('what the hub sends a runner', () => {
         // Nothing was opened for the runner that is gone, and nothing waits anywhere.
         expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
         expect(sent(work)).toEqual([])
-        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: null, end: 'refused', reason: MESSAGES_GONE, bytesIn: 0, bytesOut: 0 }])
+        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: null, end: 'refused', reason: MESSAGES_GONE, reasonCode: 'holder-not-connected', bytesIn: 0, bytesOut: 0 }])
 
         // A holder that came back meanwhile is the one asked.
         const back = h.connect('m-work')
@@ -968,6 +968,27 @@ describe('the record of calls says why, in a code, and what the gateway answered
         expect(await ask(token, 'claude', WORK)).toBe(401)
         expect(rows(h)[0]).toMatchObject({ end: 'refused', reasonCode: 'token-expired', reason: 'the session token expired' })
         for (const row of rows(h)) if (typeof row.reasonCode === 'string' && !row.reasonCode.startsWith('gateway-')) expect(MODEL_CALL_REASON_CODES).toContain(row.reasonCode as (typeof MODEL_CALL_REASON_CODES)[number])
+    })
+
+    it('a gateway the catalog no longer has is refused with gateway-unknown — the token was given it, the catalog dropped it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const whole = catalog()
+        h.relay.setCatalog({ ...whole, sources: [] })
+        expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).status).toBe(404)
+        expect(why(rows(h)[0]!)).toEqual({ end: 'refused', reason: 'no such gateway', reasonCode: 'gateway-unknown', status: null })
+        // And each code a runner may report is kept as it came — the ones of a runner that does not know the token, holds no key, or cannot reach the gateway three ways.
+        h.relay.setCatalog(whole)
+        const work = h.connect('m-work')
+        const reported = ['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-tls', 'gateway-unreachable-timeout']
+        for (const [index, code] of reported.entries()) {
+            const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: index + 1, message: 'no', code }))
+            await readAnswer(response.body!)
+        }
+        expect(rows(h).slice(0, reported.length).map((row) => row.reasonCode).sort()).toEqual([...reported].sort())
+        expect(rows(h).slice(0, reported.length).every((row) => row.end === 'error' && row.status === null)).toBe(true)
     })
 
     it('every failure has its code: what the runner said, the runner going away, a dropped frame, the hub\'s limit, the catalog switched off, and a cancel', async () => {
