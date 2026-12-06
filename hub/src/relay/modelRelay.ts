@@ -33,7 +33,9 @@ import { ModelCallAudit } from './modelCallAudit'
  *     the runners keep its hash; it is refused when missing, wrong, expired
  *     or revoked, and each refusal is written down;
  *   · keep-alive frames on a stream that has nothing to deliver yet (the hub's
- *     server closes anything silent for 30 s), and a ping on each runner socket;
+ *     server closes anything silent for 30 s), and a ping on each runner socket
+ *     — which the hub gives up on when nothing comes back for a minute, as a
+ *     runner gives up on one from which nothing comes;
  *   · one audit row per call and per refusal — never a key, a token, or content;
  *   · nothing is sent to a runner without looking at what Bun did with it: a
  *     message the server could not queue is gone (it answers 0), so the call it
@@ -84,11 +86,13 @@ interface Stream {
     keepAlive?: ReturnType<typeof setInterval>
     cap?: ReturnType<typeof setTimeout>
 }
-type RelaySocket = import('bun').ServerWebSocket<{ machineId: string; relayPing?: ReturnType<typeof setInterval> }>
+type RelaySocket = import('bun').ServerWebSocket<{ machineId: string; relayPing?: ReturnType<typeof setInterval>; heardFrom?: number }>
 type End = 'ok' | 'cancelled' | 'error'
 
 /** A session keeps at most this many tokens; an older one beyond that is withdrawn (a dsh process keeps the one it was started with, so it is the oldest that go last). */
 const TOKENS_PER_SESSION = 8
+/** Over a relay socket from which nothing has come for this long — no pong, no frame — the hub stops talking too: the runner only thinks it is connected. */
+const RELAY_SILENT_MS = 60_000
 const MACHINE_ID = /^[A-Za-z0-9_-]{1,128}$/
 const HOP_BY_HOP = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'content-length', 'proxy-authorization'])
 const TOKEN_PLACES = ['authorization', 'x-api-key', 'x-goog-api-key']
@@ -98,6 +102,12 @@ const utf8 = new TextEncoder()
 export interface ModelRelayDeps {
     /** Whether `machineId` is a machine this hub knows (a runner may only open a relay socket for itself). */
     isKnownMachine?: (machineId: string) => boolean
+    /**
+     * Whether a machine's runner is online by its heartbeat. The entry's answer when no holder of a
+     * gateway's key is connected says which it is: the machine is not online, or it is and only its
+     * relay socket is missing. Absent, the entry says only what it knows.
+     */
+    isMachineOnline?: (machineId: string) => boolean
     /** Where the hub keeps the hashes of session tokens and its record of calls: the hub's data directory. Nothing is kept on disk without it. */
     dataDir?: string
     maxCallMs?: number
@@ -122,6 +132,7 @@ export class ModelRelayService {
     private readonly audit: ModelCallAudit
     private readonly tokenFile: string | undefined
     private readonly known: ((machineId: string) => boolean) | undefined
+    private machineOnline: ((machineId: string) => boolean) | undefined
     private readonly now: () => number
     private readonly maxCallMs: number
     private readonly tokenIdleMs: number
@@ -130,6 +141,7 @@ export class ModelRelayService {
 
     constructor(private readonly deps: ModelRelayDeps = {}) {
         this.known = deps.isKnownMachine
+        this.machineOnline = deps.isMachineOnline
         this.now = deps.now ?? Date.now
         this.maxCallMs = deps.maxCallMs ?? MODEL_RELAY_MAX_CALL_MS
         this.tokenIdleMs = deps.tokenIdleMs ?? MODEL_RELAY_TOKEN_IDLE_MS
@@ -151,6 +163,17 @@ export class ModelRelayService {
             setInterval(() => this.sweep(), 10 * 60_000),
             setInterval(() => this.audit.prune(), 6 * 60 * 60_000),
         ]
+    }
+
+    /** Whether the machine's runner has its relay socket connected just now — which is not the same as the machine being online by its heartbeat. */
+    isConnected(machineId: string): boolean {
+        const ws = this.sockets.get(machineId)
+        return ws !== undefined && ws.readyState === 1
+    }
+
+    /** See `ModelRelayDeps.isMachineOnline`; the web server gives the relay the engine's answer once there is an engine. */
+    setMachineOnlineLookup(lookup: ((machineId: string) => boolean) | undefined): void {
+        this.machineOnline = lookup
     }
 
     stopTimers(): void {
@@ -269,9 +292,8 @@ export class ModelRelayService {
         const previous = this.sockets.get(ws.data.machineId)
         if (previous) previous.close(4001, 'replaced by a newer connection of the same runner')
         this.sockets.set(ws.data.machineId, ws)
-        ws.data.relayPing = setInterval(() => {
-            try { ws.ping() } catch { /* closing */ }
-        }, MODEL_RELAY_PING_MS)
+        ws.data.heardFrom = this.now()
+        ws.data.relayPing = setInterval(() => this.pingSockets(), MODEL_RELAY_PING_MS)
         // A runner that comes back (after a restart) knows none of the tokens: every token of every
         // session that may still be live is registered again, whether or not this machine holds a key.
         let again = 0
@@ -282,7 +304,34 @@ export class ModelRelayService {
         this.log(`runner of machine ${ws.data.machineId} connected its relay socket (${again} session(s) known)`)
     }
 
+    /** A pong to one of the hub's pings: the socket is alive. */
+    onPong(ws: RelaySocket): void {
+        if (this.sockets.get(ws.data.machineId) === ws) ws.data.heardFrom = this.now()
+    }
+
+    /**
+     * On every ping: each relay socket is asked whether it is still there — with a WebSocket ping, which
+     * no client shows to the runner, and with a frame it can see, so that a runner may give up on a
+     * socket from which nothing comes — and one from which nothing has come for a minute, not even a
+     * pong Bun answers by itself, is closed: the machine behind it is asleep or gone, and only the
+     * runner thinks otherwise.
+     */
+    pingSockets(): void {
+        for (const ws of this.sockets.values()) {
+            if (ws.readyState !== 1) continue
+            if (this.now() - (ws.data.heardFrom ?? 0) > RELAY_SILENT_MS) {
+                this.log(`closed the relay socket of machine ${ws.data.machineId}: nothing came over it for ${Math.round(RELAY_SILENT_MS / 1000)} s`)
+                this.dropConnection(ws, 4003, 'nothing came over this relay socket for a minute')
+                continue
+            }
+            try { ws.ping() } catch { /* closing */ }
+            // A ping that cannot be queued is not worth a closed socket: a big body is on its way, that is all.
+            this.send(ws, { t: 'ping' })
+        }
+    }
+
     onMessage(ws: RelaySocket, message: string | ArrayBuffer | Uint8Array): void {
+        ws.data.heardFrom = this.now()
         if (typeof message === 'string') {
             const frame = JSON.parse(message) as { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string }
             const stream = frame.id === undefined ? undefined : this.streams.get(frame.id)
@@ -344,7 +393,7 @@ export class ModelRelayService {
         const gateway = this.gateways.get(key)
         if (!gateway) return refuse(404, 'no such gateway')
         const ws = this.holderOf(key)
-        if (!ws) return refuse(503, "the machine holding this gateway's key is not online")
+        if (!ws) return refuse(503, this.noHolderConnected(key))
         const declared = Number(req.headers.get('content-length') ?? '0')
         if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes')
         const body = new Uint8Array(await req.arrayBuffer())
@@ -353,7 +402,7 @@ export class ModelRelayService {
         // closed its socket (a restart, the hub's own restart a moment ago). Look again.
         if (this.byHash.get(found.token.hash)?.token !== found.token) return refuse(401, 'not a token of any live session')
         const holder = this.holderOf(key)
-        if (!holder) return refuse(503, "the machine holding this gateway's key is not online")
+        if (!holder) return refuse(503, this.noHolderConnected(key))
         record.lastUsedAt = this.now()
 
         let model: string | null = null
@@ -403,6 +452,20 @@ export class ModelRelayService {
     }
 
     // ------------------------------------------------------------------ inside
+    /**
+     * The answer when no holder of the gateway's key is connected, as the refusal takes it: what is
+     * wrong, in so far as the hub can tell — the machine is not online, or it is and its runner's relay
+     * socket is not connected (the hub has just restarted; or the runner's socket only looks open).
+     */
+    private noHolderConnected(key: string): string {
+        const holders = this.holders.get(key) ?? []
+        const online = this.machineOnline ? holders.filter((machineId) => this.machineOnline!(machineId)) : undefined
+        if (online === undefined) return "no machine holding this gateway's key is connected to the hub right now"
+        return online.length > 0
+            ? "the machine holding this gateway's key is online, but its relay connection to the hub is not up"
+            : "the machine holding this gateway's key is not online"
+    }
+
     /** A connected machine that holds a key for the gateway: the first one in the catalog's order. */
     private holderOf(key: string): RelaySocket | undefined {
         for (const machineId of this.holders.get(key) ?? []) {
@@ -444,8 +507,8 @@ export class ModelRelayService {
         try { return ws.send(frame instanceof Uint8Array ? frame : JSON.stringify(frame)) !== 0 } catch { return false }
     }
 
-    private dropConnection(ws: RelaySocket): void {
-        try { ws.close(4002, 'the hub could not get a frame through') } catch { /* already closed */ }
+    private dropConnection(ws: RelaySocket, code = 4002, reason = 'the hub could not get a frame through'): void {
+        try { ws.close(code, reason) } catch { /* already closed */ }
     }
 
     private loadTokens(): void {

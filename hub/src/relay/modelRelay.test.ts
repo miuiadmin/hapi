@@ -152,7 +152,7 @@ const dirs: string[] = []
 const relays: ModelRelayService[] = []
 const live = new Set<FakeSocket>()
 
-function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: number; isKnownMachine?: (machineId: string) => boolean } = {}): Harness {
+function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: number; isKnownMachine?: (machineId: string) => boolean; isMachineOnline?: (machineId: string) => boolean } = {}): Harness {
     const clock = { now: 1_000_000 }
     const relay = new ModelRelayService({
         now: () => clock.now,
@@ -160,6 +160,7 @@ function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: num
         ...(options.maxCallMs === undefined ? {} : { maxCallMs: options.maxCallMs }),
         ...(options.tokenIdleMs === undefined ? {} : { tokenIdleMs: options.tokenIdleMs }),
         ...(options.isKnownMachine === undefined ? {} : { isKnownMachine: options.isKnownMachine }),
+        ...(options.isMachineOnline === undefined ? {} : { isMachineOnline: options.isMachineOnline }),
     })
     relay.setCatalog(catalog())
     relays.push(relay)
@@ -450,7 +451,7 @@ describe('the entry a session calls', () => {
         h.relay.setCatalog(whole)
         // A gateway whose holder is not connected (the session's token now covers the home gateway too).
         const wider = h.token('s1', 'm-home', [[WORK, 'claude'], [HOME, 'claude']])
-        expect(await refusal(await call(h, request(wider, 'claude', HOME, MESSAGES), 'claude', HOME, MESSAGES))).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is not online" } } })
+        expect(await refusal(await call(h, request(wider, 'claude', HOME, MESSAGES), 'claude', HOME, MESSAGES))).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "no machine holding this gateway's key is connected to the hub right now" } } })
         // A body too large: said from its real size (and from the declared length before it is read).
         const tooBig = new Uint8Array(MODEL_RELAY_MAX_BODY_BYTES + 1)
         expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: tooBig }), 'claude', WORK, MESSAGES))).status).toBe(413)
@@ -463,7 +464,7 @@ describe('the entry a session calls', () => {
         expect(rows(h).map(brief)).toEqual([
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: HOME, model: null, end: 'refused', reason: "the machine holding this gateway's key is not online", bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: HOME, model: null, end: 'refused', reason: "no machine holding this gateway's key is connected to the hub right now", bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no such gateway', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
@@ -574,7 +575,7 @@ describe('the entry a session calls', () => {
         expect(rows(h).map((row) => [row.end, row.reason, row.provider])).toEqual([
             ['refused', 'not a token of any live session', null],
             ['error', 'the catalog was switched off', 'm-work'],
-            ['refused', "the machine holding this gateway's key is not online", null],
+            ['refused', "no machine holding this gateway's key is connected to the hub right now", null],
             ['error', 'runner went away', 'm-work'],
             ['error', 'upstream refused (401)', 'm-work'],
         ])
@@ -652,7 +653,7 @@ describe('the entry a session calls', () => {
 })
 
 describe('what the hub sends a runner', () => {
-    const MESSAGES_GONE = "the machine holding this gateway's key is not online"
+    const MESSAGES_GONE = "no machine holding this gateway's key is connected to the hub right now"
 
     it('a frame Bun could not queue is not lost in silence: the call ends with an error frame and a row, and the socket is closed so that the runner comes back', async () => {
         const h = make({ tokenIdleMs: 60_000 })
@@ -745,5 +746,86 @@ describe('what the hub sends a runner', () => {
         closeBody()
         expect((await refusal(await pending)).status).toBe(401)
         expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
+    })
+})
+
+describe('a relay socket that only looks open', () => {
+    it('says which machines have one, and closes one over which nothing has come for a minute — a pong, or any frame, is life', () => {
+        const h = make()
+        expect(h.relay.isConnected('m-work')).toBe(false)
+        const work = h.connect('m-work')
+        expect(h.relay.isConnected('m-work')).toBe(true)
+        expect(h.relay.isConnected('m-none')).toBe(false)
+        // Beside its WebSocket ping — which no client shows to the runner — the hub says "still there?" as a frame the runner can see.
+        h.relay.pingSockets()
+        expect(said(work).at(-1)).toEqual({ t: 'ping' })
+        // Half a minute of silence is nothing.
+        h.clock.now += 30_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // A pong came: life.
+        h.clock.now += 20_000
+        h.relay.onPong(asSocket(work))
+        h.clock.now += 30_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // So is a frame, whatever it says.
+        h.clock.now += 30_000
+        h.relay.onMessage(asSocket(work), '{"t":"nothing-the-hub-knows"}')
+        h.clock.now += 50_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // Past a minute with nothing at all: closed, so that the runner opens a new one rather than believing in this one.
+        h.clock.now += 11_000
+        h.relay.pingSockets()
+        expect(work.closed).toEqual({ code: 4003, reason: 'nothing came over this relay socket for a minute' })
+        expect(h.relay.isConnected('m-work')).toBe(false)
+        // Another machine's socket is not touched.
+        const dsBox = h.connect('m-ds')
+        h.relay.pingSockets()
+        expect(dsBox.closed).toBeNull()
+    })
+
+    it('a ping the socket could not take is not held against it: the socket stays, the call on it goes on', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        work.drop = 'text'
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        work.drop = null
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200 }))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect((await readAnswer(response.body!)).ended).toBe(true)
+        expect(rows(h).map((row) => row.end)).toEqual(['ok'])
+    })
+
+    it('when no holder is connected, the refusal says which it is: the machine is not online, or it is and only its relay socket is missing', async () => {
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => machineId === 'm-work' })
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // The machine is online by its heartbeat, but has no relay socket: the hub has just restarted, or the runner's only looks open.
+        const ask = () => call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(await refusal(await ask())).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is online, but its relay connection to the hub is not up" } } })
+        // Not online at all.
+        h.relay.setMachineOnlineLookup(() => false)
+        expect(await refusal(await ask())).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is not online" } } })
+        // A hub that cannot say which (no lookup given) says only what it knows.
+        h.relay.setMachineOnlineLookup(undefined)
+        expect(await refusal(await ask())).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "no machine holding this gateway's key is connected to the hub right now" } } })
+        expect(rows(h).map((row) => row.reason)).toEqual([
+            "no machine holding this gateway's key is connected to the hub right now",
+            "the machine holding this gateway's key is not online",
+            "the machine holding this gateway's key is online, but its relay connection to the hub is not up",
+        ])
+        // The same is said when the holder goes while the body is read.
+        h.relay.setMachineOnlineLookup((machineId) => machineId === 'm-work')
+        const work = h.connect('m-work')
+        let closeBody!: () => void
+        const body = new ReadableStream<Uint8Array>({ start(controller) { closeBody = () => { controller.enqueue(utf8.encode(BODY)); controller.close() } } })
+        const pending = call(h, request(token, 'claude', WORK, MESSAGES, { body }), 'claude', WORK, MESSAGES)
+        h.disconnect(work, 1006, '')
+        closeBody()
+        expect((await refusal(await pending)).body.error.message).toBe("the machine holding this gateway's key is online, but its relay connection to the hub is not up")
     })
 })

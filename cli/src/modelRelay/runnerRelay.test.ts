@@ -155,13 +155,24 @@ describe('startRunnerRelay', () => {
         return { baseUrl: `http://127.0.0.1:${address.port}`, seen, closed }
     }
 
-    function startRelay(keys: MachineKeyStore, machineId = 'machine-1') {
+    /** What the hub's `/health` says, for the tests that have the runner look at it; a test changes the reply. By default: nothing usable (an old hub, or no such page). */
+    const health = {
+        reply: (): Promise<Response> => Promise.resolve(new Response('not found', { status: 404 })),
+        asks: 0,
+        fetch: (input: string | URL): Promise<Response> => {
+            expect(String(input)).toBe('https://hub.example.com/health')
+            health.asks += 1
+            return health.reply()
+        },
+    }
+
+    function startRelay(keys: MachineKeyStore, machineId = 'machine-1', more: Partial<RunnerRelayDeps> = {}) {
         const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
             const socket = new FakeSocket(url, headers)
             sockets.push(socket)
             return socket as unknown as WebSocket
         }
-        const relay = startRunnerRelay({ machineId, keys, hubEntry: () => hubEntry, socketFactory })
+        const relay = startRunnerRelay({ machineId, keys, hubEntry: () => hubEntry, socketFactory, ...more })
         relays.push(relay)
         return { relay, socket: sockets[sockets.length - 1]! }
     }
@@ -194,8 +205,11 @@ describe('startRunnerRelay', () => {
 
     beforeEach(() => {
         log.info.mockClear()
+        log.warn.mockClear()
         sockets.length = 0
         hubEntry = 'https://hub.example.com'
+        health.reply = () => Promise.resolve(new Response('not found', { status: 404 }))
+        health.asks = 0
         previousToken = configuration.cliApiToken
         configuration._setCliApiToken(HUB_TOKEN)
     })
@@ -296,6 +310,179 @@ describe('startRunnerRelay', () => {
             await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
             expect(sockets[1]!.url).toBe('wss://fallback.example.com/api/runner-relay?machineId=machine-1')
             expect(sockets[1]!.headers).toEqual({ authorization: `Bearer ${HUB_TOKEN}` })
+        })
+
+        it('follows the runner\'s own socket: when that connects again, or the runner is on another hub entry, the relay socket is opened again — there, and at once', async () => {
+            const keys = keyStore([])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            // The runner's own socket connected for the first time: the relay socket is already open on that entry; nothing to do.
+            relay.hubSocket('connected', 'https://hub.example.com')
+            expect(sockets).toHaveLength(1)
+            expect(relay.connected()).toBe(true)
+            // The runner's own socket was gone and is back (the machine woke, the network changed): the relay socket, open all along, may only look it; a new one is opened now, not after a backoff.
+            relay.hubSocket('disconnected', 'https://hub.example.com')
+            relay.hubSocket('connected', 'https://hub.example.com')
+            expect(sockets).toHaveLength(2)
+            expect(socket.closeCalls).toBe(1)
+            expect(relay.connected()).toBe(false)
+            sockets[1]!.open()
+            expect(relay.connected()).toBe(true)
+            expect(await waitForAudit('connected', 1)).toEqual({ event: 'connected' })
+            expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: "the runner's own socket to the hub is back" })
+            // The relay socket that came back by itself after the runner's own socket did is left alone.
+            relay.hubSocket('disconnected', 'https://hub.example.com')
+            sockets[1]!.closeFromServer(1006, '')
+            await vi.waitFor(() => expect(sockets).toHaveLength(3), { timeout: 4000, interval: 20 })
+            sockets[2]!.open()
+            relay.hubSocket('connected', 'https://hub.example.com')
+            expect(sockets).toHaveLength(3)
+            expect(sockets[2]!.closeCalls).toBe(0)
+            // The runner moved to a fallback entry: again, on that entry.
+            hubEntry = 'https://fallback.example.com/'
+            relay.hubSocket('connected', 'https://fallback.example.com/')
+            expect(sockets).toHaveLength(4)
+            expect(sockets[3]!.url).toBe('wss://fallback.example.com/api/runner-relay?machineId=machine-1')
+            expect(sockets[3]!.headers).toEqual({ authorization: `Bearer ${HUB_TOKEN}` })
+            // A socket let go of is no longer listened to: its closing — late, or never — reconnects nothing.
+            socket.closeFromServer(1006, '')
+            sockets[2]!.closeFromServer(1006, '')
+            await new Promise((resolve) => setTimeout(resolve, 700))
+            expect(sockets).toHaveLength(4)
+            expect(relay.connected()).toBe(false)
+            sockets[3]!.open()
+            expect(relay.connected()).toBe(true)
+            // The same entry, connected for the first time again after a shutdown: not before the relay was started afresh.
+            expect(log.warn).not.toHaveBeenCalled()
+        })
+
+        it('when the hub goes silent — no frame for three of its ping intervals, once it has shown that it sends them — the relay socket is opened again', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                const { relay, socket } = startRelay(keys, 'machine-1', { silenceMs: 45_000 })
+                await vi.advanceTimersByTimeAsync(0)
+                socket.open()
+                // A hub that never said "ping" is not held silent: an earlier hub sends only WebSocket pings, which no client sees.
+                await vi.advanceTimersByTimeAsync(10 * 60_000)
+                expect(sockets).toHaveLength(1)
+                expect(socket.closeCalls).toBe(0)
+                // This hub does; from now on, silence is its doing.
+                socket.receiveText('{"t":"ping"}')
+                await vi.advanceTimersByTimeAsync(30_000)
+                socket.receiveText('{"t":"ping"}')
+                await vi.advanceTimersByTimeAsync(44_000)
+                expect(sockets).toHaveLength(1)
+                // Past 45 s without a word (the watch looks every 5 s): opened again, and said so.
+                await vi.advanceTimersByTimeAsync(6_000)
+                expect(sockets).toHaveLength(2)
+                expect(socket.closeCalls).toBe(1)
+                expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: expect.stringMatching(/^no frame from the hub for \d+ ms$/) })
+                // The new one is answered as long as the hub keeps talking.
+                sockets[1]!.open()
+                for (let tick = 0; tick < 24; tick += 1) {
+                    await vi.advanceTimersByTimeAsync(15_000)
+                    sockets[1]!.receiveText('{"t":"ping"}')
+                }
+                expect(sockets).toHaveLength(2)
+                expect(relay.connected()).toBe(true)
+                // Anything the hub sends counts as a word, not only the ping.
+                sockets[1]!.receiveText('not json')
+                await vi.advanceTimersByTimeAsync(20_000)
+                expect(sockets).toHaveLength(2)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('a hub that will not take the relay socket (it answers something else than an upgrade): after three tries the retries are minutes apart, and one line says why', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                startRelay(keys, 'machine-1', { healthFetch: health.fetch })
+                await vi.advanceTimersByTimeAsync(0)
+                expect(sockets).toHaveLength(1)
+                // Nothing usable from /health (an old hub has no such answer): the socket is tried as always.
+                expect(health.asks).toBe(1)
+                const refused = (socket: FakeSocket): void => socket.closeFromServer(1002, 'Expected 101 status code')
+                refused(sockets[0]!)
+                await vi.advanceTimersByTimeAsync(600)
+                expect(sockets).toHaveLength(2)
+                refused(sockets[1]!)
+                await vi.advanceTimersByTimeAsync(1_100)
+                expect(sockets).toHaveLength(3)
+                refused(sockets[2]!)
+                // Three in a row: said in plain words, and the next try is a minute away, then two, four...
+                await vi.advanceTimersByTimeAsync(59_000)
+                expect(sockets).toHaveLength(3)
+                const said = log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')
+                expect(said).toMatch(/did not take the relay socket/)
+                expect(said).toMatch(/before calls between runners/)
+                expect(said).not.toContain(HUB_TOKEN)
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(sockets).toHaveLength(4)
+                refused(sockets[3]!)
+                await vi.advanceTimersByTimeAsync(119_000)
+                expect(sockets).toHaveLength(4)
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(sockets).toHaveLength(5)
+                expect(log.warn).toHaveBeenCalledTimes(1)
+                // A hub that takes it at last ends the streak: the ladder starts over.
+                sockets[4]!.open()
+                sockets[4]!.closeFromServer(1006, '')
+                await vi.advanceTimersByTimeAsync(600)
+                expect(sockets).toHaveLength(6)
+                refused(sockets[5]!)
+                await vi.advanceTimersByTimeAsync(1_100)
+                expect(sockets).toHaveLength(7)
+                refused(sockets[6]!)
+                await vi.advanceTimersByTimeAsync(2_100)
+                expect(sockets).toHaveLength(8)
+                refused(sockets[7]!)
+                await vi.advanceTimersByTimeAsync(59_000)
+                expect(sockets).toHaveLength(8)
+                expect(log.warn).toHaveBeenCalledTimes(2)
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(sockets).toHaveLength(9)
+                // `/health` was looked at at the start, and before the first slow retry of each streak: four times.
+                expect(health.asks).toBe(4)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('looks at the hub\'s /health before it tries: a hub that says it has no relay socket is not tried until a later look; one that answers nothing usable is tried as always', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                health.reply = () => Promise.resolve(Response.json({ status: 'ok', protocolVersion: 1, capabilities: { workGraph: true, modelRelay: false } }))
+                startRelay(keys, 'machine-1', { healthFetch: health.fetch })
+                await vi.advanceTimersByTimeAsync(0)
+                expect(health.asks).toBe(1)
+                // No socket at all; said in plain words.
+                expect(sockets).toHaveLength(0)
+                expect(log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')).toMatch(/does not know calls between runners/)
+                // Looked at again minutes later, not tried in between.
+                await vi.advanceTimersByTimeAsync(2 * 60_000 - 1_000)
+                expect(health.asks).toBe(1)
+                expect(sockets).toHaveLength(0)
+                health.reply = () => Promise.resolve(Response.json({ status: 'ok', protocolVersion: 1, capabilities: { workGraph: true, modelRelay: true } }))
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(health.asks).toBe(2)
+                expect(sockets).toHaveLength(1)
+                expect(log.warn).toHaveBeenCalledTimes(1)
+                // A hub whose /health cannot be had (nothing there, no answer at all): tried as always, no word said.
+                log.warn.mockClear()
+                health.asks = 0
+                health.reply = () => Promise.reject(new Error('connect failed'))
+                startRelay(keys, 'machine-2', { healthFetch: health.fetch })
+                await vi.advanceTimersByTimeAsync(0)
+                expect(health.asks).toBe(1)
+                expect(sockets).toHaveLength(2)
+                expect(log.warn).not.toHaveBeenCalled()
+            } finally {
+                vi.useRealTimers()
+            }
         })
 
         it('stop() closes the socket, ends the reconnects, forgets every admitted token, and cuts calls under way', async () => {

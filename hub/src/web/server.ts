@@ -402,7 +402,9 @@ export function createWebApp(options: {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: {
             workGraph: true,
-            titleSuggestion: readTitleProviderConfig() !== null
+            titleSuggestion: readTitleProviderConfig() !== null,
+            // Calls between runners: a runner of a build that opens a relay socket looks here before it does.
+            modelRelay: options.modelRelay !== null && options.modelRelay !== undefined,
         }
     }))
 
@@ -645,6 +647,10 @@ export async function startWebServer(options: {
         modelRelay: options.modelRelay
     })
 
+    // Whether a machine is online by its heartbeat is the engine's to say; the relay's answer when no
+    // holder of a key is connected depends on it (see `ModelRelayDeps.isMachineOnline`).
+    options.modelRelay?.setMachineOnlineLookup((machineId) => options.getSyncEngine()?.getMachine(machineId)?.active === true)
+
     const configuration = getConfiguration()
     const socketHandler = options.socketEngine.handler()
 
@@ -716,6 +722,12 @@ export async function startWebServer(options: {
                 } else {
                     originalWsHandler.close?.(ws as never, code as never, reason as never)
                 }
+            },
+            // Bun answers pings by itself; the relay only wants to know that something came back.
+            pong(ws: unknown, data: Buffer) {
+                const wsAny = ws as ServerWebSocket<{ _qwenProxy?: boolean; _geminiProxy?: boolean; relay?: boolean }>
+                if (wsAny.data?.relay === true) options.modelRelay?.onPong(wsAny as never)
+                else (originalWsHandler as { pong?: (ws: unknown, data: Buffer) => void }).pong?.(ws, data)
             }
         },
         fetch: async (req: Request, server: { upgrade: (req: Request, opts?: unknown) => boolean }) => {
