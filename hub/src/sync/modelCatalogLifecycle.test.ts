@@ -617,5 +617,59 @@ describe('what the page can see', () => {
         expect((await h.service.status()).catalog?.sources.find((source) => source.id === local.id)).toMatchObject({ machineId: 'm-home', baseUrl: 'http://127.0.0.1:5000' })
     })
 
+    describe('a catalog set aside as unreadable, across a hub restart', () => {
+        const UNREADABLE = { revision: 41, updatedAt: 1, sources: [{ id: 'src_aaaaaaaa', name: 'Mine', baseUrl: 'https://user:pw@127.0.0.1:1', discoveredAt: null }], models: [], machines: {} }
+
+        /** The hub finds a catalog it cannot read, sets it aside, and is restarted. */
+        async function setAsideThenRestart(): Promise<Harness> {
+            const h = await setup()
+            writeSettings(h, { modelCatalog: UNREADABLE })
+            const spy = spyOn(console, 'error').mockImplementation(() => undefined)
+            try {
+                h.service = new ModelCatalogService(h.deps)
+                await h.service.ensureLoaded()
+                expect((await h.service.status()).unreadable).toBe(true)
+                h.service = await restart(h)
+                return h
+            } finally {
+                spy.mockRestore()
+            }
+        }
+
+        it('the status still says so, so the page can offer to acknowledge it', async () => {
+            const h = await setAsideThenRestart()
+            const status = await h.service.status()
+            expect(status.catalog).toBeNull()
+            expect(status.disabled).toBe(false)
+            expect(status.unreadable).toBe(true)
+        })
+
+        it('the page\'s read is refused as that: the runner is not asked, and no read failure is recorded', async () => {
+            const h = await setAsideThenRestart()
+            const refused = await refusal(h.service.collectMachine('m-home', { byOwner: true }))
+            expect(h.reads).toBe(0)
+            expect(refused.code).toBe('catalog-unreadable')
+            expect(JSON.stringify(refused)).not.toContain('lastReadError')
+            expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toBeNull()
+        })
+
+        it('a runner that registers is not read, for a catalog that cannot be written', async () => {
+            const h = await setAsideThenRestart()
+            h.service.handleRpcRegister({ machineId: 'm-home', namespace: 'default', method: 'collect-model-setup' } as never)
+            await delay(60)
+            expect(h.reads).toBe(0)
+            expect(storedSettings(h).modelCatalog).toBeUndefined()
+        })
+
+        it('acknowledged before the restart, it is over: the status says so no more, and a machine can be read', async () => {
+            const h = await setAsideThenRestart()
+            await h.service.acknowledgeUnreadable()
+            h.service = await restart(h)
+            expect((await h.service.status()).unreadable).toBe(false)
+            await h.service.collectMachine('m-home')
+            expect(stored(h).sources).toHaveLength(1)
+        })
+
+    })
 })
 })

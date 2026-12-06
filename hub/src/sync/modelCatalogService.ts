@@ -33,6 +33,7 @@ import {
     mergeCollectedSetup,
     mergeProbedModels,
     readModelCatalogDisabled,
+    readModelCatalogUnreadable,
     readdressSource,
     gatewayNameTaken,
     normalizeGatewayUrl,
@@ -310,6 +311,23 @@ export class ModelCatalogService {
         return dataDir ? await readModelCatalogDisabled(dataDir) : false
     }
 
+    /**
+     * A catalog that could not be read was set aside and the owner has not
+     * acknowledged it. Kept in memory while the hub runs, and read from the
+     * settings file otherwise — so a hub that restarts still knows, and still
+     * writes nothing in its place.
+     */
+    private async isUnreadable(): Promise<boolean> {
+        if (this.unreadablePending) return true
+        const dataDir = this.deps.dataDir()
+        if (!dataDir) return false
+        try {
+            return await readModelCatalogUnreadable(dataDir)
+        } catch {
+            return false
+        }
+    }
+
     private async commit(mutate: CatalogMutation): Promise<ModelCatalog | null> {
         const dataDir = this.deps.dataDir()
         if (!dataDir) return await this.load()
@@ -471,8 +489,8 @@ export class ModelCatalogService {
             409,
             { lastReadError: { at: this.now(), code } },
         )
-        if (this.broken || this.unreadablePending) {
-            // Asked for from the page: said. Otherwise simply nothing.
+        if (this.broken || await this.isUnreadable()) {
+            // Asked for from the page: said. Otherwise simply nothing — the runner is not asked.
             if (options.byOwner) {
                 if (this.broken) this.assertServable()
                 throw unreadableRefused()
@@ -499,6 +517,8 @@ export class ModelCatalogService {
             // Read: an earlier failure is no longer "the last read".
             this.lastReadErrors.delete(machineId)
         } catch (error) {
+            // Refused because a catalog that could not be read waits for the owner: not a failure of the runner's.
+            if (error instanceof ModelCatalogError && error.code === 'catalog-unreadable') throw error
             const code = readErrorCode(error)
             this.warn(`could not read the gateways and models of machine ${machineId}: ${describe(error)}`)
             await this.noteReadError(machineId, code)
@@ -774,7 +794,7 @@ export class ModelCatalogService {
             machines: rows,
             disabled: await this.isSwitchedOff(),
             broken: this.broken,
-            unreadable: this.unreadablePending,
+            unreadable: this.unreadablePending || await this.isUnreadable(),
         }
     }
 
