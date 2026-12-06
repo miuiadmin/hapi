@@ -558,6 +558,22 @@ struct ModelRefusalTextTests {
         #expect(APIError(status: 409, code: "Cannot delete active session. Archive it first.").errorDescription
             == "HTTP 409 (Cannot delete active session. Archive it first.)")
     }
+
+    @Test func theAppTestFixturesReadAsTheHubSentence() {
+        // The app-target tests (`ios/HapiTests`) feed exactly these bodies
+        // to the same tray and sheet paths and expect the hub's sentence.
+        // They run only on a simulator, so the package pins their fixtures
+        // here: a change to `errorDescription` fails this first.
+        func described(_ status: Int, _ body: String) -> String? {
+            APIError(status: status, responseBody: Data(body.utf8)).errorDescription
+        }
+        // AttachmentUploadPresentationTests: a failed upload, a refused resume.
+        #expect(described(500, #"{"success":false,"error":"Fixture upload failure — retry should succeed"}"#)
+            == "Fixture upload failure — retry should succeed")
+        #expect(described(503, #"{"error":"Machine offline"}"#) == "Machine offline")
+        // SessionConfigTests / SessionConfigPresentationTests: a rejected change.
+        #expect(described(409, #"{"error":"Config rejected"}"#) == "Config rejected")
+    }
 }
 
 private func claudeSession(model: String?, modelSourceId: String? = nil) -> Session {

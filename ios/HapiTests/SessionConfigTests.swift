@@ -172,7 +172,8 @@ final class SessionConfigTests: XCTestCase {
         XCTAssertEqual(harness.model.permission, .plan)
         try await configEventually { !harness.model.isApplying }
         XCTAssertEqual(harness.model.permission, .default)
-        XCTAssertEqual(notices, ["HTTP 409 (Config rejected)"])
+        // The notice is the hub's `error` sentence, not `HTTP 409 (Config rejected)`.
+        XCTAssertEqual(notices, ["Config rejected"])
     }
 
     func testModelFailureRetriesAndLoadedEmptyCatalogIsUnavailableNotFailed() async throws {
