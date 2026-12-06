@@ -4,6 +4,7 @@ import { formatDuration } from '@/chat/presentation'
 import type { ApiClient } from '@/api/client'
 import { useModelCatalogCalls } from '@/hooks/queries/useModelCatalog'
 import { formatStorageBytes } from '@/lib/machineHealth'
+import type { en } from '@/lib/locales'
 import { useTranslation } from '@/lib/use-translation'
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
@@ -62,11 +63,12 @@ type CountedOnlyReason = 'no-token' | 'rate-limited-session' | 'rate-limited-add
 
 /**
  * Every reason code the hub keeps a row for, with the key of the page's
- * sentence for it. A code the hub adds later stops the type check until it
- * has its sentence here. (`gateway-<status>` is not a code of this list: the
- * status itself is said.)
+ * sentence for it. The type is checked three ways: a code the hub adds later
+ * stops the type check until it has its sentence here; a key must be that
+ * code's own key; and the English dictionary must have it. (`gateway-<status>`
+ * is not a code of this list: the status itself is said.)
  */
-const REASON_KEY_OF: Record<Exclude<ModelCallReasonCode, `gateway-${number}` | CountedOnlyReason>, string> = {
+const REASON_KEY_OF: { [K in Exclude<ModelCallReasonCode, `gateway-${number}` | CountedOnlyReason>]: `modelCatalog.calls.reason.${K}` & keyof typeof en } = {
     'token-unknown': 'modelCatalog.calls.reason.token-unknown',
     'token-expired': 'modelCatalog.calls.reason.token-expired',
     'gateway-not-given': 'modelCatalog.calls.reason.gateway-not-given',

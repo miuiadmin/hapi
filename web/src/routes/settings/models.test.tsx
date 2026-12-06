@@ -12,6 +12,7 @@ import { ApiError } from '@/api/client'
 import { formatCallTime } from '@/components/settings/ModelCatalogCalls'
 import { MODEL_CALLS_POLL_MS } from '@/hooks/queries/useModelCatalog'
 import { I18nProvider } from '@/lib/i18n-context'
+import { MODEL_CALL_REASON_CODES } from '@hapi/protocol/modelCatalog'
 import { en } from '@/lib/locales'
 import { queryKeys } from '@/lib/query-keys'
 import SettingsModelsPage from './models'
@@ -553,6 +554,33 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(rows[6]).toHaveTextContent('a failure the hub words in a new way')
         expect(rows[6]).not.toHaveTextContent('worded-newly')
         expect(rows[8]).toHaveTextContent('the session gave the call up')
+    })
+
+    it('says every code the hub keeps a row for in the page\'s own words: no raw key, no hub English', async () => {
+        // Every row of the page's table of code → sentence, rendered: a key that points at nothing shows as the
+        // hub's sentence or as the key, and one that points at another code's sentence shows that sentence.
+        const countedOnly = ['no-token', 'rate-limited-session', 'rate-limited-address']
+        const codes = MODEL_CALL_REASON_CODES.filter((code) => !countedOnly.includes(code))
+        getModelCatalogCalls.mockResolvedValue({
+            retainedDays: 7,
+            calls: codes.map((code, index) => ({
+                at: Date.UTC(2026, 11, 5, 6, 40, 0) - index * 1000, sessionId: 'session-1', caller: 'home-mac', provider: 'work-mac',
+                gateway: 'src_work001', model: 'qwen4-max', end: code === 'cancelled' ? 'cancelled' : 'error',
+                reason: `hub words for ${code}`, reasonCode: code, status: null, bytesIn: 2_048, bytesOut: 0, ms: 700,
+            })),
+        })
+        renderPage()
+        const rows = await within(await screen.findByTestId('model-calls-home-mac')).findAllByTestId('model-call-row')
+        expect(rows).toHaveLength(codes.length)
+
+        const english: Record<string, string> = en
+        codes.forEach((code, index) => {
+            const sentence = english[`modelCatalog.calls.reason.${code}`]
+            expect(sentence, `en has a sentence for ${code}`).toBeTruthy()
+            expect(rows[index]).toHaveTextContent(sentence!)
+            expect(rows[index]).not.toHaveTextContent('modelCatalog.')
+            expect(rows[index]).not.toHaveTextContent(`hub words for ${code}`)
+        })
     })
 
     it('never draws a call the gateway answered with an error as done', async () => {
