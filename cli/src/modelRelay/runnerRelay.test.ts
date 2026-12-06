@@ -675,6 +675,33 @@ describe('startRunnerRelay', () => {
             expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: "the runner's own socket to the hub is back" })
         })
 
+        it('counts a call whose body is still coming from the hub as under way too: the socket is not reopened under it, and the call is served', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            socket.receiveText('{"t":"ping"}')
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            // A call whose body is on its way: the hub has said 200 to the session and is sending the body in pieces; the first half is in.
+            const body = '{"model":"made-up-model"}'
+            socket.receiveText(JSON.stringify({ t: 'open', id: 5, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: body.length, authStyle: 'x-api-key' }))
+            socket.receiveBinary(bodyFrame(5, body.slice(0, 10)))
+            // The runner's own socket drops and comes back on the same entry while the second half is still coming.
+            relay.hubSocket('disconnected', hubEntry)
+            relay.hubSocket('connected', hubEntry)
+            await new Promise((resolve) => setTimeout(resolve, 300))
+            expect(sockets).toHaveLength(1)
+            // The second half arrives — on the socket the hub is still sending it over — and the call goes to the gateway, once.
+            socket.receiveBinary(bodyFrame(5, body.slice(10)))
+            expect(await waitForEndOf(socket, 5)).toEqual({ t: 'end', id: 5 })
+            expect(gw.seen).toHaveLength(1)
+            expect(gw.seen[0]?.body).toBe(body)
+            await new Promise((resolve) => setTimeout(resolve, 100))
+            expect(sockets).toHaveLength(1)
+        })
+
         it('a relay socket from which nothing has come for a while is not waited for: opened again at once, and the calls under way end with it', async () => {
             const { gateway } = await streamingGateway()
             const keys = keyStore([dshKey(gateway.baseUrl, 'sk-dsh-real')])

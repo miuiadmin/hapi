@@ -188,6 +188,8 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     let reopenWantedAt = 0
     /** Whether the hub said anything on the relay socket in the last two of its ping intervals: then it is there, and only the runner's own socket was gone. */
     const hubTalksLately = (): boolean => Date.now() - heardFromHubAt <= LIVE_WITHIN_MS
+    /** Whether anything of the hub's is under way on the relay socket: a call streaming, one whose body is still coming, or a registration being read. */
+    const busy = (): boolean => inFlight.size > 0 || bodies.size > 0 || admitting.size > 0
     /** Whether `/health` is looked at before the next try. */
     let lookAtHealth = deps.healthFetch !== undefined
     /** The hub entry the current socket was opened for. */
@@ -524,8 +526,9 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
 
     /**
      * The runner's own socket is back and the relay socket should follow it, but calls are under way
-     * on it and the hub is still talking on it. The hub ends every call on a runner's old socket when
-     * a new one opens for it, so the new one waits for the calls — no longer than `REOPEN_WAIT_MAX_MS`.
+     * on it — streaming, or with their body still coming — and the hub is still talking on it. The hub
+     * ends every call on a runner's old socket when a new one opens for it, so the new one waits for
+     * the calls — no longer than `REOPEN_WAIT_MAX_MS`.
      */
     function followWhenQuiet(): void {
         if (reopenWanted) return
@@ -533,7 +536,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         const look = (): void => {
             reopenWanted = null
             if (stopped || !ws) return
-            if (inFlight.size === 0 || Date.now() - reopenWantedAt >= REOPEN_WAIT_MAX_MS || !hubTalksLately()) {
+            if (!busy() || Date.now() - reopenWantedAt >= REOPEN_WAIT_MAX_MS || !hubTalksLately()) {
                 reopen("the runner's own socket to the hub is back")
                 return
             }
@@ -580,7 +583,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             // The runner's own socket was gone and is back while this one stayed open. A socket the hub has
             // fallen silent on is opened again at once; one it still talks on, with calls under way, is opened
             // again as soon as they end — the hub would end them with the old socket otherwise.
-            if (inFlight.size > 0 && hubTalksLately()) {
+            if (busy() && hubTalksLately()) {
                 followWhenQuiet()
                 return
             }
