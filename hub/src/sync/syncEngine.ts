@@ -6650,6 +6650,7 @@ export class SyncEngine {
         } catch (error) {
             // Ambiguous post-dispatch failure — keep the stub (child may exist).
             if (preallocated && allocatedSessionId) {
+                this.withdrawTokenOfAStartThatDidNotHappen(allocatedSessionId)
                 return {
                     type: 'error',
                     message: error instanceof Error ? error.message : String(error),
@@ -6659,6 +6660,7 @@ export class SyncEngine {
         }
 
         if (result.type !== 'success' && preallocated && allocatedSessionId) {
+            this.withdrawTokenOfAStartThatDidNotHappen(allocatedSessionId)
             const deleteStubIfStillPrealloc = async (): Promise<void> => {
                 try {
                     // Session wire type has no tag — read the store row for stub check.
@@ -6709,6 +6711,20 @@ export class SyncEngine {
         if (result.type === 'success') this.noteSpawnPlan(result.sessionId, result.plan)
 
         return result
+    }
+
+    /**
+     * A start that did not happen — the runner refused it, or did not answer
+     * — leaves the token the catalog's plan was given: the catalog asks the
+     * relay for it before the runner is asked at all. With no process of the
+     * session running there is nobody it is for, so it is withdrawn here and
+     * on the runners; a process that does come up after all is given a new
+     * one before its next prompt. Not when the session is running: another
+     * process of it may hold the token.
+     */
+    private withdrawTokenOfAStartThatDidNotHappen(sessionId: string): void {
+        if (this.sessionCache.getSession(sessionId)?.active) return
+        this.modelRelay?.revokeSession(sessionId)
     }
 
     /**
@@ -7928,6 +7944,7 @@ export class SyncEngine {
             )
 
             if (spawnResult.type !== 'success') {
+                this.withdrawTokenOfAStartThatDidNotHappen(access.sessionId)
                 if (flavor === 'codex' && resumeToken) {
                     if (spawnResult.childStarted === false) this.writeCodexResumePending(access.sessionId, namespace, undefined)
                     else return { type: 'error', message: spawnResult.message, code: 'resume_failed', rollbackSafe: false }

@@ -98,7 +98,11 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         }
         const workOnline = (): void => { engine.handleMachineAlive({ machineId: 'm-work', time: Date.now() }) }
         const spawns = (): Sent[] => sent.filter((call) => call.method.endsWith(':spawn-happy-session'))
-        return { dir, store, engine, gateway, sent, configured, sourceAt, session, workOffline, workOnline, spawns, clock }
+        /** Make the runner answer every spawn some other way (or not at all). */
+        const setRunner = (answer: (method: string, params: unknown) => Promise<unknown>): void => {
+            ;(gateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = answer as never
+        }
+        return { dir, store, engine, gateway, sent, configured, sourceAt, session, workOffline, workOnline, spawns, clock, setRunner }
     }
 
     const lastSpawn = (spawns: Sent[]) => spawns.at(-1)!.params as { model?: string; launch?: ModelLaunchPlan; sessionId?: string }
@@ -540,6 +544,49 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             ;(h.engine.getSession(row.id) as { active: boolean }).active = false
             expect((await h.engine.resumeSession(row.id, 'default')).type).toBe('success')
             expect(staleNote(h, row.id)).toBeUndefined()
+        })
+    })
+
+    describe('a token given for a start that did not happen', () => {
+        const relayKnows = (h: ReturnType<typeof make>, sessionId: string): boolean => h.engine.getModelRelay()!.touch(sessionId)
+
+        it('a new session the runner did not start loses the token its plan was given', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            // The runner neither confirms nor denies that a child came up: the stub is kept.
+            h.setRunner(async () => { throw new Error('socket hung up') })
+
+            const id = 'a0000000-0000-4000-8000-000000000004'
+            const spawned = await h.engine.spawnSession('m-home', '/tmp/project', 'claude', `${workId}:shared-model`,
+                undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                undefined, undefined, 'remote', 'default', undefined, { reservedSessionId: id })
+            expect(spawned.type).toBe('error')
+            expect(h.engine.getSession(id)).toBeDefined()
+            // No process holds it: the token is not left registered on the hub and the key holder's runner.
+            expect(relayKnows(h, id)).toBe(false)
+        })
+
+        it('a session that could not be reopened loses its token too, until it is started again', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const row = h.session('reopen-failed', 'claude')
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            await h.engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })
+            expect(relayKnows(h, row.id)).toBe(true)
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = false
+            h.setRunner(async () => { throw new Error('socket hung up') })
+
+            expect((await h.engine.resumeSession(row.id, 'default')).type).toBe('error')
+            expect(relayKnows(h, row.id)).toBe(false)
+
+            // Started again later: a token is given for that start.
+            h.setRunner(async (_method: string, params: unknown) => ({ type: 'success', sessionId: (params as { sessionId?: string }).sessionId }))
+            expect((await h.engine.resumeSession(row.id, 'default')).type).toBe('success')
+            expect(relayKnows(h, row.id)).toBe(true)
         })
     })
 })
