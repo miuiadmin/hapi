@@ -231,10 +231,10 @@ export class ModelCatalogService {
     private readonly inFlight = new Set<string>()
     private readonly probedAt = new Map<string, number>()
     /**
-     * Machines whose gateways could not be tried because their runner had no
-     * handler for the probe yet: the sessions' processes register it, and
-     * right after a hub's start they are not back. Not a result — the gateways
-     * are tried again as soon as one of them registers it.
+     * Machines whose gateways could not be tried because their runner had not
+     * registered the handler for the probe yet (it does when it connects;
+     * right after a hub's start the runners are not all back). Not a result —
+     * the gateways are tried again as soon as the runner registers it.
      */
     private readonly probeAwaitingHandler = new Set<string>()
     /** The fingerprint of a machine's setup files as its runner last reported it. */
@@ -640,12 +640,13 @@ export class ModelCatalogService {
             })
             return { ok: true }
         } catch (error) {
-            // Nobody on the machine answers the probe yet (its sessions' processes register the handler; after a hub's
-            // start they are not back): not a result and not the runner's failure. Tried again once one registers it.
+            // Nobody on the machine answers the probe yet (its runner registers the handler when it connects; after a
+            // hub's start not every runner is back): not a result and not the runner's failure. Tried again once it registers it.
             if (handlerNotRegistered(error)) {
                 if (!this.probeAwaitingHandler.has(machineId)) {
                     this.probeAwaitingHandler.add(machineId)
-                    this.warn(`the gateways of machine ${machineId} cannot be tried yet: its runner has not registered a handler for probe-model-sources (the sessions' processes are not back?); they are tried again as soon as one is`)
+                    // Not a warning: the runner of a machine that is not back yet is to be expected after a start.
+                    console.log(`[MODEL CATALOG] the gateways of machine ${machineId} cannot be tried yet: its runner is not back (no handler registered for probe-model-sources); they are tried again as soon as it is`)
                 }
                 return { ok: false, code: 'handlers-not-registered' }
             }

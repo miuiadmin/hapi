@@ -817,7 +817,7 @@ describe('what the page can see', () => {
     })
 
     describe('trying the gateways from a machine before its runner has a handler for that', () => {
-        /** What the hub's RPC layer throws when nobody has registered `<machine>:probe-model-sources` — the sessions' processes register it, and right after a hub restart they are not back yet. */
+        /** What the hub's RPC layer throws when nobody has registered `<machine>:probe-model-sources` — the machine's runner registers it when it connects, and right after a hub restart not every runner is back yet. */
         const notRegistered = (machineId: string): Error => Object.assign(new Error(`RPC handler not registered: ${machineId}:probe-model-sources`), { name: 'RpcTargetMissingError', code: 'handler-not-registered' })
         const rowOf = async (h: Harness, machineId: string) => (await h.service.status()).machines.find((row) => row.machineId === machineId)!
         /** Waits until the condition holds (and fails the test if it never does). */
@@ -834,18 +834,24 @@ describe('what the page can see', () => {
             let registered = false
             h.beforeProbe = async (machineId) => { if (!registered) throw notRegistered(machineId) }
             const warnings: string[] = []
+            const lines: string[] = []
             const spy = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) })
+            const spyLog = spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
             try {
                 await h.service.collectMachine('m-home')
             } finally {
                 spy.mockRestore()
+                spyLog.mockRestore()
             }
             // No answer was had, so none is recorded: not a failure of the runner's, and the gateways' reachability is simply not known.
             expect(h.probes).toEqual([])
             expect((await rowOf(h, 'm-home')).reachability).toEqual({})
             expect((await rowOf(h, 'm-home')).lastReadError).toBeNull()
-            expect(warnings.filter((line) => line.includes('could not try the gateways'))).toEqual([])
-            expect(warnings.join('\n')).toMatch(/has not registered .*probe-model-sources/)
+            // Not a warning: a runner not back yet is to be expected after a start. Said in a plain line.
+            expect(warnings).toEqual([])
+            const said = lines.filter((line) => line.includes('[MODEL CATALOG]'))
+            expect(said).toHaveLength(1)
+            expect(said[0]).toMatch(/cannot be tried yet.*probe-model-sources/)
             // The owner's own "try again" from the page says the same, with its own code.
             expect(await h.service.probeMachine('m-home', true)).toEqual({ ok: false, code: 'handlers-not-registered' })
             // The picker meanwhile answers what it can: a gateway is usable while the machine holding its key is connected, reachability or not.
@@ -878,7 +884,9 @@ describe('what the page can see', () => {
             const h = await setup()
             h.beforeProbe = async (machineId) => { throw notRegistered(machineId) }
             const warnings: string[] = []
+            const lines: string[] = []
             const spy = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) })
+            const spyLog = spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
             try {
                 await h.service.collectMachine('m-home')
                 for (let beat = 0; beat < 3; beat += 1) {
@@ -887,8 +895,10 @@ describe('what the page can see', () => {
                 }
             } finally {
                 spy.mockRestore()
+                spyLog.mockRestore()
             }
-            expect(warnings.filter((line) => line.includes('has not registered'))).toHaveLength(1)
+            expect(lines.filter((line) => line.includes('cannot be tried yet'))).toHaveLength(1)
+            expect(warnings).toEqual([])
         })
 
         it('a probe that fails for any other reason is a failure as before, and is not tried again on a registration', async () => {
