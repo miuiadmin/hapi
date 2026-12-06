@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import type { ModelCatalogMachineStatus, ModelCatalogStatusResponse } from '@hapi/protocol/modelCatalog'
+import type { ModelCatalogMachineStatus, ModelCatalogModel, ModelCatalogSourceView, ModelCatalogStatusResponse } from '@hapi/protocol/modelCatalog'
 import { useAppContext } from '@/lib/app-context'
 import { useTranslation } from '@/lib/use-translation'
 import { apiErrorMessage } from '@/api/client'
@@ -12,6 +12,11 @@ import { SettingsPageContent, SettingsSection } from '@/components/settings/Sett
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
 
 const HINT_CLASS = 'text-[var(--app-hint)]'
+
+/** What the page is about to delete, once the owner says so. */
+type DeleteTarget =
+    | { kind: 'source'; source: ModelCatalogSourceView }
+    | { kind: 'model'; model: ModelCatalogModel }
 
 /** The one line at the top: how many gateways, how many models are ticked, whether the machines follow. */
 function statusLine(
@@ -44,6 +49,9 @@ export default function SettingsModelsPage() {
     const query = useModelCatalog(api)
     const mutations = useModelCatalogMutations(api)
     const [disableOpen, setDisableOpen] = useState(false)
+    const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
+    // Why the hub refused a deletion, when it did: said under the list, where the thing still is.
+    const [deleteError, setDeleteError] = useState<string | null>(null)
     const [machineAction, setMachineAction] = useState<MachineAction | null>(null)
     const [machineError, setMachineError] = useState<{ machineId: string; message: string } | null>(null)
     // Machine names in the sentence of the page's own language ("Home and Company" / "家里和公司").
@@ -141,6 +149,7 @@ export default function SettingsModelsPage() {
                         onToggleModel={(modelId, shownInPicker) => mutations.setShown.mutate({ ids: [modelId], shown: shownInPicker })}
                         onToggleMany={(ids, shownInPicker) => mutations.setShown.mutate({ ids, shown: shownInPicker })}
                         onRenameModel={(modelId, name) => mutations.updateModel.mutateAsync({ modelId, patch: { name } })}
+                        onDeleteModel={(model) => setDeleteTarget({ kind: 'model', model })}
                         renderSourceHeaderExtra={(source) => (
                             <ModelCatalogGatewayCard
                                 source={source}
@@ -149,6 +158,8 @@ export default function SettingsModelsPage() {
                                 discovering={mutations.discover.isPending && mutations.discover.variables === source.id}
                                 onChange={(patch) => mutations.updateSource.mutateAsync({ sourceId: source.id, patch })}
                                 onDiscover={() => mutations.discover.mutateAsync(source.id)}
+                                onSetAddress={(baseUrl) => mutations.setSourceAddress.mutateAsync({ sourceId: source.id, baseUrl })}
+                                onDelete={() => setDeleteTarget({ kind: 'source', source })}
                             />
                         )}
                         renderSourceFooter={(source) => (
@@ -163,6 +174,9 @@ export default function SettingsModelsPage() {
                         <div role="alert" className="text-sm text-red-600 dark:text-red-400">
                             {apiErrorMessage(mutations.setShown.error, t('modelCatalog.saveError'))}
                         </div>
+                    ) : null}
+                    {deleteError ? (
+                        <div role="alert" className="text-sm text-red-600 dark:text-red-400">{deleteError}</div>
                     ) : null}
 
                     {machinesSection}
@@ -190,6 +204,28 @@ export default function SettingsModelsPage() {
             ) : status ? (
                 machinesSection
             ) : null}
+
+            {/* One dialog asks before either deletion; the hub's refusal of it is said in the dialog. */}
+            <ConfirmDialog
+                isOpen={deleteTarget !== null}
+                onClose={() => setDeleteTarget(null)}
+                title={t(deleteTarget?.kind === 'model' ? 'modelCatalog.deleteModelTitle' : 'modelCatalog.gateway.deleteTitle')}
+                description={deleteTarget?.kind === 'model'
+                    ? t('modelCatalog.deleteModelBody', { name: deleteTarget.model.name ?? deleteTarget.model.model })
+                    : deleteTarget?.kind === 'source'
+                        ? t('modelCatalog.gateway.deleteBody', { name: deleteTarget.source.name })
+                        : ''}
+                confirmLabel={t('modelCatalog.deleteConfirm')}
+                confirmingLabel={t('modelCatalog.gateway.deleting')}
+                isPending={mutations.deleteSource.isPending || mutations.deleteModel.isPending}
+                onConfirm={async () => {
+                    setDeleteError(null)
+                    if (deleteTarget?.kind === 'source') await mutations.deleteSource.mutateAsync(deleteTarget.source.id)
+                    else if (deleteTarget?.kind === 'model') await mutations.deleteModel.mutateAsync(deleteTarget.model.id)
+                }}
+                onBackgroundError={setDeleteError}
+                destructive
+            />
 
             <ConfirmDialog
                 isOpen={disableOpen}

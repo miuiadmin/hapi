@@ -2091,6 +2091,36 @@ export class ApiClient {
         )
     }
 
+    /**
+     * Changes a gateway's address. The hub refuses (409, `gateway-exists`) while another gateway
+     * already has that address.
+     */
+    async setModelCatalogSourceAddress(sourceId: string, baseUrl: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}`,
+            {
+                method: 'PATCH',
+                body: JSON.stringify({ baseUrl }),
+            }
+        )
+    }
+
+    /** Deletes a gateway and its models; the hub refuses (409, `gateway-in-use`) while a machine holds its key. */
+    async deleteModelCatalogSource(sourceId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
+    /** Deletes a model of the list. */
+    async deleteModelCatalogModel(modelId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/models/${encodeURIComponent(modelId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
     async deleteModelCatalog(): Promise<ModelCatalogStatusResponse> {
         return await this.request<ModelCatalogStatusResponse>('/api/model-catalog', {
             method: 'DELETE',

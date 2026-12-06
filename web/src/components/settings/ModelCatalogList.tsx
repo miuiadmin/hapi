@@ -5,9 +5,8 @@ import type {
     ModelCatalogModel,
     ModelCatalogSourceView,
 } from '@hapi/protocol/modelCatalog'
-import { apiErrorMessage } from '@/api/client'
 import { useTranslation } from '@/lib/use-translation'
-import { formatChipUnavailableReason } from '@/lib/modelCatalogLabels'
+import { catalogChangeErrorMessage, formatChipUnavailableReason } from '@/lib/modelCatalogLabels'
 import { ChevronRightIcon } from './SettingsPrimitives'
 
 export type ModelCatalogListProps = {
@@ -23,6 +22,8 @@ export type ModelCatalogListProps = {
     onToggleMany?: (ids: string[], shownInPicker: boolean) => void
     /** Rename a model (display name); absent hides the rename action. */
     onRenameModel?: (modelId: string, name: string | null) => Promise<unknown> | void
+    /** Asks for a model to be deleted (the page confirms); absent hides the action. */
+    onDeleteModel?: (model: ModelCatalogModel) => void
     /** Shown between a group's heading and its rows (the gateway card). */
     renderSourceHeaderExtra?: (source: ModelCatalogSourceView) => ReactNode
     /** Shown under a group's rows (adding a model by hand). */
@@ -129,7 +130,7 @@ function ModelNameEditor(props: {
             props.onDone()
         } catch (err) {
             // The hub's reason when it gave one, as the gateway card beside it says it; never the HTTP status line.
-            setError(apiErrorMessage(err, t('modelCatalog.saveError')))
+            setError(catalogChangeErrorMessage(t, err, t('modelCatalog.saveError')))
         } finally {
             setSaving(false)
         }
@@ -179,6 +180,7 @@ function ModelRow(props: {
     compact: boolean
     onToggle: (shownInPicker: boolean) => void
     onRename?: (name: string | null) => Promise<unknown> | void
+    onDelete?: () => void
 }) {
     const { t } = useTranslation()
     const { model } = props
@@ -228,6 +230,16 @@ function ModelRow(props: {
                                 className="text-xs text-[var(--app-hint)] hover:text-[var(--app-link)] disabled:opacity-50"
                             >
                                 {t('modelCatalog.rename')}
+                            </button>
+                        ) : null}
+                        {props.onDelete ? (
+                            <button
+                                type="button"
+                                disabled={props.disabled}
+                                onClick={props.onDelete}
+                                className="text-xs text-red-700 hover:text-red-800 disabled:opacity-50 dark:text-red-400 dark:hover:text-red-300"
+                            >
+                                {t('modelCatalog.deleteModel')}
                             </button>
                         ) : null}
                     </div>
@@ -371,6 +383,7 @@ export function ModelCatalogList(props: ModelCatalogListProps) {
                                                     onRename={props.onRenameModel
                                                         ? (name) => props.onRenameModel!(model.id, name)
                                                         : undefined}
+                                                    onDelete={props.onDeleteModel ? () => props.onDeleteModel!(model) : undefined}
                                                 />
                                             ))
                                         )}

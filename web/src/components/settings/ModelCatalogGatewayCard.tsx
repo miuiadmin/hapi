@@ -6,6 +6,7 @@ import type {
     UpdateModelCatalogSourceRequest,
 } from '@hapi/protocol/modelCatalog'
 import { apiErrorMessage } from '@/api/client'
+import { catalogChangeErrorMessage } from '@/lib/modelCatalogLabels'
 import { SettingsSwitch } from '@/components/settings/SettingsPrimitives'
 import { useTranslation } from '@/lib/use-translation'
 
@@ -26,9 +27,9 @@ const AGENTS: readonly ModelCatalogAgent[] = ['claude', 'dsh']
 
 type Change = (patch: UpdateModelCatalogSourceRequest) => Promise<unknown>
 
-/** The error of a refused change in words; the hub's reason when it gave one. */
+/** The error of a refused change in words; the page's when it has them for it, else the hub's reason. */
 function messageOf(error: unknown, t: Translate): string {
-    return apiErrorMessage(error, t('modelCatalog.saveError'))
+    return catalogChangeErrorMessage(t, error, t('modelCatalog.saveError'))
 }
 
 /** The gateway's name, changed in place. */
@@ -113,6 +114,95 @@ function SourceName(props: { source: ModelCatalogSourceView; disabled: boolean; 
                 className={`text-xs ${HINT_CLASS} hover:text-[var(--app-link)] disabled:opacity-50`}
             >
                 {t('modelCatalog.rename')}
+            </button>
+            {error ? <div role="alert" className={`w-full text-xs ${ERROR_CLASS}`}>{error}</div> : null}
+        </div>
+    )
+}
+
+/** The gateway's address, changed in place; the hub re-fits the list by the new address. */
+function SourceAddress(props: { source: ModelCatalogSourceView; disabled: boolean; onChange: (baseUrl: string) => Promise<unknown> }) {
+    const { t } = useTranslation()
+    const [editing, setEditing] = useState(false)
+    const [draft, setDraft] = useState(props.source.baseUrl)
+    const [saving, setSaving] = useState(false)
+    const [error, setError] = useState<string | null>(null)
+
+    // An address saved elsewhere while the editor is open: show the newer one.
+    useEffect(() => {
+        if (!editing) setDraft(props.source.baseUrl)
+    }, [editing, props.source.baseUrl])
+
+    async function submit() {
+        if (saving) return
+        const baseUrl = draft.trim()
+        if (!baseUrl || baseUrl === props.source.baseUrl) {
+            setEditing(false)
+            return
+        }
+        setSaving(true)
+        setError(null)
+        try {
+            await props.onChange(baseUrl)
+            setEditing(false)
+        } catch (err) {
+            setError(messageOf(err, t))
+        } finally {
+            setSaving(false)
+        }
+    }
+
+    if (editing) {
+        return (
+            <form
+                className="flex flex-wrap items-center gap-1.5"
+                onSubmit={(event) => {
+                    event.preventDefault()
+                    void submit()
+                }}
+            >
+                <input
+                    type="text"
+                    autoFocus
+                    value={draft}
+                    maxLength={2048}
+                    disabled={saving || props.disabled}
+                    aria-label={t('modelCatalog.gateway.addressLabel')}
+                    spellCheck={false}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                        if (event.key === 'Escape') {
+                            event.preventDefault()
+                            setEditing(false)
+                        }
+                    }}
+                    className={`${CATALOG_TEXT_INPUT_CLASS} max-w-md py-1 font-mono`}
+                />
+                <button type="submit" disabled={saving || props.disabled || draft.trim().length === 0} className={SMALL_PRIMARY_BUTTON_CLASS}>
+                    {t('button.save')}
+                </button>
+                <button type="button" disabled={saving} onClick={() => setEditing(false)} className={SMALL_BUTTON_CLASS}>
+                    {t('button.cancel')}
+                </button>
+                {error ? <div role="alert" className={`w-full text-xs ${ERROR_CLASS}`}>{error}</div> : null}
+            </form>
+        )
+    }
+
+    return (
+        <div className="flex flex-wrap items-center gap-2">
+            <span className={`break-all font-mono text-xs ${HINT_CLASS}`}>{props.source.baseUrl}</span>
+            <button
+                type="button"
+                disabled={props.disabled}
+                onClick={() => {
+                    setDraft(props.source.baseUrl)
+                    setError(null)
+                    setEditing(true)
+                }}
+                className={`text-xs ${HINT_CLASS} hover:text-[var(--app-link)] disabled:opacity-50`}
+            >
+                {t('modelCatalog.gateway.changeAddress')}
             </button>
             {error ? <div role="alert" className={`w-full text-xs ${ERROR_CLASS}`}>{error}</div> : null}
         </div>
@@ -250,6 +340,10 @@ export function ModelCatalogGatewayCard(props: {
     discovering?: boolean
     onChange: Change
     onDiscover: () => Promise<unknown>
+    /** Changes the gateway's address; absent hides the action. */
+    onSetAddress?: (baseUrl: string) => Promise<unknown>
+    /** Asks for the gateway to be deleted (the page confirms); absent hides the action. */
+    onDelete?: () => void
 }) {
     const { t } = useTranslation()
     const { source } = props
@@ -271,7 +365,11 @@ export function ModelCatalogGatewayCard(props: {
         <div className="divide-y divide-[var(--app-divider)]">
             <div className="space-y-3 px-3 py-3">
                 <SourceName source={source} disabled={Boolean(props.disabled)} onChange={props.onChange} />
-                <div className={`break-all font-mono text-xs ${HINT_CLASS}`}>{source.baseUrl}</div>
+                {props.onSetAddress ? (
+                    <SourceAddress source={source} disabled={Boolean(props.disabled)} onChange={props.onSetAddress} />
+                ) : (
+                    <div className={`break-all font-mono text-xs ${HINT_CLASS}`}>{source.baseUrl}</div>
+                )}
                 {/* How dsh is told to reach this gateway, when it is not the usual way (it came from a route of a machine). */}
                 {source.dsh?.protocol ? (
                     <div className={`text-xs ${HINT_CLASS}`}>
@@ -309,6 +407,17 @@ export function ModelCatalogGatewayCard(props: {
                     >
                         {props.discovering ? t('modelCatalog.gateway.discovering') : t('modelCatalog.gateway.discover')}
                     </button>
+                    {/* A destructive action sits last and apart, in red, and the page asks before it. */}
+                    {props.onDelete ? (
+                        <button
+                            type="button"
+                            disabled={props.disabled || props.discovering}
+                            onClick={props.onDelete}
+                            className={`${SMALL_BUTTON_CLASS} ml-auto border-red-500/40 text-red-700 hover:bg-red-500/10 dark:text-red-400`}
+                        >
+                            {t('modelCatalog.gateway.delete')}
+                        </button>
+                    ) : null}
                 </div>
                 {actionError ? <div role="alert" className={`mt-2 text-xs ${ERROR_CLASS}`}>{actionError}</div> : null}
             </div>

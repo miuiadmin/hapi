@@ -26,6 +26,9 @@ const discoverModelCatalogSource = vi.fn()
 const recollectModelCatalogMachine = vi.fn()
 const probeModelCatalogMachine = vi.fn()
 const deleteModelCatalog = vi.fn()
+const setModelCatalogSourceAddress = vi.fn()
+const deleteModelCatalogSource = vi.fn()
+const deleteModelCatalogModel = vi.fn()
 const navigateMock = vi.fn()
 
 vi.mock('@/lib/app-context', () => ({
@@ -41,6 +44,9 @@ vi.mock('@/lib/app-context', () => ({
             recollectModelCatalogMachine,
             probeModelCatalogMachine,
             deleteModelCatalog,
+            setModelCatalogSourceAddress,
+            deleteModelCatalogSource,
+            deleteModelCatalogModel,
         },
     }),
 }))
@@ -188,6 +194,9 @@ describe('SettingsModelsPage (the tick list)', () => {
         recollectModelCatalogMachine.mockResolvedValue(status())
         probeModelCatalogMachine.mockResolvedValue(status())
         deleteModelCatalog.mockResolvedValue({ disabled: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        setModelCatalogSourceAddress.mockResolvedValue(status())
+        deleteModelCatalogSource.mockImplementation(async (sourceId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: status().catalog!.sources.filter((source) => source.id !== sourceId), models: MODELS.filter((model) => model.sourceId !== sourceId) } }))
+        deleteModelCatalogModel.mockImplementation(async (modelId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: [HOME, WORK], models: MODELS.filter((model) => model.id !== modelId) } }))
     })
 
     afterEach(cleanup)
@@ -539,6 +548,107 @@ describe('SettingsModelsPage (the tick list)', () => {
         fireEvent.click(saveButtonOf(nameField))
 
         await waitFor(() => expect(updateModelCatalogSource).toHaveBeenCalledWith('src_home001', { name: 'My gateway' }))
+    })
+
+    it('changes the address of a gateway', async () => {
+        setModelCatalogSourceAddress.mockResolvedValue(status({ catalog: { revision: 4, updatedAt: 2000, sources: [{ ...WORK, baseUrl: 'https://work2.example.com' }], models: MODELS } }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Change address' }))
+        const addressField = screen.getByLabelText('Gateway address')
+        expect(addressField).toHaveValue('https://work.example.com')
+        fireEvent.change(addressField, { target: { value: 'https://work2.example.com' } })
+        fireEvent.click(saveButtonOf(addressField))
+
+        await waitFor(() => expect(setModelCatalogSourceAddress).toHaveBeenCalledWith('src_work001', 'https://work2.example.com'))
+        expect(updateModelCatalogSource).not.toHaveBeenCalled()
+        await screen.findByText('https://work2.example.com')
+    })
+
+    it('says the hub\'s reason when another gateway already has that address', async () => {
+        const body = JSON.stringify({ error: 'The gateway Home gateway already has this address', code: 'gateway-exists' })
+        setModelCatalogSourceAddress.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'gateway-exists', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Change address' }))
+        const addressField = screen.getByLabelText('Gateway address')
+        fireEvent.change(addressField, { target: { value: 'https://home.example.com' } })
+        fireEvent.click(saveButtonOf(addressField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The gateway Home gateway already has this address')
+        expect(alert).not.toHaveTextContent('HTTP')
+    })
+
+    it('deletes a gateway after asking, and its group is gone', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Delete gateway' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Delete this gateway?' })
+        expect(dialog).toHaveTextContent('Work gateway and its models are removed from the list.')
+        expect(deleteModelCatalogSource).not.toHaveBeenCalled()
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(deleteModelCatalogSource).toHaveBeenCalledTimes(1))
+        expect(deleteModelCatalogSource).toHaveBeenCalledWith('src_work001')
+        await waitFor(() => expect(screen.queryByRole('region', { name: 'Work gateway' })).toBeNull())
+        expect(screen.getByRole('region', { name: 'Home gateway' })).toBeInTheDocument()
+    })
+
+    it('keeps the list as it is when the hub refuses to delete a gateway, and says why', async () => {
+        // The hub names the machines that still hold a key of the gateway.
+        const body = JSON.stringify({ error: 'Home Mac and Company Mac still hold a key of this gateway', code: 'gateway-in-use' })
+        deleteModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'gateway-in-use', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Delete gateway' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Delete this gateway?' })
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(dialog).toHaveTextContent('Home Mac and Company Mac still hold a key of this gateway'))
+        expect(dialog).not.toHaveTextContent('HTTP')
+        // While the dialog is open the page behind it is hidden from the accessibility tree; the list is still all there.
+        expect(screen.getByRole('region', { name: 'Work gateway', hidden: true })).toBeInTheDocument()
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
+    })
+
+    it('deletes a model after asking', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Delete model' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Delete this model?' })
+        expect(dialog).toHaveTextContent('glm-5.3 is removed from the list on every machine.')
+        expect(deleteModelCatalogModel).not.toHaveBeenCalled()
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(deleteModelCatalogModel).toHaveBeenCalledWith('m_glm53001'))
+        await waitFor(() => expect(screen.queryByRole('checkbox', { name: 'glm-5.3' })).toBeNull())
+        expect(checkbox('GLM-5.4')).toBeInTheDocument()
+    })
+
+    it('says in the page\'s words when a gateway is given a name another gateway has', async () => {
+        const body = JSON.stringify({ error: 'Another gateway is already named Home gateway', code: 'name-taken' })
+        updateModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'name-taken', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getAllByRole('button', { name: 'Rename' })[0]!)
+        const nameField = screen.getByLabelText('Gateway name')
+        fireEvent.change(nameField, { target: { value: 'Home gateway' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('Another gateway already has this name.')
+        expect(alert).not.toHaveTextContent('Another gateway is already named')
+        expect(alert).not.toHaveTextContent('HTTP')
     })
 
     it('gives a model a name of its own', async () => {

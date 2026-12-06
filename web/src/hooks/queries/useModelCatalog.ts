@@ -162,6 +162,30 @@ export function useModelCatalogMutations(api: ApiClient | null) {
         onSuccess: (response) => takeCatalogResponse(queryClient, response),
     })
 
+    const setSourceAddress = useMutation({
+        mutationFn: async (args: { sourceId: string; baseUrl: string }) => {
+            if (!api) throw new Error('API unavailable')
+            return await api.setModelCatalogSourceAddress(args.sourceId, args.baseUrl)
+        },
+        onSuccess: (response) => takeCatalogResponse(queryClient, response),
+    })
+
+    const deleteSource = useMutation({
+        mutationFn: async (sourceId: string) => {
+            if (!api) throw new Error('API unavailable')
+            return await api.deleteModelCatalogSource(sourceId)
+        },
+        onSuccess: (response) => takeCatalogResponse(queryClient, response),
+    })
+
+    const deleteModel = useMutation({
+        mutationFn: async (modelId: string) => {
+            if (!api) throw new Error('API unavailable')
+            return await api.deleteModelCatalogModel(modelId)
+        },
+        onSuccess: (response) => takeCatalogResponse(queryClient, response),
+    })
+
     const disable = useMutation({
         mutationFn: async () => {
             if (!api) throw new Error('API unavailable')
@@ -170,5 +194,5 @@ export function useModelCatalogMutations(api: ApiClient | null) {
         onSuccess: (response) => takeCatalogResponse(queryClient, response),
     })
 
-    return { setShown, updateSource, updateModel, addModel, discover, recollect, probe, disable }
+    return { setShown, updateSource, setSourceAddress, updateModel, addModel, discover, recollect, probe, deleteSource, deleteModel, disable }
 }
