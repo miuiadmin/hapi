@@ -292,6 +292,15 @@ object ModelCatalog {
         return options.indexOfFirst { modelOf(it)?.let(::stripClaude1mSuffix) == strippedCurrent }
     }
 
+    /**
+     * Web `sessionModelName`: the model a stored session value names, without
+     * what only says where it runs — dsh stores its model as its own (route,
+     * model) pair, and a Claude session sits on a catalog value (`src_…:model`)
+     * until its process claims it.
+     */
+    fun sessionModelName(model: String): String =
+        parseDshModelValue(model)?.second ?: parseClaudeCatalogValue(model)?.second ?: model
+
     /** `normalizeClaudeComposerEffort`: lowercased; `auto`/`default`/blank → null. */
     fun normalizeClaudeEffort(effort: String?): String? {
         val trimmed = effort?.trim()?.lowercase()

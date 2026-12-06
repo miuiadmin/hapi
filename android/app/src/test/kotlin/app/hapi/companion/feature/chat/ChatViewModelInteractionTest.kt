@@ -3072,6 +3072,47 @@ class ChatViewModelInteractionTest {
         assertEquals(listOf<ContinuationInterceptor?>(wire), claude.api.claudeModelsDispatchers)
     }
 
+    /**
+     * The hub's notes on the session's model reach the chat: read off the
+     * detail's metadata, with the gateways' names the lists in hand carry;
+     * a close holds for that record.
+     */
+    @Test
+    fun `the notes the hub keeps on the session's model are shown, with the gateways' names, and can be closed`() = runTest {
+        val session = detail(flavor = "dsh", model = """["hapi-11111111","made-up-model"]""").copy(
+            metadata = HapiJson.decodeFromString(
+                """{"path":"/repo/app","host":"devbox","flavor":"dsh",
+                    "modelFallback":{"from":"src_bbbbbbbb:made-up-big","fromSourceId":"src_bbbbbbbb","to":"","toSourceId":null,"at":1000,"reasonCode":"machine-offline"},
+                    "modelPlanStale":{"reasonCode":"gateway-changed","at":2000}}""",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+                DshModelSummary(modelId = """["hapi-22222222","made-up-big"]""", name = "Made-up Big", sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+
+        val notes = harness.viewModel.modelNotes.notes.value
+        assertEquals(2000, notes.planStale?.at)
+        assertEquals(1000, notes.fallback?.at)
+        assertEquals("src_bbbbbbbb", notes.fallback?.fromSourceId)
+        assertEquals(mapOf("src_aaaaaaaa" to "gw-home", "src_bbbbbbbb" to "gw-away"), notes.gateways)
+
+        harness.viewModel.modelNotes.closeFallback()
+        harness.viewModel.modelNotes.closePlanStale()
+        val closed = harness.viewModel.modelNotes.notes.first { !it.shown }
+        assertEquals(null, closed.fallback)
+        assertEquals(null, closed.planStale)
+    }
+
     @Test
     fun `dsh model rows are opaque catalog values switching through the generic model rail`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "dsh"))

@@ -30,9 +30,26 @@ class ModelCatalogStringsTest {
     )
 
     /** Sentences the web may not have written yet: compared only where the web has them. */
-    private val newer = mapOf(
-        "model_catalog_reason_started_locally" to "modelCatalog.reason.startedLocally",
+    private val newer = mapOf("model_catalog_reason_started_locally" to "modelCatalog.reason.startedLocally")
+
+    /**
+     * The notes the hub keeps on a session's model, and the notice's close
+     * word (the web takes it from its model-error banner; its Russian has none,
+     * so the app's own word is compared nowhere). Their sentences carry
+     * placeholders, which the app writes Android's way: the words around them
+     * are what is compared.
+     */
+    private val notes = mapOf(
         "model_catalog_reason_catalog_unavailable" to "modelCatalog.reason.catalogUnavailable",
+        "model_catalog_fallback_title" to "modelCatalog.fallback.title",
+        "model_catalog_fallback_body" to "modelCatalog.fallback.body",
+        "model_catalog_fallback_model_on_gateway" to "modelCatalog.fallback.modelOnGateway",
+        "model_catalog_fallback_machine_default" to "modelCatalog.fallback.machineDefault",
+        "model_catalog_plan_stale_title" to "modelCatalog.planStale.title",
+        "model_catalog_plan_stale_body" to "modelCatalog.planStale.body",
+        "model_catalog_plan_stale_reason_gateway_changed" to "modelCatalog.planStale.reason.gateway-changed",
+        "model_catalog_plan_stale_reason_push_failed" to "modelCatalog.planStale.reason.push-failed",
+        "model_catalog_notice_dismiss" to "session.modelError.banner.dismiss",
     )
 
     private val resDir: File by lazy {
@@ -57,12 +74,15 @@ class ModelCatalogStringsTest {
         val text = File(resDir, "$localeDir/strings.xml").readText()
         return Regex("""<string name="([^"]+)">(.*?)</string>""", setOf(RegexOption.DOT_MATCHES_ALL))
             .findAll(text)
-            .associate { it.groupValues[1] to it.groupValues[2].replace("\\'", "'") }
+            .associate { it.groupValues[1] to it.groupValues[2].replace("\\'", "'").replace("\\\"", "\"") }
     }
+
+    /** A sentence without its placeholders: the web's `{name}`, the app's `%N$s`. */
+    private fun wordsOf(sentence: String): String = sentence.replace(Regex("""\{\w+}|%\d+\${'$'}s"""), "")
 
     private fun webSentences(locale: String): Map<String, String> {
         val text = File(repoRoot, "web/src/lib/locales/$locale.ts").readText()
-        return Regex("""'([\w.]+)':\s*(['"])((?:\\.|(?!\2).)*)\2[,\n]""")
+        return Regex("""'([\w.-]+)':\s*(['"])((?:\\.|(?!\2).)*)\2[,\n]""")
             .findAll(text)
             .associate { it.groupValues[1] to it.groupValues[3].replace("\\'", "'").replace("\\\"", "\"") }
     }
@@ -71,7 +91,7 @@ class ModelCatalogStringsTest {
     fun `every catalog sentence is in all four languages`() {
         for ((dir, _) in locales) {
             val table = androidSentences(dir)
-            for (key in shared.keys + newer.keys) {
+            for (key in shared.keys + newer.keys + notes.keys) {
                 assertTrue(!table[key].isNullOrBlank(), "$key is missing or blank in res/$dir")
             }
         }
@@ -83,12 +103,12 @@ class ModelCatalogStringsTest {
         for ((dir, locale) in locales) {
             val android = androidSentences(dir)
             val web = webSentences(locale)
-            for ((key, webKey) in shared + newer) {
+            for ((key, webKey) in shared + newer + notes) {
                 // The web falls back to English where a locale lacks a key: nothing of its own to hold the app to.
                 val webValue = web[webKey] ?: continue
                 // A key the app lacks is the first test's to say (with its own message); here only sentences are compared.
                 val androidValue = android[key] ?: continue
-                assertEquals(webValue, androidValue, "$key against $webKey in $locale")
+                assertEquals(wordsOf(webValue), wordsOf(androidValue), "$key against $webKey in $locale")
             }
         }
         assertTrue(root.isDirectory)
