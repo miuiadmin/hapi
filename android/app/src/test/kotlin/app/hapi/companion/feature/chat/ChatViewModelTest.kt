@@ -22,6 +22,8 @@ import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.wire.ApprovePermissionRequest
+import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.AgentStateRequest
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.DecryptedMessage
@@ -1010,6 +1012,54 @@ class ChatViewModelTest {
         advanceTimeBy(GOAL_BANNER_AUTO_DISMISS_MS + 1)
         runCurrent()
         assertNull(harness.viewModel.goalBanner.value, "the banner goes by itself")
+        harness.viewModel.stop()
+    }
+
+    /**
+     * The questions the agent asked without waiting for them (web the `AsyncQuestionsPanel`'s list) come to the page from the
+     * detail's live requests — those and only those, oldest first — and go as they are answered. A session whose detail
+     * is not in yet lists none, whatever its list summary counts.
+     */
+    @Test
+    fun `the header carries the agent's non-blocking questions from the live requests, and only those`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.api.tailResponses += MessagesResponse(
+            listOf(agentMessage("latest", 10, 10_000, "latest")),
+            page("latest", true, nextBeforeAt = 10_000, nextBeforeSeq = 10),
+        )
+        fun request(arguments: String, createdAt: Long) =
+            AgentStateRequest(tool = "request_user_input", arguments = HapiJson.parseToJsonElement(arguments), createdAt = createdAt)
+        val async = """{"isBlocking":false,"questions":[{"id":"q","question":"Which?"}]}"""
+        val blocking = """{"questions":[{"id":"q","question":"Which?"}]}"""
+
+        harness.viewModel.start()
+        val before = harness.viewModel.uiState.first { it.blocks.isNotEmpty() && !it.isInitialLoading }
+        assertTrue(before.header.asyncQuestions.isEmpty(), "no request, no question listed")
+
+        harness.sessionStore.setDetail(
+            detailSession().copy(
+                agentState = AgentState(
+                    requests = linkedMapOf(
+                        "req-name" to request(async, 20),
+                        "req-blocking" to request(blocking, 5),
+                        "req-theme" to request(async, 10),
+                    ),
+                ),
+            ),
+        )
+        val listed = harness.viewModel.uiState.first { it.header.asyncQuestions.size == 2 }
+        assertEquals(listOf("req-theme", "req-name"), listed.header.asyncQuestions.map { it.id })
+        assertEquals(3, listed.header.pendingRequestsCount, "the line over the composer counts all three, as before")
+        assertEquals("Which?", asyncQuestions(linkedMapOf("x" to request(async, 1))).single().let { question ->
+            app.hapi.companion.feature.chat.permissions.parseRequestUserInputQuestions(question.request.arguments).single().question
+        })
+
+        // Answered on another screen: the agent state no longer carries it.
+        harness.sessionStore.setDetail(
+            detailSession().copy(agentState = AgentState(requests = linkedMapOf("req-blocking" to request(blocking, 5)))),
+        )
+        val after = harness.viewModel.uiState.first { it.header.asyncQuestions.isEmpty() }
+        assertEquals(1, after.header.pendingRequestsCount)
         harness.viewModel.stop()
     }
 

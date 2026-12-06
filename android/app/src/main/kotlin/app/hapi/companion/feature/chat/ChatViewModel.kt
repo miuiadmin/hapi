@@ -221,6 +221,13 @@ data class ChatHeaderUi(
      */
     val pendingRequestsCount: Int = 0,
     val pendingRequestKinds: List<String> = emptyList(),
+    /**
+     * Of those, the questions the agent asked without waiting for them (web the
+     * `AsyncQuestionsPanel`'s list), oldest first — for the fold over the composer.
+     * Empty while there are none, and from the detail only: a list summary carries
+     * no requests to tell which kind they are.
+     */
+    val asyncQuestions: List<AsyncQuestion> = emptyList(),
     /** Background tasks still running between turns (web `backgroundTaskCount`). */
     val backgroundTaskCount: Int = 0,
     /**
@@ -5727,6 +5734,7 @@ class ChatViewModel(
             pendingRequestsCount = agentState?.requests?.size ?: summary?.pendingRequestsCount ?: 0,
             pendingRequestKinds = agentState?.let(SummaryPatching::computePendingRequestKinds)
                 ?: summary?.pendingRequestKinds ?: emptyList(),
+            asyncQuestions = asyncQuestions(agentState?.requests),
             backgroundTaskCount = detail?.backgroundTaskCount ?: summary?.backgroundTaskCount ?: 0,
             terminalSupported = detail?.metadata?.capabilities?.terminal ?: true,
             agentPty = detail?.metadata?.startingMode == "pty",

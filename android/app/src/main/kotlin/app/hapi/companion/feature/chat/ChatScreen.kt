@@ -615,6 +615,14 @@ internal fun ChatScreen(
                             .navigationBarsPadding()
                             .imePadding(),
                     ) {
+                        // The questions the agent asked without waiting for them (web `AsyncQuestionsPanel`): a fold over
+                        // the composer's line that opens on request; nothing at all while there are none.
+                        AsyncQuestionsPanel(
+                            questions = state.header.asyncQuestions,
+                            enabled = state.header.active,
+                            overrides = state.permissionOverrides,
+                            onAction = viewModel::resolvePermission,
+                        )
                         // A send that failed because the session was stopped and
                         // would not resume (the notice for a stopped session
                         // itself sits under the header, as on the web).
