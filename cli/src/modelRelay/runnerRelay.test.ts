@@ -1,8 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import type { DshProtocol } from '@hapi/protocol/modelCatalog'
+import { createZstdCompress } from 'node:zlib'
+import {
+    MODEL_RELAY_BODY_ENCODING_HEADER,
+    MODEL_RELAY_MODEL_HEADER,
+    MODEL_RELAY_RAW_BYTES_HEADER,
+    MODEL_RELAY_WS_STREAM_ID_MASK,
+    MODEL_RELAY_WS_ZSTD_BIT,
+    type DshProtocol,
+} from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
+import { safeZstdDecompressRelay, zstdCompressRelay } from '@/agentModelConfig/relayFrames'
 import type { HeldKey, MachineKeyStore } from './machineKeys'
 import { computeRelayReconnectDelay, relaySocketUrlFor, startRunnerRelay, type RunnerRelayDeps } from './runnerRelay'
 
@@ -983,7 +993,10 @@ describe('startRunnerRelay', () => {
             expect(sockets).toHaveLength(2)
             // The hub would else keep the call on the old socket until the old socket's closing reached it — which, on a socket let go of for being silent, may be never — or until its drain ran out.
             sockets[1]!.open()
-            expect(sockets[1]!.textFrames()).toEqual([{ t: 'gone', ids: [7] }])
+            expect(sockets[1]!.textFrames()).toEqual([
+                { t: 'hello', caps: ['req-zstd', 'down-zstd'] },
+                { t: 'gone', ids: [7] },
+            ])
             expect(await waitForAudit('calls-gone')).toEqual({ event: 'calls-gone', ids: 1 })
             expect(await waitForAudit('call')).toMatchObject({ gateway: 'src_bbbbbbbb', end: 'error', reason: 'the relay socket was opened again' })
             // A call made on the new socket goes to the gateway from there; and the next time the socket is opened again with nothing cut, nothing is said.
@@ -1005,7 +1018,7 @@ describe('startRunnerRelay', () => {
             }
             await vi.waitFor(() => expect(sockets).toHaveLength(3), { timeout: 4000, interval: 20 })
             sockets[2]!.open()
-            expect(sockets[2]!.textFrames()).toEqual([])
+            expect(sockets[2]!.textFrames()).toEqual([{ t: 'hello', caps: ['req-zstd', 'down-zstd'] }])
             expect(audits().filter((audit) => audit.event === 'calls-gone')).toHaveLength(1)
         })
 
@@ -1020,7 +1033,10 @@ describe('startRunnerRelay', () => {
             expect(await waitForAudit('call')).toMatchObject({ gateway: 'src_bbbbbbbb', end: 'error', reason: 'the connection to the hub dropped' })
             await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
             sockets[1]!.open()
-            expect(sockets[1]!.textFrames()).toEqual([{ t: 'gone', ids: [8] }])
+            expect(sockets[1]!.textFrames()).toEqual([
+                { t: 'hello', caps: ['req-zstd', 'down-zstd'] },
+                { t: 'gone', ids: [8] },
+            ])
         })
     })
 
@@ -1305,10 +1321,16 @@ describe('startRunnerRelay', () => {
             socket.receiveBinary(bodyFrame(5, first))
             socket.receiveBinary(bodyFrame(5, secondA))
             // Not all of it yet: ACK was sent immediately on `open`, while the gateway is not asked until the full body arrives.
-            await vi.waitFor(() => expect(socket.textFrames()).toEqual([{ t: 'ack', id: 5 }]))
+            await vi.waitFor(() => expect(socket.textFrames()).toEqual([
+                { t: 'hello', caps: ['req-zstd', 'down-zstd'] },
+                { t: 'ack', id: 5 },
+            ]))
             await new Promise((resolve) => setTimeout(resolve, 30))
             expect(gw.seen).toEqual([])
-            expect(socket.textFrames()).toEqual([{ t: 'ack', id: 5 }])
+            expect(socket.textFrames()).toEqual([
+                { t: 'hello', caps: ['req-zstd', 'down-zstd'] },
+                { t: 'ack', id: 5 },
+            ])
 
             socket.receiveBinary(bodyFrame(5, secondB))
             expect(await waitForEndOf(socket, 5)).toEqual({ t: 'end', id: 5 })
@@ -1342,6 +1364,7 @@ describe('startRunnerRelay', () => {
             await vi.waitFor(() => expect(audits().filter((audit) => audit.event === 'call')).toHaveLength(4))
             // Each says, in a code the hub keeps in its record, which of the two it was.
             expect(socket.textFrames()).toEqual([
+                { t: 'hello', caps: ['req-zstd', 'down-zstd'] },
                 { t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' },
                 { t: 'error', id: 2, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' },
                 { t: 'error', id: 3, message: 'this machine holds no key for that gateway (src_cccccccc)', code: 'runner-no-key' },
@@ -2101,6 +2124,254 @@ describe('startRunnerRelay', () => {
             })
             releaseStream()
             expect(await waitForEndOf(socket, 50)).toEqual({ t: 'end', id: 50 })
+        })
+    })
+
+    describe('zstd decompression, Zip-Bomb guard, and downstream short-window coalescing (R3-07)', () => {
+        async function streamCompressNoFcs(raw: Uint8Array): Promise<Uint8Array> {
+            return await new Promise<Uint8Array>((resolve, reject) => {
+                const chunks: Buffer[] = []
+                const comp = createZstdCompress()
+                comp.on('data', (chunk: Buffer) => chunks.push(chunk))
+                comp.on('end', () => resolve(new Uint8Array(Buffer.concat(chunks))))
+                comp.on('error', reject)
+                comp.end(raw)
+            })
+        }
+
+        it('decompresses zstd request body, strips x-hapi-relay-* headers, and reuses open.model without JSON.parse', async () => {
+            const seenHeaders: Array<IncomingMessage['headers']> = []
+            const gw = await startGateway((req, res) => {
+                seenHeaders.push(req.headers)
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end(JSON.stringify({ ok: true }))
+            })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            expect(socket.textFrames()[0]).toEqual({ t: 'hello', caps: ['req-zstd', 'down-zstd'] })
+
+            const source = gateway('src_zstd', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            const rawBody = JSON.stringify({ model: 'qwen4-max', messages: [{ role: 'user', content: 'long-context '.repeat(600) }] })
+            const rawBytes = new TextEncoder().encode(rawBody)
+            const compressed = zstdCompressRelay(rawBytes, 3)!
+            const parseSpy = vi.spyOn(JSON, 'parse')
+
+            socket.receiveText(JSON.stringify({
+                t: 'open',
+                id: 70,
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                source,
+                method: 'POST',
+                path: '/v1/messages',
+                headers: {
+                    'content-type': 'application/json',
+                    [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                    [MODEL_RELAY_RAW_BYTES_HEADER]: String(rawBytes.byteLength),
+                    [MODEL_RELAY_MODEL_HEADER]: 'qwen4-max',
+                    'x-hapi-relay-custom': 'must-be-stripped',
+                },
+                bodyBytes: compressed.byteLength,
+                bodyEncoding: 'zstd',
+                rawBodyBytes: rawBytes.byteLength,
+                model: 'qwen4-max',
+                authStyle: 'bearer',
+            }))
+            // Only the control frame itself was parsed; wait for ACK then verify body is never JSON.parsed.
+            await vi.waitFor(() => expect(socket.textFrames()).toContainEqual({ t: 'ack', id: 70 }))
+            parseSpy.mockClear()
+
+            const [p1, p2] = cut(compressed, Math.floor(compressed.byteLength / 2))
+            socket.receiveBinary(bodyFrame(70, p1))
+            socket.receiveBinary(bodyFrame(70, p2))
+
+            expect(await waitForEndOf(socket, 70)).toEqual({ t: 'end', id: 70 })
+            expect(parseSpy.mock.calls.some(([arg]) => typeof arg === 'string' && arg.includes('long-context'))).toBe(false)
+            parseSpy.mockRestore()
+
+            expect(gw.seen).toHaveLength(1)
+            expect(gw.seen[0]!.body).toBe(rawBody)
+            expect(seenHeaders[0]![MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+            expect(seenHeaders[0]![MODEL_RELAY_RAW_BYTES_HEADER]).toBeUndefined()
+            expect(seenHeaders[0]![MODEL_RELAY_MODEL_HEADER]).toBeUndefined()
+            expect(seenHeaders[0]!['x-hapi-relay-custom']).toBeUndefined()
+            const callAudit = await waitForAudit('call')
+            expect(callAudit).toMatchObject({ model: 'qwen4-max', end: 'ok', bytesIn: rawBytes.byteLength })
+        })
+
+        it('rejects Zip-Bombs (rawBodyBytes, declared FCS, streamed unknown-FCS) and corrupt zstd without hitting upstream gateway', async () => {
+            const gw = await startGateway((_req, res) => {
+                res.writeHead(200)
+                res.end('{}')
+            })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys, 'machine-1', { maxBodyBytes: 1024 })
+            socket.open()
+            const source = gateway('src_bomb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            // 1) Declared rawBodyBytes > maxBodyBytes refused before ACK.
+            socket.receiveText(JSON.stringify({
+                t: 'open', id: 80, session: 'sess-1', tokenHash: 'hash-1', source,
+                method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 32, bodyEncoding: 'zstd', rawBodyBytes: 2048, authStyle: 'bearer',
+            }))
+            expect(await waitForEndOf(socket, 80)).toMatchObject({ t: 'error', id: 80 })
+            expect(socket.textFrames().some((f) => f.t === 'ack' && f.id === 80)).toBe(false)
+
+            // 2) Declared Frame_Content_Size > maxBodyBytes (even if rawBodyBytes omitted/spoofed) rejected before decompression.
+            const bigRaw = new TextEncoder().encode('B'.repeat(4096))
+            const declaredBomb = zstdCompressRelay(bigRaw, 1)!
+            expect(declaredBomb.byteLength).toBeLessThan(1024)
+            socket.receiveText(JSON.stringify({
+                t: 'open', id: 81, session: 'sess-1', tokenHash: 'hash-1', source,
+                method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: declaredBomb.byteLength, bodyEncoding: 'zstd', authStyle: 'bearer',
+            }))
+            socket.receiveBinary(bodyFrame(81, declaredBomb))
+            expect(await waitForEndOf(socket, 81)).toMatchObject({ t: 'error', id: 81 })
+
+            // 3) Unknown-FCS streamed zstd bomb > maxBodyBytes rejected by bounded decompression.
+            const streamedBomb = await streamCompressNoFcs(bigRaw)
+            expect(streamedBomb.byteLength).toBeLessThan(1024)
+            socket.receiveText(JSON.stringify({
+                t: 'open', id: 82, session: 'sess-1', tokenHash: 'hash-1', source,
+                method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: streamedBomb.byteLength, bodyEncoding: 'zstd', authStyle: 'bearer',
+            }))
+            socket.receiveBinary(bodyFrame(82, streamedBomb))
+            expect(await waitForEndOf(socket, 82)).toMatchObject({ t: 'error', id: 82 })
+
+            // 4) Corrupt non-zstd bytes rejected.
+            const corrupt = new Uint8Array([9, 8, 7, 6, 5, 4])
+            socket.receiveText(JSON.stringify({
+                t: 'open', id: 83, session: 'sess-1', tokenHash: 'hash-1', source,
+                method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: corrupt.byteLength, bodyEncoding: 'zstd', authStyle: 'bearer',
+            }))
+            socket.receiveBinary(bodyFrame(83, corrupt))
+            expect(await waitForEndOf(socket, 83)).toMatchObject({ t: 'error', id: 83 })
+
+            expect(gw.seen).toEqual([])
+        })
+
+        it('flushes first downstream chunk immediately (TTFT +0ms), coalesces subsequent chunks within 20ms/4KiB, and compresses >= 1KiB with bit31 when acceptDownZstd is true', async () => {
+            let streamController!: ReadableStreamDefaultController<Uint8Array>
+            const fetchImpl = vi.fn(async () => {
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        streamController = controller
+                    },
+                })
+                return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+            }) as unknown as typeof globalThis.fetch
+
+            const keys = keyStore([dshKey('https://stream-gw.example.com', 'sk-dsh-real')])
+            const { socket } = startRelay(keys, 'machine-1', { fetch: fetchImpl, downCoalesceMs: 120 })
+            socket.open()
+            const source = gateway('src_stream', 'dsh', 'anthropic-messages', 'https://stream-gw.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            socket.receiveText(JSON.stringify({
+                t: 'open', id: 90, session: 'sess-1', tokenHash: 'hash-1', source,
+                method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer', acceptDownZstd: true,
+            }))
+            await vi.waitFor(() => expect(socket.textFrames().some((f) => f.t === 'head' && f.id === 90)).toBe(true))
+
+            const enc = new TextEncoder()
+            const firstChunk = 'event: message_start\ndata: {}\n\n'
+            const t0 = Date.now()
+            streamController.enqueue(enc.encode(firstChunk))
+            // First chunk must flush immediately with 0ms coalescing delay (well under downCoalesceMs=120ms).
+            await vi.waitFor(() => expect(socket.binaryFrames()).toHaveLength(1), { timeout: 80, interval: 5 })
+            expect(Date.now() - t0).toBeLessThan(90)
+            expect(socket.binaryFrames()[0]!.id).toBe(90) // < 1 KiB -> uncompressed, bit 31 = 0
+            expect(new TextDecoder().decode(socket.binaryFrames()[0]!.bytes)).toBe(firstChunk)
+
+            // Push 6 small chunks (~300B each = ~1.8 KiB total, < 4 KiB): coalesced into ONE compressed frame on the 120ms window.
+            const deltaPieces: string[] = []
+            for (let i = 0; i < 6; i += 1) {
+                const piece = `event: delta\ndata: {"idx":${i},"text":"${'stream-token '.repeat(20)}"}\n\n`
+                deltaPieces.push(piece)
+                streamController.enqueue(enc.encode(piece))
+            }
+            // Should still be buffered before 120ms expires.
+            await new Promise((resolve) => setTimeout(resolve, 25))
+            expect(socket.binaryFrames()).toHaveLength(1)
+
+            // After 120ms window fires: emitted as a single bit-31 zstd compressed frame!
+            await vi.waitFor(() => expect(socket.binaryFrames()).toHaveLength(2), { timeout: 400, interval: 10 })
+            const coalescedFrame = socket.binaryFrames()[1]!
+            expect((coalescedFrame.id & MODEL_RELAY_WS_ZSTD_BIT) !== 0).toBe(true)
+            expect(coalescedFrame.id & MODEL_RELAY_WS_STREAM_ID_MASK).toBe(90)
+            const expectedDeltas = deltaPieces.join('')
+            expect(coalescedFrame.bytes.byteLength).toBeLessThan(enc.encode(expectedDeltas).byteLength)
+            expect(new TextDecoder().decode(safeZstdDecompressRelay(coalescedFrame.bytes))).toBe(expectedDeltas)
+
+            // Push >= 4 KiB: flushes early without waiting for the 120ms timer!
+            const burst = 'event: big\ndata: ' + 'burst-data '.repeat(450) + '\n\n'
+            const tBurst = Date.now()
+            streamController.enqueue(enc.encode(burst))
+            await vi.waitFor(() => expect(socket.binaryFrames()).toHaveLength(3), { timeout: 80, interval: 5 })
+            expect(Date.now() - tBurst).toBeLessThan(90)
+            const burstFrame = socket.binaryFrames()[2]!
+            expect((burstFrame.id & MODEL_RELAY_WS_ZSTD_BIT) !== 0).toBe(true)
+            expect(new TextDecoder().decode(safeZstdDecompressRelay(burstFrame.bytes))).toBe(burst)
+
+            // Final tiny trailing chunk flushed cleanly on stream EOF before `end`.
+            const tail = 'event: message_stop\ndata: {}\n\n'
+            streamController.enqueue(enc.encode(tail))
+            streamController.close()
+            expect(await waitForEndOf(socket, 90)).toEqual({ t: 'end', id: 90 })
+            expect(socket.binaryFrames()).toHaveLength(4)
+            expect(socket.binaryFrames()[3]!.id).toBe(90)
+            expect(new TextDecoder().decode(socket.binaryFrames()[3]!.bytes)).toBe(tail)
+        })
+
+        it('never sets bit-31 zstd when acceptDownZstd is absent or when payload is incompressible', async () => {
+            const incompressible = randomBytes(2048)
+            const compressible = new TextEncoder().encode('repeat-text '.repeat(200))
+            let mode: 'legacy' | 'incompressible' = 'legacy'
+            const fetchImpl = vi.fn(async () => {
+                const body = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(mode === 'legacy' ? compressible : incompressible)
+                        controller.close()
+                    },
+                })
+                return new Response(body, { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+            }) as unknown as typeof globalThis.fetch
+
+            const keys = keyStore([dshKey('https://raw-gw.example.com', 'sk-dsh-real')])
+            const { socket } = startRelay(keys, 'machine-1', { fetch: fetchImpl, downCoalesceMs: 0 })
+            socket.open()
+            const source = gateway('src_raw', 'dsh', 'anthropic-messages', 'https://raw-gw.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            // 1) acceptDownZstd absent -> uncompressed even though >= 1 KiB compressible.
+            mode = 'legacy'
+            socket.receiveText(JSON.stringify({
+                t: 'open', id: 91, session: 'sess-1', tokenHash: 'hash-1', source,
+                method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer',
+            }))
+            expect(await waitForEndOf(socket, 91)).toEqual({ t: 'end', id: 91 })
+            const f1 = socket.binaryFrames().find((f) => (f.id & MODEL_RELAY_WS_STREAM_ID_MASK) === 91)!
+            expect(f1.id).toBe(91)
+            expect(Buffer.compare(Buffer.from(f1.bytes), Buffer.from(compressible))).toBe(0)
+
+            // 2) acceptDownZstd true, but random bytes don't shrink -> uncompressed!
+            mode = 'incompressible'
+            socket.receiveText(JSON.stringify({
+                t: 'open', id: 92, session: 'sess-1', tokenHash: 'hash-1', source,
+                method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer', acceptDownZstd: true,
+            }))
+            expect(await waitForEndOf(socket, 92)).toEqual({ t: 'end', id: 92 })
+            const f2 = socket.binaryFrames().find((f) => (f.id & MODEL_RELAY_WS_STREAM_ID_MASK) === 92)!
+            expect(f2.id).toBe(92)
+            expect(Buffer.compare(Buffer.from(f2.bytes), incompressible)).toBe(0)
         })
     })
 })

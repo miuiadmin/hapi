@@ -10,12 +10,21 @@ import {
     DSH_PROTOCOLS,
     MODEL_CALL_PREFIX,
     MODEL_CATALOG_READ_VERSION,
+    MODEL_RELAY_ACCEPT_ENCODING_HEADER,
     MODEL_RELAY_ACK_TIMEOUT_MS,
     MODEL_RELAY_AUDIT_DAYS,
+    MODEL_RELAY_BODY_ENCODING_HEADER,
+    MODEL_RELAY_CAPS_HEADER,
     MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
+    MODEL_RELAY_DOWN_COALESCE_MAX_BYTES,
+    MODEL_RELAY_DOWN_COALESCE_MS,
+    MODEL_RELAY_DOWN_ZSTD_MIN_BYTES,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_MAX_CALL_MS,
+    MODEL_RELAY_MODEL_HEADER,
+    MODEL_RELAY_RAW_BYTES_HEADER,
+    MODEL_RELAY_REQ_ZSTD_MIN_BYTES,
     MODEL_RELAY_TOKEN_IDLE_MS,
     MODEL_CALL_REASON_CODES,
     ModelCallAuditResponseSchema,
@@ -39,6 +48,7 @@ import {
     isSecretConfigEntry,
     parseClaudeCatalogValue,
     parseDshModelValue,
+    parseZstdFrameContentSize,
     sourceIdOfCatalogRoute,
     stripClaude1mSuffix,
 } from './modelCatalog'
@@ -310,13 +320,89 @@ describe('model catalog contract', () => {
 
     it('names the entry a session calls, the frames of its answer, and the limits of a call', () => {
         expect(MODEL_CALL_PREFIX).toBe('/cli/model-call/')
-        expect(MODEL_RELAY_FRAME).toEqual({ HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5 })
+        expect(MODEL_RELAY_FRAME).toEqual({ HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5, DATA_ZSTD: 6 })
+        expect(MODEL_RELAY_BODY_ENCODING_HEADER).toBe('x-hapi-relay-body-encoding')
+        expect(MODEL_RELAY_RAW_BYTES_HEADER).toBe('x-hapi-relay-raw-bytes')
+        expect(MODEL_RELAY_MODEL_HEADER).toBe('x-hapi-relay-model')
+        expect(MODEL_RELAY_CAPS_HEADER).toBe('x-hapi-relay-caps')
+        expect(MODEL_RELAY_ACCEPT_ENCODING_HEADER).toBe('x-hapi-relay-accept-encoding')
+        expect(MODEL_RELAY_REQ_ZSTD_MIN_BYTES).toBe(4 * 1024)
+        expect(MODEL_RELAY_DOWN_COALESCE_MS).toBe(20)
+        expect(MODEL_RELAY_DOWN_COALESCE_MAX_BYTES).toBe(4 * 1024)
+        expect(MODEL_RELAY_DOWN_ZSTD_MIN_BYTES).toBe(1024)
         expect(MODEL_RELAY_MAX_CALL_MS).toBe(30 * 60_000)
         expect(MODEL_RELAY_TOKEN_IDLE_MS).toBe(12 * 60 * 60_000)
         expect(MODEL_RELAY_MAX_BODY_BYTES).toBe(32 * 1024 * 1024)
         expect(MODEL_RELAY_ACK_TIMEOUT_MS).toBe(30_000)
         expect(MODEL_RELAY_DATA_IDLE_TIMEOUT_MS).toBe(360_000)
         expect(MODEL_RELAY_AUDIT_DAYS).toBe(7)
+    })
+
+    it('accepts optional zstd compression audit metadata on ModelCallAuditRowSchema', () => {
+        const compressed = {
+            at: 1,
+            sessionId: 's1',
+            caller: 'm1',
+            provider: 'm2',
+            gateway: SOURCE_ID,
+            model: 'glm-5.4',
+            end: 'ok',
+            reason: null,
+            bytesIn: 65_536,
+            bytesOut: 4_096,
+            ms: 12,
+            reqEncoding: 'zstd',
+            wireBytesIn: 1_234,
+            downCompressed: true,
+        }
+        expect(ModelCallAuditRowSchema.parse(compressed)).toEqual(compressed)
+        expect(ModelCallAuditRowSchema.safeParse({ ...compressed, reqEncoding: 'gzip' }).success).toBe(false)
+        expect(ModelCallAuditRowSchema.safeParse({ ...compressed, wireBytesIn: -1 }).success).toBe(false)
+    })
+
+    it('parses RFC 8878 zstd Frame_Content_Size headers accurately for Zip-Bomb pre-rejection', () => {
+        // Real Bun.zstdCompressSync outputs across 1-byte, 2-byte, and 4-byte FCS boundaries.
+        for (const size of [0, 1, 100, 255, 256, 6_000, 65_791, 65_792, 100_000]) {
+            const raw = new Uint8Array(size)
+            for (let i = 0; i < size; i += 1) raw[i] = i & 0xff
+            const compressed = Bun.zstdCompressSync(raw, { level: 1 })
+            expect(parseZstdFrameContentSize(compressed)).toEqual({ valid: true, contentSize: size })
+        }
+
+        // Subarray with non-zero byteOffset must parse accurately.
+        const big = Bun.zstdCompressSync(new Uint8Array(70_000), { level: 1 })
+        const padded = new Uint8Array(big.byteLength + 17)
+        padded.set(big, 11)
+        expect(parseZstdFrameContentSize(padded.subarray(11, 11 + big.byteLength))).toEqual({ valid: true, contentSize: 70_000 })
+
+        // Unknown FCS (fcsFlag = 0, singleSegment = 0 -> 1-byte Window_Descriptor, 0-byte FCS).
+        expect(parseZstdFrameContentSize(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58]))).toEqual({ valid: true, contentSize: null })
+
+        // 8-byte FCS (fcsFlag = 3, singleSegment = 1, dictIdFlag = 0) declaring 64 MiB (Zip-Bomb > 32 MiB).
+        const bomb64 = new Uint8Array(13)
+        bomb64.set([0x28, 0xb5, 0x2f, 0xfd, 0xe0], 0)
+        new DataView(bomb64.buffer).setUint32(5, 64 * 1024 * 1024, true)
+        new DataView(bomb64.buffer).setUint32(9, 0, true)
+        expect(parseZstdFrameContentSize(bomb64)).toEqual({ valid: true, contentSize: 64 * 1024 * 1024 })
+
+        // 8-byte FCS exceeding Number.MAX_SAFE_INTEGER returns Infinity (always fails finite cap check).
+        const bombHuge = new Uint8Array(13)
+        bombHuge.set([0x28, 0xb5, 0x2f, 0xfd, 0xe0], 0)
+        new DataView(bombHuge.buffer).setUint32(5, 0xffffffff, true)
+        new DataView(bombHuge.buffer).setUint32(9, 0x00200000, true)
+        expect(parseZstdFrameContentSize(bombHuge)).toEqual({ valid: true, contentSize: Number.POSITIVE_INFINITY })
+
+        // Dict ID (4 bytes) + Window Descriptor (1 byte) + 2-byte FCS (val + 256).
+        const withDict = new Uint8Array(12)
+        withDict.set([0x28, 0xb5, 0x2f, 0xfd, 0x43, 0x00, 1, 2, 3, 4], 0)
+        new DataView(withDict.buffer).setUint16(10, 500, true)
+        expect(parseZstdFrameContentSize(withDict)).toEqual({ valid: true, contentSize: 756 })
+
+        // Invalid frames: too short, wrong magic, reserved bit set, truncated header.
+        expect(parseZstdFrameContentSize(new Uint8Array([0x28, 0xb5, 0x2f]))).toEqual({ valid: false, contentSize: null })
+        expect(parseZstdFrameContentSize(new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00]))).toEqual({ valid: false, contentSize: null })
+        expect(parseZstdFrameContentSize(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x28, 0x01]))).toEqual({ valid: false, contentSize: null })
+        expect(parseZstdFrameContentSize(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x01, 0x02]))).toEqual({ valid: false, contentSize: null })
     })
 
     it('is advertised by this CLI generation as a machine capability that is not required, under the name of the relay', () => {

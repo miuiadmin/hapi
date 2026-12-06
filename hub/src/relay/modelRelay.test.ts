@@ -6,13 +6,19 @@ import { join } from 'node:path'
 import {
     MODEL_CALL_ADDRESS_RATE,
     MODEL_CALL_REASON_CODES,
+    MODEL_RELAY_ACCEPT_ENCODING_HEADER,
     MODEL_RELAY_ACK_TIMEOUT_MS,
+    MODEL_RELAY_BODY_ENCODING_HEADER,
+    MODEL_RELAY_CAPS_HEADER,
     MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
     MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_MAX_CALL_MS,
+    MODEL_RELAY_MODEL_HEADER,
+    MODEL_RELAY_RAW_BYTES_HEADER,
     MODEL_RELAY_TTFB_TIMEOUT_MS,
+    MODEL_RELAY_WS_ZSTD_BIT,
     type ModelCallAuditRow,
     type ModelCatalog,
 } from '@hapi/protocol/modelCatalog'
@@ -129,9 +135,15 @@ async function readAnswer(stream: ReadableStream<Uint8Array>, options: { until?:
             while (buffer.byteLength - offset >= 5) {
                 const length = new DataView(buffer.buffer, buffer.byteOffset + offset + 1, 4).getUint32(0)
                 if (buffer.byteLength - offset - 5 < length) break
-                // HEAD, KEEP_ALIVE, END and ERROR frames carry a JSON object; DATA frames carry the gateway's bytes as they came.
-                const payload = new TextDecoder().decode(buffer.subarray(offset + 5, offset + 5 + length))
-                frames.push({ type: buffer[offset]!, payload: buffer[offset] === MODEL_RELAY_FRAME.DATA ? payload : JSON.parse(payload) })
+                // HEAD, KEEP_ALIVE, END and ERROR frames carry a JSON object; DATA carries UTF-8 bytes; DATA_ZSTD carries raw compressed Uint8Array.
+                const frameType = buffer[offset]!
+                const rawPayload = buffer.slice(offset + 5, offset + 5 + length)
+                if (frameType === MODEL_RELAY_FRAME.DATA_ZSTD) {
+                    frames.push({ type: frameType, payload: rawPayload })
+                } else {
+                    const payload = new TextDecoder().decode(rawPayload)
+                    frames.push({ type: frameType, payload: frameType === MODEL_RELAY_FRAME.DATA ? payload : JSON.parse(payload) })
+                }
                 offset += 5 + length
             }
             buffer = buffer.slice(offset)
@@ -1861,6 +1873,187 @@ describe('what the hub says of the relay when nobody asks', () => {
         await Promise.resolve()
         expect(lines.filter((line) => line.includes('could not send') && line.includes('failed or were refused in the last 10 minutes'))).toHaveLength(1)
         warn.mockRestore()
+    })
+})
+
+describe('end-to-end zstd zero-decompression passthrough and capability negotiation (R3-07)', () => {
+    it('tracks runner hello caps, advertises X-Hapi-Relay-Caps, passes compressed req & DATA_ZSTD downstream zero-decompress, and skips JSON.parse when X-Hapi-Relay-Model is present', async () => {
+        const h = make()
+        const work = h.connect('m-work')
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'hello', caps: ['req-zstd', 'down-zstd'] }))
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+
+        const rawReqJson = JSON.stringify({ model: 'qwen4-max', messages: [{ role: 'user', content: 'context '.repeat(1200) }] })
+        const rawReqBytes = utf8.encode(rawReqJson)
+        const compressedReq = Bun.zstdCompressSync(rawReqBytes, { level: 3 })
+        expect(compressedReq.byteLength).toBeLessThan(rawReqBytes.byteLength)
+
+        const parseSpy = spyOn(JSON, 'parse')
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, {
+            body: compressedReq,
+            headers: {
+                'content-type': 'application/json',
+                [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                [MODEL_RELAY_RAW_BYTES_HEADER]: String(rawReqBytes.byteLength),
+                [MODEL_RELAY_MODEL_HEADER]: 'qwen4-max',
+                [MODEL_RELAY_ACCEPT_ENCODING_HEADER]: 'zstd',
+            },
+        }), 'claude', WORK, MESSAGES)
+        // Hub must NOT JSON.parse the request body when X-Hapi-Relay-Model is provided.
+        expect(parseSpy).not.toHaveBeenCalled()
+        parseSpy.mockRestore()
+
+        expect(response.status).toBe(200)
+        expect(response.headers.get(MODEL_RELAY_CAPS_HEADER)).toBe('req-zstd,down-zstd')
+
+        // Open frame carries bodyEncoding, rawBodyBytes, model, acceptDownZstd and strips x-hapi-relay-* headers.
+        const openFrame = said(work).find((frame) => frame.t === 'open')
+        expect(openFrame).toMatchObject({
+            t: 'open',
+            id: 1,
+            bodyBytes: compressedReq.byteLength,
+            bodyEncoding: 'zstd',
+            rawBodyBytes: rawReqBytes.byteLength,
+            model: 'qwen4-max',
+            acceptDownZstd: true,
+        })
+        expect(Object.keys((openFrame as unknown as { headers: Record<string, string> }).headers).some((k) => k.startsWith('x-hapi-relay-'))).toBe(false)
+
+        // Binary body sent to Runner is the exact compressed bytes verbatim (zero decompression on Hub).
+        expect(sent(work)).toEqual([binaryFrame(1, compressedReq)])
+
+        // Downstream: Runner sends uncompressed 1st chunk + bit-31 zstd compressed 2nd chunk.
+        const rawDown1 = 'event: message_start\ndata: {}\n\n'
+        const rawDown2 = 'event: delta\ndata: ' + 'token-chunk '.repeat(200) + '\n\n'
+        const compressedDown2 = Bun.zstdCompressSync(utf8.encode(rawDown2), { level: 1 })
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200, headers: { 'content-type': 'text/event-stream' } }))
+        h.relay.onMessage(asSocket(work), binaryFrame(1, rawDown1))
+        h.relay.onMessage(asSocket(work), binaryFrame((1 | MODEL_RELAY_WS_ZSTD_BIT) >>> 0, compressedDown2))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+
+        const ans = await readAnswer(response.body!)
+        expect(ans.ended).toBe(true)
+        expect(ans.frames.map((f) => f.type)).toEqual([
+            MODEL_RELAY_FRAME.HEAD,
+            MODEL_RELAY_FRAME.DATA,
+            MODEL_RELAY_FRAME.DATA_ZSTD,
+            MODEL_RELAY_FRAME.END,
+        ])
+        expect(ans.frames[1]!.payload).toBe(rawDown1)
+        expect(Buffer.compare(Buffer.from(ans.frames[2]!.payload as Uint8Array), Buffer.from(compressedDown2))).toBe(0)
+
+        // Audit row records raw uncompressed bytesIn/bytesOut plus compression telemetry.
+        expect(rows(h)[0]).toMatchObject({
+            model: 'qwen4-max',
+            end: 'ok',
+            bytesIn: rawReqBytes.byteLength,
+            bytesOut: utf8.encode(rawDown1).byteLength + utf8.encode(rawDown2).byteLength,
+            reqEncoding: 'zstd',
+            wireBytesIn: compressedReq.byteLength,
+            downCompressed: true,
+        })
+    })
+
+    it('rolling-upgrade fallbacks: Hub safely decompresses compressed requests for an old Runner and decompresses bit-31 downstream frames for an old SessionProxy', async () => {
+        const h = make()
+        // Old runner: never sends `hello` -> no req-zstd / down-zstd caps.
+        const oldWork = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+
+        const rawReqJson = JSON.stringify({ model: 'glm-5.4', content: 'fallback '.repeat(800) })
+        const rawReqBytes = utf8.encode(rawReqJson)
+        const compressedReq = Bun.zstdCompressSync(rawReqBytes, { level: 3 })
+
+        // SessionProxy had stale cache and sent zstd request, WITHOUT X-Hapi-Relay-Accept-Encoding.
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, {
+            body: compressedReq,
+            headers: {
+                'content-type': 'application/json',
+                [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                [MODEL_RELAY_RAW_BYTES_HEADER]: String(rawReqBytes.byteLength),
+                [MODEL_RELAY_MODEL_HEADER]: 'glm-5.4',
+            },
+        }), 'claude', WORK, MESSAGES)
+        expect(response.status).toBe(200)
+        // Old runner -> no X-Hapi-Relay-Caps header so SessionProxy clears its stale cache.
+        expect(response.headers.get(MODEL_RELAY_CAPS_HEADER)).toBeNull()
+
+        // Old runner receives uncompressed body with no bodyEncoding / acceptDownZstd fields.
+        const openFrame = said(oldWork).find((frame) => frame.t === 'open') as Record<string, unknown>
+        expect(openFrame.bodyBytes).toBe(rawReqBytes.byteLength)
+        expect(openFrame.bodyEncoding).toBeUndefined()
+        expect(openFrame.acceptDownZstd).toBeUndefined()
+        expect(sent(oldWork)).toEqual([binaryFrame(1, rawReqBytes)])
+
+        // Even if a runner sends a bit-31 zstd downstream frame to an old SessionProxy (no acceptDownZstd), Hub decompresses into plain DATA.
+        const rawDown = 'data: ' + 'legacy-proxy-ok '.repeat(150) + '\n\n'
+        const compressedDown = Bun.zstdCompressSync(utf8.encode(rawDown), { level: 1 })
+        h.relay.onMessage(asSocket(oldWork), JSON.stringify({ t: 'head', id: 1, status: 200, headers: { 'content-type': 'text/event-stream' } }))
+        h.relay.onMessage(asSocket(oldWork), binaryFrame((1 | MODEL_RELAY_WS_ZSTD_BIT) >>> 0, compressedDown))
+        h.relay.onMessage(asSocket(oldWork), JSON.stringify({ t: 'end', id: 1 }))
+
+        const ans = await readAnswer(response.body!)
+        expect(ans.ended).toBe(true)
+        expect(ans.frames).toEqual([
+            { type: MODEL_RELAY_FRAME.HEAD, payload: { status: 200, headers: { 'content-type': 'text/event-stream' } } },
+            { type: MODEL_RELAY_FRAME.DATA, payload: rawDown },
+            { type: MODEL_RELAY_FRAME.END, payload: {} },
+        ])
+    })
+
+    it('rejects oversized raw-bytes headers, corrupt zstd frames, mismatched raw-bytes, and Zip-Bomb headers before forwarding to Runner', async () => {
+        const h = make()
+        const work = h.connect('m-work')
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'hello', caps: ['req-zstd', 'down-zstd'] }))
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const validCompressed = Bun.zstdCompressSync(utf8.encode('hello'.repeat(100)), { level: 1 })
+
+        // 1) X-Hapi-Relay-Raw-Bytes > 32 MiB -> 413.
+        const r1 = await call(h, request(token, 'claude', WORK, MESSAGES, {
+            body: validCompressed,
+            headers: {
+                [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                [MODEL_RELAY_RAW_BYTES_HEADER]: String(MODEL_RELAY_MAX_BODY_BYTES + 1),
+            },
+        }), 'claude', WORK, MESSAGES)
+        expect(r1.status).toBe(413)
+        expect(r1.headers.get(MODEL_RELAY_CAPS_HEADER)).toBe('req-zstd,down-zstd')
+
+        // 2) Corrupt non-zstd bytes -> 400.
+        const r2 = await call(h, request(token, 'claude', WORK, MESSAGES, {
+            body: new Uint8Array([1, 2, 3, 4, 5, 6]),
+            headers: {
+                [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                [MODEL_RELAY_RAW_BYTES_HEADER]: '6',
+            },
+        }), 'claude', WORK, MESSAGES)
+        expect(r2.status).toBe(400)
+
+        // 3) Synthetic zstd header declaring 64 MiB Frame_Content_Size (Zip-Bomb) -> 413.
+        const bomb = new Uint8Array(16)
+        bomb.set([0x28, 0xb5, 0x2f, 0xfd, 0xe0], 0)
+        new DataView(bomb.buffer).setUint32(5, 64 * 1024 * 1024, true)
+        const r3 = await call(h, request(token, 'claude', WORK, MESSAGES, {
+            body: bomb,
+            headers: {
+                [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                [MODEL_RELAY_RAW_BYTES_HEADER]: '100',
+            },
+        }), 'claude', WORK, MESSAGES)
+        expect(r3.status).toBe(413)
+
+        // 4) Spoofed raw-bytes mismatch against valid zstd Frame_Content_Size -> 400.
+        const r4 = await call(h, request(token, 'claude', WORK, MESSAGES, {
+            body: validCompressed,
+            headers: {
+                [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                [MODEL_RELAY_RAW_BYTES_HEADER]: '12',
+            },
+        }), 'claude', WORK, MESSAGES)
+        expect(r4.status).toBe(400)
+
+        // None of the invalid/bomb requests were ever forwarded to the Runner.
+        expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
     })
 })
 

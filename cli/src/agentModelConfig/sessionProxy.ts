@@ -1,10 +1,21 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import {
+    MODEL_CALL_PREFIX,
+    MODEL_RELAY_ACCEPT_ENCODING_HEADER,
+    MODEL_RELAY_BODY_ENCODING_HEADER,
+    MODEL_RELAY_CAP_DOWN_ZSTD,
+    MODEL_RELAY_CAP_REQ_ZSTD,
+    MODEL_RELAY_CAPS_HEADER,
+    MODEL_RELAY_MODEL_HEADER,
+    MODEL_RELAY_RAW_BYTES_HEADER,
+    MODEL_RELAY_REQ_ZSTD_MIN_BYTES,
+} from '@hapi/protocol/modelCatalog'
 import { logger } from '@/ui/logger'
 import { resolveDynamicModelRelayUrl } from '@/api/hubEntryManager'
 import type { CatalogDshRoute } from './sessionLaunch'
-import { deframingFetch } from './relayFrames'
+import { MODEL_RELAY_CONTENT_TYPE, deframingFetch, hasZstdSupport, zstdCompressRelay } from './relayFrames'
 
 export type ClaudeProxyUpstream = {
     baseUrl: string
@@ -44,6 +55,44 @@ const DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024 // 64 MiB (covers base64
 
 /** How long an entry of the hub that could not be connected to is left alone (a minute: the runner itself comes back to its primary entry after half an hour at the soonest). */
 export const DEFAULT_ENTRY_HOLD_DOWN_MS = 60_000
+/** TTL for cached per-(hubEntry, gatewayKey) relay capabilities (10 minutes). */
+export const RELAY_CAPS_TTL_MS = 10 * 60_000
+const MAX_RELAY_CAPS_ENTRIES = 512
+
+/** Extract `(hubEntry, agent:sourceId)` cache key from a `/cli/model-call/` URL; `null` for direct gateway URLs. */
+function parseRelayCacheKey(url: string): string | null {
+    const idx = url.indexOf(MODEL_CALL_PREFIX)
+    if (idx === -1) return null
+    const hubEntry = url.slice(0, idx).replace(/\/+$/, '')
+    const after = url.slice(idx + MODEL_CALL_PREFIX.length)
+    const parts = after.split('/')
+    const agent = parts[0]
+    const sourceId = parts[1]?.split('?')[0]
+    if (!hubEntry || (agent !== 'claude' && agent !== 'dsh') || !sourceId) return null
+    return `${hubEntry}|${agent}:${sourceId}`
+}
+
+function sanitizeHeaderModel(value: unknown): string | null {
+    if (typeof value !== 'string') return null
+    const trimmed = value.trim()
+    if (trimmed.length === 0 || trimmed.length > 256 || /[\r\n]/.test(trimmed)) return null
+    return trimmed
+}
+
+function extractModelName(body: Buffer | null): string | null {
+    if (!body || body.length === 0) return null
+    try {
+        const parsed = JSON.parse(body.toString('utf8')) as { model?: unknown }
+        return sanitizeHeaderModel(parsed.model)
+    } catch {
+        return null
+    }
+}
+
+/** Zero-copy TypedArray view over `bytes` suitable for `fetch({ body })`. */
+function asZeroCopyUint8Array(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+    return new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)
+}
 
 /** The hub's entries as the proxy compares them: trimmed, no trailing slash, no repeats. */
 function normalizeHubEntries(entries: readonly string[] | undefined): string[] {
@@ -195,7 +244,7 @@ function copyRequestHeaders(headers: IncomingHeaders): Record<string, string> {
     const out: Record<string, string> = {}
     for (const [rawKey, rawValue] of Object.entries(headers)) {
         const key = rawKey.toLowerCase()
-        if (HOP_BY_HOP_REQUEST_HEADERS.has(key)) continue
+        if (HOP_BY_HOP_REQUEST_HEADERS.has(key) || key.startsWith('x-hapi-relay-')) continue
         if (rawValue === undefined) continue
         out[rawKey] = Array.isArray(rawValue) ? rawValue.join(', ') : rawValue
     }
@@ -269,6 +318,8 @@ export class SessionModelProxy {
     /** The hub's entries that could not be connected to, and until when they are left alone. */
     private readonly entryDownUntil = new Map<string, number>()
     private readonly entryHoldDownMs: number
+    /** Per-(hubEntry, gatewayKey) negotiated relay capabilities cached with a 10-minute TTL. */
+    private readonly relayCaps = new Map<string, { caps: Set<string>; expiresAt: number }>()
     private readonly now: () => number
     private readonly resolveHubEntry?: () => string | null
     private readonly activeAborts = new Set<AbortController>()
@@ -287,8 +338,14 @@ export class SessionModelProxy {
         this.server = server
         this.port = port
         this.token = token
-        // Understands the hub's framed answer too; any other response passes as it is.
-        this.fetchImpl = deframingFetch(options.fetch ?? globalThis.fetch)
+        // Observe raw Hub relay capability headers before deframing replaces the Response with the gateway's HEAD.
+        const baseFetch = options.fetch ?? globalThis.fetch
+        this.fetchImpl = deframingFetch((async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const response = await baseFetch(input, init)
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+            this.observeRelayCaps(url, response)
+            return response
+        }) as typeof globalThis.fetch)
         this.maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
         this.hubEntries = normalizeHubEntries(options.hubEntries)
         this.entryHoldDownMs = options.entryHoldDownMs ?? DEFAULT_ENTRY_HOLD_DOWN_MS
@@ -490,6 +547,42 @@ export class SessionModelProxy {
         )
     }
 
+    private getRelayCaps(url: string): ReadonlySet<string> | null {
+        const key = parseRelayCacheKey(url)
+        if (!key) return null
+        const entry = this.relayCaps.get(key)
+        if (!entry) return null
+        if (entry.expiresAt <= this.now()) {
+            this.relayCaps.delete(key)
+            return null
+        }
+        return entry.caps
+    }
+
+    private observeRelayCaps(url: string, response: Response): void {
+        const key = parseRelayCacheKey(url)
+        if (!key) return
+        const rawHeader = response.headers.get(MODEL_RELAY_CAPS_HEADER)
+        if (rawHeader !== null) {
+            const caps = new Set<string>()
+            for (const token of rawHeader.split(',')) {
+                const cap = token.trim().toLowerCase()
+                if (cap) caps.add(cap)
+            }
+            if (this.relayCaps.size >= MAX_RELAY_CAPS_ENTRIES && !this.relayCaps.has(key)) {
+                this.relayCaps.clear()
+            }
+            this.relayCaps.set(key, { caps, expiresAt: this.now() + RELAY_CAPS_TTL_MS })
+            return
+        }
+        if ((response.headers.get('content-type') ?? '').toLowerCase() === MODEL_RELAY_CONTENT_TYPE) {
+            if (this.relayCaps.size >= MAX_RELAY_CAPS_ENTRIES && !this.relayCaps.has(key)) {
+                this.relayCaps.clear()
+            }
+            this.relayCaps.set(key, { caps: new Set(), expiresAt: this.now() + RELAY_CAPS_TTL_MS })
+        }
+    }
+
     /**
      * Stop every request this proxy is making to a gateway for the agent
      * right now — what a cancelled turn is still waiting on. Says how many
@@ -532,6 +625,7 @@ export class SessionModelProxy {
         upstreamUrl: string
         authHeaderName: 'Authorization' | 'x-api-key' | 'x-goog-api-key'
         authHeaderValue: string
+        parsedModel?: string | null
     } | { errorStatus: number; errorType: string; errorMessage: string } {
         if (pathname === '/claude' || pathname.startsWith('/claude/')) {
             const upstream = this.claudeUpstream
@@ -601,7 +695,7 @@ export class SessionModelProxy {
                 : { errorStatus: 404, errorType: 'not_found_error', errorMessage: 'The fixed route of this session is not in use' }
         }
         const auth = upstreamAuth(style, target.apiKey)
-        return { upstreamUrl: `${target.baseUrl}${rest}`, authHeaderName: auth.authHeaderName, authHeaderValue: auth.authHeaderValue }
+        return { upstreamUrl: `${target.baseUrl}${rest}`, authHeaderName: auth.authHeaderName, authHeaderValue: auth.authHeaderValue, parsedModel: sanitizeHeaderModel(model) }
     }
 
     private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -683,15 +777,51 @@ export class SessionModelProxy {
             const candidates = this.entryCandidatesFor(dynamicUpstreamUrl).filter((url) => !isSelfUpstream(url, this.port))
             const notSetAside = candidates.filter((url) => !this.entryHeldDown(url))
             const attempts = notSetAside.length > 0 ? notSetAside : candidates
+            const rawBodyView = body === null ? undefined : asZeroCopyUint8Array(body)
+            const zstdAvailable = hasZstdSupport()
+            let compressedReady = false
+            let compressedBody: Uint8Array | null = null
+            let modelReady = resolved.parsedModel !== undefined
+            let parsedModel: string | null = resolved.parsedModel ?? null
             let upstreamRes: Awaited<ReturnType<typeof fetch>> | undefined
             let failure: unknown
             for (const [index, attemptUrl] of attempts.entries()) {
                 try {
+                    const caps = zstdAvailable ? this.getRelayCaps(attemptUrl) : null
+                    let attemptHeaders = headers
+                    let attemptBody: Uint8Array<ArrayBuffer> | undefined = rawBodyView
+                    if (caps && (caps.has(MODEL_RELAY_CAP_REQ_ZSTD) || caps.has(MODEL_RELAY_CAP_DOWN_ZSTD))) {
+                        attemptHeaders = { ...headers }
+                        if (caps.has(MODEL_RELAY_CAP_DOWN_ZSTD)) {
+                            attemptHeaders[MODEL_RELAY_ACCEPT_ENCODING_HEADER] = 'zstd'
+                        }
+                        if (caps.has(MODEL_RELAY_CAP_REQ_ZSTD) && body !== null && body.byteLength >= MODEL_RELAY_REQ_ZSTD_MIN_BYTES) {
+                            if (!compressedReady) {
+                                compressedReady = true
+                                const z = zstdCompressRelay(rawBodyView!, 3)
+                                if (z && z.byteLength < body.byteLength) {
+                                    compressedBody = z
+                                }
+                            }
+                            if (compressedBody) {
+                                if (!modelReady) {
+                                    modelReady = true
+                                    parsedModel = extractModelName(body)
+                                }
+                                attemptHeaders[MODEL_RELAY_BODY_ENCODING_HEADER] = 'zstd'
+                                attemptHeaders[MODEL_RELAY_RAW_BYTES_HEADER] = String(body.byteLength)
+                                if (parsedModel) {
+                                    attemptHeaders[MODEL_RELAY_MODEL_HEADER] = parsedModel
+                                }
+                                attemptBody = asZeroCopyUint8Array(compressedBody)
+                            }
+                        }
+                    }
                     upstreamRes = await this.fetchImpl(`${attemptUrl}${search}`, {
                         method: req.method ?? 'POST',
-                        headers,
-                        // The body was read whole (bounded) before this, so that it can be sent again as it was.
-                        body: body === null ? undefined : new Uint8Array(body),
+                        headers: attemptHeaders,
+                        // Zero-copy view over the bounded request buffer (safe across entry retries).
+                        body: attemptBody,
                         signal: abortController.signal,
                         redirect: 'manual',
                     })
@@ -707,7 +837,8 @@ export class SessionModelProxy {
 
             const responseHeaders: Record<string, string | string[]> = {}
             upstreamRes.headers.forEach((value, key) => {
-                if (STRIPPED_RESPONSE_HEADERS.has(key.toLowerCase())) return
+                const lower = key.toLowerCase()
+                if (STRIPPED_RESPONSE_HEADERS.has(lower) || lower.startsWith('x-hapi-relay-')) return
                 const existing = responseHeaders[key]
                 if (existing === undefined) {
                     responseHeaders[key] = value
