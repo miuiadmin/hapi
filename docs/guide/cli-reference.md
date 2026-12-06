@@ -135,6 +135,16 @@ search by title, first message, or directory. In a non-interactive shell,
 it prints the resumable sessions and exits. If the
 session is running remotely, control is handed back to this terminal.
 
+A session that last ran on a model of another machine's gateway (see
+[Configuration → Model catalog](./configuration.md#model-catalog)) cannot be
+resumed in a terminal: a process started there has no launch plan, and the
+model's value would mean nothing to the agent on this machine. `hapi resume`
+then says which model the session is on and asks whether to continue anyway —
+the session runs on whatever this machine's agent makes of it; `--yolo` (or
+`--dangerously-skip-permissions`) counts as a yes. With neither a terminal to
+ask in nor the flag, it does not resume and exits with 1. `hapi claude
+--resume <id>` behaves the same.
+
 ### `hapi set-mode <session> <mode>`
 
 Changes the permission mode of a session, like the web permission picker.

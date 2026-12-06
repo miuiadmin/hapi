@@ -34,6 +34,10 @@ const STALE_PHRASES: readonly string[] = [
     'Models → Advanced',
     'Agent model configuration (advanced)',
     'agent-model-configuration-advanced',
+    // The launch plan reached the wrapper in its environment until 2026-12-06; it reaches it on standard input now.
+    'handed over in its environment',
+    'in its environment and dropped',
+    'dropped from there as soon as it is read',
 ]
 
 function markdownFiles(dir: string): string[] {

@@ -105,6 +105,7 @@ See [Notifications](./notifications.md) for setup.
 | `APNS_KEY_P8_PATH`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID` | `apnsKeyP8Path`, `apnsKeyId`, `apnsTeamId`, `apnsBundleId` | – | Required for `HAPI_IOS_PUSH=apns`; iOS push is disabled if any is missing. |
 | `APNS_ENV` | `apnsEnv` | `production` | `production` or `sandbox` for direct APNs. |
 | `HAPI_NOTIFY_DEBUG` | – | – | `1` logs push delivery decisions. |
+| `HAPI_MODEL_RELAY_ALERTS` | – | on | `0`, `off`, `false` or `no` stops the hub from sending alerts about calls through its model-call entry (many failing at once; a machine online without its connection for relaying). The summary line on its console stays. See [Model catalog](#model-catalog). |
 
 ### Voice and dictation
 
@@ -237,7 +238,8 @@ Settings page; the hub writes them to `settings.json`.
 | `vapidKeys` | Generated | Web Push keys. Do not edit. |
 | `modelCatalog` | – | The hub's model catalog — the gateways, the models each offers and which of them are ticked — written as machines are read on **Settings → Models**; absent until the first runner that can be read has been read. Holds no key. See below. |
 | `modelCatalogDisabled` | – | Set when the owner switches the model catalog off. It then stays off until a machine is read again from the page. See below. |
-| `modelCatalogUsed` | – | Set when the catalog is first built, and never cleared by the hub. Once it is set, the older hub-wide configuration (`agentModelConfig`) is not pushed again. See below. |
+| `modelCatalogUsed` | – | Set when the catalog is first built or switched off, and never cleared by the hub. Once it is set, the older hub-wide configuration (`agentModelConfig`) is not pushed again — not while the catalog is off either. See below. |
+| `modelCatalogUnreadable`, `modelCatalogUnreadableSeen` | – | A catalog that could not be read, set aside as it was (one entry per occurrence), and whether the owner acknowledged it on the page. Until they do, the hub writes no new catalog. See below. |
 | `agentModelConfig` | – | Left over from an earlier version that pushed one agent configuration to every machine; its page is gone. Not pushed once the catalog has been used. See below. |
 
 ### Model catalog
@@ -246,10 +248,12 @@ Settings page; the hub writes them to `settings.json`.
 only). After the upgrade nothing has to be set up: when a runner connects,
 the hub reads which gateways and models that machine uses for Claude Code and
 DSH, tries from that machine the gateways it holds a key for, and reads the
-models each gateway offers. What the machines report is folded into one catalog, kept under
-`modelCatalog` in the hub's `settings.json`: the gateways (an address each),
-the models each offers, which of them are ticked for the pickers, and — from
-the machine records — which machines hold a key for which gateway.
+models each gateway offers. What the machines report is folded into one
+catalog, kept under `modelCatalog` in the hub's `settings.json`: the gateways
+(an address each), the models each offers, which of them are ticked for the
+pickers, and — from the machine records — which machines hold a key for which
+gateway. The hub has the catalog in memory before it takes its first
+connection, so nothing depends on which runner speaks first.
 
 **Keys stay on their machines.** No key is in the catalog and none passes
 through the hub: a key stays on the machine that owns it, in that machine's
@@ -257,6 +261,7 @@ own configuration and in its runner's memory. The configuration files you
 already have (`~/.claude/settings.json`, `~/.dsh/`) are read to learn what
 the machine uses, never changed, and nothing there has to be undone
 afterwards.
+
 
 **How a session reaches a gateway.** Every session hapi starts is given a
 launch plan when its wrapper process starts — over the wrapper's standard
@@ -274,13 +279,14 @@ address or key.
   makes the call with its own key, and the answer streams back the same way.
   The session holds the entry's address and the session token, nothing else.
 
+
 **What the hub keeps.** Two files in its data directory; neither holds a key,
 a token, or anything that was said.
 
 | File | Holds | Kept |
 |------|-------|------|
 | `model-relay-tokens.json` | The hash of each session token, the gateways it is good for, when it was issued and last used — so a restart of the hub does not cut live sessions. | Rewritten on every change. |
-| `model-call-audit.jsonl` | One row per call through the entry, and per refusal of one that carried a valid token: which session, which machine asked, which machine answered, which gateway and model, how it ended, the gateway's status, a reason code, bytes and time. Requests without a valid token are only counted. Shown as **Recent calls** on the settings page. | 7 days; trimmed when the hub starts and every 6 hours. |
+| `model-call-audit.jsonl` | One row per call through the entry, and per refusal of one that carried a valid token: which session, which machine asked, which machine answered, which gateway and model, how it ended, the gateway's HTTP status, a reason code, bytes and time. Shown as **Recent calls** on the settings page. | 7 days; trimmed when the hub starts and every 6 hours. |
 
 A session token is issued with the session's plan, is good only for the
 gateways named in that plan, and is refused by the entry when it is missing,
@@ -288,8 +294,9 @@ wrong, expired or withdrawn. It is withdrawn when the session's process ends,
 and when the session is archived, deleted, or the catalog is switched off. A
 session nobody uses for 12 hours loses its token; when a message arrives for
 it later, the hub issues a new one, with a new plan, before the message is
-sent, so a long-lived session does not have to be reopened. The entry tells
-its refusals apart by a reason code and rate-limits inside the hub — per token
+sent, so a long-lived session does not have to be reopened (for Claude Code
+this restarts the agent once, as a model change does). The entry tells its
+refusals apart by a reason code and rate-limits inside the hub — per token
 and per source address — answering 429 over the limit; a reverse proxy in
 front of the hub may add a limit of its own.
 
@@ -300,8 +307,8 @@ front of the hub may add a limit of its own.
   cannot reach stays in the list, greyed out, with the reason. Picking a model
   switches to it; DSH switches without a restart, Claude Code restarts with
   the conversation resumed, as it does for every model change. Should the hub
-  entry a session was given become unreachable, the session's proxy moves on
-  to the hub's fallback URLs (`HAPI_API_FALLBACK_URLS`) for its next calls.
+  entry a session was given become unreachable, the session's proxy goes on to
+  the hub's fallback URLs (`HAPI_API_FALLBACK_URLS`) for its next calls.
 - **Shown models**: only the models the machines run on today are shown at
   first. Everything else a gateway lists is kept in **Settings → Models**,
   where ticking a model adds it to the pickers; "Show more models…" at the
@@ -309,14 +316,22 @@ front of the hub may add a limit of its own.
 - **Greyed out** means one of: the machine holding the gateway's key is not
   online; it is online but its hapi is too old to make the call for others;
   no machine holds a key for the gateway; the gateway refused the key, or
-  could not be reached, when last tried from a machine that holds one.
-  Picking one is refused — for a session being started as for a live one —
-  and the page says why.
-- **Reopening a session**, or a scheduled job waking one, that last ran on a
-  gateway that is out of reach right now does not fail: the session runs on
-  the model with the same name on its own machine's gateway, or else on the
-  machine's default model, and says so — the conversation shows a notice and
-  the hub logs a line — until its model is switched again.
+  could not be reached, when last tried from a machine that holds one; or the
+  gateway no longer lists a model you ticked yourself. Picking one is refused
+  — for a session being started as for a live one — and the page says why:
+  the hub answers `409` with `code: "model_unavailable"` and a `reasonCode`.
+- **Starting a session** on a model of a gateway that is out of reach right
+  now is refused, so it is not started at all. **Reopening** a session, or a
+  scheduled job waking one, that last ran on such a gateway does not fail: it
+  runs on the model with the same name on its own machine's gateway, or else
+  on the machine's default model, and says so — the conversation shows a
+  notice, the hub logs a line, and the session's metadata holds
+  `modelFallback` (from which model and gateway, to which, when, why) — until
+  its model is switched.
+- **A gateway that moves or goes away while sessions run**: the hub hands the
+  running sessions on it a new plan. A session whose process cannot take one
+  keeps its old plan and is marked (`modelPlanStale`); the page says the
+  change takes effect after the session is reopened.
 - **Runners too old** to make calls for other machines are not read: their
   machines are left exactly as they were, and their gateways stay greyed out
   on the other machines until the runner is updated.
@@ -324,11 +339,14 @@ front of the hub may add a limit of its own.
   from a terminal** (`hapi resume`, which starts without the hub's plan), can
   use only their own machine's gateway: picking another machine's gateway is
   refused and the page says to reopen the session. `hapi resume` warns before
-  it starts such a session.
+  it starts such a session and asks to continue; `--yolo` answers yes.
 - Machines whose agent the hub cannot read (for example a Claude Code login
   that is not a key) are left exactly as they were.
 - The catalog covers the hub's own namespace and the agents Claude Code and
-  DSH.
+  DSH. One address is one gateway, however it is spelled (upper or lower
+  case, a default port, `localhost` against `127.0.0.1`); a gateway on a
+  loopback address belongs to the machine that reported it and is offered to
+  no other.
 - To switch it off, use **Disable** on the page. New sessions then run on
   what each machine has itself. **Sessions that are using another machine's
   gateway are cut off**: every session token is withdrawn at once, a turn
@@ -339,6 +357,49 @@ front of the hub may add a limit of its own.
   (**Read again** on the page), which rebuilds the list; the ticks you set by
   hand are not kept.
 
+**Keeping the list current** (all on **Settings → Models**; a refusal is
+`409` with a `code` and says why):
+
+- **Change a gateway's address** when it moves; its id, models and ticks
+  stay. Another gateway at that address already: `gateway-exists`. A name
+  another gateway has: `name-taken`.
+- **Delete a gateway** once no machine holds its key; while one does it is
+  refused (`gateway-in-use`) and the hub says which machines.
+- **Delete a model**; while machines still run it, it is refused
+  (`model-in-use`), as it would come back at the next read.
+- **Read a gateway's model list again**: models it no longer lists are taken
+  out of the catalog, except those you ticked yourself, which stay and are
+  marked as not listed.
+- **Machines**: each row says when it was last read and whether that failed
+  (with a code), and whether its connection for calls from other machines is
+  up — a machine can be online by its heartbeat and still not relay. A
+  machine the hub no longer lists can be forgotten.
+- **A catalog that cannot be read** is set aside under `modelCatalogUnreadable`
+  and nothing is written in its place until you acknowledge it on the page.
+  A hub that could not take the keys of an earlier version out of its catalog
+  offers none until that is seen to; the page says so.
+
+**When calls fail.** Each row of the record of calls has a `reasonCode` and
+the gateway's HTTP `status`; a gateway's 4xx or 5xx is an error, not a
+success. Refused before anything was sent: `token-expired`,
+`gateway-not-given`, `gateway-unknown`, `body-too-large`, `holder-offline`,
+`holder-relay-disconnected`, `holder-not-connected`. Begun and failed:
+`gateway-<status>`, `runner-not-admitted`, `runner-no-key`,
+`gateway-unreachable`, `gateway-unreachable-timeout`,
+`gateway-unreachable-tls`, `holder-went-away`, `holder-frame-dropped`,
+`hub-time-limit`, `catalog-switched-off`, `runner-error`. Cancelled:
+`cancelled`. Calls without a valid token (`no-token`, `token-unknown`) and
+calls turned away by the rate limit (`rate-limited-session`,
+`rate-limited-address`) have no row; the page shows their counts.
+
+The hub puts one line about the entry on its console every 15 minutes, and —
+through the channels under [Notifications](./notifications.md) (Telegram,
+ServerChan) — tells you when 20 or more calls through the entry fail or are
+refused within 10 minutes, or when a machine that holds keys has been online
+for 5 minutes without its connection for relaying. The same alert goes out
+at most every 30 minutes; `HAPI_MODEL_RELAY_ALERTS` turns the sending off
+(the line on the console stays).
+
 **Changing a key.** Change it where its machine keeps it: Claude Code's
 settings, or DSH's configuration or credentials file. The runner notices that
 the file changed and reads it again, and the next call it makes for a session
@@ -346,6 +407,7 @@ elsewhere uses the new key. A key that comes from the runner's environment
 needs the runner to be restarted (`hapi runner start` replaces a running
 runner). Sessions on that machine itself read their configuration when they
 start, as they always did.
+
 
 **The older hub-wide configuration.** An earlier version had a page that
 pushed one agent configuration from the hub to every runner and wrote it into
@@ -357,6 +419,7 @@ stays there. To get rid of it, remove `agentModelConfig` from the hub's
 under `~/.hapi/agent-model-config/`: what it applied (`state.json`), the DSH
 patch it wrote (`dsh-overlay.yml`), and the copies it kept of Claude Code's
 settings file before it first wrote it (`backups/claude/`).
+
 
 ## CLI
 
