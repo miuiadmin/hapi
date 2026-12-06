@@ -78,6 +78,35 @@ function withinPlanLimit<T>(candidates: readonly T[], isCurrent: (candidate: T) 
     return candidates.length <= limit ? [...candidates] : pickPlanModels(candidates, isCurrent, isTicked, limit)
 }
 
+/** The model a stored value names, without its gateway or route and without Claude's `[1m]`: what two values name the same model by. */
+function modelNamedBy(value: string): string | undefined {
+    return parseClaudeCatalogValue(value)?.model ?? parseDshModelValue(value)?.modelId ?? (CLAUDE_ALIASES.has(value) ? undefined : value)
+}
+
+/** Whether two stored model values (a catalog value, a dsh route value, or a bare name) name the same model. */
+export function namesTheSameModel(one: string, other: string): boolean {
+    const a = modelNamedBy(one)
+    const b = modelNamedBy(other)
+    return a !== undefined && b !== undefined && stripClaude1mSuffix(a) === stripClaude1mSuffix(b)
+}
+
+/**
+ * Whether a spawn or a pick named a model of the catalog: Claude's
+ * `src_…:model`, a route of the catalog, or — on a machine whose fixed
+ * route the catalog points at the session's proxy — a model under that
+ * route. Such a model was picked for where it is; a name Claude Code or
+ * dsh knows on the machine was not. The catalog's value is never handed
+ * to an agent as a model name without the plan that puts it on its
+ * gateway.
+ */
+export function namesACatalogModel(model: string | undefined, plan: Pick<CatalogPlan, 'launch'> | null): boolean {
+    if (model === undefined) return false
+    if (parseClaudeCatalogValue(model)) return true
+    const route = parseDshModelValue(model)?.route
+    if (route === undefined) return false
+    return Boolean(sourceIdOfCatalogRoute(route)) || (route === DSH_OWN_ROUTE && Boolean(plan?.launch?.dsh?.fixed))
+}
+
 /** Whether a model row is one the owner ticked and the gateway then stopped listing (`missing`, when the catalog says so). */
 function isMissing(row: ModelCatalogModel): boolean {
     return (row as { missing?: unknown }).missing === true

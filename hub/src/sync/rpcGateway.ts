@@ -84,7 +84,6 @@ import type {
 import {
     CollectModelSetupResponseSchema,
     CollectModelSetupV2ResponseSchema,
-    DSH_OWN_ROUTE,
     ProbeModelSourcesResponseSchema,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
@@ -92,13 +91,12 @@ import {
     type ModelLaunchPlan,
     parseClaudeCatalogValue,
     parseDshModelValue,
-    sourceIdOfCatalogRoute,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
-import type { CatalogPlan } from './modelCatalogPlans'
+import { namesACatalogModel, type CatalogPlan } from './modelCatalogPlans'
 import { ModelUnavailableError } from './modelCatalogService'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
@@ -153,20 +151,6 @@ export interface SpawnPlanOutcome {
 function bareNameOf(model: string | undefined): string | null {
     if (model === undefined) return null
     return parseClaudeCatalogValue(model)?.model ?? parseDshModelValue(model)?.modelId ?? null
-}
-
-/**
- * Whether a spawn named a model of the catalog: Claude's `src_…:model`, a
- * route of the catalog, or — on a machine whose fixed route the catalog
- * points at the session's proxy — a model under that route. Such a model was
- * picked for where it is; a name Claude Code or dsh knows on the machine was not.
- */
-function namesACatalogModel(model: string | undefined, plan: CatalogPlan | null): boolean {
-    if (model === undefined) return false
-    if (parseClaudeCatalogValue(model)) return true
-    const route = parseDshModelValue(model)?.route
-    if (route === undefined) return false
-    return Boolean(sourceIdOfCatalogRoute(route)) || (route === DSH_OWN_ROUTE && Boolean(plan?.launch?.dsh?.fixed))
 }
 
 const outcomeOf = (plan: CatalogPlan): SpawnPlanOutcome => ({

@@ -28,6 +28,7 @@ import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
 import { ModelCatalogService, ModelUnavailableError } from './modelCatalogService'
 import type { ModelCatalog, ModelCatalogSource, ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { keyHoldersOf } from '../config/modelCatalog'
+import { namesACatalogModel } from './modelCatalogPlans'
 import type { ModelRelayService } from '../relay/modelRelay'
 import type {
     AgentModelConfigMachineStatus,
@@ -6553,8 +6554,13 @@ export class SyncEngine {
         const agent = session.metadata?.flavor ?? 'claude'
         if (agent !== 'claude' && agent !== 'dsh') return null
         const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId, purpose: 'switch' })
+        if (plan?.unavailable) throw new ModelUnavailableError(plan.unavailable)
+        // The catalog cannot answer (it is switched off, its service threw, or the plan did not fit the contract) and the pick names a
+        // model of the catalog: refused, as a start is — the catalog's value is not handed to the process as a model name it does not know.
+        if (namesACatalogModel(config.model as string, plan ?? null) && (!plan || (!plan.launch && plan.model === undefined))) {
+            throw new ModelUnavailableError({ model: String(config.model ?? ''), reasonCode: 'catalog-unavailable' }, 'in this session')
+        }
         if (!plan) return null
-        if (plan.unavailable) throw new ModelUnavailableError(plan.unavailable)
         // A session that is not running has no process whose build could matter — nothing is sent to one, and the
         // next process is started from the plan. Only a running one is asked what it can do.
         const running = session?.active === true

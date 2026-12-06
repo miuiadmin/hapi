@@ -864,6 +864,24 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         })
     })
 
+    it('a model pick that names the catalog while the catalog cannot answer: the catalog\'s value is not handed to the session\'s process as a model name', async () => {
+        const { engine, sourceAt, session, configured } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const row = session('picked-while-catalog-silent', 'claude')
+        ;(engine.getSession(row.id) as { active: boolean }).active = true
+        // A page that listed the models before the catalog was switched off sends the pick after it.
+        await engine.getModelCatalog().disable()
+        await engine.whenCatalogChangesSettled()
+        const pushes = configured.length
+        await expect(engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })).rejects.toMatchObject({ reasonCode: 'catalog-unavailable' })
+        expect(configured.slice(pushes)).toHaveLength(0)
+        // A name the agent knows on the machine is not the catalog's: switched as before the catalog.
+        await engine.applySessionConfig(row.id, { model: 'made-up-model' })
+        expect(configured.slice(pushes)).toEqual([{ sessionId: row.id, config: { model: 'made-up-model' }, extra: undefined }])
+    })
+
     it('a session opened from a local terminal, whose process cannot be given another gateway, is refused for that reason', async () => {
         const { engine, sourceAt, session } = make()
         await engine.getModelCatalog().collectMachine('m-home')
