@@ -1452,6 +1452,7 @@ export default {
   'modelCatalog.fallback.title': 'Running on another model than planned',
   'modelCatalog.fallback.body': 'This is running on {to}; planned was {from} ({reason}).',
   'modelCatalog.fallback.modelOnGateway': '{model} on {gateway}',
+  'modelCatalog.fallback.machineDefault': "the machine's own default model",
   'modelCatalog.planStale.title': 'The model list changed; reopen to pick it up',
   'modelCatalog.planStale.body': 'This session still runs on what the list said before the change, because the change could not be handed to its process ({reason}). Reopen it once and it runs on the list as it is now.',
   'modelCatalog.planStale.reason.gateway-changed': 'its gateway moved or was removed, or the list was switched off',

@@ -1276,6 +1276,7 @@ export default {
   'modelCatalog.fallback.title': 'Работает на другой модели, не на запланированной',
   'modelCatalog.fallback.body': 'Сейчас работает на {to}; планировалась {from} ({reason}).',
   'modelCatalog.fallback.modelOnGateway': '{model} на {gateway}',
+  'modelCatalog.fallback.machineDefault': 'стандартная модель этой машины',
   'modelCatalog.planStale.title': 'Список моделей изменился; переоткройте, чтобы применить',
   'modelCatalog.planStale.body': 'Этот сеанс всё ещё работает по списку до изменения, потому что изменение не удалось передать его процессу ({reason}). Переоткройте его один раз, и он будет работать по текущему списку.',
   'modelCatalog.planStale.reason.gateway-changed': 'его шлюз сменил адрес или был удалён, либо список выключили',

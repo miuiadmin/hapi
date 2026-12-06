@@ -1450,6 +1450,7 @@ export default {
   'modelCatalog.fallback.title': '跑在别的模型上，不是原定的那个',
   'modelCatalog.fallback.body': '这次是在 {to} 上跑的，原定是 {from}（{reason}）。',
   'modelCatalog.fallback.modelOnGateway': '{gateway} 的 {model}',
+  'modelCatalog.fallback.machineDefault': '这台机器自己的默认模型',
   'modelCatalog.planStale.title': '模型清单变了，重开后生效',
   'modelCatalog.planStale.body': '这个会话还按清单变之前的样子在跑，因为改动没能交给它的进程（{reason}）。重开一次，就按现在的清单跑。',
   'modelCatalog.planStale.reason.gateway-changed': '它的网关换了地址或没了，或者清单被停用了',
