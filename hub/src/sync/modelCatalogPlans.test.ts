@@ -525,6 +525,19 @@ describe('model catalog plans', () => {
         expect(noCurrent).toHaveLength(500)
     })
 
+    it('on a machine whose dsh routes another tool wrote: a model of the fixed route whose gateway is out of reach is said to be, so that a new session is not started on it', () => {
+        const c = withCompany(catalog())
+        const on = dshModelValue('deepseek-official', 'glm-5.4')
+        // The home machine is away: nobody holds the key of the gateway behind that model.
+        const away = companyPlan(c, on, 'spawn', online('m-company'))
+        // A session that already has the model keeps it (the route lists it still, and the machine may come back)...
+        expect(away).toMatchObject({ sourceId: HOME, targetUnavailable: { model: 'glm-5.4', reasonCode: 'machine-offline' } })
+        expect(away.fallback).toBeUndefined()
+        expect(away.launch?.dsh?.fixed?.models.some((entry) => entry.model.id === 'glm-5.4')).toBe(true)
+        // ...and with the machine back nothing is said.
+        expect(companyPlan(c, on)).not.toHaveProperty('targetUnavailable')
+    })
+
     it('on a machine whose dsh routes another tool wrote: runs a model of its own routes as it is, and answers for a model of the pointed fixed route by the gateway behind it', () => {
         const c = withCompany(catalog())
         // A model of one of the machine's own routes, picked for a session there.
@@ -542,8 +555,8 @@ describe('model catalog plans', () => {
             ownGateway: false,
             unavailable: { model: 'glm-5.3', reasonCode: 'machine-offline' },
         })
-        // A session that already has that model keeps it when it is started: the route lists it still.
-        expect(companyPlan(c, dshModelValue('deepseek-official', 'glm-5.3'), 'spawn', online('m-company'))).toEqual({ sourceId: HOME, ownGateway: false, launch, relay })
+        // A session that already has that model keeps it when it is started: the route lists it still — and the plan says the gateway is away, so that a new session is not started on it.
+        expect(companyPlan(c, dshModelValue('deepseek-official', 'glm-5.3'), 'spawn', online('m-company'))).toEqual({ sourceId: HOME, ownGateway: false, launch, relay, targetUnavailable: { model: 'glm-5.3', reasonCode: 'machine-offline' } })
 
         // A model of the route as the machine itself has it: in a session of the hub's that route leads elsewhere, so a pick of it now is refused…
         expect(companyPlan(c, OWN_FIXED, 'switch')).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'deepseek-v4-flash', reasonCode: 'not-mounted' } })

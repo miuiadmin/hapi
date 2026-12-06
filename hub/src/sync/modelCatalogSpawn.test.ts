@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { Hono } from 'hono'
+import { dshModelValue } from '@hapi/protocol/modelCatalog'
+import type { WebAppEnv } from '../web/middleware/auth'
+import { createMachinesRoutes } from '../web/routes/machines'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -78,7 +82,7 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         // No process answers in these tests: a session is taken to be up as soon as the runner said it started one.
         ;(engine as unknown as { waitForSessionActive: (sessionId: string) => Promise<boolean> }).waitForSessionActive = async () => true
         for (const id of ['m-home', 'm-work']) {
-            store.machines.getOrCreateMachine(id, { host: `${id}.local`, platform: 'darwin', happyCliVersion: '0.36.7', displayName: id, workspaceRoots: ['/tmp'], capabilities: RELAY_RUNNER }, null, 'default')
+            store.machines.getOrCreateMachine(id, { host: `${id}.local`, platform: 'darwin', happyCliVersion: '0.36.7', displayName: id, workspaceRoots: ['/tmp'], capabilities: [...RELAY_RUNNER, MACHINE_CAPABILITIES.AgentAvailability] }, null, 'default')
             engine.handleMachineAlive({ machineId: id, time: Date.now() })
         }
         const sourceAt = async (baseUrl: string): Promise<string> => (await readModelCatalog(dir))!.sources.find((source) => source.baseUrl === baseUrl)!.id
@@ -401,6 +405,61 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             warn.mockRestore()
             expect(said).toContain(`session ${row.id}`)
             expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'still here?' })])
+        })
+    })
+
+    describe('the create route of the web', () => {
+        /** The hub's route as the page calls it: `POST /api/machines/:id/spawn`. */
+        const create = async (h: ReturnType<typeof make>, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> => {
+            const app = new Hono<WebAppEnv>()
+            app.use('*', async (c, next) => { c.set('namespace', 'default'); await next() })
+            app.route('/api', createMachinesRoutes(() => h.engine))
+            const response = await app.request('/api/machines/m-home/spawn', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ directory: '/tmp/project', ...body }) })
+            return { status: response.status, body: await response.json() as Record<string, unknown> }
+        }
+
+        it('answers 409, with the reason, when a new Claude session names a gateway that is out of reach just now', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            h.workOffline()
+
+            const refused = await create(h, { agent: 'claude', model: `${workId}:shared-model` })
+            expect(refused.status).toBe(409)
+            expect(refused.body).toEqual({ error: expect.stringContaining('machine-offline'), code: 'model_unavailable', reasonCode: 'machine-offline' })
+            expect(h.spawns()).toHaveLength(0)
+        })
+
+        it('answers 409 the same way for a new dsh session that names a route whose key holder is away, instead of starting it on a default', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            h.workOffline()
+
+            const refused = await create(h, { agent: 'dsh', model: dshModelValue(`hapi-${workId.slice(4)}`, 'd-shared') })
+            expect(refused.status).toBe(409)
+            expect(refused.body).toMatchObject({ code: 'model_unavailable', reasonCode: 'machine-offline' })
+            expect(h.spawns()).toHaveLength(0)
+        })
+
+        it('starts a new session that names no model on the machine\'s default, for either agent', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const homeId = await h.sourceAt(HOME)
+
+            const claude = await create(h, { agent: 'claude' })
+            expect(claude.status).toBe(200)
+            expect(claude.body.type).toBe('success')
+            expect(lastSpawn(h.spawns()).launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'home-only' } })
+
+            const dsh = await create(h, { agent: 'dsh' })
+            expect(dsh.status).toBe(200)
+            expect(dsh.body.type).toBe('success')
+            // dsh with no model of its own named: the machine's own fixed route, as it is.
+            expect(lastSpawn(h.spawns()).model).toBeUndefined()
         })
     })
 })

@@ -215,6 +215,13 @@ export interface CatalogPlan {
     fallback?: { from: string; to: string; reasonCode?: string }
     /** The model is on the gateway the machine itself uses for this agent, so an agent process started before the catalog can run it as it is. */
     ownGateway: boolean
+    /**
+     * The session's model is kept, but it is on a gateway out of reach from
+     * this machine just now (a model of the fixed route, which still lists
+     * it): a session that already has the model keeps it and may find the
+     * machine back; a new one is not started on it.
+     */
+    targetUnavailable?: { model: string; reasonCode: string }
 }
 
 interface ClaudeTarget {
@@ -636,8 +643,11 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             // Picked just now while no machine that holds the gateway's key is connected: refused, as any other gateway would be.
             // (A session that already has the model keeps it: the route lists it still, and the machine may come back.)
             const access = accessTo(catalog, machineId, hit.sourceId, 'dsh', online)
-            if (input.purpose === 'switch' && !access.available) {
-                return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' } }
+            if (!access.available) {
+                if (input.purpose === 'switch') {
+                    return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' } }
+                }
+                plan.targetUnavailable = { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' }
             }
             plan.sourceId = hit.sourceId
             return plan

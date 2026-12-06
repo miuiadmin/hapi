@@ -84,6 +84,7 @@ import type {
 import {
     CollectModelSetupResponseSchema,
     CollectModelSetupV2ResponseSchema,
+    DSH_OWN_ROUTE,
     ProbeModelSourcesResponseSchema,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
@@ -91,6 +92,7 @@ import {
     type ModelLaunchPlan,
     parseClaudeCatalogValue,
     parseDshModelValue,
+    sourceIdOfCatalogRoute,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
@@ -151,6 +153,20 @@ export interface SpawnPlanOutcome {
 function bareNameOf(model: string | undefined): string | null {
     if (model === undefined) return null
     return parseClaudeCatalogValue(model)?.model ?? parseDshModelValue(model)?.modelId ?? null
+}
+
+/**
+ * Whether a spawn named a model of the catalog: Claude's `src_…:model`, a
+ * route of the catalog, or — on a machine whose fixed route the catalog
+ * points at the session's proxy — a model under that route. Such a model was
+ * picked for where it is; a name Claude Code or dsh knows on the machine was not.
+ */
+function namesACatalogModel(model: string | undefined, plan: CatalogPlan | null): boolean {
+    if (model === undefined) return false
+    if (parseClaudeCatalogValue(model)) return true
+    const route = parseDshModelValue(model)?.route
+    if (route === undefined) return false
+    return Boolean(sourceIdOfCatalogRoute(route)) || (route === DSH_OWN_ROUTE && Boolean(plan?.launch?.dsh?.fixed))
 }
 
 const outcomeOf = (plan: CatalogPlan): SpawnPlanOutcome => ({
@@ -527,6 +543,18 @@ export class RpcGateway {
                         planned = again
                             ? { ...again, fallback: { from: asked ?? '', to: again.model ?? again.launch?.claude?.env.ANTHROPIC_MODEL ?? '', reasonCode: planned.unavailable.reasonCode } }
                             : null
+                    }
+                    // The same for a model of the catalog the plan did not start on: one it replaced (a dsh
+                    // route not mounted just now), or one it kept on a gateway out of reach (a model of the
+                    // fixed route). The reason is the catalog's; a bare name the agent knows is not a pick.
+                    if (planned && !existingSessionId && namesACatalogModel(model, planned)) {
+                        const replaced = planned.fallback?.from === model ? planned.fallback : undefined
+                        const notStartedOn = replaced
+                            ? { model: bareNameOf(model) ?? '', reasonCode: replaced.reasonCode ?? 'unavailable' }
+                            : planned.targetUnavailable
+                        if (notStartedOn) {
+                            return { type: 'error', code: 'model_unavailable', reasonCode: notStartedOn.reasonCode, message: new ModelUnavailableError(notStartedOn).message, childStarted: false }
+                        }
                     }
                     if (planned) {
                         launch = planned.launch
