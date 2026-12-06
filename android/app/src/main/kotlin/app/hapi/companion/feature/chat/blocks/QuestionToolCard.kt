@@ -211,13 +211,16 @@ private fun QuestionSummary(tool: ChatToolCall, details: QuestionToolDetails, st
         // leaves the box out altogether rather than reserving room under it.
         val hasAnswers = details.questions.any { question ->
             (count > 1 && !(question.header ?: question.question).isNullOrEmpty()) ||
-                questionAnswerSummary(question, otherLabel, emptyLabel) != null
+                questionAnswerSummary(question, otherLabel, emptyLabel) != null ||
+                question.skipped
         }
         if (hasAnswers) {
             Column(
                 Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                // Web `AskUserQuestionView`: a skipped DSH native question says so.
+                val skipLabel = stringResource(R.string.tool_skip)
                 details.questions.forEach { q ->
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         if (count > 1) {
@@ -225,7 +228,7 @@ private fun QuestionSummary(tool: ChatToolCall, details: QuestionToolDetails, st
                                 Text(it, style = HapiTypography.caption, color = MaterialTheme.hapi.hint, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        questionAnswerSummary(q, otherLabel, emptyLabel)?.let { answer ->
+                        (questionAnswerSummary(q, otherLabel, emptyLabel) ?: if (q.skipped) skipLabel else null)?.let { answer ->
                             Text(
                                 answer, style = MaterialTheme.typography.bodyMedium,
                                 maxLines = if (count == 1) 2 else 1, overflow = TextOverflow.Ellipsis,
@@ -524,12 +527,27 @@ internal fun QuestionAnswerFormView(
                 )
             }
             Spacer(Modifier.weight(1f))
-            // Web: an AskUserQuestion may always be skipped; the skip is the answer "no".
+            // Web: an AskUserQuestion may always be skipped — the skip is the
+            // answer "no"; a DSH native question skips just this step and
+            // keeps the rest of the batch answerable (web `skip`).
             if (!requestInput) {
                 QuestionPillButton(
                     text = stringResource(R.string.tool_skip),
                     enabled = interactive,
-                    onClick = { onSubmit(PermissionAction.Deny) },
+                    onClick = {
+                        error = null
+                        if (form.dshNative) {
+                            // Skipped advances to the next step; on the last it
+                            // submits the batch with this step's entry empty
+                            // (web `submit(skipCurrent)`).
+                            val skipped = draft.skipCurrent(form)
+                            val stillHere = skipped.currentPage(form) == index
+                            draft = skipped
+                            if (stillHere) submit()
+                        } else {
+                            onSubmit(PermissionAction.Deny)
+                        }
+                    },
                     modifier = Modifier.testTag("question-skip"),
                 )
             }

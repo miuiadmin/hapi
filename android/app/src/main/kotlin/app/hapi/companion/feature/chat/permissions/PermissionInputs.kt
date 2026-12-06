@@ -44,11 +44,23 @@ data class AskQuestion(
 fun isCursorAskQuestionToolName(toolName: String): Boolean = toolName == "CursorAskQuestion"
 
 /**
+ * Web `DSH_QUESTION_ANSWERS_KEY`: the reserved answers key that carries the
+ * versioned native answer batch — a single-element JSON string array whose
+ * JSON is keyed by question index. The legacy flat map stays beside it, so an
+ * older Hub (which only forwards string-array records) keeps working.
+ */
+const val DSH_QUESTION_ANSWERS_KEY = "__hapi_dsh_ask_user_v1"
+
+/**
  * `parseAskUserQuestionInput` / `parseCursorAskQuestionInput` merged: the
  * Cursor dialect adds `prompt`/`title`/`allowMultiple` synonyms and stable
- * ids; both collapse to the same [AskQuestion] list.
+ * ids; the DSH native dialect (the pending request's `arguments`, which the
+ * CLI stamps with `hapiDshQuestionVersion: 1`) may say `multi_select`
+ * snake-case and keeps option labels exactly as sent (web
+ * `parseAskUserQuestionInput` — `dshNative ? rawLabel : rawLabel.trim()`);
+ * all three collapse to the same [AskQuestion] list.
  */
-fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean): List<AskQuestion> {
+fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean, dshNative: Boolean = false): List<AskQuestion> {
     val root = input.objOrNull ?: return emptyList()
     val rawQuestions = root["questions"].arrayOrNull ?: return emptyList()
     val requestTitle = if (cursorDialect) root["title"].stringOrNull?.trim().orEmpty() else ""
@@ -70,7 +82,9 @@ fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean): List<Ask
         val multiSelect = if (cursorDialect) {
             obj["allowMultiple"].boolOrNull == true || obj["multiSelect"].boolOrNull == true
         } else {
-            obj["multiSelect"].boolOrNull == true
+            // Web: an explicit `multiSelect` wins; otherwise the DSH native
+            // dialect's snake_case `multi_select` is the flag.
+            obj["multiSelect"].boolOrNull ?: (dshNative && obj["multi_select"].boolOrNull == true)
         }
         val questionId = if (cursorDialect) {
             obj["id"].stringOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: questions.size.toString()
@@ -81,12 +95,13 @@ fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean): List<Ask
         val options = mutableListOf<AskOption>()
         for (rawOption in obj["options"].arrayOrNull ?: emptyList()) {
             val optionObj = rawOption.objOrNull ?: continue
-            val label = if (cursorDialect) {
+            val rawLabel = if (cursorDialect) {
                 optionObj["label"].stringOrNull?.trim() ?: optionObj["id"].stringOrNull?.trim().orEmpty()
             } else {
-                optionObj["label"].stringOrNull?.trim().orEmpty()
+                optionObj["label"].stringOrNull.orEmpty()
             }
-            if (label.isEmpty()) continue
+            if (rawLabel.trim().isEmpty()) continue
+            val label = if (cursorDialect || dshNative) rawLabel else rawLabel.trim()
             val optionId = if (cursorDialect) {
                 optionObj["id"].stringOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: label
             } else {

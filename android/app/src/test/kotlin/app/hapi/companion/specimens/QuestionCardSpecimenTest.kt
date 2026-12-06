@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.feature.chat.ChatInteractions
 import app.hapi.companion.feature.chat.LocalChatInteractions
+import app.hapi.companion.feature.chat.PermissionAction
 import app.hapi.companion.feature.chat.PermissionRowOverride
 import app.hapi.companion.feature.chat.blocks.ToolCallBlockView
 import app.hapi.companion.feature.chat.blocks.previewToolCall
@@ -286,6 +287,39 @@ class QuestionCardSpecimenTest {
         compose.onAllNodesWithTag("question-skip", useUnmergedTree = true).assertCountEquals(0)
     }
 
+    /**
+     * Web `skip`/`submit` on a native DSH question card: Skip answers just
+     * this step and moves on — the whole card is NOT denied — and Submit
+     * carries the reserved key's single JSON string beside the flat map.
+     */
+    @Test
+    fun `a native dsh card skips one question and submits the structured batch`() {
+        val submitted = mutableStateOf<List<PermissionAction>>(emptyList())
+        val dsh = """{"hapiDshQuestionVersion":1,"questions":[
+            {"question":"First?","options":[{"label":"Alpha"},{"label":"Beta"}]},
+            {"question":"Second?","options":[{"label":" Gamma "},{"label":"Delta"}]}]}"""
+        mount(SpecimenTheme.Light, "ask_user_question", dsh) { _, action -> submitted.value = submitted.value + action }
+
+        tap("question-skip") // skips question 1, moves to question 2
+        compose.onNodeWithContentDescription("第 2 题，共 2 题", useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithTag("question-error", useUnmergedTree = true).assertCountEquals(0)
+        tap("question-1-choice-0") // Gamma answers question 2
+        tap("question-submit")
+
+        assertEquals(
+            listOf(
+                PermissionAction.FlatAnswers(
+                    linkedMapOf(
+                        "0" to emptyList(),
+                        "1" to listOf("Gamma"),
+                        "__hapi_dsh_ask_user_v1" to listOf("""{"0":{"selected":[]},"1":{"selected":[" Gamma "]}}"""),
+                    ),
+                ),
+            ),
+            submitted.value,
+        )
+    }
+
     // ---------------------------------------------------------------- help --
 
     private fun show(
@@ -301,7 +335,7 @@ class QuestionCardSpecimenTest {
     /** The answer's state, as the view-model would change it once a choice is touched and the answer sent. */
     private val override = mutableStateOf<PermissionRowOverride?>(null)
 
-    private fun mount(theme: SpecimenTheme, tool: String, input: String, state: PermissionRowOverride? = null) {
+    private fun mount(theme: SpecimenTheme, tool: String, input: String, state: PermissionRowOverride? = null, resolve: (String, PermissionAction) -> Unit = { _, _ -> }) {
         override.value = state
         val block = previewToolCall(
             // As the hub's reducer leaves a tool whose permission waits: pending.
@@ -313,7 +347,7 @@ class QuestionCardSpecimenTest {
             val stateNow by override
             val interactions = ChatInteractions(
                 flavor = "claude", permissionOverrides = stateNow?.let { mapOf("q1" to it) } ?: emptyMap(),
-                resolvePermission = { _, _ -> }, retryFailedMessage = {},
+                resolvePermission = resolve, retryFailedMessage = {},
             )
             Specimen(theme, margins = 12.dp) {
                 CompositionLocalProvider(LocalChatInteractions provides interactions) {

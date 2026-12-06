@@ -1048,7 +1048,13 @@ fun reduceTimeline(
                             continue
                         }
 
-                        val permission = context.permissionsById[c.id]?.permission
+                        val permissionEntry = context.permissionsById[c.id]
+                        // The native tool_use carries the raw DSH input; the
+                        // correlated permission (same tool call id) supplies
+                        // the versioned form and its answer rules (web
+                        // `withRequestFreeTextFlags`' DSH branch: the whole
+                        // request input replaces the tool call's own).
+                        val input = if (isDshNativeQuestion(permissionEntry?.input)) permissionEntry?.input else c.input
 
                         val block = ensureToolBlock(
                             blocks, toolBlocksById, c.id,
@@ -1060,13 +1066,13 @@ fun reduceTimeline(
                                 localId = msg.localId,
                                 meta = msg.meta,
                                 name = c.name,
-                                input = c.input,
+                                input = input,
                                 description = c.description,
                                 nativeTitle = c.nativeTitle,
                                 nativeKind = c.nativeKind,
                                 hasProgress = c.hasProgress,
                                 progress = c.progress,
-                                permission = permission,
+                                permission = permissionEntry?.permission,
                                 agentTimestamp = msg.agentTimestamp,
                             )
                         )
