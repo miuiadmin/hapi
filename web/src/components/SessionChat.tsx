@@ -1619,6 +1619,16 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
             })
             : undefined
     ), [agentFlavor, claudeModelsState.availableModels, claudeModelsState.catalogRevision, props.session.model, sessionModelSourceId, canEditCatalog, t])
+    // Which gateway a catalog source id names, as far as this session's model rows say (each row
+    // carries its gateway's name): for the fallback notice. A gateway with no row here stays unnamed.
+    const modelNoticeGatewayNameOf = useMemo(() => {
+        const rows = agentFlavor === 'dsh' ? dshModelsState.availableModels : claudeModelsState.availableModels
+        const names = new Map<string, string>()
+        for (const row of rows) {
+            if (row.sourceId && row.sourceName && !names.has(row.sourceId)) names.set(row.sourceId, row.sourceName)
+        }
+        return (sourceId: string): string | null => names.get(sourceId) ?? null
+    }, [agentFlavor, claudeModelsState.availableModels, dshModelsState.availableModels])
     // Levels the current Claude model accepts; undefined when unknown (no
     // catalog, or a model it does not list), which keeps every level.
     const claudeCurrentModelValue = claudeModelOptions?.find((option) => option.isCurrent && !option.isMoreRow)?.value
@@ -2652,7 +2662,7 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
             <CursorMigrationBanner metadata={props.session.metadata} />
 
             {/* When the hub could not start the session on its planned model: which one it runs on, and why. */}
-            <ModelFallbackNotice metadata={props.session.metadata} />
+            <ModelFallbackNotice metadata={props.session.metadata} gatewayNameOf={modelNoticeGatewayNameOf} />
 
             {homeBot ? (
                 <>

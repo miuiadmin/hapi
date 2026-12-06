@@ -99,17 +99,29 @@ function Notice(props: { testId: string; title: string; body: string; onDismiss:
  * - a fallback: the session runs on another model than the one it was planned
  *   on. Which one it runs on, which one was planned, and why (the words the
  *   pickers use for the hub's reason code); both models are shown as models,
- *   not as the values they are stored as (dsh's pair, the catalog's `src_…:`).
+ *   not as the values they are stored as (dsh's pair, the catalog's `src_…:`),
+ *   each with its gateway's name when the page knows the gateway.
  *
  * Either can be closed for the record it was closed on (a later record is said
  * again), and leaves by itself when the hub clears it.
  */
-export function ModelFallbackNotice(props: { metadata: unknown }) {
+export function ModelFallbackNotice(props: {
+    metadata: unknown
+    /** The name of the gateway a catalog source id stands for, when the page knows it; null when it does not. */
+    gatewayNameOf?: (sourceId: string) => string | null
+}) {
     const { t } = useTranslation()
     const fallback = readModelFallback(props.metadata)
     const stale = readModelPlanStale(props.metadata)
     const [closed, setClosed] = useState<{ fallbackAt: number | null; staleAt: number | null }>({ fallbackAt: null, staleAt: null })
     if (!fallback && !stale) return null
+
+    const withGateway = (model: string, sourceId: string | null): string => {
+        const gateway = sourceId ? props.gatewayNameOf?.(sourceId) ?? null : null
+        return gateway
+            ? t('modelCatalog.fallback.modelOnGateway', { model: sessionModelName(model), gateway })
+            : sessionModelName(model)
+    }
 
     return (
         <>
@@ -126,8 +138,8 @@ export function ModelFallbackNotice(props: { metadata: unknown }) {
                     testId="model-fallback-notice"
                     title={t('modelCatalog.fallback.title')}
                     body={t('modelCatalog.fallback.body', {
-                        to: sessionModelName(fallback.to),
-                        from: sessionModelName(fallback.from),
+                        to: withGateway(fallback.to, fallback.toSourceId),
+                        from: withGateway(fallback.from, fallback.fromSourceId),
                         reason: formatModelUnavailableReason(t, fallback.reasonCode),
                     })}
                     onDismiss={() => setClosed((current) => ({ ...current, fallbackAt: fallback.at }))}

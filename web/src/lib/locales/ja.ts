@@ -1357,6 +1357,7 @@ export default {
   'modelCatalog.reason.modelMissing': 'ゲートウェイは前回このモデルを一覧しませんでした',
   'modelCatalog.fallback.title': '予定とは別のモデルで動いています',
   'modelCatalog.fallback.body': '今回は {to} で動いています。予定していたのは {from} です（{reason}）。',
+  'modelCatalog.fallback.modelOnGateway': '{gateway} の {model}',
   'modelCatalog.planStale.title': 'モデル一覧が変わりました。開き直すと反映されます',
   'modelCatalog.planStale.body': '変更をプロセスに渡せなかったため、このセッションは変更前の一覧のままで動いています（{reason}）。一度開き直すと、現在の一覧で動きます。',
   'modelCatalog.planStale.reason.gateway-changed': 'そのゲートウェイが移動・削除されたか、一覧がオフにされました',

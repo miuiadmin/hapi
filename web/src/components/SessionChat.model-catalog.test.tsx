@@ -172,6 +172,22 @@ describe('SessionChat model picker fed by the hub model catalog', () => {
         await waitFor(() => expect(screen.queryByTestId('model-fallback-notice')).toBeNull())
     })
 
+    it('names the gateway of each model in the fallback notice when the picker\'s rows know it, and the model alone otherwise', async () => {
+        // The machine's model rows, which the picker is drawn from, say which gateway each model is on.
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            modelFallback: { from: 'qwen4-max', fromSourceId: 'src_work001', to: 'glm-5.4', toSourceId: 'src_home001', at: 1000, reasonCode: 'machine-offline' },
+        })
+        const notice = await screen.findByTestId('model-fallback-notice')
+        expect(notice).toHaveTextContent('This is running on glm-5.4 on Home; planned was qwen4-max on Company (That machine is offline).')
+        cleanup()
+
+        // A gateway whose rows are not in the picker (nothing of it is ticked): the model alone, as before.
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            modelFallback: { from: 'qwen4-max', fromSourceId: 'src_else001', to: 'glm-5.4', toSourceId: null, at: 1000, reasonCode: 'machine-offline' },
+        })
+        expect(await screen.findByTestId('model-fallback-notice')).toHaveTextContent('This is running on glm-5.4; planned was qwen4-max (That machine is offline).')
+    })
+
     it('shows dsh models in the fallback notice as their model ids, not as the stored pair', async () => {
         renderChat(tokenOf('default'), '["hapi-0a1b2c3d","made-up-model"]', {
             flavor: 'dsh',
