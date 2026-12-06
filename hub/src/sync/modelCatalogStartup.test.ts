@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
-import type { ModelCatalog } from '@hapi/protocol/modelCatalog'
+import type { CollectModelSetupV2Response, ModelCatalog } from '@hapi/protocol/modelCatalog'
 import { readAgentModelConfig } from '../config/agentModelConfig'
 import { mergeCollectedSetup, takeStoredKeysOutOfCatalogOnStart, updateModelCatalog } from '../config/modelCatalog'
 import { __resetSettingsReadCacheForTests, getSettingsFile } from '../config/settings'
@@ -32,8 +32,8 @@ const OLDER_CONFIG = {
     defaults: { claude: { baseUrl: 'https://llm.example.com', model: 'made-up-model' } },
 }
 const CATALOG_CAPS = [MACHINE_CAPABILITIES.ModelCatalog, MACHINE_CAPABILITIES.ModelRelay]
-const unconfigured = {
-    claude: { status: 'unconfigured' as const, baseUrl: null, hasKey: false, seats: {} },
+const unconfigured: CollectModelSetupV2Response = {
+    claude: { status: 'unconfigured', hasKey: false, seats: {} },
     dsh: { status: 'unconfigured' as const, baseUrl: null, hasKey: false, defaultModelId: null, models: [] },
 }
 
@@ -68,7 +68,7 @@ describe('the model catalog and the hub starting', () => {
     function serviceDeps(dir: string): ModelCatalogServiceDeps {
         return {
             dataDir: () => dir,
-            collect: async () => unconfigured,
+            collect: async () => unconfigured as CollectModelSetupV2Response,
             probe: async () => ({ results: [] }),
             listMachines: () => [],
             getMachine: () => undefined,
@@ -130,7 +130,7 @@ describe('the model catalog and the hub starting', () => {
     })
 
     describe('through the real engine, as the socket server calls it', () => {
-        function startHub(dir: string): { engine: SyncEngine; pushes: string[]; relay: ModelRelayService } {
+        function startHub(dir: string): { engine: SyncEngine; pushes: string[]; relay: ModelRelayService; connect: (machineId: string) => void } {
             const store = new Store(':memory:')
             const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
             engine.setSettingsDataDirForTests(dir)
@@ -139,7 +139,7 @@ describe('the model catalog and the hub starting', () => {
             const pushes: string[] = []
             const gateway = (engine as unknown as { rpcGateway: RpcGateway }).rpcGateway as RpcGateway & {
                 applyAgentModelConfig: (machineId: string, request: { revision: number }) => Promise<unknown>
-                collectModelSetup: () => Promise<unknown>
+                collectModelSetup: () => Promise<CollectModelSetupV2Response>
                 probeModelSources: () => Promise<unknown>
             }
             gateway.applyAgentModelConfig = async (machineId, request) => {
@@ -255,7 +255,7 @@ describe('the model catalog and the hub starting', () => {
             const pushes: string[] = []
             const gateway = (engine as unknown as { rpcGateway: RpcGateway }).rpcGateway as RpcGateway & {
                 applyAgentModelConfig: (machineId: string, request: { revision: number }) => Promise<unknown>
-                collectModelSetup: () => Promise<unknown>
+                collectModelSetup: () => Promise<CollectModelSetupV2Response>
                 probeModelSources: () => Promise<unknown>
             }
             gateway.applyAgentModelConfig = async (machineId, request) => {
@@ -335,7 +335,7 @@ describe('the model catalog and the hub starting', () => {
                 await engine.getModelCatalog().ensureLoaded()
                 connect('m-first')
                 const outcome = await engine.saveAgentModelConfig(dir, { defaults: { claude: { baseUrl: 'https://other.example.com', model: 'another-made-up-model' } } })
-                expect(outcome.config.revision).toBe(4)
+                expect(outcome.config?.revision).toBe(4)
                 // (The heartbeat that made it active pushed to it too: it is behind the stored configuration.)
                 expect(pushes.length).toBeGreaterThan(0)
                 expect(pushes.every((machineId) => machineId === 'm-first')).toBe(true)

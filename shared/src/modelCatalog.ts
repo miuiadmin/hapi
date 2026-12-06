@@ -128,6 +128,41 @@ export const gatewayUrl = z.string().trim().min(1).max(2048).refine((raw) => {
     }
 }, 'Must be a valid http(s) URL without embedded credentials')
 
+/** `127.0.0.0/8`, `::1` and `localhost`: an address that is the machine's own. */
+export function isLoopbackGatewayUrl(baseUrl: string): boolean {
+    let hostname: string
+    try {
+        hostname = new URL(baseUrl.trim()).hostname.replace(/^\[|\]$/g, '')
+    } catch {
+        return false
+    }
+    return hostname === 'localhost' || hostname === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+}
+
+/**
+ * One address written the ways people and tools write it, as one string:
+ * trimmed, without a trailing slash, the host in lower case, without the
+ * default port of its scheme, `localhost` as `127.0.0.1`. The path stays as
+ * it is, and `http` stays apart from `https`. What is not an http(s) URL is
+ * only trimmed and stripped of its trailing slash. The hub merges gateways
+ * by this; a runner compares the addresses of the keys it holds by it too.
+ */
+export function normalizeGatewayUrl(baseUrl: string): string {
+    const trimmed = baseUrl.trim()
+    const bare = trimmed.replace(/\/+$/, '')
+    let parsed: URL
+    try {
+        parsed = new URL(trimmed)
+    } catch {
+        return bare
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return bare
+    const host = parsed.hostname.toLowerCase()
+    const hostname = host === 'localhost' ? '127.0.0.1' : host
+    const port = parsed.port && parsed.port !== (parsed.protocol === 'https:' ? '443' : '80') ? `:${parsed.port}` : ''
+    return `${parsed.protocol}//${hostname}${port}${parsed.pathname.replace(/\/+$/, '')}${parsed.search}${parsed.hash}`
+}
+
 // ---------------------------------------------------------------------------
 // Stored on the hub, under `modelCatalog` in its settings
 // ---------------------------------------------------------------------------
@@ -141,6 +176,13 @@ export const ModelCatalogSourceSchema = z.object({
     id: z.string().regex(MODEL_SOURCE_ID_PATTERN),
     name: z.string().trim().min(1).max(64),
     baseUrl: gatewayUrl,
+    /**
+     * A gateway on a loopback address (`127.0.0.1`, `localhost`, `::1`) is
+     * the machine's that reported it: its id is here. It is offered to no
+     * other machine, and two machines with a gateway on the same loopback
+     * address have two gateways. Absent for every other gateway.
+     */
+    machineId: z.string().min(1).max(128).optional(),
     /** Set once a machine was read that holds a Claude Code key for this gateway. */
     claude: z.object({
         /** Which environment variable Claude Code reads the key from on the machines that use this gateway. */

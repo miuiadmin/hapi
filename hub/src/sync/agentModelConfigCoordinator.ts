@@ -15,7 +15,7 @@ import {
     type UpdateAgentModelConfigRequest,
 } from '@hapi/protocol'
 import type { AgentModelFlavorApplyResult } from '@hapi/protocol/agentModelConfig'
-import { normalizeAgentModelConfigInput } from '../config/agentModelConfig'
+import { normalizeAgentModelConfigInput, type StoredAgentModelConfig } from '../config/agentModelConfig'
 import type { Machine } from './machineCache'
 
 const FLAVORS: readonly AgentModelConfigFlavor[] = ['claude', 'dsh']
@@ -53,7 +53,8 @@ type MachineSyncRecord = {
 }
 
 export type AgentModelConfigCoordinatorDeps = {
-    readConfig: () => Promise<HubAgentModelConfig | null>
+    /** The stored configuration, as `readAgentModelConfig` reads it (`steppedAside` once a model catalog was used). */
+    readConfig: () => Promise<StoredAgentModelConfig | null>
     listMachines: () => Machine[]
     getMachine: (machineId: string) => Machine | undefined
     applyToMachine: (
@@ -246,7 +247,7 @@ export class AgentModelConfigCoordinator {
         trigger: 'rpc-register' | 'heartbeat',
         evenIfInSync = false
     ): Promise<void> {
-        let config: HubAgentModelConfig | null
+        let config: StoredAgentModelConfig | null
         try {
             config = await this.deps.readConfig()
         } catch {

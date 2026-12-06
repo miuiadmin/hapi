@@ -34,10 +34,6 @@ const OLDER_CONFIG = {
     defaults: { claude: { baseUrl: 'https://llm.example.com', model: 'made-up-model' } },
 }
 const SAVE = { defaults: { claude: { baseUrl: 'https://other.example.com', model: 'another-made-up-model' } } }
-const unconfigured = {
-    claude: { status: 'unconfigured' as const, baseUrl: null, hasKey: false, seats: {} },
-    dsh: { status: 'unconfigured' as const, baseUrl: null, hasKey: false, defaultModelId: null, models: [] },
-}
 const json = (body: unknown) => ({ method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 
 describe('the older per-machine configuration and the model catalog', () => {
@@ -47,7 +43,7 @@ describe('the older per-machine configuration and the model catalog', () => {
         while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
     })
 
-    function hub(withCatalog: boolean): { dir: string; app: Hono<WebAppEnv>; pushes: string[] } {
+    function hub(withCatalog: boolean): { dir: string; app: Hono<WebAppEnv>; pushes: string[]; ready: Promise<void> } {
         const dir = mkdtempSync(join(tmpdir(), 'hapi-older-config-routes-'))
         dirs.push(dir)
         __resetSettingsReadCacheForTests()

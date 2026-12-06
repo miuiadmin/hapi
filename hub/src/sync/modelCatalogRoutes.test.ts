@@ -686,7 +686,9 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         expect(accessTo(catalog, 'm-home', gptId, 'dsh', (id) => id === 'm-work')).toEqual({ available: true })
         expect(accessTo(catalog, 'm-work', gptId, 'dsh', () => false)).toEqual({ available: true })
 
-        // A dsh session on the home machine: the five gateways are routes of the same process, each with its key said to be elsewhere, and a token for exactly them.
+        // A dsh session on the home machine: the four gateways that are not on the work machine's own loopback address are routes of the
+        // same process, each with its key said to be elsewhere, and a token for exactly them. (A gateway on a machine's loopback address is that
+        // machine's own: offered to nobody else.)
         const plan = (await h.service.planFor({ machineId: 'm-home', agent: 'dsh', model: null, sessionId: 's-1' }))!
         const dsh = plan.launch!.dsh!
         expect(dsh.own).toMatchObject({ config: { baseURL: HOME_URL }, models: [{ id: 'glm-5.3', name: 'GLM 5.3' }] })
@@ -695,7 +697,6 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
             ['Gateway B', false],
             ['Gateway A, gemini protocol', false],
             ['Gateway A, anthropic protocol', false],
-            ['A proxy on this machine', false],
         ])
         const byRoute = Object.fromEntries(dsh.routes.map((route) => [route.displayName, route]))
         expect(byRoute['Gateway A, gemini protocol']).toMatchObject({
@@ -721,15 +722,15 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         expect(JSON.stringify(plan.launch)).not.toMatch(/"apiKey"/)
         expect(plan.launch!.relay).toEqual({
             token: 'token-1-of-s-1',
-            sources: ['gwA', 'gwB', 'gwAGemini', 'gwAAnthropic', 'local-proxy'].map((routeId) => sourceOfRoute(catalog, routeId)!.id),
+            sources: ['gwA', 'gwB', 'gwAGemini', 'gwAAnthropic'].map((routeId) => sourceOfRoute(catalog, routeId)!.id),
         })
         expect(h.relay.tokens).toEqual([{ sessionId: 's-1', machine: 'm-home', gateways: plan.launch!.relay!.sources.map((sourceId) => ({ sourceId, agent: 'dsh' })) }])
 
         // dsh's picker on the home machine lists them too, after its own gateway: every model each route defined, all usable while the machine holds their key online.
         const rows = (await h.service.listDshModels('m-home'))!.availableModels!
         const others = rows.filter((row) => row.sourceId !== homeId)
-        expect([...new Set(others.map((row) => row.sourceName))]).toEqual(['Gateway A, gpt models', 'Gateway B', 'Gateway A, gemini protocol', 'Gateway A, anthropic protocol', 'A proxy on this machine'])
-        expect(others.map((row) => row.name)).toEqual(['gpt-6.1-sol (gateway)', 'gpt-6.2-astra (gateway)', 'gpt-6.3-sol', 'Sonnet X', 'gemini-4-neon', 'claude-x', 'local-m-1'])
+        expect([...new Set(others.map((row) => row.sourceName))]).toEqual(['Gateway A, gpt models', 'Gateway B', 'Gateway A, gemini protocol', 'Gateway A, anthropic protocol'])
+        expect(others.map((row) => row.name)).toEqual(['gpt-6.1-sol (gateway)', 'gpt-6.2-astra (gateway)', 'gpt-6.3-sol', 'Sonnet X', 'gemini-4-neon', 'claude-x'])
         expect(others.every((row) => (row.available ?? true) === true)).toBe(true)
         expect(others.every((row) => JSON.parse(row.modelId)[0] === `hapi-${row.sourceId!.slice(4)}`)).toBe(true)
 
@@ -739,8 +740,9 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         expect(offline?.launch?.dsh?.routes).toEqual([])
         expect(offline?.launch?.relay).toBeUndefined()
         expect(h.relay.tokens).toHaveLength(1)
+        // (Not the loopback gateway: it is the offline machine's own, and was never offered here.)
         const greyed = (await h.service.listDshModels('m-home'))!.availableModels!.filter((row) => row.sourceId !== homeId)
-        expect(greyed).toHaveLength(7)
+        expect(greyed).toHaveLength(6)
         expect(greyed.every((row) => row.available === false && row.unavailableReason === 'machine-offline')).toBe(true)
         expect(await h.service.planFor({ machineId: 'm-home', agent: 'dsh', model: dshModelValue(`hapi-${gptId.slice(4)}`, 'gpt-6.1-sol'), sessionId: 's-2', purpose: 'switch' })).toMatchObject({ unavailable: { model: 'gpt-6.1-sol', reasonCode: 'machine-offline' } })
     }, SLOW)
@@ -795,7 +797,8 @@ describe('the hub with a machine that has dsh routes of its own', () => {
 
     /** The stored catalog: the status the page gets carries no machine records. */
     const read = async (dir: string) => (await readModelCatalog(dir))!
-    const GATEWAYS = ['gwA', 'gwB', 'gwAGemini', 'gwAAnthropic', 'local-proxy']
+    /** The gateways of the machine with routes that other machines can use: all but the one on its own loopback address. */
+    const GATEWAYS = ['gwA', 'gwB', 'gwAGemini', 'gwAAnthropic']
 
     it('on the machine with routes answers its dsh picker with its own routes and starts nothing that touches them; its gateways are there for the other machines', async () => {
         const { dir, engine, gateway, calls } = make()

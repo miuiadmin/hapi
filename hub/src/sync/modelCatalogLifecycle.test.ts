@@ -284,7 +284,7 @@ describe('what the hub hands out', () => {
             revision: 1,
             updatedAt: 1,
             sources: [
-                { id: 'src_aaaaaaaa', name: 'Own', baseUrl: 'http://127.0.0.1:1', dsh: {}, discoveredAt: null, machineId: 'm-work' },
+                { id: 'src_aaaaaaaa', name: 'Own', baseUrl: 'http://127.0.0.1:1', dsh: {}, discoveredAt: null, machineId: 'm-work' as string | undefined },
                 { id: 'src_aaaaaaab', name: 'A', baseUrl: 'https://a.example.com', dsh: {}, discoveredAt: 1 },
                 { id: 'src_aaaaaaac', name: 'B', baseUrl: 'https://b.example.com', dsh: {}, discoveredAt: 1 },
             ],
@@ -354,4 +354,22 @@ describe('what the hub hands out', () => {
         expect(pickPlanModels(['a', 'b', 'c'], () => false, () => true, 500)).toEqual(['a', 'b', 'c'])
     })
 
+    it('offers another machine\'s loopback gateway to nobody else: not in the pickers, not in a plan, not probed from elsewhere', async () => {
+        const h = await setup()
+        h.reports['m-home'] = claudeOn('http://127.0.0.1:4000', ['home-local-1'])
+        h.reports['m-work'] = claudeOn('https://work.example.com', ['work-1'])
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-work')
+        const local = await sourceAt(h, 'http://127.0.0.1:4000')
+        expect(local.machineId).toBe('m-home')
+        // Work's picker does not list it, and a session there is not started on it.
+        const workRows = (await h.service.listClaudeModels('m-work'))!.availableModels!
+        expect(workRows.some((row) => row.sourceId === local.id)).toBe(false)
+        const plan = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue(local.id, 'home-local-1'), sessionId: 's', purpose: 'switch' })
+        expect(plan?.launch).toBeUndefined()
+        // Home itself has it, as its own.
+        expect((await h.service.listClaudeModels('m-home'))!.availableModels!.some((row) => row.sourceId === local.id && row.available !== false)).toBe(true)
+        expect([...new Set(h.probes.filter((call) => call.request.sources.some((source) => source.id === local.id)).map((call) => call.machineId))]).toEqual(['m-home'])
+        expect((await h.service.status()).catalog?.sources.find((source) => source.id === local.id)?.machineId).toBe('m-home')
+    })
 })

@@ -24,6 +24,7 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import type { ClaudeModelsResponse, DshModelsResponse } from '@hapi/protocol/apiTypes'
 import {
+    catalogViewFor,
     disableModelCatalog,
     machineReportOf,
     machinesHoldingOf,
@@ -468,7 +469,8 @@ export class ModelCatalogService {
         if (!force && last !== undefined && this.now() - last < REPROBE_EVERY_MS && !this.hasUnprobedSources(catalog, machineId)) return
         const request: ProbeModelSourcesRequest = {
             sources: catalog.sources
-                .filter((source) => (source.claude && holds.claude === source.id) || (source.dsh && holds.dsh.includes(source.id)))
+                // Asked about the gateways it holds a key for, never about a loopback gateway of another machine.
+                .filter((source) => source.machineId !== undefined && source.machineId !== machineId ? false : (source.claude && holds.claude === source.id) || (source.dsh && holds.dsh.includes(source.id)))
                 .map((source) => ({
                     id: source.id,
                     baseUrl: source.baseUrl,
@@ -549,7 +551,8 @@ export class ModelCatalogService {
         // A token belongs to a session: with no session to give it to, only what is on this machine can be used.
         const online = ctx.sessionId ? this.isOnline : (): boolean => false
         const plan = buildModelLaunchPlan({
-            catalog,
+            // Another machine's loopback gateway is not this machine's to use.
+            catalog: catalogViewFor(catalog, ctx.machineId),
             machineId: ctx.machineId,
             agent: ctx.agent,
             model: ctx.model ?? null,
@@ -606,7 +609,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: claudePickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: claudePickerRows(catalogViewFor(catalog, machineId), machineId, this.isOnline, current),
         }
     }
 
@@ -619,7 +622,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: dshPickerRows(catalog, machineId, this.isOnline, current),
+            availableModels: dshPickerRows(catalogViewFor(catalog, machineId), machineId, this.isOnline, current),
         }
     }
 
@@ -703,7 +706,7 @@ export class ModelCatalogService {
     /** Delete a gateway and the models under it. Only one no machine holds a key for: the others say which machines (`gateway-in-use`). */
     async deleteSource(sourceId: string): Promise<ModelCatalogStatusResponse> {
         this.assertServable()
-        let deleted: { name: string; models: number } | null = null
+        const deleted: { current: { name: string; models: number } | null } = { current: null }
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
@@ -713,17 +716,17 @@ export class ModelCatalogService {
             if (holders.length > 0) {
                 throw new ModelCatalogError('gateway-in-use', `This gateway's key is held by ${holders.join(', ')}: have those machines use another address (or forget them) before deleting it`, 409, { machines: holders })
             }
-            deleted = { name: source.name, models: removeSource(next, sourceId) }
+            deleted.current = { name: source.name, models: removeSource(next, sourceId) }
             return { catalog: next, result: null }
         })
-        if (deleted) this.logChange(`deleted gateway ${sourceId} ("${deleted.name}") and its ${deleted.models} model(s)`)
+        if (deleted.current) this.logChange(`deleted gateway ${sourceId} ("${deleted.current.name}") and its ${deleted.current.models} model(s)`)
         return await this.status()
     }
 
     /** Delete one model. One a machine still uses would come back at that machine's next read: refused (`model-in-use`), naming the machines. */
     async deleteModel(id: string): Promise<ModelCatalogStatusResponse> {
         this.assertServable()
-        let deleted: { model: string; sourceId: string } | null = null
+        const deleted: { current: { model: string; sourceId: string } | null } = { current: null }
         await this.commit((current) => {
             if (!current) return null
             const next = copyOf(current)
@@ -735,11 +738,11 @@ export class ModelCatalogService {
                     throw new ModelCatalogError('model-in-use', `This model is still used on ${users.join(', ')} and would come back at their next read: untick it instead`, 409, { machines: users })
                 }
             }
-            deleted = { model: row.model, sourceId: row.sourceId }
+            deleted.current = { model: row.model, sourceId: row.sourceId }
             removeModel(next, id)
             return { catalog: next, result: null }
         })
-        if (deleted) this.logChange(`deleted model ${id} ("${deleted.model}" of gateway ${deleted.sourceId})`)
+        if (deleted.current) this.logChange(`deleted model ${id} ("${deleted.current.model}" of gateway ${deleted.current.sourceId})`)
         return await this.status()
     }
 
