@@ -88,6 +88,12 @@ export default function SettingsModelsPage() {
             error={machineError}
             onRecollect={(machineId) => runMachineAction({ machineId, kind: 'recollect' })}
             onProbe={(machineId) => runMachineAction({ machineId, kind: 'probe' })}
+            onForget={(machineId) => {
+                setMachineError(null)
+                mutations.removeMachine.mutateAsync(machineId).catch((error: unknown) => {
+                    setMachineError({ machineId, message: apiErrorMessage(error, t('modelCatalog.machine.actionFailed')) })
+                })
+            }}
         />
     )
 

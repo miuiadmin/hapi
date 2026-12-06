@@ -2113,6 +2113,14 @@ export class ApiClient {
         )
     }
 
+    /** Forgets a machine's record in the list (one the hub no longer knows). */
+    async deleteModelCatalogMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/machines/${encodeURIComponent(machineId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
     /** Deletes a model of the list. */
     async deleteModelCatalogModel(modelId: string): Promise<ModelCatalogStatusResponse> {
         return await this.request<ModelCatalogStatusResponse>(

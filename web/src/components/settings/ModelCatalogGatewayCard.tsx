@@ -17,8 +17,8 @@ const HINT_CLASS = 'text-[var(--app-hint)]'
 const ERROR_CLASS = 'text-red-600 dark:text-red-400'
 // The chips read like the machine chips beside a model row: green when all is well, grey otherwise.
 const HOLDER_CHIP_CLASS = 'inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[11px] leading-tight'
-const HOLDER_ONLINE_CLASS = `${HOLDER_CHIP_CLASS} border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400`
-const HOLDER_OFFLINE_CLASS = `${HOLDER_CHIP_CLASS} border-[var(--app-border)] bg-[var(--app-subtle-bg)] text-[var(--app-hint)]`
+export const HOLDER_ONLINE_CLASS = `${HOLDER_CHIP_CLASS} border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400`
+export const HOLDER_OFFLINE_CLASS = `${HOLDER_CHIP_CLASS} border-[var(--app-border)] bg-[var(--app-subtle-bg)] text-[var(--app-hint)]`
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 

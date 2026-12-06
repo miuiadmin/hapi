@@ -186,6 +186,14 @@ export function useModelCatalogMutations(api: ApiClient | null) {
         onSuccess: (response) => takeCatalogResponse(queryClient, response),
     })
 
+    const removeMachine = useMutation({
+        mutationFn: async (machineId: string) => {
+            if (!api) throw new Error('API unavailable')
+            return await api.deleteModelCatalogMachine(machineId)
+        },
+        onSuccess: (response) => takeCatalogResponse(queryClient, response),
+    })
+
     const disable = useMutation({
         mutationFn: async () => {
             if (!api) throw new Error('API unavailable')
@@ -194,5 +202,5 @@ export function useModelCatalogMutations(api: ApiClient | null) {
         onSuccess: (response) => takeCatalogResponse(queryClient, response),
     })
 
-    return { setShown, updateSource, setSourceAddress, updateModel, addModel, discover, recollect, probe, deleteSource, deleteModel, disable }
+    return { setShown, updateSource, setSourceAddress, updateModel, addModel, discover, recollect, probe, deleteSource, deleteModel, removeMachine, disable }
 }

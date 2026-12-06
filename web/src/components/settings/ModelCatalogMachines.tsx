@@ -1,9 +1,19 @@
 import type { ModelCatalogAgent, ModelCatalogMachineStatus } from '@hapi/protocol/modelCatalog'
+import { formatCallTime } from '@/components/settings/ModelCatalogCalls'
+import { HOLDER_OFFLINE_CLASS, HOLDER_ONLINE_CLASS } from '@/components/settings/ModelCatalogGatewayCard'
 import { useTranslation } from '@/lib/use-translation'
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 
 const AGENTS: readonly ModelCatalogAgent[] = ['claude', 'dsh']
+
+/** Why a read of a machine failed, as the hub codes it. A code that is not here is shown as it is. */
+const READ_ERROR_CODES = ['timeout', 'runner-not-connected', 'bad-answer', 'runner-error', 'busy', 'not-capable'] as const
+
+/** The hub's code of a failed read in words; a code the page has no words for is shown as the code. */
+export function readErrorWords(t: Translate, code: string): string {
+    return (READ_ERROR_CODES as readonly string[]).includes(code) ? t(`modelCatalog.machine.readError.${code}`) : code
+}
 
 /** What a machine does with an agent, in words; the hub's own note follows when it gave one. */
 export function agentStatusLine(t: Translate, agent: ModelCatalogAgent, status: ModelCatalogMachineStatus[ModelCatalogAgent]): string {
@@ -11,18 +21,21 @@ export function agentStatusLine(t: Translate, agent: ModelCatalogAgent, status: 
     return `${t(`settings.models.flavor.${agent}`)} · ${t(`modelCatalog.machine.agentStatus.${status.status}`)}${note}`
 }
 
-/** Every machine that is not simply up to date, by name; empty when they all are. */
+/** Every machine that is not simply up to date, by name; empty when they all are. One the hub no longer knows waits for nothing. */
 export function machinesNotReady(machines: readonly ModelCatalogMachineStatus[]): string[] {
     return machines
-        .filter((machine) => !machine.online || !machine.capable || machine.collectedAt === null)
+        .filter((machine) => !machine.gone && (!machine.online || !machine.capable || machine.collectedAt === null))
         .map((machine) => machine.name)
 }
 
 export type MachineAction = { machineId: string; kind: 'recollect' | 'probe' }
 
 /**
- * One row per machine: whether it is online, what it does with each agent,
- * and the two ways to ask it again (read its setup, try the gateways).
+ * One row per machine: whether it is online, whether it can relay (two
+ * things: the list is read from the machine, its sessions call through the
+ * hub's entry on its runner's relay line), what it does with each agent, when
+ * its last read failed and why, and the two ways to ask it again. A machine
+ * the hub no longer knows is set apart, cannot be asked, and can be forgotten.
  */
 export function ModelCatalogMachines(props: {
     machines: readonly ModelCatalogMachineStatus[]
@@ -30,6 +43,8 @@ export function ModelCatalogMachines(props: {
     error: { machineId: string; message: string } | null
     onRecollect: (machineId: string) => void
     onProbe: (machineId: string) => void
+    /** Forgets a machine the hub no longer knows; absent hides the action. */
+    onForget?: (machineId: string) => void
 }) {
     const { t } = useTranslation()
 
@@ -41,7 +56,8 @@ export function ModelCatalogMachines(props: {
                     <div className="px-3 py-3 text-sm text-[var(--app-hint)]">{t('modelCatalog.machine.none')}</div>
                 ) : props.machines.map((machine) => {
                     const busy = props.busy?.machineId === machine.machineId ? props.busy.kind : null
-                    const canAsk = machine.online && machine.capable
+                    const canAsk = machine.online && machine.capable && !machine.gone
+                    const BUTTON_CLASS = 'rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50'
                     return (
                         <div key={machine.machineId} className="px-3 py-3">
                             <div className="flex items-start justify-between gap-3">
@@ -56,7 +72,20 @@ export function ModelCatalogMachines(props: {
                                         <span className={`text-xs ${machine.online ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--app-hint)]'}`}>
                                             {t(machine.online ? 'modelCatalog.machineStatus.online' : 'modelCatalog.machineStatus.offline')}
                                         </span>
+                                        {machine.gone ? (
+                                            <span className={HOLDER_OFFLINE_CLASS}>{t('modelCatalog.machine.gone')}</span>
+                                        ) : (
+                                            // The chip reads like the key holders' chips: green when its relay line is up, grey otherwise.
+                                            <span className={machine.relayConnected ? HOLDER_ONLINE_CLASS : HOLDER_OFFLINE_CLASS}>
+                                                {t(machine.relayConnected ? 'modelCatalog.machine.relayConnected' : 'modelCatalog.machine.relayDisconnected')}
+                                            </span>
+                                        )}
                                     </div>
+                                    {machine.lastReadError ? (
+                                        <div role="status" className={`mt-1 text-xs leading-snug ${machine.online ? 'text-red-700 dark:text-red-400' : 'text-[var(--app-hint)]'}`}>
+                                            {t('modelCatalog.machine.lastReadFailed', { at: formatCallTime(machine.lastReadError.at), reason: readErrorWords(t, machine.lastReadError.code) })}
+                                        </div>
+                                    ) : null}
                                     {AGENTS.map((agent) => (
                                         <div key={agent} className="mt-1 text-xs leading-snug text-[var(--app-hint)]">
                                             {agentStatusLine(t, agent, machine[agent])}
@@ -64,11 +93,12 @@ export function ModelCatalogMachines(props: {
                                     ))}
                                 </div>
                                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                                    {/* A machine the hub no longer knows cannot be asked; the two ways stay, disabled, and saying so is the third. */}
                                     <button
                                         type="button"
                                         disabled={!canAsk || busy !== null}
                                         onClick={() => props.onRecollect(machine.machineId)}
-                                        className="rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                                        className={BUTTON_CLASS}
                                     >
                                         {busy === 'recollect' ? t('modelCatalog.machine.recollecting') : t('modelCatalog.machine.recollect')}
                                     </button>
@@ -76,10 +106,20 @@ export function ModelCatalogMachines(props: {
                                         type="button"
                                         disabled={!canAsk || busy !== null}
                                         onClick={() => props.onProbe(machine.machineId)}
-                                        className="rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                                        className={BUTTON_CLASS}
                                     >
                                         {busy === 'probe' ? t('modelCatalog.machine.probing') : t('modelCatalog.machine.probe')}
                                     </button>
+                                    {machine.gone && props.onForget ? (
+                                        <button
+                                            type="button"
+                                            disabled={busy !== null}
+                                            onClick={() => props.onForget?.(machine.machineId)}
+                                            className={BUTTON_CLASS}
+                                        >
+                                            {t('modelCatalog.machine.forget')}
+                                        </button>
+                                    ) : null}
                                 </div>
                             </div>
                             {props.error?.machineId === machine.machineId ? (

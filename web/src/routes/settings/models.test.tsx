@@ -29,6 +29,7 @@ const deleteModelCatalog = vi.fn()
 const setModelCatalogSourceAddress = vi.fn()
 const deleteModelCatalogSource = vi.fn()
 const deleteModelCatalogModel = vi.fn()
+const deleteModelCatalogMachine = vi.fn()
 const navigateMock = vi.fn()
 
 vi.mock('@/lib/app-context', () => ({
@@ -47,6 +48,7 @@ vi.mock('@/lib/app-context', () => ({
             setModelCatalogSourceAddress,
             deleteModelCatalogSource,
             deleteModelCatalogModel,
+            deleteModelCatalogMachine,
         },
     }),
 }))
@@ -201,6 +203,7 @@ describe('SettingsModelsPage (the tick list)', () => {
         probeModelCatalogMachine.mockResolvedValue(status())
         deleteModelCatalog.mockResolvedValue({ disabled: true, broken: null, unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
         setModelCatalogSourceAddress.mockResolvedValue(status())
+        deleteModelCatalogMachine.mockImplementation(async (machineId: string) => status({ machines: [HOME_MAC, WORK_MAC].filter((machine) => machine.machineId !== machineId) }))
         deleteModelCatalogSource.mockImplementation(async (sourceId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: status().catalog!.sources.filter((source) => source.id !== sourceId), models: MODELS.filter((model) => model.sourceId !== sourceId) } }))
         deleteModelCatalogModel.mockImplementation(async (modelId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: [HOME, WORK], models: MODELS.filter((model) => model.id !== modelId) } }))
     })
@@ -753,6 +756,65 @@ describe('SettingsModelsPage (the tick list)', () => {
         fireEvent.click(screen.getAllByRole('button', { name: 'Test connection' })[0]!)
 
         expect(await screen.findByRole('alert')).toHaveTextContent('Machine went away')
+    })
+
+    it('says of each machine whether it can relay, apart from whether it is online', async () => {
+        // Online, but its runner's relay line to the hub is not up: the list can be read from it, its sessions cannot call through the hub.
+        getModelCatalog.mockResolvedValue(status({ machines: [HOME_MAC, { ...WORK_MAC, relayConnected: false }] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        expect(within(machineRow('Home Mac')).getByText('Can relay')).toBeInTheDocument()
+        expect(within(machineRow('Company Mac')).getByText('Cannot relay')).toBeInTheDocument()
+        expect(within(machineRow('Company Mac')).getByText('online')).toBeInTheDocument()
+    })
+
+    it('says when a machine\'s last read failed, when, and why', async () => {
+        getModelCatalog.mockResolvedValue(status({ machines: [{ ...HOME_MAC, lastReadError: { at: Date.UTC(2026, 11, 6, 1, 2, 3), code: 'timeout' } }, WORK_MAC] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        expect(within(machineRow('Home Mac')).getByText(`The last read (${formatCallTime(Date.UTC(2026, 11, 6, 1, 2, 3))}) failed: the machine did not answer in time.`)).toBeInTheDocument()
+        expect(within(machineRow('Company Mac')).queryByText(/failed/)).toBeNull()
+    })
+
+    it('says a reason it has no words for as the hub\'s code', async () => {
+        getModelCatalog.mockResolvedValue(status({ machines: [{ ...HOME_MAC, lastReadError: { at: 0, code: 'something-new' } }, WORK_MAC] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        expect(within(machineRow('Home Mac')).getByText(`The last read (${formatCallTime(0)}) failed: something-new.`)).toBeInTheDocument()
+    })
+
+    it('sets a machine the hub no longer knows apart, and forgets it when asked', async () => {
+        // Re-registered under another id, or deleted: it is not waiting for anything, and it cannot be asked.
+        getModelCatalog.mockResolvedValue(status({ machines: [HOME_MAC, { ...WORK_MAC, gone: true, online: false }] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        const row = machineRow('Company Mac')
+        expect(within(row).getByText('No longer known to the hub')).toBeInTheDocument()
+        expect(within(row).getByRole('button', { name: 'Read again' })).toBeDisabled()
+        expect(within(row).getByRole('button', { name: 'Test connection' })).toBeDisabled()
+        expect(screen.getByRole('status')).not.toHaveTextContent('Company Mac')
+        fireEvent.click(within(row).getByRole('button', { name: 'Forget this machine' }))
+
+        await waitFor(() => expect(deleteModelCatalogMachine).toHaveBeenCalledWith('work-mac'))
+        await waitFor(() => expect(within(machinesSection()).queryByText('Company Mac')).toBeNull())
+        expect(within(machinesSection()).getByText('Home Mac')).toBeInTheDocument()
+    })
+
+    it('keeps a machine and says why when the hub refuses to forget it', async () => {
+        const body = JSON.stringify({ error: 'The list cannot be read', code: 'catalog-unreadable' })
+        deleteModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'catalog-unreadable', body))
+        getModelCatalog.mockResolvedValue(status({ machines: [HOME_MAC, { ...WORK_MAC, gone: true }] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        fireEvent.click(within(machineRow('Company Mac')).getByRole('button', { name: 'Forget this machine' }))
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('The list cannot be read')
+        expect(within(machinesSection()).getByText('Company Mac')).toBeInTheDocument()
     })
 
     it('turns the shared list off after asking, and the page is back to the start', async () => {
