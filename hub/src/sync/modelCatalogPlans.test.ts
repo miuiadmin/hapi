@@ -267,6 +267,33 @@ describe('model catalog plans', () => {
         expect(planOn('m-work', claudeCatalogValue('src_10000000', 'local-model'))).toMatchObject({ sourceId: 'src_10000000', ownGateway: true, launch: { claude: { keyHere: true } } })
     })
 
+    it('a gateway that was merged away is the gateway that stayed: an id or a route name of the old one is answered with it, for a reopen, a pick and the picker', () => {
+        const c = catalog()
+        // The catalog now keeps one gateway where there were two with the same address: the one that stayed says which it swallowed.
+        Object.assign(c.sources.find((source) => source.id === WORK)!, { formerIds: ['src_0ddba110'] })
+        const OLD = 'src_0ddba110'
+        const onC = (machineId: string, agent: 'claude' | 'dsh', model?: string | null, modelSourceId?: string | null, purpose: 'spawn' | 'switch' = 'spawn') =>
+            buildModelLaunchPlan({ catalog: c, machineId, agent, model: model ?? null, modelSourceId: modelSourceId ?? null, online: allOnline, purpose })
+        // Usable from the home machine, as the gateway that stayed is.
+        expect(accessTo(c, 'm-home', OLD, 'claude', allOnline)).toEqual({ available: true })
+        // A session that recorded the old gateway: reopened on the model it is on, on the gateway that stayed — not moved, not refused.
+        expect(onC('m-home', 'claude', 'qwen4-max', OLD)).toMatchObject({ sourceId: WORK, model: 'qwen4-max' })
+        expect(onC('m-home', 'claude', 'qwen4-max', OLD)?.fallback).toBeUndefined()
+        expect(onC('m-home', 'claude', claudeCatalogValue(OLD, 'qwen4-max'), undefined, 'switch')).toMatchObject({ sourceId: WORK, model: 'qwen4-max' })
+        // And in the picker, the row of the gateway that stayed is the session's.
+        const rows = claudePickerRows(c, 'm-home', allOnline, { model: 'qwen4-max', modelSourceId: OLD })
+        expect(rows.filter((row) => row.isCurrent).map((row) => row.value)).toEqual([claudeCatalogValue(WORK, 'qwen4-max')])
+        // dsh: a route of the catalog is named after its gateway's id; a value with the old one is the route that stayed.
+        Object.assign(c.sources.find((source) => source.id === DS)!, { formerIds: ['src_0ddba111'] })
+        const oldRoute = dshModelValue('hapi-0ddba111', 'deepseek-v4-flash')
+        expect(onC('m-home', 'dsh', oldRoute, 'src_0ddba111')).toMatchObject({ sourceId: DS })
+        expect(onC('m-home', 'dsh', oldRoute, 'src_0ddba111')?.fallback).toBeUndefined()
+        const dsh = dshPickerRows(c, 'm-home', allOnline, { model: oldRoute, modelSourceId: 'src_0ddba111' })
+        expect(dsh.filter((row) => row.isCurrent).map((row) => row.sourceId)).toEqual([DS])
+        // An id that names nothing is itself.
+        expect(accessTo(c, 'm-home', 'src_zzzzzzzz', 'claude', allOnline)).toEqual({ available: false, reasonCode: 'no-key' })
+    })
+
     it('lists for Claude Code with no session: no row marked as current, the page marks the one it is opened for', () => {
         const c = catalog()
         const rows = claudePickerRows(c, 'm-home', allOnline)

@@ -97,6 +97,23 @@ export function isActiveFor(catalog: ModelCatalog | null, machineId: string, age
     return status === 'managed' || status === 'routes' || status === 'unconfigured'
 }
 
+/**
+ * The gateway an id names in the catalog as it is now. When the catalog
+ * merges two gateways with one address it keeps one id and says which it
+ * swallowed (`formerIds`); a session that recorded the other id, or a dsh
+ * route named after it, means the gateway that stayed. Anything else is
+ * itself. (The catalog package's `canonicalGatewayId`, by this signature; a
+ * local copy until it is exported from `config/modelCatalog.ts`.)
+ */
+function canonicalGatewayId(catalog: ModelCatalog, id: string): string {
+    for (const source of catalog.sources) {
+        if (source.id === id) return id
+        const former = (source as { formerIds?: unknown }).formerIds
+        if (Array.isArray(former) && former.includes(id)) return source.id
+    }
+    return id
+}
+
 /** The catalog gateway behind the machine's fixed dsh route (its own `llm-deepseek`), on a machine whose dsh the catalog manages. */
 function ownSourceId(catalog: ModelCatalog, machineId: string, agent: CatalogAgent): string | undefined {
     const machineAgent = catalog.machines[machineId]?.[agent]
@@ -132,6 +149,8 @@ export function accessTo(
     agent: CatalogAgent,
     online: OnlineLookup
 ): GatewayAccess {
+    // An id the catalog merged away is the gateway that stayed.
+    sourceId = canonicalGatewayId(catalog, sourceId)
     const source = catalog.sources.find((candidate) => candidate.id === sourceId)
     if (!source || !source[agent]) return { available: false, reasonCode: 'no-key' }
     if (heldHere(catalog, machineId, agent).has(sourceId)) return { available: true }
@@ -274,7 +293,7 @@ function resolveClaudeTarget(
         return undefined
     }
     const usable = (sourceId: string | undefined): ModelCatalogSource | undefined => {
-        const source = catalog.sources.find((candidate) => candidate.id === sourceId)
+        const source = sourceId === undefined ? undefined : catalog.sources.find((candidate) => candidate.id === canonicalGatewayId(catalog, sourceId))
         return source && accessTo(catalog, machineId, source.id, 'claude', online).available ? source : undefined
     }
     const gatewayDefault = (source: ModelCatalogSource): ClaudeTarget => {
@@ -293,7 +312,7 @@ function resolveClaudeTarget(
     if (typeof model === 'string' && model.trim().length > 0) {
         const parsed = parseClaudeCatalogValue(model)
         if (parsed) {
-            askedSourceId = parsed.sourceId
+            askedSourceId = canonicalGatewayId(catalog, parsed.sourceId)
             askedModel = parsed.model
         } else if (CLAUDE_ALIASES.has(model)) {
             askedAlias = model
@@ -318,7 +337,7 @@ function resolveClaudeTarget(
         return { target: claudeTarget(source, row ?? null, claudeModel) }
     }
 
-    const lastSourceId = modelSourceId ?? undefined
+    const lastSourceId = modelSourceId ? canonicalGatewayId(catalog, modelSourceId) : undefined
     // The session's gateway is in the catalog, but cannot be used from this machine just now.
     const away = Boolean(lastSourceId) && catalog.sources.some((source) => source.id === lastSourceId) && !usable(lastSourceId)
     const lastSource = away ? undefined : usable(lastSourceId)
@@ -670,8 +689,9 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
 
     // (a) A route of the catalog.
     if (parsed && sourceIdOfCatalogRoute(parsed.route)) {
-        const sourceId = sourceIdOfCatalogRoute(parsed.route) as string
-        if (routes.some((route) => route.route === parsed.route)) {
+        // A route is named after its gateway's id; one named after an id the catalog merged away is the route that stayed.
+        const sourceId = canonicalGatewayId(catalog, sourceIdOfCatalogRoute(parsed.route) as string)
+        if (routes.some((route) => route.sourceId === sourceId)) {
             plan.sourceId = sourceId
         } else if (input.purpose === 'switch') {
             // Picked just now, and the gateway is not mounted on this machine: refuse the pick, never run something else.
@@ -863,7 +883,7 @@ export function dshPickerRows(
     // The gateway the session's model is on is the one its stored value names, when it names one — also when that
     // gateway cannot be used just now: the plan would move the session elsewhere when it next starts, but the list
     // shows where the model is (greyed, with the reason), not under the machine's own gateway as if it were usable.
-    const namedSourceId = parsed ? sourceIdOfCatalogRoute(parsed.route) : null
+    const namedSourceId = parsed && sourceIdOfCatalogRoute(parsed.route) ? canonicalGatewayId(catalog, sourceIdOfCatalogRoute(parsed.route) as string) : null
     const currentSourceId = namedSourceId ?? plan.sourceId
     const currentModelId = parsed?.modelId
     const isCurrent = (sourceId: string | null | undefined, modelId: string): { isCurrent?: true } =>
