@@ -113,17 +113,23 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     const initialState: AgentState = {};
     const initialModel = normalizeClaudeSessionModel(options.model);
     const initialEffort = normalizeClaudeSessionEffort(options.effort);
+    // Whether this wrapper can take the hub's plan is said by who started it, and said from the first
+    // metadata the session is reported with (see the capabilities write below for what it means).
+    const canTakeHubPlan = startedBy === 'runner';
+    const capabilitiesOfThisWrapper = { capabilities: { modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan } };
     const bootstrap = options.existingSessionId
         ? await bootstrapExistingSession({
             sessionId: options.existingSessionId,
             flavor: 'claude',
             startedBy,
-            workingDirectory
+            workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper
         })
         : await bootstrapSession({
             flavor: 'claude',
             startedBy,
             workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper,
             agentState: initialState,
             model: initialModel ?? undefined,
             effort: initialEffort ?? undefined,
@@ -143,13 +149,14 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     // never will: the session runs on what the machine has, and the hub must
     // not switch it to a gateway of another machine. Said either way, so that
     // what a wrapper of before claimed for this session is replaced rather
-    // than left standing. Written first, before any turn or config change can
-    // arrive; the later capabilities write below spreads what is there, so
-    // the flags stay.
-    const startedFromHubPlan = startedBy === 'runner';
+    // than left standing. It was already said in the first metadata the
+    // session was reported with (the bootstrap above); this write, before any
+    // turn or config change can arrive, says it again so that no other path
+    // can be the only one to have said it, and the later capabilities write
+    // below spreads what is here, so the flags stay.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: startedFromHubPlan, modelRelay: startedFromHubPlan }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan }
     }));
 
     const currentSessionRef: { current: Session | null } = { current: null };

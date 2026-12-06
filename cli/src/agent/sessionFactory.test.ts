@@ -568,6 +568,22 @@ describe('bootstrapExistingSession', () => {
         expect(metadata.capabilities?.terminal).toBe(true)
     })
 
+    it('puts the capabilities a caller hands in next to the terminal flag, so that the first metadata a session is reported with carries them whole; without any it is as it always was', () => {
+        const base = { flavor: 'claude', startedBy: 'runner' as const, workingDirectory: '/tmp/project', machineId: 'machine-1', now: 123 }
+        // The old call: nothing added.
+        expect(buildSessionMetadata(base).capabilities).toEqual({ terminal: true })
+        // A wrapper of this build the runner started says in its very first report that it can take the hub's plan.
+        expect(buildSessionMetadata({ ...base, metadataOverrides: { capabilities: { modelCatalogLaunch: true, modelRelay: true } } }).capabilities)
+            .toEqual({ terminal: true, modelCatalogLaunch: true, modelRelay: true })
+        // One started from a terminal says it cannot — the no must reach the hub as it is.
+        expect(buildSessionMetadata({ ...base, startedBy: 'terminal', metadataOverrides: { capabilities: { modelCatalogLaunch: false, modelRelay: false } } }).capabilities)
+            .toEqual({ terminal: true, modelCatalogLaunch: false, modelRelay: false })
+        // A caller that names the terminal flag itself still has its way, and other overrides spread as before.
+        expect(buildSessionMetadata({ ...base, metadataOverrides: { name: 'named', capabilities: { terminal: false, concurrentClients: true } } }).capabilities)
+            .toEqual({ terminal: false, concurrentClients: true })
+        expect(buildSessionMetadata({ ...base, metadataOverrides: { name: 'named' } }).name).toBe('named')
+    })
+
     it('reports the start marker of its own process next to hostPid', () => {
         // The runner compares this against the live PID before adopting an
         // untracked webhook, so a reused PID is never pinned to this session.

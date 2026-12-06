@@ -121,17 +121,23 @@ export async function runDsh(opts: {
         startingMode
     }
 
+    // Whether this wrapper can take the hub's plan is said by who started it, and said from the first
+    // metadata the session is reported with (see the capabilities write below for what it means).
+    const canTakeHubPlan = startedBy === 'runner'
+    const capabilitiesOfThisWrapper = { capabilities: { modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan } }
     const bootstrap = opts.existingSessionId
         ? await bootstrapExistingSession({
             sessionId: opts.existingSessionId,
             flavor: 'dsh',
             startedBy,
-            workingDirectory
+            workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper
         })
         : await bootstrapSession({
             flavor: 'dsh',
             startedBy,
             workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper,
             agentState: initialState,
             reservedSessionId: opts.reservedSessionId,
             model: opts.model,
@@ -165,12 +171,13 @@ export async function runDsh(opts: {
     // no plan and never will: the session runs on the machine's own route,
     // and the hub must not switch it to a gateway of another machine. Said
     // either way, so that what a wrapper of before claimed for this session
-    // is replaced rather than left standing. No other write here rebuilds
-    // `capabilities`.
-    const startedFromHubPlan = startedBy === 'runner'
+    // is replaced rather than left standing. It was already said in the first
+    // metadata the session was reported with (the bootstrap above); this
+    // write says it again so that no other path can be the only one to have
+    // said it. No other write here rebuilds `capabilities`.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: startedFromHubPlan, modelRelay: startedFromHubPlan }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))

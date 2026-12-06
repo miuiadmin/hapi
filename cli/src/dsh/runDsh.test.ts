@@ -51,13 +51,21 @@ const harness = vi.hoisted(() => {
         launcherLaunch: vi.fn(async () => {}),
         launcherConstructor: vi.fn(),
         launcherUpdateCatalogLaunch: vi.fn(),
-        warns: [] as unknown[][]
+        warns: [] as unknown[][],
+        /** What each start handed the bootstrap: the first metadata a session is reported with is built from it. */
+        bootstrapOptions: [] as Array<Record<string, unknown>>,
     }
 })
 
 vi.mock('@/agent/sessionFactory', () => ({
-    bootstrapExistingSession: harness.bootstrapExistingSession,
-    bootstrapSession: harness.bootstrapSession
+    bootstrapExistingSession: (...args: unknown[]) => {
+        harness.bootstrapOptions.push(args[0] as Record<string, unknown>)
+        return harness.bootstrapExistingSession(...args)
+    },
+    bootstrapSession: (...args: unknown[]) => {
+        harness.bootstrapOptions.push(args[0] as Record<string, unknown>)
+        return harness.bootstrapSession(...args)
+    }
 }))
 vi.mock('@/agent/runnerLifecycle', () => ({
     createRunnerLifecycle: harness.createRunnerLifecycle,
@@ -121,6 +129,7 @@ describe('runDsh', () => {
         harness.launcherConstructor.mockClear()
         harness.launcherUpdateCatalogLaunch.mockClear()
         harness.warns.length = 0
+        harness.bootstrapOptions.length = 0
         delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
@@ -388,6 +397,22 @@ describe('runDsh', () => {
             capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
             flavor: 'dsh',
         })
+    })
+
+    it('the very first metadata it reports a session with already says whether it can take the hub\'s plan — by who started it', async () => {
+        // The hub reads the first report at once; a wrapper that had not said it yet was taken for one from before the catalog.
+        harness.bootstrapOptions.length = 0
+        await launchFresh()
+        expect(harness.bootstrapOptions).toHaveLength(1)
+        expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: true, modelRelay: true } })
+        // Reopened by the runner: the same.
+        harness.bootstrapOptions.length = 0
+        await runDsh({ existingSessionId: 'hapi-session-dsh', resumeSessionId: 'dsh-session-1', startedBy: 'runner', startingMode: 'remote', workingDirectory: '/tmp/project' })
+        expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: true, modelRelay: true } })
+        // Started from a terminal (`hapi resume`): it cannot, from the first report.
+        harness.bootstrapOptions.length = 0
+        await runDsh({ existingSessionId: 'hapi-session-dsh', resumeSessionId: 'dsh-session-1', startedBy: 'terminal', startingMode: 'remote', workingDirectory: '/tmp/project' })
+        expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: false, modelRelay: false } })
     })
 
     it('a wrapper the runner started says it can take the hub\'s plan even when none came at the start; one started from a terminal says it cannot — and what the hub row remembers is replaced', async () => {

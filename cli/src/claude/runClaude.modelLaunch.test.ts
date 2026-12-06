@@ -16,12 +16,16 @@ import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelCo
 import { generateHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings'
 import { runClaude } from './runClaude'
 import { Session } from './session'
+import { buildSessionMetadata } from '@/agent/sessionFactory'
+import type { Metadata } from '@/api/types'
 import type { EnhancedMode } from './loop'
 
 const harness = vi.hoisted(() => {
     const rpcHandlers = new Map<string, (payload: unknown) => Promise<unknown>>()
     let userMessageHandler: ((message: unknown, localId?: string) => void) | null = null
     const generatedCalls: Array<{ options: Record<string, unknown>; path: string }> = []
+    /** What each start handed the bootstrap: the first metadata a session is reported with is built from it. */
+    const bootstrapOptions: Array<Record<string, unknown>> = []
     const metadataWrites: unknown[] = []
     // Mirrors ApiSessionClient.updateMetadata: mutators run in order against the local metadata.
     const state = { metadata: {} as Record<string, unknown> }
@@ -62,6 +66,7 @@ const harness = vi.hoisted(() => {
         sessionStub,
         state,
         metadataWrites,
+        bootstrapOptions,
         getUserMessageHandler: () => userMessageHandler,
         resetUserMessageHandler: () => { userMessageHandler = null },
         generatedCalls,
@@ -74,16 +79,14 @@ vi.mock('@/agent/sessionFactory', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/agent/sessionFactory')>()
     return {
         ...actual,
-        bootstrapSession: async () => ({
-            api: {},
-            session: harness.sessionStub,
-            sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} },
-        }),
-        bootstrapExistingSession: async () => ({
-            api: {},
-            session: harness.sessionStub,
-            sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} },
-        }),
+        bootstrapSession: async (options: Record<string, unknown>) => {
+            harness.bootstrapOptions.push(options)
+            return { api: {}, session: harness.sessionStub, sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} } }
+        },
+        bootstrapExistingSession: async (options: Record<string, unknown>) => {
+            harness.bootstrapOptions.push(options)
+            return { api: {}, session: harness.sessionStub, sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} } }
+        },
     }
 })
 
@@ -387,6 +390,38 @@ describe('runClaude model catalog launch plan', () => {
         expect(last.capabilities.modelRelay).toBe(true)
         expect(last.capabilities.terminal).toBe(true)
         expect(last.capabilities.conversationHistory).toBeDefined()
+    })
+
+    it('the very first metadata it reports a session with already says whether it can take the hub\'s plan — by who started it — so that the hub never takes a wrapper of this build for one from before the catalog', async () => {
+        // The hub reads the first report at once: a wrapper that said "here I am" and nothing about the two
+        // flags yet looked like a wrapper from before the catalog, and a switch to another machine's gateway
+        // was refused for good (session-started-before-catalog) a few milliseconds after the session opened.
+        const fromRunner = mkdtempSync(join(tmpdir(), 'hapi-claude-first-report-'))
+        dirs.push(fromRunner)
+        harness.bootstrapOptions.length = 0
+        await startWrapper({ workingDirectory: fromRunner, startedBy: 'runner', startingMode: 'remote' })
+        expect(harness.bootstrapOptions).toHaveLength(1)
+        const firstReport = buildSessionMetadata({
+            flavor: 'claude',
+            startedBy: 'runner',
+            workingDirectory: fromRunner,
+            machineId: 'machine-1',
+            now: 1,
+            metadataOverrides: harness.bootstrapOptions[0]!.metadataOverrides as Partial<Metadata> | undefined,
+        })
+        expect(firstReport.capabilities).toEqual({ terminal: true, modelCatalogLaunch: true, modelRelay: true })
+
+        // Reopened by the runner: the same, on the first write too.
+        harness.bootstrapOptions.length = 0
+        await startWrapper({ workingDirectory: fromRunner, startedBy: 'runner', startingMode: 'remote', existingSessionId: 'hapi-claude-launch-test' })
+        expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: true, modelRelay: true } })
+
+        // Started from a terminal (`hapi resume`): it cannot, from the first report.
+        harness.bootstrapOptions.length = 0
+        const fromTerminal = mkdtempSync(join(tmpdir(), 'hapi-claude-first-report-terminal-'))
+        dirs.push(fromTerminal)
+        await startWrapper({ workingDirectory: fromTerminal, startedBy: 'terminal', startingMode: 'remote' })
+        expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: false, modelRelay: false } })
     })
 
     it('without the runner\'s mark on its environment, a wrapper does not read its standard input: one started by the runner with a pipe that never ends there starts as before', async () => {
