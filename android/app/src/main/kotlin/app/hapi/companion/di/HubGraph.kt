@@ -34,7 +34,9 @@ import app.hapi.data.store.SessionStore
 import app.hapi.data.store.SessionTaskStore
 import app.hapi.data.store.StoreSyncTargets
 import app.hapi.data.store.WindowSnapshots
+import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.SyncEvent
+import app.hapi.protocol.wire.UpdateFeaturesRequest
 import coil.ImageLoader
 import coil.decode.SvgDecoder
 import java.io.Closeable
@@ -288,6 +290,23 @@ class HubGraph(
      * changed and after a gap ([syncTargets]).
      */
     val sessionTasks: SessionTaskStore = SessionTaskStore(api = session.api, scope = scope)
+
+    private val mutableFeatures = MutableStateFlow<FeaturesResponse?>(null)
+    /** Cached `GET /api/features` (`githubPrAwareness`, `prChipDisplay`, `inputTranslation`). */
+    val features: StateFlow<FeaturesResponse?> = mutableFeatures.asStateFlow()
+
+    /** Refreshes `/api/features` into [features] (used on list refresh and Settings open). */
+    suspend fun refreshFeatures(): FeaturesResponse =
+        session.api.getFeatures().also { mutableFeatures.value = it }
+
+    /** Patches `/api/features` and publishes the answer to [features] across list & chat. */
+    suspend fun patchFeatures(request: UpdateFeaturesRequest): FeaturesResponse =
+        session.api.patchFeatures(request).also { mutableFeatures.value = it }
+
+    /** Triggers a background `/api/features` refresh if not yet loaded or stale. */
+    fun refreshFeaturesAsync() {
+        scope.launch { runCatching { refreshFeatures() } }
+    }
 
     val syncTargets: SyncTargets = StoreSyncTargets(
         sessions = sessionStore,

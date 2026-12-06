@@ -74,6 +74,8 @@ data class SessionSummaryMetadata(
     val codexImportedAt: Long? = null,
     /** The last model error the agent hit — the list row's amber mark. Gone once acknowledged. */
     val lastModelError: LastModelError? = null,
+    /** `metadata.externalRefs`: linked GitHub PRs and cached forge snapshots. */
+    val externalRefs: List<GithubPrExternalRef>? = null,
 )
 
 /**

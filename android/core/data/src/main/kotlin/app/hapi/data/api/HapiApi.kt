@@ -84,8 +84,11 @@ import app.hapi.protocol.wire.ForkConversationResponse
 import app.hapi.protocol.wire.ForkPreviewRequest
 import app.hapi.protocol.wire.ForkPreviewResponse
 import app.hapi.protocol.wire.SetSessionTranslateInputRequest
+import app.hapi.protocol.wire.ExternalRefsResponse
 import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.UpdateFeaturesRequest
+import app.hapi.protocol.wire.UpsertExternalRefRequest
 import app.hapi.protocol.wire.HubSettingsResponse
 import app.hapi.protocol.wire.ReopenSessionResponse
 import app.hapi.protocol.wire.ResumeSessionRequest
@@ -790,6 +793,22 @@ class HapiApi internal constructor(
     /** `POST /api/sessions/:id/title-suggestion` — hub capability `titleSuggestion`. */
     suspend fun suggestSessionTitle(sessionId: String): SessionTitleSuggestionResponse =
         request("POST", url("api", "sessions", sessionId, "title-suggestion").build(), EMPTY_JSON)
+
+    /** `POST /api/sessions/:id/external-refs/upsert` (`upsertSessionExternalRef`). */
+    suspend fun upsertSessionExternalRef(sessionId: String, ref: GithubPrExternalRef): ExternalRefsResponse =
+        request(
+            "POST",
+            url("api", "sessions", sessionId, "external-refs", "upsert").build(),
+            UpsertExternalRefRequest(ref).toJsonBody(),
+        )
+
+    /** `POST /api/sessions/:id/external-refs/remove-primary` (`removePrimarySessionExternalRef`). */
+    suspend fun removePrimarySessionExternalRef(sessionId: String): ExternalRefsResponse =
+        request(
+            "POST",
+            url("api", "sessions", sessionId, "external-refs", "remove-primary").build(),
+            EMPTY_JSON,
+        )
 
     // --------------------------------------------------------- hub settings --
 

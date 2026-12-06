@@ -103,11 +103,16 @@ import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
 import app.hapi.companion.feature.sessions.DeleteSessionDialog
+import app.hapi.companion.feature.sessions.LinkPrDialog
+import app.hapi.companion.feature.sessions.LinkedPrMenuInfo
+import app.hapi.companion.feature.sessions.LinkedPrMenuSection
+import app.hapi.companion.feature.sessions.linkedPrMenuInfo
 import app.hapi.companion.feature.sessions.words
 import app.hapi.companion.feature.sessions.CursorReopenGateReason
 import app.hapi.companion.feature.sessions.RenameSessionDialog
 import app.hapi.companion.feature.sessions.SessionExportDialog
 import app.hapi.companion.feature.sessions.SessionExportSupport
+import app.hapi.protocol.wire.getPrimaryGithubPrRef
 import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
@@ -247,6 +252,7 @@ internal fun ChatScreen(
         if (cursorReopenGate.probeUnverified) stringResource(R.string.sessions_reopen_cursor_unverified) else null
     var configSheetOpen by remember { mutableStateOf(false) }
     var renameDialogOpen by remember { mutableStateOf(false) }
+    var linkPrDialogOpen by remember { mutableStateOf(false) }
     // The title the delete dialog was opened with: while its request is on its way the store
     // has already let the session go, and the dialog must keep saying what it is deleting.
     var deleteDialogTitle by remember { mutableStateOf<String?>(null) }
@@ -551,10 +557,23 @@ internal fun ChatScreen(
                 )
                 run {
                     val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
+                    val hubFeatures by viewModel.hubFeatures.collectAsState()
+                    val prAwarenessEnabled = hubFeatures?.githubPrAwareness?.enabled == true
+                    val linkedPr = if (prAwarenessEnabled) {
+                        linkedPrMenuInfo(state.header.externalRefs, hubFeatures?.prChipDisplay)
+                    } else {
+                        null
+                    }
                     // The concise view's switch in the settings page and this menu item are one stored preference.
                     val conciseView = LocalChatSettings.current.conciseView
                     SessionOverflowMenu(
                         active = state.header.active,
+                        linkedPr = linkedPr,
+                        onLinkPr = if (prAwarenessEnabled) {
+                            { linkPrDialogOpen = true }
+                        } else {
+                            null
+                        },
                         // Web terminalSupport gating: entry needs an active
                         // session AND a host that reports the capability.
                         onOpenTerminal = if (state.header.active && state.header.terminalSupported) onOpenTerminal else null,
@@ -928,6 +947,15 @@ internal fun ChatScreen(
             onConfirmGenerated = { text -> viewModel.updateSessionSummary(text) },
         )
     }
+    if (linkPrDialogOpen) {
+        val primaryPr = getPrimaryGithubPrRef(state.header.externalRefs)
+        LinkPrDialog(
+            currentPrimaryLabel = primaryPr?.let { "${it.repo}#${it.number}" },
+            onUpsert = viewModel::upsertExternalRef,
+            onRemovePrimary = if (primaryPr != null) viewModel::removePrimaryExternalRef else null,
+            onDismiss = { linkPrDialogOpen = false },
+        )
+    }
     deleteDialogTitle?.let { title ->
         DeleteSessionDialog(
             sessionTitle = title,
@@ -1030,6 +1058,8 @@ internal fun ChatScreen(
 @Composable
 private fun SessionOverflowMenu(
     active: Boolean,
+    linkedPr: LinkedPrMenuInfo? = null,
+    onLinkPr: (() -> Unit)? = null,
     onRename: () -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
@@ -1059,6 +1089,9 @@ private fun SessionOverflowMenu(
         onClick = { open = true },
     )
     HapiActionMenu(expanded = open, onDismissRequest = { open = false }) {
+        if (linkedPr != null) {
+            LinkedPrMenuSection(info = linkedPr, onOpen = { open = false })
+        }
         HapiActionMenuHeading()
         HapiActionMenuItem(
             text = stringResource(R.string.sessions_action_rename),
@@ -1069,6 +1102,17 @@ private fun SessionOverflowMenu(
             },
         )
         HapiActionMenuGap()
+        if (onLinkPr != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_menu_link_pr),
+                icon = HapiIcons.Edit,
+                onClick = {
+                    open = false
+                    onLinkPr()
+                },
+            )
+            HapiActionMenuGap()
+        }
         if (onOpenTerminal != null) {
             HapiActionMenuItem(
                 text = stringResource(R.string.chat_open_terminal),

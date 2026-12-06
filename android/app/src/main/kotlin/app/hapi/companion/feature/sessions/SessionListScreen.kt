@@ -137,6 +137,8 @@ import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.PrChipDisplayProfile
+import app.hapi.protocol.wire.getPrimaryGithubPrRef
 import app.hapi.protocol.wire.PendingRequest
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
@@ -221,6 +223,7 @@ fun SessionListScreen(
     var sheetRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var menuAt by remember { mutableStateOf<Offset?>(null) }
     var renameRow by remember { mutableStateOf<SessionRowUi?>(null) }
+    var linkPrRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var deleteRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var exportRow by remember { mutableStateOf<SessionRowUi?>(null) }
     /** The group whose actions menu is open (web `groupMenu`), where it was long-pressed, and its name as shown. */
@@ -328,6 +331,8 @@ fun SessionListScreen(
                         detailedStatus = state.detailedStatus,
                         searching = state.isSearching,
                         activeFirst = state.order.activeFirst,
+                        showPrChip = state.githubPrAwarenessEnabled,
+                        prChipDisplay = state.prChipDisplay,
                         onOpen = { sessionId ->
                             viewModel.onSessionOpened(sessionId)
                             onOpenSession(sessionId)
@@ -374,8 +379,13 @@ fun SessionListScreen(
             onDismissRequest = { sheetRow = null },
             anchor = menuAt?.let { HapiMenuAnchor.Point(it.x.roundToInt(), it.y.roundToInt()) } ?: HapiMenuAnchor.Point(206, 300),
         ) {
-            HapiActionMenuHeading()
             val close = { sheetRow = null }
+            if (state.githubPrAwarenessEnabled) {
+                linkedPrMenuInfo(row.summary.metadata?.externalRefs, state.prChipDisplay)?.let { info ->
+                    LinkedPrMenuSection(info = info, onOpen = close)
+                }
+            }
+            HapiActionMenuHeading()
             HapiActionMenuItem(
                 text = stringResource(R.string.sessions_action_rename),
                 icon = HapiIcons.Edit,
@@ -385,6 +395,18 @@ fun SessionListScreen(
                 },
             )
             HapiActionMenuGap()
+            if (state.githubPrAwarenessEnabled) {
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_menu_link_pr),
+                    icon = HapiIcons.Edit,
+                    modifier = Modifier.testTag("session-menu-link-pr"),
+                    onClick = {
+                        linkPrRow = row
+                        close()
+                    },
+                )
+                HapiActionMenuGap()
+            }
             HapiActionMenuItem(
                 text = stringResource(R.string.sessions_action_copy_reference),
                 icon = HapiIcons.Copy,
@@ -550,6 +572,19 @@ fun SessionListScreen(
             onConfirmGenerated = { text -> viewModel.updateSessionSummary(row.id, text) },
         )
     }
+    linkPrRow?.let { row ->
+        val primaryPr = getPrimaryGithubPrRef(row.summary.metadata?.externalRefs)
+        LinkPrDialog(
+            currentPrimaryLabel = primaryPr?.let { "${it.repo}#${it.number}" },
+            onUpsert = { ref -> viewModel.upsertExternalRef(row.id, ref) },
+            onRemovePrimary = if (primaryPr != null) {
+                { viewModel.removePrimaryExternalRef(row.id) }
+            } else {
+                null
+            },
+            onDismiss = { linkPrRow = null },
+        )
+    }
     deleteRow?.let { row ->
         DeleteSessionDialog(
             sessionTitle = row.title,
@@ -630,6 +665,10 @@ internal fun SessionRows(
     searching: Boolean = false,
     /** "Active first": a stopped session shows when it stopped. */
     activeFirst: Boolean = true,
+    /** Hub `githubPrAwareness.enabled` (shows PR chips on rows). */
+    showPrChip: Boolean = false,
+    /** Hub `prChipDisplay` profile overrides. */
+    prChipDisplay: PrChipDisplayProfile? = null,
     /** A fixed clock, for specimens; null = the list's own, ticked once a minute. */
     nowMs: Long? = null,
 ) {
@@ -671,6 +710,8 @@ internal fun SessionRows(
                                 detailedStatus = detailedStatus,
                                 now = now,
                                 showStoppedTime = showStoppedTime,
+                                showPrChip = showPrChip,
+                                prChipDisplay = prChipDisplay,
                                 onOpen = onOpen,
                                 onLongPress = onLongPress,
                                 onSwipePin = onSwipePin,
@@ -710,6 +751,8 @@ internal fun SessionRows(
                                             detailedStatus = detailedStatus,
                                             now = now,
                                             showStoppedTime = showStoppedTime,
+                                            showPrChip = showPrChip,
+                                            prChipDisplay = prChipDisplay,
                                         )
                                     }
                                 }
@@ -742,6 +785,8 @@ internal fun SessionRows(
                             detailedStatus = detailedStatus,
                             now = now,
                             showStoppedTime = showStoppedTime,
+                            showPrChip = showPrChip,
+                            prChipDisplay = prChipDisplay,
                         )
                     }
                 }
@@ -806,6 +851,8 @@ internal fun SessionRows(
                                         detailedStatus = detailedStatus,
                                         now = now,
                                         showStoppedTime = showStoppedTime,
+                                        showPrChip = showPrChip,
+                                        prChipDisplay = prChipDisplay,
                                     )
                                 }
                             }
@@ -838,6 +885,8 @@ private fun SessionRowsBlock(
     detailedStatus: Boolean,
     now: Long,
     showStoppedTime: Boolean,
+    showPrChip: Boolean,
+    prChipDisplay: PrChipDisplayProfile?,
     onOpen: (String) -> Unit,
     onLongPress: (SessionRowUi, Offset) -> Unit,
     onSwipePin: (SessionRowUi) -> Unit,
@@ -858,6 +907,8 @@ private fun SessionRowsBlock(
                 detailedStatus = detailedStatus,
                 now = now,
                 showStoppedTime = showStoppedTime,
+                showPrChip = showPrChip,
+                prChipDisplay = prChipDisplay,
             )
         }
     }
@@ -1106,6 +1157,8 @@ private fun SwipeableSessionRow(
     detailedStatus: Boolean = false,
     now: Long,
     showStoppedTime: Boolean = true,
+    showPrChip: Boolean = false,
+    prChipDisplay: PrChipDisplayProfile? = null,
 ) {
     val currentRow by rememberUpdatedState(row)
     val state = rememberSwipeToDismissBoxState(
@@ -1131,6 +1184,8 @@ private fun SwipeableSessionRow(
                 detailedStatus = detailedStatus,
                 now = now,
                 showStoppedTime = showStoppedTime,
+                showPrChip = showPrChip,
+                prChipDisplay = prChipDisplay,
             )
         }
     }
@@ -1258,6 +1313,8 @@ private fun SessionRow(
     detailedStatus: Boolean = false,
     now: Long,
     showStoppedTime: Boolean = true,
+    showPrChip: Boolean = false,
+    prChipDisplay: PrChipDisplayProfile? = null,
 ) {
     val summary = row.summary
     val newActivity = stringResource(R.string.sessions_item_new_activity)
@@ -1295,7 +1352,7 @@ private fun SessionRow(
         AgentIconWithPresence(row)
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime)
+            SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime, showPrChip, prChipDisplay)
             row.runningJob?.let { AttachedJobLine(it, now) }
             if (!meta.isNullOrEmpty()) MetaLine(meta)
         }
@@ -1403,6 +1460,8 @@ private fun SessionRowHeaderLine(
     detailedStatus: Boolean,
     now: Long,
     showStoppedTime: Boolean,
+    showPrChip: Boolean = false,
+    prChipDisplay: PrChipDisplayProfile? = null,
 ) {
     val summary = row.summary
     val tokens = MaterialTheme.hapiTokens
@@ -1507,6 +1566,13 @@ private fun SessionRowHeaderLine(
                     color = tokens.badgeWarningText,
                     maxLines = 1,
                     modifier = Modifier.testTag("session-pending-count"),
+                )
+            }
+            if (showPrChip) {
+                SessionPrChip(
+                    refs = summary.metadata?.externalRefs,
+                    profileOverrides = prChipDisplay,
+                    nowMs = now,
                 )
             }
             if (marks.running) {

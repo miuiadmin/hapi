@@ -108,9 +108,11 @@ import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
+import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.ForceStopRequest
 import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkPreviewResponse
+import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.MachineAgentQuotasResponse
@@ -259,6 +261,8 @@ data class ChatHeaderUi(
     val agentPty: Boolean = false,
     /** Hub-owned `metadata.translateInput` from the detail (the list summary does not carry it). */
     val translateInput: Boolean = false,
+    /** Linked external refs (`metadata.externalRefs`) from detail or list summary. */
+    val externalRefs: List<GithubPrExternalRef> = emptyList(),
 )
 
 /**
@@ -916,6 +920,9 @@ class ChatViewModel(
     val globalConnectionNotice: StateFlow<GlobalConnectionNotice?> = MutableStateFlow(null),
     /** Exponential backoff ladder for cold-open load failure retries (OPT-27). */
     private val coldOpenRetryDelaysMs: List<Long> = DEFAULT_COLD_OPEN_RETRY_DELAYS_MS,
+    /** Shared hub `/api/features` flow (`githubPrAwareness`, `prChipDisplay`). */
+    sharedFeatures: StateFlow<FeaturesResponse?>? = null,
+    private val refreshFeatures: (suspend () -> FeaturesResponse)? = null,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
     // executor. Share its lifetime, but serialize all history/lifecycle state
@@ -932,6 +939,10 @@ class ChatViewModel(
      */
     private val mutableAgentQuota = MutableStateFlow<List<AgentQuotaBucket>?>(null)
     val agentQuotaBuckets: StateFlow<List<AgentQuotaBucket>?> get() = mutableAgentQuota
+
+    private val localFeatures = MutableStateFlow<FeaturesResponse?>(null)
+    /** Hub `/api/features` (`githubPrAwareness`, `prChipDisplay`) for Link PR + overflow menu. */
+    val hubFeatures: StateFlow<FeaturesResponse?> = sharedFeatures ?: localFeatures.asStateFlow()
     private var agentQuotaJob: Job? = null
     private val workerContext = scope.coroutineContext.minusKey(Job)
     private val router = SyncEventRouter(syncTargets)
@@ -3820,13 +3831,25 @@ class ChatViewModel(
         runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed) }
     }
 
+    /** `POST /sessions/:id/external-refs/upsert` — links or updates the primary GitHub PR. */
+    suspend fun upsertExternalRef(ref: GithubPrExternalRef) {
+        runOnScope(scope) { sessionStore.upsertExternalRef(sessionId, ref) }
+    }
+
+    /** `POST /sessions/:id/external-refs/remove-primary` — unlinks the primary GitHub PR. */
+    suspend fun removePrimaryExternalRef() {
+        runOnScope(scope) { sessionStore.removePrimaryExternalRef(sessionId) }
+    }
+
     /** Explicit hub-owned `metadata.translateInput` wins; absent ⇒ the hub default (web parity). */
     private fun effectiveTranslateInput(explicit: Boolean?, hubDefault: Boolean): Boolean = explicit ?: hubDefault
 
     /** Best-effort feature discovery; a failure (or an older hub) leaves the toggle hidden. */
     private suspend fun loadFeatures() {
         try {
-            val available = api.getFeatures().inputTranslationAvailable
+            val loaded = (refreshFeatures ?: api::getFeatures)()
+            localFeatures.value = loaded
+            val available = loaded.inputTranslationAvailable
             mutableInputTranslationAvailable.value = available
             // Sessions without an explicit choice follow the hub default.
             if (available) translateInputByDefault.value = api.getPublicHubSettings().translateInputByDefault
@@ -6130,6 +6153,7 @@ class ChatViewModel(
             terminalSupported = detail?.metadata?.capabilities?.terminal ?: true,
             agentPty = detail?.metadata?.startingMode == "pty",
             translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),
+            externalRefs = detail?.metadata?.externalRefs ?: summary?.metadata?.externalRefs ?: emptyList(),
         )
     }
 

@@ -866,8 +866,7 @@ data class InputTranslationFeature(
 )
 
 /**
- * `GET /api/features` — only the fields a native client branches on;
- * `ignoreUnknownKeys` drops the rest (`prChipDisplay`).
+ * `GET /api/features` — only the fields a native client branches on.
  * [inputTranslation] is optional on the wire; absent ⇒ unavailable.
  */
 @Serializable
@@ -875,6 +874,8 @@ data class FeaturesResponse(
     val inputTranslation: InputTranslationFeature? = null,
     /** The hub's GitHub PR awareness; absent when it does not know the feature. */
     val githubPrAwareness: GithubPrAwarenessFeature? = null,
+    /** Estate-overridable PR chip display profile (`pr-chip-display.json`). */
+    val prChipDisplay: PrChipDisplayProfile? = null,
 ) {
     val inputTranslationAvailable: Boolean get() = inputTranslation?.available == true
 }

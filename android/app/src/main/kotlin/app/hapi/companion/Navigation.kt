@@ -1049,6 +1049,8 @@ private class SessionListViewModelHolder : ViewModel() {
             // / `groupSettings`): persisted per hub, as the web's localStorage is.
             groupCollapsePrefs = groupCollapsePrefs,
             groupDisplayPrefs = groupDisplayPrefs,
+            features = hubGraph.features,
+            onRefreshFeatures = hubGraph::refreshFeaturesAsync,
         ).also { model = it }
     }
 
@@ -1084,6 +1086,8 @@ private class ChatViewModelHolder(
         globalConnectionNotice = hubGraph.connectionChrome.notice,
         chatPrefs = DataStoreChatPrefs(appContext.hapiDataStore),
         agentQuotas = hubGraph.session.api::getMachineAgentQuotas,
+        sharedFeatures = hubGraph.features,
+        refreshFeatures = hubGraph::refreshFeatures,
     )
 
     /**
@@ -1291,8 +1295,8 @@ private class SettingsViewModelHolder(
         fetchHealth = { hubGraph.session.api.health() },
         fetchHubSettings = { hubGraph.session.api.getHubSettings() },
         putHubSettings = { request -> hubGraph.session.api.updateHubSettings(request) },
-        fetchFeatures = { hubGraph.session.api.getFeatures() },
-        patchFeatures = { request -> hubGraph.session.api.patchFeatures(request) },
+        fetchFeatures = { hubGraph.refreshFeatures() },
+        patchFeatures = { request -> hubGraph.patchFeatures(request) },
         scope = scope,
         probeHealth = probeHealth,
         fetchCursorRetry = { hubGraph.session.api.getPublicHubSettings().autoBridgeTransientModelErrors },

@@ -8,7 +8,10 @@ import app.hapi.data.store.SessionListStore
 import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.CursorChatStoreStatus
+import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.Machine
+import app.hapi.protocol.wire.PrChipDisplayProfile
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import app.hapi.protocol.wire.SessionSummary
@@ -200,6 +203,10 @@ data class SessionListUiState(
     val unreadCount: Int = 0,
     /** Hub advertises the AI title-suggestion endpoint (health capability). */
     val titleSuggestionAvailable: Boolean = false,
+    /** Hub `githubPrAwareness.enabled` (shows PR chips & Link PR menu actions). */
+    val githubPrAwarenessEnabled: Boolean = false,
+    /** Hub `prChipDisplay` profile overrides. */
+    val prChipDisplay: PrChipDisplayProfile? = null,
     /** Transient date-range lens (web `customStart`/`customEnd` `useState`); null = off, never persisted. */
     val dateRange: SessionDateRange? = null,
     /** Transient "Show" filter; the open session always stays listed. */
@@ -262,6 +269,7 @@ private data class LensesSnapshot(
     val titleSuggestionAvailable: Boolean = false,
     val sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
     val detailedStatus: Boolean = false,
+    val features: FeaturesResponse? = null,
 )
 
 /** Quiet, transient connection states (the failed-refresh offline notice is [SessionListUiState.isOffline]). */
@@ -327,6 +335,10 @@ class SessionListViewModel(
     private val sessionPreviewLimit: Flow<Int> = flowOf(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT),
     /** "Status: detailed" of Display settings (web `sessionListStatusMode === 'detailed'`). */
     private val detailedStatus: Flow<Boolean> = flowOf(false),
+    /** Shared hub `/api/features` state (`githubPrAwareness`, `prChipDisplay`). */
+    private val features: StateFlow<FeaturesResponse?> = MutableStateFlow(null),
+    /** Triggers a background `/api/features` refresh on entry / pull-to-refresh. */
+    private val onRefreshFeatures: (() -> Unit)? = null,
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
@@ -591,8 +603,10 @@ class SessionListViewModel(
         combine(showUnreadOnly, showActiveOnly, pinInProgress, grouped, _titleSuggestionAvailable) {
                 unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion ->
                 LensesSnapshot(unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion)
-        }.combine(combine(previewLimit, detailed) { limit, isDetailed -> limit to isDetailed }) { lenses, (limit, isDetailed) ->
-            lenses.copy(sessionPreviewLimit = limit, detailedStatus = isDetailed)
+        }.combine(combine(previewLimit, detailed, features) { limit, isDetailed, hubFeatures ->
+            Triple(limit, isDetailed, hubFeatures)
+        }) { lenses, (limit, isDetailed, hubFeatures) ->
+            lenses.copy(sessionPreviewLimit = limit, detailedStatus = isDetailed, features = hubFeatures)
         }.combine(clockTick) { lenses, _ -> lenses },
         orderStore.order,
     ) { (sessions, machines, lastSeen), selection, chrome, lenses, order ->
@@ -624,6 +638,8 @@ class SessionListViewModel(
             lastRefreshedAt = chrome.lastRefreshedAt,
             connectionStatus = chrome.connectionStatus,
             selectedSessionId = selection.selectedSessionId,
+            githubPrAwarenessEnabled = lenses.features?.githubPrAwareness?.enabled == true,
+            prChipDisplay = lenses.features?.prChipDisplay,
         )
     }.stateIn(
         scope = scope,
@@ -664,6 +680,7 @@ class SessionListViewModel(
      */
     fun refresh(showIndicator: Boolean = true) {
         refreshTimeZone()
+        onRefreshFeatures?.invoke()
         if (refreshJob?.isActive == true) {
             if (showIndicator) isRefreshing.value = true
             return
@@ -957,6 +974,16 @@ class SessionListViewModel(
      */
     suspend fun suggestSessionTitle(sessionId: String): String =
         sessionStore.suggestSessionTitle(sessionId)
+
+    /** `POST /sessions/:id/external-refs/upsert` — links or updates the primary GitHub PR. */
+    suspend fun upsertExternalRef(sessionId: String, ref: GithubPrExternalRef) {
+        runOnScope(scope) { sessionStore.upsertExternalRef(sessionId, ref) }
+    }
+
+    /** `POST /sessions/:id/external-refs/remove-primary` — unlinks the primary GitHub PR. */
+    suspend fun removePrimaryExternalRef(sessionId: String) {
+        runOnScope(scope) { sessionStore.removePrimaryExternalRef(sessionId) }
+    }
 
     /**
      * `DELETE /sessions/:id` with optimistic removal — suspending so the delete
