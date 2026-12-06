@@ -28,6 +28,7 @@ export default {
   'branch.filesNotice': 'ファイルはロールバックされません。worktree は現在の HEAD から開始され、未コミットの変更はコピーされません。',
   'branch.instruction': '新しいブランチでの最初の指示',
   'branch.create': 'ブランチを作成',
+  'branch.createFailed': 'ブランチを作成できませんでした。',
   'branch.source': 'この会話（表示テキスト）から分岐',
   'branch.uncertain': '起動結果が不明です。別のブランチを作成する前に、このセッションとキューに入っている指示を確認してください。',
   'message.fork': 'フォーク',

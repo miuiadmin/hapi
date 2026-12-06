@@ -28,6 +28,7 @@ export default {
   "branch.filesNotice": "Files are not rolled back. A worktree starts at current HEAD and does not copy uncommitted changes.",
   "branch.instruction": "First instruction in the new branch",
   "branch.create": "Create branch",
+  "branch.createFailed": "The branch could not be created.",
   "branch.source": "Branched from this conversation (visible text)",
   "branch.uncertain": "Launch outcome is uncertain. Inspect this session and its queued instruction before creating another branch.",
   'message.fork': 'Fork',

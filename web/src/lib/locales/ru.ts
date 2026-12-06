@@ -420,6 +420,7 @@ export default {
   'session.action.fork': 'Форк сессии',
   'session.action.forkNoCompleted': 'Нет завершённых ходов для создания ветки.',
   'dialog.sessionFork.completedDescription': 'Создать ветку до последнего завершённого хода. Текущий ход исключён; исходная сессия продолжит работу.',
+  'branch.createFailed': 'Не удалось создать ветку.',
   'session.action.forkRunning': 'Дождитесь завершения текущего хода, прежде чем создавать форк.',
 
   // Диалоги

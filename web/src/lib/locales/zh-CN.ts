@@ -28,6 +28,7 @@ export default {
   "branch.filesNotice": "文件不会回滚。Worktree 基于当前 HEAD 创建，不复制未提交改动。",
   "branch.instruction": "新分支的第一条指令",
   "branch.create": "创建分支",
+  "branch.createFailed": "没能创建分支。",
   "branch.source": "分叉来源（可见文本）",
   "branch.uncertain": "启动结果不确定。请先检查此会话和排队指令，再创建其他分支。",
   'message.fork': '分叉',
