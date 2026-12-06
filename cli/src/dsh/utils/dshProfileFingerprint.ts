@@ -30,16 +30,20 @@ import { resolveDshAcpCommand } from './dshBackend'
 export const DSH_PROFILE_TRACKED_FILES = [
     // cordis.yml is a generated empty root rewritten on every official boot.
     'package.json', 'cordis.patch.yml', 'pnpm-lock.yaml', '.hapi-reload',
+    // dsh reads this before any plugin loads to skip or enable bundles.
+    'compatibility.json',
     // The desired graph and the installed graph may change at different times.
     join('node_modules', '.pnpm', 'lock.yaml'),
 ] as const
 
 function resolveDshHomePath(env: NodeJS.ProcessEnv, home: string): string {
     const configured = env.DSH_HOME
-    if (!configured?.trim()) return join(home, '.dsh')
+    if (configured === undefined || !configured.trim()) return join(home, '.dsh')
     if (configured === '~') return home
     if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(home, configured.slice(2))
-    return resolve(configured.trim())
+    // The running DSH resolves $DSH_HOME verbatim, keeping any surrounding
+    // spaces; trimming here would fingerprint a different directory.
+    return resolve(configured)
 }
 
 function argumentPaths(args: readonly string[], name: string): string[] {
@@ -156,17 +160,32 @@ async function profileIsLocked(dir: string): Promise<boolean> {
  * live child from a half-installed graph. Read using the actual spawn inputs. */
 export async function readDshLaunchFingerprint(
     env: NodeJS.ProcessEnv,
-    options: { profileDir?: string; homePatchPath?: string } = {}
+    options: { profileDir?: string; homePatchPath?: string; extraEnvPaths?: string[] } = {}
 ): Promise<string | null> {
     const { command, args } = resolveDshAcpCommand(env)
     const dir = options.profileDir ?? resolveDshProfileDir(env)
-    if (await profileIsLocked(dir)) return null
+    const home = resolveDshHomePath(env, homedir())
+    if (await profileIsLocked(dir) || await fileIsBusy(join(home, 'compatibility.json.lock'))) return null
+    // dsh's own boot loads both .env layers before any plugin: the workspace
+    // layer (the ACP child's cwd) and the harness-home layer. Their content is
+    // hashed, never logged.
+    const envPaths = options.extraEnvPaths ?? [join(resolveDshHomePath(env, homedir()), '.env')]
     const patchPaths = [...argumentPaths(args, '--patch'), ...argumentPaths(args, '--config')].map(path => resolve(path))
     const parts = await Promise.all([
         readDshProfileFingerprint(dir, options.homePatchPath ?? resolveDshHomePatchPath(env)),
         runtimeFingerprint(command, env),
         Promise.all(patchPaths.map(async path => [path, await fileFingerprint(path)])),
+        Promise.all(envPaths.map(async path => [path, await fileFingerprint(path)])),
     ])
-    if (await profileIsLocked(dir)) return null
+    if (await profileIsLocked(dir) || await fileIsBusy(join(home, 'compatibility.json.lock'))) return null
     return createHash('sha256').update(JSON.stringify([dir, command, args, parts])).digest('hex')
+}
+
+async function fileIsBusy(path: string): Promise<boolean> {
+    try {
+        await lstat(path)
+        return true
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+    }
 }

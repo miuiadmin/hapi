@@ -20,7 +20,7 @@ describe('resolveDshProfileDir', () => {
 
     it('finds the home-level overlay under the default dsh home, or under $DSH_HOME', () => {
         expect(resolveDshHomePatchPath({}, '/home/tester')).toBe('/home/tester/.dsh/cordis.patch.yml')
-        expect(resolveDshHomePatchPath({ DSH_HOME: ' /opt/dsh-home ' }, '/home/tester')).toBe('/opt/dsh-home/cordis.patch.yml')
+        expect(resolveDshHomePatchPath({ DSH_HOME: '/opt/dsh-home' }, '/home/tester')).toBe('/opt/dsh-home/cordis.patch.yml')
     })
 })
 
