@@ -106,6 +106,8 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -124,6 +126,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -472,13 +475,21 @@ private class RecordingChatApi : ChatSessionApi {
     override suspend fun getSessionPiModels(sessionId: String): PiModelsResponse = piModelsResult
 
     var dshModelsResult: DshModelsResponse = DshModelsResponse(success = false, error = "not scripted")
-    override suspend fun getSessionDshModels(sessionId: String): DshModelsResponse = dshModelsResult
+    /** The dispatcher each call of the DSH list ran on (the screen's or the wire's: AND-5). */
+    val dshModelsDispatchers = mutableListOf<ContinuationInterceptor?>()
+    override suspend fun getSessionDshModels(sessionId: String): DshModelsResponse {
+        dshModelsDispatchers += coroutineContext[ContinuationInterceptor]
+        return dshModelsResult
+    }
 
     var claudeModelsResult: ClaudeModelsResponse = ClaudeModelsResponse(success = false, error = "not scripted")
     var claudeModelsFailure: Exception? = null
     val claudeModelCalls = MutableStateFlow(0)
+    /** The dispatcher each call of the Claude list ran on (AND-5). */
+    val claudeModelsDispatchers = mutableListOf<ContinuationInterceptor?>()
     override suspend fun getMachineClaudeModels(machineId: String): ClaudeModelsResponse {
         claudeModelCalls.value += 1
+        claudeModelsDispatchers += coroutineContext[ContinuationInterceptor]
         claudeModelsFailure?.let { throw it }
         return claudeModelsResult
     }
@@ -711,6 +722,9 @@ private class InteractionHarness(
     stoppedSends: AbortedSends? = null,
     /** The model's own scope; by default the test's background scope. A test that ends the screen for good cancels one of its own. */
     ownScope: CoroutineScope? = null,
+    /** The two dispatchers a test may tell apart: the one the screen's work runs on and the one the wire's requests are read on. */
+    screenDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
+    wireDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
 ) {
     val api = RecordingChatApi()
     val scope = ownScope ?: testScope.backgroundScope
@@ -747,8 +761,8 @@ private class InteractionHarness(
         scratchlistBlobFetcher = blobFetcher,
         scratchlistPickPreparer = pickPreparer,
         pipelineDispatcher = StandardTestDispatcher(testScope.testScheduler),
-        uiDispatcher = StandardTestDispatcher(testScope.testScheduler),
-        wireDispatcher = StandardTestDispatcher(testScope.testScheduler),
+        uiDispatcher = screenDispatcher,
+        wireDispatcher = wireDispatcher,
         draftSaveDebounceMs = 10,
         now = clock,
         localIdGenerator = { "local-${++localIdCounter}" },
@@ -3016,6 +3030,46 @@ class ChatViewModelInteractionTest {
         harness.viewModel.setEffort(null)
         harness.api.configCalls.first { "effort:null" in it }
         assertNull(harness.sessionStore.currentDetail(IX_SESSION)?.effort)
+    }
+
+    /**
+     * The two list requests read their answer on the wire dispatcher, not on
+     * the dispatcher the screen's own work runs on: a body that outlasts its
+     * headers cannot be read on the main thread (the owner's rule of
+     * 2026-12-05; found uncovered by the independent review, AND-5). With
+     * both dispatchers on the test's scheduler only their identity tells
+     * them apart.
+     */
+    @Test
+    fun `the dsh and claude lists are asked for on the wire dispatcher, not on the screen's`() = runTest {
+        val screen = StandardTestDispatcher(testScheduler, name = "screen")
+        val wire = StandardTestDispatcher(testScheduler, name = "wire")
+        val session = detail(flavor = "dsh", model = """["hapi-11111111","made-up-model"]""", machineId = "m1")
+        val harness = InteractionHarness(this, session, screenDispatcher = screen, wireDispatcher = wire)
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(DshModelSummary(modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up")),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        // The load runs on the test's scheduler: once it has run, the list was asked for.
+        harness.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(listOf<ContinuationInterceptor?>(wire), harness.api.dshModelsDispatchers)
+
+        // The same for the Claude list, on another screen.
+        val claude = InteractionHarness(
+            this, detail(flavor = "claude", model = "opus", machineId = "m1"), screenDispatcher = screen, wireDispatcher = wire,
+        )
+        claude.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true, catalogRevision = 3, availableModels = listOf(ClaudeModelSummary(value = "default")),
+        )
+        claude.viewModel.start()
+        claude.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        claude.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(listOf<ContinuationInterceptor?>(wire), claude.api.claudeModelsDispatchers)
     }
 
     @Test
