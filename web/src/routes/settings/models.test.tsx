@@ -106,6 +106,8 @@ const HOME_MAC: ModelCatalogMachineStatus = {
     },
     // The home machine owns the home gateway's keys, for both agents.
     holds: { claude: 'src_home001', dsh: ['src_home001'] },
+    lastReadError: null,
+    relayConnected: true,
 }
 
 const WORK_MAC: ModelCatalogMachineStatus = {
@@ -122,6 +124,8 @@ const WORK_MAC: ModelCatalogMachineStatus = {
         src_work001: { claude: ok, dsh: noKey, checkedAt: 1000 },
     },
     holds: { claude: 'src_work001', dsh: [] },
+    lastReadError: null,
+    relayConnected: true,
 }
 
 /** The hub's record of the home machine: a call it asked for, one that failed, and one the hub refused to pass on. */
@@ -141,6 +145,8 @@ const WORK_CALLS: ModelCallAuditResponse = { retainedDays: 7, calls: [] }
 function status(overrides: Partial<ModelCatalogStatusResponse> = {}): ModelCatalogStatusResponse {
     return {
         disabled: false,
+        broken: null,
+        unreadable: false,
         catalog: { revision: 3, updatedAt: 1000, sources: [HOME, WORK], models: MODELS },
         machines: [HOME_MAC, WORK_MAC],
         ...overrides,
@@ -193,7 +199,7 @@ describe('SettingsModelsPage (the tick list)', () => {
         discoverModelCatalogSource.mockResolvedValue(status())
         recollectModelCatalogMachine.mockResolvedValue(status())
         probeModelCatalogMachine.mockResolvedValue(status())
-        deleteModelCatalog.mockResolvedValue({ disabled: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        deleteModelCatalog.mockResolvedValue({ disabled: true, broken: null, unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
         setModelCatalogSourceAddress.mockResolvedValue(status())
         deleteModelCatalogSource.mockImplementation(async (sourceId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: status().catalog!.sources.filter((source) => source.id !== sourceId), models: MODELS.filter((model) => model.sourceId !== sourceId) } }))
         deleteModelCatalogModel.mockImplementation(async (modelId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: [HOME, WORK], models: MODELS.filter((model) => model.id !== modelId) } }))
@@ -204,6 +210,8 @@ describe('SettingsModelsPage (the tick list)', () => {
     it('says the list is turned off and stays off, and no longer promises that machines are read by themselves', async () => {
         getModelCatalog.mockResolvedValue({
             disabled: true,
+            broken: null,
+            unreadable: false,
             catalog: null,
             machines: [
                 { ...HOME_MAC, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
@@ -221,6 +229,8 @@ describe('SettingsModelsPage (the tick list)', () => {
     it('says the machines are read by themselves while nothing has come from them yet', async () => {
         getModelCatalog.mockResolvedValue({
             disabled: false,
+            broken: null,
+            unreadable: false,
             catalog: null,
             machines: [
                 { ...HOME_MAC, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
