@@ -542,6 +542,59 @@ struct ClaudeCatalogPickerTests {
         )
         #expect(plain.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
         #expect(plain.model == "sonnet")
+        // So does a revision that came with no rows: not a Default-only menu.
+        let bare = buildSessionConfigState(
+            detail: claudeSession(model: "sonnet"), summary: nil,
+            codexModels: .idle,
+            claudeModels: .loaded(ClaudeModelsResponse(success: true, catalogRevision: 9, availableModels: []))
+        )
+        #expect(bare.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(bare.model == "sonnet")
+        #expect(!bare.modelOptionsLoading && !bare.modelLoadFailed)
+    }
+
+    @Test func theSheetPassesTheSessionsGatewayToTheRows() {
+        // Two gateways list a model of the same name. The sheet hands the
+        // session's gateway (`metadata.modelSourceId`) to the row builder,
+        // so the menu stands on the session's row, not the first gateway's.
+        let response = ClaudeModelsResponse(
+            success: true,
+            catalogRevision: 3,
+            availableModels: [
+                ClaudeModelSummary(value: "default", displayName: "a-small"),
+                ClaudeModelSummary(value: Self.aShared, displayName: "Shared",
+                                  sourceId: "src_aaaaaaaa", sourceName: "Gateway A", available: true),
+                ClaudeModelSummary(value: Self.bShared, displayName: "Shared",
+                                  sourceId: "src_bbbbbbbb", sourceName: "Gateway B", available: true),
+            ]
+        )
+        let onB = buildSessionConfigState(
+            detail: claudeSession(model: "shared", modelSourceId: "src_bbbbbbbb"), summary: nil,
+            codexModels: .idle, claudeModels: .loaded(response)
+        )
+        #expect(onB.model == Self.bShared)
+        let onA = buildSessionConfigState(
+            detail: claudeSession(model: "shared", modelSourceId: "src_aaaaaaaa"), summary: nil,
+            codexModels: .idle, claudeModels: .loaded(response)
+        )
+        #expect(onA.model == Self.aShared)
+    }
+
+    @Test func aRevisionWithoutRowsKeepsTheBuiltInRows() {
+        // A revision with no rows reads as "not answering": the built-in
+        // rows stand in — in the sheet and in the create form alike.
+        let empty = ClaudeModelsResponse(success: true, catalogRevision: 9, availableModels: [])
+        #expect(!ClaudeModelCatalog.isAnswering(empty))
+        #expect(!ClaudeModelCatalog.isAnswering(ClaudeModelsResponse(success: true, catalogRevision: 9)))
+        let rows = ClaudeModelCatalog.sessionOptions(
+            response: empty, currentModel: "sonnet", currentSourceId: "src_aaaaaaaa"
+        )
+        #expect(rows.options == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(rows.currentValue == "sonnet")
+        let form = ClaudeModelCatalog.newSessionOptions(
+            response: empty, selectedModel: "haiku", notListedSuffix: Self.notListed
+        )
+        #expect(form == NewSessionCatalogs.claudeModels)
     }
 
     @Test func machineClaudeModelsHitsTheMachineRoute() async throws {
