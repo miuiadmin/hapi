@@ -42,6 +42,13 @@ export function handLaunchPlanToWrapper(
     try {
         stdin.end(JSON.stringify(launch))
     } catch (error) {
+        // The pipe is ended whatever happened: the wrapper reads it to its end before it does anything,
+        // and must not be left waiting for an end that never comes.
+        try {
+            stdin.end()
+        } catch {
+            // Already closed.
+        }
         log.warn(`[RUNNER RUN] The session's launch plan could not be handed over on the session's standard input (${describe(error as NodeJS.ErrnoException)}); the session starts without a plan`)
     }
 }

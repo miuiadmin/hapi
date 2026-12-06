@@ -393,4 +393,21 @@ describeWhereTheOsShowsIt('a real wrapper process started the way the runner sta
         expect(launchPlanStdio(undefined)).toBe('ignore')
         expect(launchPlanStdio(PLAN)).toBe('pipe')
     })
+
+    it('a plan that cannot be written at all still ends the pipe: the wrapper is never left waiting for its end', () => {
+        const stdin = makeFakeStdin()
+        const warn = vi.fn()
+        // Nothing the hub sends looks like this, but what cannot be written must not hang the session.
+        handLaunchPlanToWrapper({ stdin: stdin as unknown as ChildProcess['stdin'] }, { not: 1n }, { warn })
+        expect(stdin.ended).toBe(true)
+        expect(stdin.written).toEqual([])
+        expect(warn).toHaveBeenCalledOnce()
+        expect(String(warn.mock.calls[0]![0])).toMatch(/launch plan could not be handed over .*\(TypeError\)/)
+    })
+
+    it('a child without a pipe (started without a plan) is left alone', () => {
+        const warn = vi.fn()
+        handLaunchPlanToWrapper({ stdin: null }, PLAN, { warn })
+        expect(warn).not.toHaveBeenCalled()
+    })
 })
