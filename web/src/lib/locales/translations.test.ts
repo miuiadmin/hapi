@@ -429,6 +429,24 @@ describe('waiting messages copy', () => {
     })
 })
 
+describe('the model list\'s key families', () => {
+    // Everything the model settings page, the conversation's model menu, the new-session form's
+    // model field and the model catalog dialogs say. A key one locale lacks falls back to English
+    // silently; a key only one locale has is a typo in a key name.
+    const prefixes = ['modelCatalog.', 'composer.modelPicker.', 'settings.models.', 'newSession.claudeModel.']
+    const familyKeys = (dict: Record<string, string>) => (
+        Object.keys(dict).filter((key) => prefixes.some((prefix) => key.startsWith(prefix))).sort()
+    )
+
+    it('carry the same keys in all four locales', () => {
+        const english = familyKeys(en)
+        expect(english.length).toBeGreaterThanOrEqual(120)
+        for (const [locale, dict] of locales) {
+            expect(familyKeys(dict), `${locale} has the same keys as en`).toEqual(english)
+        }
+    })
+})
+
 describe('model settings copy', () => {
     const english: Record<string, string> = en
     const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
