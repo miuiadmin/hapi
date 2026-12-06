@@ -346,10 +346,11 @@ export const WRITE_REQUEST_TIMEOUT_MS = 30_000
  * with the hub's model catalog (`SyncEngine.CAPABILITY_WAIT_MS`, in
  * `hub/src/sync/syncEngine.ts`; only a process that has not said yet is waited
  * for), then the SetSessionConfig RPC the hub waits 30 s for
- * (`DEFAULT_RPC_TIMEOUT_MS`, in `shared/src/rpcMethods.ts`). A Claude session that
- * has to be restarted on the plan answers once it is back, so a slow machine takes
- * the hub past 30 s. A page that gave up at the ordinary 30 s said "no answer" of a
- * switch that landed a second later. The two numbers are mirrored here: change
+ * (`DEFAULT_RPC_TIMEOUT_MS`, in `shared/src/rpcMethods.ts`). The session's process
+ * answers once it has taken the plan in — it does not wait for the Claude Code
+ * restart that the next prompt starts — so only a process that is slow to answer at
+ * all takes the hub past 30 s; when it does, a page that had given up at the
+ * ordinary 30 s said "no answer" of a switch that landed a moment later. The two numbers are mirrored here: change
  * them together. (`setModelReasoningEffort` and `setEffort` are not picks and keep
  * the ordinary timeout.)
  */
