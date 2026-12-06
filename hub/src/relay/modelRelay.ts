@@ -902,6 +902,16 @@ export class ModelRelayService {
             this.finish(stream, 'error', 'a frame to the holder was dropped', 'holder-frame-dropped')
             this.closeController(stream)
             this.dropConnection(holder)
+            // Nothing of a call that is over is armed below: the keep-alive and the waits are for a call that goes on,
+            // and `finish` has run — set here, the keep-alive would never be cleared, and would hold the call for good.
+            return new Response(answer, {
+                status: 200,
+                headers: {
+                    'content-type': 'application/vnd.hapi.model-relay',
+                    'cache-control': 'no-cache',
+                    'x-accel-buffering': 'no',
+                },
+            })
         }
         stream.keepAlive = setInterval(() => this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.KEEP_ALIVE, {})), MODEL_RELAY_KEEP_ALIVE_MS)
         stream.ackTimer = setTimeout(() => {

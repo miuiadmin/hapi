@@ -6,9 +6,13 @@ import { join } from 'node:path'
 import {
     MODEL_CALL_ADDRESS_RATE,
     MODEL_CALL_REASON_CODES,
+    MODEL_RELAY_ACK_TIMEOUT_MS,
+    MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
     MODEL_RELAY_MAX_BODY_BYTES,
+    MODEL_RELAY_MAX_CALL_MS,
+    MODEL_RELAY_TTFB_TIMEOUT_MS,
     type ModelCallAuditRow,
     type ModelCatalog,
 } from '@hapi/protocol/modelCatalog'
@@ -245,6 +249,62 @@ const brief = (row: ModelCallAuditRow) => ({ sessionId: row.sessionId, caller: r
 const why = (row: ModelCallAuditRow) => ({ end: row.end, reason: row.reason, reasonCode: row.reasonCode ?? null, status: row.status ?? null })
 const MESSAGES = '/v1/messages'
 const BODY = '{"model":"qwen4-max"}'
+
+// ---------------------------------------------------------------------------
+// What the hub arms while a call is made
+// ---------------------------------------------------------------------------
+
+type Timer = ReturnType<typeof setInterval>
+/** An interval or a timeout the hub set: which, with what delay, and whether it cleared it since. */
+interface Armed { kind: 'interval' | 'timeout'; ms: number; cleared: boolean }
+interface Watch {
+    /** Every interval and timeout set since the watch began, in order. */
+    made: () => Armed[]
+    /** The timers are the hub's own again: nothing more is recorded, what was recorded stays. */
+    restore: () => void
+    /** Clears what was made and still stands, so that a test leaves no timer of its own behind. */
+    dispose: () => void
+}
+
+/**
+ * What the hub arms with `setInterval` and `setTimeout` until `restore`: every timer it sets, with its
+ * delay. Begun around a call alone, it counts the call's timers and not what a runner's socket has of its own (its ping).
+ */
+function watchTimers(): Watch {
+    const made = new Map<Timer, { kind: 'interval' | 'timeout'; ms: number }>()
+    const cleared = new Set<Timer>()
+    const real = { setInterval, setTimeout, clearInterval, clearTimeout }
+    const intervalSpy = spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void, ms?: number) => {
+        const timer = real.setInterval(fn, ms)
+        made.set(timer, { kind: 'interval', ms: ms ?? 0 })
+        return timer
+    }) as typeof setInterval)
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        const timer = real.setTimeout(fn, ms)
+        made.set(timer, { kind: 'timeout', ms: ms ?? 0 })
+        return timer
+    }) as typeof setTimeout)
+    const unIntervalSpy = spyOn(globalThis, 'clearInterval').mockImplementation(((timer: Timer) => { cleared.add(timer); real.clearInterval(timer) }) as typeof clearInterval)
+    const unTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(((timer: Timer) => { cleared.add(timer); real.clearTimeout(timer) }) as typeof clearTimeout)
+    return {
+        made: () => [...made].map(([timer, what]) => ({ ...what, cleared: cleared.has(timer) })),
+        restore: () => { intervalSpy.mockRestore(); timeoutSpy.mockRestore(); unIntervalSpy.mockRestore(); unTimeoutSpy.mockRestore() },
+        dispose: () => { for (const timer of made.keys()) { real.clearInterval(timer); real.clearTimeout(timer) } },
+    }
+}
+
+/**
+ * What the hub goes on listening for on the session's request signal from here on: one entry per listener
+ * it adds to that signal.
+ */
+function earsOn(signal: AbortSignal): string[] {
+    const heard: string[] = []
+    const add = signal.addEventListener.bind(signal) as (type: string, listener: unknown, options?: unknown) => void
+    Object.defineProperty(signal, 'addEventListener', {
+        value: (type: string, listener: unknown, options?: unknown) => { heard.push(type); add(type, listener, options) },
+    })
+    return heard
+}
 
 afterEach(async () => {
     for (const socket of live) {
@@ -1014,6 +1074,63 @@ describe('what the hub sends a runner', () => {
         expect(sent(work)).toEqual([])
         expect(rows(h).map((row) => [row.end, row.reason])).toEqual([['error', 'a frame to the holder was dropped']])
         expect(work.closed?.code).toBe(4002)
+    })
+
+    it('a frame Bun could not queue: the call that ends for it is not armed — no keep-alive, no wait and no ear on the session\'s signal is left to outlive it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const req = request(token, 'claude', WORK, MESSAGES, { body: BODY })
+        const heard = earsOn(req.signal)
+        const watch = watchTimers()
+        try {
+            work.drop = 'binary'
+            const response = await call(h, req, 'claude', WORK, MESSAGES)
+            expect(await readAnswer(response.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key could not be reached just now" } }], ended: true })
+            expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+            expect(rows(h).map((row) => [row.end, row.reasonCode])).toEqual([['error', 'holder-frame-dropped']])
+            // The call ended as it was made. The keep-alive and the waits are for a call that goes on, and `finish` has
+            // already run: armed after it, the keep-alive would never be cleared, and would hold the whole call for good.
+            expect(watch.made()).toEqual([])
+            expect(heard).toEqual([])
+        } finally {
+            watch.restore()
+            watch.dispose()
+        }
+    })
+
+    it('for contrast, a call handed in full is armed as it should be — the keep-alive, the waits, an ear on the session\'s signal — and every bit of it is down once the call ends', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const req = request(token, 'claude', WORK, MESSAGES, { body: BODY })
+        const heard = earsOn(req.signal)
+        const watch = watchTimers()
+        try {
+            const response = await call(h, req, 'claude', WORK, MESSAGES)
+            // Armed while the call was made, in this order, none of it down yet; and the session's signal is listened to.
+            expect(watch.made()).toEqual([
+                { kind: 'interval', ms: MODEL_RELAY_KEEP_ALIVE_MS, cleared: false },
+                { kind: 'timeout', ms: MODEL_RELAY_ACK_TIMEOUT_MS, cleared: false },
+                { kind: 'timeout', ms: MODEL_RELAY_TTFB_TIMEOUT_MS, cleared: false },
+                { kind: 'timeout', ms: MODEL_RELAY_MAX_CALL_MS, cleared: false },
+            ])
+            expect(heard).toEqual(['abort'])
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200, headers: {} }))
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+            expect(await readAnswer(response.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.HEAD, payload: { status: 200, headers: {} } }, { type: MODEL_RELAY_FRAME.END, payload: {} }], ended: true })
+            // The head ended the waits for the runner's word and the gateway's first byte, and began the one for the stream falling silent; the end took down the rest.
+            expect(watch.made()).toEqual([
+                { kind: 'interval', ms: MODEL_RELAY_KEEP_ALIVE_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_ACK_TIMEOUT_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_TTFB_TIMEOUT_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_MAX_CALL_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_DATA_IDLE_TIMEOUT_MS, cleared: true },
+            ])
+        } finally {
+            watch.restore()
+            watch.dispose()
+        }
     })
 
     it('a register or a revoke that cannot be queued closes the socket: the runner comes back, and is told every token again', () => {
