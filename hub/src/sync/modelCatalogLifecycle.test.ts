@@ -381,6 +381,27 @@ describe('what the hub hands out', () => {
         // Everything fits: the order is kept.
         expect(pickPlanModels(['a', 'b', 'c'], () => false, () => true, 500)).toEqual(['a', 'b', 'c'])
     })
+
+        it('does not hand out a plan that does not fit the contract — whatever makes it not fit — and asks for no token for it', async () => {
+            const h = await setupWith(200)
+            const errors: string[] = []
+            const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+            // The plan is checked by the contract before it goes out; here the check says no, as it would for a plan too large to carry.
+            h.service = new ModelCatalogService({ ...h.deps, launchPlanParses: () => false })
+            try {
+                const plan = await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 'sess-1', purpose: 'spawn' })
+                expect(plan).toEqual({ sourceId: null, ownGateway: false })
+                expect(h.tokens).toEqual([])
+                expect(errors.join('\n')).toContain('does not fit the contract')
+            } finally {
+                spy.mockRestore()
+            }
+            // The same catalog, checked by the contract itself: the plan goes out, and a token is asked for it.
+            h.service = new ModelCatalogService(h.deps)
+            expect((await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 'sess-1', purpose: 'spawn' }))?.launch).toBeDefined()
+            expect(h.tokens).toHaveLength(1)
+        })
+
     it('offers another machine\'s loopback gateway through the hub while the machine holding its key is connected, and probes it only from that machine', async () => {
         const h = await setup()
         h.reports['m-home'] = claudeOn('http://127.0.0.1:4000', ['home-local-1'])

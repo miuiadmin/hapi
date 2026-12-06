@@ -100,6 +100,11 @@ export interface ModelCatalogServiceDeps {
     /** Calls between runners: gives a session its token for the gateways whose key is on another machine. Absent in a hub without the relay. */
     relay?: ModelRelayService | null
     now?: () => number
+    /**
+     * Whether a launch plan fits the contract, as the hub checks every plan before it hands it out. Default: the
+     * contract's own schema. Given so that what happens to a plan that does not fit can be told apart from the plans.
+     */
+    launchPlanParses?: (launch: ModelLaunchPlan) => boolean
 }
 
 export interface SpawnPlanContext {
@@ -656,9 +661,10 @@ export class ModelCatalogService {
         })
         // A plan the contract would refuse is never handed out: the runner would refuse the whole session
         // ("Invalid session launch plan"). Checked before a session token is asked for.
-        if (plan.launch && !ModelLaunchPlanSchema.safeParse(plan.launch).success) {
-            const issues = ModelLaunchPlanSchema.safeParse(plan.launch)
-            const why = issues.success ? '' : (issues.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).slice(0, 3).join('; '))
+        const fitsContract = this.deps.launchPlanParses ?? ((launch: ModelLaunchPlan) => ModelLaunchPlanSchema.safeParse(launch).success)
+        if (plan.launch && !fitsContract(plan.launch)) {
+            const parsed = ModelLaunchPlanSchema.safeParse(plan.launch)
+            const why = parsed.success ? 'it did not pass the check the hub was given' : (parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).slice(0, 3).join('; '))
             console.error(`[MODEL CATALOG] the launch plan for a ${ctx.agent} session on machine ${ctx.machineId} does not fit the contract (${why}); it is not handed out and the session starts as without the catalog`)
             return { sourceId: null, ownGateway: false }
         }
