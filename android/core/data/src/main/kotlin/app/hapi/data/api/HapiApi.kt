@@ -1122,7 +1122,7 @@ class HapiApi internal constructor(
     }
 
     override suspend fun updateBotItem(botId: String, itemId: String, request: UpdateBotItemRequest) {
-        request<Unit>("PATCH", url("api", "bots", botId, "items", itemId).build(), request.toJsonBody())
+        request<Unit>("PATCH", url("api", "bots", botId, "items", itemId).build(), request.toJsonObject().toJsonBody())
     }
 
     override suspend fun commentBotItem(botId: String, itemId: String, request: BotItemCommentRequest) {

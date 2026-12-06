@@ -1,9 +1,14 @@
 package app.hapi.protocol.wire
 
+import java.time.ZoneId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 
 class BotsTest {
 
@@ -101,5 +106,40 @@ class BotsTest {
         )
         assertEquals(1, list.bots.size)
         assertEquals(2, list.bots.single().counts.needsYou)
+    }
+
+    @Test
+    fun `splitBotItems snooze helpers validation and UpdateBotItemRequest json`() {
+        val now = 1_700_000_000_000L
+        val qItem = BotItem(id = "i1", botId = "b1", sessionId = "s1", number = 1, title = "Q", status = "needs_you")
+        val snoozedItem = BotItem(id = "i2", botId = "b1", sessionId = "s1", number = 2, title = "Snoozed", status = "waiting", snoozedUntil = now + 60_000L)
+        val workingItem = BotItem(id = "i3", botId = "b1", sessionId = "s1", number = 3, title = "Work", status = "working")
+        val doneItem = BotItem(id = "i4", botId = "b1", sessionId = "s1", number = 4, title = "Done", status = "done")
+        val needsYou = listOf(NeedsYouEntry(kind = "question", itemId = "i1", number = 1, title = "Q"))
+
+        val split = splitBotItems(listOf(qItem, snoozedItem, workingItem, doneItem), needsYou)
+        // Question item is on Needs you; unsnoozed sorts before snoozed.
+        assertEquals(listOf("i3", "i2"), split.inProgress.map { it.id })
+        assertEquals(listOf("i4"), split.done.map { it.id })
+
+        assertTrue(isBotItemSnoozed(snoozedItem, now))
+        assertFalse(isBotItemSnoozed(snoozedItem, now + 120_000L))
+        assertEquals(now + SNOOZE_ONE_HOUR_MS, snoozeOneHourFrom(now))
+        assertTrue(tomorrowNineAm(now, ZoneId.of("UTC")) > now)
+
+        assertEquals(BotItemDraftError.TITLE_REQUIRED, validateBotItemTitle("  "))
+        assertNull(validateBotItemTitle("Ship release"))
+        assertEquals(BotItemDraftError.COMMENT_REQUIRED, validateBotItemComment(" "))
+        assertNull(validateBotItemComment("Looks good"))
+
+        assertEquals(BotWorkerActivity.BUSY, botWorkerActivity(BotWorker(sessionId = "w1", active = true, thinking = true)))
+        assertEquals(BotWorkerActivity.STOPPED, botWorkerActivity(BotWorker(sessionId = "w1", active = false, thinking = true)))
+
+        val unsnoozeJson = UpdateBotItemRequest(snoozedUntil = OptionalField.Present(null)).toJsonObject()
+        assertEquals(JsonNull, unsnoozeJson["snoozedUntil"])
+        assertNull(unsnoozeJson["status"])
+        val statusJson = UpdateBotItemRequest(status = "done").toJsonObject()
+        assertEquals(JsonPrimitive("done"), statusJson["status"])
+        assertFalse("snoozedUntil" in statusJson)
     }
 }

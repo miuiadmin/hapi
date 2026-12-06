@@ -1090,6 +1090,8 @@ private class ChatViewModelHolder(
         agentQuotas = hubGraph.session.api::getMachineAgentQuotas,
         sharedFeatures = hubGraph.features,
         refreshFeatures = hubGraph::refreshFeatures,
+        botStore = hubGraph.botStore,
+        botApi = hubGraph.session.api,
     )
 
     /**
