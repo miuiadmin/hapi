@@ -1,0 +1,603 @@
+import { afterEach, describe, expect, it } from 'bun:test'
+import { Database } from 'bun:sqlite'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { WriteGate, HESITATION_MS, QUEUE_MAX_ITEMS, QUEUE_MAX_PER_KEY, BUSY_TIMEOUT_MS } from './writeGate'
+
+const busy = (code = 'SQLITE_BUSY'): Error => Object.assign(new Error('database is locked'), { code })
+
+/** The hub's clock and timers, in the test's hands: `after(ms)` moves time forward, running what is due on the way. */
+function clockInHand(): { now: () => number; setTimer: (fn: () => void, ms: number) => unknown; clearTimer: (timer: unknown) => void; after: (ms: number) => void; pending: () => number; probesAt: () => number[] } {
+    let now = 1_000_000
+    let seq = 1
+    const timers = new Map<number, { due: number; fn: () => void }>()
+    return {
+        now: () => now,
+        setTimer: (fn, ms) => {
+            const id = seq++
+            timers.set(id, { due: now + Math.max(0, ms), fn })
+            return id
+        },
+        clearTimer: (timer) => {
+            timers.delete(timer as number)
+        },
+        after: (ms) => {
+            const target = now + ms
+            for (;;) {
+                const next = [...timers].filter(([, timer]) => timer.due <= target).sort((a, b) => a[1].due - b[1].due || a[0] - b[0])[0]
+                if (!next) break
+                timers.delete(next[0])
+                now = Math.max(now, next[1].due)
+                next[1].fn()
+            }
+            now = target
+        },
+        pending: () => timers.size,
+        probesAt: () => [],
+    }
+}
+
+interface Rig {
+    hub: Database
+    other: Database
+    gate: WriteGate
+    lines: string[]
+    clock: ReturnType<typeof clockInHand>
+    dir: string
+    probed: number[]
+    handled: string[]
+    event: (name: string, key?: string) => { name: string; key?: string; size: number; invoke: () => void }
+    otherHolds: () => void
+    otherLetsGo: () => void
+    busyTimeout: () => number
+    close: () => void
+}
+
+const rigs: Rig[] = []
+
+function make(options: { enabled?: boolean } = {}): Rig {
+    const dir = mkdtempSync(join(tmpdir(), 'hapi-write-gate-'))
+    const path = join(dir, 'hub.db')
+    const hub = new Database(path, { create: true, readwrite: true, strict: true })
+    hub.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; CREATE TABLE t (name TEXT)')
+    const other = new Database(path, { create: true, readwrite: true, strict: true })
+    other.exec('PRAGMA busy_timeout = 5000')
+    const lines: string[] = []
+    const clock = clockInHand()
+    const probed: number[] = []
+    const handled: string[] = []
+    // Every probe of the gate is seen: the hub's own connection is asked whether it can begin.
+    const exec = hub.exec.bind(hub)
+    ;(hub as { exec: typeof hub.exec }).exec = ((sql: string) => {
+        if (sql === 'BEGIN IMMEDIATE') probed.push(clock.now())
+        return exec(sql)
+    }) as typeof hub.exec
+    const gate = new WriteGate({
+        db: hub,
+        enabled: options.enabled,
+        now: clock.now,
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+        log: (line) => lines.push(line),
+    })
+    const rig: Rig = {
+        hub,
+        other,
+        gate,
+        lines,
+        clock,
+        dir,
+        probed,
+        handled,
+        event: (name, key) => ({ name, key, size: name.length * 2, invoke: () => { handled.push(name) } }),
+        otherHolds: () => { other.exec('BEGIN IMMEDIATE'); other.exec("INSERT INTO t (name) VALUES ('other')") },
+        otherLetsGo: () => { other.exec('COMMIT') },
+        busyTimeout: () => (hub.query('PRAGMA busy_timeout').get() as { timeout: number }).timeout,
+        close: () => {
+            gate.stop()
+            try { other.exec('ROLLBACK') } catch { /* not in one */ }
+            other.close()
+            hub.close()
+            rmSync(dir, { recursive: true, force: true })
+        },
+    }
+    rigs.push(rig)
+    return rig
+}
+
+afterEach(() => {
+    while (rigs.length > 0) rigs.pop()!.close()
+})
+
+describe('the write gate while the database is the hub\'s alone', () => {
+    it('handles everything as it comes, asking the database at most fifty times a second', () => {
+        const rig = make()
+        for (let i = 0; i < 500; i += 1) expect(rig.gate.run(rig.event(`e${i}`, 'socket-1'))).toBe('ran')
+        expect(rig.handled).toHaveLength(500)
+        expect(rig.probed.length).toBeGreaterThan(0)
+        expect(rig.probed.length).toBeLessThanOrEqual(10)
+        expect(rig.gate.stats().state).toBe('open')
+        expect(rig.busyTimeout()).toBe(BUSY_TIMEOUT_MS)
+        expect(rig.clock.pending()).toBe(0)
+        expect(rig.lines).toEqual([])
+    })
+
+    it('the answer is asked again after twenty milliseconds, and not reused before', () => {
+        const rig = make()
+        rig.gate.run(rig.event('a'))
+        rig.gate.run(rig.event('b'))
+        expect(rig.probed).toHaveLength(1)
+        rig.clock.after(21)
+        rig.gate.run(rig.event('c'))
+        expect(rig.probed).toHaveLength(2)
+        expect(rig.handled).toEqual(['a', 'b', 'c'])
+    })
+})
+
+describe('another process holds the database for a moment — a maintenance job\'s batch', () => {
+    it('what comes meanwhile waits, then is handled in order; nothing is said; the wait for a lock on the hub\'s other statements is short meanwhile', () => {
+        const rig = make()
+        rig.otherHolds()
+        expect(rig.gate.run(rig.event('first'))).toBe('queued')
+        expect(rig.gate.current).toBe('hesitating')
+        expect(rig.busyTimeout()).toBe(500)
+        expect(rig.gate.run(rig.event('second'))).toBe('queued')
+        expect(rig.gate.run(rig.event('third'))).toBe('queued')
+        // Nothing is asked of the database more often than every 25 ms.
+        rig.clock.after(24)
+        expect(rig.gate.current).toBe('hesitating')
+        rig.otherLetsGo()
+        expect(rig.handled).toEqual([])
+        rig.clock.after(1)
+        expect(rig.handled).toEqual(['first', 'second', 'third'])
+        expect(rig.gate.current).toBe('open')
+        expect(rig.busyTimeout()).toBe(BUSY_TIMEOUT_MS)
+        expect(rig.gate.stats()).toMatchObject({ shortPauses: 1, pauses: 0, redone: 0, dropped: 0, waiting: 0 })
+        expect(rig.lines).toEqual([])
+        expect(rig.clock.pending()).toBe(0)
+    })
+
+    it('what comes while the waiting events are being let through takes its turn behind them', () => {
+        const rig = make()
+        rig.otherHolds()
+        const late: string[] = []
+        rig.gate.run({ name: 'first', size: 4, invoke: () => {
+            rig.handled.push('first')
+            // Handling the first makes another event reach the hub at once (a listener of the same socket re-entering).
+            expect(rig.gate.run({ name: 'meanwhile', size: 8, invoke: () => { late.push('meanwhile') } })).toBe('queued')
+        } })
+        rig.gate.run(rig.event('second'))
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.handled).toEqual(['first', 'second'])
+        expect(late).toEqual(['meanwhile'])
+        expect(rig.gate.stats().waiting).toBe(0)
+    })
+})
+
+describe('another process holds the database for long — a pause', () => {
+    it(`is a pause after ${HESITATION_MS} ms: nothing is handled, HTTP writes are to be refused, the database is asked half a second in, then one, two, four, eight seconds, then every five`, () => {
+        const rig = make()
+        rig.otherHolds()
+        expect(rig.gate.run(rig.event('e1'))).toBe('queued')
+        expect(rig.gate.isPaused()).toBe(false)
+        rig.clock.after(HESITATION_MS)
+        expect(rig.gate.current).toBe('paused')
+        expect(rig.gate.isPaused()).toBe(true)
+        expect(rig.busyTimeout()).toBe(50)
+        const start = rig.probed.length
+        rig.clock.after(499)
+        expect(rig.probed.length).toBe(start)
+        rig.clock.after(1)
+        expect(rig.probed.length).toBe(start + 1)
+        rig.clock.after(999)
+        expect(rig.probed.length).toBe(start + 1)
+        rig.clock.after(1)
+        expect(rig.probed.length).toBe(start + 2)
+        rig.clock.after(2_000)
+        expect(rig.probed.length).toBe(start + 3)
+        rig.clock.after(4_000)
+        expect(rig.probed.length).toBe(start + 4)
+        rig.clock.after(8_000)
+        expect(rig.probed.length).toBe(start + 5)
+        rig.clock.after(5_000)
+        expect(rig.probed.length).toBe(start + 6)
+        expect(rig.handled).toEqual([])
+    })
+
+    it('says one line after two seconds of it, one at a minute, one at five minutes; and one when it is over, with what became of what waited', () => {
+        const rig = make()
+        rig.gate.run(rig.event('before'))
+        // The gate asks the database at most once in twenty milliseconds; a lock taken inside that moment is seen at the next asking.
+        rig.clock.after(21)
+        rig.otherHolds()
+        rig.gate.run(rig.event('e1'))
+        rig.gate.run(rig.event('e2'))
+        // The pause begins half a second in; its two seconds are counted from there.
+        rig.clock.after(2_499)
+        expect(rig.lines).toEqual([])
+        rig.clock.after(1)
+        expect(rig.lines).toEqual(['[STORE] database is locked by another process (SQLITE_BUSY): writes paused; 2 event(s) waiting'])
+        rig.gate.run(rig.event('e3'))
+        rig.clock.after(58_000)
+        expect(rig.lines).toHaveLength(2)
+        expect(rig.lines[1]).toBe('[STORE] database still locked by another process after 60 s: 3 event(s) waiting')
+        rig.clock.after(240_000)
+        expect(rig.lines).toHaveLength(3)
+        expect(rig.lines[2]).toBe('[STORE] database still locked by another process after 300 s: 3 event(s) waiting')
+        rig.otherLetsGo()
+        // Asked at 305 s, 310 s, …: the next asking finds it free.
+        rig.clock.after(10_000)
+        expect(rig.handled).toEqual(['before', 'e1', 'e2', 'e3'])
+        expect(rig.lines).toHaveLength(4)
+        expect(rig.lines[3]).toMatch(/^\[STORE\] database writable again after 30\d s; 3 event\(s\) let through$/)
+        expect(rig.gate.stats()).toMatchObject({ state: 'open', pauses: 1, shortPauses: 0, waiting: 0 })
+        expect(rig.busyTimeout()).toBe(BUSY_TIMEOUT_MS)
+        expect(rig.clock.pending()).toBe(0)
+    })
+
+    it('a pause that is over within two seconds is not announced: it is counted, and said with the next line', () => {
+        const rig = make()
+        for (let i = 0; i < 3; i += 1) {
+            rig.clock.after(21)
+            rig.otherHolds()
+            rig.gate.run(rig.event(`e${i}`))
+            rig.clock.after(700)
+            expect(rig.gate.current).toBe('paused')
+            rig.otherLetsGo()
+            for (let waited = 0; rig.gate.current !== 'open' && waited < 20_000; waited += 25) rig.clock.after(25)
+            expect(rig.gate.current).toBe('open')
+            // A minute quiet between them, so that each is asked for again as soon as the first was.
+            rig.clock.after(61_000)
+        }
+        expect(rig.lines).toEqual([])
+        expect(rig.handled).toEqual(['e0', 'e1', 'e2'])
+        expect(rig.gate.stats()).toMatchObject({ shortPauses: 3, pauses: 0 })
+        // And a long one says them along with itself (two seconds after it begins, half a second in).
+        rig.otherHolds()
+        rig.gate.run(rig.event('e3'))
+        rig.clock.after(2_501)
+        expect(rig.lines).toEqual(['[STORE] database is locked by another process (SQLITE_BUSY): writes paused; 1 event(s) waiting; 3 shorter pause(s) since the last line'])
+        rig.otherLetsGo()
+        rig.clock.after(10_000)
+        expect(rig.handled).toEqual(['e0', 'e1', 'e2', 'e3'])
+    })
+
+    it('paused again soon after it was last open, the database is asked as rarely as it had come to be; after a long quiet it is asked soon again', () => {
+        const rig = make()
+        const askTimes = (): number[] => rig.probed.map((at) => at - rig.probed[0]!)
+        rig.otherHolds()
+        rig.gate.run(rig.event('a'))
+        // Asked at once (0), then every 25 ms up to 500 — the pause begins there — then 1000, 2000, 4000, 8000.
+        rig.clock.after(4_000)
+        expect(askTimes().slice(0, 5)).toEqual([0, 25, 50, 75, 100])
+        expect(askTimes().slice(-4)).toEqual([500, 1_000, 2_000, 4_000])
+        expect(askTimes()).toHaveLength(24)
+        rig.otherLetsGo()
+        rig.clock.after(4_000)
+        expect(askTimes().slice(-1)).toEqual([8_000])
+        expect(rig.handled).toEqual(['a'])
+        expect(askTimes()).toHaveLength(25)
+        // A moment open, then locked again: the asking goes on from where it was — the next is five seconds in (the limit), not half.
+        rig.clock.after(21)
+        rig.otherHolds()
+        rig.gate.run(rig.event('b'))
+        const again = rig.probed[rig.probed.length - 1]!
+        rig.clock.after(500)
+        expect(rig.gate.current).toBe('paused')
+        expect(rig.probed).toHaveLength(25 + 21)
+        rig.clock.after(4_999)
+        expect(rig.probed).toHaveLength(25 + 21)
+        rig.clock.after(1)
+        expect(rig.probed[rig.probed.length - 1]! - again).toBe(5_500)
+        rig.otherLetsGo()
+        rig.clock.after(5_000)
+        expect(rig.handled).toEqual(['a', 'b'])
+        // A minute and more since it was last open, then locked again: half a second in again.
+        rig.clock.after(21)
+        rig.otherHolds()
+        rig.gate.run(rig.event('c'))
+        rig.clock.after(62_000)
+        expect(rig.gate.current).toBe('paused')
+        rig.otherLetsGo()
+        for (let waited = 0; rig.gate.current !== 'open' && waited < 20_000; waited += 25) rig.clock.after(25)
+        expect(rig.handled).toEqual(['a', 'b', 'c'])
+        // Open for a minute: the next lock is asked for soon again.
+        rig.clock.after(61_021)
+        rig.otherHolds()
+        rig.gate.run(rig.event('d'))
+        const lastLock = rig.probed[rig.probed.length - 1]!
+        rig.clock.after(500)
+        expect(rig.gate.current).toBe('paused')
+        rig.clock.after(499)
+        expect(rig.probed[rig.probed.length - 1]).toBe(lastLock + 500)
+        rig.clock.after(1)
+        expect(rig.probed[rig.probed.length - 1]! - lastLock).toBe(1_000)
+        rig.otherLetsGo()
+        rig.clock.after(2_000)
+        expect(rig.handled).toEqual(['a', 'b', 'c', 'd'])
+    })
+})
+
+describe('a lock error the probe did not see coming', () => {
+    it('an event whose handling runs into one is put back at the head, and done again once the database answers: written at least once', () => {
+        const rig = make()
+        let attempts = 0
+        const writes: string[] = []
+        const event = {
+            name: 'session:append',
+            key: 'socket-1',
+            size: 10,
+            invoke: () => {
+                attempts += 1
+                writes.push(`attempt ${attempts}`)
+                if (attempts === 1) {
+                    // What SQLite does when another process committed after this transaction's first read: no waiting, at once.
+                    throw busy('SQLITE_BUSY_SNAPSHOT')
+                }
+            },
+        }
+        expect(rig.gate.run(event)).toBe('queued')
+        expect(rig.gate.current).toBe('hesitating')
+        expect(writes).toEqual(['attempt 1'])
+        expect(rig.gate.stats()).toMatchObject({ redone: 1, waiting: 1, foundLocked: 1 })
+        rig.clock.after(25)
+        expect(writes).toEqual(['attempt 1', 'attempt 2'])
+        expect(rig.handled).toEqual([])
+        expect(rig.gate.stats()).toMatchObject({ redone: 1, waiting: 0, state: 'open' })
+    })
+
+    it('the real thing: the other process commits after the hub\'s transaction began to read; the hub\'s write fails at once, the transaction is rolled back, and the event is done again', () => {
+        const rig = make()
+        let attempts = 0
+        const rig_ = rig
+        const event = {
+            name: 'session:update',
+            size: 10,
+            invoke: () => {
+                attempts += 1
+                rig_.hub.exec('BEGIN')
+                rig_.hub.query('SELECT count(*) FROM t').get()
+                if (attempts === 1) {
+                    rig_.otherHolds()
+                    rig_.otherLetsGo()
+                    // The write: SQLITE_BUSY_SNAPSHOT, whatever busy_timeout says.
+                    rig_.hub.exec("INSERT INTO t (name) VALUES ('hub')")
+                } else {
+                    rig_.hub.exec("INSERT INTO t (name) VALUES ('hub')")
+                    rig_.hub.exec('COMMIT')
+                }
+            },
+        }
+        let failure: unknown
+        try {
+            rig.gate.run(event)
+        } catch (error) {
+            failure = error
+        }
+        expect(failure).toBeUndefined()
+        expect((rig.other.query("SELECT count(*) AS n FROM t WHERE name = 'hub'").get() as { n: number }).n).toBe(0)
+        expect(rig.hub.inTransaction).toBe(false)
+        expect(attempts).toBe(1)
+        expect(rig.gate.stats()).toMatchObject({ redone: 1, waiting: 1 })
+        rig.clock.after(25)
+        expect(attempts).toBe(2)
+        expect((rig.other.query("SELECT count(*) AS n FROM t WHERE name = 'hub'").get() as { n: number }).n).toBe(1)
+        expect(rig.gate.stats()).toMatchObject({ redone: 1, waiting: 0, state: 'open' })
+    })
+
+    it('what is waiting is done again in its turn: it is not dropped for a cap, and stays ahead of what came after it', () => {
+        const rig = make()
+        let attempts = 0
+        rig.otherHolds()
+        rig.gate.run({ name: 'to-redo', size: 10, invoke: () => {
+            attempts += 1
+            rig.handled.push(`to-redo ${attempts}`)
+            // Let through once the database answered, it runs into a lock error the asking did not see.
+            if (attempts === 1) throw busy('SQLITE_BUSY_SNAPSHOT')
+        } })
+        rig.gate.run(rig.event('after-1'))
+        rig.gate.run(rig.event('after-2'))
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.handled).toEqual(['to-redo 1'])
+        expect(rig.gate.stats()).toMatchObject({ redone: 1, dropped: 0, waiting: 3, state: 'hesitating' })
+        rig.clock.after(25)
+        expect(rig.handled).toEqual(['to-redo 1', 'to-redo 2', 'after-1', 'after-2'])
+        expect(rig.gate.stats()).toMatchObject({ redone: 1, dropped: 0, waiting: 0, state: 'open' })
+    })
+
+    it('an error that is not about a lock is thrown on, and the event is not done again', () => {
+        const rig = make()
+        let attempts = 0
+        const event = { name: 'broken', size: 4, invoke: () => { attempts += 1; throw new TypeError('a bug') } }
+        expect(() => rig.gate.run(event)).toThrow('a bug')
+        expect(attempts).toBe(1)
+        expect(rig.gate.stats()).toMatchObject({ redone: 0, waiting: 0, state: 'open' })
+    })
+})
+
+describe('the queue\'s caps: the oldest go, and are counted', () => {
+    it(`at ${QUEUE_MAX_ITEMS} events in all`, () => {
+        const rig = make()
+        rig.otherHolds()
+        for (let i = 0; i < QUEUE_MAX_ITEMS + 3; i += 1) rig.gate.run({ name: `e${i}`, size: 8, invoke: () => { rig.handled.push(`e${i}`) } })
+        expect(rig.gate.stats()).toMatchObject({ waiting: QUEUE_MAX_ITEMS, dropped: 3 })
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.handled).toHaveLength(QUEUE_MAX_ITEMS)
+        expect(rig.handled[0]).toBe('e3')
+        expect(rig.handled.at(-1)).toBe(`e${QUEUE_MAX_ITEMS + 2}`)
+        expect(rig.lines).toEqual(["[STORE] database in another process's hands for 0 s; since the last line: 3 dropped"])
+    })
+
+    it(`at ${QUEUE_MAX_PER_KEY} of one socket's`, () => {
+        const rig = make()
+        rig.otherHolds()
+        for (let i = 0; i < QUEUE_MAX_PER_KEY + 2; i += 1) rig.gate.run({ name: `a${i}`, key: 'socket-a', size: 8, invoke: () => { rig.handled.push(`a${i}`) } })
+        for (let i = 0; i < 5; i += 1) rig.gate.run({ name: `b${i}`, key: 'socket-b', size: 8, invoke: () => { rig.handled.push(`b${i}`) } })
+        expect(rig.gate.stats()).toMatchObject({ waiting: QUEUE_MAX_PER_KEY + 5, dropped: 2 })
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.handled.filter((name) => name.startsWith('a'))[0]).toBe('a2')
+        expect(rig.handled.filter((name) => name.startsWith('b'))).toEqual(['b0', 'b1', 'b2', 'b3', 'b4'])
+    })
+
+    it('at sixty-four megabytes of them', () => {
+        const rig = make()
+        rig.otherHolds()
+        // Each says it is a megabyte; only the last few fit.
+        for (let i = 0; i < 70; i += 1) rig.gate.run({ name: `big${i}`, size: 1024 * 1024, invoke: () => { rig.handled.push(`big${i}`) } })
+        expect(rig.gate.stats()).toMatchObject({ waiting: 64, dropped: 6 })
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.handled[0]).toBe('big6')
+    })
+
+    it('a single event is kept whatever its size', () => {
+        const rig = make()
+        rig.otherHolds()
+        rig.gate.run({ name: 'huge', size: 1024 * 1024 * 200, invoke: () => { rig.handled.push('huge') } })
+        expect(rig.gate.stats()).toMatchObject({ waiting: 1, dropped: 0 })
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.handled).toEqual(['huge'])
+    })
+})
+
+describe('work that is not an event to be done again', () => {
+    it('guard: a periodic task\'s tick that runs into a lock error is let go of, said once a minute, and the database is asked from then on; another error is thrown on', () => {
+        const rig = make()
+        expect(rig.gate.guard('expireInactive', () => { throw busy('SQLITE_BUSY') })).toBeUndefined()
+        expect(rig.gate.current).toBe('hesitating')
+        expect(rig.lines).toEqual(['[STORE] expireInactive: SQLITE_BUSY — the database is in another process\'s hands; left for later'])
+        expect(rig.gate.guard('expireInactive', () => { throw busy('SQLITE_BUSY') })).toBeUndefined()
+        expect(rig.lines).toHaveLength(1)
+        expect(rig.gate.guard('expireInactive', () => 42)).toBe(42)
+        expect(() => rig.gate.guard('expireInactive', () => { throw new TypeError('a bug') })).toThrow('a bug')
+        expect(rig.gate.stats()).toMatchObject({ escapes: 0, redone: 0 })
+    })
+
+    it('noteEscape: what the last line of defence caught; a transaction left open is rolled back', () => {
+        const rig = make()
+        rig.hub.exec('BEGIN')
+        expect(rig.hub.inTransaction).toBe(true)
+        rig.gate.noteEscape(busy('SQLITE_BUSY_SNAPSHOT'))
+        expect(rig.hub.inTransaction).toBe(false)
+        expect(rig.gate.current).toBe('hesitating')
+        expect(rig.gate.stats().escapes).toBe(1)
+        rig.clock.after(25)
+        expect(rig.gate.current).toBe('open')
+    })
+})
+
+describe('the switch off', () => {
+    it('HAPI_DB_WRITE_GATE=off: everything is handled as it comes, locked or not, and nothing is paused', () => {
+        const previous = process.env.HAPI_DB_WRITE_GATE
+        process.env.HAPI_DB_WRITE_GATE = 'off'
+        try {
+            const rig = make()
+            rig.otherHolds()
+            expect(rig.gate.stats().enabled).toBe(false)
+            expect(rig.gate.run(rig.event('now'))).toBe('ran')
+            expect(rig.gate.current).toBe('open')
+            expect(rig.gate.isPaused()).toBe(false)
+            expect(rig.probed).toEqual([])
+            expect(rig.busyTimeout()).toBe(5000)
+            // What is not an event still fails as it did.
+            expect(() => rig.gate.guard('tick', () => { throw busy() })).toThrow('database is locked')
+            rig.gate.noteEscape(busy())
+            expect(rig.gate.current).toBe('open')
+            expect(rig.gate.stats().escapes).toBe(1)
+        } finally {
+            if (previous === undefined) delete process.env.HAPI_DB_WRITE_GATE
+            else process.env.HAPI_DB_WRITE_GATE = previous
+        }
+    })
+})
+
+describe('a socket\'s listeners', () => {
+    it('are handled through the gate from the moment they are registered, with the socket as this and the arguments as they came; `on` still gives the socket back', () => {
+        const rig = make()
+        const registered = new Map<string, Array<(...args: unknown[]) => void>>()
+        const socket = {
+            id: 'socket-1',
+            on(event: string, ...listeners: Array<(...args: unknown[]) => void>) {
+                for (const listener of listeners) (registered.get(event) ?? registered.set(event, []).get(event)!).push(listener)
+                return socket
+            },
+        }
+        rig.gate.wrapSocketListeners(socket as unknown as Parameters<typeof rig.gate.wrapSocketListeners>[0], 'cli', socket.id)
+        const seen: unknown[] = []
+        expect(socket.on('machine-alive', function (this: unknown, data: unknown, cb?: unknown) { seen.push([this, data, cb]) }, function () { seen.push('second listener') })).toBe(socket)
+        expect(registered.get('machine-alive')).toHaveLength(2)
+        rig.otherHolds()
+        for (const listener of registered.get('machine-alive')!) listener({ machineId: 'm' }, 'ack')
+        expect(seen).toEqual([])
+        expect(rig.gate.stats().waiting).toBe(2)
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(seen).toEqual([[socket, { machineId: 'm' }, 'ack'], 'second listener'])
+    })
+})
+
+describe('stopping', () => {
+    it('clears what waits and every timer, and puts the wait for a lock back', () => {
+        const rig = make()
+        rig.otherHolds()
+        rig.gate.run(rig.event('e'))
+        rig.clock.after(600)
+        expect(rig.clock.pending()).toBeGreaterThan(0)
+        rig.gate.stop()
+        expect(rig.clock.pending()).toBe(0)
+        expect(rig.gate.stats()).toMatchObject({ waiting: 0, state: 'open' })
+        expect(rig.busyTimeout()).toBe(BUSY_TIMEOUT_MS)
+    })
+})
+
+describe('with another process altogether', () => {
+    it('a process that holds the write lock for 1.2 s: the hub neither exits nor freezes, and what came meanwhile is handled when it lets go', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-write-gate-real-'))
+        const path = join(dir, 'hub.db')
+        const hub = new Database(path, { create: true, readwrite: true, strict: true })
+        hub.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; CREATE TABLE t (name TEXT)')
+        const lines: string[] = []
+        const gate = new WriteGate({ db: hub, log: (line) => lines.push(line) })
+        const handled: string[] = []
+        try {
+            const holder = Bun.spawn([process.execPath, join(import.meta.dir, 'lockHolder.fixture.ts'), path, '1200'], { stdout: 'ignore', stderr: 'ignore' })
+            await Bun.sleep(350)
+            const startedAt = performance.now()
+            const worstGap = { ms: 0 }
+            const watchdog = setInterval(() => {
+                const gap = performance.now() - (watchdog as unknown as { last: number }).last
+                worstGap.ms = Math.max(worstGap.ms, gap)
+                ;(watchdog as unknown as { last: number }).last = performance.now()
+            }, 10)
+            ;(watchdog as unknown as { last: number }).last = performance.now()
+            for (let i = 0; i < 20; i += 1) gate.run({ name: `e${i}`, size: 4, invoke: () => { hub.exec(`INSERT INTO t (name) VALUES ('e${i}')`); handled.push(`e${i}`) } })
+            expect(gate.current).toBe('hesitating')
+            await Bun.sleep(700)
+            expect(gate.current).toBe('paused')
+            expect(gate.isPaused()).toBe(true)
+            expect(handled).toEqual([])
+            await Bun.sleep(900)
+            clearInterval(watchdog)
+            expect(gate.current).toBe('open')
+            expect(handled).toEqual(Array.from({ length: 20 }, (_, i) => `e${i}`))
+            expect((hub.query('SELECT count(*) AS n FROM t').get() as { n: number }).n).toBeGreaterThanOrEqual(20)
+            // The hub's loop was never held up by a wait for a lock (which would have been five seconds).
+            expect(worstGap.ms).toBeLessThan(400)
+            expect(performance.now() - startedAt).toBeLessThan(4_000)
+            // The pause lasted about 0.8 s: under two seconds, so nothing was said.
+            expect(lines).toEqual([])
+            expect(gate.stats()).toMatchObject({ shortPauses: 1, pauses: 0, dropped: 0 })
+            await holder.exited
+        } finally {
+            gate.stop()
+            hub.close()
+            rmSync(dir, { recursive: true, force: true })
+        }
+    }, 20_000)
+})
