@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -332,6 +333,12 @@ describe('runDsh', () => {
     })
 
     it('a wrapper the runner started sweeps what killed wrappers left behind; one started from a terminal leaves them', async () => {
+        // The runner state dir is the suite's own temporary home, shared by every test file of the run — and
+        // every wrapper another file starts sweeps it. So this test keeps its own: what it leaves there is
+        // removed by the wrapper it starts and by nobody else.
+        const home = mkdtempSync(join(tmpdir(), 'hapi-dsh-sweep-home-'))
+        const originalHome = Object.getOwnPropertyDescriptor(configuration, 'happyHomeDir')
+        Object.defineProperty(configuration, 'happyHomeDir', { value: home, writable: true, configurable: true })
         // What a wrapper that was killed leaves: its hook settings file and its dsh route table, named with its pid.
         const gone = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid!
         const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks')
@@ -361,8 +368,8 @@ describe('runDsh', () => {
                 expect(existsSync(overlayFile)).toBe(false)
             }, { timeout: 5_000 })
         } finally {
-            rmSync(hookFile, { force: true })
-            rmSync(overlayFile, { force: true })
+            Object.defineProperty(configuration, 'happyHomeDir', originalHome!)
+            rmSync(home, { recursive: true, force: true })
         }
     })
 

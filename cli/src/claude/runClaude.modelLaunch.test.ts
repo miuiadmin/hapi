@@ -412,6 +412,13 @@ describe('runClaude model catalog launch plan', () => {
     })
 
     it('a wrapper the runner started sweeps what killed wrappers left behind; one started from a terminal leaves them', async () => {
+        // The runner state dir is the suite's own temporary home, shared by every test file of the run — and
+        // every wrapper another file starts sweeps it. So this test keeps its own: what it leaves there is
+        // removed by the wrapper it starts and by nobody else.
+        const home = mkdtempSync(join(tmpdir(), 'hapi-claude-sweep-home-'))
+        dirs.push(home)
+        const originalHome = Object.getOwnPropertyDescriptor(configuration, 'happyHomeDir')
+        Object.defineProperty(configuration, 'happyHomeDir', { value: home, writable: true, configurable: true })
         // What a wrapper that was killed leaves: its hook settings files, named with its pid.
         const gone = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid!
         const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks')
@@ -437,8 +444,7 @@ describe('runClaude model catalog launch plan', () => {
                 expect(existsSync(localHookFile)).toBe(false)
             }, { timeout: 5_000 })
         } finally {
-            rmSync(hookFile, { force: true })
-            rmSync(localHookFile, { force: true })
+            Object.defineProperty(configuration, 'happyHomeDir', originalHome!)
         }
     })
 
