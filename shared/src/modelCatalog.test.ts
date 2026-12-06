@@ -334,7 +334,8 @@ describe('model catalog contract', () => {
         expect(MODEL_RELAY_TOKEN_IDLE_MS).toBe(12 * 60 * 60_000)
         expect(MODEL_RELAY_MAX_BODY_BYTES).toBe(32 * 1024 * 1024)
         expect(MODEL_RELAY_ACK_TIMEOUT_MS).toBe(30_000)
-        expect(MODEL_RELAY_DATA_IDLE_TIMEOUT_MS).toBe(360_000)
+        // Five minutes: the longest a gateway's answer may say nothing once it began. The hub's and the runner's watches on a silent stream are each moved by this many milliseconds in their own tests.
+        expect(MODEL_RELAY_DATA_IDLE_TIMEOUT_MS).toBe(5 * 60_000)
         expect(MODEL_RELAY_AUDIT_DAYS).toBe(7)
     })
 

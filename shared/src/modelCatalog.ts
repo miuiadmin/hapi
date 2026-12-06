@@ -1132,9 +1132,11 @@ export const MODEL_RELAY_ACK_TIMEOUT_MS = 30_000
 export const MODEL_RELAY_TTFB_TIMEOUT_MS = 180_000
 /**
  * The longest silence allowed inside the gateway's answer once it began; after it the call is an
- * error, `gateway-stream-idle-timeout`.
+ * error, `gateway-stream-idle-timeout`. Five minutes — a model may think for minutes between its
+ * words, and a gateway that has nothing more to say is still let go of. The hub and the runner each
+ * keep this watch, and every byte of the answer starts it again.
  */
-export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 360_000
+export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 300_000
 /** The request body goes to the runner in binary frames of this many bytes, each in front of its stream id: no single WebSocket frame is anywhere near a CDN's one-megabyte limit, and a big body never holds up the small frames behind it. */
 export const MODEL_RELAY_BODY_CHUNK_BYTES = 64 * 1024
 /** Where a runner keeps its relay socket to the hub. */
