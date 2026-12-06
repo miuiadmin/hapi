@@ -1664,5 +1664,5 @@
     <string name="model_catalog_reason_machine_old_runner">На той машине нужно обновить hapi</string>
     <string name="model_catalog_reason_started_before_catalog">Этот сеанс был начат до того, как появился список моделей. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
     <string name="model_catalog_reason_started_locally">Этот сеанс был возобновлён из терминала. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
-    <string name="new_session_model_not_listed">больше нет в списке</string>
+    <string name="new_session_model_not_listed">больше не в списке</string>
 </resources>
