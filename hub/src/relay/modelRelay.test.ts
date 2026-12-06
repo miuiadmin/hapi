@@ -836,6 +836,38 @@ describe('the entry a session calls', () => {
         await res1.body!.cancel()
     })
 
+    it('a runner that let go of a socket of its own while a call was under way on it says so on its new socket: the call ends at once, as the holder going away, and the old socket — with nothing left on it — is let go of', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 5_000 })
+        const first = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        // The runner opens its socket again: the first one has the call under way, so the hub keeps it for the drain.
+        const second = h.connect('m-work')
+        expect(first.closed).toBeNull()
+        expect(rows(h)).toEqual([])
+        // On the new socket the runner says the call of the old one is gone (an id nobody knows, and one that is not a number, are nothing).
+        h.relay.onMessage(asSocket(second), JSON.stringify({ t: 'gone', ids: [1, 999, 'x'] }))
+        expect(await readAnswer(res.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key went away" } }], ended: true })
+        expect(rows(h).map((row) => [row.end, row.reason, row.reasonCode, row.provider])).toEqual([['error', 'runner went away', 'holder-went-away', 'm-work']])
+        expect(first.closed).toEqual({ code: 4001, reason: 'replaced by a newer connection of the same runner' })
+        expect(second.closed).toBeNull()
+    })
+
+    it('what a runner says is gone ends only the calls that were on a socket of its own that is no more — not those on its current socket, nor on another machine\'s', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 5_000 })
+        const work = h.connect('m-work')
+        const home = h.connect('m-home')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude'], [HOME, 'claude']])
+        const onHome = await call(h, request(token, 'claude', HOME, MESSAGES, { body: BODY }), 'claude', HOME, MESSAGES)
+        const onWork = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'gone', ids: [1, 2] }))
+        expect(rows(h)).toEqual([])
+        // Both calls are still their sessions' to end.
+        await onHome.body!.cancel()
+        await onWork.body!.cancel()
+        expect(rows(h).map((row) => [row.provider, row.end])).toEqual([['m-work', 'cancelled'], ['m-home', 'cancelled']])
+    })
+
     it('chunks request bodies larger than 64 KiB into 64 KiB binary frames (OPT-14)', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')

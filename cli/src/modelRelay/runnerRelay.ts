@@ -60,6 +60,11 @@ interface RelayGateway { id: string; agent: HeldAgent; protocol: DshProtocol; ga
 /** What the runner says of an error it reports, as the hub keeps it in its record of calls. */
 type ErrorCode = 'runner-not-admitted' | 'runner-no-key' | 'gateway-unreachable' | 'gateway-unreachable-timeout' | 'gateway-unreachable-tls'
 interface OpenFrame { t: 'open'; id: number; session: string; tokenHash: string; source: RelayGateway; method: string; path: string; headers: Record<string, string>; bodyBytes: number; authStyle: AuthStyle }
+/**
+ * What the hub says to this runner. What the runner says back, in this protocol's own frames: `ack` for a call it took,
+ * `pong` for the hub's ping, and `gone` — on a socket that has just opened — for the calls that were on a relay socket of
+ * this runner's that is no more (it was opened again, or it died); the hub ends those at once.
+ */
 type InFrame =
     | OpenFrame
     | { t: 'register'; session: string; tokenHash: string; sources: RelayGateway[] }
@@ -257,6 +262,22 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     const cancelledEarly = new Set<number>()
     /** Stream ids whose call waits for its token's registration: their `open` is handled, and nothing more is done with them until it is read. */
     const waiting = new Set<number>()
+    /**
+     * Stream ids of the calls that were on a relay socket of this runner's that is no more — it was opened again, or it died — and so
+     * were cut here. The next socket that opens tells the hub they are gone (`gone`): the hub ends them at once instead of waiting for
+     * the old socket's closing, which may never come, or for its drain.
+     */
+    let gone: number[] = []
+    const cutOnSocket = (why: string): void => {
+        for (const id of inFlight.keys()) gone.push(id)
+        for (const id of bodies.keys()) gone.push(id)
+        for (const id of waiting) gone.push(id)
+        gone = [...new Set(gone)]
+        for (const ac of inFlight.values()) {
+            ac.why = why
+            ac.abort()
+        }
+    }
     /** The record of a call the hub cancelled before it began: the gateway was not asked. */
     const noteCancelledEarly = (frame: OpenFrame, gatewayId: string): void => {
         audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'cancelled', reason: 'cancelled by the session', reasonCode: 'cancelled', bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
@@ -659,6 +680,12 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             // that never arrived — is dropped with the socket: what is live comes again, the rest is gone.
             admitted.clear()
             cancelledEarly.clear()
+            // What was cut on a socket that is no more is said gone on this one, first thing: before any call can be opened on it.
+            if (ws === socket && gone.length > 0) {
+                send(JSON.stringify({ t: 'gone', ids: gone }))
+                audit({ event: 'calls-gone', ids: gone.length })
+                gone = []
+            }
             audit({ event: 'connected' })
             // Otherwise the ladder starts over only once the socket has stayed open for `stableResetMs`:
             // a socket that opens and drops at once, again and again, must never fall back into a tight loop.
@@ -687,12 +714,9 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             if (ws !== socket) return
             clearStableTimer()
             ws = null
-            // Calls that were under way end here; the hub has already told their sessions.
-            // The hub can no longer be reached: these calls did not go on, and nobody cancelled them.
-            for (const ac of inFlight.values()) {
-                ac.why = 'the connection to the hub dropped'
-                ac.abort()
-            }
+            // Calls that were under way end here; the hub has already told their sessions — or would have, had its side of the closing
+            // reached it. The hub can no longer be reached: these calls did not go on, and nobody cancelled them.
+            cutOnSocket('the connection to the hub dropped')
             bodies.clear()
             cancelledEarly.clear()
             waiting.clear()
@@ -765,10 +789,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             old.onclose = null
             old.onerror = null
             try { old.close() } catch { /* already closed */ }
-            for (const ac of inFlight.values()) {
-                ac.why = 'the relay socket was opened again'
-                ac.abort()
-            }
+            cutOnSocket('the relay socket was opened again')
             bodies.clear()
             cancelledEarly.clear()
             waiting.clear()

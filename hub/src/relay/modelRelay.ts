@@ -689,7 +689,7 @@ export class ModelRelayService {
         if (state) state.lastPongAt = ws.data.heardFrom
         if (typeof message === 'string') {
             // A frame that is not JSON is the runner's doing, not Bun's to catch: dropped, said, and the socket stays.
-            let frame: { t: string; id?: number; ts?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
+            let frame: { t: string; id?: number; ids?: unknown; ts?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
             try {
                 frame = JSON.parse(message)
             } catch {
@@ -713,6 +713,22 @@ export class ModelRelayService {
                     stream.acked = true
                     clearTimeout(stream.ackTimer)
                     stream.ackTimer = undefined
+                }
+                return
+            }
+            if (frame.t === 'gone') {
+                // The runner let go of a relay socket of its own while these calls were on it — it opened the socket again, or the socket
+                // died — so they will not be answered. Said on the new socket: the old one may be dead both ways (that is usually why it
+                // was let go of), and without this the calls would wait for its closing, or for the drain, to be ended.
+                if (state) state.supportsProtocolV2 = true
+                for (const id of Array.isArray(frame.ids) ? frame.ids.slice(0, 512) : []) {
+                    if (typeof id !== 'number') continue
+                    const stream = this.streams.get(id)
+                    // Only calls of this runner's own earlier socket: what is on another machine's socket, or on this one, is not the runner's to end.
+                    if (!stream || stream.done || stream.ws === ws || stream.ws.data.machineId !== ws.data.machineId) continue
+                    this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key went away" }))
+                    this.finish(stream, 'error', 'runner went away', 'holder-went-away')
+                    this.closeController(stream)
                 }
                 return
             }
