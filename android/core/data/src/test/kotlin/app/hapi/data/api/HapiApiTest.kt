@@ -784,6 +784,8 @@ class HapiApiTest {
             session.api.modelSwitchClient.callTimeoutMillis.toLong(),
         )
         assertTrue(HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS > HapiCallTimeouts.WRITE_CALL_TIMEOUT_MS)
+        // The budget is the tier's own: nothing shorter on the client it is built from may end the wait first.
+        assertTrue(session.api.modelSwitchClient.readTimeoutMillis >= HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS)
         assertEquals(120_000, session.api.archiveClient.callTimeoutMillis)
         assertTrue(session.api.archiveClient.readTimeoutMillis >= 120_000)
         assertEquals(5_000, session.api.visibilityClient.callTimeoutMillis)
@@ -791,6 +793,25 @@ class HapiApiTest {
         // Like the other tiers, the model switch client shares the connection pool and dispatcher.
         assertTrue(session.api.modelSwitchClient.connectionPool === session.apiClient.connectionPool)
         assertTrue(session.api.modelSwitchClient.dispatcher === session.apiClient.dispatcher)
+    }
+
+    @Test
+    fun `a model switch outlasts a read timeout of the client it is built from that is under its budget`() {
+        // A hub that sits on a switch for its whole ordinary path (4 s + 30 s) sends nothing until it answers, so the
+        // wait for the first byte is what a read timeout bounds. Were this one inherited (30 s here), the switch would
+        // end at 30 s — with a SocketTimeoutException, which is not the "no answer within N s" of a call timeout.
+        val shortRead = OkHttpClient.Builder().readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
+        val api = HapiApi(baseUrl = server.url("/"), client = shortRead)
+        try {
+            assertEquals(HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS, api.modelSwitchClient.callTimeoutMillis.toLong())
+            assertTrue(
+                api.modelSwitchClient.readTimeoutMillis.toLong() >= HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS,
+                "read timeout ${api.modelSwitchClient.readTimeoutMillis} ms is under the model switch budget",
+            )
+        } finally {
+            api.modelSwitchClient.dispatcher.executorService.shutdown()
+            api.modelSwitchClient.connectionPool.evictAll()
+        }
     }
 
     @Test

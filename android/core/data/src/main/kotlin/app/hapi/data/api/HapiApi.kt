@@ -230,7 +230,7 @@ class HapiApi internal constructor(
         .build()
 
     /**
-     * Model switch client (40 s total call timeout, shares pool & dispatcher).
+     * Model switch client (40 s total call timeout, and a read timeout of at least that; shares pool & dispatcher).
      * Longer than [writeClient] because the hub's `POST /sessions/:id/model`
      * answers no earlier than the session's process does: up to its 4 s
      * capability wait plus the 30 s deadline of the config RPC it sends
@@ -239,6 +239,10 @@ class HapiApi internal constructor(
      * went on to apply it (MS-hubclients-1).
      */
     internal val modelSwitchClient: OkHttpClient = client.newBuilder()
+        // The budget is the tier's own, as the archive tier's is: a read timeout of the client it is built from that is
+        // under it would end the wait first — as a SocketTimeoutException, which is not the "no answer within N s" of a
+        // call timeout, and would come before the hub's answer to its longest ordinary path.
+        .readTimeout(maxOf(client.readTimeoutMillis.toLong(), callTimeouts.modelSwitchMs), TimeUnit.MILLISECONDS)
         .callTimeout(callTimeouts.modelSwitchMs, TimeUnit.MILLISECONDS)
         .build()
 
