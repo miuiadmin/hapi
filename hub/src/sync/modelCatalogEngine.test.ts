@@ -176,7 +176,7 @@ describe('SyncEngine with the model catalog', () => {
         addMachine('m-work', RELAY_RUNNER)
         await engine.getModelCatalog().collectMachine('m-work')
         // The company machine went away.
-        ;(engine as unknown as { machineCache: { expireInactive: (now: number) => void } }).machineCache.expireInactive(Date.now() + 60_000)
+        ;(engine as unknown as { machineCache: { expireInactive: (now: number) => void } }).machineCache.expireInactive(Date.now() + 61_000)
         expect((await engine.getModelCatalog().status()).machines.find((row) => row.machineId === 'm-work')?.online).toBe(false)
         const workId = await sourceAt(WORK)
 

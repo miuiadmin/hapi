@@ -62,6 +62,11 @@ import type { Server as SocketEngine } from '@socket.io/bun-engine'
 import { jwtVerify } from 'jose'
 import type { WebSocketData } from '@socket.io/bun-engine'
 import { loadEmbeddedAssetMap, type EmbeddedWebAsset } from './embeddedAssets'
+import {
+    StaticCompressionCache,
+    tryServeCompressedDistAsset,
+    tryServeCompressedEmbeddedAsset
+} from './staticCompression'
 import { isBunCompiled } from '../utils/bunCompiled'
 import type { Store } from '../store'
 
@@ -299,14 +304,34 @@ function isAssetsPath(path: string): boolean {
     return path === '/assets' || path.startsWith('/assets/')
 }
 
-function serveEmbeddedAsset(
+async function serveEmbeddedAsset(
     asset: EmbeddedWebAsset,
     method: string,
-    options?: { spaFallback?: boolean }
-): Response {
+    options?: {
+        spaFallback?: boolean
+        acceptEncoding?: string
+        embeddedAssetMap?: Map<string, EmbeddedWebAsset>
+        staticCompressionCache?: StaticCompressionCache
+    }
+): Promise<Response> {
+    const cacheHeaders = getStaticCacheHeaders(asset.path, options)
+    if (!options?.spaFallback && options?.embeddedAssetMap && options?.staticCompressionCache) {
+        const compressed = await tryServeCompressedEmbeddedAsset({
+            asset,
+            embeddedAssetMap: options.embeddedAssetMap,
+            method,
+            acceptEncoding: options.acceptEncoding,
+            cacheHeaders,
+            cache: options.staticCompressionCache
+        })
+        if (compressed) {
+            return compressed
+        }
+    }
+
     const headers: Record<string, string> = {
         'Content-Type': asset.mimeType,
-        ...getStaticCacheHeaders(asset.path, options)
+        ...cacheHeaders
     }
 
     if (method === 'HEAD') {
@@ -353,16 +378,22 @@ export function createWebApp(options: {
         allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         // last-event-id: browsers attach it to EventSource reconnects for
         // SSE replay; allow it in case a browser preflights the request.
+        // if-none-match: conditional GETs against weak-ETag endpoints.
         // x-hapi-telemetry / x-hapi-trace-id: telemetry SDK upload + trace
         // echo (cross-origin web apps need them in the preflight allowlist).
         allowHeaders: [
             'authorization',
             'content-type',
+            'if-none-match',
             'last-event-id',
             FOLLOW_SESSION_REDIRECTS_HEADER,
             TELEMETRY_SELF_HEADER,
             TELEMETRY_TRACE_HEADER
-        ]
+        ],
+        exposeHeaders: ['ETag'],
+        // Cache preflight responses for 24h so cross-origin fallback entries
+        // don't pay an extra OPTIONS RTT every 5 seconds (OPT-26).
+        maxAge: 86400
     })
     app.use('/health', corsMiddleware)
     app.use('/api/*', corsMiddleware)
@@ -385,7 +416,7 @@ export function createWebApp(options: {
         }
 
         const contentEncoding = c.res.headers.get('Content-Encoding')
-        const shouldVary = contentEncoding === 'gzip' || (
+        const shouldVary = contentEncoding === 'gzip' || contentEncoding === 'br' || (
             !contentEncoding &&
             !c.res.headers.has('Transfer-Encoding') &&
             isCompressibleContentType(c.res.headers.get('Content-Type'))
@@ -497,6 +528,8 @@ from GitHub Pages instead of through the relay tunnel.
         return app
     }
 
+    const staticCompressionCache = new StaticCompressionCache()
+
     if (options.embeddedAssetMap) {
         const embeddedAssetMap = options.embeddedAssetMap
         const indexHtmlAsset = embeddedAssetMap.get('/index.html')
@@ -523,7 +556,11 @@ from GitHub Pages instead of through the relay tunnel.
             const lookupPath = c.req.path === '/' ? '/index.html' : c.req.path
             const asset = embeddedAssetMap.get(lookupPath)
             if (asset) {
-                return serveEmbeddedAsset(asset, c.req.method)
+                return await serveEmbeddedAsset(asset, c.req.method, {
+                    acceptEncoding: c.req.header('Accept-Encoding'),
+                    embeddedAssetMap,
+                    staticCompressionCache
+                })
             }
 
             if (isAssetsPath(c.req.path)) {
@@ -543,7 +580,7 @@ from GitHub Pages instead of through the relay tunnel.
                 return c.notFound()
             }
 
-            return serveEmbeddedAsset(indexHtmlAsset, c.req.method, { spaFallback: true })
+            return await serveEmbeddedAsset(indexHtmlAsset, c.req.method, { spaFallback: true })
         })
 
         return app
@@ -590,6 +627,18 @@ from GitHub Pages instead of through the relay tunnel.
         if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
             await next()
             return
+        }
+
+        const precompressed = tryServeCompressedDistAsset({
+            distDir,
+            requestPath: c.req.path,
+            method: c.req.method,
+            acceptEncoding: c.req.header('Accept-Encoding'),
+            cacheHeaders: getStaticCacheHeaders(c.req.path),
+            cache: staticCompressionCache
+        })
+        if (precompressed) {
+            return precompressed
         }
 
         const response = await serveDistStatic(c, next)

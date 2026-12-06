@@ -83,8 +83,8 @@ describe('expireInactive thinking grace', () => {
             const cache = new SessionCache(store, createPublisher(events))
             const sessionId = createActiveSession(cache, 'session-idle-timeout', false)
 
-            expect(cache.expireInactive(baseTime + 29_999)).toEqual([])
-            expect(cache.expireInactive(baseTime + 30_001)).toEqual([sessionId])
+            expect(cache.expireInactive(baseTime + 44_999)).toEqual([])
+            expect(cache.expireInactive(baseTime + 45_001)).toEqual([sessionId])
             expect(cache.getSession(sessionId)?.active).toBe(false)
         })
     })
@@ -102,12 +102,12 @@ describe('expireInactive thinking grace', () => {
                 thinking: false
             })
 
-            expect(cache.expireInactive(baseTime + 150_001)).toEqual([sessionId])
+            expect(cache.expireInactive(baseTime + 165_001)).toEqual([sessionId])
             expect(cache.getSession(sessionId)?.active).toBe(false)
         })
     })
 
-    it('flips unconfirmed queued thinking back to false once the 15s grace elapses, then expires on the 30s idle timeout', () => {
+    it('flips unconfirmed queued thinking back to false once the 15s grace elapses, then expires on the 45s idle timeout', () => {
         withMockedClock(() => {
             const store = new Store(':memory:')
             const events: SyncEvent[] = []
@@ -138,32 +138,32 @@ describe('expireInactive thinking grace', () => {
             expect(turns).toHaveLength(1)
             expect(turns[0]).toMatchObject({ trigger: 'hub_prompt', endReason: 'idle', endedAt: baseTime + 15_000 })
 
-            // Now idle, so the session expires on the 30s keepalive timeout instead of 300s.
+            // Now idle, so the session expires on the 45s keepalive timeout instead of 300s.
             events.length = 0
-            expect(cache.expireInactive(baseTime + 30_001)).toEqual([sessionId])
+            expect(cache.expireInactive(baseTime + 45_001)).toEqual([sessionId])
             expect(cache.getSession(sessionId)?.active).toBe(false)
             expect(cache.getSession(sessionId)?.thinking).toBe(false)
         })
     })
 
-    it('expires in the same pass when unconfirmed queued grace outlives the 30s idle timeout', () => {
+    it('expires in the same pass when unconfirmed queued grace outlives the 45s idle timeout', () => {
         const originalDateNow = Date.now
         Date.now = () => baseTime
         try {
             const store = new Store(':memory:')
             const events: SyncEvent[] = []
             const cache = new SessionCache(store, createPublisher(events))
-            const sessionId = createActiveSession(cache, 'session-queued-past-30s', false)
+            const sessionId = createActiveSession(cache, 'session-queued-past-45s', false)
 
-            // Prompt arrives 20s after the last keepalive (CLI died quietly in the meantime).
-            Date.now = () => baseTime + 20_000
-            cache.markMessageQueued(sessionId, baseTime + 20_000)
+            // Prompt arrives 35s after the last keepalive (CLI died quietly in the meantime).
+            Date.now = () => baseTime + 35_000
+            cache.markMessageQueued(sessionId, baseTime + 35_000)
             events.length = 0
 
-            // At T+35s the 15s grace expires and activeAt is already >30s stale:
+            // At T+50s the 15s grace expires and activeAt is already >45s stale:
             // expire in one shot with one session-updated event and a valid turn end time.
-            Date.now = () => baseTime + 35_000
-            expect(cache.expireInactive(baseTime + 35_000)).toEqual([sessionId])
+            Date.now = () => baseTime + 50_000
+            expect(cache.expireInactive(baseTime + 50_000)).toEqual([sessionId])
             expect(cache.getSession(sessionId)?.active).toBe(false)
             expect(cache.getSession(sessionId)?.thinking).toBe(false)
             const updates = events.filter((event) => event.type === 'session-updated')
@@ -174,7 +174,7 @@ describe('expireInactive thinking grace', () => {
             })
             const turns = store.turns.list('default', 0, baseTime + 60_000)
             expect(turns).toHaveLength(1)
-            expect(turns[0]).toMatchObject({ trigger: 'hub_prompt', endReason: 'expired', endedAt: baseTime + 35_000 })
+            expect(turns[0]).toMatchObject({ trigger: 'hub_prompt', endReason: 'expired', endedAt: baseTime + 50_000 })
         } finally {
             Date.now = originalDateNow
         }
@@ -247,11 +247,11 @@ describe('expireInactive thinking grace', () => {
             expect(cache.getSession(sessionId)?.thinking).toBe(true)
             events.length = 0
 
-            // CLI then dies: once the grace ends at T+20s, thinking clears and 30s idle expiry applies.
+            // CLI then dies: once the grace ends at T+20s, thinking clears and 45s idle expiry applies.
             expect(cache.expireInactive(baseTime + 20_000)).toEqual([])
             expect(cache.getSession(sessionId)?.thinking).toBe(false)
             expect(cache.getSession(sessionId)?.active).toBe(true)
-            expect(cache.expireInactive(baseTime + 38_001)).toEqual([sessionId])
+            expect(cache.expireInactive(baseTime + 53_001)).toEqual([sessionId])
             expect(cache.getSession(sessionId)?.active).toBe(false)
         } finally {
             Date.now = originalDateNow

@@ -787,6 +787,16 @@ export const MODEL_RELAY_FRAME = { HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERRO
 export const MODEL_RELAY_KEEP_ALIVE_MS = 10_000
 /** How often the hub pings each runner's relay socket. */
 export const MODEL_RELAY_PING_MS = 15_000
+/** Maximum time without an app-level pong before a v2 relay socket is closed as half-open. */
+export const MODEL_RELAY_PONG_TIMEOUT_MS = 30_000
+/** Maximum time for a v2 runner to acknowledge receiving a call before judging the socket half-open. */
+export const MODEL_RELAY_ACK_TIMEOUT_MS = 10_000
+/** Maximum time to wait for upstream response headers (covers long-thinking model prefill). */
+export const MODEL_RELAY_TTFB_TIMEOUT_MS = 180_000
+/** Maximum silence between upstream DATA chunks before judging the stream stalled. */
+export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 120_000
+/** Request body binary chunk size (keeps single WS frames well below Cloudflare's 1 MiB limit). */
+export const MODEL_RELAY_BODY_CHUNK_BYTES = 64 * 1024
 /** Where a runner keeps its relay socket to the hub. */
 export const MODEL_RELAY_RUNNER_PATH = '/api/runner-relay'
 /** Where a session's calls go: the hub's entry, then the gateway's id, then the gateway's own path. */

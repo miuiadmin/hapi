@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { getLiveReasoningStreamId, getTextLiveStreamId } from '@hapi/protocol/messages'
+import { stripLargeInlineImagePreview } from '../sync/attachmentPreviews'
 import type { SyncEvent } from '../sync/syncEngine'
 import type { VisibilityState } from '../visibility/visibilityTracker'
 import type { VisibilityTracker } from '../visibility/visibilityTracker'
@@ -8,6 +9,7 @@ export type SSESubscription = {
     id: string
     namespace: string
     all: boolean
+    summaryOnly?: boolean
     sessionId: string | null
     machineId: string | null
 }
@@ -91,6 +93,16 @@ const PENDING_COMPACT_MIN_BYTES = 256 * 1024
  * never bothered.
  */
 const HOLD_CLOSE_MS = 10_000
+/** Single-frame write timeout while draining a connection's pending queue (OPT-24c). */
+const DEFAULT_DRAIN_WRITE_TIMEOUT_MS = 15_000
+
+type RingEntry = {
+    seq: number
+    event: SyncEvent
+    serialized: string
+    bytes: number
+    snapshotKey: string | null
+}
 
 /**
  * Identity of the live stream a message-received event snapshots, or null for
@@ -158,27 +170,34 @@ export class SSEManager {
      */
     private readonly epoch = randomUUID().slice(0, 8)
     private nextSeq = 1
-    private readonly eventBuffer: Array<{ seq: number; event: SyncEvent; serialized: string; bytes: number }> = []
+    private readonly eventBuffer: RingEntry[] = []
     private eventBufferBytes = 0
     /** Running byte total of message-received entries currently in the ring. */
     private messageEventBytes = 0
+    /** Highest seq evicted from the ring due to capacity or byte-budget overflow. */
+    private lastEvictedSeq = 0
+    /** Latest live-snapshot ring entry per stream key for O(1) in-place folding. */
+    private readonly liveSnapshotEntries = new Map<string, RingEntry>()
     private readonly namespaceTags = new Map<string, string>()
     private readonly holdCloseMs: number
+    private readonly drainWriteTimeoutMs: number
 
     constructor(
         heartbeatMs = 30_000,
         visibilityTracker: VisibilityTracker,
-        options: { holdCloseMs?: number } = {}
+        options: { holdCloseMs?: number; drainWriteTimeoutMs?: number } = {}
     ) {
         this.heartbeatMs = heartbeatMs
         this.visibilityTracker = visibilityTracker
         this.holdCloseMs = options.holdCloseMs ?? HOLD_CLOSE_MS
+        this.drainWriteTimeoutMs = options.drainWriteTimeoutMs ?? DEFAULT_DRAIN_WRITE_TIMEOUT_MS
     }
 
     subscribe(options: {
         id: string
         namespace: string
         all?: boolean
+        summaryOnly?: boolean
         sessionId?: string | null
         machineId?: string | null
         visibility?: VisibilityState
@@ -201,6 +220,7 @@ export class SSEManager {
             id: options.id,
             namespace: options.namespace,
             all: Boolean(options.all),
+            summaryOnly: Boolean(options.summaryOnly),
             sessionId: options.sessionId ?? null,
             machineId: options.machineId ?? null,
             send: options.send,
@@ -234,6 +254,7 @@ export class SSEManager {
             id: subscription.id,
             namespace: subscription.namespace,
             all: subscription.all,
+            summaryOnly: subscription.summaryOnly,
             sessionId: subscription.sessionId,
             machineId: subscription.machineId,
             resume,
@@ -254,6 +275,11 @@ export class SSEManager {
             return
         }
         while (connection.pending) {
+            if (!this.hasSubscription(connection.id)) {
+                connection.pending = null
+                connection.pendingBytes = 0
+                return
+            }
             const batch = foldSnapshotBatch(connection.pending.splice(0))
             connection.pendingBytes = 0
             if (batch.length === 0) {
@@ -263,14 +289,46 @@ export class SSEManager {
                 break
             }
             for (const item of batch) {
+                if (!this.hasSubscription(connection.id)) {
+                    connection.pending = null
+                    connection.pendingBytes = 0
+                    return
+                }
                 try {
-                    await connection.send(item.event, item.eventId, item.serialized)
+                    await this.awaitDrainWrite(connection.send(item.event, item.eventId, item.serialized))
                 } catch {
-                    this.unsubscribe(connection.id)
+                    connection.pending = null
+                    connection.pendingBytes = 0
+                    if (this.hasSubscription(connection.id)) {
+                        this.unsubscribe(connection.id)
+                        connection.close?.()
+                    }
                     return
                 }
             }
         }
+    }
+
+    private awaitDrainWrite(result: void | Promise<void>): void | Promise<void> {
+        if (!result || this.drainWriteTimeoutMs <= 0) {
+            return result
+        }
+        return new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                reject(new Error(`SSE drainPending write timed out after ${this.drainWriteTimeoutMs}ms`))
+            }, this.drainWriteTimeoutMs)
+            timer.unref?.()
+            Promise.resolve(result).then(
+                () => {
+                    clearTimeout(timer)
+                    resolve()
+                },
+                (error) => {
+                    clearTimeout(timer)
+                    reject(error)
+                }
+            )
+        })
     }
 
     private namespaceTag(namespace: string): string {
@@ -305,8 +363,7 @@ export class SSEManager {
         if (!Number.isSafeInteger(seq) || seq < 1 || seq >= this.nextSeq) {
             return { resume: 'gap', replay: [] }
         }
-        const oldestBuffered = this.eventBuffer[0]?.seq ?? this.nextSeq
-        if (seq < oldestBuffered - 1) {
+        if (seq < this.lastEvictedSeq) {
             // Events between the cursor and the buffer were evicted.
             return { resume: 'gap', replay: [] }
         }
@@ -346,10 +403,33 @@ export class SSEManager {
         return { resume: 'ok', replay }
     }
 
-    private recordEvent(event: SyncEvent, serialized: string): number {
+    private recordEvent(event: SyncEvent, serialized: string, snapshotKey: string | null): number {
         const seq = this.nextSeq++
         let ringEvent = event
         let ringSerialized = serialized
+        let ringSnapshotKey = snapshotKey
+
+        // In-place ring folding (OPT-24c): if an earlier live snapshot for the
+        // same stream is still in the replay ring, drop it before checking the
+        // 1 MiB message budget and appending the newest snapshot at the tail.
+        // Because `lastEvictedSeq` only advances on true capacity/byte eviction,
+        // folding never turns a valid cursor into a false gap and keeps the
+        // ring ordered by ascending seq.
+        if (snapshotKey !== null) {
+            const existing = this.liveSnapshotEntries.get(snapshotKey)
+            if (existing) {
+                const idx = this.eventBuffer.indexOf(existing)
+                if (idx !== -1) {
+                    this.eventBuffer.splice(idx, 1)
+                    this.eventBufferBytes -= existing.bytes
+                    if (existing.event.type === 'message-received') {
+                        this.messageEventBytes -= existing.bytes
+                    }
+                }
+                this.liveSnapshotEntries.delete(snapshotKey)
+            }
+        }
+
         if (event.type === 'message-received') {
             if (this.messageEventBytes + serialized.length > MESSAGE_EVENT_MAX_BYTES) {
                 // Message events consumed their byte budget share (streaming
@@ -362,10 +442,21 @@ export class SSEManager {
                     namespace: event.namespace
                 }
                 ringSerialized = JSON.stringify(ringEvent)
+                ringSnapshotKey = null
             }
         }
         const bytes = ringSerialized.length
-        this.eventBuffer.push({ seq, event: ringEvent, serialized: ringSerialized, bytes })
+        const entry: RingEntry = {
+            seq,
+            event: ringEvent,
+            serialized: ringSerialized,
+            bytes,
+            snapshotKey: ringSnapshotKey
+        }
+        this.eventBuffer.push(entry)
+        if (ringSnapshotKey !== null) {
+            this.liveSnapshotEntries.set(ringSnapshotKey, entry)
+        }
 
         this.eventBufferBytes += bytes
         if (ringEvent.type === 'message-received') {
@@ -377,6 +468,12 @@ export class SSEManager {
         ) {
             const evicted = this.eventBuffer.shift()
             if (evicted) {
+                if (evicted.seq > this.lastEvictedSeq) {
+                    this.lastEvictedSeq = evicted.seq
+                }
+                if (evicted.snapshotKey !== null && this.liveSnapshotEntries.get(evicted.snapshotKey) === evicted) {
+                    this.liveSnapshotEntries.delete(evicted.snapshotKey)
+                }
                 this.eventBufferBytes -= evicted.bytes
                 if (evicted.event.type === 'message-received') {
                     this.messageEventBytes -= evicted.bytes
@@ -455,16 +552,23 @@ export class SSEManager {
     }
 
     broadcast(event: SyncEvent): void {
-        const serialized = JSON.stringify(event)
-        const seq = this.recordEvent(event, serialized)
-        const eventBytes = serialized.length * 2
+        let broadcastEvent = event
+        if (event.type === 'message-received' && event.message) {
+            const strippedMessage = stripLargeInlineImagePreview(event.message)
+            if (strippedMessage !== event.message) {
+                broadcastEvent = { ...event, message: strippedMessage }
+            }
+        }
+        const serialized = JSON.stringify(broadcastEvent)
         // Computed once per broadcast: the live stream this event snapshots,
-        // if any. Drives the hidden-connection and laggard policies below.
-        const snapshotKey = liveSnapshotStreamKey(event)
+        // if any. Drives ring folding, hidden-connection, and laggard policies.
+        const snapshotKey = liveSnapshotStreamKey(broadcastEvent)
+        const seq = this.recordEvent(broadcastEvent, serialized, snapshotKey)
+        const eventBytes = serialized.length * 2
         let hiddenMarker: SyncEvent | null = null
         let hiddenMarkerSerialized = ''
         for (const connection of this.connections.values()) {
-            if (!this.shouldSend(connection, event)) {
+            if (!this.shouldSend(connection, broadcastEvent)) {
                 continue
             }
 
@@ -472,22 +576,22 @@ export class SSEManager {
             // the receiving namespace so the cursor stays bound to it.
             const eventId = this.eventIdFor(seq, connection.namespace)
 
-            if (event.type === 'message-received' && snapshotKey !== null && !this.refreshVisibility(connection)) {
+            if (broadcastEvent.type === 'message-received' && snapshotKey !== null && !this.refreshVisibility(connection)) {
                 // Hidden connections get no live snapshots — nobody is
                 // watching. One lightweight messages-invalidated marker per
                 // session per hidden period tells the client its window went
                 // stale (targeted refetch); the client's own visibility
                 // resync closes the gap when the tab comes back, and settled
                 // lines keep flowing as regular message-received events.
-                if (connection.invalidatedWhileHidden.has(event.sessionId)) {
+                if (connection.invalidatedWhileHidden.has(broadcastEvent.sessionId)) {
                     continue
                 }
-                connection.invalidatedWhileHidden.add(event.sessionId)
+                connection.invalidatedWhileHidden.add(broadcastEvent.sessionId)
                 if (hiddenMarker === null) {
                     hiddenMarker = {
                         type: 'messages-invalidated',
-                        sessionId: event.sessionId,
-                        namespace: event.namespace
+                        sessionId: broadcastEvent.sessionId,
+                        namespace: broadcastEvent.namespace
                     }
                     hiddenMarkerSerialized = JSON.stringify(hiddenMarker)
                 }
@@ -515,7 +619,7 @@ export class SSEManager {
                 connection.pending = []
             }
 
-            this.deliverTo(connection, event, eventId, serialized, eventBytes)
+            this.deliverTo(connection, broadcastEvent, eventId, serialized, eventBytes)
         }
     }
 
@@ -637,9 +741,22 @@ export class SSEManager {
                         continue
                     }
                 }
-                void Promise.resolve(connection.sendHeartbeat()).catch(() => {
-                    this.unsubscribe(connection.id)
-                })
+                try {
+                    const result = connection.sendHeartbeat()
+                    if (result) {
+                        void Promise.resolve(result).catch(() => {
+                            if (this.hasSubscription(connection.id)) {
+                                this.unsubscribe(connection.id)
+                                connection.close?.()
+                            }
+                        })
+                    }
+                } catch {
+                    if (this.hasSubscription(connection.id)) {
+                        this.unsubscribe(connection.id)
+                        connection.close?.()
+                    }
+                }
             }
         }, this.heartbeatMs)
     }
@@ -661,7 +778,20 @@ export class SSEManager {
             }
         }
 
-        if (event.type === 'message-received' || event.type === 'scheduled-matured') {
+        if (event.type === 'message-received') {
+            if (connection.sessionId === event.sessionId) {
+                return true
+            }
+            if (connection.all) {
+                if (connection.summaryOnly) {
+                    return event.message?.scheduledAt != null
+                }
+                return true
+            }
+            return false
+        }
+
+        if (event.type === 'scheduled-matured') {
             return connection.all || connection.sessionId === event.sessionId
         }
 

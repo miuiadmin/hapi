@@ -58,6 +58,37 @@ function stripList(list: JsonObject[]): { list: JsonObject[]; changed: boolean }
 }
 
 /**
+ * Single message with large inline image previews removed. Returns the input
+ * message reference unchanged when nothing qualifies and never mutates it.
+ */
+export function stripLargeInlineImagePreview<T extends MessageLike>(message: T): T {
+    const lists = attachmentLists(message)
+    if (lists.length === 0) return message
+    const outer = message.content as JsonObject
+    const inner = outer.content
+    const hasInner = inner && typeof inner === 'object' && !Array.isArray(inner)
+    const innerList = hasInner ? (inner as JsonObject).attachments : undefined
+    const outerList = outer.attachments
+
+    let nextOuter = outer
+    let nextInner = inner
+    if (Array.isArray(innerList)) {
+        const result = stripList(innerList as JsonObject[])
+        if (result.changed) {
+            nextInner = { ...(inner as JsonObject), attachments: result.list }
+        }
+    }
+    if (Array.isArray(outerList) && outerList !== innerList) {
+        const result = stripList(outerList as JsonObject[])
+        if (result.changed) {
+            nextOuter = { ...outer, attachments: result.list }
+        }
+    }
+    if (nextInner === inner && nextOuter === outer) return message
+    return { ...message, content: nextInner === inner ? nextOuter : { ...nextOuter, content: nextInner } }
+}
+
+/**
  * Message page with large inline image previews removed. Returns the input
  * array when nothing qualifies (the common case) and never mutates a message:
  * pages are built from cached rows, so every touched message is copied.
@@ -65,32 +96,9 @@ function stripList(list: JsonObject[]): { list: JsonObject[]; changed: boolean }
 export function stripLargeInlineImagePreviews<T extends MessageLike>(messages: T[]): T[] {
     let changed = false
     const next = messages.map((message) => {
-        const lists = attachmentLists(message)
-        if (lists.length === 0) return message
-        const outer = message.content as JsonObject
-        const inner = outer.content
-        const hasInner = inner && typeof inner === 'object' && !Array.isArray(inner)
-        const innerList = hasInner ? (inner as JsonObject).attachments : undefined
-        const outerList = outer.attachments
-
-        let nextOuter = outer
-        let nextInner = inner
-        if (Array.isArray(innerList)) {
-            const result = stripList(innerList as JsonObject[])
-            if (result.changed) {
-                changed = true
-                nextInner = { ...(inner as JsonObject), attachments: result.list }
-            }
-        }
-        if (Array.isArray(outerList) && outerList !== innerList) {
-            const result = stripList(outerList as JsonObject[])
-            if (result.changed) {
-                changed = true
-                nextOuter = { ...outer, attachments: result.list }
-            }
-        }
-        if (nextInner === inner && nextOuter === outer) return message
-        return { ...message, content: nextInner === inner ? nextOuter : { ...nextOuter, content: nextInner } }
+        const stripped = stripLargeInlineImagePreview(message)
+        if (stripped !== message) changed = true
+        return stripped
     })
     return changed ? (next as T[]) : messages
 }

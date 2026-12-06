@@ -16,6 +16,7 @@ import type { AccessErrorReason, AccessResult } from './types'
 import { getConfiguration } from '../../../configuration'
 import { stripExternalRefsWhenAwarenessDisabled, externalRefsInMetadataValid } from '../../../sync/externalRefsPolicy'
 import { cliMetadataWaitingValid } from '../../../sync/waitingMetadataPolicy'
+import { clearAgentTerminalBuffer } from '../../agentTerminalBuffer'
 
 export { cliMetadataWaitingValid }
 
@@ -631,6 +632,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // session's next run is handed it (MessageService.replayImmediateQueuedMessages).
         // No kind of row is stamped here: a plain user prompt used to be, which
         // reported messages the agent never received as sent.
+        clearAgentTerminalBuffer(data.sid)
         onSessionEnd?.(data)
     })
 }

@@ -48,7 +48,7 @@ describe('the hub\'s record of the calls that went through its entry', () => {
         expect(() => audit.prune()).not.toThrow()
     })
 
-    it('writes one line per row, owner-only, and reads the newest first', () => {
+    it('writes one line per row, owner-only, and reads the newest first', async () => {
         let now = 1000
         const path = file()
         const audit = new ModelCallAudit(path, () => now)
@@ -57,6 +57,7 @@ describe('the hub\'s record of the calls that went through its entry', () => {
         expect(existsSync(path)).toBe(false)
         const rows = [row(now), (now += 1, row(now, { caller: 'm-work', provider: 'm-home' })), (now += 1, refused(now, 'no session token'))]
         for (const entry of rows) audit.add(entry)
+        await audit.flush()
         expect(statSync(path).mode & 0o777).toBe(0o600)
         expect(lines(path)).toEqual(rows)
         expect(audit.recent()).toEqual(newestFirst(rows))
@@ -66,6 +67,7 @@ describe('the hub\'s record of the calls that went through its entry', () => {
             expect(ModelCallAuditRowSchema.safeParse(entry).success).toBe(true)
             expect(Object.keys(entry).sort()).toEqual(['at', 'bytesIn', 'bytesOut', 'caller', 'end', 'gateway', 'model', 'ms', 'provider', 'reason', 'sessionId'].sort())
         }
+        await audit.close()
     })
 
     it('at start, drops what has aged out of the file, rewrites it without them, and takes the newest rows into memory', () => {
@@ -85,7 +87,7 @@ describe('the hub\'s record of the calls that went through its entry', () => {
         expect(existsSync(`${path}.tmp`)).toBe(false)
     })
 
-    it('prune rewrites the file without what aged out, and the rows in memory follow', () => {
+    it('prune rewrites the file without what aged out, and the rows in memory follow', async () => {
         let now = 1000
         const path = file()
         const audit = new ModelCallAudit(path, () => now)
@@ -95,22 +97,24 @@ describe('the hub\'s record of the calls that went through its entry', () => {
         now += 7 * DAY + 1
         const late = row(now, { sessionId: 'later' })
         audit.add(late)
+        await audit.flush()
         expect(lines(path)).toEqual([early, late])
-        audit.prune()
+        await audit.prune()
         expect(lines(path)).toEqual([late])
         expect(statSync(path).mode & 0o777).toBe(0o600)
         expect(audit.recent()).toEqual([late])
         // A line that cannot be read costs only itself.
         writeFileSync(path, `${JSON.stringify(late)}\nnot json\n`)
-        audit.prune()
+        await audit.prune()
         expect(lines(path)).toEqual([late])
         // Nothing to read at all: nothing is written.
         rmSync(path)
-        audit.prune()
+        await audit.prune()
         expect(existsSync(path)).toBe(false)
+        await audit.close()
     })
 
-    it('says once when it cannot write, and keeps the rows in memory all the same', () => {
+    it('says once when it cannot write, and keeps the rows in memory all the same', async () => {
         const warnings: string[] = []
         const spy = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) })
         try {
@@ -120,12 +124,34 @@ describe('the hub\'s record of the calls that went through its entry', () => {
             const audit = new ModelCallAudit(path, () => 1)
             audit.add(row(1))
             audit.add(row(2))
-            audit.prune()
+            await audit.flush()
+            await audit.prune()
             expect(warnings).toHaveLength(1)
             expect(warnings[0]).toContain('could not keep the record of calls')
             expect(audit.recent().map((entry) => entry.at)).toEqual([2, 1])
+            await audit.close()
         } finally {
             spy.mockRestore()
         }
+    })
+
+    it('debounces async disk appends and flushes reliably on close (OPT-24d)', async () => {
+        const path = file()
+        const audit = new ModelCallAudit(path, () => 5000, { flushDebounceMs: 30 })
+        audit.start()
+        audit.add(row(5000, { sessionId: 'batch-1' }))
+        audit.add(row(5001, { sessionId: 'batch-2' }))
+        // Immediately after add(), in-memory recent() sees rows without blocking on sync disk write.
+        expect(audit.recent().map((entry) => entry.sessionId)).toEqual(['batch-2', 'batch-1'])
+        expect(existsSync(path)).toBe(false)
+
+        // Wait for the debounce window to flush automatically.
+        await new Promise((resolve) => setTimeout(resolve, 80))
+        expect(lines(path).map((entry) => entry.sessionId)).toEqual(['batch-1', 'batch-2'])
+
+        // Adding another row and calling close() immediately flushes without waiting for debounce.
+        audit.add(row(5002, { sessionId: 'batch-3' }))
+        await audit.close()
+        expect(lines(path).map((entry) => entry.sessionId)).toEqual(['batch-1', 'batch-2', 'batch-3'])
     })
 })

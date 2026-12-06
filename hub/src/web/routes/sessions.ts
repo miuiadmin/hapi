@@ -64,6 +64,7 @@ import {
     serializeContentSearchSessionIds
 } from '../../store/messageContentSearch'
 import { ArchiveCleanupError } from '../../sync/archiveCleanupError'
+import { jsonWithWeakEtag } from '../weakEtag'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -301,7 +302,14 @@ export function createSessionsRoutes(
             }
         })
 
-        return c.json({ sessions, serverTime: Date.now() })
+        const etagSessions = sessions.map((entry) => {
+            if (!('attachedJobUpdatedAt' in entry)) {
+                return entry
+            }
+            const { attachedJobUpdatedAt: _volatileWatermark, ...stable } = entry
+            return stable
+        })
+        return jsonWithWeakEtag(c, { sessions, serverTime: Date.now() }, { etagSource: etagSessions })
     })
 
     app.get('/sessions/scratchlist-status', (c) => {
@@ -2511,20 +2519,20 @@ export function createSessionsRoutes(
         try {
             const result = await engine.listSlashCommands(sessionResult.sessionId, agent)
             if (result.success && result.commands) {
-                return c.json({
+                return jsonWithWeakEtag(c, {
                     ...result,
                     commands: mergeSlashCommands(result.commands, metadataCommands)
                 })
             }
 
             if (metadataCommands.length > 0) {
-                return c.json({ success: true, commands: metadataCommands })
+                return jsonWithWeakEtag(c, { success: true, commands: metadataCommands })
             }
 
-            return c.json(result)
+            return result.success ? jsonWithWeakEtag(c, result) : c.json(result)
         } catch (error) {
             if (metadataCommands.length > 0) {
-                return c.json({ success: true, commands: metadataCommands })
+                return jsonWithWeakEtag(c, { success: true, commands: metadataCommands })
             }
 
             return c.json({
@@ -2551,7 +2559,7 @@ export function createSessionsRoutes(
                 sessionResult.sessionId,
                 sessionResult.session.metadata?.flavor ?? 'claude'
             )
-            return c.json(result)
+            return result.success ? jsonWithWeakEtag(c, result) : c.json(result)
         } catch (error) {
             return c.json({
                 success: false,
@@ -2691,7 +2699,8 @@ export function createSessionsRoutes(
             return c.json({ success: false, error: 'DSH models are only available for DeepSeek Harness sessions' }, 400)
         }
         try {
-            return c.json(await engine.listDshModelsForSession(sessionResult.sessionId))
+            const result = await engine.listDshModelsForSession(sessionResult.sessionId)
+            return result.success === false ? c.json(result) : jsonWithWeakEtag(c, result)
         } catch (error) {
             if (error instanceof RpcTargetMissingError) {
                 return c.json({

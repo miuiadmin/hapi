@@ -50,7 +50,7 @@ describe('runner-declared session liveness', () => {
 
             cache.noteRunnerDeclaredSessions('machine-1', [sessionId], baseTime + 5_000)
 
-            expect(cache.expireInactive(baseTime + 30_001)).toEqual([])
+            expect(cache.expireInactive(baseTime + 45_001)).toEqual([])
             expect(cache.getSession(sessionId)?.active).toBe(true)
             expect(events).toEqual([])
         })
@@ -65,7 +65,7 @@ describe('runner-declared session liveness', () => {
 
             cache.noteRunnerDeclaredSessions('machine-1', [sessionId], baseTime)
 
-            expect(cache.expireInactive(baseTime + 30_001)).toEqual([])
+            expect(cache.expireInactive(baseTime + 45_001)).toEqual([])
             const expired = cache.expireInactive(baseTime + RUNNER_DECLARED_ALIVE_TTL_MS + 1)
             expect(expired).toEqual([sessionId])
             expect(cache.getSession(sessionId)?.active).toBe(false)
@@ -79,7 +79,7 @@ describe('runner-declared session liveness', () => {
             const cache = new SessionCache(store, createPublisher(events))
             const sessionId = createActiveSession(cache, 'session-runner-revive')
 
-            expect(cache.expireInactive(baseTime + 30_001)).toEqual([sessionId])
+            expect(cache.expireInactive(baseTime + 45_001)).toEqual([sessionId])
             expect(cache.getSession(sessionId)?.active).toBe(false)
             events.length = 0
 
@@ -108,7 +108,7 @@ describe('runner-declared session liveness', () => {
             // Next heartbeat no longer reports the ended session.
             cache.noteRunnerDeclaredSessions('machine-1', [keptId], baseTime + 25_000)
 
-            const expired = cache.expireInactive(baseTime + 30_001)
+            const expired = cache.expireInactive(baseTime + 45_001)
             expect(expired).toEqual([endedId])
             expect(cache.getSession(keptId)?.active).toBe(true)
             expect(cache.getSession(endedId)?.active).toBe(false)
@@ -126,7 +126,7 @@ describe('runner-declared session liveness', () => {
             // A different machine replacing ITS set must not touch machine-1's.
             cache.noteRunnerDeclaredSessions('machine-2', ['other-session'], baseTime + 10_000)
 
-            expect(cache.expireInactive(baseTime + 30_001)).toEqual([])
+            expect(cache.expireInactive(baseTime + 45_001)).toEqual([])
             expect(cache.getSession(sessionId)?.active).toBe(true)
         })
     })
@@ -154,7 +154,7 @@ describe('runner-declared session liveness', () => {
             const cache = new SessionCache(store, createPublisher(events))
             const sessionId = createActiveSession(cache, 'session-runner-revive-then-die')
 
-            cache.expireInactive(baseTime + 30_001)
+            cache.expireInactive(baseTime + 45_001)
             cache.noteRunnerDeclaredSessions('machine-1', [sessionId], baseTime + 60_000)
             expect(cache.getSession(sessionId)?.active).toBe(true)
 

@@ -1,14 +1,20 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import {
+    MODEL_RELAY_ACK_TIMEOUT_MS,
+    MODEL_RELAY_BODY_CHUNK_BYTES,
+    MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
     MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_MAX_CALL_MS,
     MODEL_RELAY_PING_MS,
+    MODEL_RELAY_PONG_TIMEOUT_MS,
     MODEL_RELAY_RUNNER_PATH,
     MODEL_RELAY_TOKEN_IDLE_MS,
+    MODEL_RELAY_TTFB_TIMEOUT_MS,
     type DshProtocol,
     type ModelCallAuditRow,
     type ModelCatalog,
@@ -77,14 +83,28 @@ interface Stream {
     bytesOut: number
     startedAt: number
     done: boolean
+    acked: boolean
+    headReceived: boolean
     keepAlive?: ReturnType<typeof setInterval>
     cap?: ReturnType<typeof setTimeout>
+    ackTimer?: ReturnType<typeof setTimeout>
+    ttfbTimer?: ReturnType<typeof setTimeout>
+    dataIdleTimer?: ReturnType<typeof setTimeout>
+}
+interface SocketWatchdogState {
+    lastPongAt: number
+    supportsProtocolV2: boolean
 }
 type RelaySocket = import('bun').ServerWebSocket<{ machineId: string; relayPing?: ReturnType<typeof setInterval> }>
 type End = 'ok' | 'cancelled' | 'error'
 
 /** A session keeps at most this many tokens; an older one beyond that is withdrawn (a dsh process keeps the one it was started with, so it is the oldest that go last). */
 const TOKENS_PER_SESSION = 8
+const MODEL_RELAY_DRAIN_TIMEOUT_MS = 60_000
+const DEFAULT_STREAM_HIGH_WATER_MARK_BYTES = 4 * 1024 * 1024
+const DEFAULT_MAX_WS_BUFFERED_BYTES = 16 * 1024 * 1024
+const DEFAULT_SAVE_DEBOUNCE_MS = 250
+const RELAY_REPLACED_CLOSE_REASON = 'replaced by a newer connection of the same runner'
 const MACHINE_ID = /^[A-Za-z0-9_-]{1,128}$/
 const HOP_BY_HOP = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'content-length', 'proxy-authorization'])
 const TOKEN_PLACES = ['authorization', 'x-api-key', 'x-goog-api-key']
@@ -98,6 +118,15 @@ export interface ModelRelayDeps {
     dataDir?: string
     maxCallMs?: number
     tokenIdleMs?: number
+    drainTimeoutMs?: number
+    pingMs?: number
+    pongTimeoutMs?: number
+    ackTimeoutMs?: number
+    ttfbTimeoutMs?: number
+    dataIdleTimeoutMs?: number
+    streamHighWaterMarkBytes?: number
+    maxWsBufferedBytes?: number
+    saveDebounceMs?: number
     now?: () => number
 }
 
@@ -112,6 +141,8 @@ export class ModelRelayService {
     /** Gateway key → the machines that hold a key for it. */
     private readonly holders = new Map<string, string[]>()
     private readonly sockets = new Map<string, RelaySocket>()
+    private readonly socketState = new Map<RelaySocket, SocketWatchdogState>()
+    private readonly draining = new Map<RelaySocket, ReturnType<typeof setTimeout>>()
     private readonly sessions = new Map<string, SessionRecord>()
     private readonly byHash = new Map<string, { sessionId: string; token: SessionToken }>()
     private readonly streams = new Map<number, Stream>()
@@ -121,17 +152,46 @@ export class ModelRelayService {
     private readonly now: () => number
     private readonly maxCallMs: number
     private readonly tokenIdleMs: number
+    private readonly drainTimeoutMs: number
+    private readonly pingMs: number
+    private readonly pongTimeoutMs: number
+    private readonly enforceAppPong: boolean
+    private readonly ackTimeoutMs: number
+    private readonly enforceAckTimeout: boolean
+    private readonly ttfbTimeoutMs: number
+    private readonly dataIdleTimeoutMs: number
+    private readonly streamHighWaterMarkBytes: number
+    private readonly maxWsBufferedBytes: number
+    private readonly saveDebounceMs: number
     private nextId = 1
     private timers: Array<ReturnType<typeof setInterval>> = []
+    private tokensDirty = false
+    private saveTokensTimer: ReturnType<typeof setTimeout> | null = null
+    private tokenWriteChain: Promise<void> = Promise.resolve()
 
     constructor(private readonly deps: ModelRelayDeps = {}) {
         this.known = deps.isKnownMachine
         this.now = deps.now ?? Date.now
         this.maxCallMs = deps.maxCallMs ?? MODEL_RELAY_MAX_CALL_MS
         this.tokenIdleMs = deps.tokenIdleMs ?? MODEL_RELAY_TOKEN_IDLE_MS
+        this.drainTimeoutMs = deps.drainTimeoutMs ?? MODEL_RELAY_DRAIN_TIMEOUT_MS
+        this.pingMs = deps.pingMs ?? MODEL_RELAY_PING_MS
+        this.pongTimeoutMs = deps.pongTimeoutMs ?? MODEL_RELAY_PONG_TIMEOUT_MS
+        this.enforceAppPong = deps.pongTimeoutMs !== undefined
+        this.ackTimeoutMs = deps.ackTimeoutMs ?? MODEL_RELAY_ACK_TIMEOUT_MS
+        this.enforceAckTimeout = deps.ackTimeoutMs !== undefined
+        this.ttfbTimeoutMs = deps.ttfbTimeoutMs ?? MODEL_RELAY_TTFB_TIMEOUT_MS
+        this.dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+        this.streamHighWaterMarkBytes = deps.streamHighWaterMarkBytes ?? DEFAULT_STREAM_HIGH_WATER_MARK_BYTES
+        this.maxWsBufferedBytes = deps.maxWsBufferedBytes ?? DEFAULT_MAX_WS_BUFFERED_BYTES
+        this.saveDebounceMs = deps.saveDebounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS
         const dir = deps.dataDir
         this.tokenFile = dir ? `${dir}/model-relay-tokens.json` : undefined
-        this.audit = new ModelCallAudit(dir ? `${dir}/model-call-audit.jsonl` : undefined, this.now)
+        this.audit = new ModelCallAudit(
+            dir ? `${dir}/model-call-audit.jsonl` : undefined,
+            this.now,
+            { flushDebounceMs: this.saveDebounceMs }
+        )
         this.loadTokens()
         this.audit.start()
     }
@@ -145,12 +205,23 @@ export class ModelRelayService {
         this.stopTimers()
         this.timers = [
             setInterval(() => this.sweep(), 10 * 60_000),
-            setInterval(() => this.audit.prune(), 6 * 60 * 60_000),
+            setInterval(() => { void this.audit.prune() }, 6 * 60 * 60_000),
         ]
     }
 
     stopTimers(): void {
         for (const timer of this.timers.splice(0)) clearInterval(timer)
+    }
+
+    /** Flush pending debounced token-store and audit-log writes to disk. */
+    async flush(): Promise<void> {
+        await Promise.all([this.flushTokens(), this.audit.flush()])
+    }
+
+    /** Graceful shutdown: stop periodic timers and flush all pending disk writes. */
+    async close(): Promise<void> {
+        this.stopTimers()
+        await this.flush()
     }
 
     /** The hub's catalog: which gateways there are, for which agent, and which machines hold a key for each. */
@@ -247,7 +318,6 @@ export class ModelRelayService {
             dropped += 1
         }
         if (dropped > 0) this.log(`${dropped} session token(s) dropped for lying unused ${Math.round(this.tokenIdleMs / 3_600_000)} h`)
-        else this.saveTokens()
     }
 
     // ------------------------------------------------------------------ the runner socket
@@ -263,11 +333,25 @@ export class ModelRelayService {
 
     onOpen(ws: RelaySocket): void {
         const previous = this.sockets.get(ws.data.machineId)
-        if (previous) previous.close(4001, 'replaced by a newer connection of the same runner')
         this.sockets.set(ws.data.machineId, ws)
+        this.socketState.set(ws, { lastPongAt: this.now(), supportsProtocolV2: false })
+        if (previous && previous !== ws) {
+            if (this.hasActiveStreams(previous)) {
+                this.startDraining(previous)
+            } else {
+                previous.close(4001, RELAY_REPLACED_CLOSE_REASON)
+            }
+        }
         ws.data.relayPing = setInterval(() => {
+            const state = this.socketState.get(ws)
+            if (state && (state.supportsProtocolV2 || this.enforceAppPong) && this.now() - state.lastPongAt >= this.pongTimeoutMs) {
+                this.log(`runner of machine ${ws.data.machineId} missed relay pong for ${this.now() - state.lastPongAt} ms; closing`)
+                try { ws.close(4008, 'relay ping timeout') } catch { /* closing */ }
+                return
+            }
             try { ws.ping() } catch { /* closing */ }
-        }, MODEL_RELAY_PING_MS)
+            this.send(ws, { t: 'ping', ts: this.now() })
+        }, this.pingMs)
         // A runner that comes back (after a restart) knows none of the tokens: every token of every
         // session that may still be live is registered again, whether or not this machine holds a key.
         let again = 0
@@ -279,11 +363,46 @@ export class ModelRelayService {
     }
 
     onMessage(ws: RelaySocket, message: string | ArrayBuffer | Uint8Array): void {
+        const state = this.socketState.get(ws)
+        if (state) state.lastPongAt = this.now()
         if (typeof message === 'string') {
-            const frame = JSON.parse(message) as { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string }
+            let frame: { t: string; id?: number; ts?: number; status?: number; headers?: Record<string, string>; message?: string }
+            try {
+                frame = JSON.parse(message) as { t: string; id?: number; ts?: number; status?: number; headers?: Record<string, string>; message?: string }
+            } catch {
+                return
+            }
+            if (frame.t === 'ping') {
+                if (state) state.supportsProtocolV2 = true
+                this.send(ws, { t: 'pong', ts: typeof frame.ts === 'number' ? frame.ts : this.now() })
+                return
+            }
+            if (frame.t === 'pong') {
+                if (state) state.supportsProtocolV2 = true
+                return
+            }
+            if (frame.t === 'ack') {
+                if (state) state.supportsProtocolV2 = true
+                const stream = frame.id === undefined ? undefined : this.streams.get(frame.id)
+                if (stream && stream.ws === ws && !stream.done) {
+                    stream.acked = true
+                    clearTimeout(stream.ackTimer)
+                    stream.ackTimer = undefined
+                }
+                return
+            }
             const stream = frame.id === undefined ? undefined : this.streams.get(frame.id)
             if (!stream || stream.ws !== ws || stream.done) return
-            if (frame.t === 'head') this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.HEAD, { status: frame.status, headers: frame.headers }))
+            if (frame.t === 'head') {
+                stream.acked = true
+                stream.headReceived = true
+                clearTimeout(stream.ackTimer)
+                stream.ackTimer = undefined
+                clearTimeout(stream.ttfbTimer)
+                stream.ttfbTimer = undefined
+                this.resetDataIdleTimer(stream)
+                this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.HEAD, { status: frame.status, headers: frame.headers }))
+            }
             if (frame.t === 'end') this.closeWell(stream)
             if (frame.t === 'error') {
                 this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: frame.message }))
@@ -296,6 +415,12 @@ export class ModelRelayService {
         if (bytes.byteLength < 4) return
         const stream = this.streams.get(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0))
         if (!stream || stream.ws !== ws || stream.done) return
+        if (!stream.acked) {
+            stream.acked = true
+            clearTimeout(stream.ackTimer)
+            stream.ackTimer = undefined
+        }
+        this.resetDataIdleTimer(stream)
         const payload = bytes.subarray(4)
         stream.bytesOut += payload.byteLength
         this.emit(stream, this.dataFrame(MODEL_RELAY_FRAME.DATA, payload))
@@ -303,6 +428,12 @@ export class ModelRelayService {
 
     onClose(ws: RelaySocket, code: number, reason: string): void {
         clearInterval(ws.data.relayPing)
+        this.socketState.delete(ws)
+        const drainTimer = this.draining.get(ws)
+        if (drainTimer) {
+            clearTimeout(drainTimer)
+            this.draining.delete(ws)
+        }
         if (this.sockets.get(ws.data.machineId) === ws) this.sockets.delete(ws.data.machineId)
         for (const stream of [...this.streams.values()]) {
             if (stream.ws !== ws) continue
@@ -341,6 +472,10 @@ export class ModelRelayService {
         if (!gateway) return refuse(404, 'no such gateway')
         const ws = this.holderOf(key)
         if (!ws) return refuse(503, "the machine holding this gateway's key is not online")
+        const buffered = typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0
+        if (buffered > this.maxWsBufferedBytes) {
+            return refuse(503, "the machine holding this gateway's key is overloaded")
+        }
         const declared = Number(req.headers.get('content-length') ?? '0')
         if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes')
         const body = new Uint8Array(await req.arrayBuffer())
@@ -359,13 +494,93 @@ export class ModelRelayService {
         let stream!: Stream
         const answer = new ReadableStream<Uint8Array>({
             start: (controller) => {
-                stream = { id, ws, sessionId: found.sessionId, gateway, caller, model, controller, bytesIn: body.byteLength, bytesOut: 0, startedAt: this.now(), done: false }
+                stream = {
+                    id,
+                    ws,
+                    sessionId: found.sessionId,
+                    gateway,
+                    caller,
+                    model,
+                    controller,
+                    bytesIn: body.byteLength,
+                    bytesOut: 0,
+                    startedAt: this.now(),
+                    done: false,
+                    acked: false,
+                    headReceived: false,
+                }
             },
             // The session went away: tell the runner at once.
             cancel: () => this.abortAt(stream, 'cancelled'),
+        }, {
+            highWaterMark: this.streamHighWaterMarkBytes,
+            size: (chunk) => chunk?.byteLength ?? 0,
         })
+
+        const headers: Record<string, string> = {}
+        req.headers.forEach((value, name) => {
+            const lower = name.toLowerCase()
+            if (!HOP_BY_HOP.has(lower) && !TOKEN_PLACES.includes(lower)) headers[lower] = value
+        })
+
         this.streams.set(id, stream)
+        const openSent = this.sendChecked(ws, JSON.stringify({
+            t: 'open',
+            id,
+            session: found.sessionId,
+            tokenHash: found.token.hash,
+            authStyle,
+            source: gateway,
+            method: req.method,
+            path: rest,
+            headers,
+            bodyBytes: body.byteLength,
+        }))
+        if (!openSent) {
+            this.streams.delete(id)
+            stream.done = true
+            return refuse(503, "the machine holding this gateway's key could not receive the request")
+        }
+        // Chunk request bodies at 64 KiB so multi-megabyte prompts stay well
+        // below Cloudflare's 1 MiB single WS frame cap and never head-of-line
+        // block control frames (abort/ping) on the shared relay socket.
+        for (let offset = 0; offset < body.byteLength; offset += MODEL_RELAY_BODY_CHUNK_BYTES) {
+            const chunk = body.subarray(offset, Math.min(offset + MODEL_RELAY_BODY_CHUNK_BYTES, body.byteLength))
+            if (!this.sendChecked(ws, this.withStreamId(id, chunk))) {
+                this.send(ws, { t: 'abort', id, reason: 'failed to send request body' })
+                this.streams.delete(id)
+                stream.done = true
+                return refuse(503, "the machine holding this gateway's key could not receive the request")
+            }
+        }
+
         stream.keepAlive = setInterval(() => this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.KEEP_ALIVE, {})), MODEL_RELAY_KEEP_ALIVE_MS)
+        stream.ackTimer = setTimeout(() => {
+            if (stream.done || stream.acked || stream.headReceived) return
+            const state = this.socketState.get(ws)
+            if (ws.readyState !== 1 || state?.supportsProtocolV2 || this.enforceAckTimeout) {
+                this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key did not acknowledge the call in time" }))
+                this.abortAt(stream, 'error', 'runner ack timeout')
+                this.closeController(stream)
+                return
+            }
+            // Legacy runner compatibility: probe transport liveness instead of killing slow prefills.
+            try {
+                ws.ping()
+            } catch {
+                this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key went away" }))
+                this.abortAt(stream, 'error', 'runner went away')
+                this.closeController(stream)
+            }
+        }, this.ackTimeoutMs)
+        stream.ackTimer.unref?.()
+        stream.ttfbTimer = setTimeout(() => {
+            if (stream.done || stream.headReceived) return
+            this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway did not respond within ${Math.round(this.ttfbTimeoutMs / 1000)} s` }))
+            this.abortAt(stream, 'error', `ttfb timeout (${this.ttfbTimeoutMs} ms)`)
+            this.closeController(stream)
+        }, this.ttfbTimeoutMs)
+        stream.ttfbTimer.unref?.()
         stream.cap = setTimeout(() => {
             if (stream.done) return
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the call ran past the hub's limit of ${Math.round(this.maxCallMs / 1000)} s` }))
@@ -374,14 +589,14 @@ export class ModelRelayService {
         }, this.maxCallMs)
         req.signal.addEventListener('abort', () => this.abortAt(stream, 'cancelled'))
 
-        const headers: Record<string, string> = {}
-        req.headers.forEach((value, name) => {
-            const lower = name.toLowerCase()
-            if (!HOP_BY_HOP.has(lower) && !TOKEN_PLACES.includes(lower)) headers[lower] = value
+        return new Response(answer, {
+            status: 200,
+            headers: {
+                'content-type': 'application/vnd.hapi.model-relay',
+                'cache-control': 'no-cache',
+                'x-accel-buffering': 'no',
+            },
         })
-        this.send(ws, { t: 'open', id, session: found.sessionId, tokenHash: found.token.hash, authStyle, source: gateway, method: req.method, path: rest, headers, bodyBytes: body.byteLength })
-        try { ws.send(this.withStreamId(id, body)) } catch { /* the runner is gone */ }
-        return new Response(answer, { status: 200, headers: { 'content-type': 'application/vnd.hapi.model-relay', 'cache-control': 'no-cache' } })
     }
 
     // ------------------------------------------------------------------ inside
@@ -413,6 +628,30 @@ export class ModelRelayService {
         try { ws.send(JSON.stringify(frame)) } catch { /* the runner is gone */ }
     }
 
+    private sendChecked(ws: RelaySocket, payload: string | Uint8Array): boolean {
+        try {
+            const res = ws.send(payload) as unknown
+            if (typeof res === 'number' && res <= 0) {
+                return false
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private resetDataIdleTimer(stream: Stream): void {
+        clearTimeout(stream.dataIdleTimer)
+        if (stream.done) return
+        stream.dataIdleTimer = setTimeout(() => {
+            if (stream.done) return
+            this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the gateway stream stalled for ${Math.round(this.dataIdleTimeoutMs / 1000)} s` }))
+            this.abortAt(stream, 'error', `stream idle timeout (${this.dataIdleTimeoutMs} ms)`)
+            this.closeController(stream)
+        }, this.dataIdleTimeoutMs)
+        stream.dataIdleTimer.unref?.()
+    }
+
     private loadTokens(): void {
         if (!this.tokenFile) return
         try {
@@ -437,28 +676,93 @@ export class ModelRelayService {
 
     private saveTokens(): void {
         if (!this.tokenFile) return
-        const file: TokenFile = {
-            version: 1,
-            sessions: [...this.sessions].slice(0, 5000).map(([id, record]) => ({
-                id,
-                machine: record.machine,
-                lastUsedAt: record.lastUsedAt,
-                tokens: record.tokens.map((token) => ({ hash: token.hash, gateways: token.gateways, issuedAt: token.issuedAt })),
-            })),
-        }
-        try {
-            mkdirSync(dirname(this.tokenFile), { recursive: true, mode: 0o700 })
-            const temporary = `${this.tokenFile}.tmp`
-            writeFileSync(temporary, JSON.stringify(file), { mode: 0o600 })
-            renameSync(temporary, this.tokenFile)
-        } catch (error) {
-            console.warn(`[MODEL RELAY] could not keep the hashes of session tokens: ${error instanceof Error ? error.message : String(error)}`)
+        this.tokensDirty = true
+        if (this.saveTokensTimer) return
+        const delay = Math.max(0, this.saveDebounceMs)
+        this.saveTokensTimer = setTimeout(() => {
+            this.saveTokensTimer = null
+            void this.flushTokens()
+        }, delay)
+        this.saveTokensTimer.unref?.()
+    }
+
+    private clearSaveTokensTimer(): void {
+        if (!this.saveTokensTimer) return
+        clearTimeout(this.saveTokensTimer)
+        this.saveTokensTimer = null
+    }
+
+    private flushTokens(): Promise<void> {
+        this.clearSaveTokensTimer()
+        if (!this.tokenFile) return this.tokenWriteChain
+        const next = this.tokenWriteChain.then(
+            () => this.writeTokensIfDirty(),
+            () => this.writeTokensIfDirty()
+        )
+        this.tokenWriteChain = next.catch(() => {})
+        return next
+    }
+
+    private async writeTokensIfDirty(): Promise<void> {
+        const tokenFile = this.tokenFile
+        if (!tokenFile) return
+        while (this.tokensDirty) {
+            this.tokensDirty = false
+            const file: TokenFile = {
+                version: 1,
+                sessions: [...this.sessions].slice(0, 5000).map(([id, record]) => ({
+                    id,
+                    machine: record.machine,
+                    lastUsedAt: record.lastUsedAt,
+                    tokens: record.tokens.map((token) => ({ hash: token.hash, gateways: token.gateways, issuedAt: token.issuedAt })),
+                })),
+            }
+            try {
+                await mkdir(dirname(tokenFile), { recursive: true, mode: 0o700 })
+                const temporary = `${tokenFile}.tmp`
+                await writeFile(temporary, JSON.stringify(file), { mode: 0o600 })
+                await rename(temporary, tokenFile)
+            } catch (error) {
+                console.warn(`[MODEL RELAY] could not keep the hashes of session tokens: ${error instanceof Error ? error.message : String(error)}`)
+            }
         }
     }
 
     private emit(stream: Stream, bytes: Uint8Array): void {
         if (stream.done) return
+        const desired = stream.controller.desiredSize
+        if (desired !== null && desired <= -this.streamHighWaterMarkBytes) {
+            this.abortAt(stream, 'error', 'caller too slow (backpressure limit exceeded)')
+            try { stream.controller.error(new Error('caller too slow (backpressure limit exceeded)')) } catch { /* already closed */ }
+            return
+        }
         try { stream.controller.enqueue(bytes) } catch { /* the session is gone; its cancel() sent the abort */ }
+    }
+
+    private hasActiveStreams(ws: RelaySocket): boolean {
+        for (const stream of this.streams.values()) {
+            if (stream.ws === ws && !stream.done) return true
+        }
+        return false
+    }
+
+    private startDraining(ws: RelaySocket): void {
+        if (this.draining.has(ws)) return
+        const timer = setTimeout(() => {
+            this.draining.delete(ws)
+            try { ws.close(4001, RELAY_REPLACED_CLOSE_REASON) } catch { /* closing */ }
+        }, this.drainTimeoutMs)
+        timer.unref?.()
+        this.draining.set(ws, timer)
+        this.log(`draining replaced relay socket of machine ${ws.data.machineId}`)
+    }
+
+    private closeIfDrained(ws: RelaySocket): void {
+        const timer = this.draining.get(ws)
+        if (!timer || this.hasActiveStreams(ws)) return
+        clearTimeout(timer)
+        this.draining.delete(ws)
+        try { ws.close(4001, RELAY_REPLACED_CLOSE_REASON) } catch { /* closing */ }
     }
 
     private finish(stream: Stream, end: End, reason?: string): void {
@@ -467,6 +771,9 @@ export class ModelRelayService {
         this.streams.delete(stream.id)
         clearInterval(stream.keepAlive)
         clearTimeout(stream.cap)
+        clearTimeout(stream.ackTimer)
+        clearTimeout(stream.ttfbTimer)
+        clearTimeout(stream.dataIdleTimer)
         this.audit.add({
             at: this.now(),
             sessionId: stream.sessionId,
@@ -480,6 +787,7 @@ export class ModelRelayService {
             bytesOut: stream.bytesOut,
             ms: this.now() - stream.startedAt,
         })
+        this.closeIfDrained(stream.ws)
     }
 
     private closeController(stream: Stream): void {
