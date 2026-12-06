@@ -13,7 +13,7 @@ import {
 import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay'
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler'
 import type { PermissionMode } from '@hapi/protocol/types'
-import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport'
+import { isAcpIndeterminateError, isAcpNotDispatchedError } from '@/agent/backends/acp/AcpStdioTransport'
 import type { AcpConfigOptionDescriptor } from '@/agent/backends/acp'
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
 import { isPeerToolsDisabled, withPeerToolsPreference } from '@/modules/common/peerTools'
@@ -25,6 +25,7 @@ import {
 } from '@/agentModelConfig/dshEnv'
 import { buildDshPromptContent } from './utils/dshPromptContent'
 import { DshReloadGate } from './utils/dshReloadGate'
+import { readDshLaunchFingerprint } from './utils/dshProfileFingerprint'
 import {
     classifyDshTurnFailure,
     delayUnlessAborted,
@@ -124,7 +125,6 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     /** The current child can only restore the pinned id through legacy
      * `session/load` (a planned handoff accepted a load-only candidate);
      * crash recovery must try load before assuming resume. */
-    private handoffPrefersLoad = false
     /** The child being retired by an in-flight planned handoff: it already
      * received session/close, and kill()/teardown must still reach it while
      * `backend` is temporarily null. */
@@ -395,13 +395,16 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             // now. Decided here, with the batch in hand and inside the loop,
             // a reload never lands under a message the launcher is holding —
             // and an idle session is never restarted at all.
+            const canSwitch = () => !signal.aborted && generationAtDequeue === this.abortGeneration && !this.shouldExit
             let attemptedUpdate = false
-            if (this.backend && this.acpSessionId && !this.acpSessionEnded && await this.reloadGate?.needsReload()) {
+            const candidate = this.backend && this.acpSessionId && !this.acpSessionEnded
+                ? await this.reloadGate?.getCandidate() : null
+            if (candidate) {
                 // The batch stays unacknowledged while the candidate is checked.
                 attemptedUpdate = true
                 this.session.onThinkingChange(true)
                 try {
-                    await this.handoffBackend(() => generationAtDequeue === this.abortGeneration && !this.shouldExit)
+                    await this.handoffBackend(signal, canSwitch, candidate)
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error)
                     const status = this.backend ? 'Continuing on the previous DSH process.' : 'Kept the DSH session ID; reconnect will retry that same session.'
@@ -454,6 +457,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     if (this.session.queue.size() === 0 && !this.shouldExit) {
                         this.session.sendSessionEvent({ type: 'ready' })
                     }
+                    if (canSwitch()) this.reportUndispatched('DSH could not recover the existing session.')
                     continue
                 }
                 if (generationAtDequeue !== this.abortGeneration) {
@@ -483,47 +487,14 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             let acpSessionId = this.acpSessionId!
 
             if (this.acpSessionEnded) {
-                // Close-path abort on dsh goes through session/close, which
-                // ends the ACP session but leaves the process alive — and
-                // the closed session stays durable on disk, so resume it for
-                // the next message: an abort must not cost the conversation
-                // history (verified against dsh 0.2.x: session/close →
-                // session/resume keeps every prior turn). Only when the
-                // stored id no longer resumes (cleaned ~/.dsh, version
-                // migration) start fresh. (The standard session/cancel
-                // notification keeps the official server's session alive;
-                // this branch also serves the implicit session-end detected
-                // after a cancel on custom wrappers that close the session.)
-                // Snapshot the abort generation: an abort landing while the
-                // replacement session is being created targets the old session
-                // id and must also discard the already-dequeued batch (the user
-                // saw 'Session aborted').
+                // An abort may end the ACP session but leave its process live.
+                // Restore that same durable session, or retire the failed
+                // process before the next batch tries again.
                 const generationBeforeRespawn = this.abortGeneration
                 const terminalAbortsBeforeRespawn = this.terminalAbortCount
-                let resumed = false
                 try {
-                    if (this.session.sessionId) {
-                        try {
-                            acpSessionId = await this.restorePinnedSession(backend, this.session.sessionId)
-                            resumed = true
-                        } catch (error) {
-                            if (this.session.sessionId) {
-                                // A pinned session that no longer restores is
-                                // a continuity failure: report it and keep the
-                                // id so the next attempt retries the SAME
-                                // session — never a blank conversation here.
-                                throw error
-                            }
-                        }
-                    }
+                    acpSessionId = await this.restorePinnedSession(backend, acpSessionId)
                 } catch (error) {
-                    // The backend itself died inside the recovery window
-                    // (child exit, closed transport): every RPC on it now
-                    // rejects the same way, so let the exception escape the
-                    // recovery instead of the loop — surface one error, drop
-                    // the batch, clear the dead backend so the next message
-                    // goes through the reconnect branch, and keep the
-                    // ended marker so recovery is retried after the rebuild.
                     const message = error instanceof Error ? error.message : String(error)
                     logger.warn('[dsh-acp] session restart failed; the backend will be rebuilt for the next message', { message })
                     const failureMessage = `DSH session restart failed: ${message}`
@@ -531,6 +502,11 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     this.messageBuffer.addMessage(failureMessage, 'status')
                     this.backend = null
                     this.acpSessionId = null
+                    const permissionHandler = this.permissionHandler
+                    this.permissionHandler = null
+                    await permissionHandler?.cancelAll('DSH session recovery failed').catch(error => logger.debug('[dsh-acp] cancelAll after recovery failed', error))
+                    await backend.disconnect({ waitForTransport: true }).catch(error => logger.debug('[dsh-acp] disconnect after recovery failed', error))
+                    if (canSwitch()) this.reportUndispatched('DSH could not restore the existing session.')
                     this.session.onThinkingChange(false)
                     // A plain Stop that raced the failed restart still owns
                     // this dequeued, un-ACKed batch: requeue it for the
@@ -549,55 +525,15 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     }
                     continue
                 }
-                this.acpSessionId = acpSessionId
-                // Re-pin through onSessionFound: the respawn replaces the stored
-                // dshSessionId, so a runner restart resumes the live session.
-                this.session.onSessionFound(acpSessionId)
-                if (!resumed) {
-                    // The fresh session starts from the server default — the
-                    // closed session's model/effort config died with it. Mirror
-                    // the respawn contract from establishBackend so the batch
-                    // (or, when an abort lands mid-recreation, the NEXT message
-                    // resuming this persisted session) runs on the preferences
-                    // the session was showing.
-                    const modelOption = backend.getConfigOptionByCategory(acpSessionId, 'model')
-                    if (this.currentBackendModel && modelOption && modelOption.currentValue !== this.currentBackendModel) {
-                        await this.applyModelSwitch(backend, acpSessionId, this.currentBackendModel)
-                    } else if (!this.currentBackendModel) {
-                        // No preference to re-apply: the fresh session IS the
-                        // new source of truth — capture its default so a later
-                        // explicit "Default" reset has something to switch back
-                        // to, and keep the picker on the live model.
-                        this.initialBackendModel = modelOption?.currentValue
-                            ?? backend.getSessionModelsMetadata(acpSessionId)?.currentModelId
-                            ?? null
-                        this.currentBackendModel = this.initialBackendModel
-                    }
-                    if (this.currentReasoningEffort !== null) {
-                        // Same re-apply + drop-on-failure contract as a respawn:
-                        // the fresh session is the preference's only chance to
-                        // re-materialize, so a value it rejects is cleared.
-                        const reapplied = await this.applyEffortValue(backend, acpSessionId, this.currentReasoningEffort)
-                        if (reapplied === null) {
-                            this.currentReasoningEffort = null
-                            this.opts.onEffortRollback?.(undefined)
-                        }
-                    }
-                } else {
-                    // A resumed session keeps its persisted config: only
-                    // re-assert what the hub picker still shows, exactly as a
-                    // respawn does, so a closed-then-resumed session cannot
-                    // silently fall back to the server default.
-                    const modelOption = backend.getConfigOptionByCategory(acpSessionId, 'model')
-                    if (this.currentBackendModel && modelOption && modelOption.currentValue !== this.currentBackendModel) {
-                        await this.applyModelSwitch(backend, acpSessionId, this.currentBackendModel)
-                    }
-                    if (this.currentReasoningEffort !== null) {
-                        const reapplied = await this.applyEffortValue(backend, acpSessionId, this.currentReasoningEffort)
-                        if (reapplied === null) {
-                            this.currentReasoningEffort = null
-                            this.opts.onEffortRollback?.(undefined)
-                        }
+                const modelOption = backend.getConfigOptionByCategory(acpSessionId, 'model')
+                if (this.currentBackendModel && modelOption && modelOption.currentValue !== this.currentBackendModel) {
+                    await this.applyModelSwitch(backend, acpSessionId, this.currentBackendModel)
+                }
+                if (this.currentReasoningEffort !== null) {
+                    const reapplied = await this.applyEffortValue(backend, acpSessionId, this.currentReasoningEffort)
+                    if (reapplied === null) {
+                        this.currentReasoningEffort = null
+                        this.opts.onEffortRollback?.(undefined)
                     }
                 }
                 if (generationBeforeRespawn !== this.abortGeneration) {
@@ -624,7 +560,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 // The replacement session is live: a later session-gone
                 // rejection cannot be attributed to the earlier cancel.
                 this.cancelSinceEstablishment = false
-                this.messageBuffer.addMessage(resumed ? 'DSH session resumed after abort' : 'DSH session restarted after abort', 'status')
+                this.messageBuffer.addMessage('DSH session resumed after abort', 'status')
             }
 
             const requestedModel = batch.mode.model
@@ -669,64 +605,35 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 const availableModels = backend.getSessionModelsMetadata(acpSessionId)?.availableModels ?? []
                 const modelKnown = availableModels.some((entry) => entry.modelId === requestedModel)
                 if (!modelKnown && this.catalogLaunchSeq > this.launchedCatalogSeq) {
-                    if (!backend.supportsSessionClose()) {
-                        // Catalog-only reloads run between messages too. DSH
-                        // holds the writer lease until close is acknowledged,
-                        // so a child without that capability cannot be
-                        // replaced without losing the durable session.
-                        const message = 'The current DSH cannot safely close this session for the new model routes'
-                        logger.warn('[dsh-acp] catalog reload skipped', { message })
-                        this.session.sendSessionEvent({ type: 'message', message: `DSH model reload failed: ${message}` })
-                        this.messageBuffer.addMessage(`DSH model reload failed: ${message}`, 'status')
-                        batch.mode.model = this.currentBackendModel ?? undefined
-                        this.opts.onModelRollback?.(this.currentBackendModel)
-                    } else {
-                        let reloaded = false
-                        try {
-                            await this.handoffBackend(() => generationAtDequeue === this.abortGeneration && !this.shouldExit)
-                            reloaded = this.backend !== null && this.acpSessionId !== null
-                        } catch (error) {
-                            const message = error instanceof Error ? error.message : String(error)
-                            logger.warn('[dsh-acp] catalog reload failed', { message })
-                            this.session.sendSessionEvent({ type: 'message', message: `DSH model reload failed: ${message}` })
-                            this.messageBuffer.addMessage(`DSH model reload failed: ${message}`, 'status')
-                        }
-                        if (!reloaded) {
-                            batch.mode.model = this.currentBackendModel ?? undefined
-                            this.opts.onModelRollback?.(this.currentBackendModel)
-                            if (generationAtDequeue !== this.abortGeneration
-                                && !this.shouldExit
-                                && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                                requeue()
-                                this.messageBuffer.addMessage('Aborted while reloading DSH for the new model; the queued message will run after the stop settles', 'status')
-                            }
-                            if (this.session.queue.size() === 0 && !this.shouldExit) {
-                                this.session.sendSessionEvent({ type: 'ready' })
-                            }
-                            continue
-                        }
-                        if (generationAtDequeue !== this.abortGeneration) {
-                            if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                                requeue()
-                                this.messageBuffer.addMessage('Aborted while reloading DSH for the new model; the queued message will run after the stop settles', 'status')
-                            } else {
-                                this.messageBuffer.addMessage('Aborted while reloading DSH for the new model; dropping the queued message', 'status')
-                            }
-                            if (this.session.queue.size() === 0 && !this.shouldExit) {
-                                this.session.sendSessionEvent({ type: 'ready' })
-                            }
-                            continue
-                        }
+                    let reloaded = false
+                    try {
+                        reloaded = await this.handoffBackend(signal, canSwitch)
+                    } catch (error) {
+                        const detail = error instanceof Error ? error.message : String(error)
+                        this.session.sendSessionEvent({ type: 'message', message: `DSH model reload failed: ${detail}` })
+                    }
+                    if (!reloaded || !canSwitch()) {
+                        if (canSwitch()) this.reportUndispatched('DSH could not activate the requested model routes.')
+                        if (this.session.queue.size() <= 1 && !this.shouldExit) this.session.sendSessionEvent({ type: 'ready' })
+                        continue
                     }
                     backend = this.backend!
                     acpSessionId = this.acpSessionId!
-                }
-                const applied = await this.applyModelSwitch(backend, acpSessionId, requestedModel)
-                if (applied) {
+                    const applied = await this.applyModelSwitch(backend, acpSessionId, requestedModel)
+                    if (!applied) {
+                        this.opts.onModelRollback?.(this.currentBackendModel)
+                        this.reportUndispatched('DSH could not select the requested model after loading its routes.')
+                        continue
+                    }
                     batch.mode.model = applied
                 } else {
-                    batch.mode.model = this.currentBackendModel ?? undefined
-                    this.opts.onModelRollback?.(this.currentBackendModel)
+                    const applied = await this.applyModelSwitch(backend, acpSessionId, requestedModel)
+                    if (applied) {
+                        batch.mode.model = applied
+                    } else {
+                        batch.mode.model = this.currentBackendModel ?? undefined
+                        this.opts.onModelRollback?.(this.currentBackendModel)
+                    }
                 }
                 if (generationAtDequeue !== this.abortGeneration) {
                     if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
@@ -821,13 +728,18 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             }
             this.session.onThinkingChange(true)
 
-            // Dispatch commit point: every pre-dispatch bail-out above
-            // requeued the never-ACKed batch, so the hub ack only fires once
-            // the turn is really going out.
-            batchSettled = true
-            this.session.queue.commitBatch(batch)
-
-            this.messageBuffer.addMessage(batch.message, 'user')
+            const stopped = () => signal.aborted || generationAtDequeue !== this.abortGeneration || this.shouldExit
+            const sendOptions = {
+                shouldSend: () => !stopped(),
+                timing: { onSent: () => {
+                    if (batchSettled) return
+                    batchSettled = true
+                    this.session.queue.commitBatch(batch)
+                    this.messageBuffer.addMessage(batch.message, 'user')
+                } },
+            }
+            const sendPrompt = (target: NonNullable<typeof this.backend>, id: string) =>
+                target.prompt(id, prompt, message => this.handleAgentMessage(message), sendOptions)
             let failureMessage: string | null = null
             // The same turn may go out more than once. dsh retries the failures
             // its own policy names inside the turn; the rest end the turn at
@@ -845,14 +757,9 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 // that landed while the failed attempt was still draining inside
                 // prompt() (a third of a second), by which time handleAbort has
                 // already swapped in a controller nothing will ever abort.
-                const stopped = () => signal.aborted || generationAtDequeue !== this.abortGeneration || this.shouldExit
                 const attemptStartedAt = this.now()
                 try {
-                    const sent = await backend.prompt(acpSessionId, prompt, (message) => this.handleAgentMessage(message), {
-                        // Asked again right before the request is written, after
-                        // prompt()'s own pre-send drain.
-                        shouldSend: () => !stopped()
-                    })
+                    const sent = await sendPrompt(backend, acpSessionId)
                     if (sent === false) {
                         // Stopped between the decision to send and the send itself:
                         // the user already saw 'Session aborted'.
@@ -862,46 +769,31 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error)
                     logger.warn('[dsh-acp] prompt failed', { message })
-                    // isAcpIndeterminateError is the transport's own typed marker
-                    // for failures whose request never reached a JSON-RPC outcome
-                    // (child exited, transport closed, stdin write failed). For
-                    // session/prompt — which carries an infinite timeout — that
-                    // marker means exactly one thing: the dsh child process died
-                    // and the closed transport would fail every later request the
-                    // same way. Regular JSON-RPC rejections (unknown session,
-                    // etc.) do not carry it and keep the surface-and-continue
-                    // behavior.
                     if (isAcpIndeterminateError(error) && !this.shouldExit) {
-                        // Rebuild the backend, resume the pinned dshSessionId on a
-                        // fresh child, re-apply the live model, and retry THIS
-                        // batch exactly once; a failure here surfaces and falls
-                        // through — the loop stays alive and the next message
-                        // attempts a fresh respawn.
-                        let revived = false
+                        // A dead transport does not prove the previous request
+                        // was never processed. Only replay if this request was
+                        // rejected before touching stdin AND this batch has not
+                        // already been dispatched in an earlier attempt.
+                        const safeToResend = isAcpNotDispatchedError(error) && !batchSettled
+                        if (!safeToResend) {
+                            failureMessage = `DSH disconnected before it confirmed the turn outcome; the message was not sent again. Check what ran before retrying. (${message})`
+                        }
                         try {
                             await this.respawnBackend()
-                            revived = true
-                        } catch (respawnError) {
-                            const reconnectMessage = respawnError instanceof Error ? respawnError.message : String(respawnError)
-                            logger.warn('[dsh-acp] reconnect failed', { message: reconnectMessage })
-                            failureMessage = `DSH reconnect failed: ${reconnectMessage}`
-                        }
-                        if (revived) {
-                            if (generationAtDequeue !== this.abortGeneration) {
-                                // A user stop landed while the replacement backend
-                                // was being established: the user already saw
-                                // 'Session aborted' and the queue was reset, so
-                                // the retried batch must not run.
-                                this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; dropping the queued message', 'status')
-                            } else {
+                            if (safeToResend && !stopped()) {
                                 try {
-                                    await this.backend!.prompt(this.acpSessionId!, prompt, (message) => this.handleAgentMessage(message))
+                                    await sendPrompt(this.backend!, this.acpSessionId!)
                                 } catch (retryError) {
                                     const retryMessage = retryError instanceof Error ? retryError.message : String(retryError)
-                                    logger.warn('[dsh-acp] prompt failed after reconnect', { message: retryMessage })
-                                    failureMessage = `DSH prompt failed after reconnect: ${retryMessage}`
+                                    failureMessage = isAcpIndeterminateError(retryError) && !isAcpNotDispatchedError(retryError)
+                                        ? `DSH disconnected before it confirmed the turn outcome; check what ran before retrying. (${retryMessage})`
+                                        : `DSH prompt failed after reconnect: ${retryMessage}`
                                 }
                             }
+                        } catch (respawnError) {
+                            const detail = respawnError instanceof Error ? respawnError.message : String(respawnError)
+                            logger.warn('[dsh-acp] reconnect failed', { message: detail })
+                            failureMessage = failureMessage ? `${failureMessage} Reconnect failed: ${detail}` : `DSH reconnect failed: ${detail}`
                         }
                     } else if (this.cancelSinceEstablishment && isSessionGoneRejection(message)) {
                         // Implicit session-end detection. The official dsh server
@@ -970,6 +862,12 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         }
     }
 
+    private reportUndispatched(reason: string): void {
+        const message = `${reason} This message was not sent. Use Send now to retry it after DSH is available.`
+        this.session.sendSessionEvent({ type: 'message', message })
+        this.messageBuffer.addMessage(message, 'status')
+    }
+
     private resolveBackendEnv(includeCatalog = true): NodeJS.ProcessEnv {
         const machineOverlayPath = managedDshOverlayPath(join(configuration.happyHomeDir, 'agent-model-config'))
         const peerEnv = withPeerToolsPreference(this.session.client.peerToolsDisabled ?? isPeerToolsDisabled())
@@ -1009,14 +907,11 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         // session/update; keep that inside the restore so the live handler
         // cannot re-emit it as a duplicate turn.
         const restored = canResume
-            ? await backend.resumeSession(config)
+            ? await backend.resumeSession({ ...config, resumeTimeoutMs: 120_000 })
             : await backend.suppressUpdatesDuring(() => backend.loadSession(config))
         if (restored !== sessionId) {
             throw new Error('DSH returned a different session ID than this conversation')
         }
-        // Continuity is proven by the same id through the load path too:
-        // remember that this child's crash recovery must load, not assume resume.
-        if (!canResume && canLoad) this.handoffPrefersLoad = true
         this.messageBuffer.addMessage('DSH session resumed', 'status')
         return restored
     }
@@ -1037,6 +932,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         // Catalog-route changes retain their own activation policy. The normal
         // fingerprint includes user and machine patches, not the catalog file.
         const fingerprint = opts.prepared?.fingerprint ?? await this.reloadGate?.capture()
+        if (this.reloadGate && !fingerprint) throw new Error('DSH profile is being updated; wait for the installation to finish')
         const catalogSeq = opts.prepared?.catalogSeq ?? this.catalogLaunchSeq
         const catalogRevision = opts.prepared ? opts.prepared.catalogRevision : this.pendingCatalogRevision
         const backend = opts.prepared?.backend ?? createDshBackend(this.resolveBackendEnv(), { permissionMode: this.opts.permissionMode })
@@ -1068,7 +964,10 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
 
         let acpSessionId: string
         try {
-            if (!opts.prepared) await backend.initialize()
+            if (!opts.prepared) {
+                if (this.pendingHandoffSessionId) await backend.initialize({ timeoutMs: 10_000, expectedProtocolVersion: 1 })
+                else await backend.initialize()
+            }
             // Any close-path cancellation ends the ACP session — including the
             // permission handler's `abort` decision, which cancels through the
             // backend directly and never enters handleAbort. Track it centrally
@@ -1104,6 +1003,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             this.session.onSessionFound(acpSessionId)
             const flushed = await this.session.client.flushMetadata()
             if (!flushed) {
+                if (!opts.respawn) throw new Error('DSH session ID was not saved to HAPI; refusing to send messages without a durable session binding')
                 logger.warn(`[dsh-acp] dshSessionId metadata write did not ACK within the flush window (acpSessionId=${acpSessionId})`)
             }
         } catch (error) {
@@ -1241,30 +1141,54 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
      * again: DSH disposes it even when its flush reports an error or the
      * reply is late, and a prompt sent there is lost or hits a disposed
      * session. Recovery is always the SAME id on a new child. */
-    private async handoffBackend(canSwitch: () => boolean): Promise<void> {
+    private async handoffBackend(signal: AbortSignal, canSwitch: () => boolean, fingerprint?: string): Promise<boolean> {
         const old = this.backend
         const id = this.acpSessionId
-        const fingerprint = await this.reloadGate?.capture()
-        if (!old || !id || !fingerprint || !canSwitch()) return
+        const gate = this.reloadGate
+        const catalogSeq = this.catalogLaunchSeq
+        const catalogRevision = this.pendingCatalogRevision
+        const env = this.resolveBackendEnv()
+        // The actual overlay is included in the transaction, even though
+        // catalog-only changes don't trigger a general update.
+        const inputs = await readDshLaunchFingerprint(env)
+        const catalogOnly = fingerprint === undefined
+        fingerprint ??= (await gate?.capture()) ?? undefined
+        if (!old || !id || !gate || !fingerprint || !inputs || !canSwitch()) return false
+        const generation = catalogOnly ? `${fingerprint}:${inputs}` : fingerprint
+        if (gate.isCandidateCoolingDown(generation) || await gate.capture() !== fingerprint || !canSwitch()) return false
         if (!old.supportsSessionClose()) throw new Error('The current DSH cannot safely close and flush this session')
 
         const statusMessage = 'DSH profile changed; reloading the session…'
         this.session.sendSessionEvent({ type: 'message', message: statusMessage })
         this.messageBuffer.addMessage(statusMessage, 'status')
         const prepared = {
-            backend: createDshBackend(this.resolveBackendEnv(), { permissionMode: this.opts.permissionMode }),
+            backend: createDshBackend(env, { permissionMode: this.opts.permissionMode }),
             fingerprint,
-            catalogSeq: this.catalogLaunchSeq,
-            catalogRevision: this.pendingCatalogRevision,
+            catalogSeq,
+            catalogRevision,
         }
+        let cancelPreflight: (() => void) | undefined
         try {
-            await prepared.backend.initialize()
+            const stopped = new Promise<never>((_, reject) => {
+                cancelPreflight = () => reject(new Error('DSH update stopped before closing the old session'))
+                if (signal.aborted) cancelPreflight()
+                else signal.addEventListener('abort', cancelPreflight, { once: true })
+            })
+            try {
+                await Promise.race([prepared.backend.initialize({ timeoutMs: 10_000, expectedProtocolVersion: 1, signal }), stopped])
+            } finally {
+                if (cancelPreflight) signal.removeEventListener('abort', cancelPreflight)
+            }
+            if (!prepared.backend.supportsSessionClose()) {
+                throw new Error('The updated DSH cannot safely close and flush this session on the next update')
+            }
             if (!prepared.backend.supportsSessionResume() && !prepared.backend.supportsLoadSession()) {
                 throw new Error('The updated DSH does not support resuming this session')
             }
             // Discard a candidate started across another disk write or after a
             // user Stop; the old session still owns its lease at this point.
-            if (await this.reloadGate?.capture() !== fingerprint || !canSwitch()) return
+            if (await readDshLaunchFingerprint(this.resolveBackendEnv()) !== inputs
+                || await gate.capture() !== fingerprint || this.catalogLaunchSeq !== catalogSeq || !canSwitch()) return false
             this.pendingHandoffSessionId = id
             // Sending close ends the old session no matter how it answers.
             // From here the launcher either resumes this id on the prepared
@@ -1280,12 +1204,16 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             this.acpSessionId = null
             this.permissionHandler = null
             this.armModelsReadiness()
+            let closeConfirmed = false
             try {
                 await old.closeSessionForHandoff(id)
+                closeConfirmed = true
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error)
                 logger.warn('[dsh-acp] session/close during the update did not confirm', { message })
-                this.messageBuffer.addMessage('The old DSH session did not confirm its close; continuing the update and resuming the same session id', 'status')
+                const warning = 'DSH did not confirm that it saved the old session. Reconnecting to the same session ID.'
+                this.session.sendSessionEvent({ type: 'message', message: warning })
+                this.messageBuffer.addMessage(warning, 'status')
             } finally {
                 // The old session is disposed by the close it already received,
                 // and its transport going away is what releases a writer lease
@@ -1297,13 +1225,22 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 } catch (error) {
                     logger.debug('[dsh-acp] permission cancelAll during handoff failed', error)
                 }
-                await old.disconnect({ waitForTransport: true }).catch(error => {
-                    logger.debug('[dsh-acp] disconnect of the closed old child failed', error)
-                })
-                this.retiringBackend = null
-                this.retiringPermissionHandler = null
+                try {
+                    await old.disconnect({ waitForTransport: true, ...(closeConfirmed ? {} : { requireAgentExit: true }) })
+                } catch (error) {
+                    if (!closeConfirmed) throw error
+                    logger.debug('[dsh-acp] disconnect of the flushed old child failed', error)
+                } finally {
+                    this.retiringBackend = null
+                    this.retiringPermissionHandler = null
+                }
             }
             await this.respawnBackend({ statusMessage, prepared })
+            return true
+        } catch (error) {
+            if (canSwitch() || this.backend !== old) gate.noteCandidateFailure(generation)
+            if (!canSwitch() && this.backend === old) return false
+            throw error
         } finally {
             if (this.backend !== prepared.backend) {
                 await prepared.backend.disconnect({ waitForTransport: true }).catch(error => {

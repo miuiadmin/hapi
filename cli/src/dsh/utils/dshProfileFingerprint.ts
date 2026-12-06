@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { resolveExecutable } from '@/agent/agentLaunchCommand'
 import { resolveDshAcpCommand } from './dshBackend'
 
@@ -36,14 +36,18 @@ export const DSH_PROFILE_TRACKED_FILES = [
     join('node_modules', '.pnpm', 'lock.yaml'),
 ] as const
 
-function resolveDshHomePath(env: NodeJS.ProcessEnv, home: string): string {
+function resolveUserHome(env: NodeJS.ProcessEnv): string {
+    return (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
+}
+
+function resolveDshHomePath(env: NodeJS.ProcessEnv, home: string, cwd: string): string {
     const configured = env.DSH_HOME
-    if (configured === undefined || !configured.trim()) return join(home, '.dsh')
-    if (configured === '~') return home
-    if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(home, configured.slice(2))
+    if (configured === undefined || !configured.trim()) return resolve(cwd, home, '.dsh')
+    if (configured === '~') return resolve(cwd, home)
+    if (configured.startsWith('~/') || configured.startsWith('~\\')) return resolve(cwd, join(home, configured.slice(2)))
     // The running DSH resolves $DSH_HOME verbatim, keeping any surrounding
     // spaces; trimming here would fingerprint a different directory.
-    return resolve(configured)
+    return resolve(cwd, configured)
 }
 
 function argumentPaths(args: readonly string[], name: string): string[] {
@@ -63,9 +67,10 @@ function argumentPaths(args: readonly string[], name: string): string[] {
  */
 export function resolveDshHomePatchPath(
     env: NodeJS.ProcessEnv = process.env,
-    home: string = homedir()
+    home: string = resolveUserHome(env),
+    cwd: string = process.cwd()
 ): string {
-    return join(resolveDshHomePath(env, home), 'cordis.patch.yml')
+    return join(resolveDshHomePath(env, home, cwd), 'cordis.patch.yml')
 }
 
 /**
@@ -76,13 +81,14 @@ export function resolveDshHomePatchPath(
  */
 export function resolveDshProfileDir(
     env: NodeJS.ProcessEnv = process.env,
-    home: string = homedir()
+    home: string = resolveUserHome(env),
+    cwd: string = process.cwd()
 ): string {
     const override = env.HAPI_DSH_PROFILE_DIR?.trim()
     if (override) return override
     const { args } = resolveDshAcpCommand(env)
     const profile = argumentPaths(args, '--profile')[0] ?? (args[0] && !args[0].startsWith('-') ? args[0] : 'acp')
-    return join(resolveDshHomePath(env, home), 'profiles', profile)
+    return join(resolveDshHomePath(env, home, cwd), 'profiles', profile)
 }
 
 /** sha256 of the file's bytes; null when it is missing or cannot be read. */
@@ -112,8 +118,10 @@ export async function readDshProfileFingerprint(
 
 /** Detect launcher replacement/retargeting plus in-place upgrades of the npm CLI
  * (where bin.js is usually byte-for-byte identical across versions). */
-async function runtimeFingerprint(command: string, env: NodeJS.ProcessEnv): Promise<unknown> {
-    const executable = resolveExecutable(command, { pathValue: env.PATH, pathExt: env.PATHEXT })
+async function runtimeFingerprint(command: string, env: NodeJS.ProcessEnv, cwd: string): Promise<unknown> {
+    const pathValue = (env.PATH ?? process.env.PATH ?? '').split(delimiter)
+        .filter(Boolean).map(path => resolve(cwd, path)).join(delimiter)
+    const executable = resolveExecutable(command, { pathValue, pathExt: env.PATHEXT, cwd })
     if (!executable) return [command, 'missing']
     let target: string
     let identity: unknown
@@ -145,39 +153,44 @@ async function runtimeFingerprint(command: string, env: NodeJS.ProcessEnv): Prom
     return [executable, target, identity]
 }
 
-async function profileIsLocked(dir: string): Promise<boolean> {
-    try {
-        // DSH's plugin CLI and plugin_manager coordinate with this lock.
-        await lstat(join(dir, 'package.json.lock'))
-        return true
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
-        return true
-    }
+function profileIsLocked(dir: string): Promise<boolean> {
+    // DSH plugin management and compatibility exemptions use separate writer
+    // locks next to their respective files in the active profile directory.
+    return Promise.all([
+        fileIsBusy(join(dir, 'package.json.lock')),
+        fileIsBusy(join(dir, 'compatibility.json.lock')),
+    ]).then(locks => locks.some(Boolean))
 }
 
-/** null means DSH's package manager still owns the profile; do not replace a
- * live child from a half-installed graph. Read using the actual spawn inputs. */
+/** null means a profile writer still owns a lock; do not replace a live child
+ * from a half-installed graph. cwd matches the child's spawn cwd (inherited
+ * from process.cwd() when the launcher does not set it). */
 export async function readDshLaunchFingerprint(
     env: NodeJS.ProcessEnv,
-    options: { profileDir?: string; homePatchPath?: string; extraEnvPaths?: string[] } = {}
+    options: { profileDir?: string; homePatchPath?: string; cwd?: string; extraEnvPaths?: string[] } = {}
 ): Promise<string | null> {
+    const cwd = resolve(options.cwd ?? process.cwd())
     const { command, args } = resolveDshAcpCommand(env)
-    const dir = options.profileDir ?? resolveDshProfileDir(env)
-    const home = resolveDshHomePath(env, homedir())
-    if (await profileIsLocked(dir) || await fileIsBusy(join(home, 'compatibility.json.lock'))) return null
-    // dsh's own boot loads both .env layers before any plugin: the workspace
-    // layer (the ACP child's cwd) and the harness-home layer. Their content is
-    // hashed, never logged.
-    const envPaths = options.extraEnvPaths ?? [join(resolveDshHomePath(env, homedir()), '.env')]
-    const patchPaths = [...argumentPaths(args, '--patch'), ...argumentPaths(args, '--config')].map(path => resolve(path))
-    const parts = await Promise.all([
-        readDshProfileFingerprint(dir, options.homePatchPath ?? resolveDshHomePatchPath(env)),
-        runtimeFingerprint(command, env),
-        Promise.all(patchPaths.map(async path => [path, await fileFingerprint(path)])),
-        Promise.all(envPaths.map(async path => [path, await fileFingerprint(path)])),
+    const userHome = resolveUserHome(env)
+    const dir = resolve(cwd, options.profileDir ?? resolveDshProfileDir(env, userHome, cwd))
+    const home = resolveDshHomePath(env, userHome, cwd)
+    if (await profileIsLocked(dir)) return null
+    // DSH loads the project .env from the process cwd, then the harness-home
+    // .env. The content is hashed, never logged. If cwd and home coincide the
+    // CLI only reads it once.
+    const envPaths = new Set([
+        join(cwd, '.env'),
+        join(home, '.env'),
+        ...(options.extraEnvPaths ?? []).map(path => resolve(cwd, path)),
     ])
-    if (await profileIsLocked(dir) || await fileIsBusy(join(home, 'compatibility.json.lock'))) return null
+    const patchPaths = [...argumentPaths(args, '--patch'), ...argumentPaths(args, '--config')].map(path => resolve(cwd, path))
+    const parts = await Promise.all([
+        readDshProfileFingerprint(dir, resolve(cwd, options.homePatchPath ?? join(home, 'cordis.patch.yml'))),
+        runtimeFingerprint(command, env, cwd),
+        Promise.all(patchPaths.map(async path => [path, await fileFingerprint(path)])),
+        Promise.all([...envPaths].map(async path => [path, await fileFingerprint(path)])),
+    ])
+    if (await profileIsLocked(dir)) return null
     return createHash('sha256').update(JSON.stringify([dir, command, args, parts])).digest('hex')
 }
 

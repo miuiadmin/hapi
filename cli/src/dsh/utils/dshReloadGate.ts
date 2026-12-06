@@ -7,18 +7,25 @@ export type DshReloadGateOptions = {
     profileDir?: string
     /** Home-level overlay to fingerprint (default: resolveDshHomePatchPath()). */
     homePatchPath?: string
+    /** ACP process spawn directory (default: process.cwd()), not the ACP session directory. */
+    cwd?: string
     /** Resolve the effective child environment (including composed --patch arguments). */
     resolveEnv?: () => NodeJS.ProcessEnv
     /** Injectable fingerprint reader for tests. Null means an installation is in progress. */
     readFingerprint?: () => Promise<string | null>
     /** Injectable wait for tests (default: setTimeout). */
     wait?: (ms: number) => Promise<void>
+    /** Injectable millisecond clock for the candidate failure backoff. */
+    now?: () => number
 }
 
 /** How long a changed profile has to hold still before it counts as changed
- * (see DshReloadGate.needsReload). */
+ * (see DshReloadGate.getCandidate). */
 export const PROFILE_SETTLE_MS = 250
 export const PROFILE_SETTLE_ROUNDS = 4
+const CANDIDATE_FAILURE_BACKOFF_MS = 5_000
+const MAX_CANDIDATE_FAILURE_BACKOFF_MS = 60_000
+const MAX_REMEMBERED_CANDIDATES = 64
 
 /**
  * Answers one question for the DSH launcher: must the dsh child be replaced
@@ -46,7 +53,9 @@ export const PROFILE_SETTLE_ROUNDS = 4
 export class DshReloadGate {
     private readonly read: () => Promise<string | null>
     private readonly wait: (ms: number) => Promise<void>
+    private readonly now: () => number
     private readonly tools = new DshPluginToolTracker()
+    private readonly candidateFailures = new Map<string, { delay: number; retryAt: number }>()
     /** undefined before the first spawn; null for a spawn during a write. */
     private spawnedWith: string | null | undefined
     private restartRequested = false
@@ -54,6 +63,7 @@ export class DshReloadGate {
     constructor(options: DshReloadGateOptions = {}) {
         this.read = options.readFingerprint ?? (() => readDshLaunchFingerprint(options.resolveEnv?.() ?? process.env, options))
         this.wait = options.wait ?? ((ms) => new Promise((resolve) => { setTimeout(resolve, ms) }))
+        this.now = options.now ?? (() => performance.now())
     }
 
     /**
@@ -76,6 +86,7 @@ export class DshReloadGate {
      */
     noteSpawned(fingerprint = this.spawnedWith): void {
         this.spawnedWith = fingerprint
+        if (typeof fingerprint === 'string') this.candidateFailures.delete(fingerprint)
         this.tools.reset()
         this.restartRequested = false
     }
@@ -89,22 +100,51 @@ export class DshReloadGate {
         }
     }
 
-    /** True when the child must be replaced before the next message runs. */
-    async needsReload(): Promise<boolean> {
-        if (this.spawnedWith === undefined) return false
+    /** Remember a candidate that could not start or restore. Other generations
+     * may still be attempted immediately. */
+    noteCandidateFailure(fingerprint: string): void {
+        const previous = this.candidateFailures.get(fingerprint)
+        const delay = previous ? Math.min(previous.delay * 2, MAX_CANDIDATE_FAILURE_BACKOFF_MS) : CANDIDATE_FAILURE_BACKOFF_MS
+        // Keep the most recently failed generations without growing for the
+        // full lifetime of a session that sees many updates.
+        this.candidateFailures.delete(fingerprint)
+        this.candidateFailures.set(fingerprint, { delay, retryAt: this.now() + delay })
+        if (this.candidateFailures.size > MAX_REMEMBERED_CANDIDATES) {
+            const oldest = this.candidateFailures.keys().next()
+            if (!oldest.done) this.candidateFailures.delete(oldest.value)
+        }
+    }
+
+    /** The catalog can reuse this backoff even when it has no active child. */
+    isCandidateCoolingDown(fingerprint: string): boolean {
+        const failure = this.candidateFailures.get(fingerprint)
+        return failure !== undefined && this.now() < failure.retryAt
+    }
+
+    /** The stable generation to try, or null if the current child should keep serving. */
+    async getCandidate(): Promise<string | null> {
+        if (this.spawnedWith === undefined) return null
         let current = await this.capture()
-        if (current === null) return false
-        if (current === this.spawnedWith && !this.restartRequested) return false
-        // Follow the actual package-manager lock, plus a stability check for
-        // editors, file sync and installers that do not use that lock. If the
-        // update is still going, keep serving turns on the existing process.
+        if (current === null || !this.shouldTry(current)) return null
+        // Follow the actual writer locks, plus a stability check for editors,
+        // file sync and installers that do not use those locks. Return the
+        // exact stable generation: recapturing it could select a partial edit.
         for (let round = 0; round < PROFILE_SETTLE_ROUNDS; round++) {
             await this.wait(PROFILE_SETTLE_MS)
             const again = await this.capture()
-            if (again === null) return false
-            if (again === current) return again !== this.spawnedWith || this.restartRequested
+            if (again === null) return null
+            if (again === current) return this.shouldTry(again) ? again : null
             current = again
         }
-        return false
+        return null
+    }
+
+    /** True when the child must be replaced before the next message runs. */
+    async needsReload(): Promise<boolean> {
+        return await this.getCandidate() !== null
+    }
+
+    private shouldTry(fingerprint: string): boolean {
+        return (fingerprint !== this.spawnedWith || this.restartRequested) && !this.isCandidateCoolingDown(fingerprint)
     }
 }

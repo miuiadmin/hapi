@@ -94,6 +94,80 @@ describe('DshReloadGate', () => {
         expect(wait).toHaveBeenCalledWith(PROFILE_SETTLE_MS)
     })
 
+    it('returns the stable generation, not the first fingerprint seen during a lockless write', async () => {
+        const { gate, read, wait } = gateOver('profile-v1', 'partial', 'profile-v2', 'profile-v2', 'later-edit')
+        await gate.armBeforeSpawn()
+        const candidate = await gate.getCandidate()
+        expect(candidate).toBe('profile-v2')
+        expect(wait).toHaveBeenCalledTimes(2)
+        expect(read).toHaveBeenCalledTimes(4) // no extra read to identify the candidate
+
+        gate.noteSpawned(candidate)
+        expect(await gate.getCandidate()).toBe('later-edit')
+    })
+
+    it('does not return a candidate when a writer takes the lock during settling', async () => {
+        const { gate } = gateOver('profile-v1', 'profile-v2', null)
+        await gate.armBeforeSpawn()
+        expect(await gate.getCandidate()).toBeNull()
+    })
+
+    it('backs off the failed generation, but tries subsequent generations immediately', async () => {
+        let now = 0
+        let fingerprint = 'profile-v1'
+        const wait = vi.fn(async () => {})
+        const gate = new DshReloadGate({ readFingerprint: async () => fingerprint, wait, now: () => now })
+        await gate.armBeforeSpawn()
+        fingerprint = 'profile-v2'
+        expect(await gate.getCandidate()).toBe('profile-v2')
+        gate.noteCandidateFailure(fingerprint)
+        expect(gate.isCandidateCoolingDown(fingerprint)).toBe(true)
+        wait.mockClear()
+        expect(await gate.needsReload()).toBe(false)
+        expect(wait).not.toHaveBeenCalled()
+
+        fingerprint = 'profile-v3'
+        expect(gate.isCandidateCoolingDown(fingerprint)).toBe(false)
+        expect(await gate.getCandidate()).toBe('profile-v3')
+        gate.noteSpawned(fingerprint)
+        expect(gate.isCandidateCoolingDown('profile-v2')).toBe(true)
+        fingerprint = 'profile-v2'
+        now += 4_999
+        expect(await gate.getCandidate()).toBeNull()
+        now += 1
+        expect(await gate.getCandidate()).toBe('profile-v2')
+    })
+
+    it('increases repeated failure backoff to a limit, and resets it on a successful spawn', () => {
+        let now = 0
+        const gate = new DshReloadGate({ now: () => now })
+        for (const delay of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]) {
+            gate.noteCandidateFailure('profile-v2')
+            now += delay - 1
+            expect(gate.isCandidateCoolingDown('profile-v2')).toBe(true)
+            now += 1
+            expect(gate.isCandidateCoolingDown('profile-v2')).toBe(false)
+        }
+        gate.noteCandidateFailure('profile-v2')
+        gate.noteSpawned('profile-v2')
+        expect(gate.isCandidateCoolingDown('profile-v2')).toBe(false)
+        gate.noteCandidateFailure('profile-v2')
+        now += 5_000
+        expect(gate.isCandidateCoolingDown('profile-v2')).toBe(false)
+    })
+
+    it('respects a failure recorded by another caller during settling', async () => {
+        let fingerprint = 'profile-v1'
+        const gate = new DshReloadGate({
+            readFingerprint: async () => fingerprint,
+            wait: async () => { gate.noteCandidateFailure('profile-v2') },
+            now: () => 0,
+        })
+        await gate.armBeforeSpawn()
+        fingerprint = 'profile-v2'
+        expect(await gate.getCandidate()).toBeNull()
+    })
+
     it('ignores a profile that only blipped', async () => {
         const { wait, gate } = gateOver('profile-v1', 'half-written', 'profile-v1')
         await gate.armBeforeSpawn()
