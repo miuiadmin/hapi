@@ -1375,6 +1375,7 @@ export default {
   'modelCatalog.machine.forget': 'このマシンを忘れる',
   'modelCatalog.machine.lastReadFailed': '前回の読み取り（{at}）に失敗しました：{reason}。',
   'modelCatalog.machine.notice.handlers-not-registered': 'このマシンの runner はまだ接続されていません。接続されると自動的に試されます。「接続できない」の印はどこにも付きません。',
+  'modelCatalog.gateway.notice.handlers-not-registered': 'このゲートウェイの鍵を持つマシンの runner はまだ接続されていません。接続されるとモデル一覧が自動的に読み直されます。「接続できない」の印は付きません。',
   'modelCatalog.machine.readError.timeout': 'マシンが時間内に応答しませんでした',
   'modelCatalog.machine.readError.runner-not-connected': 'その hapi が接続されていません',
   'modelCatalog.machine.readError.bad-answer': '返ってきた内容を理解できませんでした',

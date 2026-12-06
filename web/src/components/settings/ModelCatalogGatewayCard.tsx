@@ -6,7 +6,7 @@ import type {
     UpdateModelCatalogSourceRequest,
 } from '@hapi/protocol/modelCatalog'
 import { apiErrorMessage } from '@/api/client'
-import { catalogChangeErrorMessage } from '@/lib/modelCatalogLabels'
+import { catalogChangeErrorMessage, machineActionOutcome } from '@/lib/modelCatalogLabels'
 import { SettingsSwitch } from '@/components/settings/SettingsPrimitives'
 import { useTranslation } from '@/lib/use-translation'
 
@@ -348,13 +348,20 @@ export function ModelCatalogGatewayCard(props: {
     const { t } = useTranslation()
     const { source } = props
     const [actionError, setActionError] = useState<string | null>(null)
+    // Said under the card when the hub did not read the list again and it is not a failure (the key-holding machine's runner is not back yet).
+    const [actionNote, setActionNote] = useState<string | null>(null)
 
     async function discover() {
         setActionError(null)
+        setActionNote(null)
         try {
             await props.onDiscover()
         } catch (err) {
-            setActionError(messageOf(err, t))
+            // Reading the list goes through the same probe as a machine's "Test connection": the one refusal that is not a
+            // failure is a note here too, said of this gateway; the rest is an error with the hub's sentence.
+            const outcome = machineActionOutcome(t, err, t('modelCatalog.saveError'), 'gateway')
+            if (outcome.kind === 'note') setActionNote(outcome.message)
+            else setActionError(outcome.message)
         }
     }
 
@@ -420,6 +427,7 @@ export function ModelCatalogGatewayCard(props: {
                     ) : null}
                 </div>
                 {actionError ? <div role="alert" className={`mt-2 text-xs ${ERROR_CLASS}`}>{actionError}</div> : null}
+                {actionNote ? <div role="status" className={`mt-2 text-xs leading-snug ${HINT_CLASS}`}>{actionNote}</div> : null}
             </div>
         </div>
     )

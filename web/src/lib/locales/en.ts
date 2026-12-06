@@ -1469,6 +1469,7 @@ export default {
   'modelCatalog.machine.forget': 'Forget this machine',
   'modelCatalog.machine.lastReadFailed': 'The last read ({at}) failed: {reason}.',
   'modelCatalog.machine.notice.handlers-not-registered': 'That machine\'s runner is not connected yet; its gateways are tried again on their own as soon as it is. Nothing was marked as unreachable.',
+  'modelCatalog.gateway.notice.handlers-not-registered': 'The machine that holds this gateway\'s key has no runner connected yet; its models are read again on their own as soon as it is. Nothing was marked as unreachable.',
   'modelCatalog.machine.readError.timeout': 'the machine did not answer in time',
   'modelCatalog.machine.readError.runner-not-connected': 'its hapi is not connected',
   'modelCatalog.machine.readError.bad-answer': 'what it answered could not be understood',

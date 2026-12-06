@@ -1185,6 +1185,41 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(within(machineBlock('Home Mac')).getByRole('alert')).toHaveTextContent('(probe-failed)')
     })
 
+    it('says, without failing, that the machine\'s runner is not back yet when a gateway\'s list is asked for again from its card, and marks nothing unreachable', async () => {
+        // The gateway card's "Read the gateway model list" goes through the same probe as the machine row's button, and
+        // is answered the same way (409 handlers-not-registered) when the machine holding the key has no runner back yet.
+        const body = JSON.stringify({ error: 'The models of this gateway could not be discovered from machine home-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        discoverModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(work).getByRole('button', { name: 'Read the gateway model list' }))
+
+        await waitFor(() => expect(discoverModelCatalogSource).toHaveBeenCalledWith('src_work001'))
+        // Not a failure: the page's own words about this gateway, in the page's language; no red alert, no code, no machine id.
+        expect(await within(work).findByRole('status')).toHaveTextContent("The machine that holds this gateway's key has no runner connected yet")
+        expect(work).not.toHaveTextContent('handlers-not-registered')
+        expect(work).not.toHaveTextContent('home-mac')
+        expect(work).not.toHaveTextContent('HTTP')
+        expect(within(work).queryByRole('alert')).toBeNull()
+        // The card keeps saying what it said of the gateway; the button is back.
+        expect(within(work).getByText('Company Mac ✓')).toBeInTheDocument()
+        expect(within(work).queryByText(/Company Mac ✗/)).toBeNull()
+        await waitFor(() => expect(within(work).getByRole('button', { name: 'Read the gateway model list' })).toBeEnabled())
+    })
+
+    it('still says a gateway list that could not be read for any other reason as a failure', async () => {
+        const body = JSON.stringify({ error: 'The models of this gateway could not be discovered from machine home-mac (probe-failed)', code: 'probe-failed' })
+        discoverModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))
+        renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(work).getByRole('button', { name: 'Read the gateway model list' }))
+
+        expect(await within(work).findByRole('alert')).toHaveTextContent('The models of this gateway could not be discovered from machine home-mac (probe-failed)')
+        expect(within(work).queryByRole('status')).toBeNull()
+    })
+
     it('still says a probe that failed for any other reason as a failure', async () => {
         const body = JSON.stringify({ error: 'The gateways could not be tried from machine home-mac (probe-failed)', code: 'probe-failed' })
         probeModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))

@@ -113,8 +113,17 @@ describe('machineActionOutcome', () => {
         })
     })
 
+    it('says it of the gateway when a gateway\'s own list was asked for', () => {
+        // The gateway card's "Read the gateway model list" goes through the same probe: the same note, about that gateway.
+        expect(machineActionOutcome(t, refusal('handlers-not-registered'), 'fallback', 'gateway')).toEqual({
+            kind: 'note',
+            message: 'modelCatalog.gateway.notice.handlers-not-registered',
+        })
+    })
+
     it('takes every other refusal, and a line that went down, as a failure: the hub\'s sentence, or the page\'s', () => {
         expect(machineActionOutcome(t, refusal('probe-failed'), 'fallback')).toEqual({ kind: 'error', message: 'not done (probe-failed)' })
+        expect(machineActionOutcome(t, refusal('probe-failed'), 'fallback', 'gateway')).toEqual({ kind: 'error', message: 'not done (probe-failed)' })
         expect(machineActionOutcome(t, refusal('busy'), 'fallback')).toEqual({ kind: 'error', message: 'not done (busy)' })
         expect(machineActionOutcome(t, new Error('Failed to fetch'), 'fallback')).toEqual({ kind: 'error', message: 'Failed to fetch' })
         expect(machineActionOutcome(t, new Error(''), 'fallback')).toEqual({ kind: 'error', message: 'fallback' })

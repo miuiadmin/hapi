@@ -1293,6 +1293,7 @@ export default {
   'modelCatalog.machine.forget': 'Забыть эту машину',
   'modelCatalog.machine.lastReadFailed': 'Последнее чтение ({at}) не удалось: {reason}.',
   'modelCatalog.machine.notice.handlers-not-registered': 'Runner этой машины ещё не подключён; как только он подключится, её шлюзы будут проверены автоматически. Ни один шлюз не помечен как недоступный.',
+  'modelCatalog.gateway.notice.handlers-not-registered': 'Runner машины, держащей ключ этого шлюза, ещё не подключён; как только он подключится, список моделей будет прочитан заново автоматически. Шлюз не помечен как недоступный.',
   'modelCatalog.machine.readError.timeout': 'машина не ответила вовремя',
   'modelCatalog.machine.readError.runner-not-connected': 'её hapi не подключён',
   'modelCatalog.machine.readError.bad-answer': 'ответ не удалось разобрать',
