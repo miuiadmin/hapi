@@ -234,8 +234,14 @@ export interface ModelRelayDeps {
      * tests need); absent, the default waits for that show.
      */
     pongTimeoutMs?: number
-    /** How long the hub waits for the runner to own up to a call. Given, it is kept to for every runner; absent, a runner of an earlier build, which never says ack, is only asked whether it is there. */
+    /**
+     * How long the hub waits for the runner to own up to a call. Absent, a runner of an earlier build, which never
+     * says ack, is only asked whether it is still there when the wait runs out; given, every runner is kept to the
+     * wait (which is what the tests of the waits need) unless `ackRequired` says otherwise.
+     */
     ackTimeoutMs?: number
+    /** Whether a runner of an earlier build, which never says ack, is kept to `ackTimeoutMs` too: by default only when `ackTimeoutMs` is given without this. */
+    ackRequired?: boolean
     /** How long the hub waits for the gateway's answer to begin. */
     ttfbTimeoutMs?: number
     /** How long the gateway's stream may say nothing once it began. */
@@ -333,7 +339,7 @@ export class ModelRelayService {
         this.pongTimeoutMs = deps.pongTimeoutMs ?? MODEL_RELAY_PONG_TIMEOUT_MS
         this.enforceAppPong = deps.pongTimeoutMs !== undefined
         this.ackTimeoutMs = deps.ackTimeoutMs ?? MODEL_RELAY_ACK_TIMEOUT_MS
-        this.enforceAckTimeout = deps.ackTimeoutMs !== undefined
+        this.enforceAckTimeout = deps.ackRequired ?? deps.ackTimeoutMs !== undefined
         this.ttfbTimeoutMs = deps.ttfbTimeoutMs ?? MODEL_RELAY_TTFB_TIMEOUT_MS
         this.dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
         this.streamHighWaterMarkBytes = deps.streamHighWaterMarkBytes ?? DEFAULT_STREAM_HIGH_WATER_MARK_BYTES
