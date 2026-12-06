@@ -372,6 +372,14 @@ internal fun SettingsGeneralContent(
                 }
             }
 
+            // Web: the agents block — the hub's defaults for a new session and for a peer spawn.
+            settings.peerSpawnDefaults?.let { defaults ->
+                SpawnDefaultsSection(
+                    defaults,
+                    onChange = { next -> onUpdateHubSettings(UpdateHubSettingsRequest(peerSpawnDefaults = next)) },
+                )
+            }
+
             if (hubSettingsSaveError != null) {
                 Text(
                     text = stringResource(R.string.settings_hub_save_failed, hubSettingsSaveError!!),

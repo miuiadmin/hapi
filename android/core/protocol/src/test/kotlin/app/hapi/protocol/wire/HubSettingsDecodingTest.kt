@@ -175,4 +175,24 @@ class HubSettingsDecodingTest {
             HapiJson.encodeToString(UpdateFeaturesRequest.serializer(), UpdateFeaturesRequest(githubPrAwareness = false)),
         )
     }
+
+    // ------------------------------------------------ batch 54: the spawn defaults on the page --
+
+    @Test
+    fun `a change to the spawn defaults carries the three together, and only what is set`() {
+        assertEquals(
+            """{"peerSpawnDefaults":{"agent":"claude","permissionMode":"yolo","models":{"claude":"sonnet"}}}""",
+            HapiJson.encodeToString(
+                UpdateHubSettingsRequest.serializer(),
+                UpdateHubSettingsRequest(peerSpawnDefaults = PeerSpawnDefaults(agent = "claude", permissionMode = "yolo", models = mapOf("claude" to "sonnet"))),
+            ),
+        )
+        assertEquals(
+            """{"peerSpawnDefaults":{"models":{"codex":""}}}""",
+            HapiJson.encodeToString(
+                UpdateHubSettingsRequest.serializer(),
+                UpdateHubSettingsRequest(peerSpawnDefaults = PeerSpawnDefaults(models = mapOf("codex" to ""))),
+            ),
+        )
+    }
 }

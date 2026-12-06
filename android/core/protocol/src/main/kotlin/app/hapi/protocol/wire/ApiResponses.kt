@@ -260,6 +260,12 @@ data class UpdateHubSettingsRequest(
     val translateInputByDefault: Boolean? = null,
     /** 0 turns it off; 1 is what the page's switch turns on (web: "L2/L3 stay reachable via the API for debugging"). */
     val telemetryLevel: Int? = null,
+    /**
+     * The defaults for a new session and for a peer spawn (Settings → General, the agents block): the page sends the three
+     * together (`PeerSpawnDefaultsSchema`; what is left out falls back to the stock ones). A model of `""` clears that
+     * flavour's own.
+     */
+    val peerSpawnDefaults: PeerSpawnDefaults? = null,
 )
 
 @Serializable
