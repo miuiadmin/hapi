@@ -1266,6 +1266,8 @@ export default {
   'modelCatalog.reason.machineOldRunner': 'На той машине нужно обновить hapi',
   'modelCatalog.reason.startedBeforeCatalog': 'Этот сеанс был начат до того, как появился список моделей. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.',
   'modelCatalog.reason.startedLocally': 'Этот сеанс был возобновлён из терминала. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.',
+  'modelCatalog.fallback.title': 'Работает на другой модели, не на запланированной',
+  'modelCatalog.fallback.body': 'Сейчас работает на {to}; планировалась {from} ({reason}).',
   'modelCatalog.chip.badKey': 'неверный ключ',
   'modelCatalog.chip.unreachable': 'не подключается',
   'modelCatalog.chip.noKey': 'нет ключа',

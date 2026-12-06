@@ -1348,6 +1348,8 @@ export default {
   'modelCatalog.reason.machineOldRunner': 'そのマシンの hapi を更新してください',
   'modelCatalog.reason.startedBeforeCatalog': 'このセッションはモデル一覧ができる前に開始されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。',
   'modelCatalog.reason.startedLocally': 'このセッションはターミナルで再開されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。',
+  'modelCatalog.fallback.title': '予定とは別のモデルで動いています',
+  'modelCatalog.fallback.body': '今回は {to} で動いています。予定していたのは {from} です（{reason}）。',
   'modelCatalog.chip.badKey': 'キーが違う',
   'modelCatalog.chip.unreachable': '接続不可',
   'modelCatalog.chip.noKey': 'キーなし',

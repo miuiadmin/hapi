@@ -14,12 +14,12 @@ export type SessionModelLabel = {
  * runs: dsh stores its model as its own (route, model) pair, and a Claude
  * session sits on a catalog value (`src_…:model`) until its process claims it.
  */
-function storedModelName(model: string): string {
+export function sessionModelName(model: string): string {
     return parseDshModelValue(model)?.modelId ?? parseClaudeCatalogValue(model)?.model ?? model
 }
 
 function getModelLabel(model: string): string {
-    const name = storedModelName(model)
+    const name = sessionModelName(model)
     return getAgyModelLabel(name) ?? getClaudeModelLabel(name) ?? name
 }
 

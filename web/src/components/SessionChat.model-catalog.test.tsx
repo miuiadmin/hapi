@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import type { Session } from '@/types/api'
@@ -54,7 +54,7 @@ const api = {
 
 const tokenOf = (namespace: 'default' | 'tenant') => `x.${btoa(JSON.stringify({ ns: namespace }))}.x`
 
-function renderChat(token: string, model = 'src_home001:glm-5.4') {
+function renderChat(token: string, model = 'src_home001:glm-5.4', metadata: Record<string, unknown> = {}) {
     const session = {
         id: 'ses-model-catalog',
         active: true,
@@ -62,7 +62,7 @@ function renderChat(token: string, model = 'src_home001:glm-5.4') {
         activeTurnStartedAt: null,
         machineId: 'home-mac',
         model,
-        metadata: { flavor: 'claude', modelSourceId: 'src_home001' },
+        metadata: { flavor: 'claude', modelSourceId: 'src_home001', ...metadata },
         agentState: { controlledByUser: false, requests: {}, completedRequests: {} },
     } as unknown as Session
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
@@ -151,6 +151,43 @@ describe('SessionChat model picker fed by the hub model catalog', () => {
         expect(state.captured?.onShowMoreModels).toBeUndefined()
         // The rows themselves are the same list.
         expect(options.map((option) => option.value)).toEqual([null, 'src_home001:glm-5.4', 'src_work001:qwen4-max', 'src_work001:qwen4-ultra'])
+    })
+
+    it('says under the header when the session runs on another model than planned, with the reason, until it is dismissed', async () => {
+        // The machine holding the planned model's gateway was away when the session was reopened: the hub started it on another model and recorded it.
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            // A catalog value as the picker hands it back: the source id (`src_` and eight characters), a colon, the model.
+            modelFallback: { from: 'src_work0001:qwen4-max', fromSourceId: 'src_work0001', to: 'glm-5.4', toSourceId: 'src_home0001', at: 1000, reasonCode: 'machine-offline' },
+        })
+
+        const notice = await screen.findByTestId('model-fallback-notice')
+        expect(notice).toHaveTextContent(en['modelCatalog.fallback.title'])
+        expect(notice).toHaveTextContent('glm-5.4')
+        expect(notice).toHaveTextContent('qwen4-max')
+        expect(notice).toHaveTextContent(en['modelCatalog.reason.machineOffline'])
+        // The planned model's catalog value is shown as its model, not as the source id and the colon.
+        expect(notice).not.toHaveTextContent('src_work001:')
+
+        fireEvent.click(within(notice).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-fallback-notice')).toBeNull())
+    })
+
+    it('shows dsh models in the fallback notice as their model ids, not as the stored pair', async () => {
+        renderChat(tokenOf('default'), '["hapi-0a1b2c3d","made-up-model"]', {
+            flavor: 'dsh',
+            modelFallback: { from: '["hapi-0a1b2c3d","made-up-model"]', fromSourceId: 'src_work001', to: '', toSourceId: null, at: 1000, reasonCode: 'machine-offline' },
+        })
+
+        const notice = await screen.findByTestId('model-fallback-notice')
+        expect(notice).toHaveTextContent('made-up-model')
+        expect(notice).not.toHaveTextContent('hapi-0a1b2c3d')
+    })
+
+    it('says nothing when the session is on the model it was planned on', async () => {
+        renderChat(tokenOf('default'))
+
+        await waitFor(() => expect(state.captured?.onShowMoreModels).toBeTypeOf('function'))
+        expect(screen.queryByTestId('model-fallback-notice')).toBeNull()
     })
 
     it('opens the catalog dialog from the picker\'s show-more row', async () => {
