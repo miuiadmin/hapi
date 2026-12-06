@@ -407,7 +407,7 @@ export interface UpsertSourceOptions {
     }
     /** dsh: the protocol of the route being filed; the fixed route's when absent. */
     protocol?: DshProtocol
-    /** The machine being read: a gateway on a loopback address is its own. */
+    /** The machine being read: a gateway on a loopback address is filed under its own identity (address + machine). */
     machineId?: string
 }
 
@@ -426,7 +426,7 @@ export function upsertSource(
 ): ModelCatalogSource {
     const normalized = normalizeGatewayUrl(baseUrl)
     const protocol = options.protocol ?? DSH_DEFAULT_PROTOCOL
-    // A gateway on a loopback address is the machine's own: only its own gateways are the same address.
+    // A gateway on a loopback address is told apart by machine as well as by address: two machines, the same address, two gateways.
     const ownMachine = isLoopbackGatewayUrl(normalized)
     const sameAddress = catalog.sources.filter((candidate) =>
         normalizeGatewayUrl(candidate.baseUrl) === normalized && (!ownMachine || candidate.machineId === options.machineId))
@@ -1148,15 +1148,3 @@ function canonicalize(catalog: ModelCatalog): ModelCatalog {
     mergeByAddress(next)
     return next
 }
-
-/**
- * The catalog as one machine may use it: gateways on another machine's
- * loopback address are not in it (nor their models), so they are offered to
- * it neither in a picker nor in a plan.
- */
-export function catalogViewFor(catalog: ModelCatalog, machineId: string): ModelCatalog {
-    if (!catalog.sources.some((source) => source.machineId !== undefined && source.machineId !== machineId)) return catalog
-    const others = new Set(catalog.sources.filter((source) => source.machineId !== undefined && source.machineId !== machineId).map((source) => source.id))
-    return { ...catalog, sources: catalog.sources.filter((source) => !others.has(source.id)), models: catalog.models.filter((row) => !others.has(row.sourceId)) }
-}
-

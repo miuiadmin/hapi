@@ -26,7 +26,6 @@ import {
 import type { ClaudeModelsResponse, DshModelsResponse } from '@hapi/protocol/apiTypes'
 import {
     acknowledgeUnreadableCatalog,
-    catalogViewFor,
     disableModelCatalog,
     machineReportOf,
     machinesHoldingOf,
@@ -540,7 +539,7 @@ export class ModelCatalogService {
         if (!force && last !== undefined && this.now() - last < REPROBE_EVERY_MS && !this.hasUnprobedSources(catalog, machineId)) return { ok: false, code: 'not-due' }
         const request: ProbeModelSourcesRequest = {
             sources: catalog.sources
-                // Asked about the gateways it holds a key for, never about a loopback gateway of another machine.
+                // Asked about the gateways it holds a key for — never about a loopback gateway of another machine: it is on that machine's own address, reachable only from there.
                 .filter((source) => source.machineId !== undefined && source.machineId !== machineId ? false : (source.claude && holds.claude === source.id) || (source.dsh && holds.dsh.includes(source.id)))
                 .map((source) => ({
                     id: source.id,
@@ -638,8 +637,7 @@ export class ModelCatalogService {
         // A token belongs to a session: with no session to give it to, only what is on this machine can be used.
         const online = ctx.sessionId ? this.isOnline : (): boolean => false
         const plan = buildModelLaunchPlan({
-            // Another machine's loopback gateway is not this machine's to use.
-            catalog: catalogViewFor(catalog, ctx.machineId),
+            catalog,
             machineId: ctx.machineId,
             agent: ctx.agent,
             model: ctx.model ?? null,
@@ -696,7 +694,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: claudePickerRows(catalogViewFor(catalog, machineId), machineId, this.isOnline, current),
+            availableModels: claudePickerRows(catalog, machineId, this.isOnline, current),
         }
     }
 
@@ -709,7 +707,7 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: dshPickerRows(catalogViewFor(catalog, machineId), machineId, this.isOnline, current),
+            availableModels: dshPickerRows(catalog, machineId, this.isOnline, current),
         }
     }
 
