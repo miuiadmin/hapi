@@ -113,8 +113,11 @@ const HEALTH_TIMEOUT_MS = 3_000
 /** The hub said something within the last two of its ping intervals: it is there. */
 const LIVE_WITHIN_MS = 2 * MODEL_RELAY_PING_MS
 /** How long a reopen waits for the calls under way on a relay socket the hub still talks on, and how often it looks. */
-const REOPEN_WAIT_MAX_MS = 2 * 60_000
 const REOPEN_WAIT_EVERY_MS = 1_000
+const REOPEN_WAIT_MAX_MS = 2 * 60_000
+/** What is said of a hub that will not take the relay socket: that it is most likely restarting, once for an entry; that it may be of a build from before calls between runners, once refused for a minute and a half, and then once an hour. */
+const REFUSALS_FULL_AFTER_MS = 60_000
+const REFUSALS_FULL_REPEAT_MS = 60 * 60_000
 
 /** Where a runner keeps its relay socket on a hub entry: after whatever path prefix the entry has, like the runner's own socket. */
 export const relaySocketUrlFor = (hubEntry: string, machineId: string): string => {
@@ -188,6 +191,8 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     let refused = 0
     let refusedSince: number | null = null
     let slowTries = 0
+    /** Per hub entry: when each of the two lines about a hub that will not take the relay socket was last said. */
+    const refusalsSaid = new Map<string, { restarting: number | null; before: number | null }>()
     const endRefusals = (): void => {
         refused = 0
         refusedSince = null
@@ -496,8 +501,17 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 delay = Math.min(SLOW_RETRY_MAX_MS, SLOW_RETRY_MS * 2 ** slowTries)
                 slowTries += 1
                 lookAtHealth = deps.healthFetch !== undefined
-                if (slowTries === 1) {
+                // Said of an entry once for as long as this runner runs — not again every time /health ends the streak and it begins anew.
+                const said = refusalsSaid.get(entry) ?? { restarting: null, before: null }
+                refusalsSaid.set(entry, said)
+                if (said.restarting === null) {
+                    said.restarting = Date.now()
                     logger.warn(`the hub at ${entry} has not taken the relay socket for ${Math.round(goneOnFor / 1000)} s now (${refused} tries: it answers something else than an upgrade). Most likely it is still restarting, or cannot be reached; trying again in a minute, then less often.`)
+                }
+                // Refused for a minute and a half: named as what it may be — once an hour, while it goes on.
+                if (goneOnFor >= REFUSALS_FULL_AFTER_MS && (said.before === null || Date.now() - said.before >= REFUSALS_FULL_REPEAT_MS)) {
+                    said.before = Date.now()
+                    logger.warn(`the hub at ${entry} has still not taken the relay socket after ${Math.round(goneOnFor / 1000)} s (${refused} tries). It is restarting for that long, or cannot be reached — or it is a hub from before calls between runners, which has no such socket (where /health can be had it says so). Trying again every few minutes.`)
                 }
             } else {
                 delay = Math.min(5000, 500 * 2 ** attempt++)

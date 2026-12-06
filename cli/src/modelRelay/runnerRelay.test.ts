@@ -463,6 +463,7 @@ describe('startRunnerRelay', () => {
                 expect(said).toMatch(/Most likely it is still restarting/)
                 expect(said).not.toMatch(/before calls between runners/)
                 expect(said).not.toContain(HUB_TOKEN)
+                const said2 = (): string => log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')
                 await vi.advanceTimersByTimeAsync(2_000)
                 expect(sockets).toHaveLength(7)
                 refused(sockets[6]!)
@@ -470,7 +471,9 @@ describe('startRunnerRelay', () => {
                 expect(sockets).toHaveLength(7)
                 await vi.advanceTimersByTimeAsync(2_000)
                 expect(sockets).toHaveLength(8)
-                expect(log.warn).toHaveBeenCalledTimes(1)
+                expect(log.warn).toHaveBeenCalledTimes(2)
+                // The second slow refusal — refused for a minute and a half now — is said in full: it may be a hub of a build from before calls between runners.
+                expect(said2()).toMatch(/or it is a hub from before calls between runners/)
                 // A hub that takes it at last ends the streak: the ladder starts over.
                 sockets[7]!.open()
                 sockets[7]!.closeFromServer(1006, '')
@@ -586,6 +589,34 @@ describe('startRunnerRelay', () => {
             // And it opens as it was going to.
             sockets[0]!.open()
             expect(relay.connected()).toBe(true)
+        })
+
+        it('a hub that is up (/health names the relay socket) and yet answers the upgrade with something else for good: the line about a restart is written once — not again every time /health ends the streak and it begins anew', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                // Up from the start as far as /health is concerned; the upgrade is refused every time (a 401 or 403, which Bun reports as 1002).
+                let asks = 0
+                const made: FakeSocket[] = []
+                const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                    const socket = new FakeSocket(url, headers)
+                    made.push(socket)
+                    void Promise.resolve().then(() => socket.closeFromServer(1002, 'Expected 101 status code'))
+                    return socket as unknown as WebSocket
+                }
+                const healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> = () => { asks += 1; return Promise.resolve(Response.json({ status: 'ok', capabilities: { modelRelay: true } })) }
+                relays.push(startRunnerRelay({ machineId: 'machine-1', keys, hubEntry: () => hubEntry, socketFactory, healthFetch }))
+                await vi.advanceTimersByTimeAsync(10 * 60_000)
+                const said = log.warn.mock.calls.map((call) => call.map(String).join(' '))
+                // What the owner is entitled to: a refusal that has gone on for minutes is not called a restart every seventy seconds for ever — once.
+                expect(said.filter((line) => /still restarting/.test(line))).toHaveLength(1)
+                expect(said.every((line) => !line.includes(HUB_TOKEN))).toBe(true)
+                // The retries themselves go on: /health ends the streak each time, so the seconds-long ladder follows each slow try, and the slow rhythm comes back.
+                expect(made.length).toBeGreaterThan(9)
+                expect(asks).toBeGreaterThan(2)
+            } finally {
+                vi.useRealTimers()
+            }
         })
 
         it('/health saying the hub has the relay socket ends the streak: the try after a slow one is half a second later, not a minute', async () => {
