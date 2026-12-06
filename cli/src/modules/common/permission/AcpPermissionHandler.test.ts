@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AgentBackend, PermissionRequest } from '@/agent/types'
 import type { ApiSessionClient } from '@/api/apiSession'
 import type { PermissionMode } from '@hapi/protocol/types'
+import { PERMISSION_REQUEST_NOT_FOUND_MESSAGE } from '@hapi/protocol/rpcMethods'
 import { AcpPermissionHandler } from './AcpPermissionHandler'
 
 function setup(mode: PermissionMode, options?: ConstructorParameters<typeof AcpPermissionHandler>[3]) {
@@ -230,12 +231,16 @@ describe('AcpPermissionHandler questions for the user', () => {
         const { client, handler } = setupWithHandler('yolo')
         const a = new AbortController()
         const b = new AbortController()
-        const left = handler.askUserUntilCancelled(questionInput, a.signal)
-        const right = handler.askUserUntilCancelled(questionInput, b.signal)
+        const left = handler.askUserUntilCancelled(questionInput, a.signal, 'native-tool-call-left')
+        const right = handler.askUserUntilCancelled(questionInput, b.signal, 'native-tool-call-right')
         const state = () => client.updateAgentState.mock.calls.reduce((state, [apply]) => apply(state), {} as any)
         const [leftId, rightId] = Object.keys(state().requests)
-        expect(leftId).toBeTruthy()
-        expect(rightId).toBeTruthy()
+        expect(leftId).toMatch(/^askuser-native-/)
+        expect(rightId).toMatch(/^askuser-native-/)
+        expect(state().requests[leftId]).toMatchObject({
+            toolCallId: 'native-tool-call-left',
+            arguments: { ...questionInput, hapiDshQuestionVersion: 1 }
+        })
 
         await handler.cancelAll('Stopping ACP approvals', { keepNativeQuestions: true })
         expect(Object.keys(state().requests)).toEqual([leftId, rightId])
@@ -243,10 +248,38 @@ describe('AcpPermissionHandler questions for the user', () => {
         await expect(left).resolves.toMatchObject({ status: 'canceled' })
         expect(Object.keys(state().requests)).toEqual([rightId])
         expect(state().completedRequests[leftId]).toMatchObject({ status: 'canceled', decision: 'abort' })
+        await expect(answerQuestion(client, { id: leftId, approved: true, answers: { '0': ['RED'] } }))
+            .rejects.toThrow(PERMISSION_REQUEST_NOT_FOUND_MESSAGE)
         await answerQuestion(client, { id: rightId, approved: true, answers: { '0': ['RED', '雨'] } })
-        await expect(right).resolves.toEqual({ status: 'answered', answers: [{ id: '0', selected: ['RED'], custom: '雨' }] })
+        await expect(right).resolves.toEqual({ status: 'answered', answers: [{ id: '0', selected: [], custom: '雨' }] })
         b.abort()
-        expect(state().completedRequests[rightId]).toMatchObject({ status: 'approved' })
+        expect(state().completedRequests[rightId]).toMatchObject({ status: 'approved', toolCallId: 'native-tool-call-right' })
+    })
+
+    it('rejects a duplicate native answer while finalizing the first response', async () => {
+        const { client, handler } = setupWithHandler('request-review')
+        const pending = handler.askUserUntilCancelled(questionInput, new AbortController().signal)
+        const state = () => client.updateAgentState.mock.calls.reduce((state, [apply]) => apply(state), {} as any)
+        const [id] = Object.keys(state().requests)
+        const first = answerQuestion(client, { id, approved: true, answers: { '0': ['RED'] } })
+        const duplicate = answerQuestion(client, { id, approved: false })
+        await expect(duplicate).rejects.toThrow(PERMISSION_REQUEST_NOT_FOUND_MESSAGE)
+        await first
+        await expect(pending).resolves.toEqual({ status: 'answered', answers: [{ id: '0', selected: ['RED'] }] })
+        expect(state().completedRequests[id]).toMatchObject({ status: 'approved' })
+    })
+
+    it('clears a stale native card from Hub state but keeps legacy missing replies as no-ops', async () => {
+        const { client, backend } = setupWithHandler('request-review')
+        const id = 'askuser-native-09cfcdd0-f991-4320-99e1-ca07c0337201'
+        const cachedState = { requests: { [id]: { tool: 'ask_user_question', arguments: questionInput, createdAt: 1 } } }
+        await expect(answerQuestion(client, { id, approved: false })).rejects.toThrow(PERMISSION_REQUEST_NOT_FOUND_MESSAGE)
+        const reconciled = client.updateAgentState.mock.calls.at(-1)![0](cachedState)
+        expect(reconciled.requests).toEqual({})
+        expect(reconciled.completedRequests[id]).toMatchObject({ status: 'canceled', decision: 'abort' })
+        await expect(answerQuestion(client, { id: 'askuser-legacy', approved: true })).resolves.toBeUndefined()
+        await expect(answerQuestion(client, { id: 'non-dsh-request', approved: false })).resolves.toBeUndefined()
+        expect(backend.respondToPermission).not.toHaveBeenCalled()
     })
 
     it('cancels an open question even when replying to a permission request fails', async () => {

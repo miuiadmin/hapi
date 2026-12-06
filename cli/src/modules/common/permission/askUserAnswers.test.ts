@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatAskUserAnswersJson, mapAskUserAnswers } from './askUserAnswers'
+import { formatAskUserAnswersJson, mapAskUserAnswers, mapNativeAskUserAnswers } from './askUserAnswers'
 
 const INPUT = {
     questions: [
@@ -87,5 +87,68 @@ describe('mapAskUserAnswers', () => {
     it('tolerates malformed input', () => {
         expect(mapAskUserAnswers(null, { '0': ['x'] })).toEqual([])
         expect(mapAskUserAnswers({ questions: 'nope' }, {})).toEqual([])
+    })
+})
+
+describe('mapNativeAskUserAnswers', () => {
+    const marker = '__hapi_dsh_ask_user_v1'
+    const padded = '  蓝  色\t'
+    const option = '蓝  色'
+    const input = {
+        questions: [
+            { id: 'single', options: [{ label: option }, { label: padded }] },
+            { id: 'skip', options: [{ label: option }] },
+            { id: 'multi', multiSelect: true, options: [{ label: option }, { label: padded }] },
+            { id: 'exact', options: [{ label: padded }] }
+        ]
+    }
+
+    it('distinguishes identical custom text, exact labels and per-question skips', () => {
+        const { answers, completedAnswers } = mapNativeAskUserAnswers(input, {
+            '0': [option, padded],
+            '1': [option], // Deliberately absent in the authoritative batch.
+            [marker]: [JSON.stringify({
+                '0': { selected: [padded], custom: option },
+                '2': { selected: [padded, option, 'unknown option'], custom: option },
+                '3': { selected: [padded], custom: ' \n ' }
+            })]
+        })
+        expect(answers).toEqual([
+            { id: 'single', selected: [], custom: option },
+            { id: 'skip', selected: [] },
+            { id: 'multi', selected: [padded, option], custom: option },
+            { id: 'exact', selected: [padded] }
+        ])
+        expect(completedAnswers).toEqual({
+            '0': [option], '1': [], '2': [padded, option, option], '3': [padded],
+            [marker]: [JSON.stringify({
+                '0': { selected: [], custom: option },
+                '1': { selected: [] },
+                '2': { selected: [padded, option], custom: option },
+                '3': { selected: [padded] }
+            })]
+        })
+    })
+
+    it('recovers exact or unambiguous padded labels from older clients', () => {
+        const { answers } = mapNativeAskUserAnswers(input, {
+            '0': { answers: [option, padded] }, // Exact unpadded label wins.
+            '2': { answers: [padded, '  user text  '] },
+            '3': { answers: [option] } // Only the padded option exists.
+        })
+        expect(answers).toEqual([
+            { id: 'single', selected: [option] },
+            { id: 'skip', selected: [] },
+            { id: 'multi', selected: [padded], custom: 'user text' },
+            { id: 'exact', selected: [padded] }
+        ])
+    })
+
+    it('does not treat invalid explicit selections or disabled custom text as answers', () => {
+        expect(mapNativeAskUserAnswers({ questions: [{ options: [{ label: 'A' }], allowFreeText: false }] }, {
+            [marker]: [JSON.stringify({ '0': { selected: [true, 'Z'], custom: 'A' } })]
+        }).answers).toEqual([{ id: '0', selected: [] }])
+        expect(mapNativeAskUserAnswers(input, { '0': [option], [marker]: ['invalid JSON'] }).answers[0])
+            .toEqual({ id: 'single', selected: [] })
     })
 })

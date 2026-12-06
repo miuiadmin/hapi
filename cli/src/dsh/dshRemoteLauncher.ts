@@ -301,13 +301,19 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         // the session's captured preference, and buildHapiMcpBridge itself
         // drops list_peers from the auto-approved shortlist when disabled.
         if (shouldUseDshNativeQuestions(process.env)) {
-            this.questionBridge = await startDshQuestionBridge({
-                authorize: (token, sessionId) => !!this.backend && !!this.permissionHandler && !this.shouldExit
-                    && !this.abortController.signal.aborted && !this.abortCompletion
-                    && this.questionTokens.get(this.backend) === token
-                    && (sessionId === undefined || sessionId === this.acpSessionId),
-                ask: (input, signal) => this.permissionHandler!.askUserUntilCancelled(input, signal),
-            })
+            try {
+                this.questionBridge = await startDshQuestionBridge({
+                    authorize: (token, sessionId) => !!this.backend && !!this.permissionHandler && !this.shouldExit
+                        && !this.abortController.signal.aborted && !this.abortCompletion
+                        && this.questionTokens.get(this.backend) === token
+                        && (sessionId === undefined || sessionId === this.acpSessionId),
+                    ask: (input, signal, toolCallId) => this.permissionHandler!.askUserUntilCancelled(input, signal, toolCallId),
+                })
+            } catch (error) {
+                if (process.env.HAPI_DSH_NATIVE_QUESTIONS?.trim() === '1') throw new Error('Failed to start the required native DSH question bridge', { cause: error })
+                logger.warn('[dsh-acp] native question bridge unavailable; using the MCP fallback', error)
+                this.session.sendSessionEvent({ type: 'message', message: 'Native DSH questions are unavailable in this session; fallback question cards may time out.' })
+            }
         }
         const { server: happyServer, mcpServers } = await buildHapiMcpBridge(this.session.client, {
             enableChangeTitle: false,
@@ -1387,16 +1393,25 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
 
     protected async cleanup(): Promise<void> {
         const bridge = this.questionBridge
+        const backend = this.backend
+        const handler = this.permissionHandler
         this.questionBridge = null
-        await bridge?.stop().catch(error => logger.debug('[dsh-acp] question bridge cleanup failed', error))
+        this.backend = null // no further requests are admitted for this child
         this.clearAbortHandlers(this.session.client.rpcHandlerManager)
         this.reloadGate = null
-        await this.permissionHandler?.cancelAll('Session ended')
-        this.permissionHandler = null
-        await this.backend?.disconnect()
-        this.backend = null
-        if (this.happyServer) {
-            this.happyServer.stop()
+        try {
+            // ACP approval responders must be released, but do not send a
+            // tool error to a live question before the child is stopped.
+            try {
+                await handler?.cancelAll('Session ended', { keepNativeQuestions: !!bridge })
+            } finally {
+                await backend?.disconnect({ waitForTransport: true })
+            }
+        } finally {
+            this.permissionHandler = null
+            await bridge?.stop().catch(error => logger.debug('[dsh-acp] question bridge cleanup failed', error))
+            await handler?.cancelAll('Session ended').catch(error => logger.debug('[dsh-acp] permission cleanup failed', error))
+            this.happyServer?.stop()
             this.happyServer = null
         }
     }
@@ -1622,7 +1637,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.abortCompletion ??= this.closeSessionForAbort()
         try {
             await this.abortCompletion
-            await this.permissionHandler?.cancelAll('User aborted')
+            await this.permissionHandler?.cancelAll('User aborted', { keepNativeQuestions: true })
             if (!this.unconfirmedRetirement) {
                 this.session.sendSessionEvent({ type: 'message', message: 'Session aborted' })
                 this.messageBuffer.addMessage('Turn aborted', 'status')

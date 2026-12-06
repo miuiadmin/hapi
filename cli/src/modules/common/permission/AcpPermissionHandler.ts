@@ -1,6 +1,7 @@
 import type { ApiSessionClient } from '@/api/apiSession'
 import type { AgentBackend, PermissionRequest, PermissionResponse } from '@/agent/types'
 import type { PermissionMode } from '@hapi/protocol/types'
+import { PERMISSION_REQUEST_NOT_FOUND_MESSAGE } from '@hapi/protocol/rpcMethods'
 import { isObject } from '@hapi/protocol'
 import { randomUUID } from 'node:crypto'
 import { deriveToolInput, deriveToolName } from '@/agent/utils'
@@ -15,7 +16,11 @@ import {
     type PendingPermissionRequest,
     type PermissionCompletion
 } from './BasePermissionHandler'
-import { firstAnswerLabel, mapAskUserAnswers, type AskUserAnswer } from './askUserAnswers'
+import { firstAnswerLabel, mapAskUserAnswers, mapNativeAskUserAnswers, type AskUserAnswer } from './askUserAnswers'
+
+// Unlike an in-memory tombstone, the prefix also identifies a native card
+// that is still visible in Hub state after the permission handler changed.
+const NATIVE_ASK_ID_PREFIX = 'askuser-native-'
 
 interface PermissionResponseMessage {
     id: string
@@ -23,7 +28,8 @@ interface PermissionResponseMessage {
     decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort'
     reason?: string
     /** AskUserQuestion payloads from web/mobile: Record<questionIndex, string[]>
-     * (labels + free-text "Other" appended). Absent on plain approve/deny. */
+     * (labels + free-text "Other" appended). Native DSH can additionally carry
+     * a versioned envelope in a reserved key. Absent on plain approve/deny. */
     answers?: Record<string, string[]> | Record<string, { answers: string[] }>
 }
 
@@ -536,7 +542,7 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
 
     /** Native questions have no deadline; only this request's own signal can
      * cancel its card. Do not supersede a distinct, concurrent native call. */
-    askUserUntilCancelled(input: unknown, signal: AbortSignal): Promise<AcpAskUserOutcome> {
+    askUserUntilCancelled(input: unknown, signal: AbortSignal, toolCallId?: string): Promise<AcpAskUserOutcome> {
         if (signal.aborted) return Promise.resolve({ status: 'canceled' })
         return new Promise(resolve => {
             const cancelled = () => {
@@ -545,19 +551,28 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
                 this.pendingRequests.delete(id)
                 this.finalizeRequest(id, { status: 'canceled', reason: 'Question cancelled', decision: 'abort' })
             }
-            const id = this.registerAskUser(input, outcome => {
+            const inputWithVersion = {
+                ...(isObject(input) && !Array.isArray(input) ? input : {}),
+                hapiDshQuestionVersion: 1
+            }
+            const id = this.registerAskUser(inputWithVersion, outcome => {
                 this.nativeAskIds.delete(id)
                 signal.removeEventListener('abort', cancelled)
                 resolve(outcome)
-            })
-            this.nativeAskIds.add(id)
+            }, toolCallId, true)
             signal.addEventListener('abort', cancelled, { once: true })
             if (signal.aborted) cancelled()
         })
     }
 
-    private registerAskUser(input: unknown, resolve: (outcome: AcpAskUserOutcome) => void, toolCallId?: string): string {
-        const id = `askuser-${randomUUID()}`
+    private registerAskUser(
+        input: unknown,
+        resolve: (outcome: AcpAskUserOutcome) => void,
+        toolCallId?: string,
+        native = false
+    ): string {
+        const id = `${native ? NATIVE_ASK_ID_PREFIX : 'askuser-'}${randomUUID()}`
+        if (native) this.nativeAskIds.add(id)
         this.askUserResolvers.set(id, resolve)
         this.addPendingRequest(id, 'ask_user_question', input, {
             resolve: () => {},
@@ -575,9 +590,13 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
     ): Promise<PermissionCompletion> {
         const askUserResolver = this.askUserResolvers.get(response.id)
         if (askUserResolver) {
+            const native = this.nativeAskIds.has(response.id)
             this.askUserResolvers.delete(response.id)
+            let completedAnswers = native ? undefined : normalizeUserAnswers(response.answers)
             if (response.approved) {
-                const answers = mapAskUserAnswers(pending.input, response.answers)
+                const nativeResult = native ? mapNativeAskUserAnswers(pending.input, response.answers) : undefined
+                const answers = nativeResult?.answers ?? mapAskUserAnswers(pending.input, response.answers)
+                if (nativeResult) completedAnswers = nativeResult.completedAnswers
                 const hasAnyAnswer = answers.some((answer) => answer.selected.length > 0 || answer.custom !== undefined)
                 askUserResolver(hasAnyAnswer
                     ? { status: 'answered', answers }
@@ -590,7 +609,7 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
                 status: response.approved ? 'approved' : 'denied',
                 decision: response.decision,
                 reason: response.reason,
-                answers: normalizeUserAnswers(response.answers)
+                answers: completedAnswers
             }
         }
         const question = this.userQuestions.get(response.id)
@@ -657,6 +676,9 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
     }
 
     protected handleMissingPendingResponse(response: PermissionResponseMessage): void {
+        if (typeof response.id === 'string' && response.id.startsWith(NATIVE_ASK_ID_PREFIX)) {
+            throw new Error(PERMISSION_REQUEST_NOT_FOUND_MESSAGE)
+        }
         logger.debug('[ACP] Permission response received for unknown request', response.id)
     }
 

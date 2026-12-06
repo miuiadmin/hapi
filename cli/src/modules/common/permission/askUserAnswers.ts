@@ -12,6 +12,12 @@ export type AskUserAnswer = {
 }
 
 type WebAnswers = Record<string, string[] | { answers: string[] }>
+type NativeQuestionAnswer = Omit<AskUserAnswer, 'id'>
+
+// The old Hub only forwards records of string arrays (or {answers: string[]}).
+// Carry explicit selections and custom text in a reserved array while keeping
+// the ordinary index-keyed arrays readable by older clients.
+const NATIVE_ANSWERS_KEY = '__hapi_dsh_ask_user_v1'
 
 function normalizeWebAnswers(answers: WebAnswers | undefined): Record<string, string[]> {
     const flat: Record<string, string[]> = {}
@@ -82,6 +88,95 @@ export function mapAskUserAnswers(input: unknown, answers: WebAnswers | undefine
         })
     }
     return mapped
+}
+
+function decodeNativeAnswers(values: string[]): Record<string, unknown> {
+    if (values.length === 1) {
+        try {
+            const payload: unknown = JSON.parse(values[0])
+            if (isObject(payload) && !Array.isArray(payload)) return payload
+        } catch {
+            // Invalid explicit answers must not be reinterpreted as legacy ones.
+        }
+    }
+    return {}
+}
+
+/** An older client may trim labels before sending. Recover an unambiguous
+ * trimmed label, but prefer exact matches and never guess among aliases. */
+function parseLegacyNativeAnswer(values: string[], labels: Set<string>): NativeQuestionAnswer {
+    const selected: string[] = []
+    const custom: string[] = []
+    for (const value of values) {
+        if (typeof value !== 'string') continue
+        if (labels.has(value)) {
+            selected.push(value)
+            continue
+        }
+        const trimmed = value.trim()
+        if (!trimmed) continue
+        const candidates = [...labels].filter((label) => label.trim() === trimmed)
+        if (candidates.length === 1) {
+            selected.push(candidates[0])
+        } else {
+            custom.push(trimmed)
+        }
+    }
+    return { selected, ...(custom.length > 0 ? { custom: custom.join(' ') } : {}) }
+}
+
+/** Map DSH's native questions without trimming selected labels or guessing
+ * whether explicit custom text happens to equal an option. A missing entry
+ * in the versioned batch is a per-question skip, not a legacy fallback. */
+export function mapNativeAskUserAnswers(input: unknown, webAnswers: WebAnswers | undefined): {
+    answers: AskUserAnswer[]
+    completedAnswers: Record<string, string[]>
+} {
+    const flat = normalizeWebAnswers(webAnswers)
+    const explicit = flat[NATIVE_ANSWERS_KEY] === undefined ? undefined : decodeNativeAnswers(flat[NATIVE_ANSWERS_KEY])
+    const questions = isObject(input) && Array.isArray(input.questions) ? input.questions : []
+    const answers: AskUserAnswer[] = []
+    const byIndex: Record<string, NativeQuestionAnswer> = {}
+    const completedAnswers: Record<string, string[]> = {}
+
+    for (let i = 0; i < questions.length; i += 1) {
+        const question = questions[i]
+        if (!isObject(question)) continue
+        const key = String(i)
+        const id = typeof question.id === 'string' && question.id.length > 0 ? question.id : key
+        const labels = new Set<string>()
+        if (Array.isArray(question.options)) {
+            for (const option of question.options) {
+                if (isObject(option) && typeof option.label === 'string' && option.label.length > 0) {
+                    labels.add(option.label)
+                }
+            }
+        }
+        const entry = explicit?.[key]
+        let selected: string[] = []
+        let custom: string | undefined
+        if (explicit !== undefined) {
+            if (isObject(entry)) {
+                if (Array.isArray(entry.selected)) {
+                    selected = entry.selected.filter((value): value is string => typeof value === 'string' && labels.has(value))
+                }
+                custom = typeof entry.custom === 'string' ? entry.custom.trim() : undefined
+            }
+        } else {
+            const values = flat[key] ?? (id !== NATIVE_ANSWERS_KEY && Object.hasOwn(flat, id) ? flat[id] : [])
+            const legacy = parseLegacyNativeAnswer(values, labels)
+            selected = legacy.selected
+            custom = legacy.custom
+        }
+        if (question.allowFreeText === false) custom = undefined
+        if (question.multiSelect !== true) selected = custom ? [] : selected.slice(0, 1)
+        const answer: NativeQuestionAnswer = { selected, ...(custom ? { custom } : {}) }
+        answers.push({ id, ...answer })
+        byIndex[key] = answer
+        completedAnswers[key] = custom ? [...selected, custom] : selected
+    }
+    completedAnswers[NATIVE_ANSWERS_KEY] = [JSON.stringify(byIndex)]
+    return { answers, completedAnswers }
 }
 
 /**

@@ -93,6 +93,54 @@ describe('AcpPermissionHandler.askUser', () => {
         expect(harness.backend.respondToPermission).not.toHaveBeenCalled()
     })
 
+    it('passes explicit native answers through the Permission RPC and preserves partial skips', async () => {
+        const input = { questions: [
+            { id: 'padded', options: [{ label: ' Blue ' }] },
+            { id: 'skipped', options: [{ label: 'No' }] },
+            { id: 'custom', options: [{ label: 'Blue' }] }
+        ] }
+        const answer = handler.askUserUntilCancelled(input, new AbortController().signal, 'native-call-1')
+        const { id } = pendingEntryAfter(handler)!
+        const marker = '__hapi_dsh_ask_user_v1'
+        await permissionRpcRespond(harness, {
+            id,
+            approved: true,
+            answers: {
+                '0': [' Blue '],
+                '2': ['Blue'],
+                [marker]: [JSON.stringify({
+                    '0': { selected: [' Blue '] },
+                    '1': { selected: [] },
+                    '2': { selected: [], custom: 'Blue' }
+                })]
+            }
+        })
+        await expect(answer).resolves.toEqual({ status: 'answered', answers: [
+            { id: 'padded', selected: [' Blue '] },
+            { id: 'skipped', selected: [] },
+            { id: 'custom', selected: [], custom: 'Blue' }
+        ] })
+        expect(harness.backend.respondToPermission).not.toHaveBeenCalled()
+    })
+
+    it('keeps explicit denial of a native batch distinct from cancellation', async () => {
+        const answer = handler.askUserUntilCancelled(QUESTIONS_INPUT, new AbortController().signal)
+        const { id } = pendingEntryAfter(handler)!
+        await permissionRpcRespond(harness, { id, approved: false, decision: 'denied' })
+        await expect(answer).resolves.toEqual({ status: 'denied' })
+    })
+
+    it('continues using the legacy string array for non-native questions', async () => {
+        const answer = handler.askUser(QUESTIONS_INPUT)
+        const { id } = pendingEntryAfter(handler)!
+        await permissionRpcRespond(harness, {
+            id,
+            approved: true,
+            answers: { '0': ['Staging'], '__hapi_dsh_ask_user_v1': ['{"0":{"selected":[],"custom":"Staging"}}'] }
+        })
+        await expect(answer).resolves.toEqual({ status: 'answered', answers: [{ id: 'target', selected: ['Staging'] }] })
+    })
+
     it('maps free-text answers to custom', async () => {
         const pendingPromise = handler.askUser(QUESTIONS_INPUT)
         const pending = pendingEntryAfter(handler)!

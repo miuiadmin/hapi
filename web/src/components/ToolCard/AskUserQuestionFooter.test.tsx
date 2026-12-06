@@ -70,6 +70,23 @@ function SessionKeyedWrapper(props: { sessionId: string; tool: ChatToolCall }) {
     )
 }
 
+describe('native DSH questions', () => {
+    it('skips just one question and preserves a custom answer matching an option', () => {
+        const tool = makeHeaderTool([{ question: 'First?' }, { question: 'Second?' }])
+        tool.input = { ...(tool.input as object), hapiDshQuestionVersion: 1 }
+        const { approvePermission, denyPermission } = renderFooter('native-session', tool)
+        fireEvent.click(screen.getByRole('radio', { name: /tool.other/ }))
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Alpha' } })
+        fireEvent.click(screen.getByRole('button', { name: 'tool.next' }))
+        fireEvent.click(screen.getByRole('button', { name: 'tool.skip' }))
+        expect(denyPermission).not.toHaveBeenCalled()
+        expect(approvePermission).toHaveBeenCalledWith('native-session', 'permission-1', { answers: {
+            0: ['Alpha'], 1: [],
+            __hapi_dsh_ask_user_v1: [JSON.stringify({ 0: { selected: [], custom: 'Alpha' }, 1: { selected: [] } })],
+        } })
+    })
+})
+
 describe('AskUserQuestionFooter draft persistence (hapi#1734)', () => {
     it('restores an in-progress answer after a session-switch remount', () => {
         const tool = makeTool('tool-1')
