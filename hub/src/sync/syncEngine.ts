@@ -642,7 +642,9 @@ export class SyncEngine {
             if (!session.active || session.metadata?.capabilities?.modelRelay !== true) continue
             const flavor = session.metadata.flavor
             if ((flavor !== 'claude' && flavor !== 'dsh') || !session.metadata.machineId) continue
-            const sourceId = session.metadata.modelSourceId ?? null
+            // The gateway the session records, as the catalog names it now: one merged away is the one that stayed.
+            const recorded = session.metadata.modelSourceId ?? null
+            const sourceId = recorded && catalog ? canonicalGatewayId(catalog, recorded) : recorded
             // Every remote gateway is a route of a dsh session's process, so any change reaches it; a Claude session's is the one it is on.
             if (flavor === 'claude' && (!sourceId || !changed.has(sourceId))) continue
             // A gateway that moved is a new id; the session is pointed at the one its machine now holds, when that is one.

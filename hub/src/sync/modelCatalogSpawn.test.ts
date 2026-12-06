@@ -3,12 +3,12 @@ import { Hono } from 'hono'
 import { ModelLaunchPlanSchema, dshModelValue } from '@hapi/protocol/modelCatalog'
 import type { WebAppEnv } from '../web/middleware/auth'
 import { createMachinesRoutes } from '../web/routes/machines'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
 import type { CollectModelSetupV2Response, ModelLaunchPlan, ProbeModelSourcesRequest } from '@hapi/protocol/modelCatalog'
-import { __resetSettingsReadCacheForTests } from '../config/settings'
+import { __resetSettingsReadCacheForTests, getSettingsFile } from '../config/settings'
 import { readModelCatalog } from '../config/modelCatalog'
 import { ModelRelayService } from '../relay/modelRelay'
 import { RpcRegistry } from '../socket/rpcRegistry'
@@ -797,6 +797,36 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(launch.claude).toMatchObject({ sourceId: newId, baseUrl: WORK2, keyHere: false, env: { ANTHROPIC_MODEL: 'shared-model' } })
             expect(launch.relay?.sources).toEqual([newId])
             expect(h.engine.getSession(row.id)?.metadata).toMatchObject({ modelSourceId: newId })
+            expect(staleNote(h, row.id)).toBeUndefined()
+        })
+
+        it('a session that records a gateway the catalog merged away is reached by a change of the gateway that stayed', async () => {
+            const h = make()
+            const HOME2 = 'https://home2.example.com'
+            const { row, workId } = await running(h, 'recorded-former-id')
+            const homeId = await h.sourceAt(HOME)
+            // An upgrade merged the two gateways (one address, written two ways): the home gateway stayed and says it took the other's id.
+            const settings = JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')) as { modelCatalog: { sources: Array<{ id: string; baseUrl: string }> } }
+            settings.modelCatalog.sources.find((source) => source.id === workId)!.baseUrl = HOME.replace('https://home.', 'https://HOME.')
+            writeFileSync(getSettingsFile(h.dir), JSON.stringify(settings))
+            __resetSettingsReadCacheForTests()
+            // The next write of the catalog merges them: the home gateway stayed (the home machine still held it), and says it took the other's id.
+            await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
+            await h.engine.whenCatalogChangesSettled()
+            const merged = (await readModelCatalog(h.dir))!
+            expect(merged.sources.find((source) => source.id === homeId)?.formerIds).toEqual([workId])
+            expect(merged.sources.some((source) => source.id === workId)).toBe(false)
+            // The owner then has the home machine read again: its gateway lives at another address now.
+            h.gateway.collectModelSetup = async (machineId: string) => structuredClone(report(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? WORK : HOME2)) as never
+            const pushes = h.configured.length
+            await h.engine.getModelCatalog().collectMachine('m-home', { byOwner: true })
+            await h.engine.whenCatalogChangesSettled()
+            const kept = (await readModelCatalog(h.dir))!.sources.find((source) => source.baseUrl === HOME2)!
+            // The session is given the plan for the gateway as it is now, and says it runs there.
+            const pushed = h.configured.slice(pushes)
+            expect(pushed).toHaveLength(1)
+            expect((pushed[0]!.extra as { launch: ModelLaunchPlan }).launch.claude).toMatchObject({ sourceId: kept.id, baseUrl: HOME2 })
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(kept.id)
             expect(staleNote(h, row.id)).toBeUndefined()
         })
 
