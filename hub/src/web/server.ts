@@ -659,6 +659,11 @@ export async function startWebServer(options: {
     // Whether a machine is online by its heartbeat is the engine's to say; the relay's answer when no
     // holder of a key is connected depends on it (see `ModelRelayDeps.isMachineOnline`).
     options.modelRelay?.setMachineOnlineLookup((machineId) => options.getSyncEngine()?.getMachine(machineId)?.active === true)
+    options.modelRelay?.setMachineNameLookup((machineId) => {
+        const metadata = options.getSyncEngine()?.getMachine(machineId)?.metadata as { displayName?: unknown; host?: unknown } | null | undefined
+        for (const candidate of [metadata?.displayName, metadata?.host]) if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+        return null
+    })
 
     const configuration = getConfiguration()
     const socketHandler = options.socketEngine.handler()

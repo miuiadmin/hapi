@@ -598,6 +598,35 @@ describe('startRunnerRelay', () => {
             expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-rotated')
         })
 
+        it('a token the hub withdrew while the socket was gone is not admitted any more once the socket is back: the hub registers what is live again, and the rest is forgotten', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            const registerOn = (sock: FakeSocket, hash: string) => sock.receiveText(JSON.stringify({ t: 'register', session: `sess-${hash}`, tokenHash: hash, sources: [source] }))
+            const register = (hash: string) => registerOn(socket, hash)
+            const open = (sock: FakeSocket, id: number, hash: string) => sock.receiveText(JSON.stringify({ t: 'open', id, session: `sess-${hash}`, tokenHash: hash, source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            register('hash-1')
+            register('hash-2')
+            await waitForAudit('session-admitted', 1)
+            // The hub goes away; while the socket is gone it withdraws hash-1 — a word that never arrives here.
+            socket.closeFromServer(1006, '')
+            await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
+            const back = sockets[1]!
+            back.open()
+            // What the hub does on a socket that opens: every token it still knows is registered again — hash-1 is not among them.
+            registerOn(back, 'hash-2')
+            expect(await waitForAudit('session-admitted', 2)).toMatchObject({ session: 'sess-hash-2' })
+            // Before, hash-1 stayed admitted until this runner restarted.
+            open(back, 1, 'hash-1')
+            expect(await waitForEndOf(back, 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' })
+            open(back, 2, 'hash-2')
+            expect(await waitForEndOf(back, 2)).toEqual({ t: 'end', id: 2 })
+            expect(gw.seen).toHaveLength(1)
+            void relay
+        })
+
         it('a registration during which the keys cannot be read is written down — a code and the error\'s name, no content — and the calls of that token are refused as not admitted', async () => {
             const keys = keyStore([dshKey('https://gw.example.com', 'sk-dsh-real')])
             keys.state.fail = true

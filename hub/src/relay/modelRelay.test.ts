@@ -153,7 +153,7 @@ const dirs: string[] = []
 const relays: ModelRelayService[] = []
 const live = new Set<FakeSocket>()
 
-function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: number; isKnownMachine?: (machineId: string) => boolean; isMachineOnline?: (machineId: string) => boolean; notify?: (message: string) => void | Promise<void> } = {}): Harness {
+function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: number; isKnownMachine?: (machineId: string) => boolean; isMachineOnline?: (machineId: string) => boolean; machineName?: (machineId: string) => string | null; notify?: (message: string) => void | Promise<void> } = {}): Harness {
     const clock = { now: 1_000_000 }
     const relay = new ModelRelayService({
         now: () => clock.now,
@@ -162,6 +162,7 @@ function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: num
         ...(options.tokenIdleMs === undefined ? {} : { tokenIdleMs: options.tokenIdleMs }),
         ...(options.isKnownMachine === undefined ? {} : { isKnownMachine: options.isKnownMachine }),
         ...(options.isMachineOnline === undefined ? {} : { isMachineOnline: options.isMachineOnline }),
+        ...(options.machineName === undefined ? {} : { machineName: options.machineName }),
         ...(options.notify === undefined ? {} : { notify: options.notify }),
     })
     relay.setCatalog(catalog())
@@ -830,6 +831,26 @@ describe('a relay socket that only looks open', () => {
         expect(dsBox.closed).toBeNull()
     })
 
+    it('a text frame that is not JSON is dropped — not left to Bun to catch — the socket stays, it still counts as life, and the call on it goes on', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(() => h.relay.onMessage(asSocket(work), 'not json')).not.toThrow()
+        expect(() => h.relay.onMessage(asSocket(work), '')).not.toThrow()
+        // It was the runner saying something: life, as far as the hub's watch goes.
+        h.clock.now += 50_000
+        h.relay.onMessage(asSocket(work), 'garbage')
+        h.clock.now += 50_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // The call is the runner's to answer still.
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200 }))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect((await readAnswer(response.body!)).ended).toBe(true)
+        expect(rows(h).map((row) => [row.end, row.status])).toEqual([['ok', 200]])
+    })
+
     it('a ping the socket could not take is not held against it: the socket stays, the call on it goes on', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')
@@ -1175,6 +1196,25 @@ describe('what the hub says of the relay when nobody asks', () => {
         expect(notes).toHaveLength(1)
         expect(notes[0]).toMatch(/failed or were refused in the last 10 minutes/)
     }, 30_000)
+
+    it('a machine is named as the hub names it, with its id, in what is sent: nothing else of it', async () => {
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: () => true, machineName: (machineId) => (machineId === 'm-work' ? 'Work laptop' : null), notify: (message) => { notes.push(message) } })
+        const work = h.connect('m-work')
+        h.disconnect(work, 1006, '')
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/^machine Work laptop \(m-work\) has been online for 6 minutes without its relay socket connected/)
+        // A machine the hub has no name for is its id.
+        notes.length = 0
+        const dsBox = h.connect('m-ds')
+        h.disconnect(dsBox, 1006, '')
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/^machine m-ds has been online for 6 minutes without its relay socket connected/)
+    })
 
     it('a hub that was given no channel, or one that fails, goes on: the word is in the log either way', async () => {
         const lines: string[] = []

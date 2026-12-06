@@ -441,6 +441,25 @@ export class NotificationHub {
         }
     }
 
+    /**
+     * Says something of the hub itself through every channel that can; one that
+     * cannot is skipped, and one that fails is said on the console and is no
+     * one else's problem. What is said was already decided, and deduplicated,
+     * by whoever asks (the relay of calls between runners).
+     */
+    async sendHubAlert(message: string): Promise<void> {
+        for (const channel of this.channels) {
+            if (typeof channel.sendHubAlert !== 'function') {
+                continue
+            }
+            try {
+                await channel.sendHubAlert(message)
+            } catch (error) {
+                console.error('[NotificationHub] Failed to send hub alert:', error)
+            }
+        }
+    }
+
     private async notifyModelError(session: Session, notification: ModelErrorNotification): Promise<boolean> {
         const ctx: NotificationSendContext = { nativeGate: { sent: false } }
         let attempted = false

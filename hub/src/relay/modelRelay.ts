@@ -177,6 +177,8 @@ export interface ModelRelayDeps {
      * = off turns it off even then.
      */
     notify?: (message: string) => void | Promise<void>
+    /** How the hub names a machine, when it does: an alert says that name beside the id. */
+    machineName?: (machineId: string) => string | null
     /** How often the one line on the relay is put on the hub's console. */
     summaryEveryMs?: number
     /** Where the hub keeps the hashes of session tokens and its record of calls: the hub's data directory. Nothing is kept on disk without it. */
@@ -224,6 +226,7 @@ export class ModelRelayService {
     private readonly tokenFile: string | undefined
     private readonly known: ((machineId: string) => boolean) | undefined
     private machineOnline: ((machineId: string) => boolean) | undefined
+    private machineNameOf: ((machineId: string) => string | null) | undefined
     private readonly now: () => number
     private readonly maxCallMs: number
     private readonly tokenIdleMs: number
@@ -233,6 +236,7 @@ export class ModelRelayService {
     constructor(private readonly deps: ModelRelayDeps = {}) {
         this.known = deps.isKnownMachine
         this.machineOnline = deps.isMachineOnline
+        this.machineNameOf = deps.machineName
         this.now = deps.now ?? Date.now
         this.maxCallMs = deps.maxCallMs ?? MODEL_RELAY_MAX_CALL_MS
         this.tokenIdleMs = deps.tokenIdleMs ?? MODEL_RELAY_TOKEN_IDLE_MS
@@ -298,7 +302,8 @@ export class ModelRelayService {
             const minutes = Math.round((now - since) / 60_000)
             // A machine that is simply offline is not news; one that is online and cannot relay is.
             if (!this.machineOnline?.(machineId)) continue
-            this.say(`relay-down:${machineId}`, `machine ${machineId} has been online for ${minutes} minutes without its relay socket connected: calls to the gateways it holds a key for are refused`)
+            const name = this.machineNameOf?.(machineId)
+            this.say(`relay-down:${machineId}`, `machine ${name && name !== machineId ? `${name} (${machineId})` : machineId} has been online for ${minutes} minutes without its relay socket connected: calls to the gateways it holds a key for are refused`)
         }
     }
 
@@ -329,6 +334,11 @@ export class ModelRelayService {
     /** See `ModelRelayDeps.isMachineOnline`; the web server gives the relay the engine's answer once there is an engine. */
     setMachineOnlineLookup(lookup: ((machineId: string) => boolean) | undefined): void {
         this.machineOnline = lookup
+    }
+
+    /** See `ModelRelayDeps.machineName`. */
+    setMachineNameLookup(lookup: ((machineId: string) => string | null) | undefined): void {
+        this.machineNameOf = lookup
     }
 
     stopTimers(): void {
@@ -514,7 +524,14 @@ export class ModelRelayService {
     onMessage(ws: RelaySocket, message: string | ArrayBuffer | Uint8Array): void {
         ws.data.heardFrom = this.now()
         if (typeof message === 'string') {
-            const frame = JSON.parse(message) as { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
+            // A frame that is not JSON is the runner's doing, not Bun's to catch: dropped, said, and the socket stays.
+            let frame: { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
+            try {
+                frame = JSON.parse(message)
+            } catch {
+                this.log(`dropped a text frame from machine ${ws.data.machineId} that is not JSON (${message.length} characters)`)
+                return
+            }
             const stream = frame.id === undefined ? undefined : this.streams.get(frame.id)
             if (!stream || stream.ws !== ws || stream.done) return
             if (frame.t === 'head') {

@@ -341,14 +341,19 @@ export class ModelCatalogService {
         void this.load().then((catalog) => relay.setCatalog(catalog)).catch(() => undefined)
     }
 
-    /** The hub's record of the calls that went through its entry. */
+    /** The hub's record of the calls that went through its entry — and, with it, what the entry only counted (refused for want of a token, rate-limited), which is no machine's. */
     async calls(machineId?: string): Promise<ModelCallAuditResponse> {
         const relay = this.deps.relay
         if (!relay) return { retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [] }
         const catalog = await this.load()
         // A machine the catalog knows but the hub does not list any more is still one to show calls of.
         const known = relay.recentCalls(200, machineId && !catalog?.machines[machineId] ? undefined : machineId)
-        return { retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: machineId ? known.filter((row) => row.caller === machineId || row.provider === machineId) : known }
+        return {
+            retainedDays: MODEL_RELAY_AUDIT_DAYS,
+            calls: machineId ? known.filter((row) => row.caller === machineId || row.provider === machineId) : known,
+            ...(relay.refusedWithoutToken ? { refusedWithoutToken: relay.refusedWithoutToken() } : {}),
+            ...(relay.rateLimited ? { rateLimited: relay.rateLimited() } : {}),
+        }
     }
 
     // -----------------------------------------------------------------------
