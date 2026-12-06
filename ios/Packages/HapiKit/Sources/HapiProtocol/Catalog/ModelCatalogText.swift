@@ -18,6 +18,9 @@ public enum ModelCatalogText {
     /// `machine-old-runner`: a machine holding the key is connected, but its
     /// hapi is of a build that cannot make the call.
     public static let machineOldRunner = "That machine's hapi needs an update"
+    /// The create form's mark on a selected model the catalog no longer
+    /// offers (web `newSession.claudeModel.notListed`).
+    public static let noLongerListed = "no longer listed"
 
     /// The words for a catalog row's `unavailableReason` code. A code this
     /// build does not know falls back to the plain "cannot use it".

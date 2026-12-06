@@ -51,6 +51,15 @@ enum AgentModelsState: Equatable {
     case failed(String)
 }
 
+/// The machine's Claude models (`GET /api/machines/:id/claude-models`). A
+/// failed fetch is not shown: the built-in presets stand in.
+enum ClaudeModelsState: Equatable {
+    case idle
+    case loading
+    case loaded(ClaudeModelsResponse)
+    case failed
+}
+
 /// What the discovered-model picker fetches: per machine, plus the target
 /// directory for directory-scoped flavors (`AgentModelCatalog.Scope`).
 struct AgentModelsRequest: Hashable {
@@ -134,10 +143,12 @@ struct NewSessionPrefsStore {
 /// Web reference: `web/src/components/NewSession/index.tsx`.
 ///
 /// Option matrix (web create form):
-/// - model pickers: claude (static presets), codex (machine catalog; hidden
-///   when the runner lacks the RPC) and the `AgentModelCatalog` flavors —
-///   agy/cursor/dsh/pi per machine, copilot/grok/kimi/opencode once the
-///   directory exists. Cursor is a flat list of ACP ids (no variant drill-down).
+/// - model pickers: claude (the machine's catalog once the hub's model
+///   catalog answered, else the built-in presets), codex (machine catalog;
+///   hidden when the runner lacks the RPC) and the `AgentModelCatalog`
+///   flavors — agy/cursor/dsh/pi per machine, copilot/grok/kimi/opencode once
+///   the directory exists. Cursor is a flat list of ACP ids (no variant
+///   drill-down).
 /// - effort: claude static levels, grok per-model efforts, pi thinking
 ///   levels; reasoning effort: codex catalog, opencode variants.
 /// - `startingMode` stays unset → the runner spawns `'remote'` (pty deferred).
@@ -169,6 +180,7 @@ final class NewSessionModel {
     var suggestions: [String] { directoryInput.suggestions }
     private(set) var codexModels: CodexModelsState = .hidden
     private(set) var agentModels: AgentModelsState = .hidden
+    private(set) var claudeModels: ClaudeModelsState = .idle
     /// OpenCode variants keyed `provider/model`; nil until loaded.
     private(set) var opencodeVariants: [String: [String]]?
     private(set) var agentAvailability: AgentAvailabilityState = .loading
@@ -190,6 +202,8 @@ final class NewSessionModel {
     @ObservationIgnored private var availabilityTask: Task<Void, Never>?
     @ObservationIgnored private var defaultDirectoryTask: Task<Void, Never>?
     @ObservationIgnored private var codexFetchedForMachine: String?
+    @ObservationIgnored private var claudeTask: Task<Void, Never>?
+    @ObservationIgnored private var claudeFetchedForMachine: String?
     @ObservationIgnored private var agentModelsTask: Task<Void, Never>?
     @ObservationIgnored private var agentModelsFetched: AgentModelsRequest??
     @ObservationIgnored private var agentModelsCache: [AgentModelsRequest: CachedAgentModels] = [:]
@@ -236,6 +250,7 @@ final class NewSessionModel {
         reconcileMachineSelection()
         refreshAgentAvailability()
         refreshCodexModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         refreshAgentModelsIfNeeded()
         scheduleDirectoryWork()
 
@@ -259,8 +274,10 @@ final class NewSessionModel {
             directoryBrowser.close()
             availabilityTask?.cancel()
             codexTask?.cancel()
+            claudeTask?.cancel()
             availabilityFetchedForMachine = nil
             codexFetchedForMachine = nil
+            claudeFetchedForMachine = nil
         } else {
             if directoryBrowser.isPresented,
                directoryBrowser.roots != selectedMachine.map(RemoteDirectoryPath.browseRoots) {
@@ -270,6 +287,7 @@ final class NewSessionModel {
             refreshCodexModelsIfNeeded()
         }
         refreshAgentModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         scheduleDirectoryWork()
     }
 
@@ -359,7 +377,7 @@ final class NewSessionModel {
     var modelOptions: [NewSessionOption]? {
         switch (form.agent, codexModels) {
         case (.claude, _):
-            return NewSessionCatalogs.claudeModels
+            return claudeModelOptions
         case (.codex, .loaded(let models)):
             return [NewSessionOption(value: "auto", label: "Default")]
                 + models.map { NewSessionOption(value: $0.id, label: $0.displayName) }
@@ -383,8 +401,31 @@ final class NewSessionModel {
         }
     }
 
+    /// Claude rows (web `getClaudeLaunchModelOptions`): the machine's
+    /// catalog once the hub's model catalog answered — grouped by gateway,
+    /// unreachable rows disabled — otherwise the built-in presets. Either
+    /// way a selected model the rows do not have stays, marked, so the
+    /// picker never goes blank while the catalog loads or after a failed
+    /// fetch.
+    private var claudeModelOptions: [NewSessionOption] {
+        let response: ClaudeModelsResponse
+        if case .loaded(let loaded) = claudeModels {
+            response = loaded
+        } else {
+            response = ClaudeModelsResponse(success: true)
+        }
+        return ClaudeModelCatalog.newSessionOptions(
+            response: response,
+            selectedModel: form.model,
+            // The suffix is baked into the row's label, so it is localized here.
+            notListedSuffix: LocalizedNoticeMapper.map(ModelCatalogText.noLongerListed)
+        )
+    }
+
     var modelsLoading: Bool {
-        (form.agent == .codex && codexModels == .loading) || agentModels == .loading
+        (form.agent == .claude && claudeModels == .loading)
+            || (form.agent == .codex && codexModels == .loading)
+            || agentModels == .loading
     }
 
     var modelsError: String? {
@@ -612,6 +653,7 @@ final class NewSessionModel {
         form.copilotAgentMode = .interactive
         persistDraft()
         refreshCodexModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         refreshAgentModelsIfNeeded()
     }
 
@@ -809,6 +851,7 @@ final class NewSessionModel {
         }
         refreshAgentAvailability(force: true)
         refreshCodexModelsIfNeeded()
+        refreshClaudeModelsIfNeeded()
         refreshAgentModelsIfNeeded()
         scheduleDirectoryWork()
     }
@@ -951,6 +994,47 @@ final class NewSessionModel {
                 self.form = self.reconcileCodexSelections(self.form)
                 self.persistDraft()
             }
+        }
+    }
+
+    /// Fetches the machine's Claude models once per machine (web
+    /// `useClaudeModels`). A failed fetch is not shown as an error: the
+    /// built-in presets stand in.
+    private func refreshClaudeModelsIfNeeded() {
+        guard form.agent == .claude else {
+            claudeTask?.cancel()
+            claudeFetchedForMachine = nil
+            claudeModels = .idle
+            return
+        }
+        guard let machineId = selectedMachine?.id else {
+            claudeModels = .idle
+            return
+        }
+        if claudeFetchedForMachine == machineId, claudeModels != .idle {
+            return
+        }
+        claudeFetchedForMachine = machineId
+        claudeTask?.cancel()
+        claudeModels = .loading
+        claudeTask = Task { [weak self] in
+            guard let self else { return }
+            let state: ClaudeModelsState
+            do {
+                let response = try await self.session.api.machineClaudeModels(machineId: machineId)
+                state = response.success ? .loaded(response) : .failed
+            } catch is CancellationError {
+                return
+            } catch {
+                state = .failed
+            }
+            guard !Task.isCancelled,
+                  self.form.machineId == machineId,
+                  self.form.agent == .claude
+            else {
+                return
+            }
+            self.claudeModels = state
         }
     }
 

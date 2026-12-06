@@ -1588,6 +1588,80 @@ struct ChatInteractorTests {
         #expect(harness.store.detail(for: chatSessionID)?.model == "newapi:deepseek-v3.2")
     }
 
+    // MARK: Claude catalog
+
+    @Test func claudeReadsTheMachineCatalogAndSwitchesWithTheRowValue() async throws {
+        var detail = chatDetail(flavor: "claude", model: "b-first")
+        detail.metadata?.machineId = "mach-1"
+        detail.metadata?.modelSourceId = "src_bbbbbbbb"
+        let harness = try await ChatInteractionHarness(detail: detail)
+        await harness.performer.serve(
+            "GET", "/api/machines/mach-1/claude-models",
+            json: #"{"success":true,"catalogRevision":3,"availableModels":[{"value":"default","displayName":"a-small"},{"value":"src_aaaaaaaa:a-big","displayName":"A Big","sourceId":"src_aaaaaaaa","sourceName":"Gateway A","available":true},{"value":"src_bbbbbbbb:b-first","displayName":"B First","sourceId":"src_bbbbbbbb","sourceName":"Gateway B","available":true}]}"#
+        )
+
+        harness.interactor.loadModelOptions()
+
+        // The machine's catalog (there is no session route), fetched once;
+        // the menu shows its rows and stands on the session's model.
+        #expect(await eventually {
+            guard case .loaded(let response) = harness.interactor.claudeModels else { return false }
+            return response.catalogRevision == 3 && response.availableModels?.count == 3
+        })
+        #expect(harness.interactor.config.model == "src_bbbbbbbb:b-first")
+        #expect(harness.interactor.config.modelOptions?.map(\.label) == ["a-small", "A Big", "B First"])
+        #expect(harness.interactor.config.modelOptions?.map(\.group) == [nil, "Gateway A", "Gateway B"])
+        harness.interactor.loadModelOptions()
+        #expect(await harness.performer.count("GET", pathSuffix: "/claude-models") == 1)
+        #expect(await harness.performer.paths("GET", pathSuffix: "/claude-models") == ["/api/machines/mach-1/claude-models"])
+
+        // Picking a row sends the row's catalog value.
+        harness.interactor.setModel("src_aaaaaaaa:a-big")
+        #expect(await eventually {
+            await harness.performer.bodies("POST", pathSuffix: "/api/sessions/sess-1/model")
+                == [#"{"model":"src_aaaaaaaa:a-big"}"#]
+        })
+    }
+
+    @Test func claudeFallsBackToThePresetsWhenTheCatalogCannotBeRead() async throws {
+        var detail = chatDetail(flavor: "claude", model: "sonnet")
+        detail.metadata?.machineId = "mach-1"
+        let harness = try await ChatInteractionHarness(detail: detail)
+        await harness.performer.serve("GET", "/api/machines/mach-1/claude-models", status: 500, json: #"{"error":"boom"}"#)
+
+        harness.interactor.loadModelOptions()
+
+        // Not an error to the user: the built-in rows stay, usable, and no
+        // notice is raised.
+        #expect(await eventually { harness.interactor.claudeModels == .failed })
+        #expect(harness.interactor.config.model == "sonnet")
+        #expect(harness.interactor.config.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(!harness.interactor.config.modelLoadFailed)
+        #expect(!harness.interactor.config.modelOptionsLoading)
+        #expect(!harness.events.contains { if case .notice = $0 { return true }; return false })
+
+        // A probe that answers `success: false` reads the same.
+        var probe = chatDetail(flavor: "claude")
+        probe.metadata?.machineId = "mach-1"
+        let refused = try await ChatInteractionHarness(detail: probe)
+        await refused.performer.serve(
+            "GET", "/api/machines/mach-1/claude-models", status: 200,
+            json: #"{"success":false,"error":"probe failed"}"#
+        )
+        refused.interactor.loadModelOptions()
+        #expect(await eventually { refused.interactor.claudeModels == .failed })
+        #expect(refused.interactor.config.modelOptions == ModelCatalog.claudeModelOptions(currentModel: nil))
+
+        // An inactive session has no catalog to read.
+        var offline = chatDetail(flavor: "claude", active: false)
+        offline.metadata?.machineId = "mach-1"
+        let inactive = try await ChatInteractionHarness(detail: offline)
+        inactive.interactor.loadModelOptions()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(await inactive.performer.count("GET", pathSuffix: "/claude-models") == 0)
+        #expect(inactive.interactor.claudeModels == .idle)
+    }
+
     // MARK: Session lifecycle
 
     @Test func renameTrimsAndPatchesTheNameAndAFailureEmitsANotice() async throws {

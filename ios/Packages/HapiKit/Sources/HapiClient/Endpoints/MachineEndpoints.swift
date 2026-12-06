@@ -81,4 +81,14 @@ extension APIClient {
     public func machineCodexModels(machineId: String) async throws -> CodexModelsResponse {
         try await request(.get, "/api/machines/\(encodePathComponent(machineId))/codex-models")
     }
+
+    /// `GET /api/machines/:id/claude-models` — the machine's Claude models.
+    /// With the hub's model catalog active the rows are catalog rows under a
+    /// `catalogRevision` (each with its gateway and reachability); without
+    /// it the CLI's own list, and the pickers keep their built-in presets.
+    /// Both the session sheet and the create form read this route (the web
+    /// does the same; there is no session-scoped one).
+    public func machineClaudeModels(machineId: String) async throws -> ClaudeModelsResponse {
+        try await request(.get, "/api/machines/\(encodePathComponent(machineId))/claude-models")
+    }
 }

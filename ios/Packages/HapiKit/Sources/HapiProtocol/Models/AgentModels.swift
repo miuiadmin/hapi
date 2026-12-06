@@ -119,6 +119,74 @@ public struct OpencodeModelVariantsResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// One row of `GET /api/machines/:id/claude-models` (`ClaudeModelSummary`):
+/// a row of the `claude` CLI's own model picker.
+public struct ClaudeModelSummary: Codable, Equatable, Sendable {
+    /// What `claude --model` accepts: an alias that follows the family
+    /// (`opus`) or a model id. From the hub's model catalog:
+    /// `src_xxxxxxxx:` followed by the model string
+    /// (``ClaudeModelCatalog/parseCatalogValue(_:)``). The row `default` is
+    /// the model the machine's own gateway starts on.
+    public var value: String
+    public var displayName: String?
+    /// Set when the hub's model catalog answered (`catalogRevision`): the
+    /// gateway the model lives on, and whether this machine can use it —
+    /// `false` = shown but greyed out, `unavailableReason` (a code, see
+    /// ``ModelCatalogText/unavailableReason(_:)``) saying why.
+    public var sourceId: String?
+    public var sourceName: String?
+    public var available: Bool?
+    public var unavailableReason: String?
+    /// The model the session is on right now (session-scoped answers).
+    public var isCurrent: Bool?
+    /// Effort levels the model accepts: `[]` = no effort control, nil = unknown.
+    public var effortLevels: [String]?
+
+    public init(
+        value: String,
+        displayName: String? = nil,
+        sourceId: String? = nil,
+        sourceName: String? = nil,
+        available: Bool? = nil,
+        unavailableReason: String? = nil,
+        isCurrent: Bool? = nil,
+        effortLevels: [String]? = nil
+    ) {
+        self.value = value
+        self.displayName = displayName
+        self.sourceId = sourceId
+        self.sourceName = sourceName
+        self.available = available
+        self.unavailableReason = unavailableReason
+        self.isCurrent = isCurrent
+        self.effortLevels = effortLevels
+    }
+}
+
+/// `GET /api/machines/:id/claude-models` (`ClaudeModelsResponse`).
+public struct ClaudeModelsResponse: Codable, Equatable, Sendable {
+    public var success: Bool
+    /// Present when the list came from the hub's model catalog; then the
+    /// rows are catalog rows (`src_xxxxxxxx:<model>`, with their gateway
+    /// and reachability) and replace the built-in presets. Absent for an
+    /// older hub: the CLI's own list, and the pickers keep the presets.
+    public var catalogRevision: Int?
+    public var availableModels: [ClaudeModelSummary]?
+    public var error: String?
+
+    public init(
+        success: Bool,
+        catalogRevision: Int? = nil,
+        availableModels: [ClaudeModelSummary]? = nil,
+        error: String? = nil
+    ) {
+        self.success = success
+        self.catalogRevision = catalogRevision
+        self.availableModels = availableModels
+        self.error = error
+    }
+}
+
 /// `GET /api/sessions/:id/grok-reasoning-effort-options` and
 /// `GET /api/sessions/:id/opencode-reasoning-effort-options`.
 public struct ReasoningEffortOptionsResponse: Codable, Equatable, Sendable {

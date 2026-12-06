@@ -75,5 +75,6 @@ enum LocalizedNoticeMapper {
         "This machine can't use it",
         "That machine is offline",
         "That machine's hapi needs an update",
+        "no longer listed",
     ]
 }

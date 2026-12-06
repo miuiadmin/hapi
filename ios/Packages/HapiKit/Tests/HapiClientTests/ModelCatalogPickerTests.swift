@@ -218,3 +218,284 @@ struct ModelCatalogPickerTests {
         #expect(ModelCatalogText.unavailableReason(nil) == "This machine can't use it")
     }
 }
+
+/// Claude's model rows when the hub's model catalog answers (web
+/// `buildClaudeCatalogPickerOptions`, `getClaudeLaunchModelOptions`).
+@Suite("Claude catalog rows on pickers")
+struct ClaudeCatalogPickerTests {
+    private static let aBig = "src_aaaaaaaa:a-big"
+    private static let aShared = "src_aaaaaaaa:shared"
+    private static let bFirst = "src_bbbbbbbb:b-first"
+    private static let bShared = "src_bbbbbbbb:shared"
+    private static let bSecond1m = "src_bbbbbbbb:b-second[1m]"
+    private static let notListed = "no longer listed"
+
+    /// What `GET /api/machines/:id/claude-models` answers with the hub's
+    /// model catalog active: the machine's default first, then its own
+    /// gateway's models, then a gateway whose key is on another machine
+    /// that is away.
+    private func catalog(revision: Int? = 3) -> ClaudeModelsResponse {
+        ClaudeModelsResponse(
+            success: true,
+            catalogRevision: revision,
+            availableModels: [
+                ClaudeModelSummary(value: "default", displayName: "a-small"),
+                ClaudeModelSummary(value: Self.aBig, displayName: "A Big", sourceId: "src_aaaaaaaa",
+                                  sourceName: "Gateway A", available: true, effortLevels: ["low", "high"]),
+                ClaudeModelSummary(value: Self.aShared, displayName: "Shared", sourceId: "src_aaaaaaaa",
+                                  sourceName: "Gateway A", available: true),
+                ClaudeModelSummary(value: Self.bFirst, displayName: "B First", sourceId: "src_bbbbbbbb",
+                                  sourceName: "Gateway B", available: false, unavailableReason: "machine-offline"),
+                ClaudeModelSummary(value: Self.bShared, displayName: "Shared", sourceId: "src_bbbbbbbb",
+                                  sourceName: "Gateway B", available: false, unavailableReason: "machine-offline"),
+                ClaudeModelSummary(value: Self.bSecond1m, displayName: "B Second 1M", sourceId: "src_bbbbbbbb",
+                                  sourceName: "Gateway B", available: false, unavailableReason: "machine-offline"),
+            ]
+        )
+    }
+
+    @Test func claudeRowsDecodeTheWireShapeAndStayDecodableWithoutIt() throws {
+        let response = try HapiJSON.decoder.decode(
+            ClaudeModelsResponse.self,
+            from: Data(#"""
+            {"success":true,"catalogRevision":3,"availableModels":[
+             {"value":"default","displayName":"a-small","isCurrent":true},
+             {"value":"src_aaaaaaaa:a-big","displayName":"A Big","sourceId":"src_aaaaaaaa","sourceName":"Gateway A",
+              "available":true,"isCurrent":false,"effortLevels":["low","high"]}
+            ]}
+            """#.utf8)
+        )
+        #expect(response.catalogRevision == 3)
+        #expect(response.availableModels?.first?.isCurrent == true)
+        let row = try #require(response.availableModels?.last)
+        #expect(row.value == "src_aaaaaaaa:a-big")
+        #expect(row.displayName == "A Big")
+        #expect(row.sourceId == "src_aaaaaaaa")
+        #expect(row.sourceName == "Gateway A")
+        #expect(row.available == true)
+        #expect(row.unavailableReason == nil)
+        #expect(row.isCurrent == false)
+        #expect(row.effortLevels == ["low", "high"])
+
+        // An older hub answers with the CLI's own list and none of it.
+        let plain = try HapiJSON.decoder.decode(
+            ClaudeModelsResponse.self,
+            from: Data(#"{"success":true,"availableModels":[{"value":"opus","displayName":"Opus"},{"value":"sonnet"}]}"#.utf8)
+        )
+        #expect(plain.catalogRevision == nil)
+        #expect(plain.availableModels == [
+            ClaudeModelSummary(value: "opus", displayName: "Opus"),
+            ClaudeModelSummary(value: "sonnet"),
+        ])
+    }
+
+    @Test func aCatalogValueNamesItsGatewayAndItsModel() {
+        let parsed = ClaudeModelCatalog.parseCatalogValue("src_aaaaaaaa:a-big[1m]")
+        #expect(parsed?.sourceId == "src_aaaaaaaa")
+        #expect(parsed?.model == "a-big[1m]")
+        // What `claude` lists itself goes to the machine as it is.
+        #expect(ClaudeModelCatalog.parseCatalogValue("opus") == nil)
+        #expect(ClaudeModelCatalog.parseCatalogValue("a-big") == nil)
+        #expect(ClaudeModelCatalog.parseCatalogValue("src_AAAAAAAA:a-big") == nil)
+        #expect(ClaudeModelCatalog.parseCatalogValue("src_aaaaaaaa:") == nil)
+        #expect(ClaudeModelCatalog.parseCatalogValue("src_aaaaaaaa") == nil)
+        #expect(ClaudeModelCatalog.stripping1mSuffix("a-big[1M]") == "a-big")
+        #expect(ClaudeModelCatalog.stripping1mSuffix("a-big") == "a-big")
+    }
+
+    @Test func sessionRowsComeFromTheCatalogGroupedAndGreyed() {
+        let rows = ClaudeModelCatalog.sessionOptions(response: catalog(), currentModel: nil, currentSourceId: nil)
+        // "Default" takes the hub's default model name; the rows keep the
+        // hub's order under their gateway; the unreachable gateway's rows
+        // are listed but disabled; the built-in aliases are gone (every
+        // alias would land on one model anyway).
+        #expect(rows.options == [
+            CatalogOption(value: nil, label: "a-small"),
+            CatalogOption(value: Self.aBig, label: "A Big", group: "Gateway A"),
+            CatalogOption(value: Self.aShared, label: "Shared", group: "Gateway A"),
+            CatalogOption(value: Self.bFirst, label: "B First", group: "Gateway B",
+                          disabled: true, disabledReason: "That machine is offline"),
+            CatalogOption(value: Self.bShared, label: "Shared", group: "Gateway B",
+                          disabled: true, disabledReason: "That machine is offline"),
+            CatalogOption(value: Self.bSecond1m, label: "B Second 1M", group: "Gateway B",
+                          disabled: true, disabledReason: "That machine is offline"),
+        ])
+        #expect(rows.currentValue == nil)
+        #expect(!rows.options.contains { ["Opus", "Sonnet", "Haiku", "Fable"].contains($0.label) })
+    }
+
+    @Test func sessionRowsFindTheCurrentModelByGatewayAndModel() {
+        // The session stores the agent's own model string and the gateway
+        // it was picked from; the row is `gateway:model`
+        // (web `findMatchingClaudeCatalogIndex`).
+        func current(_ model: String?, _ sourceId: String?) -> String? {
+            ClaudeModelCatalog.sessionOptions(
+                response: catalog(), currentModel: model, currentSourceId: sourceId
+            ).currentValue
+        }
+        #expect(current(Self.bFirst, nil) == Self.bFirst)              // the row's own value
+        #expect(current("b-first", "src_bbbbbbbb") == Self.bFirst)     // gateway + model
+        #expect(current("a-big", nil) == Self.aBig)                    // the model alone
+        #expect(current(" a-big ", nil) == Self.aBig)
+        #expect(current("a-big[1m]", "src_aaaaaaaa") == Self.aBig)     // the [1m] aside
+        #expect(current("b-second", "src_bbbbbbbb") == Self.bSecond1m) // the [1m] aside, on its gateway
+        // A model two gateways share is the session's gateway's.
+        #expect(current("shared", "src_bbbbbbbb") == Self.bShared)
+        #expect(current("shared", "src_aaaaaaaa") == Self.aShared)
+        #expect(current("shared", nil) == Self.aShared)                // the machine's own first
+        #expect(current(nil, "src_bbbbbbbb") == nil)                   // on the default
+        #expect(current("default", nil) == nil)
+        #expect(current("auto", nil) == nil)
+    }
+
+    @Test func sessionRowsKeepAModelTheCatalogDoesNotList() {
+        // A session from before the catalog (an alias) keeps its row, right
+        // after Default — the menu never blanks the current model.
+        let alias = ClaudeModelCatalog.sessionOptions(
+            response: catalog(), currentModel: "opus", currentSourceId: nil
+        )
+        #expect(alias.currentValue == "opus")
+        #expect(alias.options.prefix(2) == [
+            CatalogOption(value: nil, label: "a-small"),
+            CatalogOption(value: "opus", label: "Opus"),
+        ])
+        #expect(alias.options.count == 7)
+
+        // A bare model name on a known gateway goes back with the gateway's
+        // prefix, the form the hub expects.
+        let gone = ClaudeModelCatalog.sessionOptions(
+            response: catalog(), currentModel: "made-up-model", currentSourceId: "src_cccccccc"
+        )
+        #expect(gone.currentValue == "src_cccccccc:made-up-model")
+        #expect(gone.options[1] == CatalogOption(value: "src_cccccccc:made-up-model", label: "made-up-model"))
+    }
+
+    @Test func sessionRowsAreTheBuiltInPresetsWhileTheCatalogIsNotAnswering() {
+        let rows = ClaudeModelCatalog.sessionOptions(
+            response: catalog(revision: nil), currentModel: "sonnet", currentSourceId: "src_aaaaaaaa"
+        )
+        #expect(rows.options == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(rows.currentValue == "sonnet")
+        let unlisted = ClaudeModelCatalog.sessionOptions(
+            response: catalog(revision: nil), currentModel: "made-up-model", currentSourceId: nil
+        )
+        #expect(unlisted.options == ModelCatalog.claudeModelOptions(currentModel: "made-up-model"))
+        #expect(unlisted.currentValue == "made-up-model")
+    }
+
+    @Test func createFormRowsComeFromTheCatalog() {
+        let options = ClaudeModelCatalog.newSessionOptions(
+            response: catalog(), selectedModel: "auto", notListedSuffix: Self.notListed
+        )
+        // The catalog's own "default" row is the form's Default; no aliases.
+        #expect(options == [
+            NewSessionOption(value: "auto", label: "Default"),
+            NewSessionOption(value: Self.aBig, label: "A Big", group: "Gateway A"),
+            NewSessionOption(value: Self.aShared, label: "Shared", group: "Gateway A"),
+            NewSessionOption(value: Self.bFirst, label: "B First", group: "Gateway B",
+                             disabled: true, disabledReason: "That machine is offline"),
+            NewSessionOption(value: Self.bShared, label: "Shared", group: "Gateway B",
+                             disabled: true, disabledReason: "That machine is offline"),
+            NewSessionOption(value: Self.bSecond1m, label: "B Second 1M", group: "Gateway B",
+                             disabled: true, disabledReason: "That machine is offline"),
+        ])
+        // A selected catalog row is just a row: no suffix.
+        let selected = ClaudeModelCatalog.newSessionOptions(
+            response: catalog(), selectedModel: Self.aBig, notListedSuffix: Self.notListed
+        )
+        #expect(selected == options)
+    }
+
+    @Test func createFormKeepsASelectionTheCatalogNoLongerLists() {
+        // Restored from a draft, or ticked off elsewhere since: the pick
+        // stays (the form never switches it on its own), marked as gone.
+        let options = ClaudeModelCatalog.newSessionOptions(
+            response: catalog(), selectedModel: "src_dddddddd:made-up-model", notListedSuffix: Self.notListed
+        )
+        #expect(options.prefix(2) == [
+            NewSessionOption(value: "auto", label: "Default"),
+            NewSessionOption(value: "src_dddddddd:made-up-model", label: "made-up-model (\(Self.notListed))"),
+        ])
+        #expect(options.count == 7)
+        // An alias picked before the catalog answered is kept too.
+        let alias = ClaudeModelCatalog.newSessionOptions(
+            response: catalog(), selectedModel: "opus", notListedSuffix: Self.notListed
+        )
+        #expect(alias[1] == NewSessionOption(value: "opus", label: "Opus (\(Self.notListed))"))
+    }
+
+    @Test func createFormRowsAreTheBuiltInPresetsWhileTheCatalogIsNotAnswering() {
+        let presets = ClaudeModelCatalog.newSessionOptions(
+            response: catalog(revision: nil), selectedModel: "haiku", notListedSuffix: Self.notListed
+        )
+        #expect(presets == NewSessionCatalogs.claudeModels)
+        // A selection the presets do not have stays visible, as before.
+        let unlisted = ClaudeModelCatalog.newSessionOptions(
+            response: catalog(revision: nil), selectedModel: "made-up-model", notListedSuffix: Self.notListed
+        )
+        #expect(unlisted.prefix(2) == [
+            NewSessionOption(value: "auto", label: "Default"),
+            NewSessionOption(value: "made-up-model", label: "made-up-model (\(Self.notListed))"),
+        ])
+        #expect(unlisted.dropFirst(2).map(\.value) == ["opus", "fable", "sonnet", "haiku"])
+    }
+
+    @Test func configSheetUsesTheClaudeCatalogOnceLoaded() {
+        let sheet = buildSessionConfigState(
+            detail: claudeSession(model: "b-first", modelSourceId: "src_bbbbbbbb"), summary: nil,
+            codexModels: .idle, claudeModels: .loaded(catalog())
+        )
+        // The menu's selection is the row's catalog value.
+        #expect(sheet.model == Self.bFirst)
+        #expect(sheet.modelOptions?.first == CatalogOption(value: nil, label: "a-small"))
+        #expect(sheet.modelOptions?.filter(\.disabled).map(\.value) == [Self.bFirst, Self.bShared, Self.bSecond1m])
+        #expect(!sheet.modelOptionsLoading && !sheet.modelLoadFailed)
+    }
+
+    @Test func configSheetKeepsThePresetsUntilTheCatalogLandsAndAfterAFailure() {
+        // While the catalog loads the built-in rows stay, greyed, behind
+        // the sheet's spinner.
+        let loading = buildSessionConfigState(
+            detail: claudeSession(model: "sonnet"), summary: nil,
+            codexModels: .idle, claudeModels: .loading
+        )
+        #expect(loading.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(loading.model == "sonnet")
+        #expect(loading.modelOptionsLoading)
+        // A failed fetch is not an error: the built-in rows stay, usable.
+        let failed = buildSessionConfigState(
+            detail: claudeSession(model: "sonnet"), summary: nil,
+            codexModels: .idle, claudeModels: .failed
+        )
+        #expect(failed.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(!failed.modelOptionsLoading && !failed.modelLoadFailed)
+        // An older hub's answer (no `catalogRevision`) reads the same.
+        let plain = buildSessionConfigState(
+            detail: claudeSession(model: "sonnet"), summary: nil,
+            codexModels: .idle, claudeModels: .loaded(catalog(revision: nil))
+        )
+        #expect(plain.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(plain.model == "sonnet")
+    }
+
+    @Test func machineClaudeModelsHitsTheMachineRoute() async throws {
+        let performer = RecordingPerformer()
+        let api = try makeStoreAPIClient(performer: performer)
+        await performer.enqueue(json: #"{"success":true,"catalogRevision":1,"availableModels":[{"value":"default"},{"value":"src_aaaaaaaa:a-big","sourceName":"Gateway A"}]}"#)
+        let response = try await api.machineClaudeModels(machineId: "mach 1")
+        #expect(response.catalogRevision == 1)
+        #expect(response.availableModels?.last?.sourceName == "Gateway A")
+        let urls = await performer.requests.compactMap { $0.url }
+        #expect(urls.map(\.path) == ["/api/machines/mach 1/claude-models"])
+    }
+}
+
+private func claudeSession(model: String?, modelSourceId: String? = nil) -> Session {
+    Session(
+        id: "s1", namespace: "default", seq: 1, createdAt: 1, updatedAt: 1,
+        active: true, activeAt: 1,
+        metadata: SessionMetadata(path: "/repo", host: "box", flavor: "claude", modelSourceId: modelSourceId),
+        metadataVersion: 1, agentState: nil, agentStateVersion: 1, thinking: false, thinkingAt: 0,
+        model: model, modelReasoningEffort: nil, effort: nil
+    )
+}

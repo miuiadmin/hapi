@@ -300,6 +300,29 @@
         }
       }
     },
+    "no longer listed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一覧にありません"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "больше нет в списке"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已不在列表中"
+          }
+        }
+      }
+    },
     "No passkeys yet." : {
       "extractionState" : "manual",
       "localizations" : {
