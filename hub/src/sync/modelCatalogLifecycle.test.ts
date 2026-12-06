@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
 import {
+    MODEL_LAUNCH_LIMITS,
     ModelLaunchPlanSchema,
     claudeCatalogValue,
     type CollectModelSetupRequest,
@@ -324,16 +325,26 @@ describe('what the hub hands out', () => {
     }
 
     for (const count of [251, 300]) {
-        it(`does not hand out a plan the contract would refuse (${count * 2} models under the fixed route): the session starts as without the catalog, and no token is asked for`, async () => {
+        it(`keeps the plan within the contract when the fixed route has more models than it may carry (${count * 2}): the model the session starts on, then the ticked ones, then as many of the rest`, async () => {
             const h = await setupWith(count)
             const errors: string[] = []
             const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
             try {
                 const plan = await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 'sess-1', purpose: 'spawn' })
-                // As when the catalog does not answer for a machine: the session starts the way it did before the catalog.
-                expect(plan).toEqual({ sourceId: null, ownGateway: false })
-                expect(h.tokens).toEqual([])
-                expect(errors.join('\n')).toContain('launch plan')
+                // The plan itself keeps every list within `MODEL_LAUNCH_LIMITS` (the catalog holds more than any of
+                // them), so a catalog past a limit is no reason to start the session as without the catalog.
+                expect(plan?.launch).toBeDefined()
+                expect(ModelLaunchPlanSchema.safeParse(plan!.launch).success).toBe(true)
+                expect(errors).toEqual([])
+                const fixed = plan!.launch!.dsh!.fixed!.models
+                expect(fixed).toHaveLength(MODEL_LAUNCH_LIMITS.fixedModels)
+                // What the session starts on comes first: with no model chosen, the first ticked model of a gateway that can be used.
+                expect(fixed.slice(0, 3).map((entry) => entry.model.id)).toEqual(['a-0', 'a-1', 'a-2'])
+                // Then the rest in the gateways' order, as many as fit: every model of the first gateway, the first ones of the second.
+                expect(fixed.filter((entry) => entry.sourceId === 'src_aaaaaaab').map((entry) => entry.model.id)).toEqual(Array.from({ length: count }, (_unused, i) => `a-${i}`))
+                expect(fixed.filter((entry) => entry.sourceId === 'src_aaaaaaac').map((entry) => entry.model.id)).toEqual(Array.from({ length: MODEL_LAUNCH_LIMITS.fixedModels - count }, (_unused, i) => `b-${i}`))
+                // A plan that fits is handed out with its token: one for both gateways under the route.
+                expect(h.tokens.length).toBeGreaterThan(0)
             } finally {
                 spy.mockRestore()
             }

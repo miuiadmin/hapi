@@ -528,8 +528,10 @@ describe('model catalog service', () => {
         // Only the owner reading a machine from the page switches it back on.
         await restarted.collectMachine('m-home', { byOwner: true })
         // The other machine that is up is read again as well, so the list is whole at once; a runner that cannot be read is not asked.
+        // The other machine is asked, and its read lands in the catalog: the second is what the assertions below are about, so it is
+        // what is waited for. (A fixed wait after the ask raced the write of the settings file on a loaded machine.)
         await until(() => h.collectCalls.includes('m-work'), 'the other machine to be read again too')
-        await delay(20)
+        await until(async () => (await restarted.status()).catalog?.sources.some((source) => source.baseUrl === WORK) ?? false, 'the other machine\'s gateway to be in the catalog')
         const back = await restarted.status()
         expect(back.disabled).toBe(false)
         expect(back.catalog?.sources.map((source) => source.baseUrl).sort()).toEqual([HOME, WORK].sort())
