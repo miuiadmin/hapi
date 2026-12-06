@@ -517,6 +517,27 @@ describe('reduceChatBlocks', () => {
         })
     })
 
+    it('keeps one native DSH question with authoritative input across pagination and completion', () => {
+        const input = { hapiDshQuestionVersion: 1, questions: [{ id: 'color', question: 'Pick?', multiSelect: true }] }
+        const request = { tool: 'ask_user_question', toolCallId: 'call-dsh', arguments: input, createdAt: 100 }
+        const pending = { requests: { 'askuser-native-q': request }, completedRequests: {} } as unknown as AgentState
+        const tool: NormalizedMessage = {
+            id: 'agent-ask', localId: null, createdAt: 100, role: 'agent', isSidechain: false,
+            content: [{ type: 'tool-call', id: 'call-dsh', name: 'ask_user_question', input: { questions: [{ multi_select: true }] }, description: null, uuid: 'tool', parentUUID: null }]
+        }
+        const assertCard = (messages: NormalizedMessage[], state: AgentState, status: string) => {
+            const cards = reduceChatBlocks(messages, state).blocks.filter(block => block.kind === 'tool-call')
+            expect(cards).toHaveLength(1)
+            expect(cards[0]).toMatchObject({ id: 'call-dsh', tool: { input, permission: { id: 'askuser-native-q', status } } })
+        }
+        assertCard([userMessage('new', 'Newer context', 200)], pending, 'pending')
+        assertCard([tool], pending, 'pending')
+        const complete = { requests: {}, completedRequests: {
+            'askuser-native-q': { ...request, status: 'approved', completedAt: 300, answers: { 0: [] } }
+        } } as unknown as AgentState
+        assertCard([tool], complete, 'approved')
+    })
+
     it('synthesizes the selected live-only request even when it predates the window', () => {
         const messages = [userMessage('u1', 'hello', 1_700_000_000_000)]
         const agentState = {
