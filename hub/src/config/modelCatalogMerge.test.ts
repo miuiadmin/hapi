@@ -142,4 +142,37 @@ describe('a catalog stored by an earlier version, read now', () => {
         expect(canonicalGatewayId(plain, plain.sources[0]!.id)).toBe(plain.sources[0]!.id)
     })
 
+    it("keeps the owner's untick when two spellings are merged: the other spelling having the model in use does not tick it", () => {
+        const catalog: ModelCatalog = {
+            revision: 3, updatedAt: 1,
+            sources: [
+                { id: 'src_aaaaaaaa', name: 'Home GW', baseUrl: 'https://gw.example.com', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+                { id: 'src_bbbbbbbb', name: 'Work GW', baseUrl: 'https://GW.example.com/', claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, discoveredAt: null },
+            ],
+            models: [
+                // The owner unticked x on the first spelling.
+                { id: 'm_00000001', sourceId: 'src_aaaaaaaa', model: 'x', agents: ['claude'], shownInPicker: false, tickChosen: true, origin: 'machine' },
+                // Work runs on x, filed under the other spelling.
+                { id: 'm_00000002', sourceId: 'src_bbbbbbbb', model: 'x', agents: ['claude'], shownInPicker: true, origin: 'machine' },
+            ],
+            machines: {
+                'm-home': { name: 'Home', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'x' }, ownSourceId: 'src_aaaaaaaa' } },
+                'm-work': { name: 'Work', collectedAt: 1, readWith: 3, claude: { status: 'managed', seats: { ANTHROPIC_MODEL: 'x' }, ownSourceId: 'src_bbbbbbbb' } },
+            },
+        }
+        const merged = read({ modelCatalog: catalog })!
+        const row = merged.models.find((model) => model.model === 'x')!
+        expect(merged.models.filter((model) => model.model === 'x')).toHaveLength(1)
+        expect(row).toMatchObject({ shownInPicker: false, tickChosen: true })
+        // And a later read of a machine that runs on it does not tick it either: the tick is the owner's.
+        const again = mergeCollectedSetup(merged, 'm-work', 'Work', claudeOn('https://gw.example.com', 'x'), 2, { readWith: 3 })
+        expect(again.models.find((model) => model.model === 'x')).toMatchObject({ shownInPicker: false, tickChosen: true })
+        // The other way round: ticked by the owner on one side, in use on the other: shown, as the owner decided.
+        const ticked: ModelCatalog = { ...catalog, models: [{ ...catalog.models[0]!, shownInPicker: true }, { ...catalog.models[1]!, shownInPicker: false }] }
+        expect(read({ modelCatalog: ticked })!.models.find((model) => model.model === 'x')).toMatchObject({ shownInPicker: true, tickChosen: true })
+        // Neither side decided: in use on either is enough, as before.
+        const undecided: ModelCatalog = { ...catalog, models: [{ ...catalog.models[0]!, tickChosen: undefined }, { ...catalog.models[1]!, shownInPicker: false }] }
+        expect(read({ modelCatalog: undecided })!.models.find((model) => model.model === 'x')?.shownInPicker).toBe(false)
+    })
+
 })

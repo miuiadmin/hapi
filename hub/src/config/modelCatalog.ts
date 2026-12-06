@@ -1095,7 +1095,8 @@ function splitLoopback(catalog: ModelCatalog): void {
             }
             catalog.sources.push(split)
             for (const row of rows) {
-                const copy: ModelCatalogModel = { ...structuredClone(row), id: derivedId('m', row.id, other), sourceId: id, shownInPicker: true }
+                // Shown on the other machine's gateway when it runs on it — unless the owner decided about the tick.
+                const copy: ModelCatalogModel = { ...structuredClone(row), id: derivedId('m', row.id, other), sourceId: id, shownInPicker: row.tickChosen === true ? row.shownInPicker : true }
                 if (!machineUses(catalog, other, row)) continue
                 catalog.models.push(copy)
             }
@@ -1143,7 +1144,10 @@ function mergeByAddress(catalog: ModelCatalog): void {
             Object.assign(into, {
                 ...into,
                 agents: [...new Set([...into.agents, ...row.agents])].sort(),
-                shownInPicker: into.shownInPicker || row.shownInPicker,
+                // The owner's tick is theirs: a side they decided about says what is shown (the kept gateway's side, if both did).
+                shownInPicker: row.tickChosen === true && into.tickChosen !== true
+                    ? row.shownInPicker
+                    : (into.tickChosen === true ? into.shownInPicker : (into.shownInPicker || row.shownInPicker)),
                 tickChosen: into.tickChosen === true || row.tickChosen === true ? true : (into.tickChosen ?? row.tickChosen),
                 origin: rank[into.origin] <= rank[row.origin] ? into.origin : row.origin,
                 name: into.name ?? row.name,
