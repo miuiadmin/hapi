@@ -126,6 +126,15 @@ export interface Settings {
      * manual says how).
      */
     modelCatalogUsed?: boolean
+    /**
+     * Catalogs the hub could not read (shape changed by a later build, or an
+     * entry that does not fit the contract), set aside whole with the time
+     * they were found: `{ at, catalog }`, oldest first. Never removed by the
+     * hub. While `modelCatalogUnreadableSeen` is not true, the hub writes no
+     * catalog; the owner acknowledges on the page.
+     */
+    modelCatalogUnreadable?: Array<{ at: number; catalog: unknown }>
+    modelCatalogUnreadableSeen?: boolean
 }
 
 export function getSettingsFile(dataDir: string): string {

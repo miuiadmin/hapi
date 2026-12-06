@@ -259,6 +259,12 @@ export const ModelCatalogMachineSchema = z.object({
      */
     readWith: z.number().int().optional(),
     /**
+     * The last read of this machine that did not succeed: when, and a short
+     * code saying why (`timeout`, `runner-not-connected`, `bad-answer`,
+     * `runner-error`). Absent once a read succeeded again.
+     */
+    lastReadError: z.object({ at: z.number().int(), code: z.string().min(1).max(64) }).strict().optional(),
+    /**
      * Of the files that hold the machine's setup, as last reported by the runner's
      * heartbeat. Learned from the heartbeat (the collect answer keeps the shape an older
      * hub can read); a later heartbeat with another value has the machine read again.
@@ -663,6 +669,12 @@ export const ModelCatalogMachineStatusSchema = z.object({
     /** The runner can read its setup and start sessions from a launch plan. */
     capable: z.boolean(),
     collectedAt: z.number().int().nullable(),
+    /** The last read that did not succeed: when, and a code saying why. `null` when the last read succeeded (or none was tried). */
+    lastReadError: z.object({ at: z.number().int(), code: z.string().min(1).max(64) }).strict().nullable(),
+    /** The hub no longer lists this machine (it registered anew under another id, or was removed): it can be forgotten (`DELETE /api/model-catalog/machines/:id`). */
+    gone: z.literal(true).optional(),
+    /** The runner's relay socket to the hub is connected just now: it can make calls for the gateways it holds keys for. */
+    relayConnected: z.boolean(),
     claude: ModelCatalogMachineAgentViewSchema,
     dsh: ModelCatalogMachineAgentViewSchema,
     /** Per catalog source, as probed from this machine. Absent = never probed. */
@@ -691,6 +703,15 @@ export const ModelCatalogStatusResponseSchema = z.object({
      * the hub restarted; every other change answers 503 `catalog-broken`.
      */
     broken: z.enum(['migration-failed']).nullable(),
+    /**
+     * A catalog stored in the settings file could not be read (a later build
+     * changed its shape, or one entry does not fit the contract). It was set
+     * aside under `modelCatalogUnreadable` — nothing is written over it — and
+     * nothing is written in its place until the owner acknowledges this on the
+     * page (`POST /api/model-catalog/unreadable/acknowledge`). While so, the
+     * catalog's changes answer 409 `catalog-unreadable`.
+     */
+    unreadable: z.boolean(),
     /** Absent until the first machine that can be read has been read. */
     catalog: z.object({
         revision: z.number().int(),

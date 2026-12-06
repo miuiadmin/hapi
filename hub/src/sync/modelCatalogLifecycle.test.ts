@@ -71,7 +71,7 @@ async function setup(): Promise<Harness> {
     const h: Harness = {
         dir,
         service: null as unknown as ModelCatalogService,
-        machines: new Map([['m-home', machine('m-home', { name: 'Home' })], ['m-work', machine('m-work', { name: 'Work' })]]),
+        machines: new Map([['m-home', machine('m-home', { name: 'Home' })], ['m-work', machine('m-work', { name: 'Work' })], ['m-old', machine('m-old', { name: 'Old', capable: false })]]),
         reports: {},
         probes: [],
         listed: {},
@@ -372,4 +372,127 @@ describe('what the hub hands out', () => {
         expect([...new Set(h.probes.filter((call) => call.request.sources.some((source) => source.id === local.id)).map((call) => call.machineId))]).toEqual(['m-home'])
         expect((await h.service.status()).catalog?.sources.find((source) => source.id === local.id)?.machineId).toBe('m-home')
     })
+
+describe('what the page can see', () => {
+    beforeEach(() => { __resetSettingsReadCacheForTests() })
+    afterEach(() => {
+        __resetSettingsReadCacheForTests()
+        while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+    })
+
+    it('says of a machine whose read failed when and why; the page\'s read is an error then, not a success; a good read clears it', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const first = (await h.service.status()).machines.find((row) => row.machineId === 'm-home')!
+        expect(first.lastReadError).toBeNull()
+
+        // The runner does not answer in time.
+        const timeout = Object.assign(new Error('the runner did not answer within 20000 ms'), { name: 'RpcTimeoutError' })
+        h.reports['m-home'] = timeout
+        h.clock.now += 1000
+        expect(await refusal(h.service.collectMachine('m-home', { byOwner: true }))).toMatchObject({ name: 'ModelCatalogError', code: 'timeout' })
+        const failed = (await h.service.status()).machines.find((row) => row.machineId === 'm-home')!
+        expect(failed.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
+        expect(failed.collectedAt).toBe(first.collectedAt)
+        // Said with what the machine was read from last, so the hub restart keeps it.
+        expect(stored(h).machines['m-home']?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
+        h.service = new ModelCatalogService(h.deps)
+        await h.service.ensureLoaded()
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
+
+        // A read that succeeds clears it.
+        delete h.reports['m-home']
+        await h.service.collectMachine('m-home')
+        const good = (await h.service.status()).machines.find((row) => row.machineId === 'm-home')!
+        expect(good.lastReadError).toBeNull()
+        expect(stored(h).machines['m-home']?.lastReadError).toBeUndefined()
+        // A machine that cannot be read, and one whose read is under way, are said too.
+        expect(await refusal(h.service.collectMachine('m-old', { byOwner: true }))).toMatchObject({ code: 'not-capable' })
+    })
+
+    it('answers an error, not a success, when there is no machine to discover a gateway\'s models from', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const home = await sourceAt(h, HOME_URL)
+        h.machines.set('m-home', machine('m-home', { active: false }))
+        expect(await refusal(h.service.discover(home.id))).toMatchObject({ name: 'ModelCatalogError', code: 'no-machine-online' })
+        expect(await refusal(h.service.discover('src_zzzzzzzz'))).toMatchObject({ code: 'gateway-not-found' })
+        expect(await h.service.probeMachine('m-old', true)).toEqual({ ok: false, code: 'not-capable' })
+    })
+
+    it('names machines as the hub does now, marks one the hub no longer lists as gone, and forgets one when asked', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-work')
+        h.reports['m-work'] = claudeOn('https://work.example.com', ['work-1'])
+        await h.service.collectMachine('m-work')
+        const names = async () => (await h.service.status()).machines.filter((row) => row.machineId !== 'm-old').map((row) => row.name).sort()
+        expect(await names()).toEqual(['Home', 'Work'])
+
+        // Renamed on the hub's machine page: the catalog's page follows.
+        h.machines.set('m-work', machine('m-work', { name: 'Office MacBook' }))
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-work')?.name).toBe('Office MacBook')
+
+        // Registered anew under another id: the old one is gone, and is not "a runner that needs an upgrade".
+        h.machines.delete('m-work')
+        const gone = (await h.service.status()).machines.find((row) => row.machineId === 'm-work')!
+        expect(gone).toMatchObject({ name: 'Office MacBook', gone: true, online: false, claude: { status: 'managed' } })
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.gone).toBeUndefined()
+
+        // Forgotten: out of the catalog, and what it alone used is not shown any more.
+        const workGateway = await sourceAt(h, 'https://work.example.com')
+        expect((await h.service.status()).catalog?.models.find((row) => row.model === 'work-1')?.shownInPicker).toBe(true)
+        const after = await h.service.forgetMachine('m-work')
+        expect(after.machines.some((row) => row.machineId === 'm-work')).toBe(false)
+        expect(stored(h).machines['m-work']).toBeUndefined()
+        expect(after.catalog?.sources.find((source) => source.id === workGateway.id)).toBeDefined()
+        expect(after.catalog?.models.find((row) => row.model === 'work-1')?.shownInPicker).toBe(false)
+    })
+
+    it('says of each machine whether the runner\'s relay socket is connected', async () => {
+        const h = await setup()
+        ;(h.deps.relay as unknown as { isConnected: (machineId: string) => boolean }).isConnected = (machineId) => machineId === 'm-home'
+        const rows = await h.service.status()
+        expect(rows.machines.map((row) => [row.machineId, row.relayConnected]).sort()).toEqual([['m-home', true], ['m-old', false], ['m-work', false]])
+        // No relay, no answer: not connected.
+        const bare = new ModelCatalogService({ ...h.deps, relay: null })
+        await bare.ensureLoaded()
+        expect((await bare.status()).machines.every((row) => row.relayConnected === false)).toBe(true)
+    })
+
+    it('sets a stored catalog it cannot read aside, says so, and writes nothing over it until the owner acknowledges', async () => {
+        const h = await setup()
+        const raw = { revision: 41, updatedAt: 1, sources: [{ id: 'src_aaaaaaaa', name: 'Mine', baseUrl: 'https://user:pw@127.0.0.1:1', discoveredAt: null }], models: [], machines: {} }
+        writeFileSync(getSettingsFile(h.dir), JSON.stringify({ modelCatalog: raw }))
+        __resetSettingsReadCacheForTests()
+        const errors: string[] = []
+        const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+        h.service = new ModelCatalogService(h.deps)
+        try {
+            await h.service.ensureLoaded()
+        } finally {
+            spy.mockRestore()
+        }
+        expect(h.service.present).toBe(false)
+        expect(await h.service.status()).toMatchObject({ unreadable: true, catalog: null })
+        expect(errors.join('\n')).toContain('sources.0.baseUrl')
+        expect(errors.join('\n')).not.toContain('user:pw')
+        // Set aside whole, under another key; nothing written where the catalog was.
+        const aside = JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')) as { modelCatalog?: unknown; modelCatalogUnreadable?: Array<{ catalog: unknown }> }
+        expect(aside.modelCatalog).toBeUndefined()
+        expect(aside.modelCatalogUnreadable?.map((entry) => entry.catalog)).toEqual([raw])
+        // Nothing goes in its place: not a read, not a change.
+        expect(await refusal(h.service.collectMachine('m-home', { byOwner: true }))).toMatchObject({ code: 'catalog-unreadable' })
+        expect(await refusal(h.service.updateSource('src_aaaaaaaa', { name: 'x' }))).toMatchObject({ code: 'catalog-unreadable' })
+        expect(JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')).modelCatalog).toBeUndefined()
+
+        // The owner acknowledged it on the page: the catalog starts over; the copy stays.
+        const acknowledged = await h.service.acknowledgeUnreadable()
+        expect(acknowledged.unreadable).toBe(false)
+        await h.service.collectMachine('m-home')
+        expect((await h.service.status()).catalog?.sources).toHaveLength(1)
+        const kept = JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')) as { modelCatalogUnreadable?: unknown[] }
+        expect(kept.modelCatalogUnreadable).toHaveLength(1)
+    })
+})
 })

@@ -39,10 +39,58 @@ export function newCatalogModelId(): string {
 }
 
 export function readModelCatalogFromSettings(settings: Settings): ModelCatalog | null {
-    if (settings.modelCatalog === undefined) return null
+    const state = readModelCatalogStateFromSettings(settings)
+    return state.kind === 'ok' ? state.catalog : null
+}
+
+/** What the settings file holds of the catalog: nothing, one this version can read, or one it cannot (with where it does not fit the contract). */
+export type StoredCatalogState =
+    | { kind: 'none' }
+    | { kind: 'ok'; catalog: ModelCatalog }
+    | { kind: 'unreadable'; raw: unknown; paths: string[] }
+
+export function readModelCatalogStateFromSettings(settings: Settings): StoredCatalogState {
+    if (settings.modelCatalog === undefined) return { kind: 'none' }
     const parsed = ModelCatalogSchema.safeParse(settings.modelCatalog)
     // As this version reads it, whatever version wrote it: see `canonicalize`.
-    return parsed.success ? canonicalize(parsed.data) : null
+    return parsed.success ? { kind: 'ok', catalog: canonicalize(parsed.data) } : { kind: 'unreadable', raw: settings.modelCatalog, paths: parsed.error.issues.map((issue) => issue.path.join('.')) }
+}
+
+export async function readModelCatalogState(dataDir: string): Promise<StoredCatalogState> {
+    const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
+    return readModelCatalogStateFromSettings(settings)
+}
+
+/** A catalog was set aside as unreadable and the owner has not acknowledged it yet: nothing is written in its place. */
+export function unreadableCatalogPending(settings: Settings): boolean {
+    return Array.isArray(settings.modelCatalogUnreadable) && settings.modelCatalogUnreadable.length > 0 && settings.modelCatalogUnreadableSeen !== true
+}
+
+export async function readModelCatalogUnreadable(dataDir: string): Promise<boolean> {
+    const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
+    return unreadableCatalogPending(settings)
+}
+
+/**
+ * Move a catalog this version cannot read out of the way, whole, under
+ * `modelCatalogUnreadable` (never over an earlier one), and mark that the
+ * owner has not yet acknowledged it.
+ */
+export async function setUnreadableCatalogAside(dataDir: string, raw: unknown, now: () => number = Date.now): Promise<void> {
+    await updateSettings<null>(getSettingsFile(dataDir), (current) => {
+        const settings: Settings = { ...current, modelCatalogUnreadable: [...(current.modelCatalogUnreadable ?? []), { at: now(), catalog: raw }] }
+        delete settings.modelCatalog
+        delete settings.modelCatalogUnreadableSeen
+        return { settings, result: null, write: true }
+    })
+}
+
+/** The owner saw that a catalog could not be read: the hub may write a new one. The set-aside copy stays. */
+export async function acknowledgeUnreadableCatalog(dataDir: string): Promise<void> {
+    await updateSettings<null>(getSettingsFile(dataDir), (current) => {
+        if (current.modelCatalogUnreadableSeen === true) return { settings: current, result: null, write: false }
+        return { settings: { ...current, modelCatalogUnreadableSeen: true }, result: null, write: true }
+    })
 }
 
 /**
@@ -98,7 +146,8 @@ function stripStoredKeys(value: unknown): number {
  * clears it.
  */
 export function catalogWasUsed(settings: Settings): boolean {
-    return settings.modelCatalogUsed === true || settings.modelCatalogDisabled === true || catalogStoredInSettings(settings)
+    return settings.modelCatalogUsed === true || settings.modelCatalogDisabled === true
+        || (settings.modelCatalogUnreadable?.length ?? 0) > 0 || catalogStoredInSettings(settings)
 }
 
 /** Whether a catalog is in the settings file the hub just read, as the service holds it once it loaded (`present`). */
@@ -198,7 +247,7 @@ function body(catalog: ModelCatalog | null): unknown {
     return {
         sources: catalog.sources,
         models: catalog.models,
-        machines: Object.fromEntries(Object.entries(catalog.machines).map(([machineId, machine]) => [machineId, { ...machine, collectedAt: 0, readWith: undefined, setupFingerprint: undefined }])),
+        machines: Object.fromEntries(Object.entries(catalog.machines).map(([machineId, machine]) => [machineId, { ...machine, collectedAt: 0, readWith: undefined, setupFingerprint: undefined, lastReadError: undefined }])),
     }
 }
 
@@ -225,9 +274,13 @@ export async function updateModelCatalog<T>(
     dataDir: string,
     mutate: (current: ModelCatalog | null) => ModelCatalogMutation<T> | null,
     now: () => number = Date.now
-): Promise<{ catalog: ModelCatalog | null; result: T | null; changed: boolean }> {
-    type Outcome = { catalog: ModelCatalog | null; result: T | null; changed: boolean }
+): Promise<{ catalog: ModelCatalog | null; result: T | null; changed: boolean; refused?: 'unreadable' }> {
+    type Outcome = { catalog: ModelCatalog | null; result: T | null; changed: boolean; refused?: 'unreadable' }
     return await updateSettings<Outcome>(getSettingsFile(dataDir), (currentSettings) => {
+        // A catalog that could not be read was set aside: nothing is written in its place before the owner acknowledges that.
+        if (unreadableCatalogPending(currentSettings)) {
+            return { settings: currentSettings, result: { catalog: null, result: null, changed: false, refused: 'unreadable' as const }, write: false }
+        }
         const current = readModelCatalogFromSettings(currentSettings)
         const mutation = mutate(current)
         // Switched off by the owner: nothing but the owner's own read (from the page) may bring the catalog back.
@@ -835,6 +888,14 @@ export function removeSource(catalog: ModelCatalog, sourceId: string): number {
 /** Take one model out of the catalog. */
 export function removeModel(catalog: ModelCatalog, modelId: string): void {
     catalog.models = catalog.models.filter((model) => model.id !== modelId)
+}
+
+/** Take a machine's record out of the catalog. What was shown only because that machine used it is not shown any more. */
+export function removeMachine(catalog: ModelCatalog, machineId: string): void {
+    const machines = { ...catalog.machines }
+    delete machines[machineId]
+    catalog.machines = machines
+    unshowModelsNobodyUses(catalog)
 }
 
 /** Move a gateway to another address: the gateway it would be one with, when there is one. */
