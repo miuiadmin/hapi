@@ -317,6 +317,28 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         expect(h.relay.revokeSession('s1')).toBe(true)
     })
 
+    it('a session that asks for another set of gateways is given a new token at once, registered with the holders; the one put out for it (the oldest past eight) is refused at once, the runners told before it is asked', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const home = h.connect('m-home')
+        const work = h.connect('m-work')
+        // Each ask is for a set the latest token does not cover, so each mints one.
+        const ask = (index: number): string => h.token('s1', 'm-home', [[index % 2 === 0 ? HOME : WORK, 'claude']])
+        const tokens = Array.from({ length: 8 }, (_, index) => ask(index))
+        expect(new Set(tokens).size).toBe(8)
+        // The ninth ask puts the first token out; the ninth works the moment it is given, for its own gateway.
+        const ninth = ask(8)
+        expect(ninth).not.toBe(tokens[7])
+        for (const socket of [home, work]) expect(said(socket).filter((frame) => frame.t === 'revoke')).toEqual([{ t: 'revoke', session: 's1', tokenHash: sha(tokens[0]!) }])
+        expect(said(home).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ session: 's1', tokenHash: sha(ninth) })
+        const callWith = (token: string, index: number) => call(h, request(token, 'claude', index % 2 === 0 ? HOME : WORK, MESSAGES, { body: BODY }), 'claude', index % 2 === 0 ? HOME : WORK, MESSAGES)
+        expect((await callWith(ninth, 8)).status).toBe(200)
+        expect((await refusal(await callWith(tokens[0]!, 0))).status).toBe(401)
+        // The seven between are still the session's, each for what it was given.
+        for (const [index, token] of tokens.slice(1).entries()) expect((await callWith(token, index + 1)).status).toBe(200)
+        // Asked again for what the newest covers: no new token.
+        expect(ask(8)).toBe(ninth)
+    })
+
     it('ends a session\'s tokens with the session: refused from then on, here and on the runners', async () => {
         const h = make()
         const home = h.connect('m-home')
