@@ -307,6 +307,10 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     })
     syncEngine.setModelRelay(modelRelay)
     modelRelay.startTimers()
+    // The model catalog is read before anything can connect: the relay is handed the gateways with it, so a
+    // runner's relay socket that opens first finds them, and the first machine that registers is answered
+    // from the catalog (the older per-machine configuration steps aside from the first heartbeat on).
+    await syncEngine.getModelCatalog().ensureLoaded()
     webServer = await startWebServer({
         modelRelay,
         getSyncEngine: () => syncEngine,

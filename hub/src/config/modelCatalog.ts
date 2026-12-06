@@ -88,6 +88,25 @@ function stripStoredKeys(value: unknown): number {
     return taken
 }
 
+/** Whether a catalog is in the settings file the hub just read, as the service holds it once it loaded (`present`). */
+const catalogStoredIn = new WeakMap<Settings, boolean>()
+
+/**
+ * Whether the model catalog is in charge on this hub, by what the settings
+ * file says: a catalog is stored there. Asked of the very snapshot a reader
+ * already holds, so two readers of one file cannot disagree about it — the
+ * older per-machine configuration decides by this, not by which of them is
+ * told first that the file was read.
+ */
+export function catalogStoredInSettings(settings: Settings): boolean {
+    let stored = catalogStoredIn.get(settings)
+    if (stored === undefined) {
+        stored = settings.modelCatalog !== undefined && readModelCatalogFromSettings(settings) !== null
+        catalogStoredIn.set(settings, stored)
+    }
+    return stored
+}
+
 /** Cached read for hot paths (every spawn and every model list). The cache is refreshed on write. */
 export async function readModelCatalog(dataDir: string): Promise<ModelCatalog | null> {
     const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))

@@ -49,8 +49,11 @@ export type AgentModelConfigCoordinatorDeps = {
     ) => Promise<ApplyAgentModelConfigResponse>
     /** Called after a runner took a configuration (never for a dry run). */
     onApplied?: (machineId: string, response: ApplyAgentModelConfigResponse) => void
-    /** True while the hub's model catalog is in charge of what sessions run on; the per-machine files are then left alone. */
-    catalogActive?: () => boolean
+    /**
+     * True while the hub's model catalog is in charge of what sessions run on; the per-machine files are then left alone.
+     * May answer with a promise: it is waited for before anything is decided.
+     */
+    catalogActive?: () => boolean | Promise<boolean>
     now?: () => number
     backoffScheduleMs?: readonly number[]
     backoffCapMs?: number
@@ -236,8 +239,9 @@ export class AgentModelConfigCoordinator {
         } catch {
             return
         }
-        if (!config) return
-        if (this.deps.catalogActive?.()) return
+        // The configuration says itself whether it stepped aside (read from the settings file, with the configuration).
+        if (!config || config.steppedAside) return
+        if (await this.deps.catalogActive?.()) return
 
         const machine = this.deps.getMachine(machineId)
         if (!machine || machine.namespace !== 'default') return

@@ -152,6 +152,8 @@ export class ModelCatalogService {
     private deps: ModelCatalogServiceDeps
     /** `undefined` until first read; `null` when no catalog exists. */
     private catalog: ModelCatalog | null | undefined
+    /** The first read, while it is under way. */
+    private loading: Promise<ModelCatalog | null> | null = null
     private readonly reachability = new ModelReachabilityCache()
     private readonly inFlight = new Set<string>()
     private readonly probedAt = new Map<string, number>()
@@ -168,9 +170,20 @@ export class ModelCatalogService {
         void this.load().catch(() => undefined)
     }
 
-    /** Whether a catalog exists. Synchronous: the older per-machine configuration steps aside while the catalog is in charge. */
+    /** Whether a catalog exists. Synchronous: the older per-machine configuration steps aside while the catalog is in charge. Right from the first connection on, since the hub's start waits for `ensureLoaded`. */
     get present(): boolean {
         return this.catalog !== undefined && this.catalog !== null
+    }
+
+    /**
+     * The catalog once it was read from the settings file (`null` when there is
+     * none). The hub's start awaits this before it takes any connection, so no
+     * socket, runner or page can be answered before the catalog is known — and
+     * so the relay has the gateways before a runner's relay socket can open.
+     * Asked again, it answers with what was read.
+     */
+    ensureLoaded(): Promise<ModelCatalog | null> {
+        return this.loading ?? Promise.resolve(this.catalog ?? null)
     }
 
     private warn(message: string): void {
@@ -179,10 +192,15 @@ export class ModelCatalogService {
 
     private async load(): Promise<ModelCatalog | null> {
         if (this.catalog !== undefined) return this.catalog
-        const dataDir = this.deps.dataDir()
-        this.catalog = dataDir ? await readModelCatalog(dataDir) : null
-        this.deps.relay?.setCatalog(this.catalog)
-        return this.catalog
+        if (!this.loading) {
+            this.loading = (async () => {
+                const dataDir = this.deps.dataDir()
+                this.catalog = dataDir ? await readModelCatalog(dataDir) : null
+                this.deps.relay?.setCatalog(this.catalog)
+                return this.catalog
+            })().finally(() => { this.loading = null })
+        }
+        return await this.loading
     }
 
     /**
