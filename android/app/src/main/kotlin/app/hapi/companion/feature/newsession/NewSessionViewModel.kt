@@ -2328,7 +2328,7 @@ class NewSessionViewModel(
             agent == "pi" ->
                 FlavorModelOptions.piModelOptions(piCatalog?.models.orEmpty())
             agent == "dsh" ->
-                FlavorModelOptions.dshModelOptions(dshCatalog?.models.orEmpty(), dshCatalog?.catalogRevision)
+                FlavorModelOptions.dshModelOptions(dshCatalog?.models.orEmpty(), dshCatalog?.catalogRevision, currentForm.model)
             // agy/opencode/cursor render dedicated sections; codex Unsupported
             // (old runner) and the remaining flavors hide the picker.
             else -> null
