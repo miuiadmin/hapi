@@ -345,6 +345,7 @@ function createSession(queue = createQueue(), sessionId: string | null = null) {
             rpcHandlerManager: { registerHandler: vi.fn() },
             updateMetadata: vi.fn((fn: (metadata: unknown) => unknown) => fn({})),
             flushMetadata: vi.fn(async () => true),
+            reserveDshPromptDelivery: vi.fn(async (_ids: string[]) => true),
             setSteerDeliveryState: vi.fn(async (_ids: string[], _state: 'queued' | 'dispatching') => true),
             emitSteerIndeterminate: vi.fn()
         },
@@ -1818,7 +1819,7 @@ describe('DshRemoteLauncher', () => {
         const done = launcher.launch()
         await vi.waitFor(() => expect(harness.promptsSent).toHaveLength(1))
         try {
-            expect(session.client.setSteerDeliveryState).toHaveBeenCalledWith(['local-prompt'], 'dispatching')
+            expect(session.client.reserveDshPromptDelivery).toHaveBeenCalledWith(['local-prompt'])
             expect(commit).not.toHaveBeenCalled()
             await launcher.kill()
             expect(queue.cancelByLocalId('local-prompt')).toBe('in-flight')

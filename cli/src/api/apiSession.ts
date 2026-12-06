@@ -277,6 +277,8 @@ export class ApiSessionClient extends EventEmitter {
     private readonly inFlightForcedRetries = new Map<string, number>()
     /** localIds cancelled while their forced-retry gate was in flight; the retry must not dispatch. */
     private readonly invalidatedForcedRetries = new Set<string>()
+    /** Forced DSH admissions are specific to an exact Hub connection. */
+    private readonly dshForcedAdmissions = new Map<string, string>()
     /**
      * Bounded LRU of user prompt localIds this CLI already consumed and tried
      * to acknowledge. When a half-open socket drops `messages-consumed`, the
@@ -608,6 +610,7 @@ export class ApiSessionClient extends EventEmitter {
                 }
 
                 if (data.body.t === 'retry-queued-message') {
+                    const origin = this.socket.id
                     // Explicit user retry: release any held in-memory
                     // reservation and bypass the normal message-id dedup.
                     let accepted = true
@@ -647,7 +650,24 @@ export class ApiSessionClient extends EventEmitter {
                             }
                         }
                     }
+                    if (accepted && this.metadata?.flavor === 'dsh') {
+                        if (!origin || !ack || !this.socket.connected || this.socket.id !== origin) {
+                            ack?.({ removed: false, accepted: false })
+                            return
+                        }
+                        const localId = data.body.localId
+                        if (localId) {
+                            this.dshForcedAdmissions.delete(localId)
+                            this.dshForcedAdmissions.set(localId, origin)
+                            if (this.dshForcedAdmissions.size > ApiSessionClient.CONSUMED_LOCAL_ID_CAPACITY) {
+                                const oldest = this.dshForcedAdmissions.keys().next().value
+                                if (oldest !== undefined) this.dshForcedAdmissions.delete(oldest)
+                            }
+                        }
+                    }
                     if (accepted) {
+                        // Queue wakeups resume asynchronously: the admission
+                        // ACK below is sent before DSH can ask for reservation.
                         this.handleIncomingMessage(data.body.message, true)
                     }
                     ack?.({ removed: false, accepted })
@@ -1990,18 +2010,49 @@ export class ApiSessionClient extends EventEmitter {
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */
     async setSteerDeliveryState(localIds: string[], state: 'queued' | 'dispatching'): Promise<boolean> {
-        if (localIds.length === 0 || this.state !== 'active') return false
+        return await this.requestSteerDeliveryState(localIds, state) === 'confirmed'
+    }
+
+    private async requestSteerDeliveryState(localIds: string[], state: 'queued' | 'dispatching'): Promise<'confirmed' | 'denied' | 'unknown'> {
+        const socket = this.socket
+        const connection = socket.id
+        if (localIds.length === 0 || this.state !== 'active' || !connection || !socket.connected) return 'unknown'
         try {
-            const response = await this.socket.timeout(5_000).emitWithAck('messages-steer-state', {
+            const response = await socket.timeout(5_000).emitWithAck('messages-steer-state', {
                 sid: this.sessionId,
                 localIds,
                 state
             })
-            return response?.ok === true
+            if (this.socket !== socket || !socket.connected || socket.id !== connection) return 'unknown'
+            return response?.ok === true ? 'confirmed' : response?.ok === false ? 'denied' : 'unknown'
         } catch (error) {
             logger.debug('[API] Failed to persist steer delivery state', error)
-            return false
+            return 'unknown'
         }
+    }
+
+    /** Confirm every DSH prompt row, also on a pre-idempotent Hub. */
+    async reserveDshPromptDelivery(localIds: string[]): Promise<boolean> {
+        const socket = this.socket
+        const connection = socket.id
+        const sameConnection = () => !!connection && socket.connected && this.socket === socket && socket.id === connection
+        if (!sameConnection()) return false
+        const confirmed = await Promise.all([...new Set(localIds)].map(async localId => {
+            const forcedOnConnection = this.dshForcedAdmissions.get(localId) === connection
+            if (forcedOnConnection) this.dshForcedAdmissions.delete(localId)
+            const result = await this.requestSteerDeliveryState([localId], 'dispatching')
+            if (result === 'confirmed') return true
+            if (result !== 'denied' || !sameConnection() || !forcedOnConnection) return false
+
+            // Send now on older hubs may already have moved this exact row to
+            // dispatching. Do not assume denial proves that. The ordered
+            // socket moves the row to a non-deliverable state, then requests
+            // a fresh positive ACK. Missing or invoked rows cannot confirm.
+            // The launcher holds the localId fence across both packets.
+            socket.emit('messages-indeterminate', { sid: this.sessionId, localIds: [localId] })
+            return await this.requestSteerDeliveryState([localId], 'dispatching') === 'confirmed'
+        }))
+        return sameConnection() && confirmed.every(Boolean)
     }
 
     /** Persist a steer whose transport completed ambiguously; no consumed ACK. */

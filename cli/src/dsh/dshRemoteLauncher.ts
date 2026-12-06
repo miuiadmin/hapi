@@ -699,7 +699,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                             guarded = true
                             // Persist before touching stdin: a wrapper crash between
                             // the write and ACK must not turn the row into plain queued.
-                            if (!await this.session.client.setSteerDeliveryState(localIds, 'dispatching')) {
+                            if (!await this.session.client.reserveDshPromptDelivery(localIds)) {
                                 throw new Error('Could not confirm the queued message is reserved for DSH; not sending')
                             }
                         },

@@ -17,6 +17,7 @@ const socketHarness = vi.hoisted(() => ({
         url: string
         options: Record<string, unknown>
         connected: boolean
+        id: string
         connectCalls: number
         connectImmediately: boolean
         closed: boolean
@@ -42,6 +43,7 @@ vi.mock('socket.io-client', () => ({
             url,
             options,
             connected: false,
+            id: `test-socket-${socketHarness.sockets.length}`,
             connectCalls: 0,
             connectImmediately: true,
             closed: false,
@@ -68,6 +70,7 @@ vi.mock('socket.io-client', () => ({
             state.trigger('connect_error', new Error('connect failed'))
         }
         const socket = {
+            get id() { return state.connected ? state.id : undefined },
             get connected() {
                 return state.connected
             },
@@ -344,6 +347,40 @@ describe('ApiSessionClient input buffered during initialization', () => {
         expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ content: { type: 'text', text: 'replacement' } }), 'local-1')
         client.close()
     })
+
+    it.each(['confirm-after-reset', 'denied', 'timeout', 'new-connection', 'ordinary', 'partial'] as const)(
+        'only dispatches after a positive ACK for every DSH row (%s)', async (scenario) => {
+            socketHarness.sockets.length = 0
+            const client = new ApiSessionClient('token', createSession({ metadata: { path: '/tmp/work', host: 'local', flavor: 'dsh' } }))
+            const socket = socketHarness.sockets[0]!
+            const update = socket.listeners.get('update')![0]!
+            try {
+                if (scenario !== 'ordinary' && scenario !== 'partial') {
+                    const ack = vi.fn()
+                    await update({ body: { t: 'retry-queued-message', localId: 'local-1', message: message('retry', 'local-1', 1) } }, ack)
+                    expect(ack).toHaveBeenCalledWith({ removed: false, accepted: true })
+                }
+                if (scenario === 'new-connection') socket.id = 'replacement-socket'
+                let attempts = 0
+                socket.emitWithAckImpl = async (_event, payload) => {
+                    const ids = (payload as { localIds: string[] }).localIds
+                    expect(ids).toHaveLength(1)
+                    if (scenario === 'timeout') throw new Error('connection timed out')
+                    if (scenario === 'partial') return { ok: ids[0] === 'local-2' }
+                    attempts++
+                    return { ok: scenario === 'confirm-after-reset' && attempts === 2 }
+                }
+                expect(await client.reserveDshPromptDelivery(scenario === 'partial' ? ['local-1', 'local-2'] : ['local-1']))
+                    .toBe(scenario === 'confirm-after-reset')
+                const resets = socket.emitted.filter(({ event }) => event === 'messages-indeterminate')
+                expect(resets).toHaveLength(scenario === 'confirm-after-reset' || scenario === 'denied' ? 1 : 0)
+                expect(attempts).toBe(scenario === 'partial' || scenario === 'timeout' ? 0
+                    : scenario === 'confirm-after-reset' || scenario === 'denied' ? 2 : 1)
+            } finally {
+                client.close()
+            }
+        }
+    )
 
     it.each([false, true])('gates forced localId reuse on the before-reuse callback (allow=%s)', async (allow) => {
         socketHarness.sockets.length = 0
