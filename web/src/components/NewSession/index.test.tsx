@@ -24,7 +24,8 @@ const mocks = vi.hoisted(() => ({
     codexModelsLoading: false,
     agyModelsLoading: false,
     agyModels: [{ modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' }],
-    dshModels: [] as Array<{ modelId: string; name?: string }>,
+    dshModels: [] as Array<{ modelId: string; name?: string; available?: boolean; unavailableReason?: string; sourceId?: string; sourceName?: string }>,
+    dshCatalogRevision: undefined as number | undefined,
     dshModelsLoading: false,
     dshModelsError: null as string | null,
     directoryExists: undefined as boolean | undefined,
@@ -138,6 +139,7 @@ vi.mock('@/hooks/queries/useClaudeModels', () => ({
 vi.mock('@/hooks/queries/useDshModels', () => ({
     useDshModelsForMachine: () => ({
         availableModels: mocks.dshModels,
+        catalogRevision: mocks.dshCatalogRevision,
         currentModelId: null,
         isLoading: mocks.dshModelsLoading,
         error: mocks.dshModelsError
@@ -428,6 +430,8 @@ describe('NewSession launch preferences', () => {
         mocks.claudeModels = []
         mocks.claudeCatalogRevision = undefined
         mocks.dshModelsError = null
+        mocks.dshCatalogRevision = undefined
+        mocks.dshModels = []
         mocks.nextModelValue = 'gpt-5.6-terra'
         mocks.refetchSessions.mockReset()
         mocks.refetchSessions.mockResolvedValue(undefined)
@@ -899,6 +903,62 @@ describe('NewSession launch preferences', () => {
         expect(await screen.findByText('modelCatalog.reason.catalogUnavailable')).toBeInTheDocument()
         expect(screen.queryByText('modelCatalog.reason.unavailable')).toBeNull()
         expect(screen.queryByText(/catalog-unavailable\)/)).toBeNull()
+    })
+
+    it('does not move a remembered dsh model the machine cannot use now to Default behind the user\'s back, and the form says why', async () => {
+        // The dsh half of the Claude case above: the same form, the same situation (a remembered model of the list
+        // whose gateway's key is on a machine that is away just now). The pick stays where the owner left it, the row
+        // is greyed, Create waits, and the form says why.
+        mocks.dshCatalogRevision = 7
+        mocks.dshModels = [
+            { modelId: '["hapi-aaaaaaaa","made-up-big"]', name: 'Made-up Big', sourceId: 'src_aaaaaaaa', sourceName: 'Home gateway', available: true },
+            { modelId: '["hapi-bbbbbbbb","made-up-small"]', name: 'Made-up Small', sourceId: 'src_bbbbbbbb', sourceName: 'Work gateway', available: false, unavailableReason: 'machine-offline' },
+        ]
+        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'dsh-session' })
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        // Let the list settle: the old form put the pick back to Default as soon as the list arrived.
+        await waitFor(() => expect(screen.getByTestId('model-options-disabled')).toHaveTextContent('["hapi-bbbbbbbb","made-up-small"]'))
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('["hapi-bbbbbbbb","made-up-small"]'))
+        await waitFor(() => expect(screen.getByTestId('create')).toBeDisabled())
+        expect(screen.getByTestId('model-error')).toHaveTextContent('newSession.model.outOfReach')
+        expect(screen.queryByTestId('model-error')).not.toHaveTextContent('loadFailed')
+        expect(mocks.spawnSession).not.toHaveBeenCalled()
+    })
+
+    it('puts a remembered dsh model the list no longer has back to Default', async () => {
+        // A pair the answering list does not offer at all (the gateway was removed): nothing to keep.
+        mocks.dshCatalogRevision = 7
+        mocks.dshModels = [
+            { modelId: '["hapi-aaaaaaaa","made-up-big"]', name: 'Made-up Big', sourceId: 'src_aaaaaaaa', sourceName: 'Home gateway', available: true },
+        ]
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('model-options')).toHaveTextContent('Made-up Big'))
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('auto'))
+        expect(screen.queryByTestId('model-error')).toBeNull()
     })
 
     it('shows a remembered dsh model of the list as a row of its own while the list cannot be read, so the field does not read Default for a create that goes out with it', async () => {

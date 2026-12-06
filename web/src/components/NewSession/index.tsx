@@ -1106,9 +1106,10 @@ export function NewSession(props: {
         ) {
             return
         }
-        // Catalog changed under the open form; drop selections it no longer
-        // advertises (a stale tuple or unreachable model would be rejected).
-        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel && candidate.available !== false)) {
+        // The list changed under the open form: drop a pick it no longer has (a stale pair would be refused).
+        // A pick whose row is there but cannot be used just now stays where the owner left it: its row is greyed,
+        // Create waits, and the selector says why (as for Claude).
+        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel)) {
             setDshSelectedModel(null)
         }
     }, [
