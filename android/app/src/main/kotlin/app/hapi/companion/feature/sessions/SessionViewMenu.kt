@@ -11,9 +11,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -23,7 +27,7 @@ import androidx.compose.ui.unit.round
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.HapiDateRangePickerPopup
 import app.hapi.companion.ui.components.HapiMenuDateRow
-import app.hapi.companion.ui.components.LocalPopupWindowOffset
+import app.hapi.companion.feature.passkey.findActivity
 import app.hapi.companion.ui.components.HapiMenuDetailItem
 import app.hapi.companion.ui.components.HapiMenuHeading
 import app.hapi.companion.ui.components.HapiMenuItem
@@ -74,6 +78,8 @@ internal fun SessionViewMenu(
     onDismissRequest: () -> Unit,
     onReset: () -> Unit,
     todayEpochDay: Long = LocalDate.now(java.time.ZoneId.systemDefault()).toEpochDay(),
+    onSetWorkingOnly: ((Boolean) -> Unit)? = null,
+    onSetScratchlistOnly: ((Boolean) -> Unit)? = null,
 ) {
     val order = state.order
     HapiMenuHeading(stringResource(R.string.sessions_view_sort))
@@ -112,6 +118,22 @@ internal fun SessionViewMenu(
         modifier = Modifier.testTag("session-unread-only"),
     )
     DateRow(state, onDateRangeChange, onClearDates, onDismissRequest, todayEpochDay)
+    if (onSetWorkingOnly != null) {
+        HapiMenuItem(
+            text = { Text(stringResource(R.string.sessions_view_working_only)) },
+            checked = state.workingOnly,
+            onClick = { onSetWorkingOnly(!state.workingOnly) },
+            modifier = Modifier.testTag("session-working-only"),
+        )
+    }
+    if (onSetScratchlistOnly != null) {
+        HapiMenuItem(
+            text = { Text(stringResource(R.string.sessions_view_scratchlist_only)) },
+            checked = state.scratchlistOnly,
+            onClick = { onSetScratchlistOnly(!state.scratchlistOnly) },
+            modifier = Modifier.testTag("session-scratchlist-only"),
+        )
+    }
     if (state.hasMachineFilters) {
         HapiMenuSeparator()
         HapiMenuHeading(stringResource(R.string.sessions_machine_filter_label))
@@ -160,9 +182,10 @@ private fun DateRow(
     todayEpochDay: Long,
 ) {
     var pickerOpen by remember { mutableStateOf(false) }
-    // The row's box in the menu's window, for placing the picker; the menu's window is a popup, itself placed.
-    var rowBounds by remember { mutableStateOf<IntRect?>(null) }
-    val menuWindowOffset = LocalPopupWindowOffset.current ?: IntOffset.Zero
+    // Use the fitted menu position, not its requested WindowManager offset:
+    // Android can move the menu to avoid system bars after Compose places it.
+    val activityDecor = LocalContext.current.findActivity()?.window?.decorView
+    var rowCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     Box {
         HapiMenuDateRow(
             label = stringResource(R.string.sessions_view_date),
@@ -170,12 +193,20 @@ private fun DateRow(
             onClick = { pickerOpen = true },
             modifier = Modifier
                 .testTag("session-date-filter")
-                .onGloballyPositioned { rowBounds = IntRect(it.positionInWindow().round(), it.size) },
+                .semantics { testTagsAsResourceId = true }
+                .onGloballyPositioned { rowCoordinates = it },
         )
-        if (pickerOpen) {
+        val row = rowCoordinates
+        if (pickerOpen && row != null) {
             HapiDateRangePickerPopup(
-                windowOffset = { menuWindowOffset },
-                anchor = { rowBounds },
+                anchor = {
+                    val screenPosition = if (row.isAttached) row.localToScreen(Offset.Zero) else Offset.Unspecified
+                    if (screenPosition == Offset.Unspecified) null else {
+                        val origin = IntArray(2)
+                        activityDecor?.getLocationOnScreen(origin)
+                        IntRect(screenPosition.round() - IntOffset(origin[0], origin[1]), row.size)
+                    }
+                },
                 currentStart = state.dateRange?.startEpochDay,
                 currentEnd = state.dateRange?.endEpochDay,
                 activityEpochDays = state.dateActivityEpochDays,

@@ -18,12 +18,14 @@ import app.hapi.data.sse.GlobalSsePipe
 import app.hapi.data.sse.AndroidNetworkMonitor
 import app.hapi.data.sse.NetworkRoute
 import app.hapi.data.sse.OkHttpSseTransport
+import app.hapi.data.network.NetworkProfileMonitor
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.data.sse.SseTokenProvider
 import app.hapi.data.sse.SyncEventRouter
 import app.hapi.data.sse.SyncTargets
 import app.hapi.data.sse.VisibilityReporter
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineStore
 import app.hapi.data.send.AbortedSendStore
@@ -34,7 +36,9 @@ import app.hapi.data.store.SessionStore
 import app.hapi.data.store.SessionTaskStore
 import app.hapi.data.store.StoreSyncTargets
 import app.hapi.data.store.WindowSnapshots
+import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.SyncEvent
+import app.hapi.protocol.wire.UpdateFeaturesRequest
 import coil.ImageLoader
 import coil.decode.SvgDecoder
 import java.io.Closeable
@@ -112,6 +116,8 @@ class HubGraph(
     val visibilityReporter: VisibilityReporter =
         VisibilityReporter(session.api::setVisibility, scope)
 
+    val networkProfileMonitor: NetworkProfileMonitor = NetworkProfileMonitor()
+
     private val sseTransport: OkHttpSseTransport = OkHttpSseTransport()
 
     /**
@@ -132,10 +138,14 @@ class HubGraph(
         scope = scope,
         onConnectionClosed = { _, subscriptionId -> visibilityReporter.onClose(subscriptionId) },
         onUnsubscribed = visibilityReporter::onUnsubscribe,
-        onTransportSuccess = { endpoint -> endpointRouter.recordSuccess(endpoint) },
+        onTransportSuccess = { endpoint ->
+            endpointRouter.recordSuccess(endpoint)
+            networkProfileMonitor.setSlowTransport(false)
+        },
         onTransportFailure = { endpoint, code ->
             if (code == null || code in 502..504) {
                 endpointRouter.recordNetworkFailure(endpoint)
+                networkProfileMonitor.setSlowTransport(true)
             } else {
                 endpointRouter.recordHttpResponse(code, endpoint)
             }
@@ -219,7 +229,28 @@ class HubGraph(
         scope = scope,
         snapshots = WindowSnapshots(File(snapshotDir, "windows"), scope = scope),
         historyRetentionLimit = app.hapi.protocol.window.OLDER_LOAD_WINDOW_SIZE,
+        previewMode = true,
     )
+
+    /**
+     * Tap-time concurrent prefetch: hydrates any persisted snapshot for
+     * [sessionId], marks activation so cached re-entry prefers latest, and
+     * starts `syncTail()`. `MessageWindowStore.syncTail()` single-flights with
+     * `ChatViewModel` when Compose navigation lands — zero duplicate requests.
+     */
+    fun prefetchSessionTail(sessionId: String) {
+        if (sessionId.isBlank()) return
+        scope.launch {
+            runCatching { prefetchSessionTailNow(sessionId) }
+        }
+    }
+
+    suspend fun prefetchSessionTailNow(sessionId: String) {
+        if (sessionId.isBlank()) return
+        val store = messageWindows.open(sessionId)
+        store.activate()
+        store.syncTail()
+    }
 
     /**
      * Sends the user stopped while their request was on the wire, and what
@@ -272,6 +303,26 @@ class HubGraph(
      */
     val sessionTasks: SessionTaskStore = SessionTaskStore(api = session.api, scope = scope)
 
+    /** Hub-lifetime bot summary & ledger-tick store (`GET /api/bots`, SSE `bots-changed`). */
+    val botStore: BotStore = BotStore(api = session.api, scope = scope)
+
+    private val mutableFeatures = MutableStateFlow<FeaturesResponse?>(null)
+    /** Cached `GET /api/features` (`githubPrAwareness`, `prChipDisplay`, `inputTranslation`). */
+    val features: StateFlow<FeaturesResponse?> = mutableFeatures.asStateFlow()
+
+    /** Refreshes `/api/features` into [features] (used on list refresh and Settings open). */
+    suspend fun refreshFeatures(): FeaturesResponse =
+        session.api.getFeatures().also { mutableFeatures.value = it }
+
+    /** Patches `/api/features` and publishes the answer to [features] across list & chat. */
+    suspend fun patchFeatures(request: UpdateFeaturesRequest): FeaturesResponse =
+        session.api.patchFeatures(request).also { mutableFeatures.value = it }
+
+    /** Triggers a background `/api/features` refresh if not yet loaded or stale. */
+    fun refreshFeaturesAsync() {
+        scope.launch { runCatching { refreshFeatures() } }
+    }
+
     val syncTargets: SyncTargets = StoreSyncTargets(
         sessions = sessionStore,
         machines = machineStore,
@@ -281,6 +332,7 @@ class HubGraph(
         onHandshakeEvent = visibilityReporter::onHandshake,
         onResyncEvent = connectionChrome::onResyncEvent,
         tasks = sessionTasks,
+        bots = botStore,
     )
 
     val syncEventRouter: SyncEventRouter = SyncEventRouter(syncTargets)

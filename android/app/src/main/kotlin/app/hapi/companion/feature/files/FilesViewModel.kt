@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 // ------------------------------------------------------------- UI models --
 
@@ -198,6 +200,8 @@ class FilesViewModel(
     /** First user expand/collapse stops the persisted set from re-applying. */
     private var expandedOverridden = false
     private var started = false
+    /** Caps concurrent `listDirectory` RPCs when restoring expanded trees or refreshing. */
+    private val restoreDirSemaphore = Semaphore(MAX_CONCURRENT_DIR_LOADS)
 
     fun start() {
         if (started) return
@@ -230,7 +234,7 @@ class FilesViewModel(
                 if (!expandedOverridden && stored != expanded.value) {
                     expanded.value = stored
                     rebuildBrowse()
-                    for (path in stored) loadDirectory(path)
+                    for (path in stored) loadDirectory(path, throttle = true)
                 }
             }
         }
@@ -360,25 +364,28 @@ class FilesViewModel(
 
     /** Re-lists every folder that is open — the root too when it is, for it is listed like any other (it was asked for twice before). */
     fun refreshBrowse() {
-        for (path in expanded.value) loadDirectory(path)
+        for (path in expanded.value) loadDirectory(path, throttle = true)
     }
 
-    private fun loadDirectory(path: String) {
+    private fun loadDirectory(path: String, throttle: Boolean = false) {
         nodes.update { it + (path to DirNode()) }
         rebuildBrowse()
         scope.launch {
-            val node = try {
-                val response = gateway.listDirectory(sessionId, path.ifEmpty { null })
-                if (response.success) {
-                    DirNode(entries = response.entries.orEmpty())
-                } else {
-                    DirNode(error = formatDirectoryError(response.error, strings))
+            val fetch: suspend () -> DirNode = {
+                try {
+                    val response = gateway.listDirectory(sessionId, path.ifEmpty { null })
+                    if (response.success) {
+                        DirNode(entries = response.entries.orEmpty())
+                    } else {
+                        DirNode(error = formatDirectoryError(response.error, strings))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    DirNode(error = formatDirectoryError(e.message, strings))
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                DirNode(error = formatDirectoryError(e.message, strings))
             }
+            val node = if (throttle) restoreDirSemaphore.withPermit { fetch() } else fetch()
             nodes.update { it + (path to node) }
             rebuildBrowse()
         }
@@ -534,6 +541,7 @@ class FilesViewModel(
     private companion object {
         const val ROOT = ""
         const val SEARCH_DEBOUNCE_MS = 300L
+        const val MAX_CONCURRENT_DIR_LOADS = 3
 
         /** Web default limit (`useSessionFileSearch`). */
         const val SEARCH_LIMIT = 200

@@ -3,6 +3,7 @@ package app.hapi.data.api
 import app.hapi.protocol.wire.MessageContextResponse
 import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.QueuedStateResponse
+import app.hapi.protocol.wire.SingleMessageResponse
 
 /**
  * One `GET /api/sessions/:id/messages` request. The three variants are the
@@ -20,6 +21,7 @@ sealed interface MessagesQuery {
     data class Latest(
         override val limit: Int,
         val minConversation: Int? = null,
+        val previewMode: Boolean = false,
     ) : MessagesQuery
 
     /**
@@ -43,6 +45,7 @@ sealed interface MessagesQuery {
         override val limit: Int,
         val knownEpoch: Long,
         val ids: List<String>,
+        val previewMode: Boolean = false,
     ) : MessagesQuery
 
     /** Rows strictly older than the compound cursor. */
@@ -50,6 +53,7 @@ sealed interface MessagesQuery {
         val beforeAt: Long,
         val beforeSeq: Long,
         override val limit: Int,
+        val previewMode: Boolean = false,
     ) : MessagesQuery
 
     /** Tail catch-up: rows strictly newer than the cursor, snapshot-bounded. */
@@ -60,6 +64,7 @@ sealed interface MessagesQuery {
         val untilSeq: Long?,
         val epoch: Long,
         override val limit: Int,
+        val previewMode: Boolean = false,
     ) : MessagesQuery
 }
 
@@ -83,4 +88,12 @@ interface MessagesApi {
      * through it (web `getMessageContext`).
      */
     suspend fun getMessageContext(sessionId: String, messageId: String): MessageContextResponse?
+
+    /**
+     * `GET /api/sessions/:id/messages/:messageId` — fetches one full,
+     * untruncated message (`R3-12`) when a row was delivered with
+     * `previewMode=1`. Defaults to `null` so older hubs and existing test fakes
+     * degrade gracefully without change.
+     */
+    suspend fun getMessage(sessionId: String, messageId: String): SingleMessageResponse? = null
 }

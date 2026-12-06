@@ -43,18 +43,41 @@ import kotlinx.serialization.json.putJsonObject
  */
 
 private class HistoryApi : FakeMessagesApi() {
+    val previewCalls = MutableStateFlow<List<Pair<String, String?>>>(emptyList())
     val forkCalls = MutableStateFlow<List<Pair<String, String?>>>(emptyList())
+    val forkBoundaries = MutableStateFlow<List<app.hapi.protocol.wire.ForkBoundary?>>(emptyList())
+    val forkLatestCompletedFlags = MutableStateFlow<List<Boolean?>>(emptyList())
     val rewindCalls = MutableStateFlow<List<Pair<String, String>>>(emptyList())
+    val rewindBoundaries = MutableStateFlow<List<app.hapi.protocol.wire.ForkBoundary?>>(emptyList())
+    var previewResponses: ArrayDeque<Result<app.hapi.protocol.wire.ForkPreviewResponse>> = ArrayDeque()
+    var previewGate: CompletableDeferred<Unit>? = null
     var forkResult: ForkConversationResponse = ForkConversationResponse(sessionId = "sess-fork")
     var forkFailure: Exception? = null
     var forkGate: CompletableDeferred<Unit>? = null
     var rewindFailure: Exception? = null
 
+    override suspend fun forkPreview(
+        sessionId: String,
+        intent: String,
+        messageLocalId: String?,
+    ): app.hapi.protocol.wire.ForkPreviewResponse {
+        previewCalls.value = previewCalls.value + (intent to messageLocalId)
+        previewGate?.await()
+        if (previewResponses.isNotEmpty()) {
+            return previewResponses.removeFirst().getOrThrow()
+        }
+        throw ApiError(404)
+    }
+
     override suspend fun forkConversation(
         sessionId: String,
         messageLocalId: String?,
+        latestCompleted: Boolean?,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
     ): ForkConversationResponse {
         forkCalls.value = forkCalls.value + (sessionId to messageLocalId)
+        forkBoundaries.value = forkBoundaries.value + boundary
+        forkLatestCompletedFlags.value = forkLatestCompletedFlags.value + latestCompleted
         forkGate?.await()
         forkFailure?.let { throw it }
         return forkResult
@@ -63,8 +86,10 @@ private class HistoryApi : FakeMessagesApi() {
     override suspend fun rewindConversation(
         sessionId: String,
         messageLocalId: String,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
     ): RewindConversationResponse {
         rewindCalls.value = rewindCalls.value + (sessionId to messageLocalId)
+        rewindBoundaries.value = rewindBoundaries.value + boundary
         rewindFailure?.let { throw it }
         return RewindConversationResponse(success = true)
     }
@@ -467,6 +492,171 @@ class ChatViewModelConversationHistoryTest {
         assertEquals("u-local-1", settled.rewindFallbackLocalId)
         assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("runner unreachable"), settled.refusal)
         assertTrue(events.filterIsInstance<ChatEvent.Notice>().isEmpty())
+        h.viewModel.stop()
+    }
+
+    // --------------------------------------------------------- fork preview --
+
+    @Test
+    fun `fork preview opens preview dialog and echoes boundary and latestCompleted on confirm`() = runTest {
+        val api = HistoryApi()
+        val boundary = app.hapi.protocol.wire.ForkBoundary(
+            mode = "latestCompleted",
+            epoch = 4,
+            tailSeq = 2,
+            nativeTurnId = "turn-1",
+            sourceActive = true,
+        )
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "latestCompleted",
+                    boundary = boundary,
+                    keptTail = listOf(userRow("u1", "u-local-1", 1_000), agentMessage("a1", 2, 2_000, "done")),
+                    excluded = listOf(userRow("u2", "u-local-2", 3_000)),
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 2, excluded = 1),
+                ),
+            ),
+        )
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+        val events = mutableListOf<ChatEvent>()
+        h.recordEvents(events)
+
+        h.viewModel.requestForkCurrent()
+        val opened = h.viewModel.conversationHistory.first { it.preview != null }
+        assertEquals("latestCompleted", opened.preview?.view?.kind)
+        assertNull(opened.dialog)
+
+        h.viewModel.confirmHistoryAction()
+        withTimeout(1_000) { api.forkCalls.first { it.isNotEmpty() } }
+        assertEquals(listOf(SESSION_ID to null), api.forkCalls.value)
+        assertEquals(listOf(true), api.forkLatestCompletedFlags.value)
+        assertEquals(listOf<app.hapi.protocol.wire.ForkBoundary?>(boundary), api.forkBoundaries.value)
+        h.viewModel.conversationHistory.first { it.preview == null && !it.opPending }
+        assertEquals("sess-fork", events.filterIsInstance<ChatEvent.SessionSuperseded>().singleOrNull()?.sessionId)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `boundary_moved refreshes preview in place and marks stale instead of closing`() = runTest {
+        val api = HistoryApi()
+        val firstBoundary = app.hapi.protocol.wire.ForkBoundary(mode = "message", messageLocalId = "u-local-1", epoch = 1, tailSeq = 1)
+        val freshBoundary = app.hapi.protocol.wire.ForkBoundary(mode = "message", messageLocalId = "u-local-1", epoch = 2, tailSeq = 2)
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "message",
+                    boundary = firstBoundary,
+                    keptTail = emptyList(),
+                    excluded = listOf(userRow("u1", "u-local-1", 1_000)),
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 0, excluded = 1),
+                ),
+            ),
+        )
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "message",
+                    boundary = freshBoundary,
+                    keptTail = listOf(userRow("u0", "u-local-0", 500)),
+                    excluded = listOf(userRow("u1", "u-local-1", 1_000)),
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 1, excluded = 1),
+                ),
+            ),
+        )
+        api.forkFailure = ApiError(
+            status = 409,
+            code = app.hapi.protocol.wire.BOUNDARY_MOVED_CODE,
+            body = """{"error":"Conversation changed","code":"boundary_moved"}""",
+        )
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+
+        h.viewModel.requestForkAtMessage("u-local-1")
+        h.viewModel.conversationHistory.first { it.preview?.response?.boundary == firstBoundary }
+
+        h.viewModel.confirmHistoryAction()
+        val refreshed = h.viewModel.conversationHistory.first {
+            it.previewStale && it.preview?.response?.boundary == freshBoundary && !it.opPending && !it.previewLoading
+        }
+        assertTrue(refreshed.previewStale)
+        assertEquals(freshBoundary, refreshed.preview?.response?.boundary)
+
+        // Second confirm succeeds with the refreshed boundary.
+        api.forkFailure = null
+        h.viewModel.confirmHistoryAction()
+        h.viewModel.conversationHistory.first { it.preview == null && !it.opPending }
+        assertEquals(freshBoundary, api.forkBoundaries.value.last())
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `thinking edge refreshes an open preview in place`() = runTest {
+        val api = HistoryApi()
+        val b1 = app.hapi.protocol.wire.ForkBoundary(mode = "current", epoch = 1, tailSeq = 2)
+        val b2 = app.hapi.protocol.wire.ForkBoundary(mode = "latestCompleted", epoch = 1, tailSeq = 2)
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "current",
+                    boundary = b1,
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 2, excluded = 0),
+                ),
+            ),
+        )
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "latestCompleted",
+                    boundary = b2,
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 2, excluded = 1),
+                ),
+            ),
+        )
+        val h = historyHarness(this, api, historyDetail(thinking = false))
+        h.startWithTurn()
+
+        h.viewModel.requestForkCurrent()
+        h.viewModel.conversationHistory.first { it.preview?.response?.boundary == b1 }
+
+        h.sessionStore.setDetail(historyDetail(thinking = true))
+        val updated = h.viewModel.conversationHistory.first { it.preview?.response?.boundary == b2 }
+        assertEquals("latestCompleted", updated.preview?.view?.kind)
+        assertEquals(2, api.previewCalls.value.size)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `non-404 preview failure shows retry on network failure and dismiss on hub error`() = runTest {
+        val api = HistoryApi()
+        api.previewResponses.addLast(Result.failure(java.io.IOException("network down")))
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "current",
+                    boundary = app.hapi.protocol.wire.ForkBoundary(mode = "current", epoch = 1, tailSeq = 2),
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 2, excluded = 0),
+                ),
+            ),
+        )
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+
+        h.viewModel.requestForkCurrent()
+        val err = h.viewModel.conversationHistory.first { it.previewError != null }
+        assertTrue(err.previewError?.canRetry == true)
+
+        h.viewModel.retryForkPreview()
+        h.viewModel.conversationHistory.first { it.preview != null && it.previewError == null }
+        h.viewModel.dismissHistoryDialog()
+        h.viewModel.conversationHistory.first { !it.flowOpen }
+
+        api.previewResponses.addLast(Result.failure(ApiError(status = 409, body = """{"error":"Cannot preview"}""")))
+        h.viewModel.requestForkCurrent()
+        val rejected = h.viewModel.conversationHistory.first { it.previewError != null }
+        assertFalse(rejected.previewError?.canRetry == true)
+        assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("Cannot preview"), rejected.previewError?.refusal)
         h.viewModel.stop()
     }
 }

@@ -11,9 +11,16 @@ import {
     HISTORY_WINDOW_SIZE,
     INITIAL_PAGE_SIZE,
     MAX_RETAINED_INACTIVE_WINDOWS,
+    PERSIST_THROTTLE_MS,
     VISIBLE_WINDOW_SIZE,
     activateMessageWindow,
+    applyStreamBaseline,
+    applyStreamDelta,
+    applyStreamEnd,
     enforcePersistedWindowBudget,
+    hydrateMessageWindowFromIdb,
+    loadFullMessage,
+    migrateLegacyMessageWindowsToIdb,
     resetWindowStorageBookkeepingForTests,
     setWindowStorageBudgetBytesForTests,
     appendOptimisticMessage,
@@ -37,6 +44,13 @@ import {
     recoverWindowAfterGapResume,
     updateMessageStatus,
 } from '@/lib/message-window-store'
+import {
+    getActiveOfflineCacheScope,
+    listOfflineWindows,
+    readOfflineWindow,
+    resetOfflineCacheForTests
+} from '@/lib/offlineCache'
+import { installFakeIndexedDb } from '@/lib/offlineCache.testHelper'
 
 const touchedSessions = new Set<string>()
 
@@ -2921,6 +2935,88 @@ describe('reasoning snapshot compaction', () => {
     })
 })
 
+describe('live text snapshot compaction', () => {
+    function makeLiveTextMessage(
+        id: string,
+        streamId: string,
+        seq: number,
+        at: number,
+        live = true,
+        text = `chunk-${seq}`
+    ): DecryptedMessage {
+        return {
+            id,
+            seq,
+            localId: null,
+            content: {
+                role: 'agent',
+                content: {
+                    type: 'codex',
+                    data: {
+                        type: 'message',
+                        id: streamId,
+                        message: text,
+                        ...(live ? { live: true, streamSnapshot: true } : {})
+                    }
+                }
+            },
+            createdAt: at,
+            invokedAt: at
+        } as DecryptedMessage
+    }
+
+    it('keeps only the newest live text snapshot per liveTextStreamId', () => {
+        const id = sessionId('live-text-compaction')
+        const snapshots = Array.from({ length: 5 }, (_, index) =>
+            makeLiveTextMessage(`live-${index}`, 'text-stream-1', index + 1, index + 1)
+        )
+        const others = [
+            makeUserMessage({ id: 'user-1', seq: 10, invokedAt: 10, createdAt: 10 }),
+            makeUserMessage({ id: 'user-2', seq: 11, invokedAt: 11, createdAt: 11 })
+        ]
+        ingestIncomingMessages(id, [...snapshots, ...others])
+
+        expect(getMessageWindowState(id).messages.map((message) => message.id))
+            .toEqual(['live-4', 'user-1', 'user-2'])
+    })
+
+    it('prevents a flood of live text snapshots from evicting conversation rows', () => {
+        const id = sessionId('live-text-window-budget')
+        const conversation = Array.from({ length: 50 }, (_, index) =>
+            makeUserMessage({
+                id: `talk-${index}`,
+                seq: index + 1,
+                invokedAt: index + 1,
+                createdAt: index + 1
+            })
+        )
+        const flood = Array.from({ length: VISIBLE_WINDOW_SIZE }, (_, index) =>
+            makeLiveTextMessage(`live-${index}`, 'text-stream-1', 100 + index, 100 + index)
+        )
+        ingestIncomingMessages(id, [...conversation, ...flood])
+
+        const kept = getMessageWindowState(id).messages
+        for (const message of conversation) {
+            expect(kept.some((candidate) => candidate.id === message.id)).toBe(true)
+        }
+        expect(kept.filter((message) => message.id.startsWith('live-'))).toHaveLength(1)
+        expect(kept.at(-1)?.id).toBe(`live-${VISIBLE_WINDOW_SIZE - 1}`)
+    })
+
+    it('keeps live text streams independent from reasoning streams sharing the same id', () => {
+        const id = sessionId('live-text-and-reasoning-namespace')
+        ingestIncomingMessages(id, [
+            makeReasoningMessage('r-1', 'shared-stream', 1, 1),
+            makeReasoningMessage('r-2', 'shared-stream', 2, 2),
+            makeLiveTextMessage('t-1', 'shared-stream', 3, 3),
+            makeLiveTextMessage('t-2', 'shared-stream', 4, 4)
+        ])
+
+        expect(getMessageWindowState(id).messages.map((message) => message.id))
+            .toEqual(['r-2', 't-2'])
+    })
+})
+
 describe('gap recovery', () => {
     function toolCallRow(id: string, seq: number, at: number, status: 'in_progress' | 'completed'): DecryptedMessage {
         return {
@@ -3839,9 +3935,21 @@ describe('gap recovery', () => {
     })
 })
 
-describe('cross-restart window persistence (localStorage)', () => {
-    beforeEach(() => { vi.useFakeTimers() })
-    afterEach(() => { vi.useRealTimers() })
+describe('cross-restart window persistence (IndexedDB + legacy migration)', () => {
+    let fakeIdb: ReturnType<typeof installFakeIndexedDb> | null = null
+
+    beforeEach(() => {
+        vi.useFakeTimers()
+        resetOfflineCacheForTests()
+        resetWindowStorageBookkeepingForTests()
+    })
+    afterEach(() => {
+        fakeIdb?.restore()
+        fakeIdb = null
+        resetOfflineCacheForTests()
+        resetWindowStorageBookkeepingForTests()
+        vi.useRealTimers()
+    })
 
     const persistViaTailSync = async (id: string, seq: number) => {
         activateMessageWindow(id)
@@ -3852,28 +3960,113 @@ describe('cross-restart window persistence (localStorage)', () => {
         await syncTailMessages(createApi(getMessages), id)
     }
 
-    it('evicts the least recently written session beyond twelve persisted windows', async () => {
-        const ids = Array.from({ length: 13 }, (_, i) => sessionId(`lru-${i}`))
-        for (const [index, id] of ids.entries()) {
-            await persistViaTailSync(id, index + 1)
-        }
-        await vi.advanceTimersByTimeAsync(200 + 50)
-        const lru = JSON.parse(localStorage.getItem('hapi:message-window:v3:__lru__') as string) as string[]
-        expect(lru).toHaveLength(12)
-        expect(localStorage.getItem(`hapi:message-window:v3:${ids[0]}`)).toBeNull()
-        expect(localStorage.getItem(`hapi:message-window:v3:${ids[12]}`)).not.toBeNull()
+    it('uses 1,500ms trailing-edge async IndexedDB Structured Clone flush instead of localStorage', async () => {
+        fakeIdb = installFakeIndexedDb()
+        const id = sessionId('idb-trailing')
+        const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+
+        await persistViaTailSync(id, 1)
+        // Not flushed yet before 1,500ms trailing edge.
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(await readOfflineWindow(getActiveOfflineCacheScope(), id)).toBeNull()
+
+        // Flushes to IndexedDB at 1,500ms without writing window to localStorage.
+        await vi.advanceTimersByTimeAsync(PERSIST_THROTTLE_MS - 1_000 + 50)
+        const persisted = await readOfflineWindow<{ messages: DecryptedMessage[] }>(getActiveOfflineCacheScope(), id)
+        expect(persisted?.messages.map((m) => m.id)).toEqual(['m-1'])
+        expect(setItemSpy).not.toHaveBeenCalledWith(`hapi:message-window:v3:${id}`, expect.any(String))
     })
 
-    // A window as it lies in localStorage, with `characters` of padding: one byte each in ASCII, two in CJK.
+    it('flushes pending windows immediately on visibilitychange(hidden) and pagehide', async () => {
+        fakeIdb = installFakeIndexedDb()
+        const idHidden = sessionId('idb-vis-hidden')
+        await persistViaTailSync(idHidden, 1)
+        expect(await readOfflineWindow(getActiveOfflineCacheScope(), idHidden)).toBeNull()
+
+        Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+        document.dispatchEvent(new Event('visibilitychange'))
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(await readOfflineWindow<{ messages: DecryptedMessage[] }>(getActiveOfflineCacheScope(), idHidden)).not.toBeNull()
+
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+        const idPageHide = sessionId('idb-pagehide')
+        await persistViaTailSync(idPageHide, 2)
+        expect(await readOfflineWindow(getActiveOfflineCacheScope(), idPageHide)).toBeNull()
+
+        window.dispatchEvent(new Event('pagehide'))
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(await readOfflineWindow<{ messages: DecryptedMessage[] }>(getActiveOfflineCacheScope(), idPageHide)).not.toBeNull()
+    })
+
+    it('evicts the least recently written session beyond fifteen persisted IDB windows', async () => {
+        fakeIdb = installFakeIndexedDb()
+        const ids = Array.from({ length: 16 }, (_, i) => sessionId(`idb-lru-${i}`))
+        for (const [index, id] of ids.entries()) {
+            await persistViaTailSync(id, index + 1)
+            await vi.advanceTimersByTimeAsync(PERSIST_THROTTLE_MS + 20)
+        }
+        const stored = await listOfflineWindows(getActiveOfflineCacheScope())
+        expect(stored).toHaveLength(15)
+        expect(await readOfflineWindow(getActiveOfflineCacheScope(), ids[0]!)).toBeNull()
+        expect(await readOfflineWindow(getActiveOfflineCacheScope(), ids[15]!)).not.toBeNull()
+    })
+
+    it('migrates legacy hapi:message-window:v3:* entries from localStorage into IndexedDB and cleans them up', async () => {
+        fakeIdb = installFakeIndexedDb()
+        const id = sessionId('legacy-migrate')
+        const legacyKey = `hapi:message-window:v3:${id}`
+        localStorage.setItem(legacyKey, JSON.stringify({
+            messages: [makeAgentMessage({ id: 'migrated-msg', seq: 3, at: 3_000 })],
+            hasMore: true,
+            oldestPositionAt: 3_000,
+            oldestPositionSeq: 3,
+            newestPositionAt: 3_000,
+            newestPositionSeq: 3,
+            epoch: 2,
+            requiresLatestReset: false
+        }))
+        localStorage.setItem('hapi:message-window:v3:__lru__', JSON.stringify([id]))
+
+        const count = await migrateLegacyMessageWindowsToIdb()
+        expect(count).toBe(1)
+        expect(localStorage.getItem(legacyKey)).toBeNull()
+        expect(localStorage.getItem('hapi:message-window:v3:__lru__')).toBeNull()
+
+        const fromIdb = await readOfflineWindow<{ messages: DecryptedMessage[] }>(getActiveOfflineCacheScope(), id)
+        expect(fromIdb?.messages.map((m) => m.id)).toEqual(['migrated-msg'])
+    })
+
+    it('hydrates a window persisted in IndexedDB asynchronously and safely no-ops without indexedDB', async () => {
+        // Without indexedDB: safe no-op without throwing.
+        const noIdbSession = sessionId('no-idb-noop')
+        await expect(persistViaTailSync(noIdbSession, 1)).resolves.toBeUndefined()
+        await expect(vi.advanceTimersByTimeAsync(PERSIST_THROTTLE_MS + 50)).resolves.toBeDefined()
+
+        // With indexedDB: hydrates persisted window back into store.
+        fakeIdb = installFakeIndexedDb()
+        const id = sessionId('idb-hydrate')
+        await persistViaTailSync(id, 9)
+        await vi.advanceTimersByTimeAsync(PERSIST_THROTTLE_MS + 50)
+        // Simulate cold reload by clearing in-memory bookkeeping while leaving IDB intact.
+        resetWindowStorageBookkeepingForTests()
+        const hydrated = await hydrateMessageWindowFromIdb(id)
+        expect(hydrated).toBe(true)
+        expect(getMessageWindowState(id).messages.map((m) => m.id)).toContain('m-9')
+    })
+
+    // Legacy localStorage cleanup & storage-pressure relief for unmigrated entries.
     const storedWindow = (id: string, characters: number, cjk = false) =>
         JSON.stringify({ messages: [], pad: (cjk ? '中' : 'x').repeat(characters) })
     const lruKey = 'hapi:message-window:v3:__lru__'
     const windowKey = (id: string) => `hapi:message-window:v3:${id}`
 
-    describe('the share of localStorage the windows may hold', () => {
+    describe('legacy localStorage window budget and storage pressure relief', () => {
         const first = sessionId('budget-first')
         const second = sessionId('budget-second')
-        const fresh = sessionId('budget-fresh')
         beforeEach(() => {
             resetWindowStorageBookkeepingForTests()
             setWindowStorageBudgetBytesForTests(2_500)
@@ -3897,30 +4090,6 @@ describe('cross-restart window persistence (localStorage)', () => {
             expect(localStorage.getItem(windowKey(first))).toBeNull()
         })
 
-        it('makes room for a window being written, dropping the oldest that is not held in memory', async () => {
-            setWindowStorageBudgetBytesForTests(1_500)
-            await persistViaTailSync(fresh, 1)
-            await vi.advanceTimersByTimeAsync(200 + 50)
-            expect(localStorage.getItem(windowKey(first))).toBeNull()
-            expect(localStorage.getItem(windowKey(second))).not.toBeNull()
-            expect(localStorage.getItem(windowKey(fresh))).not.toBeNull()
-        })
-
-        it('when the store refuses the write anyway, gives up one window at a time until it fits', async () => {
-            setWindowStorageBudgetBytesForTests(null)
-            const setItem = Storage.prototype.setItem
-            // Full for as long as the oldest window is there: something else, not the windows, has the room.
-            vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
-                if (localStorage.getItem(windowKey(first)) !== null && key === windowKey(fresh)) throw new Error('quota')
-                return setItem.call(this, key, value)
-            })
-            await persistViaTailSync(fresh, 1)
-            await vi.advanceTimersByTimeAsync(200 + 50)
-            expect(localStorage.getItem(windowKey(first))).toBeNull()
-            expect(localStorage.getItem(windowKey(second))).not.toBeNull()
-            expect(localStorage.getItem(windowKey(fresh))).not.toBeNull()
-        })
-
         it('gives a window back to whatever else finds the store full', () => {
             expect(relieveStoragePressure()).toBe(true)
             expect(localStorage.getItem(windowKey(first))).toBeNull()
@@ -3941,5 +4110,152 @@ describe('cross-restart window persistence (localStorage)', () => {
         }))
         activateMessageWindow(id)
         expect(getMessageWindowState(id).messages.map((message) => message.id)).toContain('kept')
+    })
+})
+
+describe('R3-08 true delta SSE stream splicing & gap self-heal', () => {
+    it('splices stream-baseline and contiguous stream-delta frames in-place for text and reasoning', () => {
+        const id = sessionId('delta-splice')
+        applyStreamBaseline(id, {
+            type: 'stream-baseline',
+            sessionId: id,
+            streamId: 'st-text',
+            kind: 'text',
+            seq: 1,
+            offset: 5,
+            text: 'Hello',
+            createdAt: 1_000
+        })
+        expect(applyStreamDelta(id, {
+            type: 'stream-delta',
+            sessionId: id,
+            streamId: 'st-text',
+            kind: 'text',
+            seq: 2,
+            offset: 5,
+            delta: ' world',
+            createdAt: 1_000
+        })).toBe('applied')
+        // Duplicate chunk is idempotently ignored.
+        expect(applyStreamDelta(id, {
+            type: 'stream-delta',
+            sessionId: id,
+            streamId: 'st-text',
+            kind: 'text',
+            seq: 2,
+            offset: 5,
+            delta: ' world',
+            createdAt: 1_000
+        })).toBe('ignored')
+
+        // Fresh reasoning stream starting at offset 0.
+        expect(applyStreamDelta(id, {
+            type: 'stream-delta',
+            sessionId: id,
+            streamId: 'st-think',
+            kind: 'reasoning',
+            seq: 1,
+            offset: 0,
+            delta: 'Step 1',
+            createdAt: 1_100
+        })).toBe('applied')
+
+        const msgs = getMessageWindowState(id).messages
+        const textRow = msgs.find((m) => m.id === 'live-stream:st-text')
+        const thinkRow = msgs.find((m) => m.id === 'live-stream:st-think')
+        expect((textRow?.content as { content: { data: { message: string } } }).content.data.message).toBe('Hello world')
+        expect((thinkRow?.content as { content: { data: { message: string } } }).content.data.message).toBe('Step 1')
+
+        applyStreamEnd(id, {
+            type: 'stream-end',
+            sessionId: id,
+            streamId: 'st-text',
+            kind: 'text',
+            finalText: 'Hello world!',
+            reason: 'completed'
+        })
+        const finalized = getMessageWindowState(id).messages.find((m) => m.id === 'live-stream:st-text')
+        expect((finalized?.content as { content: { data: { message: string } } }).content.data.message).toBe('Hello world!')
+    })
+
+    it('detects non-contiguous offset jumps and automatically triggers tail sync self-healing', async () => {
+        const id = sessionId('delta-gap-heal')
+        const getMessages = vi.fn(async () => latestResponse(
+            [makeAgentMessage({ id: 'healed-1', seq: 10, at: 10_000 })],
+            { epoch: 1, hasMore: false }
+        ))
+        const api = createApi(getMessages)
+
+        applyStreamBaseline(id, {
+            type: 'stream-baseline',
+            sessionId: id,
+            streamId: 'st-gap',
+            kind: 'text',
+            seq: 1,
+            offset: 4,
+            text: 'abcd',
+            createdAt: 2_000
+        })
+        // Offset jumps from 4 to 10 -> triggers self-heal tail sync.
+        const outcome = applyStreamDelta(id, {
+            type: 'stream-delta',
+            sessionId: id,
+            streamId: 'st-gap',
+            kind: 'text',
+            seq: 3,
+            offset: 10,
+            delta: 'xyz',
+            createdAt: 2_000
+        }, api)
+        expect(outcome).toBe('gap')
+        await vi.waitFor(() => {
+            expect(getMessages).toHaveBeenCalledTimes(1)
+            expect(getMessageWindowState(id).messages.some((m) => m.id === 'healed-1')).toBe(true)
+        })
+    })
+})
+
+describe('R3-12 loadFullMessage single-flight expansion', () => {
+    it('replaces a truncated message in-place and deduplicates concurrent requests', async () => {
+        const id = sessionId('full-msg-expand')
+        const truncated: DecryptedMessage = {
+            ...makeAgentMessage({ id: 'msg-trunc', seq: 1, at: 1_000 }),
+            content: { role: 'agent', content: { type: 'text', text: 'preview...' } },
+            truncatedContent: { originalBytes: 120_000, fields: ['tool.output'] }
+        }
+        ingestIncomingMessages(id, [truncated])
+
+        let resolveFetch!: (value: { message: DecryptedMessage }) => void
+        const getMessage = vi.fn(() => new Promise<{ message: DecryptedMessage }>((resolve) => {
+            resolveFetch = resolve
+        }))
+        const api = {
+            ...createApi(vi.fn(async () => latestResponse([]))),
+            getMessage
+        } as unknown as ApiClient
+
+        // Fire two concurrent expansion calls -> single-flight guarantees 1 HTTP request.
+        const p1 = loadFullMessage(api, id, 'msg-trunc')
+        const p2 = loadFullMessage(api, id, 'msg-trunc')
+        expect(getMessage).toHaveBeenCalledTimes(1)
+        expect(getMessage).toHaveBeenCalledWith(id, 'msg-trunc')
+
+        const fullRow: DecryptedMessage = {
+            ...makeAgentMessage({ id: 'msg-trunc', seq: 1, at: 1_000 }),
+            content: { role: 'agent', content: { type: 'text', text: 'full untruncated body' } }
+        }
+        resolveFetch({ message: fullRow })
+
+        const [r1, r2] = await Promise.all([p1, p2])
+        expect(r1).toEqual(fullRow)
+        expect(r2).toEqual(fullRow)
+
+        const stored = getMessageWindowState(id).messages.find((m) => m.id === 'msg-trunc')
+        expect(stored?.truncatedContent).toBeUndefined()
+        expect((stored?.content as { content: { text: string } }).content.text).toBe('full untruncated body')
+
+        // Subsequent call on already-untruncated message short-circuits without hitting network.
+        await loadFullMessage(api, id, 'msg-trunc')
+        expect(getMessage).toHaveBeenCalledTimes(1)
     })
 })

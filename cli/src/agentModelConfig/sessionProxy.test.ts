@@ -1,14 +1,24 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { hubEntriesFromEnv, HAPI_HUB_ENTRIES_ENV } from './launchResolution'
-import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
+import {
+    MODEL_RELAY_ACCEPT_ENCODING_HEADER,
+    MODEL_RELAY_BODY_ENCODING_HEADER,
+    MODEL_RELAY_CAPS_HEADER,
+    MODEL_RELAY_FRAME,
+    MODEL_RELAY_MODEL_HEADER,
+    MODEL_RELAY_RAW_BYTES_HEADER,
+} from '@hapi/protocol/modelCatalog'
 import { HubEntryManager, getSharedHubEntryManager, resetSharedHubEntryManagerForTests, setSharedHubEntryManager } from '@/api/hubEntryManager'
 import {
+    RELAY_CAPS_TTL_MS,
     SessionModelProxy,
     extractClaudeProxyUpstream,
     mergeLoopbackNoProxy,
 } from './sessionProxy'
+import { safeZstdDecompressRelay, zstdCompressRelay } from './relayFrames'
 
 /** One frame of the hub's entry, as it writes it: a type byte, the payload's length (4 bytes, big-endian), the payload. */
 function relayFrame(type: number, payload: string | Uint8Array): Buffer {
@@ -1066,5 +1076,182 @@ describe('the hub has more than one entry, and the runner moves', () => {
         expect(asked).toEqual([`https://hub.example.com${PATH}`])
         expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
         expect(proxy.abortInFlight()).toBe(0)
+    })
+})
+
+describe('SessionModelProxy: zero-RTT zstd capability negotiation & request compression (R3-07)', () => {
+    const servers: Server[] = []
+    const proxies: SessionModelProxy[] = []
+
+    afterEach(async () => {
+        while (proxies.length > 0) await proxies.pop()!.close()
+        while (servers.length > 0) {
+            const srv = servers.pop()!
+            await new Promise<void>((resolve) => srv.close(() => resolve()))
+        }
+    })
+
+    async function startRawUpstream(handler: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void): Promise<string> {
+        const srv = createServer((req, res) => {
+            const chunks: Buffer[] = []
+            req.on('data', (c: Buffer) => chunks.push(c))
+            req.on('end', () => handler(req, res, Buffer.concat(chunks)))
+        })
+        await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()))
+        servers.push(srv)
+        const addr = srv.address() as AddressInfo
+        return `http://127.0.0.1:${addr.port}`
+    }
+
+    it('sends plaintext on first request, caches X-Hapi-Relay-Caps, compresses >= 4 KiB requests with model header, decodes DATA_ZSTD, and respects TTL + downgrade', async () => {
+        let now = 1_000_000
+        let advertiseCaps: string | null = 'req-zstd,down-zstd'
+        const seen: Array<{ headers: IncomingMessage['headers']; body: Buffer }> = []
+        const hub = await startRawUpstream((req, res, body) => {
+            seen.push({ headers: req.headers, body })
+            const resHeaders: Record<string, string> = { 'content-type': FRAMED, 'cache-control': 'no-cache' }
+            if (advertiseCaps !== null) resHeaders[MODEL_RELAY_CAPS_HEADER] = advertiseCaps
+            res.writeHead(200, resHeaders)
+            res.write(relayHead(200, { 'content-type': 'text/event-stream' }))
+            const answerText = 'data: ' + 'hello-relay-zstd '.repeat(120) + '\n\n'
+            if (req.headers[MODEL_RELAY_ACCEPT_ENCODING_HEADER] === 'zstd') {
+                const compressed = zstdCompressRelay(new TextEncoder().encode(answerText), 1)!
+                res.write(relayFrame(MODEL_RELAY_FRAME.DATA_ZSTD, compressed))
+            } else {
+                res.write(relayData(answerText))
+            }
+            res.write(relayEnd())
+            res.end()
+        })
+
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: `${hub}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sess-tok-1234567890' },
+            now: () => now,
+        })
+        proxies.push(proxy)
+
+        const bigPayload = JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'prompt-text '.repeat(600) }] })
+        expect(Buffer.byteLength(bigPayload)).toBeGreaterThan(4096)
+
+        // 1) First request: no cached caps -> plaintext, no zstd headers.
+        const r1 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: bigPayload,
+        })
+        expect(r1.status).toBe(200)
+        expect(r1.headers.get(MODEL_RELAY_CAPS_HEADER)).toBeNull()
+        expect(await r1.text()).toContain('hello-relay-zstd')
+        expect(seen[0]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[0]!.headers[MODEL_RELAY_ACCEPT_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[0]!.body.toString('utf8')).toBe(bigPayload)
+
+        // 2) Second request >= 4 KiB: cached caps -> zstd compressed + raw-bytes + model + accept-encoding + DATA_ZSTD decoded!
+        const r2 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: bigPayload,
+        })
+        expect(r2.status).toBe(200)
+        expect(await r2.text()).toBe('data: ' + 'hello-relay-zstd '.repeat(120) + '\n\n')
+        expect(seen[1]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBe('zstd')
+        expect(seen[1]!.headers[MODEL_RELAY_RAW_BYTES_HEADER]).toBe(String(Buffer.byteLength(bigPayload)))
+        expect(seen[1]!.headers[MODEL_RELAY_MODEL_HEADER]).toBe('claude-sonnet-4-6')
+        expect(seen[1]!.headers[MODEL_RELAY_ACCEPT_ENCODING_HEADER]).toBe('zstd')
+        expect(seen[1]!.body.byteLength).toBeLessThan(Buffer.byteLength(bigPayload))
+        expect(new TextDecoder().decode(safeZstdDecompressRelay(seen[1]!.body))).toBe(bigPayload)
+
+        // 3) Small request < 4 KiB: NOT compressed, but still advertises accept-encoding: zstd.
+        const smallPayload = JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] })
+        const r3 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: smallPayload,
+        })
+        expect(r3.status).toBe(200)
+        await r3.text()
+        expect(seen[2]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[2]!.headers[MODEL_RELAY_ACCEPT_ENCODING_HEADER]).toBe('zstd')
+        expect(seen[2]!.body.toString('utf8')).toBe(smallPayload)
+
+        // 4) Incompressible request >= 4 KiB: compressed >= raw, so sent uncompressed without body-encoding header.
+        const incompressible = randomBytes(5000)
+        const r4 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/octet-stream' },
+            body: incompressible,
+        })
+        expect(r4.status).toBe(200)
+        await r4.text()
+        expect(seen[3]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+        expect(Buffer.compare(seen[3]!.body, incompressible)).toBe(0)
+
+        // 5) Downgrade: Hub stops advertising X-Hapi-Relay-Caps -> cache cleared immediately on framed response.
+        advertiseCaps = null
+        const r5 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: smallPayload,
+        })
+        expect(r5.status).toBe(200)
+        await r5.text()
+        const r6 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: bigPayload,
+        })
+        expect(r6.status).toBe(200)
+        await r6.text()
+        expect(seen[5]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[5]!.headers[MODEL_RELAY_ACCEPT_ENCODING_HEADER]).toBeUndefined()
+
+        // 6) Re-enable caps, populate cache, then expire TTL (10 minutes) -> falls back to plaintext.
+        advertiseCaps = 'req-zstd,down-zstd'
+        await (await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: smallPayload,
+        })).text()
+        now += RELAY_CAPS_TTL_MS + 1
+        await (await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+            body: bigPayload,
+        })).text()
+        expect(seen[7]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[7]!.headers[MODEL_RELAY_ACCEPT_ENCODING_HEADER]).toBeUndefined()
+    })
+
+    it('never compresses or sends x-hapi-relay-* headers to direct non-relay gateways and strips spoofed client headers', async () => {
+        const seen: Array<{ headers: IncomingMessage['headers']; body: Buffer }> = []
+        const directGw = await startRawUpstream((req, res, body) => {
+            seen.push({ headers: req.headers, body })
+            res.writeHead(200, { 'content-type': 'application/json', [MODEL_RELAY_CAPS_HEADER]: 'req-zstd,down-zstd' })
+            res.end(JSON.stringify({ ok: true }))
+        })
+        const proxy = await SessionModelProxy.start({
+            claude: { baseUrl: directGw, authEnvName: 'ANTHROPIC_API_KEY', apiKey: 'sk-direct-real' },
+        })
+        proxies.push(proxy)
+
+        const bigPayload = JSON.stringify({ model: 'm1', text: 'repeat '.repeat(1000) })
+        for (let i = 0; i < 2; i += 1) {
+            const res = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${proxy.token}`,
+                    'content-type': 'application/json',
+                    [MODEL_RELAY_BODY_ENCODING_HEADER]: 'zstd',
+                },
+                body: bigPayload,
+            })
+            expect(res.status).toBe(200)
+            expect(res.headers.get(MODEL_RELAY_CAPS_HEADER)).toBeNull()
+            await res.text()
+        }
+        expect(seen[0]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[1]!.headers[MODEL_RELAY_BODY_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[1]!.headers[MODEL_RELAY_ACCEPT_ENCODING_HEADER]).toBeUndefined()
+        expect(seen[1]!.body.toString('utf8')).toBe(bigPayload)
     })
 })

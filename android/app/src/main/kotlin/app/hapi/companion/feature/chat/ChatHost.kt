@@ -41,6 +41,9 @@ import app.hapi.companion.feature.sessions.LocalSessionActionFailures
 import app.hapi.companion.feature.sessions.SessionActionFailure
 import app.hapi.companion.feature.chat.blocks.*
 import app.hapi.companion.feature.chat.composer.DictationController
+import app.hapi.companion.feature.chat.voice.VoiceAssistantController
+import app.hapi.companion.feature.settings.ChatShortcuts
+import app.hapi.companion.feature.settings.VoiceInputMode
 import app.hapi.companion.feature.share.ShareSeedConsumer
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
@@ -71,6 +74,9 @@ internal fun ChatHost(
     onOpenTerminal: (() -> Unit)?,
     /** Agent PTY panel VM; null in tests/previews without a hub graph. */
     agentTerminal: app.hapi.companion.feature.agentterminal.AgentTerminalViewModel? = null,
+    voiceAssistant: VoiceAssistantController? = null,
+    voiceInputMode: VoiceInputMode = VoiceInputMode.DICTATION,
+    chatShortcuts: ChatShortcuts = ChatShortcuts.DEFAULT,
 ) {
     val navigation = rememberNavController()
     val entry by navigation.currentBackStackEntryAsState()
@@ -124,6 +130,7 @@ internal fun ChatHost(
         object : ChatInspectionActions {
             override fun openTool(id: String) {
                 pauseReading()
+                viewModel.ensureFullMessageForBlock(id)
                 viewModel.inspection.retainTool(id)
                 val process = viewModel.inspection.tool(id)?.value?.let(::opensToolProcess) == true
                 navigation.navigate("${if (process) "process" else "tool"}/${Uri.encode(id)}")
@@ -135,6 +142,7 @@ internal fun ChatHost(
             }
             override fun openMessage(id: String) {
                 pauseReading()
+                viewModel.ensureFullMessageForBlock(id)
                 viewModel.inspection.retainMessage(id)
                 navigation.navigate("message/${Uri.encode(id)}")
             }
@@ -159,7 +167,13 @@ internal fun ChatHost(
         handledReset = reset
     }
     val interactions = remember(state.flavor, state.permissionOverrides, viewModel) {
-        ChatInteractions(state.flavor, state.permissionOverrides, viewModel::resolvePermission, viewModel::retryFailedMessage)
+        ChatInteractions(
+            flavor = state.flavor,
+            permissionOverrides = state.permissionOverrides,
+            resolvePermission = viewModel::resolvePermission,
+            retryFailedMessage = viewModel::retryFailedMessage,
+            ensureFullMessage = viewModel::ensureFullMessageForBlock,
+        )
     }
     val openFile: (String, Int?) -> Unit = { path, line -> pauseReading(); onOpenFile(path, line) }
     CompositionLocalProvider(
@@ -185,7 +199,11 @@ internal fun ChatHost(
                     composable("thread") {
                         ChatScreen(
                             viewModel, media, onBack, toasts = toasts,
-                            dictation = dictation, onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
+                            dictation = dictation,
+                            voiceAssistant = voiceAssistant,
+                            voiceInputMode = voiceInputMode,
+                            chatShortcuts = chatShortcuts,
+                            onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
                             onOpenSession = { pauseReading(); onOpenSession(it) },
                             onOpenScratchlist = onOpenScratchlist?.let { open -> { pauseReading(); open() } },
                             sessionExport = sessionExport,

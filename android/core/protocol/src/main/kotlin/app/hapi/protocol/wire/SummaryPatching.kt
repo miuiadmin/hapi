@@ -158,6 +158,8 @@ object SummaryPatching {
             hapiMcpUrl = metadata.hapiMcpUrl,
             codexImportedAt = metadata.codexImportedAt,
             lastModelError = metadata.lastModelError,
+            externalRefs = metadata.externalRefs,
+            supersededBySessionId = metadata.supersededBySessionId,
         )
     }
 

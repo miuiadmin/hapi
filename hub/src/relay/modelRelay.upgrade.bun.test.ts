@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterAll, afterEach, describe, expect, it } from 'bun:test'
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { connect } from 'node:net'
@@ -406,43 +406,171 @@ describe('the relay of this build behind a real Bun server, and the runner that 
 })
 
 describe('a handover on one machine: the new runner starts while the old one, of the build in production, is still there', () => {
+    // Shared HAPI_HOME for CLI logger singleton across tests in this suite (logger caches its log path at first import).
+    const cliHome = mkdtempSync(join(tmpdir(), 'hapi-relay-handover-'))
+    afterAll(() => {
+        rmSync(cliHome, { recursive: true, force: true })
+    })
+
     it('the old one takes the socket back each time it is let go of, until it goes out — and the new runner is back within three seconds of that', async () => {
         // The runner of this build, loaded here (not imported: the hub's type check does not reach into the cli), with a home of its own.
-        const home = mkdtempSync(join(tmpdir(), 'hapi-relay-handover-'))
-        process.env.HAPI_HOME = home
+        process.env.HAPI_HOME = cliHome
+        const cliSource = join(import.meta.dir, '..', '..', '..', 'cli', 'src')
+        const { configuration } = (await import(join(cliSource, 'configuration.ts'))) as { configuration: { _setCliApiToken: (token: string) => void } }
+        configuration._setCliApiToken('fixture-token')
+        const { startRunnerRelay } = (await import(join(cliSource, 'modelRelay', 'runnerRelay.ts'))) as { startRunnerRelay: (deps: unknown) => RunnerLike }
+        const { relay, port } = make({ drainTimeoutMs: 5_000 })
+        const base = `http://127.0.0.1:${port}`
+        const old = oldRunner(port, 'm-work')
+        await until(() => relay.isConnected('m-work') && old.connected(), 'the old runner connected', 5_000)
+        // Keys in memory only, and none: nothing is read from any directory, and no call is made.
+        const keys = { held: async () => [], stamp: async () => 'stamp' }
+        let made = 0
+        const fresh = startRunnerRelay({
+            machineId: 'm-work', keys, hubEntry: () => base, silenceMs: 3_000, pingMs: 100,
+            socketFactory: (url: string, headers: Record<string, string>) => { made += 1; return new WebSocket(url, { headers }) },
+        })
+        await until(() => fresh.connected(), 'the new runner connected', 5_000)
+        // The two run side by side for a moment, each taking the socket back from the other; then the old one goes out, as a runner being replaced does.
+        await sleep(2_500)
+        const wentOutAt = Date.now()
+        const socketsByThen = { fresh: made, old: old.sockets() }
+        old.stop()
+        await until(() => fresh.connected(), 'the new runner connected again', 10_000)
+        const gap = Date.now() - wentOutAt
+        // A runner that has just started, replaced, tries again after 1, 2 and 4 seconds: with the old one going out within seconds, the machine is without a relay socket for a second or two — not the ten to thirty it would wait once those are used up.
+        expect(gap).toBeLessThan(3_000)
+        await sleep(1_500)
+        expect(fresh.connected()).toBe(true)
+        console.log(`[relay upgrade] handover: the new runner was back ${gap} ms after the old one went out (by then ${socketsByThen.fresh} socket(s) of the new runner's, ${socketsByThen.old} of the old one's)`)
+        await fresh.stop()
+        relay.stopTimers()
+    }, 30_000)
+
+    it('end-to-end 3-hop (SessionModelProxy -> Hub -> RunnerRelay -> Gateway): negotiates zstd zero-RTT, passes compressed req & coalesced DATA_ZSTD zero-decompress through Hub', async () => {
+        process.env.HAPI_HOME = cliHome
+        let upstreamServer: ReturnType<typeof Bun.serve> | null = null
+        let proxy: { claudeBaseUrl: string; token: string; close: () => Promise<void> } | null = null
+        let runner: RunnerLike | null = null
         try {
+            const seenUpstream: Array<{ headers: Record<string, string>; body: string }> = []
+            const sseChunks = [
+                'event: message_start\ndata: {"type":"message_start"}\n\n',
+                ...Array.from({ length: 12 }, (_, i) => `event: delta\ndata: {"i":${i},"text":"${'e2e-stream-token '.repeat(15)}"}\n\n`),
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]
+            upstreamServer = Bun.serve({
+                hostname: '127.0.0.1',
+                port: 0,
+                async fetch(req) {
+                    const hdrs: Record<string, string> = {}
+                    req.headers.forEach((v, k) => { hdrs[k.toLowerCase()] = v })
+                    seenUpstream.push({ headers: hdrs, body: await req.text() })
+                    const stream = new ReadableStream<Uint8Array>({
+                        async start(controller) {
+                            controller.enqueue(utf8.encode(sseChunks[0]!))
+                            await sleep(5)
+                            for (const chunk of sseChunks.slice(1, -1)) controller.enqueue(utf8.encode(chunk))
+                            await sleep(25)
+                            controller.enqueue(utf8.encode(sseChunks.at(-1)!))
+                            controller.close()
+                        },
+                    })
+                    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+                },
+            })
+            const gwBase = `http://127.0.0.1:${upstreamServer.port}`
             const cliSource = join(import.meta.dir, '..', '..', '..', 'cli', 'src')
             const { configuration } = (await import(join(cliSource, 'configuration.ts'))) as { configuration: { _setCliApiToken: (token: string) => void } }
             configuration._setCliApiToken('fixture-token')
             const { startRunnerRelay } = (await import(join(cliSource, 'modelRelay', 'runnerRelay.ts'))) as { startRunnerRelay: (deps: unknown) => RunnerLike }
-            const { relay, port } = make({ drainTimeoutMs: 5_000 })
-            const base = `http://127.0.0.1:${port}`
-            const old = oldRunner(port, 'm-work')
-            await until(() => relay.isConnected('m-work') && old.connected(), 'the old runner connected', 5_000)
-            // Keys in memory only, and none: nothing is read from any directory, and no call is made.
-            const keys = { held: async () => [], stamp: async () => 'stamp' }
-            let made = 0
-            const fresh = startRunnerRelay({
-                machineId: 'm-work', keys, hubEntry: () => base, silenceMs: 3_000, pingMs: 100,
-                socketFactory: (url: string, headers: Record<string, string>) => { made += 1; return new WebSocket(url, { headers }) },
+            const { SessionModelProxy } = (await import(join(cliSource, 'agentModelConfig', 'sessionProxy.ts'))) as {
+                SessionModelProxy: { start: (opts: unknown) => Promise<{ claudeBaseUrl: string; token: string; close: () => Promise<void> }> }
+            }
+
+            const e2eCatalog: ModelCatalog = {
+                revision: 1,
+                updatedAt: 1,
+                sources: [
+                    { id: WORK, name: 'Work', baseUrl: gwBase, discoveredAt: null, claude: { authEnvName: 'ANTHROPIC_API_KEY', context1m: false }, dsh: {} },
+                ],
+                models: [],
+                machines: { 'm-work': { name: 'Work', collectedAt: 1, claude: { status: 'managed', ownSourceId: WORK, seats: {} } } },
+            }
+            const relay = new ModelRelayService()
+            relay.setCatalog(e2eCatalog)
+            relays.push(relay)
+            const hub = startHub(relay)
+            hubs.push(hub)
+            const hubBase = `http://127.0.0.1:${hub.port}`
+
+            const keys = {
+                held: async () => [{ agent: 'claude', protocol: 'anthropic-messages', baseUrl: gwBase, value: 'sk-e2e-test-key' }],
+                stamp: async () => 'stamp',
+            }
+            runner = startRunnerRelay({
+                machineId: 'm-work',
+                keys,
+                hubEntry: () => hubBase,
+                downCoalesceMs: 15,
+                socketFactory: (url: string, headers: Record<string, string>) => new WebSocket(url, { headers }),
             })
-            await until(() => fresh.connected(), 'the new runner connected', 5_000)
-            // The two run side by side for a moment, each taking the socket back from the other; then the old one goes out, as a runner being replaced does.
-            await sleep(2_500)
-            const wentOutAt = Date.now()
-            const socketsByThen = { fresh: made, old: old.sockets() }
-            old.stop()
-            await until(() => fresh.connected(), 'the new runner connected again', 10_000)
-            const gap = Date.now() - wentOutAt
-            // A runner that has just started, replaced, tries again after 1, 2 and 4 seconds: with the old one going out within seconds, the machine is without a relay socket for a second or two — not the ten to thirty it would wait once those are used up.
-            expect(gap).toBeLessThan(3_000)
-            await sleep(1_500)
-            expect(fresh.connected()).toBe(true)
-            console.log(`[relay upgrade] handover: the new runner was back ${gap} ms after the old one went out (by then ${socketsByThen.fresh} socket(s) of the new runner's, ${socketsByThen.old} of the old one's)`)
-            await fresh.stop()
-            relay.stopTimers()
+            await until(() => runner!.connected() && relay.isConnected('m-work'), 'runner connected', 5_000)
+            // Wait a tick for the runner's `hello` control frame to be processed by Hub.
+            await sleep(20)
+
+            const sessionToken = relay.tokenFor({ sessionId: 's-e2e', machine: 'm-home', gateways: [{ sourceId: WORK, agent: 'claude' }] })
+            // Allow registration frame to reach runner.
+            await sleep(20)
+
+            proxy = await SessionModelProxy.start({
+                claude: { baseUrl: `${hubBase}/cli/model-call/claude/${WORK}`, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: sessionToken },
+            })
+
+            const bigPrompt = JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'e2e-context-block '.repeat(500) }] })
+            const expectedSse = sseChunks.join('')
+
+            // Call 1: cold cache -> plaintext request, learns X-Hapi-Relay-Caps: req-zstd,down-zstd.
+            const res1 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+                body: bigPrompt,
+            })
+            expect(res1.status).toBe(200)
+            expect(await res1.text()).toBe(expectedSse)
+
+            // Call 2: warm cache -> zstd request + zero-decompress Hub passthrough + coalesced DATA_ZSTD downstream!
+            const res2 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+                body: bigPrompt,
+            })
+            expect(res2.status).toBe(200)
+            expect(await res2.text()).toBe(expectedSse)
+
+            expect(seenUpstream).toHaveLength(2)
+            expect(seenUpstream[0]!.body).toBe(bigPrompt)
+            expect(seenUpstream[1]!.body).toBe(bigPrompt)
+            expect(seenUpstream[1]!.headers['authorization']).toBe('Bearer sk-e2e-test-key')
+            expect(Object.keys(seenUpstream[1]!.headers).some((k) => k.startsWith('x-hapi-relay-'))).toBe(false)
+
+            // Hub audit rows (newest first): Call 2 used reqEncoding='zstd' (wireBytesIn << bytesIn) and downCompressed=true; Call 1 was plaintext.
+            const auditRows = relay.recentCalls()
+            expect(auditRows).toHaveLength(2)
+            expect(auditRows[0]).toMatchObject({
+                model: 'claude-sonnet-4-6',
+                end: 'ok',
+                bytesIn: utf8.encode(bigPrompt).byteLength,
+                reqEncoding: 'zstd',
+                downCompressed: true,
+            })
+            expect(auditRows[0]!.wireBytesIn!).toBeLessThan(auditRows[0]!.bytesIn)
+            expect(auditRows[1]!.reqEncoding).toBeUndefined()
+            expect(auditRows[1]!.downCompressed).toBeUndefined()
         } finally {
-            rmSync(home, { recursive: true, force: true })
+            await proxy?.close()
+            await runner?.stop()
+            upstreamServer?.stop(true)
         }
     }, 30_000)
 })

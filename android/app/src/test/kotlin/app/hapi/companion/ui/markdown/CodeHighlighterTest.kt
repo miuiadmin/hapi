@@ -179,4 +179,21 @@ class CodeHighlighterTest {
         assertEquals("constant", got["null"])
         assertEquals("constant", got["\"x\""])
     }
+
+    @Test fun `R3-11 operators regexes are cached and not recompiled per call`() {
+        assertTrue(CodeHighlighter.operators(true) === CodeHighlighter.operators(true))
+        assertTrue(CodeHighlighter.operators(false) === CodeHighlighter.operators(false))
+        assertTrue(CodeHighlighter.operators(true) !== CodeHighlighter.operators(false))
+    }
+
+    @Test fun `R3-11 truncateCollapsedPreview bounds lines and characters for collapsed CodeBlock`() {
+        val longLines = (1..100).joinToString("\n") { "line $it" }
+        val truncatedByLines = truncateCollapsedPreview(longLines, maxLines = 24, maxChars = 10_000)
+        assertEquals(24, truncatedByLines.count { it == '\n' } + 1)
+        assertTrue(truncatedByLines.endsWith("line 24"))
+
+        val singleHugeLine = "x".repeat(5_000)
+        val truncatedByChars = truncateCollapsedPreview(singleHugeLine, maxLines = 24, maxChars = 2_400)
+        assertEquals(2_400, truncatedByChars.length)
+    }
 }

@@ -1,5 +1,5 @@
 import type { TelemetryLevel } from '@hapi/protocol/telemetry'
-import { TELEMETRY_SELF_HEADER } from '@hapi/protocol/telemetry'
+import { TELEMETRY_SELF_HEADER } from './protocol'
 import { resolveLiveBaseUrl } from './device'
 import {
     LEVEL_REFRESH_MS,

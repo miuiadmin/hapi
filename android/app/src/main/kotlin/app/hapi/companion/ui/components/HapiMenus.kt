@@ -32,7 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -216,7 +216,7 @@ internal fun menuPositionProvider(kind: HapiMenuKind, anchor: HapiMenuAnchor, de
  * which is what a popup opened from inside it needs to place itself on the
  * screen. Null until the window is placed, and outside a menu.
  */
-val LocalPopupWindowOffset: ProvidableCompositionLocal<IntOffset?> = staticCompositionLocalOf { null }
+val LocalPopupWindowOffset: ProvidableCompositionLocal<IntOffset?> = compositionLocalOf { null }
 
 /** A provider that also tells where it put the popup and whether it opened above its anchor. */
 private class RecordingPositionProvider(

@@ -974,6 +974,12 @@ export function reduceTimeline(
                             if (!existing.sourceMessageIds.includes(msg.id)) {
                                 existing.sourceMessageIds.push(msg.id)
                             }
+                            if (msg.truncatedContent) {
+                                existing.truncatedMessageIds ??= []
+                                if (!existing.truncatedMessageIds.includes(msg.id)) {
+                                    existing.truncatedMessageIds.push(msg.id)
+                                }
+                            }
                             existing.text = c.text
                             existing.usage = msg.usage
                             existing.model = msg.model
@@ -994,6 +1000,7 @@ export function reduceTimeline(
                         // while preserving every source row for search jumps.
                         id: streamId ?? `${msg.id}:${idx}`,
                         sourceMessageIds: [msg.id],
+                        ...(msg.truncatedContent ? { truncatedMessageIds: [msg.id] } : {}),
                         localId: msg.localId,
                         createdAt: msg.createdAt,
                         invokedAt: msg.invokedAt,
@@ -1074,6 +1081,13 @@ export function reduceTimeline(
                         permission,
                         agentTimestamp: msg.agentTimestamp
                     })
+
+                    if (msg.truncatedContent) {
+                        block.truncatedMessageIds ??= []
+                        if (!block.truncatedMessageIds.includes(msg.id)) {
+                            block.truncatedMessageIds.push(msg.id)
+                        }
+                    }
 
                     if (isObject(msg.meta) && typeof msg.meta.codexTurnId === 'string') {
                         if (!isObject(block.meta) || block.meta.codexTurnId !== msg.meta.codexTurnId) block.roundSummary = undefined
@@ -1167,6 +1181,13 @@ export function reduceTimeline(
                         // execCompletedAt (the result stamp) → a bogus 0 duration
                         // instead of the correct hub-time fallback.
                     })
+
+                    if (msg.truncatedContent) {
+                        block.truncatedMessageIds ??= []
+                        if (!block.truncatedMessageIds.includes(msg.id)) {
+                            block.truncatedMessageIds.push(msg.id)
+                        }
+                    }
 
                     block.tool = {
                         ...block.tool,

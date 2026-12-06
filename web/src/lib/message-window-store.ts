@@ -12,6 +12,21 @@ import { onStoragePressure } from '@/lib/storagePressure'
 import { telemetryClient } from '@/lib/telemetryClient'
 import { RECONCILE_MAX_IDS, RECONCILE_MIN_LABELLED_ROWS, markReconcilePage } from '@/api/reconcilePage'
 import { cancelSessionOpenSettle, noteSessionOpenPage, noteSessionOpenSync } from '@/lib/sessionOpenTrace'
+import {
+    registerMessageWindowBridge,
+    type StreamBaselineEvent,
+    type StreamDeltaEvent,
+    type StreamDeltaOutcome,
+    type StreamEndEvent
+} from '@/lib/windowStoreBridge'
+import {
+    deleteOfflineWindow,
+    estimateStructuredBytes,
+    getActiveOfflineCacheScope,
+    isIndexedDbAvailable,
+    readOfflineWindow,
+    writeOfflineWindow
+} from '@/lib/offlineCache'
 
 export type MessageViewMode = 'tail' | 'history'
 
@@ -189,6 +204,17 @@ const states = new Map<string, InternalState>()
 const sessionAccessOrder = new Map<string, true>()
 const listeners = new Map<string, Set<() => void>>()
 const tailSyncControllers = new Map<string, TailSyncController>()
+const lastApiBySession = new Map<string, ApiClient>()
+
+type ActiveDeltaStream = {
+    streamId: string
+    kind: 'text' | 'reasoning'
+    seq: number
+    text: string
+    createdAt: number
+}
+const activeStreams = new Map<string, ActiveDeltaStream>()
+const inFlightFullMessages = new Map<string, Promise<DecryptedMessage | null>>()
 
 /**
  * The tail sync in flight for a session, and the paging request in flight for it (an older
@@ -278,7 +304,7 @@ const openReconciles = new Map<string, OpenReconcile>()
 
 export const MAX_RETAINED_INACTIVE_WINDOWS = 12
 const NOTIFY_THROTTLE_MS = 150
-const PERSIST_THROTTLE_MS = 200
+export const PERSIST_THROTTLE_MS = 1_500
 const STORAGE_KEY_PREFIX = 'hapi:message-window:v3:'
 // Legacy v2 windows (pre-v3 persistence line) may still be on disk; reload
 // pruning and capacity accounting must see them too.
@@ -288,14 +314,11 @@ const LEGACY_STORAGE_KEY_PREFIX = 'hapi:message-window:v2:'
 // reconcile runs. sessionStorage keeps a same-tab fallback for environments
 // where localStorage access throws (private mode).
 const WINDOW_STORAGE_LRU_KEY = `${STORAGE_KEY_PREFIX}__lru__`
-const WINDOW_STORAGE_MAX_SESSIONS = 12
-const WINDOW_STORAGE_MAX_BYTES = 1_000_000
 /**
- * How much of localStorage the persisted windows may hold between them, in UTF-16 bytes (a CJK character
- * counts two). The least an engine gives an origin is 5 MiB, and the rest has to stay free for everything else
- * the app keeps there. Read marks above all: they are written through localStorage before they are sent, so in
- * a full store a conversation could no longer be marked read at all (2026-11-28: a phone whose twelve windows
- * filled it, and every unread dot stayed).
+ * Legacy localStorage window budget (kept only for one-time startup pruning /
+ * storage-pressure relief of unmigrated `hapi:message-window:v3:*` entries).
+ * Active window persistence uses IndexedDB (`offlineCache.ts`) with a 5 MiB
+ * per-window / 40 MiB total LRU budget.
  */
 const WINDOW_STORAGE_BUDGET_BYTES = 4 * 1024 * 1024
 let windowStorageBudgetBytes = WINDOW_STORAGE_BUDGET_BYTES
@@ -314,7 +337,7 @@ const tabStorage: WindowStorage | null = (() => {
         return null
     }
 })()
-/** Sessions persisted for instant re-entry, most recent last. */
+/** Legacy localStorage LRU ids (for migration & storage-pressure relief only). */
 let lruSessionIds: string[] | null = null
 function readLru(): string[] {
     if (lruSessionIds !== null) return lruSessionIds
@@ -332,30 +355,24 @@ function writeLru(ids: string[]): void {
     lruSessionIds = ids
     if (!windowStorage) return
     try {
-        windowStorage.setItem(WINDOW_STORAGE_LRU_KEY, JSON.stringify(ids))
+        if (ids.length === 0) {
+            windowStorage.removeItem(WINDOW_STORAGE_LRU_KEY)
+        } else {
+            windowStorage.setItem(WINDOW_STORAGE_LRU_KEY, JSON.stringify(ids))
+        }
     } catch {
     }
-}
-function touchLru(sessionId: string): void {
-    const ids = readLru().filter((id) => id !== sessionId)
-    ids.push(sessionId)
-    while (ids.length > WINDOW_STORAGE_MAX_SESSIONS) {
-        const evicted = ids.shift()
-        if (evicted !== undefined && windowStorage) {
-            windowBytes?.set(evicted, 0)
-            try {
-                windowStorage.removeItem(`${STORAGE_KEY_PREFIX}${evicted}`)
-            } catch {
-            }
-        }
-    }
-    writeLru(ids)
 }
 function forgetLru(sessionId: string): void {
     writeLru(readLru().filter((id) => id !== sessionId))
 }
 const pendingNotifySessionIds = new Set<string>()
 const pendingPersistSessionIds = new Set<string>()
+const idbPersistedBytes = new Map<string, number>()
+const preloadedIdbWindows = new Map<string, PersistedMessageWindowState>()
+const hydratingIdbSessionIds = new Set<string>()
+let persistenceFlushListenersInstalled = false
+let legacyMigrationStarted = false
 let notifyRafId: ReturnType<typeof requestAnimationFrame> | null = null
 let notifyTimerId: ReturnType<typeof setTimeout> | null = null
 let persistTimerId: ReturnType<typeof setTimeout> | null = null
@@ -485,21 +502,9 @@ function oldestDroppableWindow(exceptSessionId: string | undefined, includeHeld:
     return null
 }
 
-/** Leaves room for a window of this size under the budget, dropping the oldest windows that may be dropped. */
-function makeRoomFor(sessionId: string, bytes: number): void {
-    let total = persistedWindowTotal(sessionId)
-    while (total + bytes > windowStorageBudgetBytes) {
-        const oldest = oldestDroppableWindow(sessionId, false)
-        if (oldest === null) return
-        total -= persistedWindowBytes(oldest)
-        removePersistedRaw(oldest)
-    }
-}
-
 /**
- * Drops the oldest persisted windows until they hold no more than the budget, and says how many went. Runs
- * once as the app starts, for a store filled before there was a budget; never touches a conversation held in
- * memory.
+ * Drops the oldest legacy localStorage windows until they hold no more than the budget, and says how many went.
+ * Runs once as the app starts for stores filled before IDB migration; never touches a conversation held in memory.
  */
 export function enforcePersistedWindowBudget(): number {
     let dropped = 0
@@ -519,6 +524,10 @@ export function setWindowStorageBudgetBytesForTests(bytes: number | null): void 
 export function resetWindowStorageBookkeepingForTests(): void {
     lruSessionIds = null
     windowBytes = null
+    idbPersistedBytes.clear()
+    preloadedIdbWindows.clear()
+    hydratingIdbSessionIds.clear()
+    legacyMigrationStarted = false
 }
 
 /** One window back, the oldest that is not held in memory, or else the oldest of all. Says whether one went. */
@@ -529,43 +538,6 @@ function giveBackOneWindow(): boolean {
     return true
 }
 
-function writePersistedRaw(sessionId: string, raw: string): boolean {
-    if (!windowStorage) {
-        if (tabStorage) {
-            try {
-                tabStorage.setItem(getStorageKey(sessionId), raw)
-            } catch {
-            }
-        }
-        return false
-    }
-    if (raw.length > WINDOW_STORAGE_MAX_BYTES) {
-        // Oversized windows (very long rows) are skipped rather than
-        // truncated — a truncated message array would corrupt the
-        // oldest/newest position bookkeeping on re-entry.
-        return false
-    }
-    const bytes = utf16Bytes(raw)
-    const write = (): boolean => {
-        try {
-            windowStorage.setItem(getStorageKey(sessionId), raw)
-        } catch {
-            return false
-        }
-        if (!windowBytes) windowBytes = new Map()
-        windowBytes.set(sessionId, bytes)
-        touchLru(sessionId)
-        return true
-    }
-    makeRoomFor(sessionId, bytes)
-    if (write()) return true
-    // Still no room: something else fills the store. Give up the oldest windows one at a time, held or not,
-    // until this one fits; a window that is held is simply written out again later.
-    while (giveBackOneWindow()) {
-        if (write()) return true
-    }
-    return false
-}
 function removePersistedRaw(sessionId: string): void {
     windowBytes?.set(sessionId, 0)
     forgetLru(sessionId)
@@ -617,24 +589,43 @@ function buildPersistedPayload(state: InternalState): PersistedMessageWindowStat
 }
 
 function persistState(sessionId: string, state: InternalState): void {
-    if (!isSessionStorageAvailable()) {
-        return
-    }
     try {
         if (!shouldPersistState(state)) {
+            idbPersistedBytes.delete(sessionId)
+            preloadedIdbWindows.delete(sessionId)
             removePersistedRaw(sessionId)
+            if (isIndexedDbAvailable()) {
+                void deleteOfflineWindow(getActiveOfflineCacheScope(), sessionId)
+            }
             return
         }
-        writePersistedRaw(sessionId, JSON.stringify(buildPersistedPayload(state)))
+        if (!isIndexedDbAvailable()) {
+            // Safe noop fallback when IndexedDB is unavailable (e.g. test envs without IDB).
+            return
+        }
+        const payload = buildPersistedPayload(state)
+        const bytes = estimateStructuredBytes(payload)
+        const scope = getActiveOfflineCacheScope()
+        void writeOfflineWindow(scope, sessionId, payload, bytes).then((written) => {
+            if (written) {
+                idbPersistedBytes.set(sessionId, bytes)
+                preloadedIdbWindows.set(sessionId, payload)
+            }
+        })
     } catch {
     }
 }
 
 function clearPersistedState(sessionId: string): void {
     pendingPersistSessionIds.delete(sessionId)
+    idbPersistedBytes.delete(sessionId)
+    preloadedIdbWindows.delete(sessionId)
     if (pendingPersistSessionIds.size === 0 && persistTimerId !== null) {
         clearTimeout(persistTimerId)
         persistTimerId = null
+    }
+    if (isIndexedDbAvailable()) {
+        void deleteOfflineWindow(getActiveOfflineCacheScope(), sessionId)
     }
     if (!isSessionStorageAvailable()) {
         return
@@ -706,11 +697,17 @@ function pruneExcessPersistedWindows(): void {
         if (typeof sessionStorage.length !== 'number' || typeof sessionStorage.key !== 'function') {
             return
         }
-        // v3 windows live in localStorage under the LRU; count them as the
-        // retention baseline, then add any legacy/unhydrated sessionStorage
-        // windows on top.
+        // Count active retention baseline from legacy localStorage LRU and
+        // currently held inactive in-memory windows, then add any legacy
+        // unhydrated sessionStorage windows on top.
         const lruIds = readLru()
-        let inactiveCount = lruIds.length
+        const countedIds = new Set<string>(lruIds)
+        for (const [sessionId, state] of states) {
+            if ((listeners.get(sessionId)?.size ?? 0) === 0 && shouldPersistState(state)) {
+                countedIds.add(sessionId)
+            }
+        }
+        let inactiveCount = countedIds.size
         const candidateKeys: string[] = []
         for (let i = 0; i < sessionStorage.length; i += 1) {
             const key = sessionStorage.key(i)
@@ -721,16 +718,11 @@ function pruneExcessPersistedWindows(): void {
             if (!isLegacy && !key.startsWith(STORAGE_KEY_PREFIX)) {
                 continue
             }
-            // Eviction candidates are LEGACY v2 keys only: v3 windows are
-            // bounded by the write-time LRU, and evicting a v3 window that
-            // the eager prefetch just persisted (no listeners yet) made the
-            // prefetch re-fetch it on every flush — a war that pinned the
-            // session list in its loading state.
             if (!isLegacy) {
                 continue
             }
             const id = key.slice(LEGACY_STORAGE_KEY_PREFIX.length)
-            if (lruIds.includes(id)) {
+            if (countedIds.has(id)) {
                 continue
             }
             if ((listeners.get(id)?.size ?? 0) > 0) {
@@ -806,14 +798,20 @@ function evictExcessInactiveWindows(protectedSessionId?: string): void {
         appliedRewindLocalIds.delete(candidateId)
         pendingNotifySessionIds.delete(candidateId)
         sessionAccessOrder.delete(candidateId)
-        clearPersistedState(candidateId)
+        // Evicting from the in-memory RAM cache (12 windows) drops legacy
+        // sessionStorage/localStorage entries, while leaving IndexedDB's own
+        // 15-window / 40 MiB LRU cache intact for instant cold re-entry.
+        removePersistedRaw(candidateId)
         inactiveCount -= 1
     }
     pruneExcessPersistedWindows()
 }
 
 function flushPersistedStates(): void {
-    persistTimerId = null
+    if (persistTimerId !== null) {
+        clearTimeout(persistTimerId)
+        persistTimerId = null
+    }
     const sessionIds = [...pendingPersistSessionIds]
     pendingPersistSessionIds.clear()
     for (const sessionId of sessionIds) {
@@ -824,25 +822,118 @@ function flushPersistedStates(): void {
             clearPersistedState(sessionId)
         }
     }
-    // Reload pruning rides the flush, but only ever evicts LEGACY v2 keys:
-    // v3 windows are bounded by the write-time LRU, and evicting a v3
-    // window the eager prefetch just persisted (no listeners yet) made the
-    // prefetch re-fetch it on every flush — a war that pinned the session
-    // list in its loading state on devices with many sessions.
     pruneExcessPersistedWindows()
 }
 
+export function flushPersistedMessageWindowsNow(): void {
+    flushPersistedStates()
+}
+
+function ensurePersistenceFlushListeners(): void {
+    if (persistenceFlushListenersInstalled) return
+    persistenceFlushListenersInstalled = true
+    try {
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden' && pendingPersistSessionIds.size > 0) {
+                    flushPersistedStates()
+                }
+            })
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('pagehide', () => {
+                if (pendingPersistSessionIds.size > 0) {
+                    flushPersistedStates()
+                }
+            })
+        }
+    } catch {
+        // fail-silent
+    }
+}
+
 function schedulePersist(sessionId: string): void {
-    if (!isSessionStorageAvailable()) {
+    if (!isIndexedDbAvailable()) {
         return
     }
+    ensurePersistenceFlushListeners()
     pendingPersistSessionIds.add(sessionId)
-    // Trailing-edge debounce: always re-arm. A stale timer handle from a
+    // Trailing-edge 1,500ms debounce: always re-arm. A stale timer handle from a
     // discarded clock (tests) must never block future scheduling.
     if (persistTimerId !== null) {
         clearTimeout(persistTimerId)
     }
     persistTimerId = setTimeout(flushPersistedStates, PERSIST_THROTTLE_MS)
+}
+
+/**
+ * One-time background migration of legacy `hapi:message-window:v3:*` entries
+ * from `localStorage` into IndexedDB (`hapi-offline-cache`), removing the old
+ * localStorage keys once migrated. Safe noop when IndexedDB is unavailable.
+ */
+export async function migrateLegacyMessageWindowsToIdb(scope?: string): Promise<number> {
+    if (!isIndexedDbAvailable() || !windowStorage) {
+        return 0
+    }
+    const targetScope = scope ?? getActiveOfflineCacheScope()
+    let migrated = 0
+    try {
+        const storage = windowStorage as Storage
+        if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
+            return 0
+        }
+        const legacyKeys: string[] = []
+        for (let i = 0; i < storage.length; i += 1) {
+            const key = storage.key(i)
+            if (key && key.startsWith(STORAGE_KEY_PREFIX)) {
+                legacyKeys.push(key)
+            }
+        }
+        for (const key of legacyKeys) {
+            if (key === WINDOW_STORAGE_LRU_KEY) continue
+            const sessionId = key.slice(STORAGE_KEY_PREFIX.length)
+            try {
+                const raw = storage.getItem(key)
+                if (raw) {
+                    const parsed = JSON.parse(raw) as Partial<PersistedMessageWindowState> | null
+                    if (parsed && Array.isArray(parsed.messages)) {
+                        const bytes = estimateStructuredBytes(parsed)
+                        const written = await writeOfflineWindow(targetScope, sessionId, parsed, bytes)
+                        if (written) {
+                            idbPersistedBytes.set(sessionId, bytes)
+                            preloadedIdbWindows.set(sessionId, parsed as PersistedMessageWindowState)
+                            migrated += 1
+                        }
+                    }
+                }
+            } catch {
+                // Corrupt legacy entry: still drop it below to reclaim localStorage quota.
+            }
+            try {
+                storage.removeItem(key)
+            } catch {
+            }
+        }
+        if (legacyKeys.length > 0) {
+            try {
+                storage.removeItem(WINDOW_STORAGE_LRU_KEY)
+            } catch {
+            }
+            lruSessionIds = []
+            windowBytes = null
+        }
+    } catch {
+        // fail-silent
+    }
+    return migrated
+}
+
+function scheduleLegacyMigrationOnce(): void {
+    if (legacyMigrationStarted || !isIndexedDbAvailable()) return
+    legacyMigrationStarted = true
+    setTimeout(() => {
+        void migrateLegacyMessageWindowsToIdb()
+    }, 0)
 }
 
 function createState(sessionId: string): InternalState {
@@ -877,7 +968,89 @@ function createState(sessionId: string): InternalState {
     }
 }
 
+function hydratePayloadToState(
+    sessionId: string,
+    parsed: Partial<PersistedMessageWindowState> | null
+): InternalState | null {
+    if (!parsed || !Array.isArray(parsed.messages)) {
+        return null
+    }
+    const restoreMessage = (message: DecryptedMessage): DecryptedMessage => {
+        if (message.status !== 'sending') {
+            return message
+        }
+        return {
+            ...message,
+            status: message.invokedAt === null ? 'queued' : 'sent'
+        }
+    }
+    const oldest = readPosition(parsed.oldestPositionAt, parsed.oldestPositionSeq)
+    const newest = readPosition(parsed.newestPositionAt, parsed.newestPositionSeq)
+    const contextNewest = readPosition(parsed.contextNewestAt, parsed.contextNewestSeq)
+    const epoch = typeof parsed.epoch === 'number' && Number.isInteger(parsed.epoch) && parsed.epoch >= 0
+        ? parsed.epoch
+        : null
+    // Older v2 entries did not persist this bit. Treat non-empty legacy
+    // windows as provisional once so a historical context cannot be
+    // mistaken for the current tail after a reload.
+    const requiresLatestReset = typeof parsed.requiresLatestReset === 'boolean'
+        ? parsed.requiresLatestReset
+        : parsed.messages.length > 0 && (newest === null || epoch === null)
+    return buildState(createState(sessionId), {
+        messages: mergeMessages([], parsed.messages.map(restoreMessage)),
+        hasMore: parsed.hasMore === true,
+        oldestPositionAt: oldest?.at ?? null,
+        oldestPositionSeq: oldest?.seq ?? null,
+        newestPositionAt: newest?.at ?? null,
+        newestPositionSeq: newest?.seq ?? null,
+        contextNewestAt: contextNewest?.at ?? null,
+        contextNewestSeq: contextNewest?.seq ?? null,
+        // Reading forward resumes after a reload only while the restored
+        // window still stops short of the head.
+        hasMoreNewer: contextNewest !== null
+            && newest !== null
+            && comparePosition(contextNewest, newest) < 0,
+        epoch,
+        requiresLatestReset
+    })
+}
+
+export async function hydrateMessageWindowFromIdb(sessionId: string, scope?: string): Promise<boolean> {
+    if (!isIndexedDbAvailable()) {
+        return false
+    }
+    const targetScope = scope ?? getActiveOfflineCacheScope()
+    const payload = await readOfflineWindow<PersistedMessageWindowState>(targetScope, sessionId)
+    if (!payload) {
+        return false
+    }
+    const hydrated = hydratePayloadToState(sessionId, payload)
+    if (!hydrated) {
+        return false
+    }
+    preloadedIdbWindows.set(sessionId, payload)
+    idbPersistedBytes.set(sessionId, estimateStructuredBytes(payload))
+    const current = states.get(sessionId)
+    if (!current || (current.messages.length === 0 && current.epoch === null)) {
+        states.set(sessionId, {
+            ...hydrated,
+            isSyncingTail: current?.isSyncingTail ?? false,
+            preferLatestOnActivation: current?.preferLatestOnActivation ?? false,
+            syncGeneration: current?.syncGeneration ?? hydrated.syncGeneration,
+            olderGeneration: current?.olderGeneration ?? hydrated.olderGeneration
+        })
+        notifyImmediate(sessionId)
+    }
+    return true
+}
+
 function hydrateState(sessionId: string): InternalState | null {
+    const preloaded = preloadedIdbWindows.get(sessionId)
+    if (preloaded) {
+        const hydrated = hydratePayloadToState(sessionId, preloaded)
+        if (hydrated) return hydrated
+        preloadedIdbWindows.delete(sessionId)
+    }
     if (!isSessionStorageAvailable()) {
         return null
     }
@@ -886,50 +1059,13 @@ function hydrateState(sessionId: string): InternalState | null {
         if (!raw) {
             return null
         }
-        if (windowStorage) touchLru(sessionId)
         const parsed = JSON.parse(raw) as Partial<PersistedMessageWindowState> | null
-        if (!parsed || !Array.isArray(parsed.messages)) {
+        const hydrated = hydratePayloadToState(sessionId, parsed)
+        if (!hydrated) {
             clearPersistedState(sessionId)
             return null
         }
-        const restoreMessage = (message: DecryptedMessage): DecryptedMessage => {
-            if (message.status !== 'sending') {
-                return message
-            }
-            return {
-                ...message,
-                status: message.invokedAt === null ? 'queued' : 'sent'
-            }
-        }
-        const oldest = readPosition(parsed.oldestPositionAt, parsed.oldestPositionSeq)
-        const newest = readPosition(parsed.newestPositionAt, parsed.newestPositionSeq)
-        const contextNewest = readPosition(parsed.contextNewestAt, parsed.contextNewestSeq)
-        const epoch = typeof parsed.epoch === 'number' && Number.isInteger(parsed.epoch) && parsed.epoch >= 0
-            ? parsed.epoch
-            : null
-        // Older v2 entries did not persist this bit. Treat non-empty legacy
-        // windows as provisional once so a historical context cannot be
-        // mistaken for the current tail after a reload.
-        const requiresLatestReset = typeof parsed.requiresLatestReset === 'boolean'
-            ? parsed.requiresLatestReset
-            : parsed.messages.length > 0 && (newest === null || epoch === null)
-        return buildState(createState(sessionId), {
-            messages: mergeMessages([], parsed.messages.map(restoreMessage)),
-            hasMore: parsed.hasMore === true,
-            oldestPositionAt: oldest?.at ?? null,
-            oldestPositionSeq: oldest?.seq ?? null,
-            newestPositionAt: newest?.at ?? null,
-            newestPositionSeq: newest?.seq ?? null,
-            contextNewestAt: contextNewest?.at ?? null,
-            contextNewestSeq: contextNewest?.seq ?? null,
-            // Reading forward resumes after a reload only while the restored
-            // window still stops short of the head.
-            hasMoreNewer: contextNewest !== null
-                && newest !== null
-                && comparePosition(contextNewest, newest) < 0,
-            epoch,
-            requiresLatestReset
-        })
+        return hydrated
     } catch {
         clearPersistedState(sessionId)
         return null
@@ -942,8 +1078,15 @@ function getState(sessionId: string): InternalState {
     if (existing) {
         return existing
     }
-    const created = hydrateState(sessionId) ?? createState(sessionId)
+    const hydrated = hydrateState(sessionId)
+    const created = hydrated ?? createState(sessionId)
     states.set(sessionId, created)
+    if (!hydrated && isIndexedDbAvailable() && !hydratingIdbSessionIds.has(sessionId)) {
+        hydratingIdbSessionIds.add(sessionId)
+        void hydrateMessageWindowFromIdb(sessionId).finally(() => {
+            hydratingIdbSessionIds.delete(sessionId)
+        })
+    }
     evictExcessInactiveWindows(sessionId)
     return created
 }
@@ -1106,23 +1249,34 @@ function isCodexAgentRunMessage(message: DecryptedMessage): boolean {
     return type === 'agent-run-start' || type === 'agent-run-update' || type === 'agent-run-trace'
 }
 
-/** Collapse a reasoning stream down to the one snapshot that still says
- *  something.
+/** Return the stream compaction key for a reasoning or live text snapshot row,
+ *  or null for anything else. Reasoning collapses by `getReasoningStreamId`;
+ *  live text collapses by `getTextLiveStreamId` (settled text rows are already
+ *  swept against live snapshots during `mergeMessages`). */
+function snapshotStreamKey(message: DecryptedMessage): string | null {
+    const reasoningStreamId = getReasoningStreamId(message.content)
+    if (reasoningStreamId !== null) return `reasoning:${reasoningStreamId}`
+    const liveTextStreamId = getTextLiveStreamId(message.content)
+    if (liveTextStreamId !== null) return `live-text:${liveTextStreamId}`
+    return null
+}
+
+/** Collapse reasoning streams and live text streams down to the one snapshot
+ *  that still says something.
  *
- *  The CLI re-sends a growing reasoning buffer under a stable stream id every
- *  few hundred milliseconds, and the timeline already folds those snapshots
- *  into a single block by that id. Sessions recorded before the hub started
- *  retiring them still carry every intermediate, and spending window budget on
+ *  The CLI re-sends a growing reasoning or live text buffer under a stable
+ *  stream id every few hundred milliseconds, and the timeline already folds
+ *  those snapshots into a single block by that id. Spending window budget on
  *  rows that render as one block is what pushes the surrounding conversation
- *  out of reach. Messages with no stream id are left alone. */
-function dropSupersededReasoningSnapshots(messages: DecryptedMessage[]): DecryptedMessage[] {
+ *  out of reach. Messages with no matching stream id are left alone. */
+function dropSupersededSnapshots(messages: DecryptedMessage[]): DecryptedMessage[] {
     const newestByStream = new Map<string, DecryptedMessage>()
     for (const message of messages) {
-        const streamId = getReasoningStreamId(message.content)
-        if (streamId === null) continue
-        const incumbent = newestByStream.get(streamId)
+        const streamKey = snapshotStreamKey(message)
+        if (streamKey === null) continue
+        const incumbent = newestByStream.get(streamKey)
         if (!incumbent) {
-            newestByStream.set(streamId, message)
+            newestByStream.set(streamKey, message)
             continue
         }
         // Fall back to arrival order when either row predates seq numbering:
@@ -1132,14 +1286,14 @@ function dropSupersededReasoningSnapshots(messages: DecryptedMessage[]): Decrypt
         const newer = challengerAt && incumbentAt
             ? comparePosition(challengerAt, incumbentAt) >= 0
             : true
-        if (newer) newestByStream.set(streamId, message)
+        if (newer) newestByStream.set(streamKey, message)
     }
     if (newestByStream.size === 0) return messages
 
     const survivors = new Set<string>()
     for (const message of newestByStream.values()) survivors.add(message.id)
     return messages.filter((message) =>
-        getReasoningStreamId(message.content) === null || survivors.has(message.id))
+        snapshotStreamKey(message) === null || survivors.has(message.id))
 }
 
 /** Pick the dropped Agent/Task tool calls that spawned sidechain rows still in
@@ -1172,7 +1326,7 @@ function trimPreservingQueued(
     regularLimit: number,
     mode: 'append' | 'prepend'
 ): { kept: DecryptedMessage[]; dropped: DecryptedMessage[]; oldest: MessagePosition | null } {
-    const messages = dropSupersededReasoningSnapshots(incoming)
+    const messages = dropSupersededSnapshots(incoming)
     const queued = messages.filter(isQueuedForInvocation)
     const queuedIds = new Set(queued.map((message) => message.id))
     const nonQueued = messages.filter((message) => !queuedIds.has(message.id))
@@ -2508,6 +2662,7 @@ export function syncTailMessages(
     sessionId: string,
     options: { ensureAfterCurrent?: boolean } = {}
 ): Promise<void> {
+    lastApiBySession.set(sessionId, api)
     if (messageWindowTargetLocks.has(sessionId)) {
         return Promise.resolve()
     }
@@ -3121,8 +3276,243 @@ function settledStreamHeld(messages: ReadonlyArray<DecryptedMessage>, snapshot: 
     return false
 }
 
+function streamMapKey(sessionId: string, streamId: string): string {
+    return `${sessionId}:${streamId}`
+}
+
+function clearSessionActiveStreams(sessionId: string): void {
+    const prefix = `${sessionId}:`
+    for (const key of [...activeStreams.keys()]) {
+        if (key.startsWith(prefix)) {
+            activeStreams.delete(key)
+        }
+    }
+}
+
+function buildLiveStreamMessage(entry: ActiveDeltaStream): DecryptedMessage {
+    const data = entry.kind === 'text'
+        ? {
+            type: 'message' as const,
+            id: entry.streamId,
+            message: entry.text,
+            streamSnapshot: true as const,
+            live: true as const
+        }
+        : {
+            type: 'reasoning' as const,
+            id: entry.streamId,
+            message: entry.text,
+            live: true as const
+        }
+
+    return {
+        id: `live-stream:${entry.streamId}`,
+        seq: null,
+        localId: null,
+        createdAt: entry.createdAt,
+        content: {
+            role: 'agent',
+            content: {
+                type: AGENT_MESSAGE_PAYLOAD_TYPE,
+                data
+            },
+            meta: {
+                sentFrom: 'cli'
+            }
+        }
+    }
+}
+
+function upsertLiveStreamMessageInPlace(sessionId: string, entry: ActiveDeltaStream): void {
+    const liveMessage = buildLiveStreamMessage(entry)
+    updateState(sessionId, (previous) => {
+        if (settledStreamHeld(previous.messages, liveMessage)) {
+            activeStreams.delete(streamMapKey(sessionId, entry.streamId))
+            return previous
+        }
+        const index = previous.messages.findIndex((msg) => msg.id === liveMessage.id)
+        if (index !== -1) {
+            const messages = previous.messages.slice()
+            messages[index] = liveMessage
+            return buildState(previous, {
+                messages,
+                tailRevision: previous.tailRevision + 1
+            })
+        }
+        return mergeIntoWindow(previous, [liveMessage], {
+            advanceTailRevision: true
+        })
+    })
+}
+
+export function applyStreamBaseline(sessionId: string, event: StreamBaselineEvent): void {
+    const entry: ActiveDeltaStream = {
+        streamId: event.streamId,
+        kind: event.kind,
+        seq: event.seq,
+        text: event.text,
+        createdAt: event.createdAt ?? Date.now()
+    }
+    activeStreams.set(streamMapKey(sessionId, event.streamId), entry)
+    upsertLiveStreamMessageInPlace(sessionId, entry)
+}
+
+export function applyStreamDelta(
+    sessionId: string,
+    event: StreamDeltaEvent,
+    api?: ApiClient | null
+): StreamDeltaOutcome {
+    const key = streamMapKey(sessionId, event.streamId)
+    const state = getState(sessionId)
+    const probeMessage = buildLiveStreamMessage({
+        streamId: event.streamId,
+        kind: event.kind,
+        seq: event.seq,
+        text: '',
+        createdAt: event.createdAt ?? Date.now()
+    })
+    if (settledStreamHeld(state.messages, probeMessage)) {
+        activeStreams.delete(key)
+        return 'ignored'
+    }
+
+    const triggerGapHeal = (): StreamDeltaOutcome => {
+        activeStreams.delete(key)
+        const effectiveApi = api ?? lastApiBySession.get(sessionId) ?? tailSyncControllers.get(sessionId)?.api ?? null
+        if (effectiveApi) {
+            void syncTailMessages(effectiveApi, sessionId)
+        }
+        return 'gap'
+    }
+
+    const existing = activeStreams.get(key)
+    if (!existing) {
+        if (event.offset !== 0) {
+            return triggerGapHeal()
+        }
+        const created: ActiveDeltaStream = {
+            streamId: event.streamId,
+            kind: event.kind,
+            seq: event.seq,
+            text: event.delta,
+            createdAt: event.createdAt ?? Date.now()
+        }
+        activeStreams.set(key, created)
+        upsertLiveStreamMessageInPlace(sessionId, created)
+        return 'applied'
+    }
+
+    if (existing.kind !== event.kind) {
+        return triggerGapHeal()
+    }
+
+    if (event.offset === existing.text.length) {
+        existing.text += event.delta
+        existing.seq = event.seq
+        upsertLiveStreamMessageInPlace(sessionId, existing)
+        return 'applied'
+    }
+
+    // Duplicate/replayed chunk already present in buffer: idempotent no-op.
+    if (
+        event.offset < existing.text.length
+        && event.offset + event.delta.length <= existing.text.length
+        && existing.text.slice(event.offset, event.offset + event.delta.length) === event.delta
+    ) {
+        return 'ignored'
+    }
+
+    // Non-contiguous offset jump or divergent overlap: self-heal via normal tail sync.
+    return triggerGapHeal()
+}
+
+export function applyStreamEnd(
+    sessionId: string,
+    event: StreamEndEvent,
+    api?: ApiClient | null
+): void {
+    const key = streamMapKey(sessionId, event.streamId)
+    const existing = activeStreams.get(key)
+    activeStreams.delete(key)
+    if (event.finalText !== undefined) {
+        const finalEntry: ActiveDeltaStream = {
+            streamId: event.streamId,
+            kind: event.kind,
+            seq: existing?.seq ?? 0,
+            text: event.finalText,
+            createdAt: existing?.createdAt ?? Date.now()
+        }
+        upsertLiveStreamMessageInPlace(sessionId, finalEntry)
+    }
+    if (event.reason === 'overflow') {
+        const effectiveApi = api ?? lastApiBySession.get(sessionId) ?? tailSyncControllers.get(sessionId)?.api ?? null
+        if (effectiveApi) {
+            void syncTailMessages(effectiveApi, sessionId)
+        }
+    }
+}
+
+export function loadFullMessage(
+    api: ApiClient,
+    sessionId: string,
+    messageId: string
+): Promise<DecryptedMessage | null> {
+    if (!sessionId || !messageId) {
+        return Promise.resolve(null)
+    }
+    const existing = getState(sessionId).messages.find((message) => message.id === messageId)
+    if (existing && !existing.truncatedContent) {
+        return Promise.resolve(existing)
+    }
+
+    const key = `${sessionId}:${messageId}`
+    const inFlight = inFlightFullMessages.get(key)
+    if (inFlight) {
+        return inFlight
+    }
+
+    const request = api.getMessage(sessionId, messageId)
+        .then(({ message }) => {
+            updateState(sessionId, (previous) => {
+                const index = previous.messages.findIndex((row) => row.id === messageId)
+                if (index === -1) {
+                    return previous
+                }
+                const current = previous.messages[index]!
+                const nextRow: DecryptedMessage = {
+                    ...message,
+                    ...(current.status && message.status === undefined ? { status: current.status } : {}),
+                    ...(current.steered && !message.steered ? { steered: true } : {})
+                }
+                delete nextRow.truncatedContent
+                const messages = previous.messages.slice()
+                messages[index] = nextRow
+                return buildState(previous, { messages })
+            }, true)
+            return message
+        })
+        .finally(() => {
+            if (inFlightFullMessages.get(key) === request) {
+                inFlightFullMessages.delete(key)
+            }
+        })
+
+    inFlightFullMessages.set(key, request)
+    return request
+}
+
 export function ingestIncomingMessages(sessionId: string, incoming: DecryptedMessage[]): void {
     if (incoming.length === 0) return
+    for (const message of incoming) {
+        const settledText = settledTextStreamId(message)
+        if (settledText !== null) {
+            activeStreams.delete(streamMapKey(sessionId, settledText))
+        }
+        const settledReasoning = settledReasoningStreamId(message)
+        if (settledReasoning !== null) {
+            activeStreams.delete(streamMapKey(sessionId, settledReasoning))
+        }
+    }
     updateState(sessionId, (previous) => {
         const retained = incoming.filter((message) => !settledStreamHeld(previous.messages, message))
         if (retained.length === 0) return previous
@@ -3210,11 +3600,19 @@ export function collectWindowInventory(): MessageWindowInventory {
     const windows: MessageWindowInventoryWindow[] = []
     const inventoryIds = new Set<string>(readLru())
     let storageUsedBytes = 0
+    for (const sessionId of idbPersistedBytes.keys()) {
+        inventoryIds.add(sessionId)
+    }
     for (const sessionId of states.keys()) {
         inventoryIds.add(sessionId)
     }
     for (const sessionId of inventoryIds) {
         try {
+            const idbBytes = idbPersistedBytes.get(sessionId)
+            if (idbBytes !== undefined) {
+                storageUsedBytes += idbBytes
+                continue
+            }
             const raw = readPersistedRaw(sessionId)
             if (raw) {
                 storageUsedBytes += raw.length
@@ -3225,11 +3623,13 @@ export function collectWindowInventory(): MessageWindowInventory {
     }
     for (const [sessionId, state] of states) {
         try {
-            const raw = readPersistedRaw(sessionId)
-            let approxBytes = raw ? raw.length : 0
-            if (!raw) {
+            const idbBytes = idbPersistedBytes.get(sessionId)
+            const raw = idbBytes === undefined ? readPersistedRaw(sessionId) : null
+            const persisted = idbBytes !== undefined || raw !== null
+            let approxBytes = idbBytes ?? (raw ? raw.length : 0)
+            if (!persisted) {
                 try {
-                    approxBytes = JSON.stringify(buildPersistedPayload(state)).length
+                    approxBytes = estimateStructuredBytes(buildPersistedPayload(state))
                 } catch {
                     approxBytes = 0
                 }
@@ -3237,7 +3637,7 @@ export function collectWindowInventory(): MessageWindowInventory {
             windows.push({
                 messageCount: state.messages.length,
                 approxBytes,
-                persisted: raw !== null,
+                persisted,
                 active: (listeners.get(sessionId)?.size ?? 0) > 0
             })
         } catch {
@@ -3271,6 +3671,7 @@ export function subscribeMessageWindow(sessionId: string, listener: () => void):
 export function clearMessageWindow(sessionId: string): void {
     messageWindowTargetLocks.delete(sessionId)
     tailSyncControllers.delete(sessionId)
+    clearSessionActiveStreams(sessionId)
     clearTailSyncRetry(sessionId)
     cutSpentRequests(sessionId)
     const previous = states.get(sessionId)
@@ -3539,9 +3940,34 @@ export function markMessagesConsumed(
 // Conversation caches are what gives room when localStorage is full (see lib/storagePressure): nothing else
 // the app keeps there is worth as much and worth as little.
 onStoragePressure(giveBackOneWindow)
-// A store filled before there was a budget is trimmed as the app starts.
+// A store filled before there was a budget is trimmed as the app starts,
+// and legacy v3 localStorage windows migrate smoothly into IndexedDB.
 try {
     enforcePersistedWindowBudget()
+    scheduleLegacyMigrationOnce()
 } catch {
     // fail-silent
 }
+
+registerMessageWindowBridge({
+    activateMessageWindow,
+    applyStreamBaseline,
+    applyStreamDelta,
+    applyStreamEnd,
+    clearMessageWindow,
+    collectWindowInventory,
+    getMessageWindowEpoch: (sessionId) => getMessageWindowState(sessionId).epoch,
+    getReconcileManifestEpoch,
+    ingestIncomingMessages,
+    loadFullMessage,
+    markMessagesConsumed,
+    markMessagesDispatching,
+    markMessagesIndeterminate,
+    markMessagesRequeued,
+    noteSessionTap,
+    recoverWindowAfterGapResume,
+    removeOptimisticMessage,
+    rewindMessageWindow,
+    syncTailMessages,
+    windowNeedsReconcile,
+})

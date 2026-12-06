@@ -4,6 +4,7 @@ import { Store } from './index'
 import {
     createMessageContentSearchTable,
     MAX_INDEXED_MESSAGE_CHARACTERS,
+    MAX_SHORT_SEARCH_TEXT_CHARACTERS,
     MAX_SHORT_SEARCH_GRAMS_PER_MESSAGE,
     removeMessageContentSearchForSessions
 } from './messageContentSearch'
@@ -364,6 +365,8 @@ describe('message content search', () => {
             WHERE search_rowid = ?
         `).get(row.search_rowid) as { count: number | string }
 
+        expect(MAX_SHORT_SEARCH_TEXT_CHARACTERS).toBe(256)
+        expect(MAX_SHORT_SEARCH_GRAMS_PER_MESSAGE).toBe(255)
         expect(indexedText.searchable_text.length).toBeLessThanOrEqual(MAX_INDEXED_MESSAGE_CHARACTERS)
         expect(indexedText.searchable_text).toContain('tail-search-needle')
         expect(Number(count.count)).toBeLessThanOrEqual(MAX_SHORT_SEARCH_GRAMS_PER_MESSAGE)

@@ -115,6 +115,10 @@ data class SessionMetadata(
     val modelFallback: JsonElement? = null,
     /** `metadata.modelPlanStale`: the catalog changed under the running session and the change could not be given to its process; see [modelPlanStaleNote]. */
     val modelPlanStale: JsonElement? = null,
+    /** `metadata.externalRefs`: linked GitHub PRs and cached forge snapshots. */
+    val externalRefs: List<GithubPrExternalRef>? = null,
+    /** Set when this session was superseded/reopened/migrated into a newer session. */
+    val supersededBySessionId: String? = null,
 )
 
 /** `metadata.piSelectedModel` — `{provider, modelId}` (`MetadataSchema`). */
@@ -155,4 +159,5 @@ data class ConversationHistoryCapabilities(
     val forkCurrent: Boolean? = null,
     val forkAtMessage: Boolean? = null,
     val rewindToMessage: Boolean? = null,
+    val forkLatestCompleted: Boolean? = null,
 )

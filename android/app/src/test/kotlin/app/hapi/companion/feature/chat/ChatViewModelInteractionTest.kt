@@ -407,14 +407,23 @@ private class RecordingChatApi : ChatSessionApi {
         return cursorChatStoreResult ?: error("cursor chat-store probe not scripted")
     }
 
+    override suspend fun forkPreview(
+        sessionId: String,
+        intent: String,
+        messageLocalId: String?,
+    ): app.hapi.protocol.wire.ForkPreviewResponse = throw app.hapi.data.api.ApiError(404)
+
     override suspend fun forkConversation(
         sessionId: String,
         messageLocalId: String?,
+        latestCompleted: Boolean?,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
     ): app.hapi.protocol.wire.ForkConversationResponse = error("Unexpected fork")
 
     override suspend fun rewindConversation(
         sessionId: String,
         messageLocalId: String,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
     ): app.hapi.protocol.wire.RewindConversationResponse = error("Unexpected rewind")
 
     override suspend fun approvePermission(sessionId: String, requestId: String, options: ApprovePermissionRequest) {

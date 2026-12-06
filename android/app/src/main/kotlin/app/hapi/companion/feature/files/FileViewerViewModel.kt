@@ -5,7 +5,9 @@ import app.hapi.protocol.git.UnifiedDiffParser
 import app.hapi.protocol.wire.FileReadResponse
 import java.util.Base64
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // ------------------------------------------------------------- UI models --
 
@@ -52,6 +55,7 @@ sealed interface FileContentUiState {
         /** Lowercased extension, fed to the `CodeBlock` highlighter. */
         val language: String?,
         val isMarkdown: Boolean,
+        val isHtml: Boolean = false,
     ) : FileContentUiState
 
     /** Raw image bytes for the Coil pipeline (identity equality is fine here). */
@@ -68,6 +72,8 @@ data class FileViewerUiState(
     val content: FileContentUiState = FileContentUiState.Loading,
     /** Markdown files: render preview instead of source (web default: preview). */
     val markdownPreview: Boolean = true,
+    /** HTML files: render sandboxed preview instead of source (web default: preview). */
+    val htmlPreview: Boolean = true,
     val sizeBytes: Long? = null,
     val modifiedAt: Long? = null,
     /** Requested line from a chat citation; shown as a hint chip (no per-line highlight — see screen note). */
@@ -104,6 +110,8 @@ class FileViewerViewModel(
     private val markdownPreviewSource: Flow<Boolean> = emptyFlow(),
     /** Persistence hook invoked on user-driven preview/source toggles. */
     private val onMarkdownPreviewChanged: suspend (Boolean) -> Unit = {},
+    /** CPU-bound parsing/decoding dispatcher (`UnifiedDiffParser`, Base64, UTF-8, binary scan). */
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val stateFlow = MutableStateFlow(
         FileViewerUiState(
@@ -124,13 +132,19 @@ class FileViewerViewModel(
     /** Explicit preview/source tap stops the persisted choice from re-applying (sort-source twin). */
     private var markdownPreviewOverridden = false
     private var started = false
+    private var contentRequested = false
     private var diffJob: Job? = null
+    private var contentJob: Job? = null
 
     fun start() {
         if (started) return
         started = true
         loadDiff()
-        loadContent()
+        // In DIFF mode, defer full-file fetch until the diff is empty/failed or
+        // the user switches to the FILE tab (images open directly in FILE mode).
+        if (stateFlow.value.mode == ViewerMode.FILE || (!modeChosen && imageMimeType(path) != null)) {
+            ensureContentLoaded()
+        }
         scope.launch {
             markdownPreviewSource.collect { preview ->
                 if (!markdownPreviewOverridden && preview != stateFlow.value.markdownPreview) {
@@ -142,6 +156,13 @@ class FileViewerViewModel(
 
     fun refresh() {
         loadDiff()
+        if (stateFlow.value.mode == ViewerMode.FILE || contentRequested) {
+            loadContent()
+        }
+    }
+
+    private fun ensureContentLoaded() {
+        if (contentRequested) return
         loadContent()
     }
 
@@ -174,10 +195,12 @@ class FileViewerViewModel(
                         error = response.error?.takeIf { it.isNotBlank() } ?: strings.downloadFailedDefault,
                     )
                     else -> {
-                        val bytes = try {
-                            Base64.getMimeDecoder().decode(response.content)
-                        } catch (_: IllegalArgumentException) {
-                            null
+                        val bytes = withContext(computeDispatcher) {
+                            try {
+                                Base64.getMimeDecoder().decode(response.content)
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
                         }
                         if (bytes == null) {
                             ViewerDownloadUiState(error = strings.downloadFailedDefault)
@@ -215,6 +238,9 @@ class FileViewerViewModel(
     fun setMode(mode: ViewerMode) {
         modeChosen = true
         stateFlow.update { it.copy(mode = mode) }
+        if (mode == ViewerMode.FILE) {
+            ensureContentLoaded()
+        }
     }
 
     /** Staged/unstaged toggle: reloads the diff for the other side. */
@@ -232,6 +258,12 @@ class FileViewerViewModel(
         scope.launch { onMarkdownPreviewChanged(preview) }
     }
 
+    /** HTML preview/source toggle (web `HtmlFilePreview`). */
+    fun setHtmlPreview(preview: Boolean) {
+        if (stateFlow.value.htmlPreview == preview) return
+        stateFlow.update { it.copy(htmlPreview = preview) }
+    }
+
     // ---------------------------------------------------------------- diff --
 
     private fun loadDiff() {
@@ -246,7 +278,9 @@ class FileViewerViewModel(
                         DiffUiState.Failed(response.error ?: response.stderr ?: strings.loadDiffFailed)
                     response.stdout.isNullOrEmpty() -> DiffUiState.Empty
                     else -> {
-                        val files = UnifiedDiffParser.parse(response.stdout.orEmpty())
+                        val files = withContext(computeDispatcher) {
+                            UnifiedDiffParser.parse(response.stdout.orEmpty())
+                        }
                         if (files.isEmpty()) DiffUiState.Empty else DiffUiState.Ready(files)
                     }
                 }
@@ -263,9 +297,13 @@ class FileViewerViewModel(
     // ------------------------------------------------------------- content --
 
     private fun loadContent() {
-        scope.launch {
+        contentRequested = true
+        contentJob?.cancel()
+        stateFlow.update { it.copy(content = FileContentUiState.Loading) }
+        contentJob = scope.launch {
             val content = try {
-                decodeContent(gateway.readFile(sessionId, path))
+                val response = gateway.readFile(sessionId, path)
+                withContext(computeDispatcher) { decodeContent(response) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -310,10 +348,14 @@ class FileViewerViewModel(
             return DecodedContent(FileContentUiState.Image(bytes, mime), response.size, response.modified)
         }
 
-        val text = String(bytes, Charsets.UTF_8)
-        if (isBinaryContent(text)) {
+        if (bytes.isEmpty()) {
+            return DecodedContent(FileContentUiState.Empty, response.size, response.modified)
+        }
+        if (isBinaryBytes(bytes)) {
             return DecodedContent(FileContentUiState.Binary, response.size, response.modified)
         }
+
+        val text = String(bytes, Charsets.UTF_8)
         if (text.isEmpty()) {
             return DecodedContent(FileContentUiState.Empty, response.size, response.modified)
         }
@@ -322,6 +364,7 @@ class FileViewerViewModel(
                 text = text,
                 language = fileExtension(path),
                 isMarkdown = isMarkdownFile(path),
+                isHtml = isHtmlFile(path),
             ),
             response.size,
             response.modified,
@@ -332,24 +375,30 @@ class FileViewerViewModel(
 
     /**
      * Web `file.tsx` effect: images always open full; an empty or failed diff
-     * falls back to full. Skipped once the user (or the route) chose a mode.
+     * falls back to full (and triggers lazy full-file loading). Skipped once
+     * the user (or the route) chose a mode.
      */
     private fun autoSelectMode() {
+        val current = stateFlow.value
+        val diffUnavailable = current.diff is DiffUiState.Empty || current.diff is DiffUiState.Failed
+        if (diffUnavailable) {
+            ensureContentLoaded()
+        }
         if (modeChosen) {
             // Images have no text diff worth showing even when explicitly
             // requested via mode=diff from a stale link.
             return
         }
-        val current = stateFlow.value
-        val shouldShowFile = current.content is FileContentUiState.Image ||
-            current.diff is DiffUiState.Empty ||
-            current.diff is DiffUiState.Failed
+        val shouldShowFile = current.content is FileContentUiState.Image || diffUnavailable
         if (shouldShowFile && current.mode == ViewerMode.DIFF) {
             stateFlow.update { it.copy(mode = ViewerMode.FILE) }
         }
     }
 
     companion object {
+        /** Binary detection samples only the leading 8 KiB — avoids allocating/scanning megabytes for binary blobs. */
+        const val BINARY_SAMPLE_BYTES = 8_192
+
         /** Web `IMAGE_MIME_BY_EXTENSION` (`file.tsx`). */
         private val IMAGE_MIME_BY_EXTENSION = mapOf(
             "apng" to "image/apng",
@@ -381,12 +430,40 @@ class FileViewerViewModel(
             return ext == "md" || ext == "mdx"
         }
 
-        /** Web `isBinaryContent`: NUL, or > 10% control chars (excluding \t \n \r). */
+        /** Web `isHtmlFile`: html / htm only. */
+        fun isHtmlFile(path: String): Boolean {
+            val ext = fileExtension(path)
+            return ext == "html" || ext == "htm"
+        }
+
+        /** Raw-byte binary heuristic over at most [BINARY_SAMPLE_BYTES]: NUL or > 10% control bytes (excluding \t \n \r). */
+        fun isBinaryBytes(bytes: ByteArray): Boolean {
+            val sampleLen = minOf(bytes.size, BINARY_SAMPLE_BYTES)
+            if (sampleLen == 0) return false
+            var nonPrintable = 0
+            for (i in 0 until sampleLen) {
+                val b = bytes[i].toInt() and 0xFF
+                if (b == 0) return true
+                if (b < 32 && b != 9 && b != 10 && b != 13) {
+                    nonPrintable += 1
+                }
+            }
+            return nonPrintable.toDouble() / sampleLen > 0.1
+        }
+
+        /** Web `isBinaryContent` (sampled up to [BINARY_SAMPLE_BYTES] chars): NUL, or > 10% control chars (excluding \t \n \r). */
         fun isBinaryContent(content: String): Boolean {
-            if (content.isEmpty()) return false
-            if ('\u0000' in content) return true
-            val nonPrintable = content.count { it.code < 32 && it.code != 9 && it.code != 10 && it.code != 13 }
-            return nonPrintable.toDouble() / content.length > 0.1
+            val sampleLen = minOf(content.length, BINARY_SAMPLE_BYTES)
+            if (sampleLen == 0) return false
+            var nonPrintable = 0
+            for (i in 0 until sampleLen) {
+                val code = content[i].code
+                if (code == 0) return true
+                if (code < 32 && code != 9 && code != 10 && code != 13) {
+                    nonPrintable += 1
+                }
+            }
+            return nonPrintable.toDouble() / sampleLen > 0.1
         }
     }
 }

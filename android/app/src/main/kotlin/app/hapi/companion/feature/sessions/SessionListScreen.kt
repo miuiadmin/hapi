@@ -137,6 +137,8 @@ import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.PrChipDisplayProfile
+import app.hapi.protocol.wire.getPrimaryGithubPrRef
 import app.hapi.protocol.wire.PendingRequest
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
@@ -209,8 +211,12 @@ fun SessionListScreen(
     modifier: Modifier = Modifier,
     /** null ⇒ no export entry in the actions sheet (tests / previews). */
     sessionExport: SessionExportSupport? = null,
+    /** null ⇒ no "New session here" entry in directory group menu. */
+    onNewSessionInGroup: ((machineId: String?, directory: String) -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
+    val botListState by viewModel.botListState.collectAsState()
+    val showBotsSection = !state.isSearching && !state.hasActiveFilters && state.activeMachineFilter == null
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
     // Said into the app's toasts, as the web's are (web `addToast`); what the web reports to its
     // failure dialog — an archive or a reopen that failed — goes to the app's one queue of those.
@@ -221,6 +227,7 @@ fun SessionListScreen(
     var sheetRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var menuAt by remember { mutableStateOf<Offset?>(null) }
     var renameRow by remember { mutableStateOf<SessionRowUi?>(null) }
+    var linkPrRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var deleteRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var exportRow by remember { mutableStateOf<SessionRowUi?>(null) }
     /** The group whose actions menu is open (web `groupMenu`), where it was long-pressed, and its name as shown. */
@@ -228,6 +235,7 @@ fun SessionListScreen(
     var groupMenuAt by remember { mutableStateOf<Offset?>(null) }
     /** The group whose rename dialog is open (web `renameGroupTarget`). */
     var renameGroupRow by remember { mutableStateOf<GroupMenuTarget?>(null) }
+    var archiveAllGroupTarget by remember { mutableStateOf<GroupMenuTarget?>(null) }
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -285,6 +293,28 @@ fun SessionListScreen(
         }
     }
 
+    LaunchedEffect(viewModel, context) {
+        viewModel.notices.collect { notice ->
+            val words = when (notice) {
+                is SessionListNotice.CodexSynced -> HapiToastWords(
+                    title = if (notice.count <= 0L) context.getString(R.string.chat_sync_no_new)
+                    else context.getString(R.string.chat_sync_codex_done, notice.count),
+                )
+                is SessionListNotice.PiSynced -> HapiToastWords(
+                    title = if (notice.count <= 0L) context.getString(R.string.chat_sync_no_new)
+                    else context.getString(R.string.chat_sync_pi_done, notice.count),
+                )
+                SessionListNotice.SyncPiDiverged -> HapiToastWords(title = context.getString(R.string.chat_sync_pi_diverged))
+                SessionListNotice.SyncPiActive -> HapiToastWords(title = context.getString(R.string.chat_sync_pi_active))
+                is SessionListNotice.SyncFailed -> HapiToastWords(
+                    title = context.getString(R.string.chat_sync_failed),
+                    body = notice.detail?.takeIf { it.isNotBlank() } ?: context.getString(R.string.dialog_error_default),
+                )
+            }
+            toasts.show(words)
+        }
+    }
+
     // Reopen may hand back a superseding id — open whatever the hub returned.
     LaunchedEffect(viewModel) {
         viewModel.reopened.collect { sessionId ->
@@ -309,16 +339,32 @@ fun SessionListScreen(
                     .weight(1f),
             ) {
                 if (state.rows.isEmpty()) {
-                    when {
-                        state.isSearching -> SearchEmptyState(query = state.searchQuery)
-                        state.showUnreadOnly -> UnreadEmptyState()
-                        state.showActiveOnly -> ActiveEmptyState()
-                        else -> EmptyState(
-                            hasLoaded = state.hasLoaded,
-                            isOffline = state.isOffline,
-                            hasDateFilter = state.dateRange != null,
-                            hasFilters = state.hasActiveFilters,
-                        )
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        if (showBotsSection) {
+                            BotsSection(
+                                state = botListState,
+                                onOpenSession = { sessionId ->
+                                    viewModel.onSessionOpened(sessionId)
+                                    onOpenSession(sessionId)
+                                },
+                                onArchiveBot = viewModel::archiveBot,
+                                onRetry = viewModel::refreshBots,
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            when {
+                                state.isSearching -> SearchEmptyState(query = state.searchQuery)
+                                state.showUnreadOnly -> UnreadEmptyState()
+                                state.showActiveOnly -> ActiveEmptyState()
+                                else -> EmptyState(
+                                    hasLoaded = state.hasLoaded,
+                                    isOffline = state.isOffline,
+                                    hasDateFilter = state.dateRange != null,
+                                    hasFilters = state.hasActiveFilters,
+                                )
+                            }
+                        }
                     }
                 } else {
                     SessionRows(
@@ -328,6 +374,26 @@ fun SessionListScreen(
                         detailedStatus = state.detailedStatus,
                         searching = state.isSearching,
                         activeFirst = state.order.activeFirst,
+                        showPrChip = state.githubPrAwarenessEnabled,
+                        prChipDisplay = state.prChipDisplay,
+                        keepUnreadSessionsVisible = state.keepUnreadSessionsVisible,
+                        compactRows = state.compactRows,
+                        showPresenceBadge = state.showPresenceBadge,
+                        botsHeader = if (showBotsSection) {
+                            {
+                                BotsSection(
+                                    state = botListState,
+                                    onOpenSession = { sessionId ->
+                                        viewModel.onSessionOpened(sessionId)
+                                        onOpenSession(sessionId)
+                                    },
+                                    onArchiveBot = viewModel::archiveBot,
+                                    onRetry = viewModel::refreshBots,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         onOpen = { sessionId ->
                             viewModel.onSessionOpened(sessionId)
                             onOpenSession(sessionId)
@@ -374,8 +440,13 @@ fun SessionListScreen(
             onDismissRequest = { sheetRow = null },
             anchor = menuAt?.let { HapiMenuAnchor.Point(it.x.roundToInt(), it.y.roundToInt()) } ?: HapiMenuAnchor.Point(206, 300),
         ) {
-            HapiActionMenuHeading()
             val close = { sheetRow = null }
+            if (state.githubPrAwarenessEnabled) {
+                linkedPrMenuInfo(row.summary.metadata?.externalRefs, state.prChipDisplay)?.let { info ->
+                    LinkedPrMenuSection(info = info, onOpen = close)
+                }
+            }
+            HapiActionMenuHeading()
             HapiActionMenuItem(
                 text = stringResource(R.string.sessions_action_rename),
                 icon = HapiIcons.Edit,
@@ -385,6 +456,18 @@ fun SessionListScreen(
                 },
             )
             HapiActionMenuGap()
+            if (state.githubPrAwarenessEnabled) {
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_menu_link_pr),
+                    icon = HapiIcons.Edit,
+                    modifier = Modifier.testTag("session-menu-link-pr"),
+                    onClick = {
+                        linkPrRow = row
+                        close()
+                    },
+                )
+                HapiActionMenuGap()
+            }
             HapiActionMenuItem(
                 text = stringResource(R.string.sessions_action_copy_reference),
                 icon = HapiIcons.Copy,
@@ -449,6 +532,34 @@ fun SessionListScreen(
                 },
             )
             HapiActionMenuGap()
+            if (!summary.active && !summary.metadata?.agentSessionId.isNullOrBlank()) {
+                when (summary.metadata?.flavor) {
+                    "codex" -> {
+                        HapiActionMenuItem(
+                            text = stringResource(R.string.chat_sync_codex),
+                            icon = HapiIcons.Sync,
+                            modifier = Modifier.testTag("session-menu-sync-codex"),
+                            onClick = {
+                                viewModel.syncCodexSession(summary)
+                                close()
+                            },
+                        )
+                        HapiActionMenuGap()
+                    }
+                    "pi" -> {
+                        HapiActionMenuItem(
+                            text = stringResource(R.string.chat_sync_pi),
+                            icon = HapiIcons.Sync,
+                            modifier = Modifier.testTag("session-menu-sync-pi"),
+                            onClick = {
+                                viewModel.syncPiSession(summary)
+                                close()
+                            },
+                        )
+                        HapiActionMenuGap()
+                    }
+                }
+            }
             // Web's SessionActionMenu gating: a connected session offers Archive;
             // a disconnected one offers Reopen + Delete (delete is 409 while active).
             if (summary.active) {
@@ -527,7 +638,58 @@ fun SessionListScreen(
                     close()
                 },
             )
+            if (onNewSessionInGroup != null && target.directory != "Other") {
+                val machineId = target.key.substringBefore("::").takeIf { it != UNKNOWN_MACHINE_ID && it.isNotBlank() }
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_group_new),
+                    icon = HapiIcons.Plus,
+                    modifier = Modifier.testTag("group-menu-item-new-session"),
+                    onClick = {
+                        onNewSessionInGroup(machineId, target.directory)
+                        close()
+                    },
+                )
+            }
+            val archivableCount = state.archivableGroupCounts[target.key] ?: 0
+            if (archivableCount > 0) {
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_group_archive_all),
+                    icon = HapiIcons.Archive,
+                    destructive = true,
+                    modifier = Modifier.testTag("group-menu-item-archive-all"),
+                    onClick = {
+                        archiveAllGroupTarget = target
+                        close()
+                    },
+                )
+            }
         }
+    }
+    archiveAllGroupTarget?.let { target ->
+        val archivableCount = state.archivableGroupCounts[target.key] ?: 0
+        app.hapi.companion.ui.components.HapiAlertDialog(
+            onDismissRequest = { archiveAllGroupTarget = null },
+            title = { Text(stringResource(R.string.sessions_group_archive_all)) },
+            text = {
+                Text(stringResource(R.string.sessions_group_archive_all_desc, archivableCount, target.title))
+            },
+            confirmButton = {
+                app.hapi.companion.ui.components.HapiDialogConfirmButton(
+                    label = stringResource(R.string.sessions_action_archive),
+                    variant = app.hapi.companion.ui.components.HapiButtonVariant.Destructive,
+                    onClick = {
+                        viewModel.archiveDirectoryGroup(target.key)
+                        archiveAllGroupTarget = null
+                    },
+                )
+            },
+            dismissButton = {
+                app.hapi.companion.ui.components.HapiDialogDismissButton(
+                    label = stringResource(R.string.home_cancel),
+                    onClick = { archiveAllGroupTarget = null },
+                )
+            },
+        )
     }
     renameGroupRow?.let { target ->
         RenameGroupDialog(
@@ -548,6 +710,19 @@ fun SessionListScreen(
                 null
             },
             onConfirmGenerated = { text -> viewModel.updateSessionSummary(row.id, text) },
+        )
+    }
+    linkPrRow?.let { row ->
+        val primaryPr = getPrimaryGithubPrRef(row.summary.metadata?.externalRefs)
+        LinkPrDialog(
+            currentPrimaryLabel = primaryPr?.let { "${it.repo}#${it.number}" },
+            onUpsert = { ref -> viewModel.upsertExternalRef(row.id, ref) },
+            onRemovePrimary = if (primaryPr != null) {
+                { viewModel.removePrimaryExternalRef(row.id) }
+            } else {
+                null
+            },
+            onDismiss = { linkPrRow = null },
         )
     }
     deleteRow?.let { row ->
@@ -630,6 +805,18 @@ internal fun SessionRows(
     searching: Boolean = false,
     /** "Active first": a stopped session shows when it stopped. */
     activeFirst: Boolean = true,
+    /** Hub `githubPrAwareness.enabled` (shows PR chips on rows). */
+    showPrChip: Boolean = false,
+    /** Hub `prChipDisplay` profile overrides. */
+    prChipDisplay: PrChipDisplayProfile? = null,
+    /** Keep unread sessions visible past the folder preview limit (web default `true`). */
+    keepUnreadSessionsVisible: Boolean = true,
+    /** Smaller icon and tighter spacing, no project subtitle line. */
+    compactRows: Boolean = false,
+    /** Show corner presence badge on session icon (web default `true`). */
+    showPresenceBadge: Boolean = true,
+    /** Optional top Bots section header rendered above session sections. */
+    botsHeader: (@Composable () -> Unit)? = null,
     /** A fixed clock, for specimens; null = the list's own, ticked once a minute. */
     nowMs: Long? = null,
 ) {
@@ -640,10 +827,21 @@ internal fun SessionRows(
     var inProgressCollapsed by rememberSaveable { mutableStateOf(false) }
     var unfolded by rememberSaveable(stateSaver = UnfoldedSaver) { mutableStateOf<Map<String, Int>>(emptyMap()) }
 
+    CompositionLocalProvider(
+        LocalSessionRowDisplayPrefs provides SessionRowDisplayPrefs(
+            compactRows = compactRows,
+            showPresenceBadge = showPresenceBadge,
+        ),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 6.dp, end = 8.dp, bottom = 8.dp),
     ) {
+        if (botsHeader != null) {
+            item(key = "bots-section-header", contentType = { HEADER }) {
+                botsHeader()
+            }
+        }
         var sectionsSoFar = 0
         // `gap-1`: 4px before every section but the first.
         fun gap(key: String) {
@@ -671,6 +869,8 @@ internal fun SessionRows(
                                 detailedStatus = detailedStatus,
                                 now = now,
                                 showStoppedTime = showStoppedTime,
+                                showPrChip = showPrChip,
+                                prChipDisplay = prChipDisplay,
                                 onOpen = onOpen,
                                 onLongPress = onLongPress,
                                 onSwipePin = onSwipePin,
@@ -710,6 +910,8 @@ internal fun SessionRows(
                                             detailedStatus = detailedStatus,
                                             now = now,
                                             showStoppedTime = showStoppedTime,
+                                            showPrChip = showPrChip,
+                                            prChipDisplay = prChipDisplay,
                                         )
                                     }
                                 }
@@ -742,6 +944,8 @@ internal fun SessionRows(
                             detailedStatus = detailedStatus,
                             now = now,
                             showStoppedTime = showStoppedTime,
+                            showPrChip = showPrChip,
+                            prChipDisplay = prChipDisplay,
                         )
                     }
                 }
@@ -777,11 +981,11 @@ internal fun SessionRows(
                     // tests see the full group); only rendering skips them.
                     if (!section.collapsed) {
                         val limit = unfolded[key] ?: previewLimit
-                        val visible = SessionPreviewFold.visible(rows, limit, selectedSessionId)
+                        val visible = SessionPreviewFold.visible(rows, limit, selectedSessionId, keepUnread = keepUnreadSessionsVisible)
                         val hidden = rows.size - visible.size
                         val currentLimit = minOf(limit, rows.size)
                         val previousLimit = SessionPreviewFold.previous(currentLimit, previewLimit)
-                        val collapseCount = visible.size - SessionPreviewFold.visible(rows, previousLimit, selectedSessionId).size
+                        val collapseCount = visible.size - SessionPreviewFold.visible(rows, previousLimit, selectedSessionId, keepUnread = keepUnreadSessionsVisible).size
                         val canShowFewer = previousLimit < currentLimit && collapseCount > 0
                         val expandCount = minOf(previewLimit, hidden)
                         val showFold = rows.size > previewLimit && (hidden > 0 || canShowFewer)
@@ -806,6 +1010,8 @@ internal fun SessionRows(
                                         detailedStatus = detailedStatus,
                                         now = now,
                                         showStoppedTime = showStoppedTime,
+                                        showPrChip = showPrChip,
+                                        prChipDisplay = prChipDisplay,
                                     )
                                 }
                             }
@@ -826,7 +1032,15 @@ internal fun SessionRows(
             }
         }
     }
+    }
 }
+
+private data class SessionRowDisplayPrefs(
+    val compactRows: Boolean = false,
+    val showPresenceBadge: Boolean = true,
+)
+
+private val LocalSessionRowDisplayPrefs = androidx.compose.runtime.compositionLocalOf { SessionRowDisplayPrefs() }
 
 /**
  * The rows of the pinned section: `ml-3 pl-1 py-1 gap-0.5` — 16 in from the
@@ -838,6 +1052,8 @@ private fun SessionRowsBlock(
     detailedStatus: Boolean,
     now: Long,
     showStoppedTime: Boolean,
+    showPrChip: Boolean,
+    prChipDisplay: PrChipDisplayProfile?,
     onOpen: (String) -> Unit,
     onLongPress: (SessionRowUi, Offset) -> Unit,
     onSwipePin: (SessionRowUi) -> Unit,
@@ -858,6 +1074,8 @@ private fun SessionRowsBlock(
                 detailedStatus = detailedStatus,
                 now = now,
                 showStoppedTime = showStoppedTime,
+                showPrChip = showPrChip,
+                prChipDisplay = prChipDisplay,
             )
         }
     }
@@ -1106,6 +1324,8 @@ private fun SwipeableSessionRow(
     detailedStatus: Boolean = false,
     now: Long,
     showStoppedTime: Boolean = true,
+    showPrChip: Boolean = false,
+    prChipDisplay: PrChipDisplayProfile? = null,
 ) {
     val currentRow by rememberUpdatedState(row)
     val state = rememberSwipeToDismissBoxState(
@@ -1131,6 +1351,8 @@ private fun SwipeableSessionRow(
                 detailedStatus = detailedStatus,
                 now = now,
                 showStoppedTime = showStoppedTime,
+                showPrChip = showPrChip,
+                prChipDisplay = prChipDisplay,
             )
         }
     }
@@ -1258,14 +1480,20 @@ private fun SessionRow(
     detailedStatus: Boolean = false,
     now: Long,
     showStoppedTime: Boolean = true,
+    showPrChip: Boolean = false,
+    prChipDisplay: PrChipDisplayProfile? = null,
 ) {
+    val rowPrefs = LocalSessionRowDisplayPrefs.current
+    val compact = rowPrefs.compactRows
     val summary = row.summary
     val newActivity = stringResource(R.string.sessions_item_new_activity)
     // Where the finger went down on the row, in the window's coordinates: the menu opens there, as the web's does.
     var pressedAt by remember { mutableStateOf(Offset.Unspecified) }
     var position by remember { mutableStateOf<LayoutCoordinates?>(null) }
     // `projectLabel · machineLabel` names a row above the directories; one in a directory, its worktree.
-    val meta = if (inDirectory) {
+    val meta = if (compact) {
+        null
+    } else if (inDirectory) {
         row.worktreeLabel
     } else {
         listOfNotNull(row.projectLabel ?: "Other", row.machine?.let { machineFilterLabel(it) }).joinToString(" · ")
@@ -1289,33 +1517,40 @@ private fun SessionRow(
             )
             // web: for assistive technology, the row says it has new activity (`sr-only`).
             .semantics(mergeDescendants = true) { if (row.unread) stateDescription = newActivity }
-            .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 10.dp, end = 8.dp, top = if (compact) 6.dp else 8.dp, bottom = if (compact) 6.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AgentIconWithPresence(row)
-        Spacer(modifier = Modifier.width(10.dp))
+        AgentIconWithPresence(row, compact = compact, showPresenceBadge = rowPrefs.showPresenceBadge)
+        Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime)
+            SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime, showPrChip, prChipDisplay)
             row.runningJob?.let { AttachedJobLine(it, now) }
             if (!meta.isNullOrEmpty()) MetaLine(meta)
         }
     }
 }
 
-/** The agent's glyph in a 24px box (web `h-6 w-6`), in the foreground color, its presence mark on the corner. */
+/** The agent's glyph in a 24px box (or 16px when [compact]), in the foreground color, its presence mark on the corner. */
 @Composable
-private fun AgentIconWithPresence(row: SessionRowUi) {
-    Box(modifier = Modifier.size(24.dp)) {
+private fun AgentIconWithPresence(
+    row: SessionRowUi,
+    compact: Boolean = false,
+    showPresenceBadge: Boolean = true,
+) {
+    val boxSize = if (compact) 16.dp else 24.dp
+    Box(modifier = Modifier.size(boxSize)) {
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.hapiTokens.fg) {
-            AgentFlavorIcon(row.flavor, modifier = Modifier.size(24.dp))
+            AgentFlavorIcon(row.flavor, modifier = Modifier.size(boxSize))
         }
-        // `-bottom-0.5 -right-0.5`: 2px past the glyph's bottom-right corner.
-        PresenceBadge(
-            row.presence,
-            Modifier
-                .align(Alignment.BottomEnd)
-                .offset(x = 2.dp, y = 2.dp),
-        )
+        if (showPresenceBadge) {
+            // `-bottom-0.5 -right-0.5`: 2px past the glyph's bottom-right corner.
+            PresenceBadge(
+                row.presence,
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 2.dp, y = 2.dp),
+            )
+        }
     }
 }
 
@@ -1403,6 +1638,8 @@ private fun SessionRowHeaderLine(
     detailedStatus: Boolean,
     now: Long,
     showStoppedTime: Boolean,
+    showPrChip: Boolean = false,
+    prChipDisplay: PrChipDisplayProfile? = null,
 ) {
     val summary = row.summary
     val tokens = MaterialTheme.hapiTokens
@@ -1507,6 +1744,13 @@ private fun SessionRowHeaderLine(
                     color = tokens.badgeWarningText,
                     maxLines = 1,
                     modifier = Modifier.testTag("session-pending-count"),
+                )
+            }
+            if (showPrChip) {
+                SessionPrChip(
+                    refs = summary.metadata?.externalRefs,
+                    profileOverrides = prChipDisplay,
+                    nowMs = now,
                 )
             }
             if (marks.running) {

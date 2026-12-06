@@ -1,8 +1,9 @@
-import { TELEMETRY_SELF_HEADER, TELEMETRY_TRACE_HEADER, normalizeApiPath, sanitizeTelemetryText } from '@hapi/protocol/telemetry'
+import { TELEMETRY_SELF_HEADER, TELEMETRY_TRACE_HEADER, normalizeApiPath, sanitizeTelemetryText } from './protocol'
 import { resolveOriginKind, resolveLiveBaseUrl, randomTelemetryId } from './device'
 import { onBearerObserved } from './negotiate'
 import { captureEvent } from './queue'
 import { HTTP_BODY_READ_TIMEOUT_MS, state } from './state'
+import { recordNetworkRttSample } from '@/lib/networkProfile'
 
 /**
  * Single-point fetch observation (ruling 8): every request through
@@ -47,7 +48,19 @@ export async function observeFetchThrough(
     doFetch: (init: RequestInit | undefined, fetchOne: FetchOne) => Promise<Response>,
 ): Promise<Response> {
     const plainFetchOne: FetchOne = (i) => fetch(input, i)
-    if (!state.installed) return doFetch(init, plainFetchOne)
+    if (!state.installed) {
+        const startedHidden = isDocumentHidden()
+        const t0Uninstalled = performance.now()
+        const res = await doFetch(init, plainFetchOne)
+        if (!startedHidden && !isDocumentHidden()) {
+            try {
+                recordNetworkRttSample(performance.now() - t0Uninstalled)
+            } catch {
+                // fail-silent
+            }
+        }
+        return res
+    }
 
     let headerBag: Headers
     try {
@@ -110,6 +123,15 @@ export async function observeFetchThrough(
         // One the page cut because something took its place — a newer sync of a window, a new tap on a session —
         // is neither: the line is fine, and nothing was waiting for the answer.
         const superseded = cutWith?.superseded === true
+        // External caller abort (e.g. unmount or query cancellation) — distinguish from real network drop.
+        const externallyAborted = observedInit.signal?.aborted === true && !gaveUpWaiting && !superseded
+        const code = gaveUpWaiting
+            ? 'timeout'
+            : superseded
+                ? 'superseded'
+                : externallyAborted
+                    ? 'aborted'
+                    : undefined
         try {
             const failedAt = roundMs(performance.now() - t0)
             const wasHidden = spannedHidden()
@@ -119,7 +141,7 @@ export async function observeFetchThrough(
                 status: 0,
                 ttfbMs: failedAt,
                 totalMs: failedAt,
-                ...(gaveUpWaiting ? { code: 'timeout' } : superseded ? { code: 'superseded' } : {}),
+                ...(code !== undefined ? { code } : {}),
                 ...(reqBytes !== undefined ? { reqBytes } : {}),
                 traceId,
                 ...(trigger !== null ? { trigger: trigger.slice(0, 32) } : {}),
@@ -134,6 +156,13 @@ export async function observeFetchThrough(
         throw error
     }
     const ttfbMs = performance.now() - t0
+    if (!spannedHidden()) {
+        try {
+            recordNetworkRttSample(ttfbMs)
+        } catch {
+            // fail-silent
+        }
+    }
     observeResponseRead(res, { method, pathTpl, ttfbMs, t0, reqBytes, traceId, trigger, originKind, attempts, url, spannedHidden })
     return res
 }

@@ -29,7 +29,31 @@ class DisplayViewModel(
     }
 
     fun setPinInProgressSessions(enabled: Boolean) {
-        write { it.copy(pinInProgressSessions = enabled) }
+        write { it.copy(pinInProgressMode = if (enabled) PinInProgressMode.ALL else PinInProgressMode.OFF) }
+    }
+
+    fun setPinInProgressMode(mode: PinInProgressMode) {
+        write { it.copy(pinInProgressMode = mode) }
+    }
+
+    fun setKeepUnreadSessionsVisible(enabled: Boolean) {
+        write { it.copy(keepUnreadSessionsVisible = enabled) }
+    }
+
+    fun setCompactRows(enabled: Boolean) {
+        write { it.copy(compactRows = enabled) }
+    }
+
+    fun setShowPresenceBadge(enabled: Boolean) {
+        write { it.copy(showPresenceBadge = enabled) }
+    }
+
+    fun setEagerLoading(enabled: Boolean) {
+        write { it.copy(eagerLoading = enabled) }
+    }
+
+    fun setBaselineMode(enabled: Boolean) {
+        write { it.copy(baselineMode = enabled) }
     }
 
     fun setSessionListStatusMode(mode: SessionListStatusMode) {

@@ -206,6 +206,55 @@ export class CodexAppServerClient extends JsonLineParser {
     isInitialized(): boolean {
         return this.initialized;
     }
+
+    /**
+     * Liveness heartbeat probe used by the silent turn watchdog (R3-15).
+     * Verifies transport state, child exit/signal status, OS PID existence,
+     * and round-trip responsiveness (`config/read`). A non-indeterminate
+     * JSON-RPC error still proves the event loop is responsive.
+     */
+    async probeLiveness(options?: { timeoutMs?: number }): Promise<{ alive: boolean; reason?: string }> {
+        if (!this.connected) {
+            return { alive: false, reason: 'Codex app-server is not connected' };
+        }
+        if (this.socket) {
+            if (this.socket.readyState !== WebSocket.OPEN) {
+                return { alive: false, reason: 'Shared Codex WebSocket is not open' };
+            }
+        } else if (this.process) {
+            if (this.process.exitCode !== null || this.process.signalCode !== null) {
+                return {
+                    alive: false,
+                    reason: `Codex app-server child exited (code=${this.process.exitCode ?? 'null'}, signal=${this.process.signalCode ?? 'null'})`
+                };
+            }
+            const pid = typeof this.process.pid === 'number' ? this.process.pid : null;
+            if (pid !== null && pid > 0) {
+                try {
+                    process.kill(pid, 0);
+                } catch (error) {
+                    const code = (error as NodeJS.ErrnoException | null)?.code;
+                    if (code === 'ESRCH') {
+                        return {
+                            alive: false,
+                            reason: `Codex app-server child PID ${pid} is no longer running (ESRCH)`
+                        };
+                    }
+                }
+            }
+        }
+
+        try {
+            await this.sendRequest('config/read', {}, { timeoutMs: options?.timeoutMs ?? 10_000 });
+            return { alive: true };
+        } catch (error) {
+            if (!isIndeterminateError(error)) {
+                return { alive: true };
+            }
+            const detail = error instanceof Error ? error.message : String(error);
+            return { alive: false, reason: detail };
+        }
+    }
     private nextId = 1;
     private readonly pending = new Map<number, PendingRequest>();
     private readonly requestHandlers = new Map<string, RequestHandler>();

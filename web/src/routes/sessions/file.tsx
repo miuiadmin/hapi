@@ -30,7 +30,18 @@ import { useCodeWrap } from '@/hooks/useCodeWrap'
 import { useSession } from '@/hooks/queries/useSession'
 
 const MAX_COPYABLE_FILE_BYTES = 1_000_000
+const BINARY_SCAN_LIMIT = 8_192
 const FILE_SCROLL_KEY_PREFIX = 'hapi-file-scroll-'
+
+export function isPureBrowseFileSearch(search: {
+    staged?: boolean
+    tab?: 'changes' | 'directories'
+    origin?: 'chat'
+    query?: string
+}): boolean {
+    if (search.staged !== undefined) return false
+    return search.tab === 'directories' || search.origin === 'chat' || Boolean(search.query)
+}
 
 function getFileScrollStorageKey(sessionId: string, filePath: string, staged: boolean | undefined): string {
     return `${FILE_SCROLL_KEY_PREFIX}${sessionId}:${encodeURIComponent(filePath)}:${staged === true ? 'staged' : 'unstaged'}`
@@ -199,14 +210,18 @@ function getUtf8ByteLength(value: string): number {
     return new TextEncoder().encode(value).length
 }
 
-function isBinaryContent(content: string): boolean {
+export function isBinaryContent(content: string): boolean {
     if (!content) return false
-    if (content.includes('\0')) return true
-    const nonPrintable = content.split('').filter((char) => {
-        const code = char.charCodeAt(0)
-        return code < 32 && code !== 9 && code !== 10 && code !== 13
-    }).length
-    return nonPrintable / content.length > 0.1
+    const limit = Math.min(content.length, BINARY_SCAN_LIMIT)
+    let nonPrintable = 0
+    for (let i = 0; i < limit; i++) {
+        const code = content.charCodeAt(i)
+        if (code === 0) return true
+        if (code < 32 && code !== 9 && code !== 10 && code !== 13) {
+            nonPrintable += 1
+        }
+    }
+    return nonPrintable / limit > 0.1
 }
 
 function extractCommandError(result: GitCommandResponse | undefined): string | null {
@@ -238,7 +253,10 @@ export default function FilePage() {
     const htmlFile = useMemo(() => isHtmlFile(filePath), [filePath])
     const previewableFile = markdownFile || htmlFile
 
-    const [displayMode, setDisplayMode] = useState<'diff' | 'file'>(() => (imageMimeType ? 'file' : 'diff'))
+    const pureBrowseMode = isPureBrowseFileSearch(search)
+    const [displayMode, setDisplayMode] = useState<'diff' | 'file'>(() => (
+        imageMimeType || pureBrowseMode ? 'file' : 'diff'
+    ))
 
     const diffQuery = useQuery({
         queryKey: queryKeys.gitFileDiff(sessionId, filePath, staged),
@@ -248,7 +266,7 @@ export default function FilePage() {
             }
             return await api.getGitDiffFile(sessionId, filePath, staged, { signal })
         },
-        enabled: Boolean(api && sessionId && filePath) && !imageMimeType && displayMode === 'diff'
+        enabled: Boolean(api && sessionId && filePath) && !imageMimeType && !pureBrowseMode && displayMode === 'diff'
     })
 
     const fileQuery = useQuery({
@@ -378,7 +396,7 @@ export default function FilePage() {
     }
 
     useEffect(() => {
-        if (imageMimeType) {
+        if (imageMimeType || pureBrowseMode) {
             setDisplayMode('file')
             return
         }
@@ -389,7 +407,7 @@ export default function FilePage() {
         if (diffFailed) {
             setDisplayMode('file')
         }
-    }, [diffSuccess, diffFailed, diffContent, imageMimeType])
+    }, [diffSuccess, diffFailed, diffContent, imageMimeType, pureBrowseMode])
 
     const loading = displayMode === 'diff' ? diffQuery.isLoading : fileQuery.isLoading
     const fileError = fileContentResult && !fileContentResult.success

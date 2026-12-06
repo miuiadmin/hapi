@@ -34,6 +34,11 @@ export type WeakEtagJsonOptions = {
      * while the underlying resource is unchanged.
      */
     etagSource?: unknown
+    /**
+     * Optional precomputed weak ETag (e.g. an O(1) version-based tag).
+     * When supplied, `body` is neither evaluated nor serialized on a 304 hit.
+     */
+    etag?: string
     /** Defaults to `no-cache` so clients always revalidate with `If-None-Match`. */
     cacheControl?: string
 }
@@ -42,24 +47,43 @@ export type WeakEtagJsonOptions = {
  * Respond with JSON and a weak `ETag` + `Cache-Control: no-cache`, returning
  * `304 Not Modified` with an empty body when the request's `If-None-Match`
  * header matches.
+ *
+ * Computes the ETag from `options.etag` or `options.etagSource ?? body` FIRST
+ * and checks `If-None-Match` before serializing `body`, so conditional 304
+ * hits perform zero `body` serialization.
  */
 export function jsonWithWeakEtag(
     c: Context,
-    body: unknown,
+    body: unknown | (() => unknown),
     options?: WeakEtagJsonOptions
 ): Response {
-    const serializedBody = JSON.stringify(body)
-    const etagPayload = options?.etagSource !== undefined
-        ? JSON.stringify(options.etagSource)
-        : serializedBody
-    const etag = computeWeakEtag(etagPayload)
     const cacheControl = options?.cacheControl ?? 'no-cache'
+    let etag: string
+    let serializedBody: string | undefined
+
+    if (options?.etag !== undefined) {
+        etag = options.etag
+    } else if (options?.etagSource !== undefined) {
+        const etagPayload = typeof options.etagSource === 'string'
+            ? options.etagSource
+            : JSON.stringify(options.etagSource)
+        etag = computeWeakEtag(etagPayload)
+    } else {
+        const resolvedBody = typeof body === 'function' ? (body as () => unknown)() : body
+        serializedBody = JSON.stringify(resolvedBody)
+        etag = computeWeakEtag(serializedBody)
+    }
 
     if (ifNoneMatchMatches(c.req.header('If-None-Match'), etag)) {
         return c.body(null, 304, {
             ETag: etag,
             'Cache-Control': cacheControl
         })
+    }
+
+    if (serializedBody === undefined) {
+        const resolvedBody = typeof body === 'function' ? (body as () => unknown)() : body
+        serializedBody = JSON.stringify(resolvedBody)
     }
 
     return c.body(serializedBody, 200, {

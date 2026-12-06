@@ -64,8 +64,22 @@ import {
     serializeContentSearchSessionIds
 } from '../../store/messageContentSearch'
 import { ArchiveCleanupError } from '../../sync/archiveCleanupError'
+import {
+    computeSessionDetailWeakEtag,
+    toClientAgentState,
+    toClientSession,
+    toClientSessionMetadata
+} from '../clientSession'
 import { jsonWithWeakEtag } from '../weakEtag'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
+import type { BlobRendezvous } from '../blobRendezvous'
+
+export {
+    computeSessionDetailWeakEtag,
+    toClientAgentState,
+    toClientSession,
+    toClientSessionMetadata
+}
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
@@ -76,6 +90,7 @@ const MAX_CONTENT_SEARCH_QUERY_CHARACTERS = 200
 
 export type SessionsRouteOptions = {
     isGithubPrAwarenessEnabled?: () => boolean
+    blobRendezvous?: BlobRendezvous
 }
 
 function defaultGithubPrAwarenessEnabled(): boolean {
@@ -303,10 +318,14 @@ export function createSessionsRoutes(
         })
 
         const etagSessions = sessions.map((entry) => {
-            if (!('attachedJobUpdatedAt' in entry)) {
+            if (!('attachedJobUpdatedAt' in entry) && !('activeAt' in entry)) {
                 return entry
             }
-            const { attachedJobUpdatedAt: _volatileWatermark, ...stable } = entry
+            const {
+                attachedJobUpdatedAt: _volatileWatermark,
+                activeAt: _volatileActiveAt,
+                ...stable
+            } = entry as Record<string, unknown>
             return stable
         })
         return jsonWithWeakEtag(c, { sessions, serverTime: Date.now() }, { etagSource: etagSessions })
@@ -568,7 +587,12 @@ export function createSessionsRoutes(
             return sessionResult
         }
 
-        return c.json({ session: sessionResult.session })
+        const session = sessionResult.session
+        return jsonWithWeakEtag(
+            c,
+            () => ({ session: toClientSession(session) }),
+            { etag: computeSessionDetailWeakEtag(session) }
+        )
     })
 
     app.get('/sessions/:id/external-refs', (c) => {

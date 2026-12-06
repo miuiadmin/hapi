@@ -20,6 +20,20 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 
+enum class PinInProgressMode(val storageKey: String) {
+    OFF("off"),
+    JOBS("jobs"),
+    ALL("all");
+
+    companion object {
+        fun fromStorageKey(raw: String?): PinInProgressMode = when (raw) {
+            "jobs" -> JOBS
+            "all", "true" -> ALL
+            else -> OFF
+        }
+    }
+}
+
 /**
  * Status detail for session rows (web `hapi-session-list-status-mode`:
  * `'standard' | 'detailed'`, default `'standard'`). Origin/main renders the
@@ -105,8 +119,18 @@ data class DisplaySettings(
     val sessionPreviewLimit: Int = DEFAULT_SESSION_PREVIEW_LIMIT,
     /** Hide finished sessions (web `hapi-show-active-sessions-only`, default false). */
     val showActiveSessionsOnly: Boolean = false,
-    /** Keep running sessions on top (web `hapi-pin-in-progress-sessions`, default false). */
-    val pinInProgressSessions: Boolean = false,
+    /** Show a separate In progress section at the top (`off | jobs | all`, default `off`). */
+    val pinInProgressMode: PinInProgressMode = PinInProgressMode.OFF,
+    /** Keep unread sessions visible beyond the preview limit in expanded groups (web default `true`). */
+    val keepUnreadSessionsVisible: Boolean = true,
+    /** Smaller icons and tighter row spacing without project subtitle line. */
+    val compactRows: Boolean = false,
+    /** Presence indicator badge on session icon corner (web default `true`). */
+    val showPresenceBadge: Boolean = true,
+    /** Prefetch active & top recent sessions in the background for faster opening. */
+    val eagerLoading: Boolean = false,
+    /** Prefetch all sessions in the list for instant opening everywhere. */
+    val baselineMode: Boolean = false,
     /** Row status detail (web `hapi-session-list-status-mode`, default standard). */
     val sessionListStatusMode: SessionListStatusMode = SessionListStatusMode.STANDARD,
     /** Session metadata visibility gates. */
@@ -114,6 +138,9 @@ data class DisplaySettings(
     /** In-app text scale over the chat typography tiers (web `hapi-font-scale`, default 1). */
     val fontScale: AppFontScale = AppFontScale.M,
 ) {
+    val pinInProgressSessions: Boolean
+        get() = pinInProgressMode != PinInProgressMode.OFF
+
     companion object {
         const val DEFAULT_SESSION_PREVIEW_LIMIT: Int = 8
     }
@@ -162,33 +189,54 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         }
     }
 
-    private fun read(prefs: Preferences): DisplaySettings = DisplaySettings(
-        sessionPreviewLimit = SessionPreviewLimit.coerce(
-            prefs[SESSION_PREVIEW_LIMIT_KEY] ?: DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
-        ),
-        showActiveSessionsOnly = prefs[SHOW_ACTIVE_ONLY_KEY] ?: false,
-        pinInProgressSessions = prefs[PIN_IN_PROGRESS_KEY] ?: false,
-        sessionListStatusMode = SessionListStatusMode.fromStorageKey(prefs[STATUS_MODE_KEY]),
-        headerMetadata = SessionHeaderMetadata(
-            showLabels = prefs[HEADER_SHOW_LABELS_KEY] ?: true,
-            agent = prefs[HEADER_AGENT_KEY] ?: true,
-            project = prefs[HEADER_PROJECT_KEY] ?: true,
-            machine = prefs[HEADER_MACHINE_KEY] ?: true,
-            lastActive = prefs[HEADER_LAST_ACTIVE_KEY] ?: true,
-            model = prefs[HEADER_MODEL_KEY] ?: true,
-            reasoning = prefs[HEADER_REASONING_KEY] ?: true,
-            fastMode = prefs[HEADER_FAST_MODE_KEY] ?: true,
-            createdAt = prefs[HEADER_CREATED_AT_KEY] ?: false,
-            updatedAt = prefs[HEADER_UPDATED_AT_KEY] ?: false,
-            worktree = prefs[HEADER_WORKTREE_KEY] ?: true,
-        ),
-        fontScale = AppFontScale.fromFactor(prefs[FONT_SCALE_KEY]),
-    )
+    private fun read(prefs: Preferences): DisplaySettings {
+        val rawMode = prefs[PIN_IN_PROGRESS_MODE_KEY]
+        val pinMode = if (rawMode != null) {
+            PinInProgressMode.fromStorageKey(rawMode)
+        } else if (prefs[PIN_IN_PROGRESS_KEY] == true) {
+            PinInProgressMode.ALL
+        } else {
+            PinInProgressMode.OFF
+        }
+        return DisplaySettings(
+            sessionPreviewLimit = SessionPreviewLimit.coerce(
+                prefs[SESSION_PREVIEW_LIMIT_KEY] ?: DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
+            ),
+            showActiveSessionsOnly = prefs[SHOW_ACTIVE_ONLY_KEY] ?: false,
+            pinInProgressMode = pinMode,
+            keepUnreadSessionsVisible = prefs[KEEP_UNREAD_KEY] ?: true,
+            compactRows = prefs[COMPACT_ROWS_KEY] ?: false,
+            showPresenceBadge = prefs[SHOW_PRESENCE_BADGE_KEY] ?: true,
+            eagerLoading = prefs[EAGER_LOADING_KEY] ?: false,
+            baselineMode = prefs[BASELINE_MODE_KEY] ?: false,
+            sessionListStatusMode = SessionListStatusMode.fromStorageKey(prefs[STATUS_MODE_KEY]),
+            headerMetadata = SessionHeaderMetadata(
+                showLabels = prefs[HEADER_SHOW_LABELS_KEY] ?: true,
+                agent = prefs[HEADER_AGENT_KEY] ?: true,
+                project = prefs[HEADER_PROJECT_KEY] ?: true,
+                machine = prefs[HEADER_MACHINE_KEY] ?: true,
+                lastActive = prefs[HEADER_LAST_ACTIVE_KEY] ?: true,
+                model = prefs[HEADER_MODEL_KEY] ?: true,
+                reasoning = prefs[HEADER_REASONING_KEY] ?: true,
+                fastMode = prefs[HEADER_FAST_MODE_KEY] ?: true,
+                createdAt = prefs[HEADER_CREATED_AT_KEY] ?: false,
+                updatedAt = prefs[HEADER_UPDATED_AT_KEY] ?: false,
+                worktree = prefs[HEADER_WORKTREE_KEY] ?: true,
+            ),
+            fontScale = AppFontScale.fromFactor(prefs[FONT_SCALE_KEY]),
+        )
+    }
 
     private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, next: DisplaySettings) {
         prefs[SESSION_PREVIEW_LIMIT_KEY] = SessionPreviewLimit.coerce(next.sessionPreviewLimit)
         prefs[SHOW_ACTIVE_ONLY_KEY] = next.showActiveSessionsOnly
+        prefs[PIN_IN_PROGRESS_MODE_KEY] = next.pinInProgressMode.storageKey
         prefs[PIN_IN_PROGRESS_KEY] = next.pinInProgressSessions
+        prefs[KEEP_UNREAD_KEY] = next.keepUnreadSessionsVisible
+        prefs[COMPACT_ROWS_KEY] = next.compactRows
+        prefs[SHOW_PRESENCE_BADGE_KEY] = next.showPresenceBadge
+        prefs[EAGER_LOADING_KEY] = next.eagerLoading
+        prefs[BASELINE_MODE_KEY] = next.baselineMode
         prefs[STATUS_MODE_KEY] = next.sessionListStatusMode.storageKey
         prefs[HEADER_SHOW_LABELS_KEY] = next.headerMetadata.showLabels
         prefs[HEADER_AGENT_KEY] = next.headerMetadata.agent
@@ -208,6 +256,12 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         val SESSION_PREVIEW_LIMIT_KEY: Preferences.Key<Int> = intPreferencesKey("session_preview_limit")
         val SHOW_ACTIVE_ONLY_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("show_active_sessions_only")
         val PIN_IN_PROGRESS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("pin_in_progress_sessions")
+        val PIN_IN_PROGRESS_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("pin_in_progress_mode")
+        val KEEP_UNREAD_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("keep_unread_sessions_visible")
+        val COMPACT_ROWS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_compact_rows")
+        val SHOW_PRESENCE_BADGE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_show_presence_badge")
+        val EAGER_LOADING_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_eager_loading")
+        val BASELINE_MODE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_baseline_mode")
         val STATUS_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("session_list_status_mode")
         val FONT_SCALE_KEY: Preferences.Key<Float> = floatPreferencesKey("font_scale")
         val HEADER_SHOW_LABELS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_show_labels")

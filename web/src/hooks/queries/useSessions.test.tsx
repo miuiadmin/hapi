@@ -7,6 +7,14 @@ import { eagerRefetchInterval, EAGER_REFETCH_INTERVAL_MS, EAGER_ACTIVE_REFETCH_I
 import type { SessionsResponse, SessionSummary } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
 import { useSessions } from './useSessions'
+import {
+    buildOfflineCacheScope,
+    readOfflineMeta,
+    resetOfflineCacheForTests,
+    setActiveOfflineCacheScope,
+    writeOfflineMeta
+} from '@/lib/offlineCache'
+import { installFakeIndexedDb } from '@/lib/offlineCache.testHelper'
 
 afterEach(cleanup)
 
@@ -125,6 +133,48 @@ describe('useSessions eager polling cadence with live SSE', () => {
             expect(getSessions).toHaveBeenCalledTimes(6)
         } finally {
             vi.useRealTimers()
+        }
+    })
+})
+
+describe('useSessions — R3-10 IndexedDB offline seed & write-through', () => {
+    it('hydrates cached sessions from IndexedDB immediately and writes fresh list back on fetch', async () => {
+        resetOfflineCacheForTests()
+        const fakeIdb = installFakeIndexedDb()
+        try {
+            const scope = buildOfflineCacheScope('https://hub.test', 'default')
+            setActiveOfflineCacheScope(scope)
+            await writeOfflineMeta(scope, 'sessions', [row('cached-1', 100)])
+
+            let resolveFetch!: (response: SessionsResponse) => void
+            const getSessions = vi.fn(() => new Promise<SessionsResponse>((resolve) => { resolveFetch = resolve }))
+            const api = { getSessions } as unknown as ApiClient
+            const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+            const wrapper = ({ children }: { children: ReactNode }) =>
+                createElement(QueryClientProvider, { client }, children)
+
+            const { result } = renderHook(() => useSessions(api), { wrapper })
+
+            // Optimistic seed from IndexedDB renders immediately while GET /api/sessions is still in flight.
+            await vi.waitFor(() => {
+                expect(result.current.sessions.map((s) => s.id)).toEqual(['cached-1'])
+            })
+            expect(getSessions).toHaveBeenCalledTimes(1)
+
+            // Network resolves -> replaces seed and persists fresh list to IndexedDB.
+            await act(async () => {
+                resolveFetch({ sessions: [row('fresh-1', 200), row('cached-1', 100)] })
+            })
+            await vi.waitFor(() => {
+                expect(result.current.sessions.map((s) => s.id)).toEqual(['fresh-1', 'cached-1'])
+            })
+            await vi.waitFor(async () => {
+                const persisted = await readOfflineMeta<SessionSummary[]>(scope, 'sessions')
+                expect(persisted?.map((s) => s.id)).toEqual(['fresh-1', 'cached-1'])
+            })
+        } finally {
+            resetOfflineCacheForTests()
+            fakeIdb.restore()
         }
     })
 })

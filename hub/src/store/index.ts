@@ -6,6 +6,14 @@ import { MachineStore } from './machineStore'
 import { MessageStore } from './messageStore'
 import { addMessage } from './messages'
 import { runTextSnapshotBackfill, type TextSnapshotBackfillStats } from './textSnapshotBackfill'
+import {
+    OnlineMessagePruner,
+    resolveOnlinePruneConfig,
+    runOnlineMessagePrunePass,
+    type OnlineMessagePrunerOptions,
+    type OnlinePruneConfig,
+    type OnlinePruneStats
+} from './onlineMessagePruner'
 import { clearCachedStatements } from './statementCache'
 import { backfillLastUserMessageAt } from './sessionUserActivity'
 import type { StoredMessage } from './types'
@@ -66,6 +74,14 @@ export type { SessionTurn, SessionTurnEndReason, SessionTurnTrigger } from './tu
 export { UsageStore } from './usageStore'
 export { WorkGraphStore } from './workGraphStore'
 export { TelemetryStore, TELEMETRY_TABLES_SQL, perfRawWindowHours } from './telemetry'
+export {
+    OnlineMessagePruner,
+    resolveOnlinePruneConfig,
+    runOnlineMessagePrunePass,
+    type OnlineMessagePrunerOptions,
+    type OnlinePruneConfig,
+    type OnlinePruneStats
+} from './onlineMessagePruner'
 export {
     WorkGraphNotFoundError,
     WorkGraphPrincipalError,
@@ -217,6 +233,11 @@ export class Store {
      */
     runTextSnapshotBackfill(): Promise<TextSnapshotBackfillStats | null> {
         return runTextSnapshotBackfill(this.db)
+    }
+
+    /** Create an opt-in gentle online message/FTS/events pruner bound to this SQLite handle (`R3-15`). */
+    createOnlineMessagePruner(options?: OnlineMessagePrunerOptions): OnlineMessagePruner {
+        return new OnlineMessagePruner(this.db, options)
     }
 
     /**

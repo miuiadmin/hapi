@@ -53,6 +53,7 @@ internal fun MessageActionsRow(
     alignEnd: Boolean = false,
     copyText: String? = null,
     history: (@Composable () -> Unit)? = null,
+    branch: (() -> Unit)? = null,
     share: (() -> Unit)? = null,
     info: (() -> Unit)? = null,
     timestamp: String? = null,
@@ -89,6 +90,14 @@ internal fun MessageActionsRow(
         val historyActions: @Composable () -> Unit = {
             history?.invoke()
         }
+        val branchButton: @Composable () -> Unit = {
+            branch?.let { onClick ->
+                val branchLabel = stringResource(R.string.branch_menu)
+                MessageActionButton(onClick = onClick, tag = "chat-message-branch", description = branchLabel) {
+                    Icon(HapiIcons.Fork, contentDescription = null, tint = MaterialTheme.hapi.hint, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
         val infoButton: @Composable () -> Unit = {
             info?.let { onClick ->
                 MessageActionButton(onClick = onClick, tag = "chat-message-info", description = detailsLabel) {
@@ -112,15 +121,17 @@ internal fun MessageActionsRow(
         }
         if (alignEnd) {
             // A user message's row is the mirror image (web `align="end"`):
-            // the time, share, the fork options, copy last.
+            // the time, share, the fork/branch options, copy last.
             time()
             shareButton()
+            branchButton()
             historyActions()
             copyButton()
         } else {
-            // An agent response's: copy, the fork options, share, details, the time.
+            // An agent response's: copy, the fork/branch options, share, details, the time.
             copyButton()
             historyActions()
+            branchButton()
             shareButton()
             infoButton()
             time()

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import { createZstdCompress } from 'node:zlib'
 import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
-import { MODEL_RELAY_CONTENT_TYPE, deframingFetch } from './relayFrames'
+import { MODEL_RELAY_CONTENT_TYPE, deframingFetch, safeZstdDecompressRelay, zstdCompressRelay } from './relayFrames'
 
 const encoder = new TextEncoder()
 
@@ -315,5 +316,59 @@ describe('deframingFetch: an answer that ends before any head', () => {
         const response = await deframingFetch(framedHub(slices).realFetch)('https://hub.example.com/x')
         expect(response.status).toBe(200)
         expect(await bodyText(response)).toBe(expected)
+    })
+})
+
+describe('deframingFetch: DATA_ZSTD (R3-07)', () => {
+    const dataZstd = (text: string): Uint8Array => {
+        const compressed = zstdCompressRelay(encoder.encode(text), 1)
+        if (!compressed) throw new Error('zstd unavailable in test runtime')
+        return frame(MODEL_RELAY_FRAME.DATA_ZSTD, compressed)
+    }
+
+    async function streamCompressNoFcs(raw: Uint8Array): Promise<Uint8Array> {
+        return await new Promise<Uint8Array>((resolve, reject) => {
+            const chunks: Buffer[] = []
+            const comp = createZstdCompress()
+            comp.on('data', (chunk: Buffer) => chunks.push(chunk))
+            comp.on('end', () => resolve(new Uint8Array(Buffer.concat(chunks))))
+            comp.on('error', reject)
+            comp.end(raw)
+        })
+    }
+
+    it('decodes mixed DATA and DATA_ZSTD frames transparently across arbitrary chunk boundaries', async () => {
+        const first = 'event: message_start\ndata: {"type":"message_start"}\n\n'
+        const second = 'event: content_block_delta\ndata: {"text":"' + 'hello world '.repeat(200) + '"}\n\n'
+        const third = 'event: message_stop\ndata: {}\n\n'
+        const frames = [head(200, { 'content-type': 'text/event-stream' }), data(first), dataZstd(second), keepAlive(), data(third), end()]
+        const odd = split(concat(frames), [11, 29, 37, 53, 19])
+        const response = await deframingFetch(framedHub(odd).realFetch)('https://hub.example.com/x')
+        expect(response.status).toBe(200)
+        expect(await bodyText(response)).toBe(first + second + third)
+    })
+
+    it('rejects corrupt DATA_ZSTD frames and cancels the upstream reader', async () => {
+        const hub = framedHub([head(200), frame(MODEL_RELAY_FRAME.DATA_ZSTD, new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05])), end()])
+        const response = await deframingFetch(hub.realFetch)('https://hub.example.com/x')
+        expect(response.status).toBe(200)
+        await expect(bodyText(response)).rejects.toThrow(/invalid compressed relay frame/)
+        await vi.waitFor(() => expect(hub.state.cancelled).toBeGreaterThanOrEqual(1))
+    })
+
+    it('rejects Zip-Bomb DATA_ZSTD frames exceeding maxDecompressedFrameBytes (both declared FCS and unknown-FCS streams)', async () => {
+        // 1) Declared Frame_Content_Size > maxDecompressedFrameBytes (rejected before decompression).
+        const payload = encoder.encode('A'.repeat(4096))
+        const compressed = zstdCompressRelay(payload, 1)!
+        const declaredBombHub = framedHub([head(200), frame(MODEL_RELAY_FRAME.DATA_ZSTD, compressed), end()])
+        const res1 = await deframingFetch(declaredBombHub.realFetch, { maxDecompressedFrameBytes: 1024 })('https://hub.example.com/x')
+        await expect(bodyText(res1)).rejects.toThrow(/exceeds limit/)
+
+        // 2) Streamed zstd frame with unknown FCS (no FCS field in header) > maxDecompressedFrameBytes.
+        const streamedBomb = await streamCompressNoFcs(payload)
+        expect(() => safeZstdDecompressRelay(streamedBomb, 1024)).toThrow()
+        const streamedBombHub = framedHub([head(200), frame(MODEL_RELAY_FRAME.DATA_ZSTD, streamedBomb), end()])
+        const res2 = await deframingFetch(streamedBombHub.realFetch, { maxDecompressedFrameBytes: 1024 })('https://hub.example.com/x')
+        await expect(bodyText(res2)).rejects.toThrow()
     })
 })

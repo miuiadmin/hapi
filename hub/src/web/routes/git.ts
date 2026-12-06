@@ -3,8 +3,11 @@ import { isWildcardSearch, matchesSearchQuery, toSearchGlob } from '@hapi/protoc
 import { z } from 'zod'
 import { RpcTargetMissingError, RpcTimeoutError } from '../../sync/rpcGateway'
 import type { SyncEngine } from '../../sync/syncEngine'
+import { BlobTransferError, type BlobRendezvous } from '../blobRendezvous'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
+
+const MAX_GENERATED_IMAGE_BLOB_BYTES = 32 * 1024 * 1024
 
 const fileSearchSchema = z.object({
     query: z.string().optional(),
@@ -284,7 +287,10 @@ function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
 
 export function createGitRoutes(
     getSyncEngine: () => SyncEngine | null,
-    options: { generatedImageCache?: GeneratedImageCacheOptions } = {}
+    options: {
+        generatedImageCache?: GeneratedImageCacheOptions
+        blobRendezvous?: BlobRendezvous
+    } = {}
 ): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
     const generatedImageCache = new GeneratedImageLruCache(options.generatedImageCache)
@@ -426,6 +432,66 @@ export function createGitRoutes(
                 'Cache-Control': GENERATED_IMAGE_CACHE_CONTROL,
                 ETag: etag
             })
+        }
+
+        // R3-13: Prefer zero-copy binary bypass when the CLI advertised
+        // `blob-push-request`. Falls back seamlessly to JSON-RPC for older CLIs
+        // or if the HTTP bypass cannot complete.
+        if (options.blobRendezvous && engine.supportsBlobPush?.(sessionResult.sessionId)) {
+            let ticket: string | null = null
+            try {
+                ticket = options.blobRendezvous.createTicket('download', {
+                    maxBytes: MAX_GENERATED_IMAGE_BLOB_BYTES
+                })
+                const dispatched = engine.requestBlobPush?.(sessionResult.sessionId, {
+                    sessionId: sessionResult.sessionId,
+                    ticket,
+                    kind: 'generated-image',
+                    imageId: parsed.data.imageId,
+                    maxBytes: MAX_GENERATED_IMAGE_BLOB_BYTES
+                })
+                if (dispatched) {
+                    const blob = await options.blobRendezvous.consumeDownload(ticket, {
+                        signal: c.req.raw.signal
+                    })
+                    const mimeType = blob.contentType || 'application/octet-stream'
+                    const fileName = blob.fileName || 'generated-media'
+                    const disposition = !blob.contentType || mimeType.startsWith('image/') || mimeType.startsWith('video/') || mimeType.startsWith('audio/')
+                        ? 'inline'
+                        : 'attachment'
+                    const headers: Record<string, string> = {
+                        'Content-Type': mimeType,
+                        'Content-Disposition': `${disposition}; filename="${encodeURIComponent(fileName)}"`,
+                        'X-Content-Type-Options': 'nosniff',
+                        'Cache-Control': GENERATED_IMAGE_CACHE_CONTROL,
+                        ETag: etag
+                    }
+                    if (blob.contentLength !== undefined) {
+                        headers['Content-Length'] = String(blob.contentLength)
+                    }
+                    return new Response(blob.stream, { status: 200, headers })
+                }
+                options.blobRendezvous.cancelTicket(ticket)
+            } catch (error) {
+                if (ticket) {
+                    options.blobRendezvous.cancelTicket(ticket)
+                }
+                if (error instanceof BlobTransferError) {
+                    if (error.code === 'not_found') {
+                        return c.json({ success: false, error: error.message || 'Generated image not found' }, 404)
+                    }
+                    if (error.code === 'blob_too_large') {
+                        return c.json({ success: false, error: error.message, code: 'blob_too_large' }, 413)
+                    }
+                    if (error.code === 'consumer_cancelled' || c.req.raw.signal.aborted) {
+                        return new Response(null, { status: 499 })
+                    }
+                }
+                if (c.req.raw.signal.aborted) {
+                    return new Response(null, { status: 499 })
+                }
+                // Fall back to legacy JSON-RPC ReadGeneratedImage on transport/timeout failures.
+            }
         }
 
         let result: Awaited<ReturnType<SyncEngine['readGeneratedImage']>>

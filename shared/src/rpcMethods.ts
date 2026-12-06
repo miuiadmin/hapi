@@ -30,6 +30,7 @@ export const RPC_METHODS = {
     GitDiffFile: 'git-diff-file',
     ReadFile: 'readFile',
     ReadGeneratedImage: 'readGeneratedImage',
+    BlobPushRequest: 'blob-push-request',
     WriteFile: 'writeFile',
     ListDirectory: 'listDirectory',
     StatFiles: 'statFiles',

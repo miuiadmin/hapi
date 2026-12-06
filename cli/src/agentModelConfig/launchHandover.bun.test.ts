@@ -99,10 +99,12 @@ describe('the runner\'s side of the handover, on Bun (where the runners run)', (
         // It really went half-way: some of the plan, not all of it.
         expect(report.M.wrapperGot).toBeGreaterThanOrEqual(100_000)
         expect(report.M.wrapperGot).toBeLessThan(report.MExpected)
-        // Bun (1.3.14, measured) reports that write as finished, with no error: the runner knows from the wrapper's own word, which never came.
+        // One line, quoting no token. Which reason it gives is the platform's. Bun 1.3.14 for macOS (measured) reports that write as
+        // finished, with no error: there the runner knows from the wrapper's own word, which never came. On Linux (where the CI runs)
+        // the write into a pipe whose reader is gone breaks with EPIPE, and the stream itself says it (first seen on the CI, 2026-12-07).
         expect(report.M.warns).toHaveLength(1)
         expect(report.M.warns[0]).toContain('launch plan could not be handed over')
-        expect(report.M.warns[0]).toContain('before it had read')
+        expect(report.M.warns[0]).toMatch(/\((?:EPIPE|the wrapper went before it had read it)\); the session starts without a plan$/)
         expect(report.M.warns[0]).not.toContain('tttt')
         expect(report.uncaught).toEqual([])
     }, 60_000)

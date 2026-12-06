@@ -96,4 +96,136 @@ class MessageWindowLogicTest {
         val untouched = MessageWindowLogic.markConsumed(before, listOf("l-1"), invokedAt = 900)
         assertTrue(untouched === before)
     }
+
+    private fun liveTextRow(
+        id: String,
+        streamId: String,
+        seq: Long,
+        at: Long,
+        live: Boolean = true,
+    ): WindowMessage = WindowMessage(
+        wire = DecryptedMessage(
+            id = id,
+            seq = seq,
+            localId = null,
+            createdAt = at,
+            invokedAt = OptionalField.Present(at),
+            content = buildJsonObject {
+                put("role", "agent")
+                put("content", buildJsonObject {
+                    put("type", "codex")
+                    put("data", buildJsonObject {
+                        put("type", "message")
+                        put("id", streamId)
+                        put("message", "chunk-$seq")
+                        if (live) {
+                            put("live", true)
+                            put("streamSnapshot", true)
+                        }
+                    })
+                })
+            },
+        ),
+    )
+
+    private fun reasoningRow(
+        id: String,
+        streamId: String,
+        seq: Long,
+        at: Long,
+    ): WindowMessage = WindowMessage(
+        wire = DecryptedMessage(
+            id = id,
+            seq = seq,
+            localId = null,
+            createdAt = at,
+            invokedAt = OptionalField.Present(at),
+            content = buildJsonObject {
+                put("role", "agent")
+                put("content", buildJsonObject {
+                    put("type", "codex")
+                    put("data", buildJsonObject {
+                        put("type", "reasoning")
+                        put("id", streamId)
+                        put("message", "think-$seq")
+                    })
+                })
+            },
+        ),
+    )
+
+    private fun userRow(id: String, seq: Long, at: Long): WindowMessage = WindowMessage(
+        wire = DecryptedMessage(
+            id = id,
+            seq = seq,
+            localId = null,
+            createdAt = at,
+            invokedAt = OptionalField.Present(at),
+            content = buildJsonObject {
+                put("role", "user")
+                put("content", buildJsonObject {
+                    put("type", "text")
+                    put("text", id)
+                })
+            },
+        ),
+    )
+
+    @Test
+    fun `R3-05 liveTextStreamId folds live text snapshots while preserving conversation and reasoning streams`() {
+        val conversation = (1L..50L).map { userRow("u-$it", it, it * 10) }
+        val liveFlood = (1L..VISIBLE_WINDOW_SIZE.toLong()).map { idx ->
+            liveTextRow("live-$idx", "stream-text", 1000L + idx, (1000L + idx) * 10, live = true)
+        }
+        val reasoning = listOf(
+            reasoningRow("r-1", "stream-text", 500L, 5000L),
+            reasoningRow("r-2", "stream-text", 501L, 5010L),
+        )
+        val merged = MessageWindowLogic.mergeIntoWindow(
+            MessageWindowLogic.createState("s"),
+            conversation + reasoning + liveFlood,
+        )
+        val ids = merged.messages.map { it.id }
+        for (u in conversation) {
+            assertTrue(u.id in ids, "conversation row ${u.id} must not be evicted by live text snapshots")
+        }
+        assertEquals(listOf("r-2"), ids.filter { it.startsWith("r-") })
+        assertEquals(listOf("live-$VISIBLE_WINDOW_SIZE"), ids.filter { it.startsWith("live-") })
+    }
+
+    @Test
+    fun `R3-11 toPersisted caps snapshots to tail 80 messages and updates hasMore and oldestPosition`() {
+        val rows = (1L..150L).map { userRow("u-$it", it, it * 100) }
+        val state = MessageWindowState(
+            sessionId = "s",
+            messages = rows,
+            hasMore = false,
+            oldestPosition = MessagePosition(at = 100, seq = 1),
+            newestPosition = MessagePosition(at = 15_000, seq = 150),
+            epoch = 3,
+        )
+        val persisted = MessageWindowLogic.toPersisted(state)
+        assertEquals(MessageWindowLogic.PERSISTED_TAIL_LIMIT, persisted.messages.size)
+        assertEquals("u-71", persisted.messages.first().id)
+        assertEquals("u-150", persisted.messages.last().id)
+        assertTrue(persisted.hasMore)
+        assertEquals(7_100L, persisted.oldestPositionAt)
+        assertEquals(71L, persisted.oldestPositionSeq)
+        assertEquals(15_000L, persisted.newestPositionAt)
+        assertEquals(150L, persisted.newestPositionSeq)
+        assertEquals(3, persisted.epoch)
+
+        // Under or equal to 80 messages: preserved verbatim without forcing hasMore.
+        val smallRows = rows.take(40)
+        val smallState = state.copy(
+            messages = smallRows,
+            hasMore = false,
+            newestPosition = MessagePosition(at = 4_000, seq = 40),
+        )
+        val smallPersisted = MessageWindowLogic.toPersisted(smallState)
+        assertEquals(40, smallPersisted.messages.size)
+        assertFalse(smallPersisted.hasMore)
+        assertEquals(100L, smallPersisted.oldestPositionAt)
+        assertEquals(1L, smallPersisted.oldestPositionSeq)
+    }
 }

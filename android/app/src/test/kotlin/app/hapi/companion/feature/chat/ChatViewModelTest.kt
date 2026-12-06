@@ -230,14 +230,23 @@ internal open class FakeMessagesApi : ChatSessionApi {
     override suspend fun getCursorChatStoreStatus(sessionId: String): app.hapi.protocol.wire.CursorChatStoreStatus =
         error("cursor chat-store probe not scripted")
 
+    override suspend fun forkPreview(
+        sessionId: String,
+        intent: String,
+        messageLocalId: String?,
+    ): app.hapi.protocol.wire.ForkPreviewResponse = throw app.hapi.data.api.ApiError(404)
+
     override suspend fun forkConversation(
         sessionId: String,
         messageLocalId: String?,
+        latestCompleted: Boolean?,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
     ): app.hapi.protocol.wire.ForkConversationResponse = error("Unexpected fork")
 
     override suspend fun rewindConversation(
         sessionId: String,
         messageLocalId: String,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
     ): app.hapi.protocol.wire.RewindConversationResponse = error("Unexpected rewind")
 
     override suspend fun approvePermission(sessionId: String, requestId: String, options: ApprovePermissionRequest) {}
@@ -284,6 +293,16 @@ internal open class FakeMessagesApi : ChatSessionApi {
         limit: Int?,
     ): app.hapi.protocol.wire.FileSearchResponse =
         app.hapi.protocol.wire.FileSearchResponse(success = false, error = "not scripted")
+    val fullMessages = mutableMapOf<String, app.hapi.protocol.wire.DecryptedMessage>()
+    val requestedFullMessageIds = MutableStateFlow<List<String>>(emptyList())
+    override suspend fun getMessage(
+        sessionId: String,
+        messageId: String,
+    ): app.hapi.protocol.wire.SingleMessageResponse? {
+        requestedFullMessageIds.value = requestedFullMessageIds.value + messageId
+        return fullMessages[messageId]?.let { app.hapi.protocol.wire.SingleMessageResponse(it) }
+    }
+
     override suspend fun uploadFile(
         sessionId: String,
         filename: String,
@@ -1216,5 +1235,75 @@ class ChatViewModelTest {
             app.hapi.companion.R.string.chat_warning_sync_failed,
             localizedWindowWarningRes("Failed to synchronize messages"),
         )
+    }
+
+    @Test
+    fun `R3-12 ensureFullMessageForBlock expands truncated reasoning block on demand in place`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        val truncatedMsg = app.hapi.protocol.wire.DecryptedMessage(
+            id = "msg-r-1",
+            seq = 1L,
+            createdAt = 1000L,
+            invokedAt = app.hapi.protocol.wire.OptionalField.Present(1000L),
+            truncatedContent = app.hapi.protocol.wire.TruncatedContentMeta(
+                originalBytes = 4096L,
+                fields = listOf("reasoning"),
+            ),
+            content = kotlinx.serialization.json.buildJsonObject {
+                put("role", kotlinx.serialization.json.JsonPrimitive("agent"))
+                put("content", kotlinx.serialization.json.buildJsonObject {
+                    put("type", kotlinx.serialization.json.JsonPrimitive("codex"))
+                    put("data", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("reasoning"))
+                        put("id", kotlinx.serialization.json.JsonPrimitive("reason-stream-1"))
+                        put("message", kotlinx.serialization.json.JsonPrimitive("short preview…[truncated]"))
+                    })
+                })
+            },
+        )
+        val fullMsg = truncatedMsg.copy(
+            truncatedContent = null,
+            content = kotlinx.serialization.json.buildJsonObject {
+                put("role", kotlinx.serialization.json.JsonPrimitive("agent"))
+                put("content", kotlinx.serialization.json.buildJsonObject {
+                    put("type", kotlinx.serialization.json.JsonPrimitive("codex"))
+                    put("data", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("reasoning"))
+                        put("id", kotlinx.serialization.json.JsonPrimitive("reason-stream-1"))
+                        put("message", kotlinx.serialization.json.JsonPrimitive("full reasoning details expanded on demand"))
+                    })
+                })
+            },
+        )
+        harness.api.tailResponses += MessagesResponse(
+            messages = listOf(truncatedMsg),
+            page = page("latest", hasMore = false, nextBeforeAt = 1000, nextBeforeSeq = 1),
+        )
+        harness.api.fullMessages["msg-r-1"] = fullMsg
+
+        harness.viewModel.start()
+        val initialState = harness.viewModel.uiState.first { state ->
+            state.blocks.filterIsInstance<app.hapi.protocol.chat.AgentReasoningBlock>().isNotEmpty()
+        }
+        val reasoning = initialState.blocks.filterIsInstance<app.hapi.protocol.chat.AgentReasoningBlock>().single()
+        assertEquals("reason-stream-1", reasoning.id)
+        assertEquals("short preview…[truncated]", reasoning.text)
+        assertTrue(harness.api.requestedFullMessageIds.value.isEmpty())
+
+        // Expanding the reasoning card calls ensureFullMessageForBlock(block.id) -> fetches full message in place
+        harness.viewModel.ensureFullMessageForBlock(reasoning.id)
+        runCurrent()
+
+        val expandedState = harness.viewModel.uiState.first { state ->
+            state.blocks.filterIsInstance<app.hapi.protocol.chat.AgentReasoningBlock>()
+                .any { it.text == "full reasoning details expanded on demand" }
+        }
+        assertEquals(listOf("msg-r-1"), harness.api.requestedFullMessageIds.value)
+        assertEquals(
+            "full reasoning details expanded on demand",
+            expandedState.blocks.filterIsInstance<app.hapi.protocol.chat.AgentReasoningBlock>().single().text,
+        )
+
+        harness.viewModel.stop()
     }
 }

@@ -19,12 +19,15 @@ import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.wire.AttachmentMetadata
+import app.hapi.protocol.wire.DecryptedMessage
 import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.SyncEvent
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -77,6 +80,7 @@ class MessageWindowStore(
     private val snapshots: WindowSnapshots? = null,
     initialState: MessageWindowState? = null,
     private val historyRetentionLimit: Int = HISTORY_WINDOW_SIZE,
+    private val previewMode: Boolean = false,
 ) {
     private val stateMutex = Mutex()
     private val _state = MutableStateFlow((initialState ?: MessageWindowLogic.createState(sessionId))
@@ -113,6 +117,21 @@ class MessageWindowStore(
 
     /** Bumped by [clear]/[seedFrom] so a finished run stops chaining trailing runs. */
     private var controllerEpoch = 0
+
+    /** In-flight single-message full fetches (`R3-12`), keyed by messageId to deduplicate concurrent expansions. */
+    private val fullMessageInFlight = HashMap<String, Deferred<WindowMessage?>>()
+
+    /** In-memory delta stream accumulators (`R3-08`), keyed by streamId; guarded by [stateMutex]. */
+    private val activeStreams = HashMap<String, ActiveDeltaStream>()
+
+    private data class ActiveDeltaStream(
+        val streamId: String,
+        val kind: String,
+        val text: StringBuilder,
+        val createdAt: Long,
+        var lastSeq: Long,
+        var expectedOffset: Int,
+    )
 
     /**
      * True right after a cold open (no prior local cursor) lands its initial
@@ -308,6 +327,7 @@ class MessageWindowStore(
                         untilSeq = until?.seq,
                         epoch = initial.epoch!!,
                         limit = PAGE_SIZE,
+                        previewMode = previewMode,
                     ),
                 )
                 if (!isCurrentTailSync(generation)) return
@@ -521,7 +541,12 @@ class MessageWindowStore(
                 return try {
                     val response = api.getMessages(
                         sessionId,
-                        MessagesQuery.Before(beforeAt = before.at, beforeSeq = before.seq, limit = PAGE_SIZE),
+                        MessagesQuery.Before(
+                            beforeAt = before.at,
+                            beforeSeq = before.seq,
+                            limit = PAGE_SIZE,
+                            previewMode = previewMode,
+                        ),
                     )
                     currentCoroutineContext().ensureActive()
                     if (_state.value.olderGeneration != generation) {
@@ -612,6 +637,9 @@ class MessageWindowStore(
             is SyncEvent.MessagesIndeterminate -> markIndeterminate(event.localIds)
             is SyncEvent.MessagesRequeued -> markRequeued(event.localIds)
             is SyncEvent.MessageCancelled -> removeMessage(event.messageId)
+            is SyncEvent.StreamDelta -> handleStreamDelta(event)
+            is SyncEvent.StreamBaseline -> handleStreamBaseline(event)
+            is SyncEvent.StreamEnd -> handleStreamEnd(event)
             is SyncEvent.MessagesInvalidated -> {
                 clear()
                 scope.launch { syncTail() }
@@ -624,8 +652,208 @@ class MessageWindowStore(
     /** SSE `message-received` ingest (web `ingestIncomingMessages`). */
     suspend fun ingestSseMessages(messages: List<WindowMessage>) {
         if (messages.isEmpty()) return
-        update { MessageWindowLogic.ingestIncoming(it, messages) }
+        update { previous ->
+            var base = previous
+            for (message in messages) {
+                val settledStreamId = extractSettledStreamId(message) ?: continue
+                activeStreams.remove(settledStreamId)
+                base = MessageWindowLogic.removeByLocalIdOrId(base, "$LIVE_STREAM_ID_PREFIX$settledStreamId")
+            }
+            MessageWindowLogic.ingestIncoming(base, messages)
+        }
         persist()
+    }
+
+    // --------------------------------------------------- true delta streaming --
+
+    /**
+     * `stream-baseline` (`R3-08`): seed or reset an in-flight stream accumulator
+     * from the hub's accumulated text and synthesize the live message row.
+     */
+    private suspend fun handleStreamBaseline(event: SyncEvent.StreamBaseline) {
+        val createdAt = event.createdAt ?: System.currentTimeMillis()
+        update { previous ->
+            val expectedOffset = maxOf(event.offset, event.text.length)
+            activeStreams[event.streamId] = ActiveDeltaStream(
+                streamId = event.streamId,
+                kind = event.kind,
+                text = StringBuilder(event.text),
+                createdAt = createdAt,
+                lastSeq = event.seq,
+                expectedOffset = expectedOffset,
+            )
+            val liveRow = buildLiveStreamWindowMessage(
+                streamId = event.streamId,
+                kind = event.kind,
+                text = event.text,
+                createdAt = createdAt,
+                live = true,
+            )
+            MessageWindowLogic.ingestIncoming(previous, listOf(liveRow))
+        }
+    }
+
+    /**
+     * `stream-delta` (`R3-08`): append an incremental chunk when `offset`
+     * matches the expected position; ignore duplicate/already-applied chunks
+     * idempotently; on an `offset` jump or kind mismatch, drop the partial
+     * stream and trigger `syncTail()` to self-heal from the hub.
+     */
+    private suspend fun handleStreamDelta(event: SyncEvent.StreamDelta) {
+        var needsResync = false
+        update { previous ->
+            val existing = activeStreams[event.streamId]
+            if (existing == null) {
+                if (event.offset != 0) {
+                    needsResync = true
+                    return@update previous
+                }
+                val createdAt = event.createdAt ?: System.currentTimeMillis()
+                val stream = ActiveDeltaStream(
+                    streamId = event.streamId,
+                    kind = event.kind,
+                    text = StringBuilder(event.delta),
+                    createdAt = createdAt,
+                    lastSeq = event.seq,
+                    expectedOffset = event.delta.length,
+                )
+                activeStreams[event.streamId] = stream
+                val liveRow = buildLiveStreamWindowMessage(
+                    streamId = event.streamId,
+                    kind = event.kind,
+                    text = stream.text.toString(),
+                    createdAt = createdAt,
+                    live = true,
+                )
+                return@update MessageWindowLogic.ingestIncoming(previous, listOf(liveRow))
+            }
+
+            if (existing.kind != event.kind) {
+                activeStreams.remove(event.streamId)
+                needsResync = true
+                return@update MessageWindowLogic.removeByLocalIdOrId(previous, "$LIVE_STREAM_ID_PREFIX${event.streamId}")
+            }
+
+            // Duplicate / replayed delta already covered by our buffer (or baseline).
+            if (event.offset + event.delta.length <= existing.expectedOffset) {
+                return@update previous
+            }
+
+            // Offset jump / missing chunk: discard corrupted partial stream and self-heal.
+            if (event.offset != existing.expectedOffset) {
+                activeStreams.remove(event.streamId)
+                needsResync = true
+                return@update MessageWindowLogic.removeByLocalIdOrId(previous, "$LIVE_STREAM_ID_PREFIX${event.streamId}")
+            }
+
+            existing.text.append(event.delta)
+            existing.lastSeq = event.seq
+            existing.expectedOffset = event.offset + event.delta.length
+            val liveRow = buildLiveStreamWindowMessage(
+                streamId = event.streamId,
+                kind = event.kind,
+                text = existing.text.toString(),
+                createdAt = existing.createdAt,
+                live = true,
+            )
+            MessageWindowLogic.ingestIncoming(previous, listOf(liveRow))
+        }
+        if (needsResync) {
+            scope.launch { syncTail(ensureAfterCurrent = true) }
+        }
+    }
+
+    /**
+     * `stream-end` (`R3-08`): close the active accumulator. When `finalText` is
+     * present, update the synthetic row with the final settled text until the
+     * persisted `message-received` supersedes it; otherwise drop the ephemeral
+     * live row. An `overflow` end triggers `syncTail()` to fetch the full row.
+     */
+    private suspend fun handleStreamEnd(event: SyncEvent.StreamEnd) {
+        update { previous ->
+            val removed = activeStreams.remove(event.streamId)
+            val finalText = event.finalText
+            if (finalText != null) {
+                val createdAt = removed?.createdAt ?: System.currentTimeMillis()
+                val settledRow = buildLiveStreamWindowMessage(
+                    streamId = event.streamId,
+                    kind = event.kind,
+                    text = finalText,
+                    createdAt = createdAt,
+                    live = false,
+                )
+                MessageWindowLogic.ingestIncoming(previous, listOf(settledRow))
+            } else {
+                MessageWindowLogic.removeByLocalIdOrId(previous, "$LIVE_STREAM_ID_PREFIX${event.streamId}")
+            }
+        }
+        if (event.reason == "overflow") {
+            scope.launch { syncTail(ensureAfterCurrent = true) }
+        }
+    }
+
+    // ----------------------------------------- on-demand full message fetch --
+
+    /**
+     * On-demand full message expansion (`R3-12`): when a row in the current
+     * window carries `truncatedContent != null` (from `previewMode=1`), fetches
+     * the untruncated row via `GET /api/sessions/:id/messages/:messageId` and
+     * replaces it in place. Concurrent calls for the same [messageId] share one
+     * in-flight request. Safe no-op when the row is already untruncated, absent,
+     * or when talking to an older hub that answers 404/null.
+     */
+    suspend fun loadFullMessage(messageId: String): WindowMessage? {
+        if (messageId.isBlank()) return null
+        val existing = _state.value.messages.firstOrNull { it.id == messageId }
+        if (existing != null && existing.wire.truncatedContent == null) {
+            return existing
+        }
+        val (deferred, isOwner) = synchronized(controllerLock) {
+            val inFlight = fullMessageInFlight[messageId]
+            if (inFlight != null && inFlight.isActive) {
+                inFlight to false
+            } else {
+                val created = scope.async { fetchAndReplaceFullMessage(messageId) }
+                fullMessageInFlight[messageId] = created
+                created to true
+            }
+        }
+        return try {
+            deferred.await()
+        } finally {
+            if (isOwner) {
+                synchronized(controllerLock) {
+                    if (fullMessageInFlight[messageId] === deferred) {
+                        fullMessageInFlight.remove(messageId)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun fetchAndReplaceFullMessage(messageId: String): WindowMessage? {
+        val response = api.getMessage(sessionId, messageId) ?: return null
+        val fetched = response.message.asWindowMessage()
+        var applied: WindowMessage? = null
+        update { previous ->
+            val current = previous.messages.firstOrNull { it.id == messageId } ?: return@update previous
+            val preservedWire = if (fetched.wire.rowHash == null && current.wire.rowHash != null) {
+                fetched.wire.copy(rowHash = current.wire.rowHash)
+            } else {
+                fetched.wire
+            }
+            val mergedRow = fetched.copy(
+                wire = preservedWire,
+                status = fetched.status ?: current.status,
+                steered = fetched.steered || current.steered,
+            )
+            applied = mergedRow
+            MessageWindowLogic.mergeRefreshedRow(previous, mergedRow)
+        }
+        if (applied != null) {
+            persist()
+        }
+        return applied
     }
 
     /** SSE `messages-consumed` (web `markMessagesConsumed`). */
@@ -799,17 +1027,21 @@ class MessageWindowStore(
 
     /** Web `clearMessageWindow`: forget everything but keep generations poisoned. */
     suspend fun clear() {
-        val superseded = synchronized(controllerLock) {
+        val (superseded, inFlightFull) = synchronized(controllerLock) {
             controllerEpoch += 1
             val current = running
             running = null
             trailingRequested = false
             coldOpenPendingReconcile = false
-            current
+            val fullJobs = fullMessageInFlight.values.toList()
+            fullMessageInFlight.clear()
+            current to fullJobs
         }
         superseded?.job?.cancel()
+        inFlightFull.forEach { it.cancel() }
         snapshots?.delete(sessionId)
         update { previous ->
+            activeStreams.clear()
             MessageWindowLogic.createState(sessionId).copy(
                 syncGeneration = previous.syncGeneration + 1,
                 olderGeneration = previous.olderGeneration + 1,
@@ -825,17 +1057,23 @@ class MessageWindowStore(
      */
     suspend fun seedFrom(source: MessageWindowStore) {
         if (source.sessionId == sessionId) return
-        val superseded = synchronized(controllerLock) {
+        val (superseded, inFlightFull) = synchronized(controllerLock) {
             controllerEpoch += 1
             val current = running
             running = null
             trailingRequested = false
             coldOpenPendingReconcile = false
-            current
+            val fullJobs = fullMessageInFlight.values.toList()
+            fullMessageInFlight.clear()
+            current to fullJobs
         }
         superseded?.job?.cancel()
+        inFlightFull.forEach { it.cancel() }
         val sourceState = source.state.value
-        update { target -> MessageWindowLogic.seededState(sourceState, target) }
+        update { target ->
+            activeStreams.clear()
+            MessageWindowLogic.seededState(sourceState, target)
+        }
         persist()
     }
 
@@ -906,7 +1144,11 @@ class MessageWindowStore(
         if (cachedHashes.isEmpty() || knownEpoch == null) {
             val response = api.getMessages(
                 sessionId,
-                MessagesQuery.Latest(limit = limit, minConversation = minConversation),
+                MessagesQuery.Latest(
+                    limit = limit,
+                    minConversation = minConversation,
+                    previewMode = previewMode,
+                ),
             )
             if (!isCurrentTailSync(generation)) return null
             return ReconciledLatestPage(response.windowMessages(), response.page)
@@ -931,7 +1173,10 @@ class MessageWindowStore(
             .map { it.id }
 
         if (changedIds.size > RECONCILE_MAX_IDS) {
-            val full = api.getMessages(sessionId, MessagesQuery.Latest(limit = PAGE_SIZE))
+            val full = api.getMessages(
+                sessionId,
+                MessagesQuery.Latest(limit = PAGE_SIZE, previewMode = previewMode),
+            )
             if (!isCurrentTailSync(generation)) return null
             return ReconciledLatestPage(full.windowMessages(), full.page)
         }
@@ -945,6 +1190,7 @@ class MessageWindowStore(
                     limit = PAGE_SIZE,
                     knownEpoch = manifestResponse.page.epoch,
                     ids = changedIds,
+                    previewMode = previewMode,
                 ),
             )
             if (!isCurrentTailSync(generation)) return null
@@ -965,12 +1211,65 @@ class MessageWindowStore(
         const val QUEUED_STATE_BATCH_SIZE = 1000
         const val FIRST_PAINT_MIN_CONVERSATION = 1
         const val RECONCILE_MAX_IDS = 64
+        const val LIVE_STREAM_ID_PREFIX = "live-stream:"
 
         /** Gap recovery refreshes at most this many retained non-terminal
          *  tool-call rows through the message-context endpoint (newest
          *  first). Live calls are a handful; the bound keeps a pathological
          *  window from fanning out requests. */
         const val GAP_ROW_REFRESH_LIMIT = 20
+    }
+
+    private fun buildLiveStreamWindowMessage(
+        streamId: String,
+        kind: String,
+        text: String,
+        createdAt: Long,
+        live: Boolean,
+    ): WindowMessage {
+        val data = buildJsonObject {
+            put("type", if (kind == "text") "message" else "reasoning")
+            put("id", streamId)
+            put("message", text)
+            if (kind == "text") put("streamSnapshot", true)
+            if (live) put("live", true)
+        }
+        val content = buildJsonObject {
+            put("role", "agent")
+            put(
+                "content",
+                buildJsonObject {
+                    put("type", AGENT_MESSAGE_PAYLOAD_TYPE)
+                    put("data", data)
+                },
+            )
+            put("meta", buildJsonObject { put("sentFrom", "cli") })
+        }
+        return DecryptedMessage(
+            id = "$LIVE_STREAM_ID_PREFIX$streamId",
+            seq = null,
+            localId = null,
+            content = content,
+            createdAt = createdAt,
+        ).asWindowMessage()
+    }
+
+    /**
+     * Extracts the stream id of a settled agent text/reasoning row so an
+     * incoming settled `message-received` atomically supersedes any ephemeral
+     * `live-stream:<streamId>` row assembled from `stream-delta` frames.
+     */
+    private fun extractSettledStreamId(message: WindowMessage): String? {
+        if (message.id.startsWith(LIVE_STREAM_ID_PREFIX)) return null
+        val envelope = message.wire.content as? JsonObject ?: return null
+        if ((envelope["role"] as? JsonPrimitive)?.contentOrNull != "agent") return null
+        val payload = envelope["content"] as? JsonObject ?: return null
+        if ((payload["type"] as? JsonPrimitive)?.contentOrNull != AGENT_MESSAGE_PAYLOAD_TYPE) return null
+        val data = payload["data"] as? JsonObject ?: return null
+        val dataType = (data["type"] as? JsonPrimitive)?.contentOrNull
+        if (dataType != "message" && dataType != "reasoning") return null
+        if (data["live"] == JsonPrimitive(true)) return null
+        return (data["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
     }
 
     /** A cached tool-call row that can still be enriched in place: its

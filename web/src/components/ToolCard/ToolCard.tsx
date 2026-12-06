@@ -28,6 +28,8 @@ import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/use-translation'
 import { TraceSection } from '@/components/ToolCard/trace'
 import { isSubagentToolName } from '@/chat/subagentTool'
+import { Spinner } from '@/components/Spinner'
+import { useExpandTruncatedMessages } from '@/hooks/useExpandTruncatedMessages'
 
 const ELAPSED_INTERVAL_MS = 1000
 // Canonical spellings only; flavor ids resolve through resolveToolNameAlias.
@@ -414,6 +416,7 @@ type ToolCardProps = {
 export function ToolDetailDialogContent(props: {
     block: ToolCallBlock
     metadata: SessionMetadataSummary | null
+    loadingFullContent?: boolean
 }) {
     const { t } = useTranslation()
     const toolName = props.block.tool.name
@@ -428,6 +431,17 @@ export function ToolDetailDialogContent(props: {
         && Object.keys(permission.answers).length > 0
     return (
         <div className="mt-3 flex max-h-[75vh] flex-col gap-4 overflow-auto">
+            {props.loadingFullContent ? (
+                <div
+                    role="status"
+                    aria-live="polite"
+                    data-hapi-loading-full-content="true"
+                    className="flex items-center gap-2 rounded-lg bg-[var(--app-subtle-bg)] px-2.5 py-1.5 text-xs text-[var(--app-hint)]"
+                >
+                    <Spinner size="sm" label={null} className="text-current" />
+                    <span>{t('misc.loading')}</span>
+                </div>
+            ) : null}
             <ToolTimingDetails block={props.block} />
             <div>
                 <div className="mb-1 text-xs font-medium text-[var(--app-hint)]">
@@ -453,6 +467,12 @@ export function ToolDetailDialogContent(props: {
 function ToolCardInner(props: ToolCardProps) {
     const { t } = useTranslation()
     const [detailsOpen, setDetailsOpen] = useState(false)
+    const isLoadingFullContent = useExpandTruncatedMessages(
+        props.api,
+        props.sessionId,
+        detailsOpen,
+        props.block.truncatedMessageIds,
+    )
     const presentation = useMemo(() => getToolPresentation({
         toolName: props.block.tool.name,
         input: props.block.tool.input,
@@ -597,7 +617,11 @@ function ToolCardInner(props: ToolCardProps) {
                         <DialogHeader className="text-left">
                             <DialogTitle>{toolTitle}</DialogTitle>
                         </DialogHeader>
-                        <ToolDetailDialogContent block={props.block} metadata={props.metadata} />
+                        <ToolDetailDialogContent
+                            block={props.block}
+                            metadata={props.metadata}
+                            loadingFullContent={isLoadingFullContent}
+                        />
                     </DialogContent>
                 </Dialog>
             </CardHeader>

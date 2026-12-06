@@ -1,19 +1,28 @@
 package app.hapi.companion.feature.files
 
+import android.annotation.SuppressLint
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.ui.viewinterop.AndroidView
+import java.io.ByteArrayInputStream
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
@@ -23,7 +32,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -37,47 +45,44 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
-import app.hapi.companion.ui.components.DiffView
 import app.hapi.companion.ui.components.DownloadGlyph
 import app.hapi.companion.ui.components.HapiToastWords
 import app.hapi.companion.ui.components.LocalHapiToasts
+import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.components.VirtualizedDiffList
 import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.ui.markdown.CodeBlock
 import app.hapi.companion.ui.markdown.Markdown
 import app.hapi.companion.ui.theme.hapi
+import coil.Coil
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
-import coil.decode.SvgDecoder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** Line chunk size for virtualizing long source files in [FileViewerScreen]'s [LazyColumn]. */
+private const val FILE_CHUNK_LINES = 80
+
 /**
  * Single-file viewer (`chat/{sessionId}/file`), the Android take on web
- * `file.tsx`: diff mode (parsed unified diff in [DiffView], staged/unstaged
- * toggle) ⇄ full mode ([CodeBlock] with its 400-line highlight cap and copy
- * button; markdown gets a Source/Preview toggle over the shared [Markdown]
- * renderer; images render through Coil — SVG included — and open the shared
- * zoomable viewer on tap, the web `ImagePreview` wiring). Top bar shows the
- * file name with the middle-ellipsized path, a copy-path action, and — once
- * the read carries content — a download action that re-fetches the bytes and
- * saves them via the SAF `CreateDocument` picker (image mimes keep theirs;
- * everything else is octet-stream).
- *
- * Chat citations may carry a line number; per-line highlighting inside the
- * single-`Text` [CodeBlock] isn't cheap, so the viewer shows a "Line N" hint
- * chip instead of scrolling/highlighting (noted B-M4c trade-off).
+ * `file.tsx`: diff mode (parsed unified diff in virtualized [VirtualizedDiffList],
+ * staged/unstaged toggle) ⇄ full mode (chunked virtualized [CodeBlock];
+ * markdown gets a Source/Preview toggle over the shared [Markdown] renderer;
+ * images reuse the shared Coil [ImageLoader] and open the zoomable viewer on
+ * tap). Top bar shows the file name with the middle-ellipsized path, a
+ * copy-path action, and — once the read carries content — a download action.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,6 +90,7 @@ fun FileViewerScreen(
     viewModel: FileViewerViewModel,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    imageLoader: ImageLoader? = null,
 ) {
     DisposableEffect(viewModel) {
         viewModel.start()
@@ -96,6 +102,7 @@ fun FileViewerScreen(
     val colors = MaterialTheme.hapi
 
     val context = LocalContext.current
+    val resolvedImageLoader = imageLoader ?: remember(context) { Coil.imageLoader(context) }
     val scope = rememberCoroutineScope()
     // Said into the app's toasts, as the web's download failure is (web `DirectoryTree`'s `addToast`).
     val toasts = LocalHapiToasts.current
@@ -185,16 +192,15 @@ fun FileViewerScreen(
             PathRow(path = state.path)
             ModeToggleRow(state, viewModel)
 
-            Column(
+            Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .weight(1f)
+                    .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 when (state.mode) {
                     ViewerMode.DIFF -> DiffContent(state)
-                    ViewerMode.FILE -> FileContent(state)
+                    ViewerMode.FILE -> FileContent(state, resolvedImageLoader)
                 }
             }
         }
@@ -249,7 +255,8 @@ private fun PathRow(path: String) {
 private fun ModeToggleRow(state: FileViewerUiState, viewModel: FileViewerViewModel) {
     val hasDiff = state.diff is DiffUiState.Ready
     val isMarkdownFile = (state.content as? FileContentUiState.Text)?.isMarkdown == true
-    if (!hasDiff && !isMarkdownFile && state.focusLine == null) return
+    val isHtmlFile = (state.content as? FileContentUiState.Text)?.isHtml == true
+    if (!hasDiff && !isMarkdownFile && !isHtmlFile && state.focusLine == null) return
 
     Row(
         modifier = Modifier
@@ -271,6 +278,11 @@ private fun ModeToggleRow(state: FileViewerUiState, viewModel: FileViewerViewMod
             if (hasDiff) Text("·", color = MaterialTheme.hapi.hint)
             ModeChip(stringResource(R.string.files_viewer_source), !state.markdownPreview) { viewModel.setMarkdownPreview(false) }
             ModeChip(stringResource(R.string.files_viewer_preview), state.markdownPreview) { viewModel.setMarkdownPreview(true) }
+        }
+        if (isHtmlFile && state.mode == ViewerMode.FILE) {
+            if (hasDiff) Text("·", color = MaterialTheme.hapi.hint)
+            ModeChip(stringResource(R.string.files_viewer_source), !state.htmlPreview) { viewModel.setHtmlPreview(false) }
+            ModeChip(stringResource(R.string.files_viewer_preview), state.htmlPreview) { viewModel.setHtmlPreview(true) }
         }
         state.focusLine?.let { line ->
             Text(
@@ -309,47 +321,142 @@ private fun DiffContent(state: FileViewerUiState) {
         DiffUiState.Loading -> LoadingBlock()
         DiffUiState.Empty -> HintBlock(stringResource(R.string.files_viewer_no_changes))
         is DiffUiState.Failed -> HintBlock(diff.message)
-        is DiffUiState.Ready -> diff.files.forEach { file ->
-            DiffView(file = file, compact = false, modifier = Modifier.fillMaxWidth())
-        }
+        is DiffUiState.Ready -> VirtualizedDiffList(files = diff.files, modifier = Modifier.fillMaxSize())
     }
 }
 
 @Composable
-private fun FileContent(state: FileViewerUiState) {
+private fun FileContent(state: FileViewerUiState, imageLoader: ImageLoader) {
     when (val content = state.content) {
         FileContentUiState.Loading -> LoadingBlock()
         is FileContentUiState.Failed -> HintBlock(content.message)
         FileContentUiState.Empty -> HintBlock(stringResource(R.string.files_viewer_empty))
         FileContentUiState.Binary -> HintBlock(stringResource(R.string.files_viewer_binary))
-        is FileContentUiState.Image -> ImageContent(content, state.fileName)
+        is FileContentUiState.Image -> LazyColumn(modifier = Modifier.fillMaxSize()) {
+            item(key = "image") {
+                ImageContent(content, state.fileName, imageLoader)
+            }
+        }
         is FileContentUiState.Text ->
             if (content.isMarkdown && state.markdownPreview) {
-                Markdown(text = content.text, modifier = Modifier.fillMaxWidth())
-            } else {
-                CodeBlock(
-                    code = content.text,
-                    language = content.language,
-                    modifier = Modifier.fillMaxWidth(),
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
+                    item(key = "markdown") {
+                        Markdown(text = content.text, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            } else if (content.isHtml && state.htmlPreview) {
+                HtmlPreviewWebView(
+                    html = content.text,
+                    modifier = Modifier.fillMaxSize(),
                 )
+            } else {
+                val chunks = remember(content.text) { splitSourceChunks(content.text, FILE_CHUNK_LINES) }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
+                    itemsIndexed(chunks, key = { _, chunk -> chunk.startLine }) { index, chunk ->
+                        CodeBlock(
+                            code = chunk.text,
+                            language = content.language,
+                            title = if (chunks.size > 1) {
+                                "${content.language ?: state.fileName} (${chunk.startLine}–${chunk.endLine})"
+                            } else {
+                                null
+                            },
+                            showActions = index == 0,
+                            startLine = chunk.startLine,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
             }
     }
 }
 
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun ImageContent(content: FileContentUiState.Image, fileName: String) {
-    // Coil instead of raw BitmapFactory: one path for bitmaps and SVG — the
-    // loader registers SvgDecoder (web feeds the same bytes to <img> via a
-    // data URI, so svg is just another IMAGE_MIME_BY_EXTENSION entry).
-    val context = LocalContext.current
-    val imageLoader = remember(content.mimeType) {
-        ImageLoader.Builder(context)
-            .components { add(SvgDecoder.Factory()) }
-            .build()
+private fun HtmlPreviewWebView(
+    html: String,
+    modifier: Modifier = Modifier,
+) {
+    val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewHolder[0]?.destroy()
+            webViewHolder[0] = null
+        }
     }
-    DisposableEffect(imageLoader) {
-        onDispose { imageLoader.shutdown() }
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            WebView(ctx).apply {
+                setBackgroundColor(android.graphics.Color.WHITE)
+                settings.apply {
+                    javaScriptEnabled = true
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    domStorageEnabled = false
+                    databaseEnabled = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    setSupportZoom(true)
+                    builtInZoomControls = true
+                    displayZoomControls = false
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse? {
+                        val scheme = request?.url?.scheme?.lowercase()
+                        return if (scheme == "data" || scheme == "about") null
+                        else WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                }
+                webViewHolder[0] = this
+            }
+        },
+        update = { webView ->
+            webView.loadDataWithBaseURL("https://hapi-preview.invalid/", html, "text/html", "utf-8", null)
+        },
+    )
+}
+
+internal data class SourceChunk(val startLine: Int, val endLine: Int, val text: String)
+
+internal fun splitSourceChunks(text: String, linesPerChunk: Int = FILE_CHUNK_LINES): List<SourceChunk> {
+    if (text.isEmpty()) return listOf(SourceChunk(1, 1, ""))
+    val trimmed = text.removeSuffix("\n")
+    val lines = trimmed.split('\n')
+    if (lines.size <= linesPerChunk) {
+        return listOf(SourceChunk(1, lines.size, text))
     }
+    val chunks = ArrayList<SourceChunk>((lines.size + linesPerChunk - 1) / linesPerChunk)
+    var index = 0
+    while (index < lines.size) {
+        val endExclusive = minOf(index + linesPerChunk, lines.size)
+        chunks += SourceChunk(
+            startLine = index + 1,
+            endLine = endExclusive,
+            text = lines.subList(index, endExclusive).joinToString("\n"),
+        )
+        index = endExclusive
+    }
+    return chunks
+}
+
+@Composable
+private fun ImageContent(
+    content: FileContentUiState.Image,
+    fileName: String,
+    imageLoader: ImageLoader,
+) {
     var viewerOpen by remember(content) { mutableStateOf(false) }
     var failed by remember(content) { mutableStateOf(false) }
     val zoomHint = stringResource(R.string.files_image_zoom_hint)

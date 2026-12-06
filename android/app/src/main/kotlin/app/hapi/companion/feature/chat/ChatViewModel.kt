@@ -26,7 +26,13 @@ import app.hapi.companion.feature.chat.composer.ScheduleSend
 import app.hapi.companion.feature.chat.composer.SlashCommands
 import app.hapi.companion.feature.chat.composer.appendTranscript
 import app.hapi.companion.feature.chat.share.ShareTurnSessionInfo
+import app.hapi.companion.feature.chat.trace.OpenTraceLegKind
+import app.hapi.companion.feature.chat.trace.SessionOpenTrace
+import app.hapi.companion.feature.chat.trace.SessionOpenTraceTracker
 import app.hapi.companion.ui.markdown.MarkdownRenderCache
+import app.hapi.data.store.BotApi
+import app.hapi.data.store.BotListState
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.SessionTaskStore
 import app.hapi.data.store.SessionTasksState
 import app.hapi.protocol.chat.AgentTextBlock
@@ -78,9 +84,11 @@ import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.protocol.chat.ConversationOutlineItem
 import app.hapi.protocol.chat.ChatBlock
+import app.hapi.protocol.chat.ForkPreviewView
 import app.hapi.protocol.chat.NormalizedMessage
 import app.hapi.protocol.chat.SessionStatusData
 import app.hapi.protocol.chat.TeamRosterModel
+import app.hapi.protocol.chat.NormalizedAgentContent
 import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupingOptions
@@ -89,6 +97,7 @@ import app.hapi.protocol.chat.ThreadGoal
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.aggregateResponseGroups
 import app.hapi.protocol.chat.buildConversationOutline
+import app.hapi.protocol.chat.buildForkPreviewView
 import app.hapi.protocol.chat.buildVisibleChatBlocks
 import app.hapi.protocol.chat.filterConciseChatBlocks
 import app.hapi.protocol.chat.findLatestCompletedBoundaryKey
@@ -105,7 +114,14 @@ import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
+import app.hapi.protocol.wire.BotSummary
+import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.ForceStopRequest
+import app.hapi.protocol.wire.ForkBoundary
+import app.hapi.protocol.wire.ForkPreviewResponse
+import app.hapi.protocol.wire.GithubPrExternalRef
+import app.hapi.protocol.wire.botOwningSession
 import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.MachineAgentQuotasResponse
@@ -254,6 +270,14 @@ data class ChatHeaderUi(
     val agentPty: Boolean = false,
     /** Hub-owned `metadata.translateInput` from the detail (the list summary does not carry it). */
     val translateInput: Boolean = false,
+    /** Linked external refs (`metadata.externalRefs`) from detail or list summary. */
+    val externalRefs: List<GithubPrExternalRef> = emptyList(),
+    /** True when the session can manually pull updates from local Codex Desktop. */
+    val canSyncCodex: Boolean = false,
+    /** True when the session can manually pull updates from local Pi transcripts. */
+    val canSyncPi: Boolean = false,
+    /** Machine id hosting the session (gates portable Branch conversation). */
+    val machineId: String? = null,
 )
 
 /**
@@ -579,6 +603,12 @@ sealed interface ChatNotice {
     /** `/clear` or `/new` did not clear the conversation; the text is back in the composer. */
     data class ClearConversationFailed(val detail: String?) : ChatNotice
 
+    data class CodexSynced(val count: Long) : ChatNotice
+    data class PiSynced(val count: Long) : ChatNotice
+    data class SyncFailed(val detail: String?) : ChatNotice
+    data object SyncPiDiverged : ChatNotice
+    data object SyncPiActive : ChatNotice
+
     // What is said of the session's tasks (web `SessionTaskRow`); each thing is said once, as the web's toasts.
 
     /** Paused, but the prompt already in the queue could not be pulled back; it will still be sent (web `tasks.pausedPromptKept`). */
@@ -682,13 +712,37 @@ sealed interface PendingHistoryAction {
     data class Rewind(val messageLocalId: String) : PendingHistoryAction
 }
 
-/** Dialog-state projection for the history actions (confirm/fallback dialogs). */
+/** Hub-answered fork/rewind preview awaiting confirmation (`useForkFlow`). */
+data class ForkPreviewUiState(
+    /** `'current' | 'message' | 'rewind'`. */
+    val intent: String,
+    val messageLocalId: String?,
+    val response: ForkPreviewResponse,
+    val view: ForkPreviewView,
+)
+
+/** Error from `POST /fork-preview` (non-404) shown in a retry/dismiss dialog. */
+data class ForkPreviewErrorUi(
+    /** `'current' | 'message' | 'rewind'`. */
+    val intent: String,
+    val refusal: DialogRefusal,
+    /** True on connect-level errors (no hub answer); hub rejections are dismiss-only. */
+    val canRetry: Boolean,
+)
+
+/** Dialog-state projection for the history actions (preview/confirm/fallback dialogs). */
 data class ConversationHistoryUi(
     val dialog: PendingHistoryAction? = null,
+    val preview: ForkPreviewUiState? = null,
+    val previewLoading: Boolean = false,
+    val previewStale: Boolean = false,
+    val previewError: ForkPreviewErrorUi? = null,
+    val hasMoreMessages: Boolean = false,
     val opPending: Boolean = false,
     /**
      * What the hub said of a fork or a rewind it refused: said in the dialog
-     * that asked (web `ConfirmDialog`), which stays open; null when nothing is.
+     * that asked (web `ConfirmDialog` / `ForkPreviewDialog`), which stays open;
+     * null when nothing is.
      */
     val refusal: DialogRefusal? = null,
     /**
@@ -696,6 +750,25 @@ data class ConversationHistoryUi(
      * 409 `ambiguous_native_boundary_fork_safe` boundary local id.
      */
     val rewindFallbackLocalId: String? = null,
+) {
+    /** True while any preview, legacy confirm, or error dialog holds the UI (web `flowOpen`). */
+    val flowOpen: Boolean
+        get() = preview != null || previewLoading || previewError != null || dialog != null
+}
+
+private data class HistoryPreviewSnapshot(
+    val dialog: PendingHistoryAction?,
+    val preview: ForkPreviewUiState?,
+    val loading: Boolean,
+    val stale: Boolean,
+    val error: ForkPreviewErrorUi?,
+)
+
+private data class HistoryConfirmSnapshot(
+    val pending: Boolean,
+    val fallback: String?,
+    val refusal: DialogRefusal?,
+    val hasMore: Boolean,
 )
 
 /** A permission decision the UI can request (bodies mirror `PermissionFooter.tsx`). */
@@ -846,6 +919,8 @@ class ChatViewModel(
      * (`AgentQuotaStatus`); null ⇒ no chip (tests and previews without it).
      */
     private val agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
+    private val onSyncCodex: (suspend (app.hapi.protocol.wire.CodexDesktopSyncRequest) -> app.hapi.protocol.wire.CodexDesktopScriptResponse)? = null,
+    private val onSyncPi: (suspend (app.hapi.protocol.wire.PiImportSessionsRequest) -> app.hapi.protocol.wire.PiImportSessionsResponse)? = null,
     private val pipelineDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val pipelineIntervalMs: Long = PIPELINE_INTERVAL_MS,
     private val draftSaveDebounceMs: Long = DRAFT_SAVE_DEBOUNCE_MS,
@@ -868,6 +943,12 @@ class ChatViewModel(
     val globalConnectionNotice: StateFlow<GlobalConnectionNotice?> = MutableStateFlow(null),
     /** Exponential backoff ladder for cold-open load failure retries (OPT-27). */
     private val coldOpenRetryDelaysMs: List<Long> = DEFAULT_COLD_OPEN_RETRY_DELAYS_MS,
+    /** Shared hub `/api/features` flow (`githubPrAwareness`, `prChipDisplay`). */
+    sharedFeatures: StateFlow<FeaturesResponse?>? = null,
+    private val refreshFeatures: (suspend () -> FeaturesResponse)? = null,
+    /** Hub bot store + REST api for BotLedgerBar + BotLedgerSheet on bot home chats. */
+    private val botStore: BotStore? = null,
+    private val botApi: BotApi? = null,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
     // executor. Share its lifetime, but serialize all history/lifecycle state
@@ -884,7 +965,38 @@ class ChatViewModel(
      */
     private val mutableAgentQuota = MutableStateFlow<List<AgentQuotaBucket>?>(null)
     val agentQuotaBuckets: StateFlow<List<AgentQuotaBucket>?> get() = mutableAgentQuota
+
+    private val localFeatures = MutableStateFlow<FeaturesResponse?>(null)
+    /** Hub `/api/features` (`githubPrAwareness`, `prChipDisplay`) for Link PR + overflow menu. */
+    val hubFeatures: StateFlow<FeaturesResponse?> = sharedFeatures ?: localFeatures.asStateFlow()
+
+    val homeBot: StateFlow<BotSummary?> = (botStore?.bots ?: MutableStateFlow(BotListState.Unsupported))
+        .map { state ->
+            val list = (state as? BotListState.Loaded)?.bots.orEmpty()
+            botOwningSession(list, sessionId)
+        }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
+    val botLedgerTicks: StateFlow<Map<String, Long>> =
+        botStore?.ledgerTicks ?: MutableStateFlow(emptyMap())
+
+    fun createBotLedgerViewModel(bot: BotSummary): BotLedgerViewModel? {
+        val apiClient = botApi ?: return null
+        return BotLedgerViewModel(
+            botId = bot.id,
+            gateway = HubBotLedgerGateway(apiClient, botStore),
+            scope = scope,
+            initialBot = bot,
+        )
+    }
+
+    fun onBotGone() {
+        botStore?.refreshNow()
+    }
     private var agentQuotaJob: Job? = null
+    private var supersessionObserver: Job? = null
+    private var lastObservedSupersession: ObservedSupersession? = null
+    @Volatile private var supersessionRedirectEmitted = false
     private val workerContext = scope.coroutineContext.minusKey(Job)
     private val router = SyncEventRouter(syncTargets)
     private val subscriptionKey = SseSubscriptionKey.Session(sessionId)
@@ -1426,6 +1538,8 @@ class ChatViewModel(
 
     // Pipeline memo state — touched only inside the single uiState map stage.
     private val normalizeCache = HashMap<String, NormalizeCacheEntry>()
+    @Volatile
+    private var truncatedMessageIdsByBlockKey: Map<String, Set<String>> = emptyMap()
     private var previousGroups: List<ToolGroupBlock> = emptyList()
     internal val markdownCache = MarkdownRenderCache()
     private var previousMarkdownSources = emptySet<String>()
@@ -1468,7 +1582,7 @@ class ChatViewModel(
                 detailLoadFailed,
                 permissionOverrides,
                 cursorChatStoreProbe,
-                historyActionPending,
+                combine(historyActionPending, historyPreviewLoading) { pending, loading -> pending || loading },
                 headerMetadata,
                 translateInputByDefault,
                 chatSettings,
@@ -1515,6 +1629,12 @@ class ChatViewModel(
 
     /** Closes the goal-mode banner (its "x"). */
     fun dismissGoalBanner() = goalBannerState.dismiss()
+
+    private val mutableDeveloperMode = MutableStateFlow(false)
+    val developerMode: StateFlow<Boolean> = mutableDeveloperMode.asStateFlow()
+
+    private val openTraceTracker = SessionOpenTraceTracker(nowMs = now)
+    val openTrace: StateFlow<SessionOpenTrace?> = openTraceTracker.trace
 
     /**
      * The stop of this session and what is becoming of it (web `useStopSession`;
@@ -1941,8 +2061,20 @@ class ChatViewModel(
 
     // ------------------------------------------------- conversation history --
 
-    /** Confirm dialog target; null = no dialog. */
+    /** Confirm dialog target; null = no dialog (legacy 404 fallback). */
     private val historyDialog = MutableStateFlow<PendingHistoryAction?>(null)
+
+    /** Hub fork-preview answer; null when closed, loading initially, or legacy-only. */
+    private val historyPreview = MutableStateFlow<ForkPreviewUiState?>(null)
+
+    /** True while `POST /fork-preview` is in flight. */
+    private val historyPreviewLoading = MutableStateFlow(false)
+
+    /** True after 409 `boundary_moved` refreshed the preview in place. */
+    private val historyPreviewStale = MutableStateFlow(false)
+
+    /** Non-404 preview failure dialog state. */
+    private val historyPreviewError = MutableStateFlow<ForkPreviewErrorUi?>(null)
 
     /** A fork/rewind RPC is in flight (locks the menus + dialog buttons). */
     private val historyActionPending = MutableStateFlow(false)
@@ -1953,19 +2085,39 @@ class ChatViewModel(
     /** What the hub said of a fork or a rewind it refused, for the dialog that asked. */
     private val historyRefusal = MutableStateFlow<DialogRefusal?>(null)
 
+    private val historyPreviewSeq = AtomicLong(0L)
+    private var pendingPreviewRequest: Pair<String, String?>? = null
+    private var lastFailedPreviewRequest: Pair<String, String?>? = null
+    private var historyThinkingObserver: Job? = null
+    private var lastObservedThinking: Boolean? = null
+
     /**
-     * Dialog-state projection for the chat screen: the pending confirm
-     * dialog, its in-flight flag, the rewind fallback dialog, and what the hub
-     * said of a refusal. Deliberately outside the 100 ms-sampled transcript
-     * pipeline — dialog transitions must be immediate.
+     * Dialog-state projection for the chat screen: the fork-preview flow,
+     * legacy confirm dialog, in-flight flags, rewind fallback dialog, and
+     * refusals. Deliberately outside the 100 ms-sampled transcript pipeline —
+     * dialog transitions must be immediate.
      */
     val conversationHistory: StateFlow<ConversationHistoryUi> = combine(
-        historyDialog,
-        historyActionPending,
-        rewindFallbackLocalId,
-        historyRefusal,
-    ) { dialog, pending, fallback, refusal ->
-        ConversationHistoryUi(dialog = dialog, opPending = pending, rewindFallbackLocalId = fallback, refusal = refusal)
+        combine(historyDialog, historyPreview, historyPreviewLoading, historyPreviewStale, historyPreviewError) {
+                dialog, preview, loading, stale, error ->
+            HistoryPreviewSnapshot(dialog, preview, loading, stale, error)
+        },
+        combine(historyActionPending, rewindFallbackLocalId, historyRefusal, mutableHistoryPaging) {
+                pending, fallback, refusal, paging ->
+            HistoryConfirmSnapshot(pending, fallback, refusal, paging.phase != ChatHistoryPagingState.Phase.Exhausted)
+        },
+    ) { prev, conf ->
+        ConversationHistoryUi(
+            dialog = prev.dialog,
+            preview = prev.preview,
+            previewLoading = prev.loading,
+            previewStale = prev.stale,
+            previewError = prev.error,
+            hasMoreMessages = conf.hasMore,
+            opPending = conf.pending,
+            refusal = conf.refusal,
+            rewindFallbackLocalId = conf.fallback,
+        )
     }.stateIn(scope, SharingStarted.Eagerly, ConversationHistoryUi())
 
     /**
@@ -2073,10 +2225,38 @@ class ChatViewModel(
     /** Single-flight guard for the park pipeline (web `parkPending`). */
     private val parkPending = AtomicBoolean(false)
 
+    /**
+     * On-demand full message fetch (`R3-12`): when a collapsible card (tool,
+     * reasoning, plan, event) expands or opens its inspector, loads every
+     * truncated backing window message in place. Safe no-op when the block has
+     * no truncated rows or the hub does not support single-message fetch.
+     */
+    fun ensureFullMessageForBlock(blockId: String) {
+        if (blockId.isBlank()) return
+        val index = truncatedMessageIdsByBlockKey
+        val messageIds = index[blockId]
+            ?: index[blockId.substringBefore(':')]
+            ?: return
+        messageIds.forEach(::loadFullMessage)
+    }
+
+    /** Directly fetch and replace one truncated message by id (`R3-12`). */
+    fun loadFullMessage(messageId: String) {
+        if (messageId.isBlank()) return
+        val store = windowStore.value ?: return
+        scope.launch(workerContext) {
+            runCatching { store.loadFullMessage(messageId) }
+        }
+    }
+
     /** Chat-upload seams for scratchlist promote staging (see [ScratchlistPromoter]). */
     private val queueStagingUploader = ScratchlistPromoter.ChatUploader { id, filename, bytes, mimeType ->
         try {
-            val response = api.uploadFile(id, filename, chatUploadBase64(bytes), mimeType)
+            val response = if (bytes.size > app.hapi.data.api.HapiApi.CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+                api.uploadFileBytes(id, filename, bytes, mimeType)
+            } else {
+                api.uploadFile(id, filename, chatUploadBase64(bytes), mimeType)
+            }
             if (response.success) response.path else null
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -2106,6 +2286,8 @@ class ChatViewModel(
         everStarted = true
         frontReleased = false
         startAgentQuotas()
+        startSupersessionObserver()
+        startHistoryThinkingObserver()
 
         // What is said of this session's stopped sends — and what was said of them while this chat
         // was closed — is said here (web: the toast of the open page).
@@ -2122,6 +2304,12 @@ class ChatViewModel(
                     if (preservingHistory) it.setViewMode(MessageViewMode.History) else it.activate()
                 }
             }
+            val initialSnapshot = store.state.value
+            openTraceTracker.beginOpen(
+                sessionId = sessionId,
+                fromCache = initialSnapshot.messages.isNotEmpty(),
+                initialRows = initialSnapshot.messages.size,
+            )
             windowStore.value = store
             // Sends stopped on the wire are settled by what turns up in this window; the copies kept
             // for their edits come back, as the failed rows they became.
@@ -2132,6 +2320,7 @@ class ChatViewModel(
             historyObserver?.cancel()
             historyObserver = uiScope.launch {
                 store.state.collect { window ->
+                    openTraceTracker.markFirstRow(window.messages.size)
                     mutableHistoryPaging.value = mutableHistoryPaging.value.refreshAvailability(window.hasMore)
                     val epoch = window.epoch
                     if (epoch != null) {
@@ -2162,9 +2351,17 @@ class ChatViewModel(
                     .collect { router.route(subscriptionKey, it) }
             }
 
-            launch(workerContext) {
+            val tailSyncJob = launch(workerContext) {
                 if (preservingHistory) return@launch
-                runCatching { store.syncTail() }
+                val syncStart = now()
+                val hadMessages = initialSnapshot.messages.isNotEmpty()
+                val syncResult = runCatching { store.syncTail() }
+                openTraceTracker.recordLeg(
+                    kind = if (hadMessages) OpenTraceLegKind.CATCH_UP else OpenTraceLegKind.LATEST,
+                    startTimestampMs = syncStart,
+                    rows = store.state.value.messages.size,
+                    failed = syncResult.isFailure,
+                )
                 // Now that sends exist, verify optimistic queued rows against
                 // the hub on every chat open (web queued-state reconciliation).
                 runCatching { store.reconcileQueuedState() }
@@ -2177,7 +2374,17 @@ class ChatViewModel(
                 featuresRequested = true
                 launch(workerContext) { loadFeatures() }
             }
-            withContext(workerContext) { loadDetail() }
+            withContext(workerContext) {
+                val detailStart = now()
+                val detailResult = runCatching { loadDetail() }
+                openTraceTracker.recordLeg(
+                    kind = OpenTraceLegKind.DETAIL,
+                    startTimestampMs = detailStart,
+                    failed = detailResult.isFailure,
+                )
+            }
+            tailSyncJob.join()
+            openTraceTracker.finish(store.state.value.messages.size)
             launch(workerContext) { observeAttachmentDrafts() }
         }
 
@@ -2204,6 +2411,39 @@ class ChatViewModel(
      * asked, which takes seconds). Asked again from the start when the session moves to
      * another machine or agent.
      */
+    private fun startSupersessionObserver() {
+        supersessionObserver?.cancel()
+        supersessionObserver = scope.launch(workerContext) {
+            sessionStore.sessionDetail(sessionId)
+                .filterNotNull()
+                .collect { detail ->
+                    if (supersessionRedirectEmitted) return@collect
+                    val mergedTarget = FollowSupersedingSession.getMergedSessionRedirectId(sessionId, detail.id)
+                    if (mergedTarget != null) {
+                        supersessionRedirectEmitted = true
+                        carryComposerDraftsTo(mergedTarget)
+                        _events.tryEmit(ChatEvent.SessionSuperseded(mergedTarget))
+                        return@collect
+                    }
+                    val superseder = FollowSupersedingSession.getSupersedingSessionId(
+                        sessionId,
+                        detail.metadata?.supersededBySessionId,
+                    )
+                    val shouldFollow = FollowSupersedingSession.shouldFollowSupersedingSession(
+                        lastObservedSupersession,
+                        sessionId,
+                        superseder,
+                    )
+                    lastObservedSupersession = ObservedSupersession(sessionId, superseder)
+                    if (shouldFollow && superseder != null) {
+                        supersessionRedirectEmitted = true
+                        carryComposerDraftsTo(superseder)
+                        _events.tryEmit(ChatEvent.SessionSuperseded(superseder))
+                    }
+                }
+        }
+    }
+
     private fun startAgentQuotas() {
         agentQuotaJob?.cancel()
         val fetch = agentQuotas ?: return
@@ -2237,6 +2477,11 @@ class ChatViewModel(
         started = false
         agentQuotaJob?.cancel()
         agentQuotaJob = null
+        supersessionObserver?.cancel()
+        supersessionObserver = null
+        historyThinkingObserver?.cancel()
+        historyThinkingObserver = null
+        lastObservedThinking = null
         historyObserver?.cancel()
         historyObserver = null
         coldRetryObserver?.cancel()
@@ -2723,6 +2968,20 @@ class ChatViewModel(
         val accepted = next.settled.await()
         if (accepted) scratchlistMode.value = false
         return accepted
+    }
+
+    suspend fun sendVoiceMessage(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val localId = localIdGenerator()
+        val next = SendAttempt(
+            localId = localId,
+            request = SendMessageRequest(text = trimmed, localId = localId),
+            createdAt = now(),
+            repeated = false,
+        )
+        dispatchSend(awaitWindowStore(), next)
+        return next.settled.await()
     }
 
     /**
@@ -3694,7 +3953,112 @@ class ChatViewModel(
      * the stop is not the button's to await. Does nothing while a stop is
      * under way.
      */
+    suspend fun loadBranchModels(agent: String): Result<List<BranchModelOption>> {
+        val machineId = uiState.value.header.machineId ?: return Result.success(emptyList())
+        return runCatching {
+            withContext(workerContext) {
+                if (agent == "codex") {
+                    val res = api.getMachineCodexModels(machineId)
+                    if (!res.success) error(res.error ?: "Failed to load models")
+                    res.models.orEmpty().map { BranchModelOption(id = it.id, label = it.displayName) }
+                } else {
+                    val res = api.getMachineClaudeModels(machineId)
+                    if (!res.success) error(res.error ?: "Failed to load models")
+                    res.availableModels.orEmpty().map {
+                        BranchModelOption(
+                            id = it.value,
+                            label = it.displayName?.takeIf { d -> d.isNotBlank() } ?: it.value,
+                            disabled = it.available == false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun branchConversation(request: app.hapi.protocol.wire.BranchConversationRequest) {
+        val response = withContext(workerContext) {
+            api.branchConversation(sessionId, request)
+        }
+        sessionStore.scheduleRefresh()
+        _events.tryEmit(ChatEvent.SessionSuperseded(response.sessionId))
+    }
+
     fun abortSession() = stopFlow.stop()
+
+    fun syncCodexFromDesktop() {
+        val syncCall = onSyncCodex ?: return
+        scope.launch {
+            val detail = sessionStore.sessionDetail(sessionId).first() ?: return@launch
+            val codexId = detail.metadata?.codexSessionId?.takeIf { it.isNotBlank() } ?: return@launch
+            if (detail.active) return@launch
+            try {
+                val response = syncCall(
+                    app.hapi.protocol.wire.CodexDesktopSyncRequest(
+                        sessionIds = listOf(codexId),
+                        cwd = detail.metadata?.path,
+                        machineId = detail.metadata?.machineId,
+                    ),
+                )
+                if (!response.success) {
+                    notice(ChatNotice.SyncFailed(response.error))
+                    return@launch
+                }
+                withContext(workerContext) {
+                    runCatching { loadDetail() }
+                    runCatching { windowStore.value?.syncTail() }
+                }
+                sessionStore.scheduleRefresh()
+                notice(ChatNotice.CodexSynced((response.syncedCount ?: 1).toLong()))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (error: Exception) {
+                notice(ChatNotice.SyncFailed(error.message))
+            }
+        }
+    }
+
+    fun syncPiFromLocal() {
+        val syncCall = onSyncPi ?: return
+        scope.launch {
+            val detail = sessionStore.sessionDetail(sessionId).first() ?: return@launch
+            val piId = detail.metadata?.piSessionId?.takeIf { it.isNotBlank() } ?: return@launch
+            if (detail.active) return@launch
+            try {
+                val response = syncCall(
+                    app.hapi.protocol.wire.PiImportSessionsRequest(
+                        sessionIds = listOf(piId),
+                        cwd = detail.metadata?.path,
+                        machineId = detail.metadata?.machineId,
+                    ),
+                )
+                val imported = response.results.firstOrNull { it.piSessionId == piId }
+                val err = imported?.error
+                if (err != null) {
+                    when (err.code) {
+                        "transcript_diverged" -> notice(ChatNotice.SyncPiDiverged)
+                        "session_active" -> notice(ChatNotice.SyncPiActive)
+                        else -> notice(ChatNotice.SyncFailed(err.message))
+                    }
+                    return@launch
+                }
+                if (imported == null) {
+                    notice(ChatNotice.SyncFailed(response.error))
+                    return@launch
+                }
+                withContext(workerContext) {
+                    runCatching { loadDetail() }
+                    runCatching { windowStore.value?.syncTail() }
+                }
+                sessionStore.scheduleRefresh()
+                notice(ChatNotice.PiSynced(imported.appended ?: 0L))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (error: Exception) {
+                notice(ChatNotice.SyncFailed(error.message))
+            }
+        }
+    }
 
     /** The notice's "Force stop" — and its "Retry" once the hub could not: the hub is asked to end the session's process now. */
     fun forceStopSession() = stopFlow.force()
@@ -3736,14 +4100,27 @@ class ChatViewModel(
         runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed) }
     }
 
+    /** `POST /sessions/:id/external-refs/upsert` — links or updates the primary GitHub PR. */
+    suspend fun upsertExternalRef(ref: GithubPrExternalRef) {
+        runOnScope(scope) { sessionStore.upsertExternalRef(sessionId, ref) }
+    }
+
+    /** `POST /sessions/:id/external-refs/remove-primary` — unlinks the primary GitHub PR. */
+    suspend fun removePrimaryExternalRef() {
+        runOnScope(scope) { sessionStore.removePrimaryExternalRef(sessionId) }
+    }
+
     /** Explicit hub-owned `metadata.translateInput` wins; absent ⇒ the hub default (web parity). */
     private fun effectiveTranslateInput(explicit: Boolean?, hubDefault: Boolean): Boolean = explicit ?: hubDefault
 
     /** Best-effort feature discovery; a failure (or an older hub) leaves the toggle hidden. */
     private suspend fun loadFeatures() {
         try {
-            val available = api.getFeatures().inputTranslationAvailable
+            val loaded = (refreshFeatures ?: api::getFeatures)()
+            localFeatures.value = loaded
+            val available = loaded.inputTranslationAvailable
             mutableInputTranslationAvailable.value = available
+            mutableDeveloperMode.value = loaded.telemetryLevel > 0
             // Sessions without an explicit choice follow the hub default.
             if (available) translateInputByDefault.value = api.getPublicHubSettings().translateInputByDefault
         } catch (cancellation: CancellationException) {
@@ -3850,62 +4227,204 @@ class ChatViewModel(
     // ------------------------------------------------- history fork/rewind --
 
     /**
-     * Opens the fork-current confirm dialog. Guarded the way the menu is:
-     * no dialog while a history action is in flight, the agent is thinking,
-     * or the session is inactive / terminal-controlled.
+     * Re-answers an open fork/rewind preview when the source starts or stops
+     * running (web `useForkFlow` thinking-edge refresh), so the shown boundary
+     * never outlives the state it was computed from.
+     */
+    private fun startHistoryThinkingObserver() {
+        historyThinkingObserver?.cancel()
+        lastObservedThinking = currentDetail()?.thinking
+        historyThinkingObserver = scope.launch {
+            sessionStore.sessionDetail(sessionId)
+                .map { it?.thinking }
+                .distinctUntilChanged()
+                .collect { thinking ->
+                    val prev = lastObservedThinking
+                    lastObservedThinking = thinking
+                    if (prev == null || thinking == null || prev == thinking) return@collect
+                    if (historyActionPending.value) return@collect
+                    val current = historyPreview.value
+                    val pending = pendingPreviewRequest
+                    val legacy = historyDialog.value
+                    if (current == null && pending == null && !historyPreviewLoading.value) return@collect
+                    val intent = current?.intent ?: pending?.first ?: when (legacy) {
+                        is PendingHistoryAction.ForkCurrent -> "current"
+                        is PendingHistoryAction.ForkAtMessage -> "message"
+                        is PendingHistoryAction.Rewind -> "rewind"
+                        null -> null
+                    } ?: return@collect
+                    val msgId = current?.messageLocalId ?: pending?.second ?: when (legacy) {
+                        is PendingHistoryAction.ForkAtMessage -> legacy.messageLocalId
+                        is PendingHistoryAction.Rewind -> legacy.messageLocalId
+                        else -> null
+                    }
+                    fetchForkPreview(intent, msgId)
+                }
+        }
+    }
+
+    /**
+     * Opens the fork-current preview (or legacy confirm dialog on older hubs).
+     * Guarded the way the menu is: no dialog while a history action is in
+     * flight, the agent is thinking, or the session is inactive / terminal-controlled.
      */
     @MainThread
     fun requestForkCurrent() {
         if (!historyRequestsAllowed()) return
-        openHistoryDialog(PendingHistoryAction.ForkCurrent)
+        historyPreviewStale.value = false
+        fetchForkPreview("current", null)
     }
 
-    /** Opens the fork-at-message confirm dialog for [messageLocalId]. */
+    /** Opens the fork-at-message preview (or legacy confirm dialog) for [messageLocalId]. */
     @MainThread
     fun requestForkAtMessage(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
-        openHistoryDialog(PendingHistoryAction.ForkAtMessage(messageLocalId))
+        historyPreviewStale.value = false
+        fetchForkPreview("message", messageLocalId)
     }
 
-    /** Opens the rewind confirm dialog for [messageLocalId]. */
+    /** Opens the rewind preview (or legacy confirm dialog) for [messageLocalId]. */
     @MainThread
     fun requestRewind(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
-        openHistoryDialog(PendingHistoryAction.Rewind(messageLocalId))
+        historyPreviewStale.value = false
+        fetchForkPreview("rewind", messageLocalId)
     }
 
-    /** A dialog opens with nothing said in it yet (web `ConfirmDialog` clears its error when it opens). */
-    private fun openHistoryDialog(action: PendingHistoryAction) {
+    private fun fetchForkPreview(intent: String, messageLocalId: String?) {
+        val seq = historyPreviewSeq.incrementAndGet()
+        pendingPreviewRequest = intent to messageLocalId
+        historyPreviewLoading.value = true
+        historyPreviewError.value = null
         historyRefusal.value = null
-        historyDialog.value = action
+        scope.launch {
+            try {
+                val response = withContext(workerContext) {
+                    api.forkPreview(sessionId, intent, messageLocalId)
+                }
+                if (seq != historyPreviewSeq.get()) return@launch
+                pendingPreviewRequest = null
+                lastFailedPreviewRequest = null
+                historyDialog.value = null
+                historyPreview.value = ForkPreviewUiState(
+                    intent = intent,
+                    messageLocalId = messageLocalId,
+                    response = response,
+                    view = buildForkPreviewView(response),
+                )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                if (seq != historyPreviewSeq.get()) return@launch
+                pendingPreviewRequest = null
+                if (error is ApiError && error.status == 404) {
+                    // Older hub without `/fork-preview`: fall back to the legacy confirm dialog.
+                    historyPreview.value = null
+                    historyDialog.value = when (intent) {
+                        "current" -> PendingHistoryAction.ForkCurrent
+                        "message" -> PendingHistoryAction.ForkAtMessage(messageLocalId.orEmpty())
+                        else -> PendingHistoryAction.Rewind(messageLocalId.orEmpty())
+                    }
+                } else {
+                    historyPreview.value = null
+                    historyDialog.value = null
+                    lastFailedPreviewRequest = intent to messageLocalId
+                    historyPreviewError.value = ForkPreviewErrorUi(
+                        intent = intent,
+                        refusal = dialogRefusal(error),
+                        canRetry = error !is ApiError,
+                    )
+                }
+            } finally {
+                if (seq == historyPreviewSeq.get()) {
+                    pendingPreviewRequest = null
+                    historyPreviewLoading.value = false
+                }
+            }
+        }
+    }
+
+    /** Re-runs the preview request that produced [ConversationHistoryUi.previewError]. */
+    @MainThread
+    fun retryForkPreview() {
+        if (historyPreviewLoading.value || historyActionPending.value) return
+        val req = lastFailedPreviewRequest ?: return
+        fetchForkPreview(req.first, req.second)
     }
 
     /** Dialog dismiss (back gesture / tap-outside); refused mid-flight, as the web's refuses it while confirming. */
     @MainThread
     fun dismissHistoryDialog() {
-        if (!historyActionPending.value) {
-            historyDialog.value = null
-            historyRefusal.value = null
-        }
+        if (historyActionPending.value) return
+        historyPreviewSeq.incrementAndGet()
+        pendingPreviewRequest = null
+        lastFailedPreviewRequest = null
+        historyPreview.value = null
+        historyPreviewLoading.value = false
+        historyPreviewStale.value = false
+        historyPreviewError.value = null
+        historyDialog.value = null
+        historyRefusal.value = null
+    }
+
+    private fun clearAllHistoryDialogs() {
+        historyPreviewSeq.incrementAndGet()
+        pendingPreviewRequest = null
+        lastFailedPreviewRequest = null
+        historyPreview.value = null
+        historyPreviewLoading.value = false
+        historyPreviewStale.value = false
+        historyPreviewError.value = null
+        historyDialog.value = null
+        rewindFallbackLocalId.value = null
+        historyRefusal.value = null
     }
 
     /**
-     * Confirms the open dialog: `POST /fork` (navigate to the child session
-     * via [ChatEvent.SessionSuperseded] — the parent is untouched, no window
-     * seed) or `POST /rewind` (authoritative tail resync + jump to latest;
-     * the hub also invalidates the window over SSE). A refusal is said in
-     * the dialog, which stays (web `ConfirmDialog`), so it can be confirmed
-     * again.
+     * Confirms the open preview or legacy confirm dialog: `POST /fork`
+     * (navigate to the child session via [ChatEvent.SessionSuperseded]) or
+     * `POST /rewind` (authoritative tail resync + jump to latest). On 409
+     * `boundary_moved`, refreshes the preview in place and asks again.
      */
     fun confirmHistoryAction() {
+        val preview = historyPreview.value
+        if (preview != null) {
+            if (!historyActionPending.compareAndSet(expect = false, update = true)) return
+            historyRefusal.value = null
+            scope.launch {
+                if (preview.intent == "rewind") {
+                    runHistoryRewind(
+                        messageLocalId = preview.messageLocalId.orEmpty(),
+                        boundary = preview.response.boundary,
+                        fromPreview = preview,
+                    )
+                } else {
+                    val messageLocalId = if (preview.intent == "message") preview.messageLocalId else null
+                    val latestCompleted = if (preview.response.mode == "latestCompleted") true else null
+                    runHistoryFork(
+                        messageLocalId = messageLocalId,
+                        latestCompleted = latestCompleted,
+                        boundary = preview.response.boundary,
+                        fromFallback = false,
+                        fromPreview = preview,
+                    )
+                }
+            }
+            return
+        }
         val action = historyDialog.value ?: return
         if (!historyActionPending.compareAndSet(expect = false, update = true)) return
         historyRefusal.value = null
         scope.launch {
             when (action) {
-                is PendingHistoryAction.ForkCurrent -> runHistoryFork(messageLocalId = null, fromFallback = false)
-                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(action.messageLocalId, fromFallback = false)
-                is PendingHistoryAction.Rewind -> runHistoryRewind(action.messageLocalId)
+                is PendingHistoryAction.ForkCurrent -> {
+                    val detail = currentDetail()
+                    val supportsCompleted = detail?.metadata?.capabilities?.conversationHistory?.forkLatestCompleted == true
+                    val latestCompleted = if (detail?.thinking == true && supportsCompleted) true else null
+                    runHistoryFork(messageLocalId = null, latestCompleted = latestCompleted, boundary = null, fromFallback = false)
+                }
+                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(action.messageLocalId, latestCompleted = null, boundary = null, fromFallback = false)
+                is PendingHistoryAction.Rewind -> runHistoryRewind(action.messageLocalId, boundary = null)
             }
         }
     }
@@ -3926,11 +4445,11 @@ class ChatViewModel(
         val messageLocalId = rewindFallbackLocalId.value ?: return
         if (!historyActionPending.compareAndSet(expect = false, update = true)) return
         historyRefusal.value = null
-        scope.launch { runHistoryFork(messageLocalId, fromFallback = true) }
+        scope.launch { runHistoryFork(messageLocalId, latestCompleted = null, boundary = null, fromFallback = true) }
     }
 
     private fun historyRequestsAllowed(): Boolean {
-        if (historyActionPending.value) return false
+        if (historyActionPending.value || historyPreviewLoading.value) return false
         val detail = currentDetail() ?: return false
         return detail.active && !detail.thinking && !terminalControlled(detail)
     }
@@ -3941,18 +4460,28 @@ class ChatViewModel(
      * authoritative transcript; drafts stay with the parent, which still
      * exists). A refusal is said in the dialog that asked, which stays open.
      */
-    private suspend fun runHistoryFork(messageLocalId: String?, fromFallback: Boolean) {
+    private suspend fun runHistoryFork(
+        messageLocalId: String?,
+        latestCompleted: Boolean?,
+        boundary: ForkBoundary?,
+        fromFallback: Boolean,
+        fromPreview: ForkPreviewUiState? = null,
+    ) {
         try {
             val response = withContext(workerContext) {
-                api.forkConversation(sessionId, messageLocalId)
+                api.forkConversation(sessionId, messageLocalId, latestCompleted, boundary)
             }
-            historyDialog.value = null
-            rewindFallbackLocalId.value = null
-            historyRefusal.value = null
+            clearAllHistoryDialogs()
             _events.tryEmit(ChatEvent.SessionSuperseded(response.sessionId))
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
+            if (fromPreview != null && error is ApiError && error.code == BOUNDARY_MOVED_CODE) {
+                historyPreviewStale.value = true
+                historyActionPending.value = false
+                fetchForkPreview(fromPreview.intent, fromPreview.messageLocalId)
+                return
+            }
             historyRefused(error, fromFallback)
         } finally {
             historyActionPending.value = false
@@ -3964,16 +4493,17 @@ class ChatViewModel(
      * hub truncates server-side and also emits `messages-invalidated` over
      * SSE; the forced resync covers a racing/dropped event — web `onRefresh`)
      * and jump to the tail. 409 `ambiguous_native_boundary_fork_safe` opens
-     * the "fork here" fallback dialog; any other refusal — a rewind after
-     * which the hub could not reconcile the history included; the web never
-     * reads `hydrateFailed` — is said in the dialog, which stays open (the
-     * hub's own flag then hides the fork / rewind actions, as on the web).
+     * the "fork here" fallback dialog; 409 `boundary_moved` refreshes the
+     * preview in place.
      */
-    private suspend fun runHistoryRewind(messageLocalId: String) {
+    private suspend fun runHistoryRewind(
+        messageLocalId: String,
+        boundary: ForkBoundary?,
+        fromPreview: ForkPreviewUiState? = null,
+    ) {
         try {
-            withContext(workerContext) { api.rewindConversation(sessionId, messageLocalId) }
-            historyDialog.value = null
-            historyRefusal.value = null
+            withContext(workerContext) { api.rewindConversation(sessionId, messageLocalId, boundary) }
+            clearAllHistoryDialogs()
             val store = windowStore.value
             if (store != null) {
                 withContext(workerContext) {
@@ -3985,8 +4515,14 @@ class ChatViewModel(
             throw cancellation
         } catch (error: Exception) {
             when {
+                fromPreview != null && error is ApiError && error.code == BOUNDARY_MOVED_CODE -> {
+                    historyPreviewStale.value = true
+                    historyActionPending.value = false
+                    fetchForkPreview(fromPreview.intent, fromPreview.messageLocalId)
+                    return
+                }
                 error is ApiError && error.code == REWIND_FALLBACK_CODE -> {
-                    historyDialog.value = null
+                    clearAllHistoryDialogs()
                     rewindFallbackLocalId.value = messageLocalId
                 }
                 else -> historyRefused(error, fromFallback = false)
@@ -3998,7 +4534,11 @@ class ChatViewModel(
 
     /** The hub refused: said in the dialog that asked, which stays; the fallback's when the fallback asked. */
     private fun historyRefused(error: Exception, fromFallback: Boolean) {
-        val dialogUp = if (fromFallback) rewindFallbackLocalId.value != null else historyDialog.value != null
+        val dialogUp = if (fromFallback) {
+            rewindFallbackLocalId.value != null
+        } else {
+            historyPreview.value != null || historyDialog.value != null
+        }
         historyRefusal.value = if (dialogUp) dialogRefusal(error) else null
     }
 
@@ -5578,10 +6118,36 @@ class ChatViewModel(
 
         val normalized = ArrayList<NormalizedMessage>(visibleMessages.size)
         val seen = HashSet<String>(visibleMessages.size * 2)
+        val truncatedIndex = HashMap<String, MutableSet<String>>()
+        fun indexTruncated(message: WindowMessage, item: NormalizedMessage?) {
+            if (message.wire.truncatedContent == null) return
+            truncatedIndex.getOrPut(message.id) { LinkedHashSet() }.add(message.id)
+            val agent = item as? NormalizedMessage.Agent ?: return
+            agent.content.forEachIndexed { idx, part ->
+                val indexedKey = "${message.id}:$idx"
+                truncatedIndex.getOrPut(indexedKey) { LinkedHashSet() }.add(message.id)
+                when (part) {
+                    is NormalizedAgentContent.ToolUse ->
+                        truncatedIndex.getOrPut(part.id) { LinkedHashSet() }.add(message.id)
+                    is NormalizedAgentContent.ToolResult ->
+                        truncatedIndex.getOrPut(part.toolUseId) { LinkedHashSet() }.add(message.id)
+                    is NormalizedAgentContent.Reasoning ->
+                        part.streamId?.takeIf { it.isNotBlank() }?.let { sid ->
+                            truncatedIndex.getOrPut(sid) { LinkedHashSet() }.add(message.id)
+                        }
+                    is NormalizedAgentContent.Text ->
+                        part.streamId?.takeIf { it.isNotBlank() }?.let { sid ->
+                            truncatedIndex.getOrPut(sid) { LinkedHashSet() }.add(message.id)
+                        }
+                    else -> Unit
+                }
+            }
+        }
         for (message in visibleMessages) {
             if (!seen.add(message.id)) continue
             val cached = normalizeCache[message.id]
             if (cached != null && cached.source === message) {
+                indexTruncated(message, cached.normalized)
                 cached.normalized?.let(normalized::add)
                 continue
             }
@@ -5600,9 +6166,11 @@ class ChatViewModel(
                 bare
             }
             normalizeCache[message.id] = NormalizeCacheEntry(message, next)
+            indexTruncated(message, next)
             next?.let(normalized::add)
         }
         normalizeCache.keys.retainAll(seen)
+        truncatedMessageIdsByBlockKey = truncatedIndex
 
         val agentState = inputs.detail?.agentState
         val reduced = reduceChatBlocks(normalized, agentState)
@@ -5883,6 +6451,12 @@ class ChatViewModel(
             terminalSupported = detail?.metadata?.capabilities?.terminal ?: true,
             agentPty = detail?.metadata?.startingMode == "pty",
             translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),
+            externalRefs = detail?.metadata?.externalRefs ?: summary?.metadata?.externalRefs ?: emptyList(),
+            canSyncCodex = !(detail?.active ?: summary?.active ?: false) &&
+                !detail?.metadata?.codexSessionId.isNullOrBlank(),
+            canSyncPi = !(detail?.active ?: summary?.active ?: false) &&
+                !detail?.metadata?.piSessionId.isNullOrBlank(),
+            machineId = detail?.metadata?.machineId ?: summary?.metadata?.machineId,
         )
     }
 

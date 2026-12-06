@@ -1,14 +1,36 @@
 import type { BotItem, BotSummary, CreateBotRequest, NeedsYouResponse } from '@hapi/protocol'
-import {
-    BOT_ITEM_COMMENT_MAX_LENGTH,
-    BOT_ITEM_DETAIL_MAX_LENGTH,
-    BOT_ITEM_TITLE_MAX_LENGTH,
-    BOT_NAME_MAX_LENGTH,
-    BOT_PURPOSE_MAX_LENGTH,
-    CreateBotRequestSchema,
-    botHomeSlug,
-    defaultBotHomeDir
-} from '@hapi/protocol'
+
+const BOT_NAME_MAX_LENGTH = 40
+const BOT_PURPOSE_MAX_LENGTH = 500
+const BOT_ITEM_TITLE_MAX_LENGTH = 200
+const BOT_ITEM_DETAIL_MAX_LENGTH = 4000
+const BOT_ITEM_COMMENT_MAX_LENGTH = 4000
+const HOME_PATH_MAX_LENGTH = 4096
+const BOT_HOME_DEFAULT_ROOT = '~/.hapi/bots'
+
+function botHomeSlug(name: string): string {
+    return name
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[\u0000-\u001f\u007f/\\]/g, ' ')
+        .replace(/[^ \p{L}\p{N}._-]+/gu, ' ')
+        .trim()
+        .replace(/ +/g, '-')
+        .replace(/^[.-]+/, '')
+        .slice(0, 48)
+}
+
+function defaultBotHomeDir(name: string): string {
+    return `${BOT_HOME_DEFAULT_ROOT}/${botHomeSlug(name)}`
+}
+
+function isAbsoluteHomePath(path: string): boolean {
+    return path === '~'
+        || path.startsWith('~/')
+        || path.startsWith('/')
+        || /^[A-Za-z]:[\\/]/.test(path)
+        || path.startsWith('\\\\')
+}
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 
@@ -121,11 +143,17 @@ export function buildCreateBotRequest(draft: CreateBotDraft): { request: CreateB
     if (draft.agent) request.agent = draft.agent
     // Without an explicit choice the hub applies its own default for bots.
     if (draft.permissionMode) request.permissionMode = draft.permissionMode
-    if (homeDir) request.homeDir = homeDir
-    // The contract schema has the last word; a name it trims is the name sent.
-    const parsed = CreateBotRequestSchema.safeParse(request)
-    if (!parsed.success) return { error: 'nameChars' }
-    return { request: parsed.data }
+    if (homeDir) {
+        if (
+            homeDir.length > HOME_PATH_MAX_LENGTH
+            || /[\u0000-\u001f\u007f]/.test(homeDir)
+            || !isAbsoluteHomePath(homeDir)
+        ) {
+            return { error: 'nameChars' }
+        }
+        request.homeDir = homeDir
+    }
+    return { request }
 }
 
 // ── Ledger items ─────────────────────────────────────────────────────

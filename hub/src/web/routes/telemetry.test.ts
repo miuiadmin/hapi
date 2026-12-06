@@ -356,7 +356,7 @@ describe('GET /api/telemetry/perf/*', () => {
                 windowHours: number
                 rows: Array<{ totalMs: number; source: string; pathTpl: string }>
             }
-            expect(body.windowHours).toBe(48)
+            expect(body.windowHours).toBe(24)
             expect(body.rows.map((row) => row.totalMs)).toEqual([4_000, 900])
             expect(body.rows[0]).toMatchObject({ source: 'web', pathTpl: '/api/sessions' })
         } finally {

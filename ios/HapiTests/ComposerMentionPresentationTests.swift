@@ -58,7 +58,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
         let interactor = try makeInteractor()
         let layout = ComposerLayout()
         let window = try host(ComposerHarness(interactor: interactor, layout: layout))
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
         let input = try textView(in: window)
         input.becomeFirstResponder()
@@ -82,7 +85,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
         let interactor = try makeInteractor()
         let layout = ComposerLayout()
         let window = try host(ComposerHarness(interactor: interactor, layout: layout))
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
         let input = try textView(in: window)
         input.becomeFirstResponder()
@@ -117,12 +123,22 @@ final class ComposerMentionPresentationTests: XCTestCase {
     func testProgrammaticPrefillAndSlashCommandKeepTheCaretAtTheEnd() async throws {
         let interactor = try makeInteractor()
         let window = try host(ChatComposerView(interactor: interactor).hapiTypography())
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
-        let input = try textView(in: window)
-        input.becomeFirstResponder()
+        // Model a render that queued focus reconciliation before a native tap.
+        // UIKit's real focus grant must supersede the queued "not focused" value.
+        let input = try XCTUnwrap(textView(in: window) as? ComposerTextView.NativeTextView)
+        XCTAssertFalse(input.isFirstResponder)
+        input.wantsFocus = false
+        input.updateFocus()
+        XCTAssertTrue(input.becomeFirstResponder(), "The hosted field must acquire real UIKit focus")
+        XCTAssertTrue(input.wantsFocus, "A native grant must supersede the queued focus update")
         input.insertText("old")
         try await settle()
+        XCTAssertTrue(input.isFirstResponder, "Queued reconciliation cleared a new native grant")
         interactor.setComposerText("A restored 😀 draft")
         try await settle()
         XCTAssertEqual(input.selectedRange, NSRange(location: interactor.composerText.utf16.count, length: 0))
@@ -159,7 +175,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
     func testMentionEditHonorsTheExplicitMidDraftCaretAndSupportsAnotherMention() async throws {
         let driver = TextDriver()
         let window = try host(VStack { EditorHarness(driver: driver); Spacer() })
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
         let input = try textView(in: window)
         input.becomeFirstResponder()
@@ -184,7 +203,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
     func testEditorGrowsToSixLinesAndScrollsWithoutLosingTheSelection() async throws {
         let driver = TextDriver()
         let window = try host(VStack { EditorHarness(driver: driver); Spacer() })
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
         let input = try textView(in: window)
         let oneLine = input.bounds.height

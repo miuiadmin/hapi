@@ -177,9 +177,9 @@ const EVENTS_SWEEP_INTERVAL_MS = 60 * 60_000
 const L3_CHECK_INTERVAL_MS = 60_000
 
 const EVENTS_MAX_AGE_MS = 14 * 24 * 3_600_000
-const EVENTS_ROW_CAP = 200_000
+const DEFAULT_EVENTS_ROW_CAP = 50_000
 const PERF_TAIL_MAX_AGE_MS = 14 * 24 * 3_600_000
-const PERF_ROW_CAP = 1_500_000
+const DEFAULT_PERF_ROW_CAP = 400_000
 const EPISODES_MAX_AGE_MS = 14 * 24 * 3_600_000
 const EPISODES_ROW_CAP = 300_000
 const VITALS_MAX_AGE_MS = 14 * 24 * 3_600_000
@@ -192,11 +192,27 @@ const WEB_SLOW_MS = 1_500
 /** Hard bound on the in-memory dirty-bucket set (path cardinality fence). */
 const DIRTY_BUCKET_CAP = 10_000
 
-const DEFAULT_PERF_RAW_WINDOW_HOURS = 48
+const DEFAULT_PERF_RAW_WINDOW_HOURS = 24
+
+function positiveIntEnv(name: string, fallback: number): number {
+    const raw = Number(process.env[name])
+    if (!Number.isFinite(raw) || raw <= 0) return fallback
+    return Math.floor(raw)
+}
 
 /** Server-stamped hub build label (deploy pipeline writes HAPI_BUILD_LABEL). */
 export function resolveHubVersion(): string {
     return process.env.HAPI_BUILD_LABEL || APP_VERSION
+}
+
+/** Hard row cap for perf_samples; env HAPI_PERF_ROW_CAP tunes it. */
+export function perfRowCap(): number {
+    return positiveIntEnv('HAPI_PERF_ROW_CAP', DEFAULT_PERF_ROW_CAP)
+}
+
+/** Hard row cap for telemetry_events; env HAPI_TELEMETRY_EVENTS_ROW_CAP tunes it. */
+export function telemetryEventsRowCap(): number {
+    return positiveIntEnv('HAPI_TELEMETRY_EVENTS_ROW_CAP', DEFAULT_EVENTS_ROW_CAP)
 }
 
 /** Raw perf retention window (hours); env HAPI_PERF_RAW_WINDOW_HOURS tunes it. */
@@ -963,9 +979,9 @@ function deleteBeyondRowCap(db: Database, table: string, orderBy: string, cap: n
     // Keep the newest `cap` rows (ORDER DESC), delete everything older.
     prepareCached(db, `
         DELETE FROM ${table} WHERE id IN (
-            SELECT id FROM ${table} ORDER BY ${orderBy} DESC, id DESC LIMIT -1 OFFSET ${cap}
+            SELECT id FROM ${table} ORDER BY ${orderBy} DESC, id DESC LIMIT -1 OFFSET ?
         )
-    `).run()
+    `).run(cap)
 }
 
 export function sweepTelemetry(
@@ -996,7 +1012,7 @@ export function sweepTelemetry(
                 )
             )
         `).run(tailCutoff, rawCutoff)
-        deleteBeyondRowCap(db, 'perf_samples', 'id', PERF_ROW_CAP)
+        deleteBeyondRowCap(db, 'perf_samples', 'id', perfRowCap())
         prepareCached(db, 'DELETE FROM perf_sse_episodes WHERE ts < ?').run(now - EPISODES_MAX_AGE_MS)
         deleteBeyondRowCap(db, 'perf_sse_episodes', 'id', EPISODES_ROW_CAP)
         prepareCached(db, 'DELETE FROM perf_web_vitals WHERE ts < ?').run(now - VITALS_MAX_AGE_MS)
@@ -1007,7 +1023,7 @@ export function sweepTelemetry(
         state.lastEventsSweepAt = now
         result.eventsSwept = true
         prepareCached(db, 'DELETE FROM telemetry_events WHERE received_at < ?').run(now - EVENTS_MAX_AGE_MS)
-        deleteBeyondRowCap(db, 'telemetry_events', 'received_at', EVENTS_ROW_CAP)
+        deleteBeyondRowCap(db, 'telemetry_events', 'received_at', telemetryEventsRowCap())
     }
 
     return result

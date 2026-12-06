@@ -18,7 +18,7 @@ class SseConnectionTest {
     }
 
     @Test
-    fun `builds the session subscription url with an encoded cursor`() {
+    fun `builds the session subscription url with streamDelta=1 and an encoded cursor`() {
         val url = buildEventsUrl(
             baseUrl = "https://hub.test",
             token = "t",
@@ -27,7 +27,23 @@ class SseConnectionTest {
             lastEventId = "018f3c2a:412:9b1f00aa",
         )
         assertEquals(
-            "https://hub.test/api/events?token=t&visibility=hidden&sessionId=s-1&lastEventId=018f3c2a%3A412%3A9b1f00aa&hold=true",
+            "https://hub.test/api/events?token=t&visibility=hidden&sessionId=s-1&streamDelta=1&lastEventId=018f3c2a%3A412%3A9b1f00aa&hold=true",
+            url,
+        )
+    }
+
+    @Test
+    fun `allows disabling streamDelta explicitly on a session subscription`() {
+        val url = buildEventsUrl(
+            baseUrl = "https://hub.test",
+            token = "t",
+            subscription = SseSubscriptionKey.Session("s-1"),
+            visibility = "visible",
+            lastEventId = null,
+            streamDelta = false,
+        )
+        assertEquals(
+            "https://hub.test/api/events?token=t&visibility=visible&sessionId=s-1&hold=true",
             url,
         )
     }

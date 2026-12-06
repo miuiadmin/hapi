@@ -4,6 +4,7 @@ import app.hapi.protocol.wire.SessionReadState
 import app.hapi.data.api.HapiApi
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.patch.applySessionDetailPatch
+import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.HapiJson
 import app.hapi.protocol.wire.MetadataSummary
 import app.hapi.protocol.wire.ReopenSessionResponse
@@ -82,6 +83,16 @@ interface SessionListStore {
      * session is marked active locally (the `session-alive` SSE may lag).
      */
     suspend fun reopenSession(sessionId: String): ReopenSessionResponse
+
+    /** `POST /sessions/:id/external-refs/upsert` — links or updates a GitHub PR ref. */
+    suspend fun upsertExternalRef(sessionId: String, ref: GithubPrExternalRef) {
+        throw UnsupportedOperationException("external refs not wired")
+    }
+
+    /** `POST /sessions/:id/external-refs/remove-primary` — unlinks the primary GitHub PR ref. */
+    suspend fun removePrimaryExternalRef(sessionId: String) {
+        throw UnsupportedOperationException("external refs not wired")
+    }
 }
 
 /**
@@ -365,6 +376,29 @@ class SessionStore(
 
     override suspend fun suggestSessionTitle(sessionId: String): String =
         api.suggestSessionTitle(sessionId).title
+
+    override suspend fun upsertExternalRef(sessionId: String, ref: GithubPrExternalRef) {
+        val response = api.upsertSessionExternalRef(sessionId, ref)
+        applyExternalRefs(sessionId, response.externalRefs)
+    }
+
+    override suspend fun removePrimaryExternalRef(sessionId: String) {
+        val response = api.removePrimarySessionExternalRef(sessionId)
+        applyExternalRefs(sessionId, response.externalRefs)
+    }
+
+    private fun applyExternalRefs(sessionId: String, externalRefs: List<GithubPrExternalRef>) {
+        updateSummaries { list ->
+            val index = list.indexOfFirst { it.id == sessionId }
+            if (index < 0) return@updateSummaries list
+            val current = list[index]
+            val metadata = current.metadata ?: return@updateSummaries list
+            list.toMutableList().also { it[index] = current.copy(metadata = metadata.copy(externalRefs = externalRefs)) }
+        }
+        updateDetailLocal(sessionId) { detail ->
+            detail.metadata?.let { detail.copy(metadata = it.copy(externalRefs = externalRefs)) } ?: detail
+        }
+    }
 
     /** Cached after the first successful health read; failures retry next call (web refetches per mount). */
     private var titleSuggestionCapability: Boolean? = null

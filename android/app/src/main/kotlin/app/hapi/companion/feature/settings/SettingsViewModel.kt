@@ -93,6 +93,8 @@ class SettingsViewModel(
     activeBaseUrlFlow: Flow<String> = flowOf(hubUrl),
     /** Persists updated fallback URLs for this hub; null hides the edit row. */
     private val saveFallbackUrls: (suspend (List<String>) -> Unit)? = null,
+    /** Settings backup export/import gateway; null in isolated tests hides the backup row. */
+    private val backupGateway: SettingsBackupGateway? = null,
 ) {
 
     val fallbackUrls: StateFlow<List<String>> = fallbackUrlsFlow
@@ -102,6 +104,30 @@ class SettingsViewModel(
         .stateIn(scope, SharingStarted.Eagerly, hubUrl)
 
     val canEditFallbackUrls: Boolean = saveFallbackUrls != null
+    val canTransferSettings: Boolean = backupGateway != null
+
+    private val mutableBackupImportError = MutableStateFlow(false)
+    val backupImportError: StateFlow<Boolean> = mutableBackupImportError.asStateFlow()
+
+    suspend fun exportBackupJson(): String? = backupGateway?.exportJson()
+
+    fun clearBackupImportError() {
+        mutableBackupImportError.value = false
+    }
+
+    suspend fun importBackupJson(rawJson: String): AppLanguage? {
+        val gateway = backupGateway ?: return null
+        return try {
+            val lang = gateway.importJson(rawJson)
+            mutableBackupImportError.value = false
+            lang
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            mutableBackupImportError.value = true
+            null
+        }
+    }
 
     val themeSettings: StateFlow<ThemeSettings> = themePrefs.settings
         .stateIn(scope, SharingStarted.Eagerly, ThemeSettings())

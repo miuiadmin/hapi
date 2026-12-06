@@ -20,6 +20,7 @@
         "./rpcMethods": "./src/rpcMethods.ts",
         "./runnerCapabilities": "./src/runnerCapabilities.ts",
         "./schemas": "./src/schemas.ts",
+        "./sse": "./src/sse.ts",
         "./sessionCitation": "./src/sessionCitation.ts",
         "./peerParentStamp": "./src/peerParentStamp.ts",
         "./sessionExport": "./src/sessionExport.ts",

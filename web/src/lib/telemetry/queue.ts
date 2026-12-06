@@ -1,10 +1,12 @@
-import {
-    TELEMETRY_KINDS,
-    TELEMETRY_MAX_EVENTS_PER_BATCH,
-    type TelemetryBatch,
-    type TelemetryDomain,
-    type TelemetryEvent,
+import type {
+    TelemetryBatch,
+    TelemetryDomain,
+    TelemetryEvent,
 } from '@hapi/protocol/telemetry'
+import {
+    TELEMETRY_KIND_META,
+    TELEMETRY_MAX_EVENTS_PER_BATCH,
+} from './protocol'
 import { resolveDeviceKind, resolveLiveBaseUrl, resolveOriginKind, randomTelemetryId, telemetryAppVersion } from './device'
 import { onFlushSuccessMaybeRefreshLevel, probeCapability, resolveBearerToken } from './negotiate'
 import { appendOutbox, readOutbox, removeFromOutbox } from './outbox'
@@ -86,7 +88,7 @@ function buildBatch(events: readonly TelemetryEvent[]): TelemetryBatch {
 export function captureEvent(domain: TelemetryDomain, kind: string, data: Record<string, unknown>, opts?: TelemetryCaptureOpts): void {
     try {
         if (!state.installed || !state.enabled || state.level <= 0) return
-        const spec = TELEMETRY_KINDS[kind]
+        const spec = TELEMETRY_KIND_META[kind]
         if (!spec || spec.domain !== domain) return
         if (spec.minLevel > state.level) return
         const safeData = typeof data === 'object' && data !== null ? data : {}

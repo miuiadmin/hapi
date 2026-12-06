@@ -27,7 +27,11 @@ import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.CodeWrapPrefs
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.DataStoreDisplayPrefs
+import app.hapi.companion.feature.settings.ChatShortcutsPrefs
+import app.hapi.companion.feature.settings.DataStoreChatShortcutsPrefs
+import app.hapi.companion.feature.settings.DataStoreVoicePrefs
 import app.hapi.companion.feature.settings.DisplayPrefs
+import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.LanguagePrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.companion.feature.settings.ThemePrefs
@@ -49,6 +53,7 @@ import app.hapi.data.auth.CredentialStore
 import app.hapi.data.auth.EncryptedPrefsCredentialStore
 import app.hapi.data.auth.HubRegistry
 import app.hapi.data.auth.HubRegistryStorage
+import app.hapi.data.auth.HubUrls
 import app.hapi.data.push.ApiPushDeviceGateway
 import app.hapi.data.push.DeviceRegistrar
 import app.hapi.data.push.PushActionRunner
@@ -158,6 +163,10 @@ class AppGraph(context: Context) {
      * on another hub self-heals through the first-standard fallback.
      */
     val dictationPrefs: DictationPrefs = DataStoreDictationPrefs(appContext.hapiDataStore)
+
+    val voicePrefs: VoicePrefs = DataStoreVoicePrefs(appContext.hapiDataStore)
+
+    val chatShortcutsPrefs: ChatShortcutsPrefs = DataStoreChatShortcutsPrefs(appContext.hapiDataStore)
 
     /**
      * Eagerly-cached dictation prefs for non-suspend consumers
@@ -293,6 +302,43 @@ class AppGraph(context: Context) {
      * `HapiNavigation` consumes, clears, and opens the chat.
      */
     val pendingOpenSessionId = MutableStateFlow<String?>(null)
+
+    /**
+     * Optional target hub URL carried by a tapped push notification
+     * ([app.hapi.companion.fcm.PushNotifications.EXTRA_HUB_URL]) so multi-hub
+     * notifications switch to the originating hub instead of opening against
+     * whichever hub happened to be active.
+     */
+    val pendingOpenSessionHubUrl = MutableStateFlow<String?>(null)
+
+    /**
+     * Tap-time concurrent prefetch triggered when [MainActivity] handles a
+     * notification open intent: starts `HubGraph.prefetchSessionTail(sessionId)`
+     * in parallel with Compose navigation, switching hubs first when [hubUrl]
+     * names another paired hub.
+     */
+    fun prefetchSessionTail(sessionId: String, hubUrl: String? = null) {
+        if (sessionId.isBlank()) return
+        val targetHubUrl = hubUrl?.takeIf { it.isNotBlank() }?.let { HubUrls.normalize(it) ?: it }
+        val current = mutableActiveHubGraph.value
+        if (current != null && (targetHubUrl == null || current.hubUrl == targetHubUrl)) {
+            current.prefetchSessionTail(sessionId)
+            return
+        }
+        scope.launch {
+            awaitReady()
+            val resolvedHub = targetHubUrl?.takeIf { it in hubRegistry.state.value.hubs }
+            if (resolvedHub != null && hubRegistry.activeHubUrl != resolvedHub) {
+                hubRegistry.setActiveHub(resolvedHub)
+            }
+            val graph = if (resolvedHub != null) {
+                activeHubGraph.first { it?.hubUrl == resolvedHub }
+            } else {
+                activeHubGraph.first { it != null }
+            }
+            graph?.prefetchSessionTail(sessionId)
+        }
+    }
 
     // ------------------------------------------------------- share-into-app --
     // Slice A: the Android shape of the web PWA's share_target transfer.

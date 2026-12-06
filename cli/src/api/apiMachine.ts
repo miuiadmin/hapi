@@ -34,6 +34,8 @@ import {
     DEFAULT_FAILOVER_AFTER,
     DEFAULT_PRIMARY_PROBE_INTERVAL_MS,
     DEFAULT_SOCKET_CONNECT_TIMEOUT_MS,
+    SystemWakeDetector,
+    WAKE_GRACE_WINDOW_MS,
     activeHubEntryFilePath,
     buildHubEntryRotation,
     normalizeHubEntryUrl,
@@ -199,6 +201,8 @@ export class ApiMachineClient {
     private readonly primaryProbeFetch?: typeof globalThis.fetch
     private readonly persistActiveHubEntry: boolean
     private readonly updateDeadlineMs: number
+    private readonly isRelaySuperseded?: () => boolean
+    private readonly wakeDetector: SystemWakeDetector
     private hubEntryManager: HubEntryManager | null = null
     private ownsHubEntryManager = false
     private hubEntryUnsubscribe: (() => void) | null = null
@@ -261,6 +265,12 @@ export class ApiMachineClient {
         this.primaryProbeFetch = deps.primaryProbeFetch
         this.persistActiveHubEntry = deps.persistActiveHubEntry ?? false
         this.updateDeadlineMs = deps.updateDeadlineMs ?? MACHINE_UPDATE_DEADLINE_MS
+        this.isRelaySuperseded = deps.isRelaySuperseded
+        this.wakeDetector = new SystemWakeDetector({
+            onWake: () => {
+                this.hubEntryManager?.enterWakeGraceWindow(WAKE_GRACE_WINDOW_MS)
+            }
+        })
         this.initialRelayEntry = this.currentHubEntry()
 
         this.pathPolicy = new MachinePathPolicy({
@@ -1101,9 +1111,12 @@ export class ApiMachineClient {
                 fetchImpl: this.primaryProbeFetch,
                 persistState: this.persistActiveHubEntry,
                 stateFilePath: this.persistActiveHubEntry ? activeHubEntryFilePath() : null,
+                ...(this.isRelaySuperseded ? { isSuperseded: this.isRelaySuperseded } : {}),
             })
             this.ownsHubEntryManager = true
         }
+
+        this.wakeDetector.start()
 
         this.hubEntryUnsubscribe = this.hubEntryManager.onChange((nextEntry, reason, previousEntry) => {
             logger.debug(`[API MACHINE] hub entry switched ${previousEntry} -> ${nextEntry} (reason=${reason})`)
@@ -1254,7 +1267,7 @@ export class ApiMachineClient {
             // socket.io retries the same origin forever, so cross-border
             // interference on the active entry needs our own rotation: count
             // consecutive failures and switch origins once enough pile up.
-            this.hubEntryManager?.recordConnectError()
+            this.hubEntryManager?.recordConnectError(error)
         })
 
         this.socket.on('error', (payload) => {
@@ -1387,6 +1400,7 @@ export class ApiMachineClient {
 
     shutdown(): void {
         this.shutdownAbortController.abort()
+        this.wakeDetector.stop()
         void this.relay?.stop().catch(() => undefined)
         this.stopKeepAlive()
         this.hubEntryUnsubscribe?.()

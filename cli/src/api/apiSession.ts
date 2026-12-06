@@ -15,11 +15,12 @@ import { configuration } from '@/configuration'
 import { sessionSocketReconnectOptions } from './socketReconnect'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from "@hapi/protocol"
 import type { SessionEndReason } from '@hapi/protocol'
-import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
+import type { ClientToServerEvents, ServerToClientEvents, StreamKind, TerminalOutputPayload, Update } from '@hapi/protocol'
 import {
     AgentTerminalInputPayloadSchema,
     AgentTerminalRefreshPayloadSchema,
     AgentTerminalResizePayloadSchema,
+    BlobPushRequestPayloadSchema,
     TerminalClosePayloadSchema,
     TerminalOpenPayloadSchema,
     TerminalResizePayloadSchema,
@@ -39,6 +40,7 @@ import type {
 import { AgentStateSchema, CliMessagesResponseSchema, MetadataSchema, UserMessageSchema } from './types'
 import { RpcHandlerManager } from './rpc/RpcHandlerManager'
 import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
+import { handleBlobPushRequest } from '../modules/common/handlers/files'
 import { cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
 import { TerminalManager } from '@/terminal/TerminalManager'
 import { applyVersionedAck } from './versionedUpdate'
@@ -47,6 +49,8 @@ import {
     HubEntryManager,
     DEFAULT_SOCKET_CONNECT_TIMEOUT_MS,
     HUB_ENTRY_ENV_VAR,
+    SystemWakeDetector,
+    WAKE_GRACE_WINDOW_MS,
     activeHubEntryFilePath,
     buildHubEntryRotation,
     getSharedHubEntryManager,
@@ -151,6 +155,8 @@ export type ApiSessionClientOptions = {
     hubEntryManager?: HubEntryManager
     activeHubEntryFilePath?: string | null
     watchActiveHubEntryFile?: boolean
+    /** Injectable reconnect REST sync jitter calculator (for deterministic tests). */
+    reconnectJitterMs?: (inWakeGrace: boolean) => number
 }
 
 type PendingOutboundEvent = {
@@ -161,12 +167,117 @@ type PendingOutboundEvent = {
 import { SESSION_KEEP_ALIVE_INTERVAL_MS } from './keepAlive'
 
 export { SESSION_KEEP_ALIVE_INTERVAL_MS }
+export const RECONNECT_SYNC_JITTER_MAX_MS = 2_500
+export const WAKE_RECONNECT_SYNC_JITTER_MIN_MS = 500
+export const WAKE_RECONNECT_SYNC_JITTER_MAX_MS = 5_000
+export const REBUILD_SOCKET_WAKE_COOLDOWN_MS = 3_000
+export const BACKFILL_RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000, 30_000] as const
+export const BACKFILL_MAX_RETRIES = 6
+
 const MAX_PENDING_DROPPABLE_EVENTS = 256
+const MAX_ACTIVE_OUTBOUND_STREAMS = 64
 const MATERIALIZATION_RETRY_MIN_MS = 1_000
+
+function parseAgentStreamPayload(body: unknown): {
+    kind: StreamKind
+    streamId: string
+    text: string
+    live: boolean
+} | null {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return null
+    }
+    const record = body as Record<string, unknown>
+    const kind: StreamKind | null = record.type === 'message'
+        ? 'text'
+        : record.type === 'reasoning'
+            ? 'reasoning'
+            : null
+    if (!kind) {
+        return null
+    }
+    const streamId = typeof record.id === 'string' && record.id.trim().length > 0
+        ? record.id
+        : null
+    if (!streamId || typeof record.message !== 'string') {
+        return null
+    }
+    return {
+        kind,
+        streamId,
+        text: record.message,
+        live: record.live === true
+    }
+}
 const MATERIALIZATION_RETRY_MAX_MS = 30_000
 const UPDATE_METADATA_ACK_TIMEOUT_MS = 5_000
 /** How long `update-state` waits for the hub's ack; see `updateAgentState`. */
 const UPDATE_AGENT_STATE_ACK_TIMEOUT_MS = 5_000
+
+/**
+ * Computes reconnect REST sync jitter: `[0, 2500ms]` normally, or `[500, 5000ms]`
+ * inside the post-sleep wake grace window so all waking sessions do not thundering-herd
+ * `/cli/sessions/:id` and `/messages` at the same millisecond.
+ */
+export function computeReconnectSyncJitterMs(
+    inWakeGrace: boolean,
+    random: () => number = Math.random
+): number {
+    const draw = Math.min(Math.max(random(), 0), 1)
+    if (inWakeGrace) {
+        return WAKE_RECONNECT_SYNC_JITTER_MIN_MS
+            + Math.round(draw * (WAKE_RECONNECT_SYNC_JITTER_MAX_MS - WAKE_RECONNECT_SYNC_JITTER_MIN_MS))
+    }
+    return Math.round(draw * RECONNECT_SYNC_JITTER_MAX_MS)
+}
+
+/**
+ * Parses an HTTP 429 `Retry-After` response header (seconds or HTTP-date) into ms.
+ */
+export function parseRetryAfterMs(error: unknown, nowMs: number = Date.now()): number | null {
+    if (!error || typeof error !== 'object') return null
+    const response = (error as { response?: { status?: unknown; headers?: unknown } }).response
+    if (!response || response.status !== 429 || !response.headers) return null
+
+    let rawHeader: unknown
+    const headers = response.headers as Record<string, unknown> & { get?: (name: string) => unknown }
+    if (typeof headers.get === 'function') {
+        rawHeader = headers.get('retry-after') ?? headers.get('Retry-After')
+    } else {
+        rawHeader = headers['retry-after'] ?? headers['Retry-After']
+        if (rawHeader === undefined) {
+            for (const [key, value] of Object.entries(headers)) {
+                if (key.toLowerCase() === 'retry-after') {
+                    rawHeader = value
+                    break
+                }
+            }
+        }
+    }
+
+    if (Array.isArray(rawHeader)) {
+        rawHeader = rawHeader[0]
+    }
+    if (typeof rawHeader === 'number' && Number.isFinite(rawHeader)) {
+        return Math.max(0, Math.round(rawHeader * 1_000))
+    }
+    if (typeof rawHeader !== 'string') return null
+
+    const trimmed = rawHeader.trim()
+    if (!trimmed) return null
+
+    const seconds = Number(trimmed)
+    if (Number.isFinite(seconds)) {
+        return Math.max(0, Math.round(seconds * 1_000))
+    }
+
+    const targetTime = Date.parse(trimmed)
+    if (Number.isFinite(targetTime)) {
+        return Math.max(0, targetTime - nowMs)
+    }
+
+    return null
+}
 
 function isTransientMaterializationError(error: unknown): boolean {
     if (!axios.isAxiosError(error)) {
@@ -298,8 +409,14 @@ export class ApiSessionClient extends EventEmitter {
     private pendingRewindBackfill: { operationId: string; epoch: number; afterSeq: number } | null = null
     private rewindBackfillScheduled = false
     private backfillInFlight: Promise<void> | null = null
+    private backfillRetryTimer: ReturnType<typeof setTimeout> | null = null
+    private backfillRetryAttempt = 0
+    private reconnectSyncTimer: ReturnType<typeof setTimeout> | null = null
+    private readonly computeReconnectJitterMs: (inWakeGrace: boolean) => number
+    private readonly wakeDetector: SystemWakeDetector
     private needsBackfill = false
     private hasConnectedOnce = false
+    private lastConnectInitiatedAt = 0
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
     readonly rpcHandlerManager: RpcHandlerManager
@@ -343,6 +460,7 @@ export class ApiSessionClient extends EventEmitter {
     private metadataChangedDuringAttempt = false
     private agentStateChangedDuringAttempt = false
     private readonly pendingOutboundEvents: PendingOutboundEvent[] = []
+    private readonly activeOutboundStreams = new Map<string, { kind: StreamKind; text: string; seq: number }>()
     private didWarnPendingQueueFull = false
 
     constructor(token: string, session: Session, options: ApiSessionClientOptions = {}) {
@@ -360,6 +478,7 @@ export class ApiSessionClient extends EventEmitter {
         this.botId = bootstrapBotId ? bootstrapBotId : undefined
         this.materializer = options.materialize
         this.onMaterialized = options.onMaterialized
+        this.computeReconnectJitterMs = options.reconnectJitterMs ?? ((inWakeGrace) => computeReconnectSyncJitterMs(inWakeGrace))
         this.state = this.materializer ? 'pending' : 'active'
 
         this.rpcHandlerManager = new RpcHandlerManager({
@@ -368,7 +487,10 @@ export class ApiSessionClient extends EventEmitter {
         })
 
         if (this.metadata?.path) {
-            registerCommonHandlers(this.rpcHandlerManager, this.metadata.path)
+            registerCommonHandlers(this.rpcHandlerManager, this.metadata.path, {
+                getHubUrl: () => this.hubEntryManager.getActiveBaseUrl(),
+                getHubHeaders: () => buildHubRequestHeaders({})
+            })
         }
 
         if (options.hubEntryManager) {
@@ -400,6 +522,12 @@ export class ApiSessionClient extends EventEmitter {
             this.ownsHubEntryManager = true
         }
 
+        this.wakeDetector = new SystemWakeDetector({
+            onWake: () => {
+                this.hubEntryManager.enterWakeGraceWindow(WAKE_GRACE_WINDOW_MS)
+            }
+        })
+
         this.terminalManager = new TerminalManager({
             sessionId: this.sessionId,
             getSessionPath: () => this.metadata?.path ?? null,
@@ -422,7 +550,30 @@ export class ApiSessionClient extends EventEmitter {
         this.socket = this.createSocket()
 
         if (this.state === 'active') {
+            this.wakeDetector.start()
             this.socket.connect()
+        }
+    }
+
+    /** Returns true while inside the post-sleep wake grace window. */
+    isInWakeGraceWindow(): boolean {
+        return this.wakeDetector.isInGraceWindow() || this.hubEntryManager.isInWakeGraceWindow()
+    }
+
+    private clearReconnectSyncTimer(): void {
+        if (this.reconnectSyncTimer) {
+            clearTimeout(this.reconnectSyncTimer)
+            this.reconnectSyncTimer = null
+        }
+    }
+
+    private clearBackfillRetryTimer(resetAttempts = true): void {
+        if (this.backfillRetryTimer) {
+            clearTimeout(this.backfillRetryTimer)
+            this.backfillRetryTimer = null
+        }
+        if (resetAttempts) {
+            this.backfillRetryAttempt = 0
         }
     }
 
@@ -464,23 +615,6 @@ export class ApiSessionClient extends EventEmitter {
             if (isReconnect) {
                 this.needsBackfill = true
             }
-            // Hub may have archived while we were offline (KillSession miss +
-            // no live update-session). On reconnect, reconcile metadata before
-            // message backfill so hub-archived can stop reconnect immortality (#1910).
-            let metadataRefreshed = false
-            const afterMeta = isReconnect
-                ? this.refreshMetadata().then((refreshed) => { metadataRefreshed = refreshed })
-                : Promise.resolve()
-            void afterMeta.finally(() => {
-                if (isReconnect && this.observedClaudeRewindId !== undefined) {
-                    this.armRewindBackfill(`claude:${this.observedClaudeRewindId}`)
-                }
-                void this.backfillIfNeeded()
-                if (isReconnect) {
-                    this.reconnectHandler?.(metadataRefreshed)
-                }
-                if (this.state === 'active' && this.allowReconnect) this.emit('connected')
-            })
             this.hasConnectedOnce = true
             this.flushPendingConsumedAcks()
             this.socket.emit('session-alive', {
@@ -489,6 +623,54 @@ export class ApiSessionClient extends EventEmitter {
                 thinking: false,
                 ...this.latestKeepAlive
             })
+
+            // Hub may have archived while we were offline (KillSession miss +
+            // no live update-session). On reconnect, stagger REST sync with
+            // jitter ([0, 2500ms], or [500, 5000ms] inside wake grace window)
+            // and complete refreshMetadata() strictly before backfillMessages()
+            // so hub-archived can stop reconnect immortality (#1910).
+            this.clearReconnectSyncTimer()
+            const runPostConnectSync = async () => {
+                if (this.state !== 'active' || this.socket !== socket || !socket.connected) {
+                    return
+                }
+                let metadataRefreshed = false
+                if (isReconnect) {
+                    try {
+                        metadataRefreshed = await this.refreshMetadata()
+                    } catch {
+                        metadataRefreshed = false
+                    }
+                    if (this.isClosed() || this.socket !== socket) {
+                        return
+                    }
+                    if (this.observedClaudeRewindId !== undefined) {
+                        this.armRewindBackfill(`claude:${this.observedClaudeRewindId}`)
+                    }
+                }
+                if (this.state === 'active' && this.allowReconnect && this.socket === socket && socket.connected) {
+                    void this.backfillIfNeeded()
+                }
+                if (isReconnect) {
+                    this.reconnectHandler?.(metadataRefreshed)
+                }
+                if (this.state === 'active' && this.allowReconnect) this.emit('connected')
+            }
+
+            if (isReconnect) {
+                const jitterMs = Math.max(0, this.computeReconnectJitterMs(this.isInWakeGraceWindow()))
+                if (jitterMs > 0) {
+                    this.reconnectSyncTimer = setTimeout(() => {
+                        this.reconnectSyncTimer = null
+                        void runPostConnectSync()
+                    }, jitterMs)
+                    this.reconnectSyncTimer.unref?.()
+                } else {
+                    void runPostConnectSync()
+                }
+            } else {
+                void runPostConnectSync()
+            }
         })
 
         socket.on('rpc-request', async (data: { method: string; params: string; callId?: string }, callback: (response: string) => void) => {
@@ -506,6 +688,9 @@ export class ApiSessionClient extends EventEmitter {
         socket.on('disconnect', (reason) => {
             if (this.socket !== socket) return
             logger.debug('[API] Socket disconnected:', reason)
+            this.clearReconnectSyncTimer()
+            this.clearBackfillRetryTimer(true)
+            this.activeOutboundStreams.clear()
             this.rpcHandlerManager.onSocketDisconnect()
             if (!this.allowReconnect) {
                 this.terminalManager.closeAll()
@@ -529,7 +714,7 @@ export class ApiSessionClient extends EventEmitter {
             logger.debug('[API] Socket connection error:', error)
             this.rpcHandlerManager.onSocketDisconnect()
             if (this.allowReconnect && this.state === 'active') {
-                this.hubEntryManager.recordConnectError()
+                this.hubEntryManager.recordConnectError(error)
             }
         })
 
@@ -598,6 +783,23 @@ export class ApiSessionClient extends EventEmitter {
             this.agentTerminalActive = false
             this.clearAgentTerminalPendingOutput()
         }))
+
+        // R3-13: Lightweight control directive asking CLI to stream raw binary
+        // directly to Hub `/cli/blob-transfer/:ticket` without Base64 bloat.
+        socket.on('blob-push-request', (data: unknown) => {
+            if (this.socket !== socket) return
+            const parsed = BlobPushRequestPayloadSchema.safeParse(data)
+            if (!parsed.success || parsed.data.sessionId !== this.sessionId) {
+                return
+            }
+            void handleBlobPushRequest(parsed.data, {
+                workingDirectory: this.metadata?.path,
+                getHubUrl: () => this.hubEntryManager.getActiveBaseUrl(),
+                getHubHeaders: () => buildHubRequestHeaders({})
+            }).catch((error) => {
+                logger.debug('[API] blob-push-request failed:', error)
+            })
+        })
 
         socket.on('update', async (data: Update, ack?: (response: { removed: boolean; inFlight?: boolean; indeterminate?: boolean; accepted?: boolean; consumed?: boolean }) => void) => {
             if (this.socket !== socket) return
@@ -734,6 +936,8 @@ export class ApiSessionClient extends EventEmitter {
         if (this.state === 'closed' || !this.allowReconnect) {
             return
         }
+        this.clearReconnectSyncTimer()
+        this.clearBackfillRetryTimer(true)
         const previousSocket = this.socket
         const shouldConnect = this.state === 'active'
         if (shouldConnect) {
@@ -761,6 +965,7 @@ export class ApiSessionClient extends EventEmitter {
 
         this.socket = this.createSocket()
         if (shouldConnect) {
+            this.lastConnectInitiatedAt = Date.now()
             this.socket.connect()
         }
     }
@@ -769,12 +974,10 @@ export class ApiSessionClient extends EventEmitter {
      * Force an immediate reconnection attempt, bypassing the socket.io
      * reconnection backoff. The runner daemon invokes this (via SIGUSR2)
      * when the hub signals 'session-wake': messages are queued for this
-     * session but its socket is not connected. No-op when already connected
-     * or when a wake arrived very recently — a forced attempt is already in
-     * flight, and the regular backoff (a second or two at the foot of the
-     * ladder, widening to half a minute; see `socketReconnect`) covers the gap.
-     * A forced attempt is not made to wait: it goes out at once, whatever rung
-     * the automatic ladder had reached.
+     * session but its socket is not connected. No-op when already connected,
+     * when a socket rebuild just initiated a handshake (<3s ago, eliminating
+     * the SIGUSR2 × fs.watch double-connect race), or when a wake arrived very
+     * recently.
      */
     wake(): void {
         if (this.state !== 'active') {
@@ -785,10 +988,13 @@ export class ApiSessionClient extends EventEmitter {
         if (this.hubEntryManager.syncFromStateFile()) {
             return
         }
-        if (this.socket.connected) {
+        const now = Date.now()
+        if (
+            this.socket.connected
+            || (this.lastConnectInitiatedAt > 0 && now - this.lastConnectInitiatedAt < REBUILD_SOCKET_WAKE_COOLDOWN_MS)
+        ) {
             return
         }
-        const now = Date.now()
         if (this.lastWakeAt !== undefined && now - this.lastWakeAt < 2_000) {
             return
         }
@@ -907,6 +1113,7 @@ export class ApiSessionClient extends EventEmitter {
                 for (const pendingEvent of pendingEvents) {
                     pendingEvent.emit()
                 }
+                this.wakeDetector.start()
                 this.socket.connect()
                 try {
                     this.onMaterialized?.(materialized, {
@@ -1178,13 +1385,43 @@ export class ApiSessionClient extends EventEmitter {
         if (!this.needsBackfill) {
             return
         }
+        this.clearBackfillRetryTimer(false)
         try {
             await this.backfillMessages()
             this.needsBackfill = this.pendingRewindBackfill !== null
+            this.clearBackfillRetryTimer(true)
         } catch (error) {
             logger.debug('[API] Backfill failed', error)
             this.needsBackfill = true
+            this.scheduleBackfillRetry(error)
         }
+    }
+
+    private scheduleBackfillRetry(error: unknown): void {
+        if (this.state !== 'active' || !this.allowReconnect || !this.socket?.connected) {
+            this.clearBackfillRetryTimer(true)
+            return
+        }
+        if (this.backfillRetryAttempt >= BACKFILL_MAX_RETRIES) {
+            logger.debug(`[API] Backfill retry limit (${BACKFILL_MAX_RETRIES}) reached; deferring until next reconnect`)
+            return
+        }
+        if (this.backfillRetryTimer !== null) {
+            return
+        }
+        const attemptIdx = this.backfillRetryAttempt
+        this.backfillRetryAttempt += 1
+        const baseDelayMs = BACKFILL_RETRY_DELAYS_MS[Math.min(attemptIdx, BACKFILL_RETRY_DELAYS_MS.length - 1)]
+        const retryAfterMs = parseRetryAfterMs(error)
+        const delayMs = retryAfterMs !== null ? retryAfterMs : baseDelayMs
+        logger.debug(`[API] Scheduling backfill retry #${this.backfillRetryAttempt}/${BACKFILL_MAX_RETRIES} in ${delayMs}ms`)
+        this.backfillRetryTimer = setTimeout(() => {
+            this.backfillRetryTimer = null
+            if (this.state === 'active' && this.allowReconnect && this.socket?.connected && this.needsBackfill) {
+                void this.backfillIfNeeded()
+            }
+        }, delayMs)
+        this.backfillRetryTimer.unref?.()
     }
 
     private reconcileCommittedRewindCursor(metadata: Metadata | null): void {
@@ -1282,6 +1519,8 @@ export class ApiSessionClient extends EventEmitter {
     private noteHubArchived(): void {
         this.hubArchived = true
         this.allowReconnect = false
+        this.clearReconnectSyncTimer()
+        this.clearBackfillRetryTimer(true)
         try {
             this.socket.io.opts.reconnection = false
         } catch { /* socket may be mid-teardown */ }
@@ -1515,6 +1754,16 @@ export class ApiSessionClient extends EventEmitter {
             }
         }
 
+        if (!isExternalUserMessage(body) && body.type === 'assistant') {
+            const raw = body as Record<string, unknown>
+            if (typeof raw.streamId === 'string' && this.activeOutboundStreams.has(`text:${raw.streamId}`)) {
+                this.endStreamDelta(raw.streamId, 'text')
+            }
+            if (typeof raw.reasoningStreamId === 'string' && this.activeOutboundStreams.has(`reasoning:${raw.reasoningStreamId}`)) {
+                this.endStreamDelta(raw.reasoningStreamId, 'reasoning')
+            }
+        }
+
         this.emitOrQueue(() => {
             this.socket.emit('message', {
                 sid: this.sessionId,
@@ -1570,7 +1819,98 @@ export class ApiSessionClient extends EventEmitter {
         void this.materialize()
     }
 
+    sendStreamDelta(
+        streamId: string,
+        kind: StreamKind,
+        delta: string,
+        offset: number,
+        createdAt?: number
+    ): void {
+        const key = `${kind}:${streamId}`
+        const prev = this.activeOutboundStreams.get(key)
+        const nextSeq = (prev?.seq ?? 0) + 1
+        if (!prev && offset === 0) {
+            this.activeOutboundStreams.set(key, { kind, text: delta, seq: nextSeq })
+            while (this.activeOutboundStreams.size > MAX_ACTIVE_OUTBOUND_STREAMS) {
+                const oldestKey = this.activeOutboundStreams.keys().next().value
+                if (oldestKey === undefined) break
+                this.activeOutboundStreams.delete(oldestKey)
+            }
+        } else if (prev && offset === prev.text.length) {
+            prev.text += delta
+            prev.seq = nextSeq
+        } else if (prev) {
+            prev.seq = nextSeq
+        }
+
+        this.emitOrQueue(() => {
+            this.socket.emit('message-stream-delta', {
+                sid: this.sessionId,
+                streamId,
+                kind,
+                seq: nextSeq,
+                offset,
+                delta,
+                ...(createdAt !== undefined ? { createdAt } : {})
+            })
+        }, 'droppable')
+    }
+
+    endStreamDelta(
+        streamId: string,
+        kind: StreamKind,
+        options?: { finalText?: string; localId?: string }
+    ): void {
+        this.activeOutboundStreams.delete(`${kind}:${streamId}`)
+        this.emitOrQueue(() => {
+            this.socket.emit('message-stream-end', {
+                sid: this.sessionId,
+                streamId,
+                kind,
+                ...(options?.finalText !== undefined ? { finalText: options.finalText } : {}),
+                ...(options?.localId !== undefined ? { localId: options.localId } : {})
+            })
+        }, 'droppable')
+    }
+
     sendAgentMessage(body: unknown, localId?: string): void {
+        const streamPayload = !localId ? parseAgentStreamPayload(body) : null
+        if (streamPayload && streamPayload.live && this.state === 'active' && this.socket.connected) {
+            const key = `${streamPayload.kind}:${streamPayload.streamId}`
+            const prev = this.activeOutboundStreams.get(key)
+            if (!prev) {
+                if (streamPayload.text.length > 0) {
+                    this.sendStreamDelta(streamPayload.streamId, streamPayload.kind, streamPayload.text, 0)
+                    return
+                }
+            } else if (streamPayload.text === prev.text) {
+                return
+            } else if (
+                streamPayload.text.length > prev.text.length
+                && streamPayload.text.startsWith(prev.text)
+            ) {
+                this.sendStreamDelta(
+                    streamPayload.streamId,
+                    streamPayload.kind,
+                    streamPayload.text.slice(prev.text.length),
+                    prev.text.length
+                )
+                return
+            } else {
+                // Non-prefix rewrite: close the delta buffer and fall back to
+                // sending the full snapshot for 100% correctness.
+                this.endStreamDelta(streamPayload.streamId, streamPayload.kind)
+            }
+        } else if (streamPayload && !streamPayload.live) {
+            const key = `${streamPayload.kind}:${streamPayload.streamId}`
+            if (this.activeOutboundStreams.has(key)) {
+                this.endStreamDelta(streamPayload.streamId, streamPayload.kind, {
+                    finalText: streamPayload.text,
+                    ...(localId ? { localId } : {})
+                })
+            }
+        }
+
         const content = {
             role: 'agent',
             content: {
@@ -2412,12 +2752,16 @@ export class ApiSessionClient extends EventEmitter {
             return
         }
         this.state = 'closed'
+        this.wakeDetector.stop()
+        this.clearReconnectSyncTimer()
+        this.clearBackfillRetryTimer(true)
         this.materializationAbortController?.abort()
         this.materializationAbortController = null
         this.materializationRetryAbortController?.abort()
         this.materializationRetryAbortController = null
         this.awaitingMaterializedConnection = false
         this.pendingOutboundEvents.length = 0
+        this.activeOutboundStreams.clear()
         this.pendingMessages.length = 0
         this.pendingHubPromptEchoes.length = 0
         this.pendingConsumedAcks.clear()

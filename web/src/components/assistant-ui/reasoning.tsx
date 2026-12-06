@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useLayoutEffect, useRef, type FC, type KeyboardEvent, type PropsWithChildren, type UIEvent } from 'react'
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type FC, type KeyboardEvent, type PropsWithChildren, type UIEvent } from 'react'
 import {
     useAuiState,
     type ReasoningGroupProps,
@@ -7,6 +7,7 @@ import {
 import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown'
 import { cn } from '@/lib/utils'
 import { useReasoningCollapse } from '@/hooks/useReasoningCollapse'
+import { useExpandTruncatedMessages } from '@/hooks/useExpandTruncatedMessages'
 import { useOptionalHappyChatContext } from '@/components/AssistantChat/context'
 import {
     MARKDOWN_CLASSNAME,
@@ -64,8 +65,11 @@ export const Reasoning: ReasoningMessagePartComponent = ({ text, status }) => {
     ) {
         hasTextChangedDuringRunRef.current = true
     }
+    const isNarrowMobile = typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 768
     const smooth = status.type === 'running'
         && (runStartedWithRunningRef.current || hasTextChangedDuringRunRef.current)
+        && text.length <= 2_048
+        && !isNarrowMobile
 
     previousTextRef.current = text
 
@@ -104,8 +108,31 @@ export const ReasoningGroup: FC<HappyReasoningGroupProps> = ({
         const parts = state.message.parts.slice(startIndex, endIndex === undefined ? undefined : endIndex + 1)
         return parts.some((part) => part.type === 'reasoning' && part.status.type === 'running')
     })
+    const truncatedMessageIdsKey = useAuiState((state) => {
+        const parts = state.message.parts.slice(startIndex, endIndex === undefined ? undefined : endIndex + 1)
+        const ids: string[] = []
+        for (const part of parts) {
+            if (part.type !== 'reasoning') continue
+            const partIds = (part as { truncatedMessageIds?: readonly string[] }).truncatedMessageIds
+            if (!Array.isArray(partIds)) continue
+            for (const id of partIds) {
+                if (id && !ids.includes(id)) ids.push(id)
+            }
+        }
+        return ids.join('\u0000')
+    })
+    const truncatedMessageIds = useMemo(
+        () => (truncatedMessageIdsKey ? truncatedMessageIdsKey.split('\u0000') : undefined),
+        [truncatedMessageIdsKey]
+    )
     const { reasoningCollapsed } = useReasoningCollapse()
     const chatContext = useOptionalHappyChatContext()
+    const isLoadingFullContent = useExpandTruncatedMessages(
+        chatContext?.api,
+        chatContext?.sessionId,
+        isOpen,
+        truncatedMessageIds,
+    )
 
     useEffect(() => {
         if (!isStreaming) return
@@ -244,6 +271,17 @@ export const ReasoningGroup: FC<HappyReasoningGroupProps> = ({
                     // contain is not needed to stop the two from fighting.
                     className="aui-reasoning-scroll max-h-[60vh] overflow-y-auto border-t border-[var(--app-divider)] px-3.5 py-3"
                 >
+                    {isLoadingFullContent ? (
+                        <div
+                            role="status"
+                            aria-live="polite"
+                            data-hapi-loading-full-content="true"
+                            className="mb-2 flex items-center gap-1.5 text-xs text-[var(--app-hint)]"
+                        >
+                            <ShimmerDot />
+                            <span>Loading…</span>
+                        </div>
+                    ) : null}
                     {children}
                 </div>
             </div>

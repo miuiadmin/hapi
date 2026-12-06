@@ -38,7 +38,7 @@ import type {
     UpdateModelCatalogSourceRequest,
 } from '@hapi/protocol/modelCatalog'
 import type { BranchConversationRequest, BranchConversationResponse } from '@hapi/protocol/apiTypes'
-import { MESSAGES_PAGE_MAX } from '@hapi/protocol/apiTypes'
+import { MESSAGES_PAGE_MAX } from '@/lib/protocolLite'
 import {
     RECONCILE_MAX_IDS,
     RECONCILE_MIN_LABELLED_ROWS,
@@ -565,6 +565,9 @@ export type MessagesPageOptions = {
      *  fewer than this many conversation rows are in it (tool-only tail).
      *  Short latest pages ask for one conversation row unless told otherwise. */
     minConversation?: number
+    /** When true, appends `previewMode=1` so collapsible tool/thinking payloads
+     *  are truncated on first paint and expanded on demand via `getMessage`. */
+    previewMode?: boolean
 }
 
 type PrefetchedPage = {
@@ -1183,6 +1186,9 @@ export class ApiClient {
         if (options.limit !== undefined && options.limit !== null) {
             params.set('limit', `${options.limit}`)
         }
+        if (options.previewMode === true) {
+            params.set('previewMode', '1')
+        }
         // A short latest page is a first paint. When its rows are all tool
         // activity — which the web folds into one collapsed card — the hub
         // answers with the full-size page instead, and the client need not make
@@ -1478,6 +1484,17 @@ export class ApiClient {
     ): Promise<MessageContextResponse | null> {
         return await this.request<MessageContextResponse | null>(
             `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/context`,
+            { signal: options.signal }
+        )
+    }
+
+    async getMessage(
+        sessionId: string,
+        messageId: string,
+        options: { signal?: AbortSignal } = {}
+    ): Promise<{ message: DecryptedMessage }> {
+        return await this.request<{ message: DecryptedMessage }>(
+            `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}`,
             { signal: options.signal }
         )
     }

@@ -13,6 +13,8 @@ import {
     recordHubPerfSample,
     hubPerfQueueStats,
     perfRawWindowHours,
+    perfRowCap,
+    telemetryEventsRowCap,
     recordDeployMark,
     refreshHubTelemetryLevel,
     sweepTelemetry,
@@ -532,7 +534,8 @@ describe('sweepTelemetry retention', () => {
         try {
             const db = rawDb(store)
             const now = Date.now()
-            const cap = 200_000
+            const cap = telemetryEventsRowCap()
+            expect(cap).toBe(50_000)
             db.transaction(() => {
                 const insert = db.prepare(`
                     INSERT INTO telemetry_events (
@@ -559,14 +562,48 @@ describe('sweepTelemetry retention', () => {
         }
     })
 
-    it('honors the raw-window env override', () => {
+    it('honors the raw-window and row-cap env overrides and updated R3-04 defaults', () => {
+        expect(perfRawWindowHours()).toBe(24)
+        expect(perfRowCap()).toBe(400_000)
+        expect(telemetryEventsRowCap()).toBe(50_000)
+
         process.env.HAPI_PERF_RAW_WINDOW_HOURS = '2'
+        process.env.HAPI_PERF_ROW_CAP = '1234'
+        process.env.HAPI_TELEMETRY_EVENTS_ROW_CAP = '567'
         try {
             expect(perfRawWindowHours()).toBe(2)
+            expect(perfRowCap()).toBe(1234)
+            expect(telemetryEventsRowCap()).toBe(567)
+
+            const store = new Store(':memory:')
+            try {
+                const db = rawDb(store)
+                const now = Date.now()
+                process.env.HAPI_PERF_ROW_CAP = '10'
+                db.transaction(() => {
+                    const insert = db.prepare(`
+                        INSERT INTO perf_samples (
+                            ts, source, method, path_tpl, status, total_ms, hub_version, namespace
+                        ) VALUES (?, 'hub', 'GET', '/api/x', 200, 10, 't', 'default')
+                    `)
+                    for (let i = 0; i < 25; i++) {
+                        insert.run(now - i)
+                    }
+                })()
+                sweepTelemetry(db, now, { force: true })
+                const count = (db.prepare('SELECT COUNT(*) AS n FROM perf_samples').get() as { n: number }).n
+                expect(count).toBe(10)
+            } finally {
+                store.close()
+            }
         } finally {
             delete process.env.HAPI_PERF_RAW_WINDOW_HOURS
+            delete process.env.HAPI_PERF_ROW_CAP
+            delete process.env.HAPI_TELEMETRY_EVENTS_ROW_CAP
         }
-        expect(perfRawWindowHours()).toBe(48)
+        expect(perfRawWindowHours()).toBe(24)
+        expect(perfRowCap()).toBe(400_000)
+        expect(telemetryEventsRowCap()).toBe(50_000)
     })
 })
 

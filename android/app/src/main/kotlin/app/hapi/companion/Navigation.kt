@@ -1,8 +1,15 @@
 package app.hapi.companion
 
 import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
@@ -18,8 +25,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -35,6 +46,7 @@ import app.hapi.companion.di.AppGraph
 import app.hapi.companion.di.HubGraph
 import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.di.viewModelFactory
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.feature.chat.ChatHost
 import app.hapi.companion.feature.chat.ChatViewModel
@@ -42,17 +54,31 @@ import app.hapi.companion.feature.chat.attachments.AttachmentPreparer
 import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.HapiDictationApi
+import app.hapi.companion.feature.chat.voice.OkHttpVoiceAssistantSocketFactory
+import app.hapi.companion.feature.chat.voice.VoiceAssistantController
 import app.hapi.companion.feature.settings.DictationSettingsViewModel
+import app.hapi.companion.feature.settings.VoiceInputMode
+import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.ChatSettingsViewModel
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
+import app.hapi.companion.feature.settings.AndroidVoicePreviewPlayer
 import app.hapi.companion.feature.settings.MachinesScreen
+import app.hapi.companion.feature.settings.ModelCatalogViewModel
 import app.hapi.companion.feature.settings.DisplayViewModel
 import app.hapi.companion.feature.settings.SessionListStatusMode
 import app.hapi.companion.feature.settings.SettingsDisplayScreen
 import app.hapi.companion.feature.settings.RenameMachineGateway
 import app.hapi.companion.feature.settings.MachinesViewModel
 import app.hapi.companion.feature.settings.SettingsChatScreen
+import app.hapi.companion.feature.settings.SettingsModelsScreen
+import app.hapi.companion.feature.settings.SettingsVoiceAdvancedScreen
+import app.hapi.companion.feature.settings.SettingsShortcutsScreen
+import app.hapi.companion.feature.settings.ShortcutsViewModel
+import app.hapi.companion.feature.settings.SettingsVoiceScreen
+import app.hapi.companion.feature.settings.SettingsVoiceVoicesScreen
+import app.hapi.companion.feature.settings.VoiceSettingsViewModel
+import app.hapi.companion.feature.settings.isOwnerNamespace
 import app.hapi.companion.feature.chat.composer.MediaRecorderDictation
 import app.hapi.companion.feature.files.ApiFilesGateway
 import app.hapi.companion.di.hapiDataStore
@@ -189,11 +215,16 @@ object Routes {
 
     fun scratchlist(sessionId: String) = "chat/$sessionId/scratchlist"
 
-    /** New-session form (B-M3d); optional machine preselect. */
-    const val NEW_SESSION = "newSession?machineId={machineId}"
+    /** New-session form (B-M3d); optional machine and directory preselect. */
+    const val NEW_SESSION = "newSession?machineId={machineId}&directory={directory}"
 
-    fun newSession(machineId: String? = null) =
-        if (machineId == null) "newSession" else "newSession?machineId=$machineId"
+    fun newSession(machineId: String? = null, directory: String? = null): String {
+        val params = buildList {
+            if (machineId != null) add("machineId=${Uri.encode(machineId)}")
+            if (directory != null) add("directory=${Uri.encode(directory)}")
+        }
+        return if (params.isEmpty()) "newSession" else "newSession?${params.joinToString("&")}"
+    }
 
     /** Nested pairing graph (landing ⇄ scan ⇄ manual share one ViewModel). */
     const val PAIRING = "pairing"
@@ -213,6 +244,11 @@ object Routes {
     const val SETTINGS_STORAGE = "settings/storage"
     const val SETTINGS_PASSKEYS = "settings/passkeys"
     const val SETTINGS_CHAT = "settings/chat"
+    const val SETTINGS_SHORTCUTS = "settings/shortcuts"
+    const val SETTINGS_VOICE = "settings/voice"
+    const val SETTINGS_VOICE_VOICES = "settings/voice/voices"
+    const val SETTINGS_VOICE_ADVANCED = "settings/voice/advanced"
+    const val SETTINGS_MODELS = "settings/models"
     const val SETTINGS_DISPLAY = "settings/display"
     const val SETTINGS_MACHINES = "settings/machines"
 }
@@ -268,15 +304,25 @@ fun HapiNavigation() {
         }
     }
 
-    // A push notification was tapped (B-M4a): open that session's chat over
-    // home. Multi-hub caveat: the payload names no hub, so the chat opens
-    // against the ACTIVE hub — for a session living on another paired hub the
-    // screen shows its not-found state (the workers, by contrast, do resolve
-    // across hubs; see PushActionRunner). Unpaired app: ignore.
+    // A push notification was tapped (B-M4a): switch to EXTRA_HUB_URL when
+    // supplied and paired (preventing multi-hub mixups), then open that
+    // session's chat over home while tap-time prefetch runs in parallel.
     val pendingOpenSession by graph.pendingOpenSessionId.collectAsState()
-    LaunchedEffect(pendingOpenSession) {
+    val pendingOpenHubUrl by graph.pendingOpenSessionHubUrl.collectAsState()
+    LaunchedEffect(pendingOpenSession, pendingOpenHubUrl, registryState.activeHubUrl, activeHubGraph) {
         val sessionId = pendingOpenSession ?: return@LaunchedEffect
+        val targetHubUrl = pendingOpenHubUrl
+            ?.takeIf { it.isNotBlank() }
+            ?.let { app.hapi.data.auth.HubUrls.normalize(it) ?: it }
+        if (targetHubUrl != null && targetHubUrl in registryState.hubs) {
+            if (registryState.activeHubUrl != targetHubUrl) {
+                graph.hubRegistry.setActiveHub(targetHubUrl)
+                return@LaunchedEffect
+            }
+            if (activeHubGraph?.hubUrl != targetHubUrl) return@LaunchedEffect
+        }
         graph.pendingOpenSessionId.value = null
+        graph.pendingOpenSessionHubUrl.value = null
         if (graph.hubRegistry.activeHubUrl != null) {
             navController.navigate(Routes.chat(sessionId)) {
                 // Keep the stack shallow: back always lands on the list.
@@ -366,10 +412,32 @@ fun HapiNavigation() {
 
     // The pages, composed under the app's toasts: every page shows into the one strip, drawn over them (web
     // `ToastProvider` + `ToastContainer`), and a toast the hub pushes is heard here, wherever the user is.
+    val density = LocalDensity.current
+    val windowInfo = LocalWindowInfo.current
+    val screenWidthDp = with(density) { windowInfo.containerSize.width.toDp().value.toInt() }
+    val isWideWorkspace = app.hapi.companion.feature.home.isWideWorkspace(screenWidthDp)
+    val wideFilesAvailable = app.hapi.companion.feature.home.isWideFilesPanelAvailable(screenWidthDp)
+    val currentRoute = currentEntry?.destination?.route
+    val wideHubUrl = registryState.activeHubUrl
+    val showWideSidebar = isWideWorkspace &&
+        activeHubGraph != null &&
+        wideHubUrl != null &&
+        (currentRoute == Routes.HOME || currentRoute == Routes.CHAT)
+    val rootStoreOwner = checkNotNull(LocalViewModelStoreOwner.current)
+    val openChatId by graph.openChatSessionId.collectAsState()
+    var wideFilesSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(openChatId, wideFilesAvailable, currentRoute) {
+        if (!wideFilesAvailable || currentRoute != Routes.CHAT || wideFilesSessionId != openChatId) {
+            wideFilesSessionId = null
+        }
+    }
+
     AppToasts(navController, activeHubGraph) {
+    val renderNavHost: @Composable (Modifier) -> Unit = { navModifier ->
     NavHost(
         navController = navController,
         startDestination = startDestination,
+        modifier = navModifier,
         enterTransition = { HapiMotion.pushEnter() },
         exitTransition = { HapiMotion.pushExit() },
         popEnterTransition = { HapiMotion.popEnter() },
@@ -409,29 +477,39 @@ fun HapiNavigation() {
             val activeHubUrl = registryState.activeHubUrl ?: return@composable
             val hubGraph = activeHubGraph ?: return@composable
             val scope = rememberCoroutineScope()
-            val holder = viewModel<SessionListViewModelHolder>(
-                key = "sessions",
-                factory = viewModelFactory { SessionListViewModelHolder() },
-            )
-            HomeScreen(
-                viewModel = holder.forHub(
-                    hubGraph,
-                    graph.sessionListOrderPrefs,
-                    graph.displayPrefs,
-                    graph.sessionGroupCollapsePrefs,
-                    graph.sessionGroupDisplayPrefs,
-                ),
-                activeHubUrl = activeHubUrl,
-                pairedHubs = registryState.hubs,
-                onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
-                onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
-                onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
-                onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
-                onNewSession = { navController.navigate(Routes.newSession()) },
-                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                connectionChrome = hubGraph.connectionChrome,
-                runnerSkewChrome = hubGraph.runnerSkewChrome,
-            )
+            if (isWideWorkspace) {
+                app.hapi.companion.feature.home.WideEmptySessionPane(
+                    onNewSession = { navController.navigate(Routes.newSession()) },
+                )
+            } else {
+                val holder = viewModel<SessionListViewModelHolder>(
+                    viewModelStoreOwner = rootStoreOwner,
+                    key = "sessions",
+                    factory = viewModelFactory { SessionListViewModelHolder() },
+                )
+                HomeScreen(
+                    viewModel = holder.forHub(
+                        hubGraph,
+                        graph.sessionListOrderPrefs,
+                        graph.displayPrefs,
+                        graph.sessionGroupCollapsePrefs,
+                        graph.sessionGroupDisplayPrefs,
+                    ),
+                    activeHubUrl = activeHubUrl,
+                    pairedHubs = registryState.hubs,
+                    onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
+                    onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
+                    onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
+                    onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
+                    onNewSession = { navController.navigate(Routes.newSession()) },
+                    onNewSessionInGroup = { machineId, directory ->
+                        navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                    },
+                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    connectionChrome = hubGraph.connectionChrome,
+                    runnerSkewChrome = hubGraph.runnerSkewChrome,
+                )
+            }
         }
 
         composable(Routes.SETTINGS) {
@@ -475,6 +553,18 @@ fun HapiNavigation() {
             )
         }
 
+        composable(Routes.SETTINGS_SHORTCUTS) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<ShortcutsViewModelHolder>(
+                key = "settingsShortcuts:${'$'}{hubGraph.hubUrl}",
+                factory = viewModelFactory { ShortcutsViewModelHolder(graph) },
+            )
+            SettingsShortcutsScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
         composable(Routes.SETTINGS_MACHINES) {
             val hubGraph = activeHubGraph ?: return@composable
             val holder = viewModel<MachinesViewModelHolder>(
@@ -508,6 +598,56 @@ fun HapiNavigation() {
                 factory = viewModelFactory { PasskeysViewModelHolder(hubGraph) },
             )
             PasskeysScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_MODELS) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<ModelCatalogViewModelHolder>(
+                key = "settingsModels:${hubGraph.hubUrl}",
+                factory = viewModelFactory { ModelCatalogViewModelHolder(hubGraph) },
+            )
+            SettingsModelsScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_VOICE) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<VoiceSettingsViewModelHolder>(
+                key = "settingsVoice:${hubGraph.hubUrl}",
+                factory = viewModelFactory { VoiceSettingsViewModelHolder(graph, hubGraph) },
+            )
+            SettingsVoiceScreen(
+                viewModel = holder.viewModel,
+                onOpenVoices = { navController.navigate(Routes.SETTINGS_VOICE_VOICES) },
+                onOpenAdvanced = { navController.navigate(Routes.SETTINGS_VOICE_ADVANCED) },
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_VOICE_VOICES) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<VoiceSettingsViewModelHolder>(
+                key = "settingsVoice:${hubGraph.hubUrl}",
+                factory = viewModelFactory { VoiceSettingsViewModelHolder(graph, hubGraph) },
+            )
+            SettingsVoiceVoicesScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_VOICE_ADVANCED) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<VoiceSettingsViewModelHolder>(
+                key = "settingsVoice:${hubGraph.hubUrl}",
+                factory = viewModelFactory { VoiceSettingsViewModelHolder(graph, hubGraph) },
+            )
+            SettingsVoiceAdvancedScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
             )
@@ -559,8 +699,10 @@ fun HapiNavigation() {
             }
             val holder = viewModel<ChatViewModelHolder>(
                 key = "chat:${hubGraph.hubUrl}:$sessionId",
-                factory = viewModelFactory { ChatViewModelHolder(hubGraph, sessionId, appContext) },
+                factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
             )
+            val voiceSettings by graph.voicePrefs.settings.collectAsState(initial = app.hapi.companion.feature.settings.VoiceSettings())
+            val chatShortcuts by graph.chatShortcutsPrefs.shortcuts.collectAsState(initial = app.hapi.companion.feature.settings.ChatShortcuts.DEFAULT)
             DisposableEffect(holder) {
                 composedChat.value = ComposedChat(hubGraph.hubUrl, holder.viewModel)
                 onDispose {
@@ -622,7 +764,16 @@ fun HapiNavigation() {
                     }
                 },
                 dictation = holder.dictation,
-                onOpenFiles = { navController.navigate(Routes.files(sessionId)) },
+                voiceAssistant = holder.voiceAssistant,
+                voiceInputMode = voiceSettings.voiceMode,
+                chatShortcuts = chatShortcuts,
+                onOpenFiles = {
+                    if (wideFilesAvailable) {
+                        wideFilesSessionId = if (wideFilesSessionId == sessionId) null else sessionId
+                    } else {
+                        navController.navigate(Routes.files(sessionId))
+                    }
+                },
                 onOpenFile = { path, line ->
                     // Chat citations open full mode; the cited line renders as
                     // a hint chip (no per-line highlight — B-M4c trade-off).
@@ -679,7 +830,7 @@ fun HapiNavigation() {
                 viewModel<ChatViewModelHolder>(
                     viewModelStoreOwner = owner,
                     key = "chat:${hubGraph.hubUrl}:$sessionId",
-                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, sessionId, appContext) },
+                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
                 )
             }
             // Only the header of the conversation is read, not its whole state: the conversation may be streaming
@@ -753,6 +904,7 @@ fun HapiNavigation() {
             FileViewerScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
+                imageLoader = hubGraph.imageLoader,
             )
         }
 
@@ -778,7 +930,7 @@ fun HapiNavigation() {
                 viewModel<ChatViewModelHolder>(
                     viewModelStoreOwner = owner,
                     key = "chat:${hubGraph.hubUrl}:$sessionId",
-                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, sessionId, appContext) },
+                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
                 )
             }
             ScratchlistScreen(
@@ -806,16 +958,22 @@ fun HapiNavigation() {
                     nullable = true
                     defaultValue = null
                 },
+                navArgument("directory") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
             ),
         ) { entry ->
             val hubGraph = activeHubGraph ?: return@composable
             val machineId = entry.arguments?.getString("machineId")
+            val directory = entry.arguments?.getString("directory")
             val formContext = LocalContext.current
             val holder = viewModel<NewSessionViewModelHolder>(
-                key = "newSession:${hubGraph.hubUrl}",
+                key = "newSession:${'$'}{hubGraph.hubUrl}",
                 factory = viewModelFactory {
                     NewSessionViewModelHolder(
-                        hubGraph, graph.newSessionPrefs, machineId,
+                        hubGraph, graph.newSessionPrefs, machineId, directory,
                         newSessionStrings(formContext),
                         importStrings = { flavor -> localImportStrings(formContext, flavor) },
                     )
@@ -937,6 +1095,102 @@ fun HapiNavigation() {
         }
     }
     }
+    val wideHubGraph = activeHubGraph
+    if (showWideSidebar && wideHubGraph != null && wideHubUrl != null) {
+        val sidebarScope = rememberCoroutineScope()
+        val sidebarHolder = viewModel<SessionListViewModelHolder>(
+            viewModelStoreOwner = rootStoreOwner,
+            key = "sessions",
+            factory = viewModelFactory { SessionListViewModelHolder() },
+        )
+        val sidebarVm = sidebarHolder.forHub(
+            wideHubGraph,
+            graph.sessionListOrderPrefs,
+            graph.displayPrefs,
+            graph.sessionGroupCollapsePrefs,
+            graph.sessionGroupDisplayPrefs,
+        )
+        LaunchedEffect(sidebarVm, openChatId) {
+            sidebarVm.setSelectedSessionId(openChatId)
+        }
+        Row(Modifier.fillMaxSize()) {
+            Box(Modifier.width(app.hapi.companion.feature.home.wideSidebarWidth(screenWidthDp)).fillMaxHeight()) {
+                HomeScreen(
+                    viewModel = sidebarVm,
+                    activeHubUrl = wideHubUrl,
+                    pairedHubs = registryState.hubs,
+                    onSwitchHub = { hub -> sidebarScope.launch { graph.hubRegistry.setActiveHub(hub) } },
+                    onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
+                    onSignOut = { sidebarScope.launch { graph.signOut(wideHubUrl) } },
+                    onOpenSession = { sessionId ->
+                        navController.navigate(Routes.chat(sessionId)) {
+                            popUpTo(Routes.HOME)
+                            launchSingleTop = true
+                        }
+                    },
+                    onNewSession = { navController.navigate(Routes.newSession()) },
+                    onNewSessionInGroup = { machineId, directory ->
+                        navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                    },
+                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    connectionChrome = wideHubGraph.connectionChrome,
+                    runnerSkewChrome = wideHubGraph.runnerSkewChrome,
+                )
+            }
+            Box(
+                Modifier
+                    .width(1.dp)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.hapiTokens.divider),
+            )
+            renderNavHost(Modifier.weight(1f).fillMaxHeight())
+            val panelSessionId = wideFilesSessionId
+            if (wideFilesAvailable && currentRoute == Routes.CHAT && panelSessionId != null && panelSessionId == openChatId) {
+                Box(
+                    Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(MaterialTheme.hapiTokens.divider),
+                )
+                val panelContext = LocalContext.current
+                val panelSortPrefs = remember(wideHubGraph) { DirectorySortPrefs(panelContext.hapiDataStore) }
+                val panelTabPrefs = remember(wideHubGraph) { FilesTabPrefs(panelContext.hapiDataStore) }
+                val panelExpandPrefs = remember(wideHubGraph) { DirectoryExpandPrefs(panelContext.filesDirExpandDataStore) }
+                val panelFilesHolder = viewModel<FilesViewModelHolder>(
+                    viewModelStoreOwner = rootStoreOwner,
+                    key = "filesPanel:${wideHubGraph.hubUrl}:$panelSessionId",
+                    factory = viewModelFactory {
+                        FilesViewModelHolder(
+                            wideHubGraph,
+                            panelSessionId,
+                            filesStrings(panelContext),
+                            panelSortPrefs,
+                            panelTabPrefs,
+                            panelExpandPrefs,
+                        )
+                    },
+                )
+                val chatVm = composedChat.value?.takeIf { it.hubUrl == wideHubGraph.hubUrl }?.viewModel
+                val chatHeader by remember(chatVm) { derivedStateOf { chatVm?.uiState?.value?.header } }
+                Box(Modifier.width(app.hapi.companion.feature.home.wideFilesPanelWidth(screenWidthDp)).fillMaxHeight()) {
+                    FilesScreen(
+                        viewModel = panelFilesHolder.viewModel,
+                        header = chatHeader,
+                        onAddFileToComposer = chatVm?.let { model ->
+                            { path -> model.insertComposerText(path) }
+                        },
+                        onBack = { wideFilesSessionId = null },
+                        onOpenFile = { path, staged ->
+                            navController.navigate(Routes.fileViewer(panelSessionId, path, staged = staged))
+                        },
+                    )
+                }
+            }
+        }
+    } else {
+        renderNavHost(Modifier.fillMaxSize())
+    }
+    }
 }
 
 private data class ComposedChat(val hubUrl: String, val viewModel: ChatViewModel)
@@ -1004,6 +1258,7 @@ private class SessionListViewModelHolder : ViewModel() {
     private var graph: HubGraph? = null
     private var scope: CoroutineScope? = null
     private var model: SessionListViewModel? = null
+    private var prefetcher: app.hapi.companion.feature.sessions.EagerSessionPrefetcher? = null
 
     fun forHub(
         hubGraph: HubGraph,
@@ -1013,11 +1268,19 @@ private class SessionListViewModelHolder : ViewModel() {
         groupDisplayPrefs: SessionGroupDisplayPrefs,
     ): SessionListViewModel {
         model?.takeIf { graph === hubGraph }?.let { return it }
+        prefetcher?.stop()
         model?.stop()
         scope?.cancel()
         val nextScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         graph = hubGraph
         scope = nextScope
+        prefetcher = app.hapi.companion.feature.sessions.EagerSessionPrefetcher(
+            sessionsFlow = hubGraph.sessionStore.sessions,
+            displaySettingsFlow = displayPrefs.settings,
+            networkProfileFlow = hubGraph.networkProfileMonitor.profile,
+            prefetchSession = hubGraph::prefetchSessionTailNow,
+            scope = nextScope,
+        )
         return SessionListViewModel(
             sessionStore = hubGraph.sessionStore,
             machineStore = hubGraph.machineStore,
@@ -1030,6 +1293,10 @@ private class SessionListViewModelHolder : ViewModel() {
             // (`pinInProgressSessions` in its "working & pending" mode,
             // `sessionPreviewLimit`, and `sessionListStatusMode`).
             pinInProgressSessions = displayPrefs.settings.map { it.pinInProgressSessions }.distinctUntilChanged(),
+            pinInProgressModeFlow = displayPrefs.settings.map { it.pinInProgressMode }.distinctUntilChanged(),
+            keepUnreadSessionsVisibleFlow = displayPrefs.settings.map { it.keepUnreadSessionsVisible }.distinctUntilChanged(),
+            compactRowsFlow = displayPrefs.settings.map { it.compactRows }.distinctUntilChanged(),
+            showPresenceBadgeFlow = displayPrefs.settings.map { it.showPresenceBadge }.distinctUntilChanged(),
             sessionPreviewLimit = displayPrefs.settings.map { it.sessionPreviewLimit }.distinctUntilChanged(),
             detailedStatus = displayPrefs.settings
                 .map { it.sessionListStatusMode == SessionListStatusMode.DETAILED }
@@ -1038,10 +1305,18 @@ private class SessionListViewModelHolder : ViewModel() {
             // / `groupSettings`): persisted per hub, as the web's localStorage is.
             groupCollapsePrefs = groupCollapsePrefs,
             groupDisplayPrefs = groupDisplayPrefs,
+            features = hubGraph.features,
+            onRefreshFeatures = hubGraph::refreshFeaturesAsync,
+            botStore = hubGraph.botStore,
+            botAgentAvailability = hubGraph.session.api::getMachineAgentAvailability,
+            fetchScratchlistSessionIds = hubGraph.session.api::getScratchlistSessionIds,
+            onSyncCodex = hubGraph.session.api::syncCodexSession,
+            onSyncPi = hubGraph.session.api::importPiSessions,
         ).also { model = it }
     }
 
     override fun onCleared() {
+        prefetcher?.stop()
         model?.stop()
         scope?.cancel()
     }
@@ -1050,6 +1325,8 @@ private class SessionListViewModelHolder : ViewModel() {
 /** Same shell for the per-session [ChatViewModel] (+ its dictation controller). */
 private class ChatViewModelHolder(
     hubGraph: HubGraph,
+    voicePrefs: VoicePrefs,
+    dictationPrefs: app.hapi.companion.feature.chat.composer.DictationPrefs,
     sessionId: String,
     appContext: Context,
 ) : ViewModel() {
@@ -1073,6 +1350,12 @@ private class ChatViewModelHolder(
         globalConnectionNotice = hubGraph.connectionChrome.notice,
         chatPrefs = DataStoreChatPrefs(appContext.hapiDataStore),
         agentQuotas = hubGraph.session.api::getMachineAgentQuotas,
+        onSyncCodex = hubGraph.session.api::syncCodexSession,
+        onSyncPi = hubGraph.session.api::importPiSessions,
+        sharedFeatures = hubGraph.features,
+        refreshFeatures = hubGraph::refreshFeatures,
+        botStore = hubGraph.botStore,
+        botApi = hubGraph.session.api,
     )
 
     /**
@@ -1085,7 +1368,29 @@ private class ChatViewModelHolder(
         scope = scope,
     )
 
+    val voiceAssistant = VoiceAssistantController(
+        voiceApi = hubGraph.session.api,
+        voicePrefs = voicePrefs,
+        dictationPrefs = dictationPrefs,
+        baseUrlProvider = { hubGraph.endpointRouter.activeBaseUrl.value },
+        jwtProvider = {
+            withContext(Dispatchers.IO) {
+                hubGraph.session.authenticator.currentJwt() ?: hubGraph.session.ensureFreshToken()
+            }
+        },
+        socketFactory = OkHttpVoiceAssistantSocketFactory(hubGraph.terminalHttpClient),
+        onSendAgentMessage = { msg -> viewModel.sendVoiceMessage(msg) },
+        onResolvePermission = { requestId, allow ->
+            viewModel.resolvePermission(
+                requestId,
+                if (allow) app.hapi.companion.feature.chat.PermissionAction.Allow else app.hapi.companion.feature.chat.PermissionAction.Deny,
+            )
+        },
+        scope = scope,
+    )
+
     override fun onCleared() {
+        voiceAssistant.stop()
         dictation.cancel()
         // Leaving the chat for good (not rotation): un-sent uploaded
         // attachments are discarded after a best-effort hub delete (B-M3f;
@@ -1240,6 +1545,49 @@ private class ChatSettingsViewModelHolder(graph: AppGraph) : ViewModel() {
     }
 }
 
+private class ShortcutsViewModelHolder(graph: AppGraph) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val viewModel = ShortcutsViewModel(graph.chatShortcutsPrefs, scope)
+
+    override fun onCleared() {
+        scope.cancel()
+    }
+}
+
+private class ModelCatalogViewModelHolder(hubGraph: HubGraph) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val viewModel = ModelCatalogViewModel(hubGraph.session.api, scope)
+
+    override fun onCleared() {
+        scope.cancel()
+    }
+}
+
+private class VoiceSettingsViewModelHolder(graph: AppGraph, hubGraph: HubGraph) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val player = AndroidVoicePreviewPlayer()
+    val viewModel = VoiceSettingsViewModel(
+        voicePrefs = graph.voicePrefs,
+        dictationPrefs = graph.dictationPrefs,
+        voiceApi = hubGraph.session.api,
+        dictationApi = HapiDictationApi(hubGraph.session.api),
+        isOwner = false,
+        scope = scope,
+        previewPlayer = player,
+        resolveIsOwner = {
+            withContext(Dispatchers.IO) {
+                val jwt = hubGraph.session.authenticator.currentJwt() ?: hubGraph.session.ensureFreshToken()
+                isOwnerNamespace(jwt)
+            }
+        },
+    )
+
+    override fun onCleared() {
+        player.stop()
+        scope.cancel()
+    }
+}
+
 private class MachinesViewModelHolder(hubGraph: HubGraph) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1280,8 +1628,8 @@ private class SettingsViewModelHolder(
         fetchHealth = { hubGraph.session.api.health() },
         fetchHubSettings = { hubGraph.session.api.getHubSettings() },
         putHubSettings = { request -> hubGraph.session.api.updateHubSettings(request) },
-        fetchFeatures = { hubGraph.session.api.getFeatures() },
-        patchFeatures = { request -> hubGraph.session.api.patchFeatures(request) },
+        fetchFeatures = { hubGraph.refreshFeatures() },
+        patchFeatures = { request -> hubGraph.patchFeatures(request) },
         scope = scope,
         probeHealth = probeHealth,
         fetchCursorRetry = { hubGraph.session.api.getPublicHubSettings().autoBridgeTransientModelErrors },
@@ -1289,6 +1637,21 @@ private class SettingsViewModelHolder(
         fallbackUrlsFlow = graph.hubRegistry.state.map { it.fallbackUrlsFor(hubGraph.hubUrl) }.distinctUntilChanged(),
         activeBaseUrlFlow = hubGraph.endpointRouter.activeBaseUrl,
         saveFallbackUrls = { urls -> graph.hubRegistry.setFallbackUrls(hubGraph.hubUrl, urls) },
+        backupGateway = app.hapi.companion.feature.settings.SettingsBackupGateway(
+            hubUrl = hubGraph.hubUrl,
+            themePrefs = graph.themePrefs,
+            languagePrefs = graph.languagePrefs,
+            displayPrefs = graph.displayPrefs,
+            chatPrefs = graph.chatPrefs,
+            codeWrapPrefs = graph.codeWrapPrefs,
+            markdownPreviewPrefs = graph.markdownPreviewPrefs,
+            sessionListOrderPrefs = graph.sessionListOrderPrefs,
+            sessionExportFormatStore = graph.sessionExportFormatStore,
+            dictationPrefs = graph.dictationPrefs,
+            sessionGroupDisplayPrefs = graph.sessionGroupDisplayPrefs,
+            voicePrefs = graph.voicePrefs,
+            chatShortcutsPrefs = graph.chatShortcutsPrefs,
+        ),
     )
     /** Dictation provider/language rows: app-wide prefs + this hub's providers. */
     val dictation = DictationSettingsViewModel(
@@ -1376,6 +1739,7 @@ private class NewSessionViewModelHolder(
     hubGraph: HubGraph,
     prefs: NewSessionPrefs,
     initialMachineId: String?,
+    initialDirectory: String?,
     strings: NewSessionStrings,
     importStrings: (LocalImportFlavor) -> LocalImportStrings,
 ) : ViewModel() {
@@ -1387,6 +1751,7 @@ private class NewSessionViewModelHolder(
         prefs = prefs,
         scope = scope,
         initialMachineId = initialMachineId,
+        initialDirectory = initialDirectory,
         strings = strings,
         importStrings = importStrings,
         // Web `refetchSessions` after a history import brought something in.

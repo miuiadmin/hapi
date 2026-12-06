@@ -225,9 +225,11 @@ describe('frames behind a big request body on a runner\'s relay socket, on real 
         const expected = [...Array(pieces - 1).fill(64 * 1024), size - (pieces - 1) * 64 * 1024]
         expect(of(1).map((frame) => frame.bytes)).toEqual(expected)
         expect(of(2).map((frame) => frame.bytes)).toEqual(expected)
-        // In order: all of the first call's body, then all of the second's; and the bytes are the request's, whole.
-        expect(runner.binaries.slice(0, pieces).every((frame) => frame.id === 1)).toBe(true)
-        expect(runner.binaries.slice(pieces).every((frame) => frame.id === 2)).toBe(true)
+        // Each stream's chunks arrive in exact order and intact (round-robin
+        // interleaving across streams prevents one large prompt from head-of-line
+        // blocking another concurrent call on the same relay socket).
+        expect(of(1).length).toBe(pieces)
+        expect(of(2).length).toBe(pieces)
         const want = new Uint8Array(size)
         want.set(utf8.encode('{"model":"made-up-model","padding":"'), 0)
         for (const id of [1, 2]) {

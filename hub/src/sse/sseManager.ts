@@ -4,14 +4,27 @@ import { stripLargeInlineImagePreview } from '../sync/attachmentPreviews'
 import type { SyncEvent } from '../sync/syncEngine'
 import type { VisibilityState } from '../visibility/visibilityTracker'
 import type { VisibilityTracker } from '../visibility/visibilityTracker'
+import { toSummaryOnlySessionUpdatedEvent } from '../web/clientSession'
 
 export type SSESubscription = {
     id: string
     namespace: string
     all: boolean
     summaryOnly?: boolean
+    streamDelta?: boolean
     sessionId: string | null
     machineId: string | null
+}
+
+export type ActiveStreamBaselineProvider = (
+    namespace: string,
+    sessionId: string | null,
+    all: boolean
+) => Array<Extract<SyncEvent, { type: 'stream-baseline' }>>
+
+export type SSEBroadcastOptions = {
+    /** Deliver only to legacy clients that did not opt into `streamDelta=1`. */
+    legacyOnly?: boolean
 }
 
 type SSEConnection = SSESubscription & {
@@ -29,7 +42,9 @@ type SSEConnection = SSESubscription & {
      * further events are held so same-stream snapshots can merge.
      * `drainPending` flushes and clears it.
      */
-    pending: Array<{ event: SyncEvent; eventId: string; serialized: string }> | null
+    pending: Array<{ event: SyncEvent; eventId?: string; serialized: string }> | null
+    /** Opted in to compact `stream-delta` / `stream-baseline` / `stream-end` frames (`streamDelta=1`). */
+    streamDelta: boolean
     /** Last visibility observed for this connection (lazily refreshed on snapshot broadcasts). */
     visible: boolean
     /** Sessions already sent a hidden-marker this hidden period. */
@@ -47,6 +62,8 @@ export type SSEResumeResult = {
     /** 'ok': `replay` holds every missed event; client may skip its resync. */
     resume: 'ok' | 'gap'
     replay: Array<{ event: SyncEvent; eventId: string; serialized: string }>
+    /** Active in-flight stream baselines for `streamDelta=1` subscribers. */
+    baselines: Array<{ event: Extract<SyncEvent, { type: 'stream-baseline' }>; serialized: string }>
 }
 
 /** How many broadcast events are kept for reconnect replay. */
@@ -102,6 +119,13 @@ type RingEntry = {
     serialized: string
     bytes: number
     snapshotKey: string | null
+    legacyOnly?: boolean
+}
+
+function isStreamDeltaEvent(event: SyncEvent): boolean {
+    return event.type === 'stream-delta'
+        || event.type === 'stream-baseline'
+        || event.type === 'stream-end'
 }
 
 /**
@@ -181,6 +205,7 @@ export class SSEManager {
     private readonly namespaceTags = new Map<string, string>()
     private readonly holdCloseMs: number
     private readonly drainWriteTimeoutMs: number
+    private activeStreamBaselineProvider: ActiveStreamBaselineProvider | null = null
 
     constructor(
         heartbeatMs = 30_000,
@@ -193,11 +218,16 @@ export class SSEManager {
         this.drainWriteTimeoutMs = options.drainWriteTimeoutMs ?? DEFAULT_DRAIN_WRITE_TIMEOUT_MS
     }
 
+    setActiveStreamBaselineProvider(provider: ActiveStreamBaselineProvider | null): void {
+        this.activeStreamBaselineProvider = provider
+    }
+
     subscribe(options: {
         id: string
         namespace: string
         all?: boolean
         summaryOnly?: boolean
+        streamDelta?: boolean
         sessionId?: string | null
         machineId?: string | null
         visibility?: VisibilityState
@@ -221,6 +251,7 @@ export class SSEManager {
             namespace: options.namespace,
             all: Boolean(options.all),
             summaryOnly: Boolean(options.summaryOnly),
+            streamDelta: Boolean(options.streamDelta),
             sessionId: options.sessionId ?? null,
             machineId: options.machineId ?? null,
             send: options.send,
@@ -237,9 +268,14 @@ export class SSEManager {
         }
 
         const { resume, replay } = this.resolveResume(subscription, options.resumeFrom ?? null)
-        if (replay.length > 0) {
-            // Live broadcasts must not overtake the replay the caller is about
-            // to write; queue them until drainPending.
+        const baselines = subscription.streamDelta && !subscription.summaryOnly && this.activeStreamBaselineProvider
+            ? this.activeStreamBaselineProvider(subscription.namespace, subscription.sessionId, subscription.all)
+                .filter((event) => this.shouldSend(subscription, event))
+                .map((event) => ({ event, serialized: JSON.stringify(event) }))
+            : []
+        if (replay.length > 0 || baselines.length > 0) {
+            // Live broadcasts must not overtake the replay or initial baselines
+            // the caller is about to write; queue them until drainPending.
             subscription.pending = []
         }
 
@@ -255,10 +291,12 @@ export class SSEManager {
             namespace: subscription.namespace,
             all: subscription.all,
             summaryOnly: subscription.summaryOnly,
+            streamDelta: subscription.streamDelta,
             sessionId: subscription.sessionId,
             machineId: subscription.machineId,
             resume,
-            replay
+            replay,
+            baselines
         }
     }
 
@@ -345,7 +383,7 @@ export class SSEManager {
         return `${this.epoch}:${seq}:${this.namespaceTag(namespace)}`
     }
 
-    private resolveResume(connection: SSEConnection, resumeFrom: string | null): SSEResumeResult {
+    private resolveResume(connection: SSEConnection, resumeFrom: string | null): Omit<SSEResumeResult, 'baselines'> {
         if (!resumeFrom) {
             return { resume: 'gap', replay: [] }
         }
@@ -378,6 +416,9 @@ export class SSEManager {
         const supersededSlots = new Set<number>()
         const newestSnapshotSlot = new Map<string, number>()
         for (const entry of this.eventBuffer) {
+            if (entry.legacyOnly && connection.streamDelta) {
+                continue
+            }
             if (entry.seq > seq && this.shouldSend(connection, entry.event)) {
                 const snapshotKey = liveSnapshotStreamKey(entry.event)
                 if (snapshotKey !== null) {
@@ -387,10 +428,16 @@ export class SSEManager {
                     }
                     newestSnapshotSlot.set(snapshotKey, replay.length)
                 }
+                const replayEvent = connection.summaryOnly && entry.event.type === 'session-updated'
+                    ? toSummaryOnlySessionUpdatedEvent(entry.event)
+                    : entry.event
+                const replaySerialized = replayEvent === entry.event
+                    ? entry.serialized
+                    : JSON.stringify(replayEvent)
                 replay.push({
-                    event: entry.event,
+                    event: replayEvent,
                     eventId: this.eventIdFor(entry.seq, connection.namespace),
-                    serialized: entry.serialized
+                    serialized: replaySerialized
                 })
             }
         }
@@ -403,7 +450,7 @@ export class SSEManager {
         return { resume: 'ok', replay }
     }
 
-    private recordEvent(event: SyncEvent, serialized: string, snapshotKey: string | null): number {
+    private recordEvent(event: SyncEvent, serialized: string, snapshotKey: string | null, legacyOnly = false): number {
         const seq = this.nextSeq++
         let ringEvent = event
         let ringSerialized = serialized
@@ -451,7 +498,8 @@ export class SSEManager {
             event: ringEvent,
             serialized: ringSerialized,
             bytes,
-            snapshotKey: ringSnapshotKey
+            snapshotKey: ringSnapshotKey,
+            ...(legacyOnly ? { legacyOnly: true } : {})
         }
         this.eventBuffer.push(entry)
         if (ringSnapshotKey !== null) {
@@ -551,7 +599,9 @@ export class SSEManager {
         return successCount
     }
 
-    broadcast(event: SyncEvent): void {
+    broadcast(event: SyncEvent, options?: SSEBroadcastOptions): void {
+        const legacyOnly = options?.legacyOnly === true
+        const deltaStreamEvent = isStreamDeltaEvent(event)
         let broadcastEvent = event
         if (event.type === 'message-received' && event.message) {
             const strippedMessage = stripLargeInlineImagePreview(event.message)
@@ -563,26 +613,43 @@ export class SSEManager {
         // Computed once per broadcast: the live stream this event snapshots,
         // if any. Drives ring folding, hidden-connection, and laggard policies.
         const snapshotKey = liveSnapshotStreamKey(broadcastEvent)
-        const seq = this.recordEvent(broadcastEvent, serialized, snapshotKey)
+        // Ephemeral stream-delta / baseline / end events bypass the durable
+        // replay ring so token bursts never evict lifecycle events; reconnects
+        // receive a fresh stream-baseline from ActiveStreamBuffer instead.
+        const seq = deltaStreamEvent
+            ? null
+            : this.recordEvent(broadcastEvent, serialized, snapshotKey, legacyOnly)
         const eventBytes = serialized.length * 2
         let hiddenMarker: SyncEvent | null = null
         let hiddenMarkerSerialized = ''
+        let summaryOnlyEvent: SyncEvent | null = null
+        let summaryOnlySerialized = ''
+        let summaryOnlyBytes = 0
         for (const connection of this.connections.values()) {
+            if (legacyOnly && connection.streamDelta) {
+                continue
+            }
             if (!this.shouldSend(connection, broadcastEvent)) {
                 continue
             }
 
             // The id is per-connection: same epoch and seq, but tagged with
             // the receiving namespace so the cursor stays bound to it.
-            const eventId = this.eventIdFor(seq, connection.namespace)
+            // Ephemeral delta frames omit id so Last-Event-ID stays anchored
+            // on the last durable ring event.
+            const eventId = seq !== null ? this.eventIdFor(seq, connection.namespace) : undefined
 
-            if (broadcastEvent.type === 'message-received' && snapshotKey !== null && !this.refreshVisibility(connection)) {
-                // Hidden connections get no live snapshots — nobody is
-                // watching. One lightweight messages-invalidated marker per
-                // session per hidden period tells the client its window went
-                // stale (targeted refetch); the client's own visibility
-                // resync closes the gap when the tab comes back, and settled
-                // lines keep flowing as regular message-received events.
+            if (
+                ((broadcastEvent.type === 'message-received' && snapshotKey !== null)
+                    || broadcastEvent.type === 'stream-delta')
+                && !this.refreshVisibility(connection)
+            ) {
+                // Hidden connections get no live snapshots or stream deltas —
+                // nobody is watching. One lightweight messages-invalidated
+                // marker per session per hidden period tells the client its
+                // window went stale (targeted refetch); the client's own
+                // visibility resync closes the gap when the tab comes back,
+                // and settled lines keep flowing as regular message-received.
                 if (connection.invalidatedWhileHidden.has(broadcastEvent.sessionId)) {
                     continue
                 }
@@ -619,6 +686,21 @@ export class SSEManager {
                 connection.pending = []
             }
 
+            if (connection.summaryOnly && broadcastEvent.type === 'session-updated') {
+                if (summaryOnlyEvent === null) {
+                    summaryOnlyEvent = toSummaryOnlySessionUpdatedEvent(broadcastEvent)
+                    if (summaryOnlyEvent === broadcastEvent) {
+                        summaryOnlySerialized = serialized
+                        summaryOnlyBytes = eventBytes
+                    } else {
+                        summaryOnlySerialized = JSON.stringify(summaryOnlyEvent)
+                        summaryOnlyBytes = summaryOnlySerialized.length * 2
+                    }
+                }
+                this.deliverTo(connection, summaryOnlyEvent, eventId, summaryOnlySerialized, summaryOnlyBytes)
+                continue
+            }
+
             this.deliverTo(connection, broadcastEvent, eventId, serialized, eventBytes)
         }
     }
@@ -631,7 +713,7 @@ export class SSEManager {
     private deliverTo(
         connection: SSEConnection,
         event: SyncEvent,
-        eventId: string,
+        eventId: string | undefined,
         serialized: string,
         eventBytes: number
     ): void {
@@ -776,6 +858,16 @@ export class SSEManager {
             if (!eventNamespace || eventNamespace !== connection.namespace) {
                 return false
             }
+        }
+
+        if (isStreamDeltaEvent(event)) {
+            if (!connection.streamDelta) {
+                return false
+            }
+            if ('sessionId' in event && connection.sessionId === event.sessionId) {
+                return true
+            }
+            return connection.all && !connection.summaryOnly
         }
 
         if (event.type === 'message-received') {

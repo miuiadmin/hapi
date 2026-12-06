@@ -78,11 +78,13 @@ sealed interface SseSubscriptionKey {
 }
 
 /**
- * Builds `GET {base}/api/events?token=…&visibility=…&all=true|sessionId=…[&lastEventId=…][&hold=true]`
+ * Builds `GET {base}/api/events?token=…&visibility=…&all=true|sessionId=…[&streamDelta=1][&lastEventId=…][&hold=true]`
  * (`docs/api/client-contract/sse.md#endpoint`). `visibility` must be the
  * literal `visible` to count as visible; anything else is hidden. When [hold]
  * is true, the hub ends the connection once the client has been hidden for
- * ~10 s so nothing queues behind a suspended mobile socket.
+ * ~10 s so nothing queues behind a suspended mobile socket. Single-session
+ * subscriptions opt into `streamDelta=1` (`R3-08`) by default so the hub
+ * streams compact delta chunks instead of full snapshots.
  */
 fun buildEventsUrl(
     baseUrl: String,
@@ -91,6 +93,7 @@ fun buildEventsUrl(
     visibility: String,
     lastEventId: String?,
     hold: Boolean = true,
+    streamDelta: Boolean = subscription is SseSubscriptionKey.Session,
 ): String {
     val params = buildList {
         add("token" to token)
@@ -98,6 +101,9 @@ fun buildEventsUrl(
         when (subscription) {
             is SseSubscriptionKey.Global -> add("all" to "true")
             is SseSubscriptionKey.Session -> add("sessionId" to subscription.sessionId)
+        }
+        if (streamDelta) {
+            add("streamDelta" to "1")
         }
         if (lastEventId != null) {
             add("lastEventId" to lastEventId)

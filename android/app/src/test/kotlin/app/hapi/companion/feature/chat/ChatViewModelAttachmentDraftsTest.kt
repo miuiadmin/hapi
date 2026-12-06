@@ -128,11 +128,24 @@ private class LeanApi : ChatSessionApi {
 
     override suspend fun clearConversation(sessionId: String): ResumeSessionResponse = error("unused")
 
-    override suspend fun forkConversation(sessionId: String, messageLocalId: String?): ForkConversationResponse =
-        error("unused")
+    override suspend fun forkPreview(
+        sessionId: String,
+        intent: String,
+        messageLocalId: String?,
+    ): app.hapi.protocol.wire.ForkPreviewResponse = throw app.hapi.data.api.ApiError(404)
 
-    override suspend fun rewindConversation(sessionId: String, messageLocalId: String): RewindConversationResponse =
-        error("unused")
+    override suspend fun forkConversation(
+        sessionId: String,
+        messageLocalId: String?,
+        latestCompleted: Boolean?,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
+    ): ForkConversationResponse = error("unused")
+
+    override suspend fun rewindConversation(
+        sessionId: String,
+        messageLocalId: String,
+        boundary: app.hapi.protocol.wire.ForkBoundary?,
+    ): RewindConversationResponse = error("unused")
 
     override suspend fun implementCodexPlan(sessionId: String, planId: String) = Unit
 

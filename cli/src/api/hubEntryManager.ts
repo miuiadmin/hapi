@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, watch, writeFileSync, type FSWatcher, type Stats } from 'node:fs'
+import { networkInterfaces } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { MODEL_CALL_PREFIX } from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
@@ -31,7 +32,28 @@ export const DEFAULT_PRIMARY_PROBE_TIMEOUT_MS = 5_000
 export const DEFAULT_PRIMARY_PROBE_SUCCESS_THRESHOLD = 2
 
 /** Lightweight poll fallback interval (ms) alongside `fs.watch` for active hub entry state file sync. */
-export const DEFAULT_STATE_SYNC_POLL_MS = 2_000
+export const DEFAULT_STATE_SYNC_POLL_MS = 15_000
+
+/** Minimum interval (ms) before re-writing an unchanged active hub entry to disk (lease renewal). */
+export const DEFAULT_STATE_LEASE_RENEWAL_MS = 5 * 60 * 1000
+
+/** Delay/interval (ms) for probing the authoritative runner entry when a session locally drifted away. */
+export const DEFAULT_AUTHORITY_RECONCILE_DELAY_MS = 60_000
+
+/** Consecutive healthy `/health` responses required before a drifted session switches back to the authoritative entry. */
+export const DEFAULT_AUTHORITY_PROBE_SUCCESS_THRESHOLD = 2
+
+/** Burst window (ms) treating back-to-back kernel-level connection rejections as local offline noise. */
+export const RAPID_KERNEL_REJECT_WINDOW_MS = 300
+
+/** Periodic wall-clock sampling interval (ms) for detecting host sleep/wake transitions. */
+export const WAKE_DETECTOR_INTERVAL_MS = 2_000
+
+/** Single-tick wall-clock jump (ms) treated as host sleep/wake. */
+export const WAKE_DETECTOR_JUMP_THRESHOLD_MS = 10_000
+
+/** Grace window (ms) after host wake during which failover failure streaks pause and reconnects stagger. */
+export const WAKE_GRACE_WINDOW_MS = 12_000
 
 /** Filename under `~/.hapi/` (or `HAPI_HOME`) where the runner atomically publishes its active hub entry. */
 export const ACTIVE_HUB_ENTRY_FILENAME = 'active-hub-entry.json'
@@ -43,6 +65,7 @@ export type HubEntryChangeReason =
     | 'connect-failure'
     | 'flap'
     | 'primary-recovered'
+    | 'authority-recovered'
     | 'rest-failover'
     | 'external-sync'
     | 'manual'
@@ -59,6 +82,8 @@ export interface PersistedActiveHubEntry {
     fallbackUrls: string[]
     updatedAt: number
     runnerPid: number
+    /** Monotonic write sequence number so handoff/same-ms writes preserve strict ordering. */
+    revision?: number
 }
 
 export interface HubEntryManagerOptions {
@@ -90,10 +115,94 @@ export interface HubEntryManagerOptions {
     stateFilePath?: string | null
     /** Persist active entry updates atomically to `stateFilePath` (Runner role). */
     persistState?: boolean
+    /** Guard invoked before writing `active-hub-entry.json`; returning false skips the write. */
+    canWrite?: () => boolean
+    /** Guard invoked before writing `active-hub-entry.json`; returning true skips the write (old runner during upgrade handoff). */
+    isSuperseded?: () => boolean
+    /** Minimum interval (ms) before re-writing an unchanged URL for lease renewal (default 5 min). */
+    stateLeaseRenewalMs?: number
     /** Watch/poll `stateFilePath` for Runner-initiated entry switches (Session role). */
     watchStateFile?: boolean
-    /** Poll interval (ms) for state file sync fallback (default 2s). */
+    /** Poll interval (ms) for state file sync fallback (default 15s). */
     stateSyncPollMs?: number
+    /** Injectable check for whether the host currently has any non-loopback NIC (for deterministic offline tests). */
+    hasNonLoopbackInterface?: () => boolean
+    /** Enable lightweight 60s authority reconciliation probe when a session drifts away from `active-hub-entry.json` (default true for non-persisting managers with a stateFilePath). */
+    enableAuthorityReconcile?: boolean
+    /** Delay/interval (ms) before probing the authoritative entry after local session drift (default 60s). */
+    authorityReconcileDelayMs?: number
+    /** Consecutive healthy `/health` responses required before switching back to the authoritative entry (default 2). */
+    authorityProbeSuccessThreshold?: number
+}
+
+/**
+ * Lightweight 2s periodic unref()'d wall-clock jump detector for host sleep/wake.
+ * When a single tick jumps more than `jumpThresholdMs` (default 10s), arms a
+ * `graceWindowMs` (default 12s) grace window and invokes `onWake`.
+ */
+export class SystemWakeDetector {
+    private timer: ReturnType<typeof setInterval> | null = null
+    private lastTickAt: number
+    private graceUntil = 0
+    private readonly now: () => number
+    private readonly intervalMs: number
+    private readonly jumpThresholdMs: number
+    private readonly graceWindowMs: number
+    private readonly onWake?: (wallDeltaMs: number) => void
+
+    constructor(options: {
+        now?: () => number
+        intervalMs?: number
+        jumpThresholdMs?: number
+        graceWindowMs?: number
+        onWake?: (wallDeltaMs: number) => void
+    } = {}) {
+        this.now = options.now ?? Date.now
+        this.intervalMs = options.intervalMs ?? WAKE_DETECTOR_INTERVAL_MS
+        this.jumpThresholdMs = options.jumpThresholdMs ?? WAKE_DETECTOR_JUMP_THRESHOLD_MS
+        this.graceWindowMs = options.graceWindowMs ?? WAKE_GRACE_WINDOW_MS
+        this.onWake = options.onWake
+        this.lastTickAt = this.now()
+    }
+
+    start(): void {
+        if (this.timer) return
+        this.lastTickAt = this.now()
+        this.timer = setInterval(() => {
+            this.tick()
+        }, this.intervalMs)
+        this.timer.unref?.()
+    }
+
+    tick(): boolean {
+        const current = this.now()
+        const wallDelta = current - this.lastTickAt
+        this.lastTickAt = current
+        if (wallDelta > this.jumpThresholdMs) {
+            this.graceUntil = Math.max(this.graceUntil, current + this.graceWindowMs)
+            logger.debug(
+                `[HUB ENTRY] System sleep/wake detected (wallDelta=${wallDelta}ms); entering ${this.graceWindowMs}ms grace window`
+            )
+            this.onWake?.(wallDelta)
+            return true
+        }
+        return false
+    }
+
+    isInGraceWindow(currentTime: number = this.now()): boolean {
+        return currentTime < this.graceUntil
+    }
+
+    triggerGraceWindow(durationMs: number = this.graceWindowMs, currentTime: number = this.now()): void {
+        this.graceUntil = Math.max(this.graceUntil, currentTime + durationMs)
+    }
+
+    stop(): void {
+        if (this.timer) {
+            clearInterval(this.timer)
+            this.timer = null
+        }
+    }
 }
 
 /** Strips surrounding whitespace and any trailing slashes from a hub entry URL. */
@@ -133,6 +242,28 @@ export function activeHubEntryFilePath(homeDir: string = configuration.happyHome
     return join(homeDir, ACTIVE_HUB_ENTRY_FILENAME)
 }
 
+interface CachedHubEntryFile {
+    mtimeMs: number
+    ino: number
+    size: number
+    parsed: PersistedActiveHubEntry | null
+}
+
+const activeHubEntryFileCache = new Map<string, CachedHubEntryFile>()
+
+/** Clears the stat-based `readActiveHubEntryFile` cache (for tests). */
+export function clearActiveHubEntryFileCacheForTests(): void {
+    activeHubEntryFileCache.clear()
+}
+
+function clonePersistedEntry(entry: PersistedActiveHubEntry | null): PersistedActiveHubEntry | null {
+    if (!entry) return null
+    return {
+        ...entry,
+        fallbackUrls: [...entry.fallbackUrls],
+    }
+}
+
 /**
  * Atomically writes the runner's currently active hub entry to disk via
  * sibling temp file + `renameSync` so session processes never see partial JSON.
@@ -147,6 +278,9 @@ export function writeActiveHubEntryFile(
         fallbackUrls: record.fallbackUrls.map(normalizeHubEntryUrl).filter(Boolean),
         updatedAt: record.updatedAt,
         runnerPid: record.runnerPid,
+        ...(typeof record.revision === 'number' && Number.isFinite(record.revision) && record.revision >= 0
+            ? { revision: Math.floor(record.revision) }
+            : {}),
     }
     const dir = dirname(filePath)
     const tmpPath = join(dir, `.${basename(filePath)}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`)
@@ -156,6 +290,7 @@ export function writeActiveHubEntryFile(
         }
         writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), 'utf-8')
         renameSync(tmpPath, filePath)
+        activeHubEntryFileCache.delete(filePath)
     } catch (error) {
         try {
             if (existsSync(tmpPath)) unlinkSync(tmpPath)
@@ -166,28 +301,147 @@ export function writeActiveHubEntryFile(
     }
 }
 
+/**
+ * Reads `active-hub-entry.json` with a `(mtimeMs, ino, size)` stat cache so
+ * unchanged files perform zero `readFileSync` and zero `JSON.parse` calls.
+ */
 export function readActiveHubEntryFile(
     filePath: string = activeHubEntryFilePath()
 ): PersistedActiveHubEntry | null {
+    let stats: Stats
     try {
-        if (!existsSync(filePath)) return null
-        const raw = JSON.parse(readFileSync(filePath, 'utf-8')) as Record<string, unknown>
-        if (!raw || typeof raw !== 'object') return null
-        const url = typeof raw.url === 'string' ? normalizeHubEntryUrl(raw.url) : ''
-        const primaryUrl = typeof raw.primaryUrl === 'string' ? normalizeHubEntryUrl(raw.primaryUrl) : ''
-        const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0
-        const runnerPid = typeof raw.runnerPid === 'number' && Number.isFinite(raw.runnerPid) ? raw.runnerPid : 0
-        const fallbackUrls = Array.isArray(raw.fallbackUrls)
-            ? raw.fallbackUrls
-                .filter((item): item is string => typeof item === 'string')
-                .map(normalizeHubEntryUrl)
-                .filter(Boolean)
-            : []
-        if (!url || !primaryUrl) return null
-        return { url, primaryUrl, fallbackUrls, updatedAt, runnerPid }
+        stats = statSync(filePath)
     } catch {
+        activeHubEntryFileCache.delete(filePath)
         return null
     }
+
+    const cached = activeHubEntryFileCache.get(filePath)
+    if (
+        cached
+        && cached.mtimeMs === stats.mtimeMs
+        && cached.ino === stats.ino
+        && cached.size === stats.size
+    ) {
+        return clonePersistedEntry(cached.parsed)
+    }
+
+    let parsed: PersistedActiveHubEntry | null = null
+    try {
+        const raw = JSON.parse(readFileSync(filePath, 'utf-8')) as Record<string, unknown>
+        if (raw && typeof raw === 'object') {
+            const url = typeof raw.url === 'string' ? normalizeHubEntryUrl(raw.url) : ''
+            const primaryUrl = typeof raw.primaryUrl === 'string' ? normalizeHubEntryUrl(raw.primaryUrl) : ''
+            const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0
+            const runnerPid = typeof raw.runnerPid === 'number' && Number.isFinite(raw.runnerPid) ? raw.runnerPid : 0
+            const revision = typeof raw.revision === 'number' && Number.isFinite(raw.revision) && raw.revision >= 0
+                ? Math.floor(raw.revision)
+                : undefined
+            const fallbackUrls = Array.isArray(raw.fallbackUrls)
+                ? raw.fallbackUrls
+                    .filter((item): item is string => typeof item === 'string')
+                    .map(normalizeHubEntryUrl)
+                    .filter(Boolean)
+                : []
+            if (url && primaryUrl) {
+                parsed = {
+                    url,
+                    primaryUrl,
+                    fallbackUrls,
+                    updatedAt,
+                    runnerPid,
+                    ...(revision !== undefined ? { revision } : {}),
+                }
+            }
+        }
+    } catch {
+        parsed = null
+    }
+
+    activeHubEntryFileCache.set(filePath, {
+        mtimeMs: stats.mtimeMs,
+        ino: stats.ino,
+        size: stats.size,
+        parsed,
+    })
+    return clonePersistedEntry(parsed)
+}
+
+const LOCAL_NETWORK_OFFLINE_ERROR_CODES: ReadonlySet<string> = new Set([
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'EAI_AGAIN',
+    'ENOTFOUND',
+])
+
+const LOCAL_NETWORK_OFFLINE_MESSAGE_PATTERN = /\b(ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND)\b/
+
+export function hasNonLoopbackNetworkInterface(): boolean {
+    try {
+        const ifaces = networkInterfaces()
+        for (const entries of Object.values(ifaces)) {
+            if (!entries) continue
+            for (const iface of entries) {
+                if (!iface.internal && Boolean(iface.address)) {
+                    return true
+                }
+            }
+        }
+        return false
+    } catch {
+        return true
+    }
+}
+
+function hasLocalNetworkOfflineErrorCode(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    const err = error as {
+        code?: unknown
+        message?: unknown
+        cause?: { code?: unknown; message?: unknown } | null
+        description?: { code?: unknown; message?: unknown; cause?: { code?: unknown } | null } | string | null
+    }
+
+    const candidates = [
+        err.code,
+        err.cause?.code,
+        typeof err.description === 'object' && err.description ? err.description.code : undefined,
+        typeof err.description === 'object' && err.description ? err.description.cause?.code : undefined,
+    ]
+    for (const code of candidates) {
+        if (typeof code === 'string' && LOCAL_NETWORK_OFFLINE_ERROR_CODES.has(code)) {
+            return true
+        }
+    }
+
+    const messages = [
+        err.message,
+        err.cause?.message,
+        typeof err.description === 'string' ? err.description : err.description?.message,
+    ]
+    for (const msg of messages) {
+        if (typeof msg === 'string' && LOCAL_NETWORK_OFFLINE_MESSAGE_PATTERN.test(msg)) {
+            return true
+        }
+    }
+
+    return false
+}
+
+/**
+ * Returns true when `error` is a local-network offline error (`ENETUNREACH` /
+ * `EHOSTUNREACH` / `EAI_AGAIN` / `ENOTFOUND`) while the host has no active
+ * non-loopback network interface (e.g. Wi-Fi down or mid-wake transition).
+ */
+export function isLocalNetworkOfflineError(
+    error: unknown,
+    options?: { hasNonLoopbackInterface?: () => boolean }
+): boolean {
+    if (!hasLocalNetworkOfflineErrorCode(error)) {
+        return false
+    }
+    const checkNic = options?.hasNonLoopbackInterface ?? hasNonLoopbackNetworkInterface
+    return !checkNic()
 }
 
 const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set([
@@ -255,6 +509,8 @@ export class HubEntryManager {
     private readonly entries: readonly string[]
     private activeIndex = 0
     private connectFailureStreak = 0
+    private lastConnectErrorAt: number | null = null
+    private wakeGraceUntil = 0
     private readonly failoverAfter: number
     private readonly flapWindowMs: number
     private readonly flapMaxLifetimeMs: number
@@ -268,6 +524,7 @@ export class HubEntryManager {
     private readonly primaryProbeSuccessThreshold: number
     private readonly fetchImpl: typeof globalThis.fetch
     private readonly now: () => number
+    private readonly hasNonLoopbackInterface: () => boolean
     private primaryProbeTimer: ReturnType<typeof setTimeout> | null = null
     private primaryProbeAbortController: AbortController | null = null
     private primaryProbeInFlight = false
@@ -275,10 +532,27 @@ export class HubEntryManager {
 
     private readonly stateFilePath: string | null
     private readonly persistState: boolean
+    private readonly canWrite?: () => boolean
+    private readonly isSuperseded?: () => boolean
+    private readonly stateLeaseRenewalMs: number
     private readonly stateSyncPollMs: number
     private stateWatcher: FSWatcher | null = null
     private statePollTimer: ReturnType<typeof setInterval> | null = null
     private lastSyncedStateUpdatedAt = 0
+    private lastSyncedStateRevision = 0
+    private lastPersistedUrl: string | null = null
+    private lastPersistedAt: number | null = null
+    private stateRevision = 0
+
+    private readonly enableAuthorityReconcile: boolean
+    private readonly authorityReconcileDelayMs: number
+    private readonly authorityProbeSuccessThreshold: number
+    private authoritativeUrl: string | null = null
+    private authorityProbeTimer: ReturnType<typeof setTimeout> | null = null
+    private authorityProbeAbortController: AbortController | null = null
+    private authorityProbeInFlight = false
+    private authorityHealthyStreak = 0
+    private authorityProbeTargetUrl: string | null = null
 
     private readonly listeners = new Set<HubEntryChangeListener>()
     private disposed = false
@@ -297,10 +571,18 @@ export class HubEntryManager {
         this.primaryProbeSuccessThreshold = options.primaryProbeSuccessThreshold ?? DEFAULT_PRIMARY_PROBE_SUCCESS_THRESHOLD
         this.fetchImpl = options.fetchImpl ?? globalThis.fetch
         this.now = options.now ?? Date.now
+        this.hasNonLoopbackInterface = options.hasNonLoopbackInterface ?? hasNonLoopbackNetworkInterface
 
         this.stateFilePath = options.stateFilePath ?? null
         this.persistState = options.persistState ?? false
+        this.canWrite = options.canWrite
+        this.isSuperseded = options.isSuperseded
+        this.stateLeaseRenewalMs = options.stateLeaseRenewalMs ?? DEFAULT_STATE_LEASE_RENEWAL_MS
         this.stateSyncPollMs = options.stateSyncPollMs ?? DEFAULT_STATE_SYNC_POLL_MS
+
+        this.enableAuthorityReconcile = options.enableAuthorityReconcile ?? (!this.persistState && this.stateFilePath !== null)
+        this.authorityReconcileDelayMs = options.authorityReconcileDelayMs ?? DEFAULT_AUTHORITY_RECONCILE_DELAY_MS
+        this.authorityProbeSuccessThreshold = options.authorityProbeSuccessThreshold ?? DEFAULT_AUTHORITY_PROBE_SUCCESS_THRESHOLD
 
         // Resolve initial active entry:
         // 1. If reading from runner's state file (non-runner role) and a matching entry exists, adopt it.
@@ -310,8 +592,10 @@ export class HubEntryManager {
             const persisted = readActiveHubEntryFile(this.stateFilePath)
             if (persisted && persisted.primaryUrl === this.entries[0]) {
                 this.lastSyncedStateUpdatedAt = persisted.updatedAt
+                this.lastSyncedStateRevision = persisted.revision ?? 0
                 const persistedIdx = this.entries.indexOf(persisted.url)
                 if (persistedIdx !== -1) {
+                    this.authoritativeUrl = persisted.url
                     this.activeIndex = persistedIdx
                     adoptedFromState = true
                 }
@@ -374,6 +658,27 @@ export class HubEntryManager {
         return this.primaryProbeTimer !== null
     }
 
+    isAuthorityProbeArmed(): boolean {
+        return this.authorityProbeTimer !== null
+    }
+
+    getAuthorityHealthyStreak(): number {
+        return this.authorityHealthyStreak
+    }
+
+    /** Enters a wake grace window pausing failover failure/flap streak accumulation. */
+    enterWakeGraceWindow(durationMs: number = WAKE_GRACE_WINDOW_MS): void {
+        if (this.disposed) return
+        const until = this.now() + Math.max(0, durationMs)
+        if (until > this.wakeGraceUntil) {
+            this.wakeGraceUntil = until
+        }
+    }
+
+    isInWakeGraceWindow(currentTime: number = this.now()): boolean {
+        return currentTime < this.wakeGraceUntil
+    }
+
     /**
      * Returns candidate base URLs in priority order starting from the currently
      * active entry, followed by the remaining entries around the ring.
@@ -398,16 +703,46 @@ export class HubEntryManager {
 
     /**
      * Persists the currently active entry to `stateFilePath` if persistence is enabled.
+     * Skips writing if `canWrite` returns false or `isSuperseded` returns true (upgrade handoff),
+     * and suppresses redundant disk writes unless the active URL changed or the 5-minute lease
+     * renewal interval has elapsed (unless `options.force` is true).
      */
-    persistCurrentEntry(): void {
-        if (!this.persistState || !this.stateFilePath || this.disposed) return
+    persistCurrentEntry(options?: { force?: boolean }): boolean {
+        if (!this.persistState || !this.stateFilePath || this.disposed) return false
+        if (this.canWrite?.() === false || this.isSuperseded?.() === true) {
+            logger.debug('[HUB ENTRY] Skipping active-hub-entry write: runner superseded or write disallowed')
+            return false
+        }
+
+        const currentUrl = this.getActiveBaseUrl()
+        const currentTime = this.now()
+        const urlChanged = this.lastPersistedUrl !== currentUrl
+        const leaseExpired = this.lastPersistedAt === null
+            || currentTime - this.lastPersistedAt >= this.stateLeaseRenewalMs
+
+        if (!options?.force && !urlChanged && !leaseExpired) {
+            return false
+        }
+
+        const existing = readActiveHubEntryFile(this.stateFilePath)
+        const existingRevision = existing && existing.primaryUrl === this.getPrimaryBaseUrl()
+            ? (existing.revision ?? 0)
+            : 0
+        const nextRevision = Math.max(this.stateRevision, existingRevision) + 1
+
+        this.stateRevision = nextRevision
+        this.lastPersistedUrl = currentUrl
+        this.lastPersistedAt = currentTime
+
         writeActiveHubEntryFile({
-            url: this.getActiveBaseUrl(),
+            url: currentUrl,
             primaryUrl: this.getPrimaryBaseUrl(),
             fallbackUrls: this.getFallbackUrls(),
-            updatedAt: this.now(),
+            updatedAt: currentTime,
             runnerPid: process.pid,
+            revision: nextRevision,
         }, this.stateFilePath)
+        return true
     }
 
     /**
@@ -419,6 +754,7 @@ export class HubEntryManager {
     recordConnect(): void {
         if (this.disposed) return
         this.connectFailureStreak = 0
+        this.lastConnectErrorAt = null
         this.lastConnectedAt = this.now()
         if (this.persistState) {
             this.persistCurrentEntry()
@@ -449,6 +785,11 @@ export class HubEntryManager {
             return false
         }
 
+        if (this.isInWakeGraceWindow(currentTime)) {
+            logger.debug('[HUB ENTRY] Ignoring disconnect flap during wake grace window')
+            return false
+        }
+
         if (connectedAt !== null && currentTime - connectedAt <= this.flapMaxLifetimeMs) {
             this.flapTimestamps.push(currentTime)
             const cutoff = currentTime - this.flapWindowMs
@@ -464,10 +805,36 @@ export class HubEntryManager {
      * Record a Socket.IO `connect_error` on the active entry. Rotates to the next
      * entry once `failoverAfter` consecutive failures occur.
      *
+     * Exempts local-network offline errors (host has no non-loopback interface),
+     * rapid <300ms kernel rejection bursts, and failures inside the post-sleep wake
+     * grace window from incrementing `connectFailureStreak`.
+     *
      * Returns `true` if this failure triggered an entry switch.
      */
-    recordConnectError(): boolean {
+    recordConnectError(error?: unknown): boolean {
         if (this.disposed) return false
+        const currentTime = this.now()
+        const prevErrorAt = this.lastConnectErrorAt
+        this.lastConnectErrorAt = currentTime
+
+        if (this.isInWakeGraceWindow(currentTime)) {
+            logger.debug('[HUB ENTRY] Exempting connect_error during wake grace window')
+            return false
+        }
+
+        if (isLocalNetworkOfflineError(error, { hasNonLoopbackInterface: this.hasNonLoopbackInterface })) {
+            logger.debug('[HUB ENTRY] Exempting local-network offline connect_error from failover streak')
+            return false
+        }
+
+        if (prevErrorAt !== null) {
+            const elapsed = currentTime - prevErrorAt
+            if (elapsed >= 0 && elapsed < RAPID_KERNEL_REJECT_WINDOW_MS && (elapsed > 0 || hasLocalNetworkOfflineErrorCode(error))) {
+                logger.debug(`[HUB ENTRY] Exempting rapid kernel-reject connect_error (delta=${elapsed}ms) from failover streak`)
+                return false
+            }
+        }
+
         this.connectFailureStreak += 1
         if (this.entries.length > 1 && this.connectFailureStreak >= this.failoverAfter) {
             return this.rotateToNext('connect-failure')
@@ -501,12 +868,15 @@ export class HubEntryManager {
         this.activeIndex = nextIndex
         const nextEntry = this.getActiveBaseUrl()
         this.connectFailureStreak = 0
+        this.lastConnectErrorAt = null
         this.flapTimestamps = []
         this.lastConnectedAt = null
         this.stopPrimaryProbe()
 
         if (this.persistState) {
             this.persistCurrentEntry()
+        } else {
+            this.reconcileAuthorityProbeState(reason)
         }
 
         logger.debug(`[HUB ENTRY] switched active hub entry ${previousEntry} -> ${nextEntry} (reason=${reason})`)
@@ -519,6 +889,151 @@ export class HubEntryManager {
             }
         }
         return true
+    }
+
+    private reconcileAuthorityProbeState(reason?: HubEntryChangeReason): void {
+        if (this.disposed || this.persistState || !this.enableAuthorityReconcile || !this.stateFilePath) {
+            return
+        }
+        // Refresh our known authoritative URL from disk if we haven't recorded one yet.
+        if (!this.authoritativeUrl) {
+            const record = readActiveHubEntryFile(this.stateFilePath)
+            if (record && record.primaryUrl === this.getPrimaryBaseUrl() && this.entries.includes(record.url)) {
+                this.authoritativeUrl = record.url
+            }
+        }
+        const authoritative = this.authoritativeUrl
+        if (!authoritative || !this.entries.includes(authoritative) || authoritative === this.getActiveBaseUrl()) {
+            this.stopAuthorityReconcileProbe()
+            return
+        }
+        // Session drifted away from the runner's authoritative entry (e.g. local rest-failover):
+        // arm the 60s lightweight /health probe so it converges back once healthy.
+        if (reason === 'rest-failover' || reason === 'connect-failure' || reason === 'flap' || reason === undefined) {
+            this.startAuthorityReconcileProbe(authoritative)
+        }
+    }
+
+    private startAuthorityReconcileProbe(targetUrl: string): void {
+        if (this.disposed || !this.enableAuthorityReconcile || this.persistState || !this.stateFilePath) {
+            return
+        }
+        if (this.authorityProbeTargetUrl !== targetUrl) {
+            this.stopAuthorityReconcileProbe()
+            this.authorityProbeTargetUrl = targetUrl
+        }
+        if (this.authorityProbeTimer !== null || this.authorityProbeInFlight) {
+            return
+        }
+        this.scheduleNextAuthorityProbe()
+    }
+
+    private scheduleNextAuthorityProbe(): void {
+        if (this.disposed || !this.enableAuthorityReconcile || this.persistState || !this.stateFilePath) {
+            return
+        }
+        if (this.authorityProbeTimer !== null) {
+            clearTimeout(this.authorityProbeTimer)
+        }
+        this.authorityProbeTimer = setTimeout(() => {
+            this.authorityProbeTimer = null
+            void this.probeAuthorityOnce()
+        }, this.authorityReconcileDelayMs)
+        this.authorityProbeTimer.unref?.()
+    }
+
+    stopAuthorityReconcileProbe(): void {
+        if (this.authorityProbeTimer !== null) {
+            clearTimeout(this.authorityProbeTimer)
+            this.authorityProbeTimer = null
+        }
+        if (this.authorityProbeAbortController) {
+            this.authorityProbeAbortController.abort()
+            this.authorityProbeAbortController = null
+        }
+        this.authorityHealthyStreak = 0
+        this.authorityProbeTargetUrl = null
+    }
+
+    /**
+     * Performs one lightweight `GET <record.url>/health` probe against the runner's
+     * authoritative entry in `active-hub-entry.json`. Switches a locally-drifted
+     * session back after `authorityProbeSuccessThreshold` (default 2) consecutive
+     * healthy responses, regardless of whether `record.updatedAt` advanced.
+     */
+    async probeAuthorityOnce(): Promise<boolean> {
+        if (this.disposed || this.persistState || !this.stateFilePath || this.authorityProbeInFlight) {
+            return false
+        }
+        const record = readActiveHubEntryFile(this.stateFilePath)
+        if (!record || record.primaryUrl !== this.getPrimaryBaseUrl() || !this.entries.includes(record.url)) {
+            this.stopAuthorityReconcileProbe()
+            return false
+        }
+        this.authoritativeUrl = record.url
+        if (record.url === this.getActiveBaseUrl()) {
+            this.stopAuthorityReconcileProbe()
+            return false
+        }
+
+        const targetUrl = record.url
+        if (this.authorityProbeTargetUrl !== targetUrl) {
+            this.authorityProbeTargetUrl = targetUrl
+            this.authorityHealthyStreak = 0
+        }
+
+        this.authorityProbeInFlight = true
+        const controller = new AbortController()
+        this.authorityProbeAbortController = controller
+        const timeout = setTimeout(() => {
+            controller.abort()
+        }, this.primaryProbeTimeoutMs)
+        timeout.unref?.()
+
+        let healthy = false
+        try {
+            const response = await this.fetchImpl(`${targetUrl}/health`, {
+                method: 'GET',
+                headers: buildHubRequestHeaders({}),
+                signal: controller.signal,
+            })
+            healthy = response.ok
+            await response.body?.cancel?.().catch(() => undefined)
+        } catch {
+            healthy = false
+        } finally {
+            clearTimeout(timeout)
+            if (this.authorityProbeAbortController === controller) {
+                this.authorityProbeAbortController = null
+            }
+            this.authorityProbeInFlight = false
+        }
+
+        if (this.disposed || this.getActiveBaseUrl() === targetUrl) {
+            this.stopAuthorityReconcileProbe()
+            return false
+        }
+
+        if (healthy) {
+            this.authorityHealthyStreak += 1
+            logger.debug(
+                `[HUB ENTRY] authoritative entry health probe succeeded (${this.authorityHealthyStreak}/${this.authorityProbeSuccessThreshold}) for ${targetUrl}`
+            )
+            if (this.authorityHealthyStreak >= this.authorityProbeSuccessThreshold) {
+                this.stopAuthorityReconcileProbe()
+                this.selectEntry(targetUrl, 'authority-recovered')
+                return true
+            }
+            this.scheduleNextAuthorityProbe()
+            return true
+        }
+
+        if (this.authorityHealthyStreak > 0) {
+            logger.debug(`[HUB ENTRY] authoritative entry health probe failed for ${targetUrl}; resetting healthy streak`)
+        }
+        this.authorityHealthyStreak = 0
+        this.scheduleNextAuthorityProbe()
+        return false
     }
 
     /**
@@ -680,8 +1195,11 @@ export class HubEntryManager {
 
     /**
      * Checks `active-hub-entry.json` written by the runner. Adopts a newer entry
-     * if it matches our logical primary URL and belongs to our configured ring.
-     * Ignores unchanged or older timestamps so a stale file cannot fight local failover.
+     * (by monotonic `revision` or `updatedAt`) if it matches our logical primary URL
+     * and belongs to our configured ring. When the file has NOT advanced but the
+     * session locally drifted away from `record.url`, arms the 60s lightweight
+     * `/health` authority-reconciliation probe so the session cannot stay permanently
+     * stranded on a fallback.
      */
     syncFromStateFile(): boolean {
         if (this.disposed || !this.stateFilePath || this.persistState) {
@@ -692,14 +1210,31 @@ export class HubEntryManager {
         if (record.primaryUrl !== this.getPrimaryBaseUrl()) {
             return false
         }
-        if (record.updatedAt <= this.lastSyncedStateUpdatedAt) {
-            return false
-        }
-        this.lastSyncedStateUpdatedAt = record.updatedAt
         if (!this.entries.includes(record.url)) {
             return false
         }
+        this.authoritativeUrl = record.url
+
+        const recordRevision = record.revision ?? 0
+        const isNewerRevision = recordRevision > 0 && recordRevision > this.lastSyncedStateRevision
+        const isNewerTimestamp = record.updatedAt > this.lastSyncedStateUpdatedAt
+        if (!isNewerRevision && !isNewerTimestamp) {
+            if (record.url !== this.getActiveBaseUrl()) {
+                this.reconcileAuthorityProbeState()
+            } else {
+                this.stopAuthorityReconcileProbe()
+            }
+            return false
+        }
+
+        if (record.updatedAt > this.lastSyncedStateUpdatedAt) {
+            this.lastSyncedStateUpdatedAt = record.updatedAt
+        }
+        if (recordRevision > this.lastSyncedStateRevision) {
+            this.lastSyncedStateRevision = recordRevision
+        }
         if (record.url === this.getActiveBaseUrl()) {
+            this.stopAuthorityReconcileProbe()
             return false
         }
         return this.selectEntry(record.url, 'external-sync')
@@ -734,6 +1269,7 @@ export class HubEntryManager {
         if (this.disposed) return
         this.disposed = true
         this.stopPrimaryProbe()
+        this.stopAuthorityReconcileProbe()
         if (this.stateWatcher) {
             try {
                 this.stateWatcher.close()
@@ -801,6 +1337,7 @@ export function resetSharedHubEntryManagerForTests(): void {
     defaultSharedManager?.dispose()
     defaultSharedManager = null
     defaultSharedConfigKey = null
+    clearActiveHubEntryFileCacheForTests()
 }
 
 /**

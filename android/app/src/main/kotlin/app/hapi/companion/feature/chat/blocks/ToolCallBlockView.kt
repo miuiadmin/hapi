@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,12 +95,20 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
     // Read outside the initializer: the rememberSaveable lambda is not
     // composable, and only the *initial* fold follows the preference anyway.
     val chatSettings = LocalChatSettings.current
-    var expanded by rememberSaveable(block.id, planProposal) {
-        mutableStateOf(planProposal && !chatSettings.toolCardsCollapsed)
+    var expanded by rememberSaveable(block.id, planProposal, chatSettings.toolCardDisplayMode) {
+        mutableStateOf(
+            planProposal && (
+                chatSettings.toolCardDisplayMode == app.hapi.companion.feature.settings.ToolCardDisplayMode.DETAILED ||
+                    !chatSettings.toolCardsCollapsed
+                ),
+        )
     }
 
     val pendingApproval = tool.permission?.takeIf { it.status == "pending" }
     val interactions = LocalChatInteractions.current
+    LaunchedEffect(block.id, planProposal, expanded) {
+        if (planProposal && expanded) interactions?.ensureFullMessage?.invoke(block.id)
+    }
 
     ToolCardSurface(modifier) {
         Column {

@@ -10,7 +10,7 @@ import { resolve } from 'node:path'
  * just search deep links (tiann/hapi#1598 review).
  */
 describe('SessionPage hook order', () => {
-    const source = readFileSync(resolve(__dirname, 'router.tsx'), 'utf8')
+    const source = readFileSync(resolve(__dirname, 'routes/sessions/SessionPage.tsx'), 'utf8')
     const lines = source.split('\n')
 
     it('declares every hook before the session loading early return', () => {

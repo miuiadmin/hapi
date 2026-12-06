@@ -1,4 +1,4 @@
-import { Hono } from 'hono'
+import { Hono, type MiddlewareHandler } from 'hono'
 import { compress } from 'hono/compress'
 import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
@@ -37,6 +37,7 @@ import { createUsageRoutes } from './routes/usage'
 import { createActivityRoutes } from './routes/activity'
 import { createGitRoutes } from './routes/git'
 import { createCliRoutes } from './routes/cli'
+import { BlobRendezvous, createBlobTransferRoutes } from './blobRendezvous'
 import { createCodexDesktopRoutes } from './routes/codexDesktop'
 import { createLocalSessionRoutes } from './routes/localSessions/createLocalSessionRoutes'
 import { PI_LOCAL_SESSION_SOURCE, OPENCODE_LOCAL_SESSION_SOURCE, CLAUDE_LOCAL_SESSION_SOURCE, DSH_LOCAL_SESSION_SOURCE } from './routes/localSessions/sources'
@@ -52,7 +53,11 @@ import { MODEL_RELAY_MAX_BODY_BYTES, MODEL_RELAY_RUNNER_PATH } from '@hapi/proto
 import type { ModelRelayService } from '../relay/modelRelay'
 import { createWorkGraphRoutes } from './routes/workGraph'
 import { createTelemetryRoutes } from './routes/telemetry'
-import { createPerfTimingMiddleware } from './perfTimingMiddleware'
+import {
+    createPerfTimingMiddleware,
+    isLowValueEndpointPath,
+    shouldSkipLowValueRequest
+} from './perfTimingMiddleware'
 import type { SSEManager } from '../sse/sseManager'
 import type { VisibilityTracker } from '../visibility/visibilityTracker'
 import type { Server as BunServer, ServerWebSocket } from 'bun'
@@ -343,6 +348,33 @@ async function serveEmbeddedAsset(
     })
 }
 
+export function createFilteredRequestLogger(
+    printFn: (str: string, ...rest: string[]) => void = console.log,
+    options?: { now?: () => number }
+): MiddlewareHandler<WebAppEnv> {
+    const honoLogger = logger(printFn)
+    const now = options?.now ?? (() => performance.now())
+    return async (c, next) => {
+        const path = c.req.path
+        if (!isLowValueEndpointPath(path)) {
+            return honoLogger(c, next)
+        }
+        const startedAt = now()
+        try {
+            await next()
+        } finally {
+            const totalMs = now() - startedAt
+            const status = c.res?.status ?? 0
+            if (!shouldSkipLowValueRequest(path, status, totalMs)) {
+                const elapsed = totalMs < 1000
+                    ? `${Math.round(totalMs)}ms`
+                    : `${(totalMs / 1000).toFixed(2)}s`
+                printFn(`--> ${c.req.method} ${path} ${status} ${elapsed}`)
+            }
+        }
+    }
+}
+
 export function createWebApp(options: {
     getSyncEngine: () => SyncEngine | null
     getSseManager: () => SSEManager | null
@@ -359,8 +391,11 @@ export function createWebApp(options: {
     modelRelay?: ModelRelayService | null
     /** Where a call to the entry came from, for the entry's own rate limit. */
     entryClientOf?: ClientOf
+    /** One-time ticket pipe for raw binary CLI <-> client streaming bypass (`R3-13`). */
+    blobRendezvous?: BlobRendezvous
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
+    const blobRendezvous = options.blobRendezvous ?? new BlobRendezvous()
 
     // Hub-plane perf timing (telemetry P0): outermost so the sample spans the
     // whole stack (CORS, auth, handlers, compression). Fail-silent; skips the
@@ -370,7 +405,7 @@ export function createWebApp(options: {
         options.store.telemetry.recordHubSample(sample)
     }))
 
-    app.use('*', logger())
+    app.use('*', createFilteredRequestLogger())
 
     const configuration = getConfiguration()
     const corsOrigins = options.corsOrigins ?? configuration.corsOrigins
@@ -445,6 +480,9 @@ export function createWebApp(options: {
     // those ask for the hub's own token in `Authorization`, while the entry takes a session's token
     // wherever the caller's protocol keeps its key, and checks it itself.
     if (options.modelRelay) app.route('/cli', createModelCallRoutes(options.modelRelay, options.entryClientOf))
+    // Raw binary streaming bypass: strictly authenticated by one-time 32-byte hex ticket
+    // (no cookie or bearer token required; mounted ahead of bearer-gated `/cli` routes).
+    app.route('/cli', createBlobTransferRoutes(blobRendezvous))
     app.route('/cli', createCliRoutes(options.getSyncEngine))
 
     app.route('/api', createAuthRoutes(options.jwtSecret, options.store))
@@ -464,7 +502,7 @@ export function createWebApp(options: {
     app.route('/api', createBootstrapRoutes(options.getSyncEngine))
     app.route('/api', createPasskeyManagementRoutes(passkeyDeps))
     app.route('/api', createEventsRoutes(options.getSseManager, options.getSyncEngine, options.getVisibilityTracker))
-    app.route('/api', createSessionsRoutes(options.getSyncEngine))
+    app.route('/api', createSessionsRoutes(options.getSyncEngine, { blobRendezvous }))
     app.route('/api', createMessagesRoutes(options.getSyncEngine))
     app.route('/api', createSessionTaskRoutes(options.getSyncEngine))
     app.route('/api', createBotRoutes(options.getSyncEngine))
@@ -478,7 +516,7 @@ export function createWebApp(options: {
     app.route('/api', createModelCatalogRoutes(options.getSyncEngine))
     app.route('/api', createUsageRoutes(options.store, options.getSyncEngine, configuration.dataDir))
     app.route('/api', createActivityRoutes(options.store))
-    app.route('/api', createGitRoutes(options.getSyncEngine))
+    app.route('/api', createGitRoutes(options.getSyncEngine, { blobRendezvous }))
     // 中文注释：这里提供两类 Codex 辅助能力：扫描本地 transcript 以导入到 Hapi，以及按需重启 Codex Desktop 客户端。
     app.route('/api', createCodexDesktopRoutes({
         store: options.store,

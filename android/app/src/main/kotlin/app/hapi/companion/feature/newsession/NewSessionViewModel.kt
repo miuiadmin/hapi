@@ -364,6 +364,7 @@ class NewSessionViewModel(
     private val prefs: NewSessionPrefs,
     private val scope: CoroutineScope,
     initialMachineId: String? = null,
+    initialDirectory: String? = null,
     private val debounceMs: Long = 250L,
     private val strings: NewSessionStrings = NewSessionStrings(),
     browserPrefs: DirectoryBrowserPrefs? = null,
@@ -645,6 +646,9 @@ class NewSessionViewModel(
                 } else {
                     initial = initial.copy(machineId = initialMachineId)
                 }
+            }
+            if (!initialDirectory.isNullOrBlank()) {
+                initial = initial.copy(directory = initialDirectory)
             }
             form.value = initial
             // Web `preserveRestoredDraftRef`: the first flavor pass after a

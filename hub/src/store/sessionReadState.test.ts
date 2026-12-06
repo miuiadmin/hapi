@@ -15,6 +15,16 @@ describe('session read state', () => {
             store.messages.addMessage(id, { role: 'agent', content: { type: 'codex', data: { type: 'reasoning', message: 'thinking' } } }, 'reason')
             store.sessions.updateSessionMetadata(id, { name: 'Changed' }, session.metadataVersion, 'default')
             expect(store.sessions.getSession(id)?.contentRevision).toBe(0)
+            // Live text and reasoning snapshots must NOT bump content_revision during streaming (R3-05).
+            store.messages.addMessage(id, {
+                role: 'agent',
+                content: { type: 'codex', data: { type: 'message', id: 'stream-1', message: 'partial 1', streamSnapshot: true, live: true } }
+            })
+            store.messages.addMessage(id, {
+                role: 'agent',
+                content: { type: 'codex', data: { type: 'reasoning', id: 'reason-1', message: 'thinking live', live: true } }
+            })
+            expect(store.sessions.getSession(id)?.contentRevision).toBe(0)
             const first = store.messages.addMessage(id, reply('answer'), 'reply')
             expect(first.contentRevision).toBe(1)
             expect(store.messages.addMessage(id, reply('answer'), 'reply').contentRevision).toBe(1)

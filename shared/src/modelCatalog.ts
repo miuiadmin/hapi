@@ -785,6 +785,12 @@ export const ModelCallAuditRowSchema = z.object({
     bytesIn: z.number().int(),
     bytesOut: z.number().int(),
     ms: z.number().int(),
+    /** Request body wire encoding when compressed on the relay hop (`zstd`); absent when sent uncompressed. */
+    reqEncoding: z.enum(['zstd']).optional(),
+    /** Wire bytes received for a compressed request body (`bytesIn` records raw uncompressed size); absent when uncompressed. */
+    wireBytesIn: z.number().int().min(0).optional(),
+    /** Whether any downstream response frames were sent zstd-compressed (`DATA_ZSTD`); absent when uncompressed. */
+    downCompressed: z.boolean().optional(),
 }).strict()
 
 export type ModelCallAuditRow = z.infer<typeof ModelCallAuditRowSchema>
@@ -1037,7 +1043,66 @@ export function claudeModelString(source: ModelCatalogSource, model: ModelCatalo
 // pass for a finished one — so the answer is framed rather than passed through raw. The runner ↔ hub
 // socket carries the same DATA payloads, each binary frame in front of its stream id (4 bytes).
 // ---------------------------------------------------------------------------
-export const MODEL_RELAY_FRAME = { HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5 } as const
+export const MODEL_RELAY_FRAME = { HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5, DATA_ZSTD: 6 } as const
+/** Private relay HTTP headers exchanged between SessionProxy and Hub (never forwarded to upstream gateways or local agents). */
+export const MODEL_RELAY_BODY_ENCODING_HEADER = 'x-hapi-relay-body-encoding'
+export const MODEL_RELAY_RAW_BYTES_HEADER = 'x-hapi-relay-raw-bytes'
+export const MODEL_RELAY_MODEL_HEADER = 'x-hapi-relay-model'
+export const MODEL_RELAY_CAPS_HEADER = 'x-hapi-relay-caps'
+export const MODEL_RELAY_ACCEPT_ENCODING_HEADER = 'x-hapi-relay-accept-encoding'
+/** Relay capability identifiers negotiated between Runner, Hub, and SessionProxy. */
+export const MODEL_RELAY_CAP_REQ_ZSTD = 'req-zstd'
+export const MODEL_RELAY_CAP_DOWN_ZSTD = 'down-zstd'
+/** Bit 31 of the 4-byte binary WS streamId prefix marks a zstd-compressed downstream frame (streamId is always < 2^31). */
+export const MODEL_RELAY_WS_ZSTD_BIT = 0x80000000
+export const MODEL_RELAY_WS_STREAM_ID_MASK = 0x7fffffff
+/** Minimum request body bytes before SessionProxy attempts level-3 zstd compression. */
+export const MODEL_RELAY_REQ_ZSTD_MIN_BYTES = 4 * 1024
+/** Downstream short-window coalescing delay (ms) after the first chunk is flushed immediately. */
+export const MODEL_RELAY_DOWN_COALESCE_MS = 20
+/** Downstream coalescing byte threshold before flushing early. */
+export const MODEL_RELAY_DOWN_COALESCE_MAX_BYTES = 4 * 1024
+/** Minimum coalesced downstream payload bytes before Runner attempts level-1 zstd compression. */
+export const MODEL_RELAY_DOWN_ZSTD_MIN_BYTES = 1024
+
+export interface ZstdFrameHeaderInfo {
+    /** Whether the bytes begin with a structurally valid RFC 8878 Zstandard frame header. */
+    valid: boolean
+    /** Declared `Frame_Content_Size` in bytes, `null` if unknown/streamed (or invalid). Exceeding `Number.MAX_SAFE_INTEGER` yields `Infinity`. */
+    contentSize: number | null
+}
+
+/**
+ * Pure RFC 8878 §3.1.1 Zstandard frame header parser for pre-decompression Zip-Bomb rejection.
+ * No Node or Bun built-ins so this module stays importable from the web bundle.
+ */
+export function parseZstdFrameContentSize(bytes: Uint8Array): ZstdFrameHeaderInfo {
+    if (bytes.byteLength < 5) return { valid: false, contentSize: null }
+    // Zstandard Frame Magic_Number: 0xFD2FB528 little-endian (28 B5 2F FD).
+    if (bytes[0] !== 0x28 || bytes[1] !== 0xb5 || bytes[2] !== 0x2f || bytes[3] !== 0xfd) {
+        return { valid: false, contentSize: null }
+    }
+    const fhd = bytes[4]!
+    // RFC 8878 §3.1.1.1.1: Reserved bit (bit 3) MUST be zero.
+    if ((fhd & 0x08) !== 0) return { valid: false, contentSize: null }
+    const fcsFlag = (fhd >>> 6) & 0x03
+    const singleSegment = (fhd & 0x20) !== 0
+    const dictIdFlag = fhd & 0x03
+    const dictIdSize = dictIdFlag === 0 ? 0 : dictIdFlag === 1 ? 1 : dictIdFlag === 2 ? 2 : 4
+    const offset = 5 + (singleSegment ? 0 : 1) + dictIdSize
+    const fcsSize = fcsFlag === 0 ? (singleSegment ? 1 : 0) : fcsFlag === 1 ? 2 : fcsFlag === 2 ? 4 : 8
+    if (bytes.byteLength < offset + fcsSize) return { valid: false, contentSize: null }
+    if (fcsSize === 0) return { valid: true, contentSize: null }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    if (fcsSize === 1) return { valid: true, contentSize: bytes[offset]! }
+    if (fcsSize === 2) return { valid: true, contentSize: view.getUint16(offset, true) + 256 }
+    if (fcsSize === 4) return { valid: true, contentSize: view.getUint32(offset, true) }
+    const lo = view.getUint32(offset, true)
+    const hi = view.getUint32(offset + 4, true)
+    // Values above 2^53 - 1 cannot be represented exactly as a JS number and always exceed any finite body limit.
+    const contentSize = hi > 0x1fffff ? Number.POSITIVE_INFINITY : hi * 0x100000000 + lo
+    return { valid: true, contentSize }
+}
 /** How often the hub says "still here" on a stream that has nothing to deliver yet. */
 export const MODEL_RELAY_KEEP_ALIVE_MS = 10_000
 /**
@@ -1059,7 +1124,7 @@ export const MODEL_RELAY_PONG_TIMEOUT_MS = 30_000
  * build from before this never says ack: for it the wait ends with a WebSocket ping — asking whether
  * the socket is still there — and the call goes on.
  */
-export const MODEL_RELAY_ACK_TIMEOUT_MS = 10_000
+export const MODEL_RELAY_ACK_TIMEOUT_MS = 30_000
 /**
  * How long the hub and the runner each wait for the gateway's answer to begin (covers long-thinking
  * model prefill); after it the call is an error, `gateway-first-byte-timeout`.
@@ -1069,7 +1134,7 @@ export const MODEL_RELAY_TTFB_TIMEOUT_MS = 180_000
  * The longest silence allowed inside the gateway's answer once it began; after it the call is an
  * error, `gateway-stream-idle-timeout`.
  */
-export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 120_000
+export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 360_000
 /** The request body goes to the runner in binary frames of this many bytes, each in front of its stream id: no single WebSocket frame is anywhere near a CDN's one-megabyte limit, and a big body never holds up the small frames behind it. */
 export const MODEL_RELAY_BODY_CHUNK_BYTES = 64 * 1024
 /** Where a runner keeps its relay socket to the hub. */

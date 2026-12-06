@@ -31,17 +31,21 @@ class FileViewerViewModelTest {
         line: Int? = null,
         markdownPreviewSource: Flow<Boolean> = emptyFlow(),
         onMarkdownPreviewChanged: suspend (Boolean) -> Unit = {},
-    ): FileViewerViewModel = FileViewerViewModel(
-        sessionId = "s1",
-        path = path,
-        initialStaged = staged,
-        initialMode = mode,
-        focusLine = line,
-        gateway = gateway,
-        scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
-        markdownPreviewSource = markdownPreviewSource,
-        onMarkdownPreviewChanged = onMarkdownPreviewChanged,
-    )
+    ): FileViewerViewModel {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        return FileViewerViewModel(
+            sessionId = "s1",
+            path = path,
+            initialStaged = staged,
+            initialMode = mode,
+            focusLine = line,
+            gateway = gateway,
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            markdownPreviewSource = markdownPreviewSource,
+            onMarkdownPreviewChanged = onMarkdownPreviewChanged,
+            computeDispatcher = dispatcher,
+        )
+    }
 
     private fun b64(text: String): String = Base64.getEncoder().encodeToString(text.toByteArray())
 
@@ -298,7 +302,12 @@ class FileViewerViewModelTest {
         val viewModel = buildViewModel(gateway)
         viewModel.start()
         advanceUntilIdle()
-        assertEquals(1, gateway.readFileCalls.size) // the initial content read
+        // R3-11: DIFF mode defers full-file fetch until the user switches to FILE tab.
+        assertEquals(0, gateway.readFileCalls.size)
+
+        viewModel.setMode(ViewerMode.FILE)
+        advanceUntilIdle()
+        assertEquals(1, gateway.readFileCalls.size) // lazy content read triggered on tab switch
 
         assertTrue(viewModel.isDownloadable())
         viewModel.requestDownload()
@@ -379,5 +388,53 @@ class FileViewerViewModelTest {
         viewModel.requestDownload()
         advanceUntilIdle()
         assertEquals(3, gateway.readFileCalls.size)
+    }
+
+    @Test
+    fun `R3-11 DIFF mode lazily skips readFile until switching to FILE tab`() = runTest {
+        val gateway = FakeFilesGateway().apply {
+            diffFileResult = GitCommandResponse(success = true, stdout = sampleDiff)
+            readFileResult = FileReadResponse(success = true, content = b64("keep\nnew\n"))
+        }
+        val viewModel = buildViewModel(gateway, mode = ViewerMode.DIFF)
+        viewModel.start()
+        advanceUntilIdle()
+
+        assertIs<DiffUiState.Ready>(viewModel.state.value.diff)
+        assertTrue(gateway.readFileCalls.isEmpty(), "readFile must not run while DIFF mode has a valid diff")
+
+        viewModel.setMode(ViewerMode.FILE)
+        advanceUntilIdle()
+        assertEquals(listOf("src/app.ts"), gateway.readFileCalls)
+        assertEquals("keep\nnew\n", assertIs<FileContentUiState.Text>(viewModel.state.value.content).text)
+
+        // Switching back and forth does not re-fetch.
+        viewModel.setMode(ViewerMode.DIFF)
+        viewModel.setMode(ViewerMode.FILE)
+        advanceUntilIdle()
+        assertEquals(1, gateway.readFileCalls.size)
+    }
+
+    @Test
+    fun `R3-11 binary detection inspects only the first 8192 bytes`() {
+        val textPrefixWithLateNull = ByteArray(FileViewerViewModel.BINARY_SAMPLE_BYTES + 16) { 'a'.code.toByte() }
+        textPrefixWithLateNull[FileViewerViewModel.BINARY_SAMPLE_BYTES + 4] = 0
+        assertEquals(false, FileViewerViewModel.isBinaryBytes(textPrefixWithLateNull))
+
+        val nullInsideSample = ByteArray(FileViewerViewModel.BINARY_SAMPLE_BYTES + 16) { 'a'.code.toByte() }
+        nullInsideSample[FileViewerViewModel.BINARY_SAMPLE_BYTES - 1] = 0
+        assertEquals(true, FileViewerViewModel.isBinaryBytes(nullInsideSample))
+    }
+
+    @Test
+    fun `R3-11 splitSourceChunks splits large files into bounded line chunks`() {
+        val source = (1..175).joinToString("\n") { "line $it" }
+        val chunks = splitSourceChunks(source, linesPerChunk = 80)
+        assertEquals(3, chunks.size)
+        assertEquals(1 to 80, chunks[0].startLine to chunks[0].endLine)
+        assertEquals(81 to 160, chunks[1].startLine to chunks[1].endLine)
+        assertEquals(161 to 175, chunks[2].startLine to chunks[2].endLine)
+        assertEquals("line 1", chunks[0].text.lineSequence().first())
+        assertEquals("line 175", chunks[2].text.lineSequence().last())
     }
 }

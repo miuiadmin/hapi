@@ -26,6 +26,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 // ------------------------------------------------------------------ fakes --
@@ -750,5 +751,50 @@ class FilesViewModelTest {
         viewModel.start()
         advanceUntilIdle()
         assertNull(viewModel.workspacePath.value)
+    }
+
+    @Test
+    fun `R3-11 restoring expanded directories throttles concurrent listDirectory calls to at most 3`() = runTest {
+        val active = java.util.concurrent.atomic.AtomicInteger(0)
+        val peak = java.util.concurrent.atomic.AtomicInteger(0)
+        val gates = mutableListOf<kotlinx.coroutines.CompletableDeferred<Unit>>()
+        val throttledGateway = object : FilesGateway {
+            override suspend fun gitStatus(sessionId: String) = GitCommandResponse(success = true, stdout = "")
+            override suspend fun gitDiffNumstat(sessionId: String, staged: Boolean) = GitCommandResponse(success = true, stdout = "")
+            override suspend fun gitDiffFile(sessionId: String, path: String, staged: Boolean?) = GitCommandResponse(success = true, stdout = "")
+            override suspend fun readFile(sessionId: String, path: String) = FileReadResponse(success = false, error = "unused")
+            override suspend fun searchFiles(sessionId: String, query: String, limit: Int) =
+                FileSearchResponse(success = true, files = emptyList())
+            override suspend fun listDirectory(sessionId: String, path: String?): ListDirectoryResponse {
+                if (path != null) {
+                    val now = active.incrementAndGet()
+                    peak.accumulateAndGet(now, ::maxOf)
+                    val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    synchronized(gates) { gates += gate }
+                    gate.await()
+                    active.decrementAndGet()
+                }
+                return ListDirectoryResponse(success = true, entries = emptyList())
+            }
+        }
+        val restoredPaths = (1..8).map { "dir-$it" }.toSet() + ""
+        val viewModel = FilesViewModel(
+            sessionId = "s1",
+            gateway = throttledGateway,
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            expandedSource = MutableStateFlow(restoredPaths),
+        )
+        viewModel.start()
+        runCurrent()
+        // At most 3 restored directories may be in flight simultaneously.
+        assertEquals(3, peak.get())
+        while (true) {
+            val batch = synchronized(gates) { gates.toList().also { gates.clear() } }
+            if (batch.isEmpty()) break
+            batch.forEach { it.complete(Unit) }
+            runCurrent()
+        }
+        advanceUntilIdle()
+        assertTrue(peak.get() <= 3, "peak concurrent listDirectory calls must be <= 3, was ${peak.get()}")
     }
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { AttachedJobSchema, type AttachedJob } from '@hapi/protocol'
+import type { AttachedJob } from '@hapi/protocol'
+import { parseAttachedJob } from '@/lib/protocolLite'
 import { ApiError, apiErrorMessage, type ApiClient } from '@/api/client'
 import { useIsMutating } from '@tanstack/react-query'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -55,10 +56,10 @@ function OpenDeleteSessionDialog(props: DeleteSessionDialogProps) {
         } catch (error) {
             if (error instanceof ApiError && error.status === 409 && error.code === 'attached_job_running') {
                 const conflict = JSON.parse(error.body ?? '{}')
-                const job = AttachedJobSchema.safeParse(conflict.job)
-                if (job.success) {
-                    if (conflict.canClearStale === true && props.api) { setBlockedJob(job.data); return }
-                    throw new Error(t('dialog.delete.liveMeter', { job: job.data.label }))
+                const job = parseAttachedJob(conflict.job)
+                if (job) {
+                    if (conflict.canClearStale === true && props.api) { setBlockedJob(job); return }
+                    throw new Error(t('dialog.delete.liveMeter', { job: job.label }))
                 }
             }
             throw new Error(apiErrorMessage(error, t('dialog.error.default')))

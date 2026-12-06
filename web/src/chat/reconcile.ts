@@ -174,6 +174,7 @@ function areAgentTextBlocksEqual(left: AgentTextBlock, right: AgentTextBlock): b
 function areAgentReasoningBlocksEqual(left: AgentReasoningBlock, right: AgentReasoningBlock): boolean {
     return left.text === right.text
         && areStringArraysEqual(left.sourceMessageIds, right.sourceMessageIds)
+        && areStringArraysEqual(left.truncatedMessageIds, right.truncatedMessageIds)
         && left.localId === right.localId
         && left.createdAt === right.createdAt
         && left.meta === right.meta
@@ -217,6 +218,7 @@ function areAgentEventBlocksEqual(left: AgentEventBlock, right: AgentEventBlock)
 function areToolCallsEqual(left: ToolCallBlock, right: ToolCallBlock, childrenSame: boolean): boolean {
     if (!childrenSame) return false
     return left.localId === right.localId
+        && areStringArraysEqual(left.truncatedMessageIds, right.truncatedMessageIds)
         && left.createdAt === right.createdAt
         && left.meta === right.meta
         && left.tool.id === right.tool.id

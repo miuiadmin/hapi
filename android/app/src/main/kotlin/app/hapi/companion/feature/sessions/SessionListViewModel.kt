@@ -1,14 +1,23 @@
 package app.hapi.companion.feature.sessions
 
 import app.hapi.data.sse.ConnectionState
+import app.hapi.data.store.BotListState
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenState
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
 import app.hapi.companion.feature.settings.DisplaySettings
+import app.hapi.companion.feature.settings.PinInProgressMode
+import app.hapi.protocol.wire.AgentAvailabilityResponse
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.BotSummary
+import app.hapi.protocol.wire.CreateBotRequest
 import app.hapi.protocol.wire.CursorChatStoreStatus
+import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.Machine
+import app.hapi.protocol.wire.PrChipDisplayProfile
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import app.hapi.protocol.wire.SessionSummary
@@ -194,18 +203,36 @@ data class SessionListUiState(
     val showActiveOnly: Boolean = false,
     /** "Pin in-progress sessions" (Display settings; off by default): the In-progress section floats work above the groups. */
     val pinInProgress: Boolean = false,
+    /** Three-state pin-in-progress mode (`off | jobs | all`). */
+    val pinInProgressMode: PinInProgressMode = PinInProgressMode.OFF,
+    /** Keep unread sessions visible beyond the preview limit (web default `true`). */
+    val keepUnreadSessionsVisible: Boolean = true,
+    /** Compact row presentation (smaller icon, tighter padding, no subtitle line). */
+    val compactRows: Boolean = false,
+    /** Show corner presence badge on session avatar (web default `true`). */
+    val showPresenceBadge: Boolean = true,
     /** Directory-grouped layout (web is always grouped; Android keeps flat as the toggle-off state). */
     val grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
     /** Unread sessions on this hub (drives the mark-all-read affordance). */
     val unreadCount: Int = 0,
     /** Hub advertises the AI title-suggestion endpoint (health capability). */
     val titleSuggestionAvailable: Boolean = false,
+    /** Hub `githubPrAwareness.enabled` (shows PR chips & Link PR menu actions). */
+    val githubPrAwarenessEnabled: Boolean = false,
+    /** Hub `prChipDisplay` profile overrides. */
+    val prChipDisplay: PrChipDisplayProfile? = null,
     /** Transient date-range lens (web `customStart`/`customEnd` `useState`); null = off, never persisted. */
     val dateRange: SessionDateRange? = null,
     /** Transient "Show" filter; the open session always stays listed. */
     val statusFilter: SessionListStatus = SessionListStatus.All,
     /** Transient unread lens; the open session always stays listed. */
     val unreadOnly: Boolean = false,
+    /** Transient working lens (`thinking == true`); the open session always stays listed. */
+    val workingOnly: Boolean = false,
+    /** Transient scratchlist lens (sessions that have scratchlist entries). */
+    val scratchlistOnly: Boolean = false,
+    /** Archivable live non-bot session counts per directory group key. */
+    val archivableGroupCounts: Map<String, Int> = emptyMap(),
     /**
      * Persisted sort key + Active first (ignored while searching). Defaults to
      * the uncustomized order so the toolbar dot never flashes before prefs load.
@@ -234,7 +261,12 @@ data class SessionListUiState(
 ) {
     val hasMachineFilters: Boolean get() = machineFilters.size >= 2
     val hasActiveFilters: Boolean
-        get() = activeMachineFilter != null || dateRange != null || statusFilter != SessionListStatus.All || unreadOnly
+        get() = activeMachineFilter != null ||
+            dateRange != null ||
+            statusFilter != SessionListStatus.All ||
+            unreadOnly ||
+            workingOnly ||
+            scratchlistOnly
 
     /** Filters or a non-default order: the toolbar button carries a dot (web). */
     val isCustomized: Boolean get() = hasActiveFilters || !order.isDefault
@@ -258,10 +290,15 @@ private data class LensesSnapshot(
     val showUnreadOnly: Boolean = false,
     val showActiveOnly: Boolean = false,
     val pinInProgress: Boolean = false,
+    val pinInProgressMode: PinInProgressMode = PinInProgressMode.OFF,
+    val keepUnreadSessionsVisible: Boolean = true,
+    val compactRows: Boolean = false,
+    val showPresenceBadge: Boolean = true,
     val grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
     val titleSuggestionAvailable: Boolean = false,
     val sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
     val detailedStatus: Boolean = false,
+    val features: FeaturesResponse? = null,
 )
 
 /** Quiet, transient connection states (the failed-refresh offline notice is [SessionListUiState.isOffline]). */
@@ -323,19 +360,46 @@ class SessionListViewModel(
     private val showActiveSessionsOnly: Flow<Boolean> = flowOf(false),
     /** "Pin in-progress sessions" of Display settings (web `pinInProgressSessions`, mode "all"). */
     private val pinInProgressSessions: Flow<Boolean> = flowOf(false),
+    /** Full 3-mode pin-in-progress flow (`off | jobs | all`); supersedes [pinInProgressSessions] when provided. */
+    private val pinInProgressModeFlow: Flow<PinInProgressMode>? = null,
+    /** Keep unread sessions visible past preview limit (web default `true`). */
+    private val keepUnreadSessionsVisibleFlow: Flow<Boolean> = flowOf(true),
+    /** Compact rows preference (smaller icon, no subtitle). */
+    private val compactRowsFlow: Flow<Boolean> = flowOf(false),
+    /** Presence badge visibility on session icon. */
+    private val showPresenceBadgeFlow: Flow<Boolean> = flowOf(true),
     /** "Sessions Before Folding" of Display settings (web `sessionPreviewLimit`). */
     private val sessionPreviewLimit: Flow<Int> = flowOf(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT),
     /** "Status: detailed" of Display settings (web `sessionListStatusMode === 'detailed'`). */
     private val detailedStatus: Flow<Boolean> = flowOf(false),
+    /** Shared hub `/api/features` state (`githubPrAwareness`, `prChipDisplay`). */
+    private val features: StateFlow<FeaturesResponse?> = MutableStateFlow(null),
+    /** Triggers a background `/api/features` refresh on entry / pull-to-refresh. */
+    private val onRefreshFeatures: (() -> Unit)? = null,
+    /** Hub bot summaries (`GET /api/bots`). */
+    private val botStore: BotStore? = null,
+    /** Checks agent availability on a machine for CreateBotDialog. */
+    private val botAgentAvailability: (suspend (String) -> AgentAvailabilityResponse)? = null,
+    /** Lists session ids with scratchlist entries (`GET /api/sessions/scratchlist-status`). */
+    private val fetchScratchlistSessionIds: (suspend () -> List<String>)? = null,
+    private val onSyncCodex: (suspend (app.hapi.protocol.wire.CodexDesktopSyncRequest) -> app.hapi.protocol.wire.CodexDesktopScriptResponse)? = null,
+    private val onSyncPi: (suspend (app.hapi.protocol.wire.PiImportSessionsRequest) -> app.hapi.protocol.wire.PiImportSessionsResponse)? = null,
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
     private val unreadOnly = MutableStateFlow(false)
+    private val workingOnly = MutableStateFlow(false)
+    private val scratchlistOnly = MutableStateFlow(false)
+    private val scratchlistSessionIds = MutableStateFlow<Set<String>>(emptySet())
     private val searchQuery = MutableStateFlow("")
     private val selectedSessionId = MutableStateFlow<String?>(null)
     private val showUnreadOnly = MutableStateFlow(false)
     private val showActiveOnly = MutableStateFlow(false)
     private val pinInProgress = MutableStateFlow(false)
+    private val pinInProgressMode = MutableStateFlow(PinInProgressMode.OFF)
+    private val keepUnreadSessionsVisible = MutableStateFlow(true)
+    private val compactRows = MutableStateFlow(false)
+    private val showPresenceBadge = MutableStateFlow(true)
     private val grouped = MutableStateFlow(SessionDisplayPrefs.DEFAULT_GROUPED)
     private val previewLimit = MutableStateFlow(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT)
     private val detailed = MutableStateFlow(false)
@@ -350,6 +414,9 @@ class SessionListViewModel(
     private val lastRefreshedAt = MutableStateFlow<Long?>(null)
     private val connectionStatus = delayedConnectionStatus(connectionState)
         .stateIn(scope, SharingStarted.Eagerly, null)
+
+    val botListState: StateFlow<BotListState> = botStore?.bots ?: MutableStateFlow(BotListState.Unsupported)
+    val machinesList: StateFlow<List<Machine>> get() = machineStore.machines
 
     /** Transient date-range lens; null = no date filtering (web: unpersisted `useState`). */
     private val dateRange = MutableStateFlow<SessionDateRange?>(null)
@@ -376,6 +443,9 @@ class SessionListViewModel(
      * still shows it.
      */
     val archived: SharedFlow<ArchivedSession> = _archived.asSharedFlow()
+
+    private val _notices = MutableSharedFlow<SessionListNotice>(extraBufferCapacity = 4)
+    val notices: SharedFlow<SessionListNotice> = _notices.asSharedFlow()
 
     /** Hub capability `titleSuggestion` (drives the rename dialog's Suggest button). */
     private val _titleSuggestionAvailable = MutableStateFlow(false)
@@ -487,7 +557,24 @@ class SessionListViewModel(
         // previews construct without them and keep the defaults.
         // Undispatched, so that a first value is there before anything else
         // sets these (a test's `setPinInProgress`, say) — a later value still wins.
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { pinInProgressSessions.distinctUntilChanged().collect { pinInProgress.value = it } }
+        if (pinInProgressModeFlow != null) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                pinInProgressModeFlow.distinctUntilChanged().collect { mode ->
+                    pinInProgressMode.value = mode
+                    pinInProgress.value = mode != PinInProgressMode.OFF
+                }
+            }
+        } else {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                pinInProgressSessions.distinctUntilChanged().collect { enabled ->
+                    pinInProgress.value = enabled
+                    pinInProgressMode.value = if (enabled) PinInProgressMode.ALL else PinInProgressMode.OFF
+                }
+            }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { keepUnreadSessionsVisibleFlow.distinctUntilChanged().collect { keepUnreadSessionsVisible.value = it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { compactRowsFlow.distinctUntilChanged().collect { compactRows.value = it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { showPresenceBadgeFlow.distinctUntilChanged().collect { showPresenceBadge.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { sessionPreviewLimit.distinctUntilChanged().collect { previewLimit.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { detailedStatus.distinctUntilChanged().collect { detailed.value = it } }
         // Only while a running job is on the list (web `listClockTick`): then a job goes stale — or its heartbeat comes back — between events.
@@ -588,14 +675,44 @@ class SessionListViewModel(
             lastRefreshedAt,
             connectionStatus,
         ) { chrome, refreshedAt, status -> chrome.copy(lastRefreshedAt = refreshedAt, connectionStatus = status) },
-        combine(showUnreadOnly, showActiveOnly, pinInProgress, grouped, _titleSuggestionAvailable) {
-                unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion ->
-                LensesSnapshot(unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion)
-        }.combine(combine(previewLimit, detailed) { limit, isDetailed -> limit to isDetailed }) { lenses, (limit, isDetailed) ->
-            lenses.copy(sessionPreviewLimit = limit, detailedStatus = isDetailed)
-        }.combine(clockTick) { lenses, _ -> lenses },
+        combine(showUnreadOnly, showActiveOnly, pinInProgressMode, grouped, _titleSuggestionAvailable) {
+                unreadOnly, activeOnly, pinMode, groupedMode, titleSuggestion ->
+                LensesSnapshot(
+                    showUnreadOnly = unreadOnly,
+                    showActiveOnly = activeOnly,
+                    pinInProgress = pinMode != PinInProgressMode.OFF,
+                    pinInProgressMode = pinMode,
+                    grouped = groupedMode,
+                    titleSuggestionAvailable = titleSuggestion,
+                )
+        }.combine(combine(previewLimit, detailed, features) { limit, isDetailed, hubFeatures ->
+            Triple(limit, isDetailed, hubFeatures)
+        }) { lenses, (limit, isDetailed, hubFeatures) ->
+            lenses.copy(sessionPreviewLimit = limit, detailedStatus = isDetailed, features = hubFeatures)
+        }.combine(combine(keepUnreadSessionsVisible, compactRows, showPresenceBadge) { keepUnread, compact, badge ->
+            Triple(keepUnread, compact, badge)
+        }) { lenses, (keepUnread, compact, badge) ->
+            lenses.copy(
+                keepUnreadSessionsVisible = keepUnread,
+                compactRows = compact,
+                showPresenceBadge = badge,
+            )
+        }.combine(
+            combine(workingOnly, scratchlistOnly, scratchlistSessionIds) { working, scratchOnly, scratchIds ->
+                Triple(working, scratchOnly, scratchIds)
+            },
+        ) { lenses, (working, scratchOnly, scratchIds) ->
+            lenses to Triple(working, scratchOnly, scratchIds)
+        }.combine(clockTick) { pair, _ -> pair },
         orderStore.order,
-    ) { (sessions, machines, lastSeen), selection, chrome, lenses, order ->
+    ) { (sessions, machines, lastSeen), selection, chrome, (lenses, extraFilters), order ->
+        val (workingOnlyFlag, scratchOnlyFlag, scratchIds) = extraFilters
+        val botOwnedIds = (botStore?.bots?.value as? app.hapi.data.store.BotListState.Loaded)
+            ?.bots
+            ?.mapNotNull { it.homeChatSessionId }
+            ?.toSet()
+            .orEmpty()
+        val archivableCounts = buildArchivableGroupCounts(sessions, botOwnedIds)
         buildUiState(
             sessions = sessions,
             machines = machines,
@@ -612,11 +729,15 @@ class SessionListViewModel(
             showUnreadOnly = lenses.showUnreadOnly,
             showActiveOnly = lenses.showActiveOnly,
             pinInProgress = lenses.pinInProgress,
+            pinInProgressMode = lenses.pinInProgressMode,
             grouped = lenses.grouped,
             titleSuggestionAvailable = lenses.titleSuggestionAvailable,
             dateRange = chrome.dateRange,
             statusFilter = selection.statusFilter,
             unreadOnly = selection.unreadOnly,
+            workingOnly = workingOnlyFlag,
+            scratchlistOnly = scratchOnlyFlag,
+            scratchlistIds = scratchIds,
             order = order,
             sessionPreviewLimit = lenses.sessionPreviewLimit,
             detailedStatus = lenses.detailedStatus,
@@ -624,6 +745,14 @@ class SessionListViewModel(
             lastRefreshedAt = chrome.lastRefreshedAt,
             connectionStatus = chrome.connectionStatus,
             selectedSessionId = selection.selectedSessionId,
+            githubPrAwarenessEnabled = lenses.features?.githubPrAwareness?.enabled == true,
+            prChipDisplay = lenses.features?.prChipDisplay,
+            keepUnreadSessionsVisible = lenses.keepUnreadSessionsVisible,
+            compactRows = lenses.compactRows,
+            showPresenceBadge = lenses.showPresenceBadge,
+            workingOnly = workingOnlyFlag,
+            scratchlistOnly = scratchOnlyFlag,
+            archivableGroupCounts = archivableCounts,
         )
     }.stateIn(
         scope = scope,
@@ -664,6 +793,8 @@ class SessionListViewModel(
      */
     fun refresh(showIndicator: Boolean = true) {
         refreshTimeZone()
+        onRefreshFeatures?.invoke()
+        botStore?.refreshNow()
         if (refreshJob?.isActive == true) {
             if (showIndicator) isRefreshing.value = true
             return
@@ -727,6 +858,7 @@ class SessionListViewModel(
      */
     fun setPinInProgress(enabled: Boolean) {
         pinInProgress.value = enabled
+        pinInProgressMode.value = if (enabled) PinInProgressMode.ALL else PinInProgressMode.OFF
     }
 
     /**
@@ -840,6 +972,22 @@ class SessionListViewModel(
         unreadOnly.value = enabled
     }
 
+    /** Web "Working only" lens (transient). */
+    fun setWorkingOnly(enabled: Boolean) {
+        workingOnly.value = enabled
+    }
+
+    /** Web "Has scratchlist" lens (transient). */
+    fun setScratchlistOnly(enabled: Boolean) {
+        scratchlistOnly.value = enabled
+        if (enabled && fetchScratchlistSessionIds != null) {
+            scope.launch {
+                runCatching { fetchScratchlistSessionIds.invoke() }
+                    .onSuccess { ids -> scratchlistSessionIds.value = ids.toSet() }
+            }
+        }
+    }
+
     /** Persisted sort key (app-wide). */
     fun setSort(sort: SessionListSort) {
         scope.launch { orderStore.setSort(sort) }
@@ -856,6 +1004,8 @@ class SessionListViewModel(
         dateRange.value = null
         statusFilter.value = SessionListStatus.All
         unreadOnly.value = false
+        workingOnly.value = false
+        scratchlistOnly.value = false
     }
 
     /**
@@ -868,6 +1018,11 @@ class SessionListViewModel(
             orderStore.setSort(SessionListOrder.Default.sort)
             orderStore.setActiveFirst(SessionListOrder.Default.activeFirst)
         }
+    }
+
+    /** Sync the selected row highlight without firing a read acknowledgement. */
+    fun setSelectedSessionId(sessionId: String?) {
+        selectedSessionId.value = sessionId
     }
 
     /** Keep the selected row visible under list filters; reading is acknowledged by the transcript. */
@@ -914,6 +1069,64 @@ class SessionListViewModel(
         }
     }
 
+    /** `POST /sessions/:id/archive` for every live non-bot session in [groupKey] (web `ProjectGroupRow` Archive all). */
+    fun archiveDirectoryGroup(groupKey: String) {
+        val botOwnedIds = (botStore?.bots?.value as? app.hapi.data.store.BotListState.Loaded)
+            ?.bots
+            ?.mapNotNull { it.homeChatSessionId }
+            ?.toSet()
+            .orEmpty()
+        val targets = sessionStore.sessions.value.filter { summary ->
+            SessionDirectoryGroups.keyOf(summary) == groupKey &&
+                isSessionArchivable(summary) &&
+                summary.id !in botOwnedIds
+        }
+        if (targets.isEmpty()) return
+        scope.launch {
+            var firstFailure: Throwable? = null
+            var succeeded = 0
+            targets.forEach { summary ->
+                try {
+                    sessionStore.archiveSession(summary.id)
+                    succeeded += 1
+                    _archived.tryEmit(ArchivedSession(summary.id, sessionTitle(summary)))
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (error: Exception) {
+                    if (firstFailure == null) firstFailure = error
+                }
+            }
+            val failed = targets.size - succeeded
+            if (failed > 0 && firstFailure != null) {
+                val err = firstFailure as Exception
+                _errors.tryEmit(
+                    SessionListError.ArchiveFailed(
+                        targets.first().id,
+                        formatArchiveError(err),
+                        hubNeverAnswered(err),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun isSessionArchivable(summary: SessionSummary): Boolean =
+        summary.active || summary.metadata?.lifecycleState in setOf("running", "idle")
+
+    private fun buildArchivableGroupCounts(
+        sessions: List<SessionSummary>,
+        botOwnedIds: Set<String>,
+    ): Map<String, Int> {
+        val counts = HashMap<String, Int>()
+        sessions.forEach { summary ->
+            if (isSessionArchivable(summary) && summary.id !in botOwnedIds) {
+                val key = SessionDirectoryGroups.keyOf(summary)
+                counts[key] = (counts[key] ?: 0) + 1
+            }
+        }
+        return counts
+    }
+
     /** `POST /sessions/:id/archive` with optimistic removal; failures surface on [errors] (web `formatArchiveError`). */
     fun archiveSession(sessionId: String) {
         val title = sessionStore.sessions.value.firstOrNull { it.id == sessionId }?.let(::sessionTitle)
@@ -958,6 +1171,30 @@ class SessionListViewModel(
     suspend fun suggestSessionTitle(sessionId: String): String =
         sessionStore.suggestSessionTitle(sessionId)
 
+    /** `POST /sessions/:id/external-refs/upsert` — links or updates the primary GitHub PR. */
+    suspend fun upsertExternalRef(sessionId: String, ref: GithubPrExternalRef) {
+        runOnScope(scope) { sessionStore.upsertExternalRef(sessionId, ref) }
+    }
+
+    /** `POST /sessions/:id/external-refs/remove-primary` — unlinks the primary GitHub PR. */
+    suspend fun removePrimaryExternalRef(sessionId: String) {
+        runOnScope(scope) { sessionStore.removePrimaryExternalRef(sessionId) }
+    }
+
+    fun refreshBots() {
+        botStore?.refreshNow()
+    }
+
+    suspend fun archiveBot(botId: String) {
+        botStore?.archiveBot(botId) ?: error("bots not wired")
+    }
+
+    suspend fun createBot(request: CreateBotRequest): BotSummary =
+        botStore?.createBot(request) ?: error("bots not wired")
+
+    suspend fun checkBotAgentAvailability(machineId: String): AgentAvailabilityResponse =
+        botAgentAvailability?.invoke(machineId) ?: error("agent availability not wired")
+
     /**
      * `DELETE /sessions/:id` with optimistic removal — suspending so the delete
      * dialog stays open until the hub answers and shows a refusal inline (web
@@ -966,6 +1203,70 @@ class SessionListViewModel(
      */
     suspend fun deleteSession(sessionId: String) {
         runOnScope(scope) { sessionStore.deleteSession(sessionId) }
+    }
+
+    fun syncCodexSession(summary: SessionSummary) {
+        val syncCall = onSyncCodex ?: return
+        val codexId = summary.metadata?.agentSessionId?.takeIf { it.isNotBlank() } ?: return
+        if (summary.active || summary.metadata?.flavor != "codex") return
+        scope.launch {
+            try {
+                val res = syncCall(
+                    app.hapi.protocol.wire.CodexDesktopSyncRequest(
+                        sessionIds = listOf(codexId),
+                        cwd = summary.metadata?.path,
+                        machineId = summary.metadata?.machineId,
+                    ),
+                )
+                if (!res.success) {
+                    _notices.tryEmit(SessionListNotice.SyncFailed(res.error))
+                    return@launch
+                }
+                sessionStore.refresh()
+                _notices.tryEmit(SessionListNotice.CodexSynced((res.syncedCount ?: 1).toLong()))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                _notices.tryEmit(SessionListNotice.SyncFailed(e.message))
+            }
+        }
+    }
+
+    fun syncPiSession(summary: SessionSummary) {
+        val syncCall = onSyncPi ?: return
+        val piId = summary.metadata?.agentSessionId?.takeIf { it.isNotBlank() } ?: return
+        if (summary.active || summary.metadata?.flavor != "pi") return
+        scope.launch {
+            try {
+                val res = syncCall(
+                    app.hapi.protocol.wire.PiImportSessionsRequest(
+                        sessionIds = listOf(piId),
+                        cwd = summary.metadata?.path,
+                        machineId = summary.metadata?.machineId,
+                    ),
+                )
+                val imported = res.results.firstOrNull { it.piSessionId == piId }
+                val err = imported?.error
+                if (err != null) {
+                    when (err.code) {
+                        "transcript_diverged" -> _notices.tryEmit(SessionListNotice.SyncPiDiverged)
+                        "session_active" -> _notices.tryEmit(SessionListNotice.SyncPiActive)
+                        else -> _notices.tryEmit(SessionListNotice.SyncFailed(err.message))
+                    }
+                    return@launch
+                }
+                if (imported == null) {
+                    _notices.tryEmit(SessionListNotice.SyncFailed(res.error))
+                    return@launch
+                }
+                sessionStore.refresh()
+                _notices.tryEmit(SessionListNotice.PiSynced(imported.appended ?: 0L))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                _notices.tryEmit(SessionListNotice.SyncFailed(e.message))
+            }
+        }
     }
 
     /**
@@ -1003,11 +1304,15 @@ class SessionListViewModel(
         showUnreadOnly: Boolean,
         showActiveOnly: Boolean = false,
         pinInProgress: Boolean = false,
+        pinInProgressMode: PinInProgressMode = if (pinInProgress) PinInProgressMode.ALL else PinInProgressMode.OFF,
         grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
         titleSuggestionAvailable: Boolean = false,
         dateRange: SessionDateRange? = null,
         statusFilter: SessionListStatus = SessionListStatus.All,
         unreadOnly: Boolean = false,
+        workingOnly: Boolean = false,
+        scratchlistOnly: Boolean = false,
+        scratchlistIds: Set<String> = emptySet(),
         order: SessionListOrder = SessionListOrder.Base,
         sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
         detailedStatus: Boolean = false,
@@ -1091,7 +1396,9 @@ class SessionListViewModel(
         val visible = machineScoped.filter { summary ->
             summary.id == selectedSessionId || (
                 statusFilter.includes(summary) &&
-                    (!unreadOnly || LastSeenStore.isUnread(summary, lastSeen))
+                    (!unreadOnly || LastSeenStore.isUnread(summary, lastSeen)) &&
+                    (!workingOnly || summary.thinking) &&
+                    (!scratchlistOnly || summary.id in scratchlistIds)
                 )
         }
 
@@ -1160,7 +1467,7 @@ class SessionListViewModel(
             rows = rows,
             sections = buildSessionSections(
                 rows = rows,
-                pinInProgress = pinInProgress,
+                pinInProgressMode = pinInProgressMode,
                 grouped = grouped,
                 isSearching = searchQuery.isNotBlank(),
                 selectedSessionId = selectedSessionId,
@@ -1176,7 +1483,8 @@ class SessionListViewModel(
             searchQuery = searchQuery,
             showUnreadOnly = showUnreadOnly,
             showActiveOnly = showActiveOnly,
-            pinInProgress = pinInProgress,
+            pinInProgress = pinInProgressMode != PinInProgressMode.OFF,
+            pinInProgressMode = pinInProgressMode,
             grouped = grouped,
             unreadCount = sessions.count { LastSeenStore.isUnread(it, lastSeen) },
             titleSuggestionAvailable = titleSuggestionAvailable,
@@ -1201,7 +1509,7 @@ class SessionListViewModel(
      */
     private fun buildSessionSections(
         rows: List<SessionRowUi>,
-        pinInProgress: Boolean,
+        pinInProgressMode: PinInProgressMode,
         grouped: Boolean,
         isSearching: Boolean,
         selectedSessionId: String?,
@@ -1214,7 +1522,7 @@ class SessionListViewModel(
         if (grouped) {
             return buildGroupedSections(
                 rows = rows,
-                pinInProgress = pinInProgress,
+                pinInProgressMode = pinInProgressMode,
                 isSearching = isSearching,
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
@@ -1225,12 +1533,14 @@ class SessionListViewModel(
             )
         }
         val buckets = SessionBuckets.bucketSessionRows(rows, nowMs)
+        val floatedRows = floatedRowsFor(buckets, pinInProgressMode)
         val body = rows.drop(buckets.pinned.size)
         return buildList {
             if (buckets.pinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, buckets.pinned))
-            if (pinInProgress) {
-                inProgressSection(buckets)?.let { add(it) }
-                if (buckets.rest.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RECENT, buckets.rest))
+            if (pinInProgressMode != PinInProgressMode.OFF) {
+                inProgressSection(buckets, pinInProgressMode)?.let { add(it) }
+                val unpinnedRest = body - floatedRows.toSet()
+                if (unpinnedRest.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RECENT, unpinnedRest))
             } else if (body.isNotEmpty()) {
                 // Off, nothing floats and the body is the list itself, in its order.
                 add(SessionSectionUi(SessionSectionKind.RECENT, body))
@@ -1238,13 +1548,23 @@ class SessionListViewModel(
         }
     }
 
-    /** The In-progress section over [buckets]: jobs, then working, then pending — null when nothing floats. */
-    private fun inProgressSection(buckets: SessionBucketsUi): SessionSectionUi? {
-        val parts = listOf(
-            SessionBucketUi(RunningBucket.JOBS, buckets.jobs),
-            SessionBucketUi(RunningBucket.WORKING, buckets.working),
-            SessionBucketUi(RunningBucket.PENDING, buckets.pending),
-        ).filter { it.rows.isNotEmpty() }
+    private fun floatedRowsFor(buckets: SessionBucketsUi, mode: PinInProgressMode): List<SessionRowUi> = when (mode) {
+        PinInProgressMode.OFF -> emptyList()
+        PinInProgressMode.JOBS -> buckets.jobs
+        PinInProgressMode.ALL -> buckets.jobs + buckets.working + buckets.pending
+    }
+
+    /** The In-progress section over [buckets] according to [mode] — null when nothing floats. */
+    private fun inProgressSection(buckets: SessionBucketsUi, mode: PinInProgressMode): SessionSectionUi? {
+        val parts = when (mode) {
+            PinInProgressMode.OFF -> emptyList()
+            PinInProgressMode.JOBS -> listOf(SessionBucketUi(RunningBucket.JOBS, buckets.jobs))
+            PinInProgressMode.ALL -> listOf(
+                SessionBucketUi(RunningBucket.JOBS, buckets.jobs),
+                SessionBucketUi(RunningBucket.WORKING, buckets.working),
+                SessionBucketUi(RunningBucket.PENDING, buckets.pending),
+            )
+        }.filter { it.rows.isNotEmpty() }
         if (parts.isEmpty()) return null
         return SessionSectionUi(
             kind = SessionSectionKind.IN_PROGRESS,
@@ -1261,7 +1581,7 @@ class SessionListViewModel(
      */
     private fun buildGroupedSections(
         rows: List<SessionRowUi>,
-        pinInProgress: Boolean,
+        pinInProgressMode: PinInProgressMode,
         isSearching: Boolean,
         selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean>,
@@ -1271,8 +1591,12 @@ class SessionListViewModel(
         nowMs: () -> Long,
     ): List<SessionSectionUi> {
         val globalPinned = rows.filter { it.summary.globalPinned == true }
-        val buckets = if (pinInProgress) SessionBuckets.bucketSessionRows(rows - globalPinned.toSet(), nowMs) else null
-        val floated = buckets?.let { listOf(it.jobs, it.working, it.pending) }?.flatten().orEmpty()
+        val buckets = if (pinInProgressMode != PinInProgressMode.OFF) {
+            SessionBuckets.bucketSessionRows(rows - globalPinned.toSet(), nowMs)
+        } else {
+            null
+        }
+        val floated = buckets?.let { floatedRowsFor(it, pinInProgressMode) }.orEmpty()
         val remaining = rows - globalPinned.toSet() - floated.toSet()
 
         val groups = if (isSearching) {
@@ -1296,7 +1620,7 @@ class SessionListViewModel(
 
         return buildList {
             if (globalPinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, globalPinned))
-            buckets?.let { inProgressSection(it)?.let { add(it) } }
+            buckets?.let { inProgressSection(it, pinInProgressMode)?.let { add(it) } }
             ordered.forEach { group ->
                 // Multi-machine unfiltered view: disambiguate same-named
                 // directories across machines by suffixing the machine label
@@ -1451,6 +1775,14 @@ enum class PinMode(val wire: String) {
 
 /** A session the hub archived, and what its row was called (web `getSessionTitle` at the time). */
 data class ArchivedSession(val id: String, val title: String)
+
+sealed interface SessionListNotice {
+    data class CodexSynced(val count: Long) : SessionListNotice
+    data class PiSynced(val count: Long) : SessionListNotice
+    data object SyncPiDiverged : SessionListNotice
+    data object SyncPiActive : SessionListNotice
+    data class SyncFailed(val detail: String?) : SessionListNotice
+}
 
 sealed interface SessionListError {
     val sessionId: String

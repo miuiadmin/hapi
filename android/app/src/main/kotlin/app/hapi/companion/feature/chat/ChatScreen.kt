@@ -59,6 +59,7 @@ import androidx.compose.runtime.remember
 
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -69,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -97,17 +99,31 @@ import app.hapi.companion.feature.chat.composer.ComposerStatus
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
+import app.hapi.companion.feature.chat.trace.SessionOpenTraceDialog
+import app.hapi.companion.feature.chat.voice.VoiceAssistantController
+import app.hapi.companion.feature.chat.voice.VoiceAssistantState
+import app.hapi.companion.feature.chat.voice.VoiceStatusBar
+import app.hapi.companion.feature.settings.ChatShortcutAction
+import app.hapi.companion.feature.settings.ChatShortcuts
+import app.hapi.companion.feature.settings.VoiceInputMode
 import app.hapi.companion.feature.chat.composer.displayedPermissionMode
+import app.hapi.protocol.catalog.PermissionMode
+import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
 import app.hapi.companion.feature.sessions.DeleteSessionDialog
+import app.hapi.companion.feature.sessions.LinkPrDialog
+import app.hapi.companion.feature.sessions.LinkedPrMenuInfo
+import app.hapi.companion.feature.sessions.LinkedPrMenuSection
+import app.hapi.companion.feature.sessions.linkedPrMenuInfo
 import app.hapi.companion.feature.sessions.words
 import app.hapi.companion.feature.sessions.CursorReopenGateReason
 import app.hapi.companion.feature.sessions.RenameSessionDialog
 import app.hapi.companion.feature.sessions.SessionExportDialog
 import app.hapi.companion.feature.sessions.SessionExportSupport
+import app.hapi.protocol.wire.getPrimaryGithubPrRef
 import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
@@ -182,6 +198,12 @@ internal fun ChatScreen(
     toasts: HapiToastHostState = LocalHapiToasts.current,
     /** null ⇒ mic button hidden (tests / previews without a controller). */
     dictation: DictationController? = null,
+    /** null ⇒ voice assistant mode unavailable (tests / previews). */
+    voiceAssistant: VoiceAssistantController? = null,
+    /** Active voice mode (`ASSISTANT` vs `DICTATION`). */
+    voiceInputMode: VoiceInputMode = VoiceInputMode.DICTATION,
+    /** Hardware keyboard shortcuts for chat actions. */
+    chatShortcuts: ChatShortcuts = ChatShortcuts.DEFAULT,
     /** Top-bar folder icon → session files browser (B-M4c). */
     onOpenFiles: () -> Unit = {},
     /** Markdown file citations → file viewer (full mode; optional line hint). */
@@ -247,14 +269,20 @@ internal fun ChatScreen(
         if (cursorReopenGate.probeUnverified) stringResource(R.string.sessions_reopen_cursor_unverified) else null
     var configSheetOpen by remember { mutableStateOf(false) }
     var renameDialogOpen by remember { mutableStateOf(false) }
+    var linkPrDialogOpen by remember { mutableStateOf(false) }
     // The title the delete dialog was opened with: while its request is on its way the store
     // has already let the session go, and the dialog must keep saying what it is deleting.
     var deleteDialogTitle by remember { mutableStateOf<String?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
+    var openTraceDialogOpen by remember { mutableStateOf(false) }
+    var branchPoint by remember { mutableStateOf<Pair<String?, String?>?>(null) }
     // Web terminalVisible (SessionChat state): survives rotation, resets on a
     // fresh app entry like the web's per-mount useState.
     var agentTerminalVisible by rememberSaveable { mutableStateOf(false) }
     var outlineSheetOpen by remember { mutableStateOf(false) }
+    var ledgerSheetOpen by rememberSaveable { mutableStateOf(false) }
+    val homeBot by viewModel.homeBot.collectAsState()
+    val botLedgerTicks by viewModel.botLedgerTicks.collectAsState()
     // Web `pendingOpen`: the panel of what waits — messages sent while the agent
     // works, sends scheduled ahead — opens over the conversation from its right
     // edge. Closed every time the session is opened.
@@ -319,9 +347,13 @@ internal fun ChatScreen(
             )
         }
     }
-    // ------------------------------------------------------------ dictation --
+    // ------------------------------------------------------------ dictation & voice assistant --
     val dictationState = dictation?.state?.collectAsState()?.value ?: DictationState.Idle
     val dictationAvailable = dictation?.isAvailable?.collectAsState()?.value ?: false
+    val voiceAssistantState = voiceAssistant?.state?.collectAsState()?.value ?: VoiceAssistantState.Idle
+    var pendingVoiceAction by remember { mutableStateOf<String?>(null) }
+    val latestSessionTitle by rememberUpdatedState(state.header.title)
+    val latestSessionSubtitle by rememberUpdatedState(state.header.agentLabel)
     LaunchedEffect(dictation) {
         dictation?.refreshAvailability()
     }
@@ -350,15 +382,38 @@ internal fun ChatScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val action = pendingVoiceAction
+        pendingVoiceAction = null
         if (granted) {
-            dictation?.toggle()
+            if (action == "assistant") {
+                voiceAssistant?.toggle(latestSessionTitle, latestSessionSubtitle)
+            } else {
+                dictation?.toggle()
+            }
         } else {
             scope.launch {
                 toasts.showNotice(context.getString(R.string.chat_notice_mic_permission))
             }
         }
     }
+    val onToggleVoiceAssistant: () -> Unit = toggleVoice@{
+        val va = voiceAssistant ?: return@toggleVoice
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        when {
+            voiceAssistantState !is VoiceAssistantState.Idle && voiceAssistantState !is VoiceAssistantState.Error -> va.stop()
+            granted -> va.toggle(latestSessionTitle, latestSessionSubtitle)
+            else -> {
+                pendingVoiceAction = "assistant"
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
     val onDictationToggle: () -> Unit = toggle@{
+        if (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null) {
+            onToggleVoiceAssistant()
+            return@toggle
+        }
         val controller = dictation ?: return@toggle
         // Stopping never needs the permission; starting checks + requests it.
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -366,7 +421,10 @@ internal fun ChatScreen(
         when {
             dictationState !is DictationState.Idle -> controller.toggle()
             granted -> controller.toggle()
-            else -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            else -> {
+                pendingVoiceAction = "dictation"
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
     val slashSuggestions by viewModel.slashSuggestions.collectAsState()
@@ -506,6 +564,7 @@ internal fun ChatScreen(
             sendFailures = viewModel.sendFailures,
             sendResumeFailures = viewModel.sendResumeFailures,
             sendAwaitingCancel = viewModel.sendAwaitingCancel,
+            ensureFullMessage = viewModel::ensureFullMessageForBlock,
         )
     }
 
@@ -528,7 +587,66 @@ internal fun ChatScreen(
 
     Box(modifier.fillMaxSize()) {
     Scaffold(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                val chord = ChatShortcuts.shortcutFromComposeKeyEvent(event) ?: return@onPreviewKeyEvent false
+                val action = chatShortcuts.matchingAction(chord) ?: return@onPreviewKeyEvent false
+                when (action) {
+                    ChatShortcutAction.SEND -> {
+                        viewModel.sendMessage()
+                        true
+                    }
+                    ChatShortcutAction.PERMISSION -> {
+                        val modes = PermissionModes.forFlavor(configState.flavor)
+                        if (modes.isNotEmpty()) {
+                            val current = displayedPermissionMode(configState.permissionMode, configState.flavor)
+                                ?: modes.first()
+                            val idx = modes.indexOf(current).coerceAtLeast(0)
+                            viewModel.setPermissionMode(modes[(idx + 1) % modes.size])
+                        }
+                        true
+                    }
+                    ChatShortcutAction.PLAN_MODE -> {
+                        if (PermissionModes.isAllowedForFlavor(PermissionMode.Plan, configState.flavor)) {
+                            val current = displayedPermissionMode(configState.permissionMode, configState.flavor)
+                            val next = if (current == PermissionMode.Plan) PermissionMode.Default else PermissionMode.Plan
+                            viewModel.setPermissionMode(next)
+                        }
+                        true
+                    }
+                    ChatShortcutAction.MODEL -> {
+                        configSheetOpen = true
+                        true
+                    }
+                    ChatShortcutAction.EFFORT -> {
+                        val levels = listOf("low", "medium", "high", "max")
+                        val idx = levels.indexOf(configState.effort)
+                        viewModel.setEffort(levels[(idx + 1) % levels.size])
+                        true
+                    }
+                    ChatShortcutAction.EFFORT_DECREASE -> {
+                        val levels = listOf("low", "medium", "high", "max")
+                        val idx = levels.indexOf(configState.effort).let { if (it <= 0) 0 else it - 1 }
+                        viewModel.setEffort(levels[idx])
+                        true
+                    }
+                    ChatShortcutAction.EFFORT_INCREASE -> {
+                        val levels = listOf("low", "medium", "high", "max")
+                        val idx = levels.indexOf(configState.effort).let { if (it < 0) 0 else (it + 1).coerceAtMost(levels.lastIndex) }
+                        viewModel.setEffort(levels[idx])
+                        true
+                    }
+                    ChatShortcutAction.DICTATION -> {
+                        onDictationToggle()
+                        true
+                    }
+                    ChatShortcutAction.SCRATCHLIST -> {
+                        viewModel.setScratchlistMode(!viewModel.composerScratchlistMode.value)
+                        true
+                    }
+                }
+            },
         topBar = {
             ChatHeader(
                 header = state.header,
@@ -551,10 +669,24 @@ internal fun ChatScreen(
                 )
                 run {
                     val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
+                    val developerMode by viewModel.developerMode.collectAsState()
+                    val hubFeatures by viewModel.hubFeatures.collectAsState()
+                    val prAwarenessEnabled = hubFeatures?.githubPrAwareness?.enabled == true
+                    val linkedPr = if (prAwarenessEnabled) {
+                        linkedPrMenuInfo(state.header.externalRefs, hubFeatures?.prChipDisplay)
+                    } else {
+                        null
+                    }
                     // The concise view's switch in the settings page and this menu item are one stored preference.
                     val conciseView = LocalChatSettings.current.conciseView
                     SessionOverflowMenu(
                         active = state.header.active,
+                        linkedPr = linkedPr,
+                        onLinkPr = if (prAwarenessEnabled) {
+                            { linkPrDialogOpen = true }
+                        } else {
+                            null
+                        },
                         // Web terminalSupport gating: entry needs an active
                         // session AND a host that reports the capability.
                         onOpenTerminal = if (state.header.active && state.header.terminalSupported) onOpenTerminal else null,
@@ -574,6 +706,20 @@ internal fun ChatScreen(
                         },
                         onToggleConciseView = { viewModel.setConciseView(!conciseView) },
                         conciseViewEnabled = conciseView,
+                        onToggleVoiceAssistant = if (voiceAssistant != null) onToggleVoiceAssistant else null,
+                        voiceAssistantActive = voiceAssistantState is VoiceAssistantState.Connecting || voiceAssistantState is VoiceAssistantState.Connected,
+                        onOpenTrace = if (developerMode) {
+                            { openTraceDialogOpen = true }
+                        } else {
+                            null
+                        },
+                        onSyncCodex = if (state.header.canSyncCodex) viewModel::syncCodexFromDesktop else null,
+                        onSyncPi = if (state.header.canSyncPi) viewModel::syncPiFromLocal else null,
+                        onBranchConversation = if (state.header.machineId != null && !state.header.thinking) {
+                            { branchPoint = null to null }
+                        } else {
+                            null
+                        },
                         onRename = { renameDialogOpen = true },
                         onExport = if (sessionExport != null) {
                             { exportDialogOpen = true }
@@ -708,7 +854,11 @@ internal fun ChatScreen(
                                 make = TaskMaker { request, text, onDone -> viewModel.createTask(request, text, onDone) },
                                 history = if (viewModel.sessionId in taskHistoryBlind) null else viewModel.taskHistorySource(),
                             ),
-                            dictation = if (dictationAvailable) dictationState else null,
+                            dictation = if (dictationAvailable || (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null)) {
+                                dictationState
+                            } else {
+                                null
+                            },
                             onDictationToggle = onDictationToggle,
                             onDictationCancel = { dictation?.cancel() },
                             onOpenFiles = onOpenFiles,
@@ -755,6 +905,21 @@ internal fun ChatScreen(
                     // Metadata-driven via SSE, visible even while the transcript is
                     // still loading (#873).
                     cursorMigrationBanner?.let { CursorMigrationBanner(state = it) }
+                    voiceAssistant?.let { va ->
+                        VoiceStatusBar(
+                            state = voiceAssistantState,
+                            onToggleMute = va::toggleMute,
+                            onStop = va::stop,
+                            onDismissError = va::dismissError,
+                        )
+                    }
+                    homeBot?.let { bot ->
+                        BotLedgerBar(
+                            bot = bot,
+                            active = ledgerSheetOpen,
+                            onToggle = { ledgerSheetOpen = !ledgerSheetOpen },
+                        )
+                    }
                     // What the hub recorded about the model the session runs on (web `ModelFallbackNotice`):
                     // a stale plan or a fallback, each with a way to close it for that record.
                     if (modelNotes.shown) {
@@ -810,6 +975,11 @@ internal fun ChatScreen(
                             messageAggregates = state.messageAggregates,
                             onShowMessageInfo = { messageInfoBlock = it },
                             onShareTurn = { shareTurnBlock = it },
+                            onBranchMessage = if (state.header.machineId != null && !state.header.thinking) {
+                                { localId, msgId -> branchPoint = localId to msgId }
+                            } else {
+                                null
+                            },
                             // The message on its way to the agent, after the thread's own messages (web `PendingUserMessages`).
                             waitingRow = waiting.inThread,
                             waitingActions = WaitingRowActions(
@@ -928,6 +1098,35 @@ internal fun ChatScreen(
             onConfirmGenerated = { text -> viewModel.updateSessionSummary(text) },
         )
     }
+    if (linkPrDialogOpen) {
+        val primaryPr = getPrimaryGithubPrRef(state.header.externalRefs)
+        LinkPrDialog(
+            currentPrimaryLabel = primaryPr?.let { "${it.repo}#${it.number}" },
+            onUpsert = viewModel::upsertExternalRef,
+            onRemovePrimary = if (primaryPr != null) viewModel::removePrimaryExternalRef else null,
+            onDismiss = { linkPrDialogOpen = false },
+        )
+    }
+    if (openTraceDialogOpen) {
+        val trace by viewModel.openTrace.collectAsState()
+        SessionOpenTraceDialog(
+            trace = trace,
+            onDismiss = { openTraceDialogOpen = false },
+        )
+    }
+    branchPoint?.let { (localId, msgId) ->
+        BranchConversationDialog(
+            sourceAgent = state.header.flavor ?: "claude",
+            messageLocalId = localId,
+            messageId = msgId,
+            loadModels = viewModel::loadBranchModels,
+            onSubmit = { req ->
+                viewModel.branchConversation(req)
+                branchPoint = null
+            },
+            onDismiss = { branchPoint = null },
+        )
+    }
     deleteDialogTitle?.let { title ->
         DeleteSessionDialog(
             sessionTitle = title,
@@ -956,6 +1155,27 @@ internal fun ChatScreen(
         )
     }
     val conversationHistory by viewModel.conversationHistory.collectAsState()
+    conversationHistory.preview?.let { previewState ->
+        ForkPreviewDialog(
+            view = previewState.view,
+            prefixMayHaveMore = conversationHistory.hasMoreMessages || previewState.view.prefixTruncated,
+            stale = conversationHistory.previewStale,
+            loading = conversationHistory.previewLoading,
+            pending = conversationHistory.opPending,
+            onCancel = viewModel::dismissHistoryDialog,
+            onConfirm = viewModel::confirmHistoryAction,
+            refusal = conversationHistory.refusal,
+        )
+    }
+    val previewError = conversationHistory.previewError
+    if (previewError != null && conversationHistory.preview == null) {
+        ForkPreviewErrorDialog(
+            error = previewError,
+            loading = conversationHistory.previewLoading,
+            onRetry = viewModel::retryForkPreview,
+            onDismiss = viewModel::dismissHistoryDialog,
+        )
+    }
     conversationHistory.dialog?.let { action ->
         HistoryActionConfirmDialog(
             action = action,
@@ -994,6 +1214,27 @@ internal fun ChatScreen(
             onDismiss = { shareTurnBlock = null },
         )
     }
+    if (ledgerSheetOpen) {
+        homeBot?.let { bot ->
+            val ledgerVm = remember(bot.id, viewModel) { viewModel.createBotLedgerViewModel(bot) }
+            LaunchedEffect(ledgerVm, bot) {
+                ledgerVm?.seedBot(bot)
+            }
+            if (ledgerVm != null) {
+                val goneMsg = stringResource(R.string.bots_ledger_bot_gone)
+                BotLedgerSheet(
+                    viewModel = ledgerVm,
+                    ledgerTick = botLedgerTicks[bot.id] ?: 0L,
+                    onDismiss = { ledgerSheetOpen = false },
+                    onOpenSession = onOpenSession,
+                    onBotGone = {
+                        toasts.showNotice(goneMsg)
+                        viewModel.onBotGone()
+                    },
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -1009,6 +1250,8 @@ internal fun ChatScreen(
 @Composable
 private fun SessionOverflowMenu(
     active: Boolean,
+    linkedPr: LinkedPrMenuInfo? = null,
+    onLinkPr: (() -> Unit)? = null,
     onRename: () -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
@@ -1027,6 +1270,12 @@ private fun SessionOverflowMenu(
     /** null ⇒ no concise-view row (tests / previews). The web has it as a header button. */
     onToggleConciseView: (() -> Unit)? = null,
     conciseViewEnabled: Boolean = false,
+    onToggleVoiceAssistant: (() -> Unit)? = null,
+    voiceAssistantActive: Boolean = false,
+    onOpenTrace: (() -> Unit)? = null,
+    onSyncCodex: (() -> Unit)? = null,
+    onSyncPi: (() -> Unit)? = null,
+    onBranchConversation: (() -> Unit)? = null,
     /** null ⇒ hidden (hub has no translation provider and the session is off). */
     onToggleTranslateInput: (() -> Unit)? = null,
     translateInputEnabled: Boolean = false,
@@ -1038,16 +1287,87 @@ private fun SessionOverflowMenu(
         onClick = { open = true },
     )
     HapiActionMenu(expanded = open, onDismissRequest = { open = false }) {
+        if (linkedPr != null) {
+            LinkedPrMenuSection(info = linkedPr, onOpen = { open = false })
+        }
         HapiActionMenuHeading()
-        HapiActionMenuItem(
-            text = stringResource(R.string.sessions_action_rename),
-            icon = HapiIcons.Edit,
-            onClick = {
-                open = false
-                onRename()
-            },
-        )
-        HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_rename),
+                icon = HapiIcons.Edit,
+                onClick = {
+                    open = false
+                    onRename()
+                },
+            )
+            HapiActionMenuGap()
+        if (onToggleVoiceAssistant != null) {
+            HapiActionMenuItem(
+                text = stringResource(
+                    if (voiceAssistantActive) R.string.chat_voice_assistant_stop else R.string.chat_voice_assistant_start,
+                ),
+                icon = app.hapi.companion.ui.components.MicGlyph,
+                onClick = {
+                    open = false
+                    onToggleVoiceAssistant()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onOpenTrace != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_open_trace_menu),
+                icon = HapiIcons.Settings,
+                onClick = {
+                    open = false
+                    onOpenTrace()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onSyncCodex != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_sync_codex),
+                icon = HapiIcons.Sync,
+                onClick = {
+                    open = false
+                    onSyncCodex()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onSyncPi != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_sync_pi),
+                icon = HapiIcons.Sync,
+                onClick = {
+                    open = false
+                    onSyncPi()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onBranchConversation != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.branch_menu),
+                icon = HapiIcons.Fork,
+                onClick = {
+                    open = false
+                    onBranchConversation()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onLinkPr != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_menu_link_pr),
+                icon = HapiIcons.Edit,
+                onClick = {
+                    open = false
+                    onLinkPr()
+                },
+            )
+            HapiActionMenuGap()
+        }
         if (onOpenTerminal != null) {
             HapiActionMenuItem(
                 text = stringResource(R.string.chat_open_terminal),
@@ -1533,6 +1853,23 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         // Web `dialog.error.default` as the title, the reason under it (`handleToggleTranslateInput`); and the shortcut that did not clear.
         is ChatNotice.TranslateInputFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
         is ChatNotice.ClearConversationFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
+        is ChatNotice.CodexSynced -> HapiToastWords(
+            title = if (notice.count <= 0L) {
+                context.getString(R.string.chat_sync_no_new)
+            } else {
+                context.getString(R.string.chat_sync_codex_done, notice.count)
+            },
+        )
+        is ChatNotice.PiSynced -> HapiToastWords(
+            title = if (notice.count <= 0L) {
+                context.getString(R.string.chat_sync_no_new)
+            } else {
+                context.getString(R.string.chat_sync_pi_done, notice.count)
+            },
+        )
+        is ChatNotice.SyncFailed -> failedOrThat(R.string.chat_sync_failed, notice.detail)
+        ChatNotice.SyncPiDiverged -> says(R.string.chat_sync_pi_diverged)
+        ChatNotice.SyncPiActive -> says(R.string.chat_sync_pi_active)
         ChatNotice.SendCancelled -> says(R.string.chat_notice_send_cancelled)
         ChatNotice.SendCancelledUnconfirmed -> says(R.string.chat_notice_send_cancelled_unconfirmed)
         ChatNotice.SendCancelBusy -> says(R.string.chat_notice_send_cancel_busy)

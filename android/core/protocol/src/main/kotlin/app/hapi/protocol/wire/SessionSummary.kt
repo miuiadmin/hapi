@@ -11,7 +11,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class SessionSummary(
     val id: String,
-    val active: Boolean,
+    val active: Boolean = false,
     val thinking: Boolean = false,
     val activeAt: Long = 0,
     val updatedAt: Long = 0,
@@ -74,6 +74,10 @@ data class SessionSummaryMetadata(
     val codexImportedAt: Long? = null,
     /** The last model error the agent hit — the list row's amber mark. Gone once acknowledged. */
     val lastModelError: LastModelError? = null,
+    /** `metadata.externalRefs`: linked GitHub PRs and cached forge snapshots. */
+    val externalRefs: List<GithubPrExternalRef>? = null,
+    /** Set when this session was superseded/reopened/migrated into a newer session. */
+    val supersededBySessionId: String? = null,
 )
 
 /**

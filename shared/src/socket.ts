@@ -109,6 +109,42 @@ export const TerminalErrorPayloadSchema = z.object({
 })
 
 export type TerminalErrorPayload = z.infer<typeof TerminalErrorPayloadSchema>
+export const BlobPushRequestPayloadSchema = z.object({
+    sessionId: z.string().min(1),
+    ticket: z.string().regex(/^[0-9a-f]{64}$/),
+    kind: z.enum(['generated-image', 'session-file']),
+    imageId: z.string().min(1).optional(),
+    path: z.string().min(1).optional(),
+    maxBytes: z.number().int().positive().optional()
+})
+
+export type BlobPushRequestPayload = z.infer<typeof BlobPushRequestPayloadSchema>
+
+export const StreamKindSchema = z.enum(['text', 'reasoning'])
+export type StreamKind = z.infer<typeof StreamKindSchema>
+
+export const MessageStreamDeltaPayloadSchema = z.object({
+    sid: z.string().min(1),
+    streamId: z.string().min(1),
+    kind: StreamKindSchema,
+    seq: z.number().int().nonnegative(),
+    offset: z.number().int().nonnegative(),
+    delta: z.string(),
+    createdAt: z.number().optional()
+})
+
+export type MessageStreamDeltaPayload = z.infer<typeof MessageStreamDeltaPayloadSchema>
+
+export const MessageStreamEndPayloadSchema = z.object({
+    sid: z.string().min(1),
+    streamId: z.string().min(1),
+    kind: StreamKindSchema,
+    finalText: z.string().optional(),
+    localId: z.string().optional()
+})
+
+export type MessageStreamEndPayload = z.infer<typeof MessageStreamEndPayloadSchema>
+
 export const UpdateNewMessageBodySchema = z.object({
     t: z.literal('new-message'),
     sid: z.string(),
@@ -265,6 +301,8 @@ export interface ServerToClientEvents {
     // connection immediately instead of waiting out the socket.io
     // reconnection backoff (see ApiSessionClient.wake on the CLI side).
     'session-wake': (data: { sessionId: string }) => void
+    /** Ask a capable CLI to stream a raw binary blob directly to `/cli/blob-transfer/:ticket`. */
+    'blob-push-request': (data: BlobPushRequestPayload) => void
     error: (data: { message: string; code?: SocketErrorReason; scope?: 'session' | 'machine'; id?: string }) => void
 }
 
@@ -274,6 +312,8 @@ export interface ClientToServerEvents {
     // only honored by the hub for agent messages (no localId) — see
     // messages.ts addMessage. Absent -> hub falls back to Date.now().
     message: (data: { sid: string; message: unknown; localId?: string; createdAt?: number }) => void
+    'message-stream-delta': (data: MessageStreamDeltaPayload) => void
+    'message-stream-end': (data: MessageStreamEndPayload) => void
     'session-alive': (data: {
         sid: string
         time: number

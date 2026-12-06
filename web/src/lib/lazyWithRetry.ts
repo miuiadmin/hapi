@@ -1,4 +1,4 @@
-import { lazy, type ComponentType, type LazyExoticComponent } from 'react'
+import { createElement, lazy, type ComponentProps, type ComponentType, type LazyExoticComponent } from 'react'
 
 export const DEFAULT_CHUNK_RETRY_COUNT = 2
 export const DEFAULT_CHUNK_RETRY_DELAY_MS = 500
@@ -62,6 +62,14 @@ export async function retryDynamicImport<T>(
     throw lastError
 }
 
+const testPreloadPromises: Promise<unknown>[] = []
+
+/** Wait for any test-warmed lazy components to finish resolving before asserting synchronously. */
+export async function flushLazyComponentsForTests(): Promise<void> {
+    if (testPreloadPromises.length === 0) return
+    await Promise.allSettled([...testPreloadPromises])
+}
+
 /**
  * Drop-in replacement for `React.lazy` that retries transient chunk fetch
  * failures with bounded exponential backoff before surfacing to an ErrorBoundary.
@@ -69,9 +77,35 @@ export async function retryDynamicImport<T>(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function lazyWithRetry<T extends ComponentType<any>>(
     importer: () => Promise<{ default: T }>,
-    options?: { retries?: number; retryDelayMs?: number },
+    options?: { retries?: number; retryDelayMs?: number; preloadInTests?: boolean },
 ): LazyExoticComponent<T> {
-    return lazy(() => retryDynamicImport(importer, options))
+    let resolved: T | null = null
+    let pending: Promise<{ default: T }> | null = null
+    const load = () => {
+        if (!pending) {
+            pending = retryDynamicImport(importer, options)
+                .then((mod) => {
+                    resolved = mod.default
+                    return mod
+                })
+                .catch((error) => {
+                    pending = null
+                    throw error
+                })
+        }
+        return pending
+    }
+    if (import.meta.env.VITEST && options?.preloadInTests) {
+        testPreloadPromises.push(load().catch(() => {}))
+    }
+    const Lazy = lazy(load)
+    const Wrapper = ((props: ComponentProps<T>) => {
+        if (resolved) {
+            return createElement(resolved, props)
+        }
+        return createElement(Lazy, props)
+    }) as unknown as LazyExoticComponent<T>
+    return Wrapper
 }
 
 /**

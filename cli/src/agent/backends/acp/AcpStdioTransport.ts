@@ -20,7 +20,7 @@ import { isNoiseStderrLine, matchesAcpHttp2Cancel, matchesAcpRetryBackoff } from
  * explicit JSON-RPC error response). */
 export const ACP_INDETERMINATE_SYMBOL = Symbol('acp-indeterminate');
 
-function markAcpIndeterminate(error: Error): Error {
+export function markAcpIndeterminate(error: Error): Error {
     Object.defineProperty(error, ACP_INDETERMINATE_SYMBOL, { value: true });
     return error;
 }
@@ -289,6 +289,39 @@ export class AcpStdioTransport {
 
     isAlive(): boolean {
         return !this.closed && !this.exited;
+    }
+
+    /**
+     * Non-destructive liveness check used by the silent prompt watchdog (R3-15).
+     * Verifies transport state, ChildProcess exit/signal status, and OS PID
+     * existence (`kill(pid, 0)`) without disturbing an active thinking turn.
+     */
+    async probeLiveness(): Promise<{ alive: boolean; reason?: string }> {
+        if (this.closed || this.exited) {
+            const detail = this.closeError?.message ?? this.exitError?.message ?? 'ACP transport is closed';
+            return { alive: false, reason: detail };
+        }
+        if (this.process.exitCode !== null || this.process.signalCode !== null) {
+            return {
+                alive: false,
+                reason: `ACP child process exited (code=${this.process.exitCode ?? 'null'}, signal=${this.process.signalCode ?? 'null'})`
+            };
+        }
+        const pid = typeof this.process.pid === 'number' ? this.process.pid : null;
+        if (pid !== null && pid > 0) {
+            try {
+                process.kill(pid, 0);
+            } catch (error) {
+                const code = (error as NodeJS.ErrnoException | null)?.code;
+                if (code === 'ESRCH') {
+                    return {
+                        alive: false,
+                        reason: `ACP child process PID ${pid} is no longer running (ESRCH)`
+                    };
+                }
+            }
+        }
+        return { alive: true };
     }
 
     /** PID of the spawned ACP agent process, when known. */

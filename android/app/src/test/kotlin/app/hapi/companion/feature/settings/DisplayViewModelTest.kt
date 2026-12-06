@@ -31,6 +31,24 @@ class DisplayViewModelTest {
             viewModel.setPinInProgressSessions(true)
             assertTrue(awaitItem().pinInProgressSessions)
 
+            viewModel.setPinInProgressMode(PinInProgressMode.JOBS)
+            assertEquals(PinInProgressMode.JOBS, awaitItem().pinInProgressMode)
+
+            viewModel.setKeepUnreadSessionsVisible(false)
+            assertFalse(awaitItem().keepUnreadSessionsVisible)
+
+            viewModel.setCompactRows(true)
+            assertTrue(awaitItem().compactRows)
+
+            viewModel.setShowPresenceBadge(false)
+            assertFalse(awaitItem().showPresenceBadge)
+
+            viewModel.setEagerLoading(true)
+            assertTrue(awaitItem().eagerLoading)
+
+            viewModel.setBaselineMode(true)
+            assertTrue(awaitItem().baselineMode)
+
             viewModel.setSessionListStatusMode(SessionListStatusMode.DETAILED)
             assertEquals(SessionListStatusMode.DETAILED, awaitItem().sessionListStatusMode)
 
