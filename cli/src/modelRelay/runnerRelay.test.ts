@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import type { DshProtocol } from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
 import type { HeldKey, MachineKeyStore } from './machineKeys'
-import { relaySocketUrlFor, startRunnerRelay, type RunnerRelayDeps } from './runnerRelay'
+import { computeRelayReconnectDelay, relaySocketUrlFor, startRunnerRelay, type RunnerRelayDeps } from './runnerRelay'
 
 const log = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() }))
 
@@ -717,6 +717,248 @@ describe('startRunnerRelay', () => {
             expect(await waitForEndOf(socket, 1)).toEqual({ t: 'end', id: 1 })
             expect(socket.textFrames().filter((frame) => frame.id === 99)).toEqual([])
             expect(gw.seen).toHaveLength(1)
+        })
+    })
+
+    describe('4001 replaced handling & backoff stability (OPT-04)', () => {
+        it('computes exponential backoff with 0.5 jitter up to 30s for regular closes and 10-30s for 4001', () => {
+            expect(computeRelayReconnectDelay(0, { replaced: false, random: () => 0 })).toBe(500)
+            expect(computeRelayReconnectDelay(0, { replaced: false, random: () => 0.5 })).toBe(1_000)
+            expect(computeRelayReconnectDelay(0, { replaced: false, random: () => 1 })).toBe(1_500)
+            expect(computeRelayReconnectDelay(10, { replaced: false, random: () => 1 })).toBe(30_000)
+            expect(computeRelayReconnectDelay(10, { replaced: false, random: () => 0 })).toBe(15_000)
+
+            // 4001 never falls back to a tight 500ms loop.
+            expect(computeRelayReconnectDelay(0, { replaced: true, random: () => 0 })).toBe(10_000)
+            expect(computeRelayReconnectDelay(0, { replaced: true, random: () => 1 })).toBe(15_000)
+            expect(computeRelayReconnectDelay(1, { replaced: true, random: () => 0 })).toBe(10_000)
+            expect(computeRelayReconnectDelay(1, { replaced: true, random: () => 1 })).toBe(30_000)
+            expect(computeRelayReconnectDelay(5, { replaced: true, random: () => 0 })).toBe(15_000)
+            expect(computeRelayReconnectDelay(5, { replaced: true, random: () => 1 })).toBe(30_000)
+        })
+
+        it('stops permanently without reconnecting when closed with 4001 and isSuperseded returns true', async () => {
+            const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+            const keys = keyStore([])
+            const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                const socket = new FakeSocket(url, headers)
+                sockets.push(socket)
+                return socket as unknown as WebSocket
+            }
+            const relay = startRunnerRelay({
+                machineId: 'machine-1',
+                keys,
+                hubEntry: () => hubEntry,
+                socketFactory,
+                isSuperseded: () => true,
+            })
+            relays.push(relay)
+            const socket = sockets[0]!
+            socket.open()
+            setTimeoutSpy.mockClear()
+
+            socket.closeFromServer(4001, 'replaced by a newer connection of the same runner')
+
+            expect(await waitForAudit('superseded')).toEqual({ event: 'superseded', code: 4001 })
+            const reconnects = setTimeoutSpy.mock.calls.filter((call) => /^function connect\(/.test(String(call[0])))
+            expect(reconnects).toHaveLength(0)
+            expect(sockets).toHaveLength(1)
+            expect(relay.connected()).toBe(false)
+        })
+
+        it('uses 10-30s backoff on 4001 when not confirmed superseded and does not reset attempt on immediate open', async () => {
+            const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+            const keys = keyStore([])
+            const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                const socket = new FakeSocket(url, headers)
+                sockets.push(socket)
+                return socket as unknown as WebSocket
+            }
+            const relay = startRunnerRelay({
+                machineId: 'machine-1',
+                keys,
+                hubEntry: () => hubEntry,
+                socketFactory,
+                isSuperseded: () => false,
+                stableResetMs: 5_000,
+                random: () => 0.5,
+            })
+            relays.push(relay)
+            const first = sockets[0]!
+            first.open()
+            setTimeoutSpy.mockClear()
+
+            // Immediately closed with 4001 before stableResetMs elapses: attempt 0 -> 12500ms (10s..15s midpoint).
+            first.closeFromServer(4001, 'replaced')
+            const firstReconnect = setTimeoutSpy.mock.calls.find((call) => /^function connect\(/.test(String(call[0])))
+            expect(firstReconnect).toBeDefined()
+            expect(firstReconnect![1]).toBeGreaterThanOrEqual(10_000)
+            expect(firstReconnect![1]).toBeLessThanOrEqual(30_000)
+
+            // Trigger the scheduled reconnect directly and simulate another immediate open -> 4001 flap:
+            // attempt must have escalated to 1 (20_000ms midpoint) instead of resetting at onopen.
+            setTimeoutSpy.mockClear()
+            ;(firstReconnect![0] as () => void)()
+            const second = sockets[1]!
+            second.open()
+            second.closeFromServer(4001, 'replaced')
+            const secondReconnect = setTimeoutSpy.mock.calls.find((call) => /^function connect\(/.test(String(call[0])))
+            expect(secondReconnect).toBeDefined()
+            expect(secondReconnect![1]).toBe(20_000)
+        })
+
+        it('resets reconnect attempt counter only after connection stays open past stableResetMs', async () => {
+            const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+            const keys = keyStore([])
+            const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                const socket = new FakeSocket(url, headers)
+                sockets.push(socket)
+                return socket as unknown as WebSocket
+            }
+            const relay = startRunnerRelay({
+                machineId: 'machine-1',
+                keys,
+                hubEntry: () => hubEntry,
+                socketFactory,
+                stableResetMs: 30,
+                random: () => 0.5,
+            })
+            relays.push(relay)
+
+            // First flap without staying open: attempt 0 -> 1000ms, then attempt 1 -> 2000ms.
+            sockets[0]!.open()
+            sockets[0]!.closeFromServer(1006, 'drop-1')
+            const firstCall = setTimeoutSpy.mock.calls.filter((call) => /^function connect\(/.test(String(call[0]))).at(-1)!
+            expect(firstCall[1]).toBe(1_000)
+            ;(firstCall[0] as () => void)()
+
+            sockets[1]!.open()
+            sockets[1]!.closeFromServer(1006, 'drop-2')
+            const secondCall = setTimeoutSpy.mock.calls.filter((call) => /^function connect\(/.test(String(call[0]))).at(-1)!
+            expect(secondCall[1]).toBe(2_000)
+            ;(secondCall[0] as () => void)()
+
+            // Now stay open longer than stableResetMs (30ms): attempt resets back to 0 -> 1000ms.
+            sockets[2]!.open()
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            sockets[2]!.closeFromServer(1006, 'drop-3')
+            const thirdCall = setTimeoutSpy.mock.calls.filter((call) => /^function connect\(/.test(String(call[0]))).at(-1)!
+            expect(thirdCall[1]).toBe(1_000)
+        })
+    })
+
+    describe('OPT-14 watchdog, reconnect, ack, timeouts and bodies cleanup', () => {
+        it('answers ping with pong, closes socket on pongTimeoutMs silence, and reconnects to updated hubEntry', async () => {
+            let nowMs = 1_000
+            const keys = keyStore([])
+            const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                const socket = new FakeSocket(url, headers)
+                sockets.push(socket)
+                return socket as unknown as WebSocket
+            }
+            const relay = startRunnerRelay({
+                machineId: 'machine-1',
+                keys,
+                hubEntry: () => hubEntry,
+                socketFactory,
+                pingMs: 25,
+                pongTimeoutMs: 60,
+                now: () => nowMs,
+            })
+            relays.push(relay)
+
+            const first = sockets[0]!
+            first.open()
+            first.receiveText(JSON.stringify({ t: 'ping', ts: 123 }))
+            expect(first.textFrames()).toContainEqual({ t: 'pong', ts: 123 })
+
+            // Silence past pongTimeoutMs closes the socket.
+            nowMs += 100
+            await vi.waitFor(() => expect(first.closeCalls).toBe(1))
+
+            // Explicit reconnect() immediately opens against the new hubEntry.
+            hubEntry = 'https://fallback.example.com'
+            relay.reconnect()
+            expect(sockets).toHaveLength(2)
+            expect(sockets[1]!.url).toBe('wss://fallback.example.com/api/runner-relay?machineId=machine-1')
+        })
+
+        it('sends ack when serving and cleans up pending body chunks on abort or oversize body', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('ok') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            // 1) Normal call sends ack before head/end.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 10, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 2, authStyle: 'bearer' }))
+            socket.receiveBinary(bodyFrame(10, '{}'))
+            expect(await waitForEndOf(socket, 10)).toEqual({ t: 'end', id: 10 })
+            expect(socket.textFrames().some((f) => f.t === 'ack' && f.id === 10)).toBe(true)
+
+            // 2) Aborted mid-body: remaining chunk must NOT trigger serve.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 11, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 10, authStyle: 'bearer' }))
+            socket.receiveBinary(bodyFrame(11, '12345'))
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 11, reason: 'cancelled' }))
+            socket.receiveBinary(bodyFrame(11, '67890'))
+            await new Promise((resolve) => setTimeout(resolve, 30))
+            expect(gw.seen).toHaveLength(1)
+
+            // 3) Oversize binary body clears bodies and reports error.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 12, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 4, authStyle: 'bearer' }))
+            socket.receiveBinary(bodyFrame(12, '123456'))
+            expect(socket.textFrames()).toContainEqual({ t: 'error', id: 12, message: 'request body exceeded declared length' })
+            expect(gw.seen).toHaveLength(1)
+        })
+
+        it('enforces upstream TTFB and dataIdle timeouts on hung gateway responses', async () => {
+            const keys = keyStore([dshKey('https://hung.example.com', 'sk-dsh-real')])
+            const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                const socket = new FakeSocket(url, headers)
+                sockets.push(socket)
+                return socket as unknown as WebSocket
+            }
+            const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+                const urlStr = String(_url)
+                if (urlStr.endsWith('/hang-ttfb')) {
+                    return await new Promise<Response>((_resolve, reject) => {
+                        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+                    })
+                }
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        init?.signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')))
+                    }
+                })
+                return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+            }) as unknown as typeof globalThis.fetch
+
+            const relay = startRunnerRelay({
+                machineId: 'machine-1',
+                keys,
+                hubEntry: () => hubEntry,
+                socketFactory,
+                fetch: fetchImpl,
+                ttfbTimeoutMs: 40,
+                dataIdleTimeoutMs: 40,
+            })
+            relays.push(relay)
+
+            const socket = sockets[0]!
+            socket.open()
+            const source = gateway('src_hung', 'dsh', 'anthropic-messages', 'https://hung.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            socket.receiveText(JSON.stringify({ t: 'open', id: 20, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/hang-ttfb', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
+            const err20 = await waitForEndOf(socket, 20)
+            expect(err20).toMatchObject({ t: 'error', id: 20 })
+
+            socket.receiveText(JSON.stringify({ t: 'open', id: 21, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/hang-data', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
+            const err21 = await waitForEndOf(socket, 21)
+            expect(err21).toMatchObject({ t: 'error', id: 21 })
         })
     })
 })

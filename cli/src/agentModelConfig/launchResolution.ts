@@ -8,7 +8,7 @@ import {
 import { normalizeGatewayUrl } from '@/modelRelay/machineKeys'
 import { claudeKeyOnThisMachine } from './collect'
 import { HAPI_HUB_ENTRY_ENV } from './sessionLaunch'
-import { configuration } from '@/configuration'
+import { getActiveHubBaseUrl } from '@/api/hubEntryManager'
 
 /**
  * What the hub sends a session, as the session's own wrapper process takes it.
@@ -116,7 +116,7 @@ export async function resolveModelLaunch(
  */
 export function resolveLaunchForThisWrapper(raw: unknown, env: NodeJS.ProcessEnv = process.env): Promise<SessionLaunchPlan> {
     return resolveModelLaunch(raw, {
-        hubEntry: env[HAPI_HUB_ENTRY_ENV] || configuration.apiUrl,
+        hubEntry: env[HAPI_HUB_ENTRY_ENV] || getActiveHubBaseUrl(),
         claudeKey: () => claudeKeyOnThisMachine({ env }),
     })
 }

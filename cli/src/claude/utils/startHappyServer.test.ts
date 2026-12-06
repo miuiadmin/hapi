@@ -13,8 +13,9 @@ import * as botReceipts from '@/modules/bot/receipts'
 import * as botItems from '@/modules/bot/items'
 import * as botItemMcp from '@/modules/bot/botItemMcp'
 import * as botTaskMcp from '@/modules/bot/botTaskMcp'
+import * as githubPrAwareness from '@/api/fetchGithubPrAwareness'
 import { BotClientError } from '@/modules/bot/botClient'
-import { startHappyServer, toClaudeAllowedHapiMcpTools } from './startHappyServer'
+import { DEFAULT_AWARENESS_POLL_MS, startHappyServer, toClaudeAllowedHapiMcpTools } from './startHappyServer'
 
 // The ping_peer core is stubbed so the cross-flip regression can observe the
 // snapshot handed to the handler without network access.
@@ -1262,6 +1263,87 @@ describe('startHappyServer bot tools and replyVia', () => {
             expect(spawn).toHaveBeenCalledWith(expect.not.objectContaining({ workerContract: expect.anything() }))
             expect(register).not.toHaveBeenCalled()
             expect(result.content?.[0]?.text).toBe('Spawned child-1111-1111-1111-111111111111 (Worker)')
+        } finally {
+            await mcp.close()
+            server.stop()
+        }
+    })
+})
+
+describe('startHappyServer link_pr awareness polling & non-blocking sync (OPT-02)', () => {
+    afterEach(() => {
+        vi.restoreAllMocks()
+    })
+
+    function makeSessionClient(): ApiSessionClient {
+        return {
+            sessionId: 'awareness-test-session',
+            getMetadata: () => ({ name: 'Awareness', path: '/tmp/repo', flavor: 'claude' }),
+            updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(),
+            sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+    }
+
+    it('defaults awareness polling interval to 5 minutes', () => {
+        expect(DEFAULT_AWARENESS_POLL_MS).toBe(5 * 60_000)
+    })
+
+    it('never blocks MCP requests while /cli/features fetch is slow, and applies visibility once it resolves', async () => {
+        let resolveFetch!: (enabled: boolean) => void
+        const fetchSpy = vi.spyOn(githubPrAwareness, 'fetchGithubPrAwarenessEnabled').mockImplementation(
+            () => new Promise<boolean>((resolve) => { resolveFetch = resolve })
+        )
+
+        const server = await startHappyServer(makeSessionClient(), { awarenessPollMs: 60_000 })
+        const mcp = new Client({ name: 'hapi-awareness-nonblocking', version: '1.0.0' })
+        try {
+            // Startup kicked off an initial async fetch without blocking startHappyServer.
+            expect(fetchSpy).toHaveBeenCalledTimes(1)
+
+            // Connect and listTools succeed immediately while the hub fetch is still pending.
+            await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+            const before = await mcp.listTools()
+            expect(before.tools.map((t) => t.name)).not.toContain('link_pr')
+            // In-flight fetch is deduplicated; no duplicate /cli/features call on request.
+            expect(fetchSpy).toHaveBeenCalledTimes(1)
+
+            // Once the background fetch resolves true, visibility updates asynchronously.
+            resolveFetch(true)
+            await vi.waitFor(async () => {
+                const after = await mcp.listTools()
+                expect(after.tools.map((t) => t.name)).toContain('link_pr')
+            })
+
+            // Subsequent MCP requests within the cache TTL hit the cache without refetching.
+            await mcp.listTools()
+            await mcp.listTools()
+            expect(fetchSpy).toHaveBeenCalledTimes(1)
+        } finally {
+            await mcp.close()
+            server.stop()
+        }
+    })
+
+    it('re-polls on awarenessPollMs and updates visibility even when syncLinkPrOnRequest is false', async () => {
+        let current = false
+        const fetchSpy = vi.spyOn(githubPrAwareness, 'fetchGithubPrAwarenessEnabled').mockImplementation(async () => current)
+
+        const server = await startHappyServer(makeSessionClient(), {
+            awarenessPollMs: 40,
+            syncLinkPrOnRequest: false
+        })
+        const mcp = new Client({ name: 'hapi-awareness-poll', version: '1.0.0' })
+        try {
+            await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+            expect((await mcp.listTools()).tools.map((t) => t.name)).not.toContain('link_pr')
+
+            current = true
+            await vi.waitFor(async () => {
+                const listed = await mcp.listTools()
+                expect(listed.tools.map((t) => t.name)).toContain('link_pr')
+            }, { timeout: 2000, interval: 20 })
+            expect(fetchSpy.mock.calls.length).toBeGreaterThanOrEqual(2)
         } finally {
             await mcp.close()
             server.stop()

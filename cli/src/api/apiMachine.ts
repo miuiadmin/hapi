@@ -29,11 +29,21 @@ import {
 } from '@hapi/protocol/apiTypes'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { machineSocketReconnectOptions } from './socketReconnect'
+import {
+    HubEntryManager,
+    DEFAULT_FAILOVER_AFTER,
+    DEFAULT_PRIMARY_PROBE_INTERVAL_MS,
+    DEFAULT_SOCKET_CONNECT_TIMEOUT_MS,
+    activeHubEntryFilePath,
+    buildHubEntryRotation,
+    normalizeHubEntryUrl,
+    resolveFailoverThreshold,
+} from './hubEntryManager'
 import { RUNNER_CAPABILITIES } from '@hapi/protocol'
 import type { RunnerState, Machine, MachineMetadata } from './types'
 import { RunnerStateSchema, MachineMetadataSchema } from './types'
 import { getInstalledCliMtimeMs } from '@/runner/controlClient'
-import { backoff } from '@/utils/time'
+import { withRetry } from '@/utils/time'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { RpcHandlerManager } from './rpc/RpcHandlerManager'
 import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
@@ -156,56 +166,30 @@ function formatWorkspaceRoots(paths?: string[]): string {
     return paths?.length ? paths.join(', ') : '(none)'
 }
 
-/** Default number of consecutive connect failures before rotating to the next hub entry. */
-export const DEFAULT_FAILOVER_AFTER = 5
-
-/** How long to dwell on a fallback hub entry before retrying the primary entry. */
-export const PRIMARY_ENTRY_RETRY_DELAY_MS = 30 * 60 * 1000
-
-/**
- * Builds the hub entry rotation ring: the primary entry (HAPI_API_URL) first,
- * then the comma-separated HAPI_API_FALLBACK_URLS entries. Trailing slashes are
- * stripped from fallback entries so they compose cleanly into the `<origin>/cli`
- * socket URL; the primary entry is kept verbatim. Duplicates (against the
- * primary or within the list) are dropped. When the env is unset or every entry
- * is blank the ring holds only the primary, which disables rotation entirely
- * (single-URL behavior, zero regression).
- */
-export function buildHubEntryRotation(primaryUrl: string, fallbackUrlsEnv: string | undefined): string[] {
-    const primary = primaryUrl.trim()
-    const fallbacks: string[] = []
-    for (const rawEntry of (fallbackUrlsEnv ?? '').split(',')) {
-        const entry = rawEntry.trim().replace(/\/+$/, '')
-        if (!entry || entry === primary || fallbacks.includes(entry)) continue
-        fallbacks.push(entry)
-    }
-    return [primary, ...fallbacks]
+export {
+    DEFAULT_FAILOVER_AFTER,
+    buildHubEntryRotation,
+    resolveFailoverThreshold,
 }
 
-/**
- * Parses HAPI_API_FAILOVER_AFTER (minimum 1). Unset, non-numeric or
- * non-positive values fall back to the default.
- */
-export function resolveFailoverThreshold(envValue: string | undefined): number {
-    const parsed = Number.parseInt((envValue ?? '').trim(), 10)
-    if (!Number.isFinite(parsed) || parsed < 1) {
-        return DEFAULT_FAILOVER_AFTER
-    }
-    return parsed
-}
+/** Out-of-band `/health` probe interval (ms) while dwelling on a fallback hub entry. */
+export const PRIMARY_ENTRY_PROBE_INTERVAL_MS = DEFAULT_PRIMARY_PROBE_INTERVAL_MS
+
+/** @deprecated Backward-compatible alias for `PRIMARY_ENTRY_PROBE_INTERVAL_MS`. */
+export const PRIMARY_ENTRY_RETRY_DELAY_MS = DEFAULT_PRIMARY_PROBE_INTERVAL_MS
+const MACHINE_UPDATE_ACK_TIMEOUT_MS = 5_000
 
 export class ApiMachineClient {
     private socket!: Socket<ServerToClientEvents, ClientToServerEvents>
     private keepAliveInterval: NodeJS.Timeout | null = null
     private keepAliveStartTimeout: ReturnType<typeof setTimeout> | null = null
-    // Hub entry rotation ring: primary (HAPI_API_URL) first, fallbacks from
-    // HAPI_API_FALLBACK_URLS after. A single-entry ring disables rotation and
-    // keeps the client identical to the old single-URL implementation.
-    private hubEntries: string[] = [configuration.apiUrl]
-    private activeEntryIndex = 0
-    private connectFailureStreak = 0
-    private failoverAfter = DEFAULT_FAILOVER_AFTER
-    private primaryEntryRetryTimer: ReturnType<typeof setTimeout> | null = null
+    private readonly injectedHubEntryManager?: HubEntryManager
+    private readonly primaryProbeFetch?: typeof globalThis.fetch
+    private readonly persistActiveHubEntry: boolean
+    private hubEntryManager: HubEntryManager | null = null
+    private ownsHubEntryManager = false
+    private hubEntryUnsubscribe: (() => void) | null = null
+    private initialRelayEntry: string
     private rpcHandlerManager: RpcHandlerManager
     private readonly usageQueryService: UsageQueryService
     private readonly agentModelConfigService: AgentModelConfigService
@@ -216,11 +200,19 @@ export class ApiMachineClient {
     /** This machine's keys, in memory: to try gateways from here, and to answer other machines' sessions. */
     private readonly keyStore = new MachineKeyStore()
     /** The socket to the hub over which this runner answers, for sessions elsewhere, calls to gateways this machine holds keys for. */
-    private relay: { stop: () => Promise<void> } | null = null
+    private relay: { stop: () => Promise<void>; reconnect?: () => void } | null = null
+    /** Aborted on shutdown() so in-flight versioned state/metadata writes never hang exit. */
+    private readonly shutdownAbortController = new AbortController()
 
     /** The hub entry this runner's own socket is on just now: the primary, or a fallback it rotated to. */
     currentHubEntry(): string {
-        return this.hubEntries[this.activeEntryIndex] ?? configuration.apiUrl
+        return this.hubEntryManager?.getActiveBaseUrl()
+            ?? this.injectedHubEntryManager?.getActiveBaseUrl()
+            ?? normalizeHubEntryUrl(configuration.apiUrl)
+    }
+
+    getHubEntryManager(): HubEntryManager | null {
+        return this.hubEntryManager ?? this.injectedHubEntryManager ?? null
     }
 
     constructor(
@@ -233,8 +225,17 @@ export class ApiMachineClient {
             agentModelConfigService?: AgentModelConfigService
             collectModelSetup?: (params: unknown) => Promise<CollectModelSetupV2Response | CollectModelSetupResponse>
             probeModelSources?: (params: unknown) => Promise<ProbeModelSourcesResponse>
+            isRelaySuperseded?: () => boolean
+            hubEntryManager?: HubEntryManager
+            primaryProbeFetch?: typeof globalThis.fetch
+            persistActiveHubEntry?: boolean
         } = {}
     ) {
+        this.injectedHubEntryManager = deps.hubEntryManager
+        this.primaryProbeFetch = deps.primaryProbeFetch
+        this.persistActiveHubEntry = deps.persistActiveHubEntry ?? false
+        this.initialRelayEntry = this.currentHubEntry()
+
         this.pathPolicy = new MachinePathPolicy({
             workspaceRoots,
         })
@@ -311,7 +312,12 @@ export class ApiMachineClient {
         startSetupFingerprintWatcher(setupFiles())
         // Calls between runners: this runner answers, for sessions elsewhere, calls to the gateways its
         // own machine holds keys for. The keys stay in this process.
-        this.relay = startRunnerRelay({ machineId: this.machine.id, keys: this.keyStore, hubEntry: () => this.currentHubEntry() })
+        this.relay = startRunnerRelay({
+            machineId: this.machine.id,
+            keys: this.keyStore,
+            hubEntry: () => this.currentHubEntry(),
+            ...(deps.isRelaySuperseded ? { isSuperseded: deps.isRelaySuperseded } : {})
+        })
 
         this.rpcHandlerManager.registerHandler(
             RPC_METHODS.UsageQueryGetSettings,
@@ -785,7 +791,7 @@ export class ApiMachineClient {
                 forkSession: forkSession === true,
                 resumeSessionAt: typeof resumeSessionAt === 'string' ? resumeSessionAt : undefined,
                 launch,
-                hubEntry: launch ? this.currentHubEntry() : undefined,
+                hubEntry: this.currentHubEntry(),
                 validateDirectory: async (path) => await this.pathPolicy.allowsSpawn(path),
             })
 
@@ -823,70 +829,191 @@ export class ApiMachineClient {
         })
     }
 
-    async updateMachineMetadata(handler: (metadata: MachineMetadata | null) => MachineMetadata): Promise<void> {
-        await backoff(async () => {
-            const updated = handler(this.machine.metadata)
+    private async emitVersionedUpdateWithTimeout<T>(
+        event: 'machine-update-metadata' | 'machine-update-state',
+        payload: T,
+        signal: AbortSignal,
+        deadlineAt: number | null
+    ): Promise<unknown> {
+        if (!this.socket?.connected) {
+            throw new Error('Socket not connected')
+        }
+        const remainingMs = deadlineAt === null
+            ? MACHINE_UPDATE_ACK_TIMEOUT_MS
+            : Math.max(1, Math.min(MACHINE_UPDATE_ACK_TIMEOUT_MS, deadlineAt - Date.now()))
+        const emitPromise = (event === 'machine-update-metadata'
+            ? this.socket.timeout(remainingMs).emitWithAck('machine-update-metadata', payload as Parameters<ClientToServerEvents['machine-update-metadata']>[0])
+            : this.socket.timeout(remainingMs).emitWithAck('machine-update-state', payload as Parameters<ClientToServerEvents['machine-update-state']>[0])
+        ) as Promise<unknown>
 
-            const answer = await this.socket.emitWithAck('machine-update-metadata', {
-                machineId: this.machine.id,
-                metadata: updated,
-                expectedVersion: this.machine.metadataVersion
-            }) as unknown
+        if (signal.aborted) {
+            throw new Error('Aborted')
+        }
 
-            applyVersionedAck(answer, {
-                valueKey: 'metadata',
-                parseValue: (value) => {
-                    const parsed = MachineMetadataSchema.safeParse(value)
-                    return parsed.success ? parsed.data : null
+        return await new Promise<unknown>((resolve, reject) => {
+            const onAbort = () => {
+                reject(new Error('Aborted'))
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+            emitPromise.then(
+                (value) => {
+                    signal.removeEventListener('abort', onAbort)
+                    resolve(value)
                 },
-                applyValue: (value) => {
-                    this.machine.metadata = value
-                },
-                applyVersion: (version) => {
-                    this.machine.metadataVersion = version
-                },
-                logInvalidValue: (context, version) => {
-                    const suffix = context === 'success' ? 'ack' : 'version-mismatch ack'
-                    logger.debug(`[API MACHINE] Ignoring invalid metadata value from ${suffix}`, { version })
-                },
-                invalidResponseMessage: 'Invalid machine-update-metadata response',
-                errorMessage: 'Machine metadata update failed',
-                versionMismatchMessage: 'Metadata version mismatch'
-            })
+                (error) => {
+                    signal.removeEventListener('abort', onAbort)
+                    reject(error)
+                }
+            )
         })
     }
 
-    async updateRunnerState(handler: (state: RunnerState | null) => RunnerState): Promise<void> {
-        await backoff(async () => {
-            const updated = handler(this.machine.runnerState)
+    private createUpdateAbortScope(options?: { signal?: AbortSignal; timeoutMs?: number }): {
+        signal: AbortSignal
+        deadlineAt: number | null
+        cleanup: () => void
+    } {
+        const controller = new AbortController()
+        const onAbort = () => controller.abort()
+        if (this.shutdownAbortController.signal.aborted || options?.signal?.aborted) {
+            controller.abort()
+        } else {
+            this.shutdownAbortController.signal.addEventListener('abort', onAbort, { once: true })
+            options?.signal?.addEventListener('abort', onAbort, { once: true })
+        }
+        let deadlineAt: number | null = null
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+        if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+            deadlineAt = Date.now() + options.timeoutMs
+            timeoutHandle = setTimeout(onAbort, options.timeoutMs)
+            timeoutHandle.unref?.()
+        }
+        return {
+            signal: controller.signal,
+            deadlineAt,
+            cleanup: () => {
+                if (timeoutHandle) {
+                    clearTimeout(timeoutHandle)
+                    timeoutHandle = null
+                }
+                this.shutdownAbortController.signal.removeEventListener('abort', onAbort)
+                options?.signal?.removeEventListener('abort', onAbort)
+            }
+        }
+    }
 
-            const answer = await this.socket.emitWithAck('machine-update-state', {
-                machineId: this.machine.id,
-                runnerState: updated,
-                expectedVersion: this.machine.runnerStateVersion
-            }) as unknown
+    async updateMachineMetadata(
+        handler: (metadata: MachineMetadata | null) => MachineMetadata,
+        options?: { signal?: AbortSignal; timeoutMs?: number }
+    ): Promise<void> {
+        const scope = this.createUpdateAbortScope(options)
+        try {
+            await withRetry(async () => {
+                const updated = handler(this.machine.metadata)
 
-            applyVersionedAck(answer, {
-                valueKey: 'runnerState',
-                parseValue: (value) => {
-                    const parsed = RunnerStateSchema.safeParse(value)
-                    return parsed.success ? parsed.data : null
-                },
-                applyValue: (value) => {
-                    this.machine.runnerState = value
-                },
-                applyVersion: (version) => {
-                    this.machine.runnerStateVersion = version
-                },
-                logInvalidValue: (context, version) => {
-                    const suffix = context === 'success' ? 'ack' : 'version-mismatch ack'
-                    logger.debug(`[API MACHINE] Ignoring invalid runnerState value from ${suffix}`, { version })
-                },
-                invalidResponseMessage: 'Invalid machine-update-state response',
-                errorMessage: 'Machine state update failed',
-                versionMismatchMessage: 'Runner state version mismatch'
+                const answer = await this.emitVersionedUpdateWithTimeout(
+                    'machine-update-metadata',
+                    {
+                        machineId: this.machine.id,
+                        metadata: updated,
+                        expectedVersion: this.machine.metadataVersion
+                    },
+                    scope.signal,
+                    scope.deadlineAt
+                )
+                if (scope.signal.aborted) return
+
+                applyVersionedAck(answer, {
+                    valueKey: 'metadata',
+                    parseValue: (value) => {
+                        const parsed = MachineMetadataSchema.safeParse(value)
+                        return parsed.success ? parsed.data : null
+                    },
+                    applyValue: (value) => {
+                        this.machine.metadata = value
+                    },
+                    applyVersion: (version) => {
+                        this.machine.metadataVersion = version
+                    },
+                    logInvalidValue: (context, version) => {
+                        const suffix = context === 'success' ? 'ack' : 'version-mismatch ack'
+                        logger.debug(`[API MACHINE] Ignoring invalid metadata value from ${suffix}`, { version })
+                    },
+                    invalidResponseMessage: 'Invalid machine-update-metadata response',
+                    errorMessage: 'Machine metadata update failed',
+                    versionMismatchMessage: 'Metadata version mismatch'
+                })
+            }, {
+                signal: scope.signal,
+                minDelay: 250,
+                maxDelay: 1000
             })
-        })
+        } catch (error) {
+            if (scope.signal.aborted) {
+                logger.debug('[API MACHINE] Aborted machine-update-metadata due to shutdown or deadline')
+                return
+            }
+            throw error
+        } finally {
+            scope.cleanup()
+        }
+    }
+
+    async updateRunnerState(
+        handler: (state: RunnerState | null) => RunnerState,
+        options?: { signal?: AbortSignal; timeoutMs?: number }
+    ): Promise<void> {
+        const scope = this.createUpdateAbortScope(options)
+        try {
+            await withRetry(async () => {
+                const updated = handler(this.machine.runnerState)
+
+                const answer = await this.emitVersionedUpdateWithTimeout(
+                    'machine-update-state',
+                    {
+                        machineId: this.machine.id,
+                        runnerState: updated,
+                        expectedVersion: this.machine.runnerStateVersion
+                    },
+                    scope.signal,
+                    scope.deadlineAt
+                )
+                if (scope.signal.aborted) return
+
+                applyVersionedAck(answer, {
+                    valueKey: 'runnerState',
+                    parseValue: (value) => {
+                        const parsed = RunnerStateSchema.safeParse(value)
+                        return parsed.success ? parsed.data : null
+                    },
+                    applyValue: (value) => {
+                        this.machine.runnerState = value
+                    },
+                    applyVersion: (version) => {
+                        this.machine.runnerStateVersion = version
+                    },
+                    logInvalidValue: (context, version) => {
+                        const suffix = context === 'success' ? 'ack' : 'version-mismatch ack'
+                        logger.debug(`[API MACHINE] Ignoring invalid runnerState value from ${suffix}`, { version })
+                    },
+                    invalidResponseMessage: 'Invalid machine-update-state response',
+                    errorMessage: 'Machine state update failed',
+                    versionMismatchMessage: 'Runner state version mismatch'
+                })
+            }, {
+                signal: scope.signal,
+                minDelay: 250,
+                maxDelay: 1000
+            })
+        } catch (error) {
+            if (scope.signal.aborted) {
+                logger.debug('[API MACHINE] Aborted machine-update-state due to shutdown or deadline')
+                return
+            }
+            throw error
+        } finally {
+            scope.cleanup()
+        }
     }
 
     /**
@@ -911,14 +1038,41 @@ export class ApiMachineClient {
     }
 
     connect(): void {
-        // Snapshot the rotation ring on connect: primary entry first, fallback
-        // entries from env after. Unset/blank env yields a single-entry ring,
-        // which keeps the client exactly on the primary URL (zero regression).
-        this.hubEntries = buildHubEntryRotation(configuration.apiUrl, process.env.HAPI_API_FALLBACK_URLS)
-        this.failoverAfter = resolveFailoverThreshold(process.env.HAPI_API_FAILOVER_AFTER)
-        this.activeEntryIndex = 0
-        this.connectFailureStreak = 0
+        this.hubEntryUnsubscribe?.()
+        this.hubEntryUnsubscribe = null
+        if (this.ownsHubEntryManager && this.hubEntryManager) {
+            this.hubEntryManager.dispose()
+            this.hubEntryManager = null
+            this.ownsHubEntryManager = false
+        }
+
+        if (this.injectedHubEntryManager) {
+            this.hubEntryManager = this.injectedHubEntryManager
+            this.ownsHubEntryManager = false
+        } else {
+            this.hubEntryManager = new HubEntryManager({
+                primaryUrl: configuration.apiUrl,
+                fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS,
+                failoverAfter: resolveFailoverThreshold(process.env.HAPI_API_FAILOVER_AFTER),
+                enablePrimaryProbe: true,
+                fetchImpl: this.primaryProbeFetch,
+                persistState: this.persistActiveHubEntry,
+                stateFilePath: this.persistActiveHubEntry ? activeHubEntryFilePath() : null,
+            })
+            this.ownsHubEntryManager = true
+        }
+
+        this.hubEntryUnsubscribe = this.hubEntryManager.onChange((nextEntry, reason, previousEntry) => {
+            logger.debug(`[API MACHINE] hub entry switched ${previousEntry} -> ${nextEntry} (reason=${reason})`)
+            this.rebuildSocket()
+        })
+
         this.createSocket()
+        const activeEntry = this.currentHubEntry()
+        if (activeEntry !== this.initialRelayEntry) {
+            this.initialRelayEntry = activeEntry
+            this.relay?.reconnect?.()
+        }
     }
 
     /**
@@ -928,8 +1082,9 @@ export class ApiMachineClient {
      * for every entry because they all flow through this single path.
      */
     private createSocket(): void {
-        this.socket = io(`${this.hubEntries[this.activeEntryIndex]}/cli`, {
+        this.socket = io(`${this.currentHubEntry()}/cli`, {
             transports: ['websocket'],
+            timeout: DEFAULT_SOCKET_CONNECT_TIMEOUT_MS,
             auth: {
                 token: this.token,
                 clientType: 'machine-scoped' as const,
@@ -944,9 +1099,8 @@ export class ApiMachineClient {
             logger.debug('[API MACHINE] Connected to bot')
             // A completed handshake proves the active entry works: reset the
             // failure streak and, while dwelling on a fallback entry, arm the
-            // periodic retry of the primary entry.
-            this.connectFailureStreak = 0
-            this.schedulePrimaryEntryRetry()
+            // out-of-band Make-Before-Break primary /health probe.
+            this.hubEntryManager?.recordConnect()
             this.rpcHandlerManager.onSocketConnect(this.socket)
             this.updateRunnerState((state) => ({
                 ...(state ?? {}),
@@ -989,14 +1143,21 @@ export class ApiMachineClient {
             this.startKeepAlive()
         })
 
-        this.socket.on('disconnect', () => {
-            logger.debug('[API MACHINE] Disconnected from bot')
+        this.socket.on('disconnect', (reason) => {
+            logger.debug('[API MACHINE] Disconnected from bot', reason)
             this.rpcHandlerManager.onSocketDisconnect()
             this.stopKeepAlive()
+            this.hubEntryManager?.recordDisconnect(reason)
         })
 
-        this.socket.on('rpc-request', async (data: { method: string; params: string }, callback: (response: string) => void) => {
+        this.socket.on('rpc-request', async (data: { method: string; params: string; callId?: string }, callback: (response: string) => void) => {
             callback(await this.rpcHandlerManager.handleRequest(data))
+        })
+
+        this.socket.on('rpc-cancel', (data: { callId?: string }) => {
+            if (typeof data?.callId === 'string') {
+                this.rpcHandlerManager.cancelRequest(data.callId)
+            }
         })
 
         this.socket.on('update', (data: Update) => {
@@ -1045,10 +1206,7 @@ export class ApiMachineClient {
             // socket.io retries the same origin forever, so cross-border
             // interference on the active entry needs our own rotation: count
             // consecutive failures and switch origins once enough pile up.
-            this.connectFailureStreak += 1
-            if (this.hubEntries.length > 1 && this.connectFailureStreak >= this.failoverAfter) {
-                this.rotateToNextHubEntry()
-            }
+            this.hubEntryManager?.recordConnectError()
         })
 
         this.socket.on('error', (payload) => {
@@ -1161,67 +1319,37 @@ export class ApiMachineClient {
     }
 
     /**
-     * Rotates to the next hub entry after `failoverAfter` consecutive connect
-     * failures and rebuilds the socket against the new origin. No-op for a
-     * single-entry ring (rotation disabled).
-     */
-    private rotateToNextHubEntry(): void {
-        if (this.hubEntries.length <= 1) return
-        const previousEntry = this.hubEntries[this.activeEntryIndex]
-        const failures = this.connectFailureStreak
-        this.activeEntryIndex = (this.activeEntryIndex + 1) % this.hubEntries.length
-        logger.debug(`[API MACHINE] rotating hub entry ${previousEntry} -> ${this.hubEntries[this.activeEntryIndex]} after ${failures} connect failures`)
-        this.rebuildSocket()
-    }
-
-    /**
-     * While connected through a fallback entry, arms a timer that periodically
-     * tears the connection down and retries the primary entry. If the primary
-     * is still unreachable the regular failure rotation carries the client
-     * back around the ring to a working entry, so no extra fallback
-     * bookkeeping is needed here.
-     */
-    private schedulePrimaryEntryRetry(): void {
-        if (this.activeEntryIndex === 0) return
-        if (this.primaryEntryRetryTimer) return
-        this.primaryEntryRetryTimer = setTimeout(() => {
-            this.primaryEntryRetryTimer = null
-            const fallbackEntry = this.hubEntries[this.activeEntryIndex]
-            this.activeEntryIndex = 0
-            logger.debug(`[API MACHINE] retrying primary hub entry ${this.hubEntries[0]} after dwelling on fallback ${fallbackEntry}`)
-            this.rebuildSocket()
-        }, PRIMARY_ENTRY_RETRY_DELAY_MS)
-    }
-
-    private clearPrimaryEntryRetryTimer(): void {
-        if (this.primaryEntryRetryTimer) {
-            clearTimeout(this.primaryEntryRetryTimer)
-            this.primaryEntryRetryTimer = null
-        }
-    }
-
-    /**
      * Tears the current socket down (stopping its own reconnection loop so it
      * cannot fight the rotation) and reconnects through the active entry via
      * the shared construction path in createSocket(). Also clears every timer
      * tied to the abandoned socket so rotations can never leak them.
      */
     private rebuildSocket(): void {
-        this.clearPrimaryEntryRetryTimer()
+        if (!this.socket) return
         this.stopKeepAlive()
         // The old socket's listeners are dropped on purpose: after rotation
         // they would only observe the abandoned entry's lifecycle.
         this.socket.removeAllListeners()
         this.socket.close()
         this.rpcHandlerManager.onSocketDisconnect()
-        this.connectFailureStreak = 0
         this.createSocket()
+        this.initialRelayEntry = this.currentHubEntry()
+        this.relay?.reconnect?.()
     }
 
     shutdown(): void {
+        this.shutdownAbortController.abort()
         void this.relay?.stop().catch(() => undefined)
         this.stopKeepAlive()
-        this.clearPrimaryEntryRetryTimer()
+        this.hubEntryUnsubscribe?.()
+        this.hubEntryUnsubscribe = null
+        if (this.ownsHubEntryManager && this.hubEntryManager) {
+            this.hubEntryManager.dispose()
+            this.hubEntryManager = null
+            this.ownsHubEntryManager = false
+        } else {
+            this.hubEntryManager?.stopPrimaryProbe()
+        }
         // The listener holds this client, and the socket is about to close.
         setAgyCatalogChangeListener(null)
         if (this.socket) {

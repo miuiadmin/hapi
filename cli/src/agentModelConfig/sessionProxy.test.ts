@@ -508,4 +508,89 @@ describe('SessionModelProxy', () => {
         expect(proxy.abortInFlight()).toBe(0)
         expect(response.status).toBe(200)
     })
+
+    it('dynamically routes /cli/model-call/ requests to the active hub entry across failover and failback without touching direct gateways (OPT-10)', async () => {
+        const seenPrimary: string[] = []
+        const seenFallback: string[] = []
+        const seenDirect: string[] = []
+
+        const primaryHub = await startUpstream((req, res) => {
+            seenPrimary.push(req.url ?? '')
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ hub: 'primary' }))
+        })
+        const fallbackHub = await startUpstream((req, res) => {
+            seenFallback.push(req.url ?? '')
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ hub: 'fallback' }))
+        })
+        const directGateway = await startUpstream((req, res) => {
+            seenDirect.push(req.url ?? '')
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ hub: 'direct' }))
+        })
+
+        let activeEntry = primaryHub
+        const proxy = await SessionModelProxy.start({
+            claude: {
+                baseUrl: `${primaryHub}/cli/model-call/claude/src_aaaaaaaa`,
+                authEnvName: 'ANTHROPIC_AUTH_TOKEN',
+                apiKey: 'sess-token-1234',
+            },
+            dshRoutes: [
+                {
+                    route: 'direct-gw',
+                    displayName: 'Direct',
+                    api: 'openai-completions',
+                    baseUrl: directGateway,
+                    apiKeyEnv: 'HAPI_DSH_KEY_direct',
+                    apiKey: 'sk-direct',
+                    models: [],
+                },
+            ],
+            resolveHubEntry: () => activeEntry,
+        })
+        proxies.push(proxy)
+
+        // Initially hits primary hub
+        const res1 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await res1.json()).toEqual({ hub: 'primary' })
+
+        // Runner fails over to fallback hub -> next call immediately goes to fallback hub!
+        activeEntry = fallbackHub
+        const res2 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await res2.json()).toEqual({ hub: 'fallback' })
+
+        // Runner recovers back to primary hub -> next call immediately returns to primary!
+        activeEntry = primaryHub
+        const res3 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await res3.json()).toEqual({ hub: 'primary' })
+
+        // Direct (non-/cli/model-call/) gateway is never rewritten
+        const resDirect = await fetch(`${proxy.dshRouteBaseUrl('direct-gw')}/chat/completions`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await resDirect.json()).toEqual({ hub: 'direct' })
+
+        expect(seenPrimary).toEqual([
+            '/cli/model-call/claude/src_aaaaaaaa/v1/messages',
+            '/cli/model-call/claude/src_aaaaaaaa/v1/messages',
+        ])
+        expect(seenFallback).toEqual(['/cli/model-call/claude/src_aaaaaaaa/v1/messages'])
+        expect(seenDirect).toEqual(['/chat/completions'])
+    })
 })

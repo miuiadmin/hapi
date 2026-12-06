@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { logger } from '@/ui/logger'
+import { resolveDynamicModelRelayUrl } from '@/api/hubEntryManager'
 import type { CatalogDshRoute } from './sessionLaunch'
 import { deframingFetch } from './relayFrames'
 
@@ -21,6 +22,8 @@ export type SessionModelProxyOptions = {
     dshRoutes?: readonly CatalogDshRoute[]
     fetch?: typeof globalThis.fetch
     maxRequestBodyBytes?: number
+    /** Optional dynamic hub entry resolver for `/cli/model-call/` relay URLs (defaults to shared HubEntryManager + active-hub-entry.json). */
+    resolveHubEntry?: () => string | null
 }
 
 const DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024 // 64 MiB (covers base64 image turns)
@@ -235,6 +238,7 @@ export class SessionModelProxy {
     private readonly server: Server
     private readonly fetchImpl: typeof globalThis.fetch
     private readonly maxRequestBodyBytes: number
+    private readonly resolveHubEntry?: () => string | null
     private readonly activeAborts = new Set<AbortController>()
     private claudeUpstream: ClaudeProxyUpstream | null
     private dshUpstreams = new Map<string, DshProxyUpstream>()
@@ -254,6 +258,7 @@ export class SessionModelProxy {
         // Understands the hub's framed answer too; any other response passes as it is.
         this.fetchImpl = deframingFetch(options.fetch ?? globalThis.fetch)
         this.maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
+        this.resolveHubEntry = options.resolveHubEntry
         this.claudeUpstream = options.claude ? { ...options.claude } : null
         if (options.dshRoutes) {
             this.setDshRoutes(options.dshRoutes)
@@ -538,7 +543,12 @@ export class SessionModelProxy {
         }
 
         try {
-            const targetUrl = `${resolved.upstreamUrl}${search}`
+            const dynamicUpstreamUrl = resolveDynamicModelRelayUrl(resolved.upstreamUrl, this.resolveHubEntry)
+            if (isSelfUpstream(dynamicUpstreamUrl, this.port)) {
+                writeJsonError(res, 502, 'api_error', 'Refusing to forward session proxy back to itself')
+                return
+            }
+            const targetUrl = `${dynamicUpstreamUrl}${search}`
             const upstreamRes = await this.fetchImpl(targetUrl, {
                 method: req.method ?? 'POST',
                 headers,
