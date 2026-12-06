@@ -2618,6 +2618,8 @@ class NewSessionViewModelTest {
             "machine-old-runner" to "model_catalog_reason_machine_old_runner",
             "session-started-before-catalog" to "model_catalog_reason_started_before_catalog",
             "session-started-locally" to "model_catalog_reason_started_locally",
+            "model-missing" to "model_catalog_reason_model_missing",
+            "catalog-unavailable" to "model_catalog_reason_catalog_unavailable",
             "not-mounted" to "model_catalog_reason_unavailable",
         )) {
             assertEquals(sentence(key), english.modelUnavailableReason(code), code)

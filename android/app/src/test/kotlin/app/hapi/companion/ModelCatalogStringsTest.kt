@@ -25,11 +25,15 @@ class ModelCatalogStringsTest {
         "model_catalog_reason_machine_offline" to "modelCatalog.reason.machineOffline",
         "model_catalog_reason_machine_old_runner" to "modelCatalog.reason.machineOldRunner",
         "model_catalog_reason_started_before_catalog" to "modelCatalog.reason.startedBeforeCatalog",
+        "model_catalog_reason_model_missing" to "modelCatalog.reason.modelMissing",
         "new_session_model_not_listed" to "newSession.claudeModel.notListed",
     )
 
-    /** A sentence the web may not have written yet: compared only where the web has it. */
-    private val newer = mapOf("model_catalog_reason_started_locally" to "modelCatalog.reason.startedLocally")
+    /** Sentences the web may not have written yet: compared only where the web has them. */
+    private val newer = mapOf(
+        "model_catalog_reason_started_locally" to "modelCatalog.reason.startedLocally",
+        "model_catalog_reason_catalog_unavailable" to "modelCatalog.reason.catalogUnavailable",
+    )
 
     private val resDir: File by lazy {
         var dir = File(System.getProperty("user.dir") ?: ".")
@@ -82,7 +86,9 @@ class ModelCatalogStringsTest {
             for ((key, webKey) in shared + newer) {
                 // The web falls back to English where a locale lacks a key: nothing of its own to hold the app to.
                 val webValue = web[webKey] ?: continue
-                assertEquals(webValue, android.getValue(key), "$key against $webKey in $locale")
+                // A key the app lacks is the first test's to say (with its own message); here only sentences are compared.
+                val androidValue = android[key] ?: continue
+                assertEquals(webValue, androidValue, "$key against $webKey in $locale")
             }
         }
         assertTrue(root.isDirectory)

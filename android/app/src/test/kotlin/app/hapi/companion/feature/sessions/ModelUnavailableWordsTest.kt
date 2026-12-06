@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -40,5 +41,50 @@ class ModelUnavailableWordsTest {
         assertEquals("Wrong key", modelUnavailableReason(context, "http-401"))
         assertEquals("This machine can't connect", modelUnavailableReason(context, "network"))
         assertEquals("This machine can't use it", modelUnavailableReason(context, "not-mounted"))
+    }
+
+    /** A sentence of the web's English table, read from the repository (not copied by hand). */
+    private fun webSentence(key: String): String {
+        var dir: java.io.File? = java.io.File(System.getProperty("user.dir") ?: ".")
+        repeat(6) {
+            dir = dir?.parentFile
+            if (dir != null && java.io.File(dir, "web/src/lib/locales/en.ts").isFile) {
+                val text = java.io.File(dir, "web/src/lib/locales/en.ts").readText()
+                val match = Regex("""'$key':\s*(['"])((?:\\.|(?!\1).)*)\1""").find(text) ?: error("$key not in web en.ts")
+                return match.groupValues[2].replace("\\'", "'")
+            }
+        }
+        error("web en.ts not found")
+    }
+
+    /**
+     * A row the hub greys out with `model-missing` — ticked by the owner, so
+     * listed, but the gateway did not offer it the last time it was read — is
+     * said in the web's own words, not as "this machine can't use it": the
+     * two mean different things (read the machine again, not bring a machine
+     * online). Found by the independent review (AND-2).
+     */
+    @Test
+    fun `a row the gateway stopped listing says so, as the web does`() {
+        val web = webSentence("modelCatalog.reason.modelMissing")
+        assertEquals("The gateway did not list this model last time", web)
+        assertEquals(web, modelUnavailableReason(context, "model-missing"))
+        assertNotEquals(modelUnavailableReason(context, "made-up"), modelUnavailableReason(context, "model-missing"))
+    }
+
+    /**
+     * A create the hub refused because it could not get the plan for a model
+     * of the catalog (`catalog-unavailable`, new in the second round): said
+     * as what to do about it, not as "this machine can't use it". The web's
+     * sentence was not written when this was; `ModelCatalogStringsTest`
+     * compares the two once it is.
+     */
+    @Test
+    fun `a create refused because the catalog could not answer says so, as what to do`() {
+        assertEquals(
+            "The model list can't be read right now. Try again later, or pick one of this machine's own models for now.",
+            modelUnavailableReason(context, "catalog-unavailable"),
+        )
+        assertNotEquals(modelUnavailableReason(context, "made-up"), modelUnavailableReason(context, "catalog-unavailable"))
     }
 }

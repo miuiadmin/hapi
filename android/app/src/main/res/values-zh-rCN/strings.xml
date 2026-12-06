@@ -1673,5 +1673,7 @@
     <string name="model_catalog_reason_machine_old_runner">那台机器的 hapi 要升级</string>
     <string name="model_catalog_reason_started_before_catalog">这个会话是升级前开的，重开一次之后才能切到其他网关的模型</string>
     <string name="model_catalog_reason_started_locally">这个会话是在终端里续开的，重开一次之后才能切到其他网关的模型</string>
+    <string name="model_catalog_reason_model_missing">网关最近没有列出这个模型</string>
+    <string name="model_catalog_reason_catalog_unavailable">模型清单这会儿答不了，稍后再试，或者先选这台机器自己的模型。</string>
     <string name="new_session_model_not_listed">已不在列表中</string>
 </resources>
