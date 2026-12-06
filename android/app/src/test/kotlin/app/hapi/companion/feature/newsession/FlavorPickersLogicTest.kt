@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.newsession
 
 import app.hapi.protocol.wire.CopilotModelSummary
+import app.hapi.protocol.wire.DshModelSummary
 import app.hapi.protocol.wire.GrokModelSummary
 import app.hapi.protocol.wire.GrokReasoningEffortOption
 import app.hapi.protocol.wire.KimiModelSummary
@@ -90,6 +91,34 @@ class FlavorModelOptionsTest {
                 OptionItem("k2", "k2"),
             ),
             options,
+        )
+    }
+
+    // ------------------------------------------------------------------ dsh --
+    @Test
+    fun `dsh options with no catalog to list keep a selection no row has as a row after Default, named by its model`() {
+        val remembered = """["hapi-cccccccc","made-up-gone"]"""
+        // The machine's list could not be read: Default, then the remembered pair.
+        assertEquals(
+            listOf(OptionItem("auto", "Default"), OptionItem(remembered, "made-up-gone")),
+            FlavorModelOptions.dshModelOptions(emptyList(), catalogRevision = null, selectedModel = remembered),
+        )
+        // A runner's own list (no revision) that does not have the pair: the same, around its rows.
+        val own = listOf(DshModelSummary(modelId = """["own","made-up-big"]""", name = "Made-up Big"))
+        assertEquals(
+            listOf(OptionItem("auto", "Default"), OptionItem(remembered, "made-up-gone"), OptionItem("""["own","made-up-big"]""", "Made-up Big")),
+            FlavorModelOptions.dshModelOptions(own, catalogRevision = null, selectedModel = remembered),
+        )
+        // Nothing picked, or the pick is a row: nothing is added.
+        assertEquals(listOf(OptionItem("auto", "Default")), FlavorModelOptions.dshModelOptions(emptyList(), catalogRevision = null, selectedModel = "auto"))
+        assertEquals(
+            listOf(OptionItem("auto", "Default"), OptionItem("""["own","made-up-big"]""", "Made-up Big")),
+            FlavorModelOptions.dshModelOptions(own, catalogRevision = null, selectedModel = """["own","made-up-big"]"""),
+        )
+        // The catalog's list decides what is a row (a pair it does not have is not a model to create on).
+        assertEquals(
+            listOf(OptionItem("auto", "Default")),
+            FlavorModelOptions.dshModelOptions(emptyList(), catalogRevision = 5, selectedModel = remembered),
         )
     }
 

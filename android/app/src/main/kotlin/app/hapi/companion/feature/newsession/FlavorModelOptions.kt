@@ -175,20 +175,39 @@ object FlavorModelOptions {
      * says which gateway each model lives on and which this machine cannot
      * use: those rows sit under their gateway's name and are disabled, with
      * the hub's code of why.
+     *
+     * Without a catalog to list — the machine's list could not be read, or a
+     * hub without the catalog — a selection no row has (a remembered pair;
+     * [selectedModel]) is a row of its own after Default, named by its model:
+     * the select shows the first row's label for a selection no row has, so
+     * without that row the field would read "Default" while a create went out
+     * with the pair (web `withCurrentModelOption`; the Claude list does the
+     * same).
      */
-    fun dshModelOptions(models: List<DshModelSummary>, catalogRevision: Long? = null): List<OptionItem> =
-        listOf(OptionItem("auto", "Default")) +
-            models.map { row ->
-                val fromCatalog = catalogRevision != null
-                val disabled = fromCatalog && row.available == false
-                OptionItem(
-                    row.modelId,
-                    row.name ?: row.modelId,
-                    enabled = !disabled,
-                    group = if (fromCatalog) row.sourceName else null,
-                    unavailableReason = if (disabled) row.unavailableReason else null,
-                )
-            }
+    fun dshModelOptions(
+        models: List<DshModelSummary>,
+        catalogRevision: Long? = null,
+        selectedModel: String = "auto",
+    ): List<OptionItem> {
+        val rows = models.map { row ->
+            val fromCatalog = catalogRevision != null
+            val disabled = fromCatalog && row.available == false
+            OptionItem(
+                row.modelId,
+                row.name ?: row.modelId,
+                enabled = !disabled,
+                group = if (fromCatalog) row.sourceName else null,
+                unavailableReason = if (disabled) row.unavailableReason else null,
+            )
+        }
+        val selected = selectedModel.trim().takeIf { it.isNotEmpty() && it != "auto" }
+        val remembered = selected?.takeUnless { picked -> rows.any { it.value == picked } }
+        if (catalogRevision != null || remembered == null) return listOf(OptionItem("auto", "Default")) + rows
+        return listOf(
+            OptionItem("auto", "Default"),
+            OptionItem(remembered, ModelCatalog.parseDshModelValue(remembered)?.second ?: remembered),
+        ) + rows
+    }
 
     // ------------------------------------------------------------------- pi --
 

@@ -1675,5 +1675,7 @@
     <string name="model_catalog_plan_stale_reason_gateway_changed">его шлюз сменил адрес или был удалён, либо список выключили</string>
     <string name="model_catalog_plan_stale_reason_push_failed">его процесс не принял новые настройки</string>
     <string name="model_catalog_notice_dismiss">Скрыть</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">Выбранную модель сейчас нельзя использовать (%1$s). Выберите другую модель.</string>
     <string name="new_session_model_not_listed">больше не в списке</string>
 </resources>

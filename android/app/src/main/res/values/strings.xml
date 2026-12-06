@@ -1689,5 +1689,7 @@
     <string name="model_catalog_plan_stale_reason_gateway_changed">its gateway moved or was removed, or the list was switched off</string>
     <string name="model_catalog_plan_stale_reason_push_failed">its process refused the new setup</string>
     <string name="model_catalog_notice_dismiss">Dismiss</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">The chosen model cannot be used right now (%1$s). Pick another model.</string>
     <string name="new_session_model_not_listed">no longer listed</string>
 </resources>

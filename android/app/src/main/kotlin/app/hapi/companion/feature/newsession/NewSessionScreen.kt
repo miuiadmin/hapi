@@ -318,6 +318,7 @@ internal fun NewSessionContent(
     val form = state.form
     val locked = state.formLocked
     val tokens = MaterialTheme.hapiTokens
+    val context = LocalContext.current
     Column(modifier.fillMaxWidth()) {
         MachineRow(state, onMachineSelected)
         state.runnerSpawnError?.let { error ->
@@ -400,13 +401,18 @@ internal fun NewSessionContent(
             "opencode" -> if (state.opencode != OpencodeUi.Hidden) OpencodeRow(state.opencode, pickersEnabled, onModelSelected, onRetryOpencodeModels)
             "cursor" -> CursorRows(state.cursor, pickersEnabled, onModelSelected, onCursorBaseSelected, onCursorVariantSelected)
             else -> state.modelOptions?.let { options ->
+                // The chosen model cannot be used now (web `chosenModelOutOfReach`): said under the select, before
+                // whatever else the model row has to say.
+                val outOfReach = state.modelOutOfReach?.let { reason ->
+                    stringResource(R.string.new_session_model_out_of_reach, modelUnavailableReason(context, reason))
+                }
                 SelectRow(
                     label = stringResource(R.string.new_session_model),
                     options = options,
                     selected = form.model,
                     enabled = !locked && !state.modelsLoading && state.modelsError == null,
                     onSelect = onModelSelected,
-                    error = state.modelsError,
+                    error = outOfReach ?: state.modelsError,
                     modifier = Modifier.testTag("new-session-model"),
                 )
             }

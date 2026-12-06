@@ -1335,5 +1335,7 @@
     <string name="model_catalog_plan_stale_reason_gateway_changed">そのゲートウェイが移動・削除されたか、一覧がオフにされました</string>
     <string name="model_catalog_plan_stale_reason_push_failed">プロセスが新しい設定を受け付けませんでした</string>
     <string name="model_catalog_notice_dismiss">閉じる</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">選んだモデルは今使えません（%1$s）。別のモデルを選んでください。</string>
     <string name="new_session_model_not_listed">一覧にありません</string>
 </resources>

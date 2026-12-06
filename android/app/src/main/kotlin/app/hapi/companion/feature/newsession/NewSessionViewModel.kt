@@ -267,6 +267,12 @@ data class NewSessionUiState(
     val modelOptions: List<OptionItem>?,
     val modelsLoading: Boolean,
     val modelsError: String?,
+    /**
+     * Web `chosenModelOutOfReach` (Claude and dsh): the hub's code of why the selected model cannot be used on
+     * this machine now. The pick stays, its row is greyed with the same code, Create waits, and the model's
+     * select says so in the page's words; null when the pick can be used (or the flavor has no such rows).
+     */
+    val modelOutOfReach: String? = null,
     /** Claude launch-effort options; null hides the field. */
     val effortOptions: List<OptionItem>?,
     /** Codex reasoning-effort options; null hides the field. */
@@ -1099,6 +1105,10 @@ class NewSessionViewModel(
         val machineId = current.machineId ?: return
         if (current.trimmedDirectory.isEmpty() || spawnInFlight) return
         if (worktreeNameBlocks(current)) return
+        // The chosen model cannot be used on this machine now — its row is greyed with the reason, and the select
+        // says so: there is nothing Create can send for it (read from the live form and catalogs, as the UI state
+        // can lag a tap).
+        if (chosenModelOutOfReach(current.agent, current.model, launchModelOptionsFor(current)) != null) return
         when (val availability = agentAvailability.value) {
             AgentAvailabilityUi.Loading -> return
             is AgentAvailabilityUi.Failed -> {
@@ -2220,6 +2230,36 @@ class NewSessionViewModel(
         runCatching { prefs.clearDraft() }
     }
 
+    /**
+     * The Claude and dsh model rows of the create form, from the catalogs in hand ([FlavorModelOptions]); null for
+     * every other flavor (their rows are built where they are drawn, or not from the catalog).
+     */
+    private fun launchModelOptionsFor(current: NewSessionForm): List<OptionItem>? = when (current.agent) {
+        "claude" -> {
+            val catalog = (flavorCatalogs.value.claude as? Load.Ready)?.value
+            FlavorModelOptions.claudeModelOptions(
+                catalog?.models.orEmpty(),
+                catalog?.catalogRevision,
+                current.model,
+                strings.claudeModelNotListed,
+            )
+        }
+        "dsh" -> {
+            val catalog = (flavorCatalogs.value.dsh as? Load.Ready)?.value
+            FlavorModelOptions.dshModelOptions(catalog?.models.orEmpty(), catalog?.catalogRevision, current.model)
+        }
+        else -> null
+    }
+
+    /**
+     * Web `chosenModelOutOfReach` (Claude and dsh): the selected model's row is one the machine cannot use now.
+     * The hub's code of why, for the page to put in words; null when the pick can be used, or is no row's.
+     */
+    private fun chosenModelOutOfReach(agent: String, model: String, options: List<OptionItem>?): String? {
+        if (agent != "claude" && agent != "dsh") return null
+        return options?.firstOrNull { it.value == model }?.takeIf { !it.enabled }?.unavailableReason
+    }
+
     /** After the hub refused the model picked: the machine's model list is read again, the once-per-machine skip aside. */
     private fun readModelCatalogAgain() {
         when (form.value.agent) {
@@ -2300,20 +2340,13 @@ class NewSessionViewModel(
         val copilotCatalog = (flavors.copilot as? Load.Ready)?.value
         val kimiCatalog = (flavors.kimi as? Load.Ready)?.value
         val piCatalog = (flavors.pi as? Load.Ready)?.value
-        val dshCatalog = (flavors.dsh as? Load.Ready)?.value
-        val claudeCatalog = (flavors.claude as? Load.Ready)?.value
         val piSelectedModel = piCatalog?.models
             ?.let { FlavorModelOptions.resolvePiSelectedModel(it, currentForm.model) }
 
         val modelOptions: List<OptionItem>? = when {
             // The hub's catalog's rows once it answered (each under its gateway, the unreachable ones disabled, no
             // aliases); until then, and when it could not be asked, the built-in list.
-            agent == "claude" -> FlavorModelOptions.claudeModelOptions(
-                claudeCatalog?.models.orEmpty(),
-                claudeCatalog?.catalogRevision,
-                currentForm.model,
-                strings.claudeModelNotListed,
-            )
+            agent == "claude" -> launchModelOptionsFor(currentForm)
             agent == "codex" && codex is CodexModelsUi.Loaded -> {
                 listOf(OptionItem("auto", "Default")) + codex.models.map { OptionItem(it.id, it.displayName) }
             }
@@ -2327,12 +2360,15 @@ class NewSessionViewModel(
                 FlavorModelOptions.kimiModelOptions(kimiCatalog?.models.orEmpty())
             agent == "pi" ->
                 FlavorModelOptions.piModelOptions(piCatalog?.models.orEmpty())
-            agent == "dsh" ->
-                FlavorModelOptions.dshModelOptions(dshCatalog?.models.orEmpty(), dshCatalog?.catalogRevision)
+            agent == "dsh" -> launchModelOptionsFor(currentForm)
             // agy/opencode/cursor render dedicated sections; codex Unsupported
             // (old runner) and the remaining flavors hide the picker.
             else -> null
         }
+
+        // The pick is a row the machine cannot use now (its gateway's machine away, its hapi too old): it is
+        // not moved to Default behind the user's back, and Create does not send it for the hub to refuse.
+        val modelOutOfReach: String? = chosenModelOutOfReach(agent, currentForm.model, modelOptions)
 
         val reasoningEffortOptions: List<OptionItem>? = when {
             agent == "codex" && codex !is CodexModelsUi.Unsupported -> {
@@ -2658,8 +2694,10 @@ class NewSessionViewModel(
                 currentForm.agent in availableAgentIds &&
                 nameError == null &&
                 !codexValidationPending &&
-                !flavorValidationPending,
+                !flavorValidationPending &&
+                modelOutOfReach == null,
             confirmCreateDirectory = flags.confirmed && needsCreationWarning,
+            modelOutOfReach = modelOutOfReach,
             agy = agyUi,
             opencode = opencodeUi,
             cursor = cursorUi,
