@@ -157,6 +157,12 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     const inFlight = new Map<number, AbortController & { why?: string }>()
     /** Tokens whose registration is under way; a call that arrives meanwhile waits for it. */
     const admitting = new Map<string, Promise<void>>()
+    /** Stream ids the hub cancelled before the call was under way (while its token was still being registered, or its body was still coming). */
+    const cancelledEarly = new Set<number>()
+    /** The record of a call the hub cancelled before it began: the gateway was not asked. */
+    const noteCancelledEarly = (frame: OpenFrame, gatewayId: string): void => {
+        audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'cancelled', reason: 'cancelled by the session', reasonCode: 'cancelled', bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
+    }
     let ws: WebSocket | null = null
     let stopped = false
     let attempt = 0
@@ -283,13 +289,19 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             if (target) {
                 target.why = frame.reason ?? 'cut by the hub'
                 target.abort()
+            } else if (typeof frame.id === 'number' && (admitting.size > 0 || bodies.has(frame.id))) {
+                // Not under way yet — its registration is still being read, or its body is still coming: remembered, so that it is not started.
+                cancelledEarly.add(frame.id)
             }
             return Promise.resolve()
         }
         if (frame.t !== 'open') return Promise.resolve()
         const gatewayId = frame.source?.id
         const refuse = (message: string, reasonCode: 'not-admitted' | 'no-key'): void => {
-            if (typeof frame.id === 'number') send(JSON.stringify({ t: 'error', id: frame.id, message, code: reasonCode === 'not-admitted' ? 'runner-not-admitted' : 'runner-no-key' }))
+            if (typeof frame.id === 'number') {
+                cancelledEarly.delete(frame.id)
+                send(JSON.stringify({ t: 'error', id: frame.id, message, code: reasonCode === 'not-admitted' ? 'runner-not-admitted' : 'runner-no-key' }))
+            }
             if (typeof gatewayId === 'string') audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'error', reason: message, reasonCode, bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
         }
         if (typeof frame.id !== 'number' || typeof gatewayId !== 'string' || typeof frame.session !== 'string') {
@@ -310,6 +322,12 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 }
                 if (!source) {
                     refuse(`this machine holds no key for that gateway (${gatewayId})`, 'no-key')
+                    return
+                }
+                // Cancelled while it waited: the gateway is not asked, and the record says so.
+                if (cancelledEarly.delete(frame.id)) {
+                    bodies.delete(frame.id)
+                    noteCancelledEarly(frame, gatewayId)
                     return
                 }
                 if (frame.bodyBytes === 0) {
@@ -339,6 +357,13 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         pending.got += part.byteLength
         if (pending.got !== pending.frame.bodyBytes) return
         // Not admitted yet (its registration is under way): the registration's own continuation serves the call.
+        // Cancelled while the rest of its body was coming (it was admitted already): not served, and said.
+        if (cancelledEarly.delete(id)) {
+            bodies.delete(id)
+            const { frame } = pending
+            noteCancelledEarly(frame, frame.source.id)
+            return
+        }
         const entry = admitted.get(pending.frame.tokenHash)
         const source = entry?.gateways.get(pending.frame.source.id)
         if (!entry || !source) return
@@ -403,6 +428,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 ac.abort()
             }
             bodies.clear()
+            cancelledEarly.clear()
             if (ws === socket) ws = null
             if (stopped) return
             let delay: number
@@ -443,6 +469,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 ac.abort()
             }
             bodies.clear()
+            cancelledEarly.clear()
             audit({ event: 'reopened', reason })
         }
         connect()

@@ -623,6 +623,47 @@ describe('startRunnerRelay', () => {
         })
     })
 
+        it('a cancel that arrives while the token is still being registered is not lost: the gateway is not asked, and the record says the call was cancelled', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            let letGo!: () => void
+            const gate = new Promise<void>((resolve) => { letGo = resolve })
+            const held = keys.held.getMockImplementation()!
+            keys.held.mockImplementation(async () => { await gate; return held() })
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            const open = (id: number, bodyBytes: number) => socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes, authStyle: 'x-api-key' }))
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            open(1, 2)
+            socket.receiveBinary(bodyFrame(1, '{}'))
+            // The session gives the call up while the registration is still under way.
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 1, reason: 'cancelled by the session' }))
+            letGo()
+            await waitForAudit('session-admitted')
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            // The gateway never heard of it, and the hub was told nothing more for that call.
+            expect(gw.seen).toEqual([])
+            expect(socket.textFrames().filter((frame) => frame.id === 1)).toEqual([])
+            expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', model: null, status: 0, end: 'cancelled', reason: 'cancelled by the session', bytesIn: 2, bytesOut: 0 })
+            // A cancel for a call that never came is forgotten with it; the next call is served.
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 77, reason: 'cancelled by the session' }))
+            open(2, 0)
+            expect(await waitForEndOf(socket, 2)).toEqual({ t: 'end', id: 2 })
+            expect(gw.seen).toHaveLength(1)
+            // The same when the token was admitted already and the body was still coming.
+            const body = new TextEncoder().encode('{"model":"made-up-model"}')
+            open(3, body.byteLength)
+            socket.receiveBinary(bodyFrame(3, body.slice(0, 5)))
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 3, reason: 'cancelled by the session' }))
+            socket.receiveBinary(bodyFrame(3, body.slice(5)))
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            expect(gw.seen).toHaveLength(1)
+            expect(socket.textFrames().filter((frame) => frame.id === 3)).toEqual([])
+            const cancelled = audits().filter((audit) => audit.event === 'call' && audit.end === 'cancelled')
+            expect(cancelled.map((audit) => [audit.gateway, audit.bytesIn, audit.reasonCode])).toEqual([['src_bbbbbbbb', 2, 'cancelled'], ['src_bbbbbbbb', body.byteLength, 'cancelled']])
+        })
+
     describe('open', () => {
         it('makes the call to the gateway itself with the machine\'s key in the place the caller\'s protocol keeps it, and streams the gateway\'s answer back as head, data, end', async () => {
             const gw = await startGateway((req, res) => {
