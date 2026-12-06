@@ -3128,6 +3128,39 @@ class ChatViewModelInteractionTest {
     }
 
     /**
+     * The case only the hub's mark can decide: the session's stored value is
+     * no row's value (a route name the list no longer uses) and the metadata
+     * names no gateway — the row the hub marked when it read the session's
+     * list is the session's, and no row of its own is added.
+     */
+    @Test
+    fun `a dsh row the hub marked for a value no row has stays the session's`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = """["deepseek-official","made-up-model"]"""))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                ),
+                DshModelSummary(
+                    modelId = """["hapi-22222222","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true, isCurrent = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+
+        val options = harness.viewModel.config.value.modelOptions.orEmpty()
+        assertEquals(listOf(null, """["hapi-11111111","made-up-model"]""", """["hapi-22222222","made-up-model"]"""), options.map { it.value })
+        assertEquals(listOf(false, false, true), options.map { it.isCurrent })
+    }
+
+    /**
      * The list was read once, with the hub's mark on the row the session was
      * on then. A switch to another row succeeds: the sheet stays open, and
      * its radio must move to the row switched to (the web reads the list
