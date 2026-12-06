@@ -1448,6 +1448,7 @@ export default {
   'modelCatalog.reason.machineOldRunner': 'That machine\'s hapi needs an update',
   'modelCatalog.reason.startedBeforeCatalog': 'This session was started before the model list existed. Reopen it once to switch to a model of another gateway.',
   'modelCatalog.reason.startedLocally': 'This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.',
+  'modelCatalog.reason.modelMissing': 'The gateway did not list this model last time',
   'modelCatalog.fallback.title': 'Running on another model than planned',
   'modelCatalog.fallback.body': 'This is running on {to}; planned was {from} ({reason}).',
   'modelCatalog.machine.relayConnected': 'Can relay',

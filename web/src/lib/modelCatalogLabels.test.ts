@@ -30,6 +30,11 @@ describe('model catalog reason codes in words', () => {
         expect(formatModelUnavailableReason(t, 'session-started-locally')).not.toBe('modelCatalog.reason.startedBeforeCatalog')
     })
 
+    it('says so when the gateway did not list a ticked model the last time it was read', () => {
+        // Not "this machine can't use it": the model is the owner's own tick, the gateway just stopped listing it.
+        expect(formatModelUnavailableReason(t, 'model-missing')).toBe('modelCatalog.reason.modelMissing')
+    })
+
     it('has shorter words for the chips, and names a missing key', () => {
         expect(formatChipUnavailableReason(t, 'http-401')).toBe('modelCatalog.chip.badKey')
         expect(formatChipUnavailableReason(t, 'timeout')).toBe('modelCatalog.chip.unreachable')

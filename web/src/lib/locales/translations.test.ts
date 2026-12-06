@@ -537,6 +537,17 @@ describe('model settings copy', () => {
         }
     })
 
+    it('says of a ticked model the gateway stopped listing, in every locale, in its own words', () => {
+        const key = 'modelCatalog.reason.modelMissing'
+        expect(en[key]).toContain('list')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Not the generic "this machine can't use it", which is about the machine.
+            expect(dict[key], `${locale} has its own sentence`).not.toBe(dict['modelCatalog.reason.unavailable'])
+        }
+    })
+
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {
         const forbidden = ['环境变量', '默认值', '覆盖', '空跑', 'override', 'dry-run', 'environment variable', 'ANTHROPIC_', 'DEEPSEEK_']
         for (const [locale, dict] of [['en', english], ...dictionaries] as Array<[string, Record<string, string>]>) {

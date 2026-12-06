@@ -27,6 +27,10 @@ export function formatModelUnavailableReason(t: Translate, reasonCode?: string):
     if (reasonCode === 'session-started-locally') {
         return t('modelCatalog.reason.startedLocally')
     }
+    // Ticked by the owner, so it is listed, but the gateway did not offer it the last time it was read.
+    if (reasonCode === 'model-missing') {
+        return t('modelCatalog.reason.modelMissing')
+    }
     return t('modelCatalog.reason.unavailable')
 }
 
