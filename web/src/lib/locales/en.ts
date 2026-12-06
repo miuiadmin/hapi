@@ -710,6 +710,7 @@ export default {
   'newSession.agyModel.notListed': 'no longer listed',
   'newSession.agyModel.noModels': 'No Antigravity models available',
   'newSession.claudeModel.notListed': 'no longer listed',
+  'newSession.model.outOfReach': 'The chosen model cannot be used right now ({reason}). Pick another model.',
   'newSession.opencodeModel.loading': 'Discovering OpenCode models…',
   'newSession.opencodeModel.loadFailed': 'Failed to load OpenCode models',
   'newSession.opencodeModel.retry': 'Retry',

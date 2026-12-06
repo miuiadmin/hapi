@@ -576,6 +576,7 @@ export default {
   'newSession.agyModel.notListed': 'больше не в списке',
   'newSession.agyModel.noModels': 'Нет доступных моделей Antigravity',
   'newSession.claudeModel.notListed': 'больше не в списке',
+  'newSession.model.outOfReach': 'Выбранную модель сейчас нельзя использовать ({reason}). Выберите другую модель.',
   'newSession.opencodeModel.loading': 'Поиск моделей OpenCode…',
   'newSession.opencodeModel.loadFailed': 'Не удалось загрузить модели OpenCode',
   'newSession.opencodeModel.retry': 'Повторить',

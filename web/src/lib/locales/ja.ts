@@ -650,6 +650,7 @@ export default {
   'newSession.agyModel.notListed': '一覧にありません',
   'newSession.agyModel.noModels': '利用可能な Antigravity モデルはありません',
   'newSession.claudeModel.notListed': '一覧にありません',
+  'newSession.model.outOfReach': '選んだモデルは今使えません（{reason}）。別のモデルを選んでください。',
   'newSession.opencodeModel.loading': 'OpenCode モデルを検出中…',
   'newSession.opencodeModel.loadFailed': 'OpenCode モデルを読み込めませんでした',
   'newSession.opencodeModel.retry': '再試行',
