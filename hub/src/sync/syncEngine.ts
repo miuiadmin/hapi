@@ -6480,13 +6480,20 @@ export class SyncEngine {
             return 'refused'
         }
         if (plan.sourceId) this.sessionCache.setModelSourceId(sessionId, plan.sourceId)
+        // The process took the plan for the session's own model: nothing stands in for that model any more.
+        this.sessionCache.setModelFallback(sessionId, null)
         return 'pushed'
     }
 
-    /** A model was picked for the session: it says which gateway that model is on, and nothing stands in for it. */
+    /**
+     * A model was picked for the session and its process took the plan: it
+     * says which gateway that model is on; nothing stands in for the model,
+     * and what the process runs on is the catalog's answer of now.
+     */
     private noteModelSwitch(sessionId: string, planned: { sourceId: string | null }): void {
         this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
         this.sessionCache.setModelFallback(sessionId, null)
+        this.sessionCache.setModelPlanStale(sessionId, null)
     }
 
     /** How long a model pick waits for a session's process to say what it can do, when the session is active and it has not said yet. */
