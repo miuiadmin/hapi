@@ -569,6 +569,8 @@ export class SyncEngine {
     setModelRelay(relay: ModelRelayService): void {
         this.modelRelay = relay
         this.modelCatalogService?.setRelay(relay)
+        // Rows from before the hub wrote gateways on them: the relay's tokens say which gateway each session was calling. Once the catalog is read.
+        void this.backfillGatewaysFromRelay().catch(() => undefined)
     }
     getModelRelay(): ModelRelayService | null {
         return this.modelRelay
@@ -6484,10 +6486,83 @@ export class SyncEngine {
             console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more and its process could not be given a new plan; the prompt goes out as it is, and the new plan is tried again on the next`)
             return
         }
-        // Not silence: the session's calls go on refused until it is reopened.
+        // Neither of these is silence: the session's calls go on refused until it is reopened.
+        const session = this.sessionCache.getSession(sessionId)
         if (outcome === 'moved') {
             console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more, and the plan of now is for another model or another gateway; the session keeps what it has until it is reopened`)
+        } else if (outcome === 'no-plan' && session?.metadata?.modelPlanStale === undefined && this.calledThroughTheEntry(sessionId)) {
+            this.sessionCache.setModelPlanStale(sessionId, { reasonCode: 'gateway-changed', at: Date.now() })
+            console.warn(`[MODEL CATALOG] session ${sessionId} called through the hub's entry and has no token any more; no plan through the entry can be given to it now — what it runs on is from before, and it takes a reopen`)
         }
+    }
+
+    /** Whether the session's process made calls through the hub's entry (the relay's record of calls has them). */
+    private calledThroughTheEntry(sessionId: string): boolean {
+        return Boolean(this.modelRelay?.recentCalls(500).some((row) => row.sessionId === sessionId && row.gateway))
+    }
+
+    /**
+     * The gateway a session's row does not say: from what the hub's relay
+     * keeps of the session — its tokens are each for a list of gateways, and
+     * the record of its calls says the gateway of each. A row from before the
+     * hub wrote gateways on rows (or one whose gateway was never put down) is
+     * otherwise planned by its model's name alone, which takes a same-name
+     * model to the machine's own gateway. One gateway, when the catalog knows
+     * exactly one of them for the agent; otherwise nothing.
+     */
+    private gatewayFromRelay(sessionId: string, agent: 'claude' | 'dsh', sources: ModelCatalogSource[]): string | null {
+        const relay = this.modelRelay
+        if (!relay || sources.length === 0) return null
+        const prefix = `${agent}:`
+        const fromTokens = relay.gatewaysOf(sessionId).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length))
+        const fromCalls = relay.recentCalls(500).filter((row) => row.sessionId === sessionId && row.gateway).map((row) => row.gateway)
+        const catalog = { sources } as ModelCatalog
+        const known = [...new Set([...fromTokens, ...fromCalls].map((id) => canonicalGatewayId(catalog, id)))]
+            .filter((id) => sources.some((source) => source.id === id && source[agent]))
+        return known.length === 1 ? known[0]! : null
+    }
+
+    /**
+     * Put the gateway on the rows that have none and whose tokens say one
+     * (a Claude token is for the one gateway the session was calling). Done
+     * as the hub starts, before the sweep drops tokens nobody used; a token
+     * swept before that leaves the record of calls, which the renewal of a
+     * swept token reads instead. How many rows were filled.
+     */
+    async backfillGatewaysFromRelay(): Promise<number> {
+        const relay = this.modelRelay
+        if (!relay) return 0
+        await this.modelCatalog.ensureLoaded().catch(() => undefined)
+        const sources = (await this.modelCatalog.status().catch(() => null))?.catalog?.sources ?? []
+        let filled = 0
+        for (const sessionId of relay.sessionsWithTokens()) {
+            const session = this.sessionCache.getSession(sessionId)
+            // A dsh token is for every route the session may switch to: not one gateway.
+            if (!session || session.metadata?.modelSourceId || session.metadata?.flavor !== 'claude') continue
+            const gateway = this.gatewayFromRelay(sessionId, 'claude', sources)
+            if (!gateway) continue
+            this.sessionCache.setModelSourceId(sessionId, gateway)
+            this.noteGatewayFromRelay(sessionId, gateway)
+            filled += 1
+        }
+        return filled
+    }
+
+    /** The gateway put on a row that has none, from the relay's record; nothing when the row has one or the record does not say. */
+    private async noteGatewayFromRelayIfNone(sessionId: string): Promise<void> {
+        const session = this.sessionCache.getSession(sessionId)
+        if (!session || session.metadata?.modelSourceId) return
+        const agent = session.metadata?.flavor
+        if (agent !== 'claude' && agent !== 'dsh') return
+        const sources = (await this.modelCatalog.status().catch(() => null))?.catalog?.sources ?? []
+        const gateway = this.gatewayFromRelay(sessionId, agent, sources)
+        if (!gateway) return
+        this.sessionCache.setModelSourceId(sessionId, gateway)
+        this.noteGatewayFromRelay(sessionId, gateway)
+    }
+
+    private noteGatewayFromRelay(sessionId: string, gateway: string): void {
+        console.warn(`[MODEL CATALOG] session ${sessionId} had no gateway on its row; it is put down as gateway ${gateway}, the one the hub's relay knows the session was calling`)
     }
 
     /**
@@ -6520,10 +6595,20 @@ export class SyncEngine {
         if (session.metadata?.capabilities?.modelRelay !== true) return 'no-process'
         const hadToken = this.modelRelay?.touch(sessionId) ?? false
         const sources = (await this.modelCatalog.status().catch(() => null))?.catalog?.sources ?? []
+        // A row that says no gateway (from before the hub wrote them): the relay's record of the session's tokens and
+        // calls says which one it was calling — put down before the plan is asked for, so that the plan is for that gateway.
+        if (!session.metadata?.modelSourceId) {
+            const fromRelay = this.gatewayFromRelay(sessionId, agent, sources)
+            if (fromRelay) {
+                this.sessionCache.setModelSourceId(sessionId, fromRelay)
+                this.noteGatewayFromRelay(sessionId, fromRelay)
+                session = this.sessionCache.getSession(sessionId) ?? session
+            }
+        }
         // The gateway the session recorded was read again under another id (or the catalog was switched off and read
         // again): the session is pointed at the one its machine holds now, as the catalog change does, so that the
         // plan is for the gateway the session is on.
-        const recordedBefore = session.metadata?.modelSourceId
+        const recordedBefore = session.metadata?.modelSourceId ?? null
         const movedNow = recordedBefore ? await this.gatewayMovedToNow(recordedBefore, agent) : null
         if (recordedBefore && movedNow) {
             this.sessionCache.setModelSourceId(sessionId, movedNow)
@@ -8120,6 +8205,9 @@ export class SyncEngine {
                 this.sessionReadyIds.delete(access.sessionId)
                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
             }
+            // A row that says no gateway (from before the hub wrote them): the relay's record of the session says which one it
+            // was calling, so that the session is opened on that gateway and not on the machine's own model of that name.
+            await this.noteGatewayFromRelayIfNone(access.sessionId)
             const spawnResult = await this.rpcGateway.spawnSession(
                 targetMachine.id,
                 directory,

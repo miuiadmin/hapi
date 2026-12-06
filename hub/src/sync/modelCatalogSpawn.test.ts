@@ -779,6 +779,138 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(said).toContain('another')
         })
 
+        it('a session from before the hub wrote gateways on rows, on another machine\'s model of a name the home gateway shares: the hub\'s start puts its gateway on the row', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            // The row of before: the model's bare name, no gateway.
+            const rowId = 'a0000000-0000-4000-8000-000000000011'
+            h.engine.getOrCreateSession('row-without-a-gateway', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'shared-model', undefined, undefined, rowId)
+            const row = h.engine.getSession(rowId)!
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            expect(h.engine.getSession(row.id)?.model).toBe('shared-model')
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBeUndefined()
+            // It was calling through the entry: the relay holds a token for the other machine's gateway.
+            h.engine.getModelRelay()!.tokenFor({ sessionId: row.id, machine: 'm-home', gateways: [{ sourceId: workId, agent: 'claude' }] })
+
+            const warn = spyOn(console, 'warn').mockImplementation(() => {})
+            let restarted: ReturnType<typeof h.restart> | undefined
+            let said = ''
+            try {
+                restarted = h.restart()
+                await restarted.engine.backfillGatewaysFromRelay()
+                said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+            } finally {
+                warn.mockRestore()
+            }
+            expect(restarted!.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+            expect(said).toContain(`session ${row.id}`)
+        })
+
+        it('the same row, its token swept, the first prompt: the gateway is found from the record of its calls, the plan is pushed, and the call reaches the other machine\'s gateway', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const rowId = 'a0000000-0000-4000-8000-000000000012'
+            h.engine.getOrCreateSession('row-without-a-gateway-swept', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'shared-model', undefined, undefined, rowId)
+            const row = h.engine.getSession(rowId)!
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            const relay = h.engine.getModelRelay()!
+            const old = relay.tokenFor({ sessionId: row.id, machine: 'm-home', gateways: [{ sourceId: workId, agent: 'claude' }] })
+            // Its calls went through the entry (nothing holds the key online here, so the entry says so — and writes the call down).
+            await relay.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${old}` }, body: '{}' }), 'claude', workId, '/v1/messages')
+            h.clock.now += 13 * 60 * 60_000
+            relay.sweep()
+            expect(relay.touch(row.id)).toBe(false)
+
+            const pushes = h.configured.length
+            const warn = spyOn(console, 'warn').mockImplementation(() => {})
+            let said = ''
+            try {
+                await h.engine.sendMessage(row.id, { text: 'good morning' })
+                said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+            } finally {
+                warn.mockRestore()
+            }
+            const pushed = h.configured.slice(pushes)
+            expect(pushed).toHaveLength(1)
+            const launch = (pushed[0]!.extra as { launch: ModelLaunchPlan }).launch
+            expect(launch.claude).toMatchObject({ sourceId: workId, keyHere: false })
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+            expect(said).toContain(`session ${row.id}`)
+            // The process's next call carries the new token: the entry knows it as this session's, and it is the other machine's gateway's to make.
+            const token = launch.relay!.token
+            const answer = await relay.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}' }), 'claude', workId, '/v1/messages')
+            // Nothing holds the key online here, so that is what the entry says (not: not a token of any live session).
+            expect(answer.status).toBe(503)
+            expect(relay.recentCalls(5).at(-1)).toMatchObject({ sessionId: row.id, gateway: workId })
+        })
+
+        it('the same row reopened: the gateway is found from the relay\'s record before the plan is asked for, so the session is opened on the other machine\'s gateway, not the home one\'s model of that name', async () => {
+            const h = make()
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const workId = await h.sourceAt(WORK)
+            const rowId = 'a0000000-0000-4000-8000-000000000013'
+            h.engine.getOrCreateSession('row-without-a-gateway-reopened', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'shared-model', undefined, undefined, rowId)
+            const relay = h.engine.getModelRelay()!
+            const old = relay.tokenFor({ sessionId: rowId, machine: 'm-home', gateways: [{ sourceId: workId, agent: 'claude' }] })
+            await relay.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${old}` }, body: '{}' }), 'claude', workId, '/v1/messages')
+            h.clock.now += 13 * 60 * 60_000
+            relay.sweep()
+            expect(h.engine.getSession(rowId)?.metadata?.modelSourceId).toBeUndefined()
+
+            expect((await reopen(h.engine, rowId)).type).toBe('success')
+            const spawn = lastSpawn(h.spawns())
+            expect(spawn.launch?.claude).toMatchObject({ sourceId: workId, keyHere: false, env: { ANTHROPIC_MODEL: 'shared-model' } })
+            expect(h.engine.getSession(rowId)?.metadata?.modelSourceId).toBe(workId)
+        })
+
+        it('no plan through the entry can be given to a session that called through it: the row says so and a line is written, not silence', async () => {
+            const h = make()
+            const { row, token } = await relayed(h, 'renewal-no-plan')
+            const first = await token()
+            const relay = h.engine.getModelRelay()!
+            // Its calls went through the entry.
+            await relay.call(new Request(`https://hub.example.com/cli/model-call/claude/x/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${first}` }, body: '{}' }), 'claude', 'x', '/v1/messages')
+            expect(relay.recentCalls(5).some((call) => call.sessionId === row.id)).toBe(true)
+            // The catalog is switched off and read again (every id new), the hub restarted: nothing knows the session's gateway, and the home gateway has a model of the same name.
+            const warn = spyOn(console, 'warn').mockImplementation(() => {})
+            let restarted: ReturnType<typeof h.restart> | undefined
+            let pushes = 0
+            let said = ''
+            try {
+                await h.engine.getModelCatalog().disable()
+                await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
+                for (let i = 0; i < 100 && !(await readModelCatalog(h.dir))?.machines['m-home']; i += 1) await new Promise((resolve) => setTimeout(resolve, 20))
+                await h.engine.whenCatalogChangesSettled()
+                restarted = h.restart()
+                await restarted.engine.backfillGatewaysFromRelay()
+                // Its token is gone, and the row names a gateway the catalog has no memory of.
+                relay.revokeSession(row.id)
+                ;(restarted.engine as unknown as { sessionCache: { setModelSourceId: (sessionId: string, sourceId: string) => void } }).sessionCache.setModelSourceId(row.id, 'src_0ddba110')
+                restarted.engine.getSession(row.id)!.model = 'shared-model'
+                ;(restarted.engine.getSession(row.id) as { active: boolean }).active = true
+                expect(relay.touch(row.id)).toBe(false)
+                // The note of the switch-off was answered by the plan pushed when the catalog came back: nothing is from before — until this prompt.
+                ;(restarted.engine as unknown as { sessionCache: { setModelPlanStale: (sessionId: string, stale: null) => void } }).sessionCache.setModelPlanStale(row.id, null)
+                expect(restarted.engine.getSession(row.id)?.metadata?.modelPlanStale).toBeUndefined()
+                warn.mockClear()
+                pushes = h.configured.length
+                await restarted.engine.sendMessage(row.id, { text: 'good morning' })
+                said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+            } finally {
+                warn.mockRestore()
+            }
+            // Not pushed (the plan of now is the home gateway's model of that name, with no way through the entry), and not silence: the row says what it runs on is from before, and a line says so.
+            expect(h.configured.slice(pushes)).toHaveLength(0)
+            expect(restarted!.engine.getSession(row.id)?.metadata?.modelPlanStale).toMatchObject({ reasonCode: 'gateway-changed' })
+            expect(said).toContain(`session ${row.id}`)
+            expect(said).toContain('reopen')
+        })
+
         it('and while the hub still holds the token the process has, a prompt pushes nothing', async () => {
             const h = make()
             const { row, token } = await relayed(h, 'token-kept')
