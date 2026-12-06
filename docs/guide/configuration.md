@@ -344,9 +344,14 @@ front of the hub may add a limit of its own.
   that is not a key) are left exactly as they were.
 - The catalog covers the hub's own namespace and the agents Claude Code and
   DSH. One address is one gateway, however it is spelled (upper or lower
-  case, a default port, `localhost` against `127.0.0.1`); a gateway on a
-  loopback address belongs to the machine that reported it and is offered to
-  no other.
+  case, a default port, `localhost` against `127.0.0.1`). A gateway on a
+  loopback address (`127.0.0.1`, `localhost` — something running on the
+  machine itself) is that machine's as well as that address's: two machines
+  with a gateway on the same loopback address have two gateways. Other
+  machines use it as any gateway whose key is elsewhere — through the hub's
+  entry, by the runner of the machine that reported it, while that machine
+  is online; only the check that it is reachable is made from that machine
+  alone.
 - To switch it off, use **Disable** on the page. New sessions then run on
   what each machine has itself. **Sessions that are using another machine's
   gateway are cut off**: every session token is withdrawn at once, a turn

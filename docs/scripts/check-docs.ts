@@ -38,6 +38,9 @@ const STALE_PHRASES: readonly string[] = [
     'handed over in its environment',
     'in its environment and dropped',
     'dropped from there as soon as it is read',
+    // A gateway on a loopback address is for the other machines too, through the machine that reported it (the owner's ruling of 2026-12-05).
+    'offered to no other',
+    'not for other machines',
 ]
 
 function markdownFiles(dir: string): string[] {
