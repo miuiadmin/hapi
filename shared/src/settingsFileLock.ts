@@ -26,6 +26,24 @@ export function setSettingsLockStaleMsForTests(value: number | undefined): void 
     staleMsForTests = value
 }
 
+/** The directory that is the lock on a settings file while some process holds it. */
+export function settingsLockPathFor(settingsFile: string): string {
+    return `${settingsFile}.hapi.lock`
+}
+
+/** The lock library never takes a threshold below this (it clamps `stale`), so a smaller one set for tests is not what it goes by. */
+export const SETTINGS_LOCK_MIN_STALE_MS = 2_000
+
+/**
+ * How long a lock directory may go without being refreshed before it counts
+ * as stale (its holder is gone) and may be taken over: the threshold in
+ * force, as the lock library applies it — the hub's start needs it to wait
+ * out a leftover lock.
+ */
+export function settingsLockStaleMs(): number {
+    return Math.max(staleMsForTests ?? STALE_MS, SETTINGS_LOCK_MIN_STALE_MS)
+}
+
 export async function withSettingsFileLock<T>(
     settingsFile: string,
     work: () => Promise<T>
@@ -34,7 +52,7 @@ export async function withSettingsFileLock<T>(
     const stale = staleMsForTests ?? STALE_MS
     // Distinct from earlier file-shaped `*.lock` sidecars in this PR so a
     // leftover empty file cannot block mkdir-based acquisition.
-    const lockfilePath = `${settingsFile}.hapi.lock`
+    const lockfilePath = settingsLockPathFor(settingsFile)
 
     // proper-lockfile mkdirs the lockfile path NON-recursively, so a missing
     // parent surfaces as `ENOENT: ... mkdir '<dir>/settings.json.hapi.lock'`,

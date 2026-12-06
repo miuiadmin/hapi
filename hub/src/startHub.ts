@@ -7,6 +7,7 @@ import { HappyBot } from './telegram/bot'
 import { startWebServer } from './web/server'
 import { ModelRelayService } from './relay/modelRelay'
 import { takeStoredKeysOutOfCatalogOnStart } from './config/modelCatalog'
+import { getSettingsFile, hubDataDirAtStart, waitForLeftoverSettingsLock } from './config/settings'
 import { getOrCreateJwtSecret } from './config/jwtSecret'
 import { getOrCreateOwnerId } from './config/ownerId'
 import { createSocketServer } from './socket/server'
@@ -113,6 +114,11 @@ export interface StartHubOptions {
 export async function startHub(options: StartHubOptions = {}): Promise<HubInstance> {
     console.log('HAPI Hub starting...')
 
+    // A hub that was killed while writing its settings leaves the lock on settings.json behind, and it only counts as
+    // stale after the lock's threshold; the first thing a start does with the settings is take that lock. Wait such a
+    // leftover out before anything needs it, so a hub restarted within seconds (systemd) does not die at start.
+    await waitForLeftoverSettingsLock(hubDataDirAtStart(), (message) => console.log(`[Hub] ${message}`))
+
     let syncEngine: SyncEngine | null = null
     let happyBot: HappyBot | null = null
     let webServer: BunServer<WebSocketData> | null = null
@@ -125,7 +131,16 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     const relayApiDomain = process.env.HAPI_RELAY_API || 'relay.hapi.run'
     const relayFlag = resolveRelayFlag(options.args ?? process.argv)
     const officialWebUrl = process.env.HAPI_OFFICIAL_WEB_URL || 'https://app.hapi.run'
-    const config = await createConfiguration()
+    let config: Awaited<ReturnType<typeof createConfiguration>>
+    try {
+        config = await createConfiguration()
+    } catch (error) {
+        // The first thing a start does with the settings file is take its lock; said here as the step it is, with the file.
+        throw new Error(
+            `[Hub] The hub could not start: loading its configuration from ${getSettingsFile(hubDataDirAtStart())} failed (${error instanceof Error ? error.message : String(error)})`,
+            { cause: error }
+        )
+    }
     const baseCorsOrigins = normalizeOrigins(config.corsOrigins)
     const relayCorsOrigin = normalizeOrigin(officialWebUrl)
     const corsOrigins = relayFlag.enabled
