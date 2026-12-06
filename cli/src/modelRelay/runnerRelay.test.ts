@@ -82,6 +82,7 @@ class FakeSocket {
 
 /** A gateway as the hub names it in its frames. */
 const gateway = (id: string, agent: 'claude' | 'dsh', protocol: DshProtocol, gatewayBase: string) => ({ id, agent, protocol, gatewayBase })
+const gatewayOf = gateway
 
 /** This machine's keys, as `MachineKeyStore` would answer: changeable from the test. */
 function keyStore(initial: HeldKey[], initialStamp = 'stamp-1') {
@@ -624,6 +625,105 @@ describe('startRunnerRelay', () => {
             expect(sockets).toHaveLength(1)
             // What was admitted is forgotten with it.
             expect(relay.connected()).toBe(false)
+        })
+    })
+
+    describe('the runner\'s own socket to the hub coming back while the relay socket is well', () => {
+        /** A gateway whose answer never ends until the test ends it; tells when the runner let go of its request. */
+        async function streamingGateway(): Promise<{ gateway: Gateway; finish: () => void }> {
+            let hang!: () => void
+            const gateway = await startGateway((_req, res) => {
+                res.writeHead(200, { 'content-type': 'text/event-stream' })
+                res.write('event: message_start\n')
+                hang = () => res.end()
+            })
+            return { gateway, finish: () => hang() }
+        }
+
+        async function streamingCall(gateway: Gateway, socket: FakeSocket, id: number): Promise<void> {
+            const source = gatewayOf('src_bbbbbbbb', 'dsh', 'anthropic-messages', gateway.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            // The call is streaming: the hub has its head frame.
+            await vi.waitFor(() => expect(socket.textFrames().some((frame) => frame.t === 'head' && frame.id === id)).toBe(true))
+        }
+
+        it('waits for the calls under way to end before it opens the relay socket again — the hub would end them with the old socket — and does it then', async () => {
+            const { gateway, finish } = await streamingGateway()
+            const keys = keyStore([dshKey(gateway.baseUrl, 'sk-dsh-real')])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            // The hub's ping is coming: the relay socket is alive.
+            socket.receiveText('{"t":"ping"}')
+            await streamingCall(gateway, socket, 7)
+
+            // The runner's own socket to the hub drops and comes back on the same entry (a stall of some twenty seconds: the hub's socket.io side gives up, the relay socket does not).
+            relay.hubSocket('disconnected', hubEntry)
+            relay.hubSocket('connected', hubEntry)
+            await new Promise((resolve) => setTimeout(resolve, 400))
+            // The call goes on; so does the socket it goes over.
+            expect(sockets).toHaveLength(1)
+            expect(socket.closeCalls).toBe(0)
+            expect(audits().filter((audit) => audit.event === 'call')).toEqual([])
+
+            // The call ends: the relay socket is opened again, as it would have been at once.
+            finish()
+            await waitForEndOf(socket, 7)
+            await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4000, interval: 20 })
+            expect(socket.closeCalls).toBe(1)
+            expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: "the runner's own socket to the hub is back" })
+        })
+
+        it('a relay socket from which nothing has come for a while is not waited for: opened again at once, and the calls under way end with it', async () => {
+            const { gateway } = await streamingGateway()
+            const keys = keyStore([dshKey(gateway.baseUrl, 'sk-dsh-real')])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            socket.receiveText('{"t":"ping"}')
+            await streamingCall(gateway, socket, 8)
+            // Half a minute without a word from the hub (it says one every fifteen seconds when it is there).
+            const lastHeard = Date.now()
+            const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => lastHeard + 31_000)
+            try {
+                relay.hubSocket('disconnected', hubEntry)
+                relay.hubSocket('connected', hubEntry)
+            } finally {
+                dateSpy.mockRestore()
+            }
+            await gateway.closed
+            expect(sockets).toHaveLength(2)
+            expect(await waitForAudit('call')).toMatchObject({ gateway: 'src_bbbbbbbb', end: 'error', reason: 'the relay socket was opened again' })
+        })
+
+        it('waits no longer than two minutes: a call that will not end does not keep a socket the runner\'s own connection has left behind', async () => {
+            vi.useFakeTimers()
+            try {
+                const { gateway } = await streamingGateway()
+                const keys = keyStore([dshKey(gateway.baseUrl, 'sk-dsh-real')])
+                const { relay, socket } = startRelay(keys)
+                socket.open()
+                socket.receiveText('{"t":"ping"}')
+                socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [gatewayOf('src_bbbbbbbb', 'dsh', 'anthropic-messages', gateway.baseUrl)] }))
+                await vi.advanceTimersByTimeAsync(0)
+                expect(audits().filter((audit) => audit.event === 'session-admitted').length).toBe(1)
+                // A call that is under way and never ends (the gateway's answer streams until the test ends it).
+                socket.receiveText(JSON.stringify({ t: 'open', id: 9, session: 'sess-1', tokenHash: 'hash-1', source: gatewayOf('src_bbbbbbbb', 'dsh', 'anthropic-messages', gateway.baseUrl), method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+                await vi.waitFor(() => expect(socket.textFrames().some((frame) => frame.t === 'head' && frame.id === 9)).toBe(true))
+                relay.hubSocket('disconnected', hubEntry)
+                relay.hubSocket('connected', hubEntry)
+                // The hub keeps talking on the relay socket all along, so it is not given up on as silent; the call does not end.
+                for (let tick = 0; tick < 7; tick += 1) {
+                    await vi.advanceTimersByTimeAsync(15_000)
+                    socket.receiveText('{"t":"ping"}')
+                }
+                expect(sockets).toHaveLength(1)
+                await vi.advanceTimersByTimeAsync(15_000)
+                socket.receiveText('{"t":"ping"}')
+                expect(sockets).toHaveLength(2)
+            } finally {
+                vi.useRealTimers()
+            }
         })
     })
 

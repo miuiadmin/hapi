@@ -110,6 +110,11 @@ const SLOW_RETRY_MAX_MS = 15 * 60_000
 /** `/health` said the hub has no relay socket: looked at again after this, and nothing tried until then. */
 const NO_RELAY_RELOOK_MS = 2 * 60_000
 const HEALTH_TIMEOUT_MS = 3_000
+/** The hub said something within the last two of its ping intervals: it is there. */
+const LIVE_WITHIN_MS = 2 * MODEL_RELAY_PING_MS
+/** How long a reopen waits for the calls under way on a relay socket the hub still talks on, and how often it looks. */
+const REOPEN_WAIT_MAX_MS = 2 * 60_000
+const REOPEN_WAIT_EVERY_MS = 1_000
 
 /** Where a runner keeps its relay socket on a hub entry: after whatever path prefix the entry has, like the runner's own socket. */
 export const relaySocketUrlFor = (hubEntry: string, machineId: string): string => {
@@ -178,6 +183,11 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         refusedSince = null
         slowTries = 0
     }
+    /** A reopen the runner's own socket asked for, waited for while calls are under way on a socket the hub still talks on. */
+    let reopenWanted: ReturnType<typeof setTimeout> | null = null
+    let reopenWantedAt = 0
+    /** Whether the hub said anything on the relay socket in the last two of its ping intervals: then it is there, and only the runner's own socket was gone. */
+    const hubTalksLately = (): boolean => Date.now() - heardFromHubAt <= LIVE_WITHIN_MS
     /** Whether `/health` is looked at before the next try. */
     let lookAtHealth = deps.healthFetch !== undefined
     /** The hub entry the current socket was opened for. */
@@ -488,6 +498,10 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             clearTimeout(reconnect)
             reconnect = null
         }
+        if (reopenWanted) {
+            clearTimeout(reopenWanted)
+            reopenWanted = null
+        }
         const old = ws
         ws = null
         attempt = 0
@@ -506,6 +520,28 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             audit({ event: 'reopened', reason })
         }
         connect()
+    }
+
+    /**
+     * The runner's own socket is back and the relay socket should follow it, but calls are under way
+     * on it and the hub is still talking on it. The hub ends every call on a runner's old socket when
+     * a new one opens for it, so the new one waits for the calls — no longer than `REOPEN_WAIT_MAX_MS`.
+     */
+    function followWhenQuiet(): void {
+        if (reopenWanted) return
+        reopenWantedAt = Date.now()
+        const look = (): void => {
+            reopenWanted = null
+            if (stopped || !ws) return
+            if (inFlight.size === 0 || Date.now() - reopenWantedAt >= REOPEN_WAIT_MAX_MS || !hubTalksLately()) {
+                reopen("the runner's own socket to the hub is back")
+                return
+            }
+            reopenWanted = setTimeout(look, REOPEN_WAIT_EVERY_MS)
+            reopenWanted.unref?.()
+        }
+        reopenWanted = setTimeout(look, 0)
+        reopenWanted.unref?.()
     }
 
     const silenceWatch = setInterval(() => {
@@ -537,12 +573,24 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 return
             }
             if (openedFor === entry && openedAfterDowns === hubDownCount) return
-            reopen(openedFor === entry ? "the runner's own socket to the hub is back" : 'the runner is on another hub entry')
+            if (openedFor !== entry) {
+                reopen('the runner is on another hub entry')
+                return
+            }
+            // The runner's own socket was gone and is back while this one stayed open. A socket the hub has
+            // fallen silent on is opened again at once; one it still talks on, with calls under way, is opened
+            // again as soon as they end — the hub would end them with the old socket otherwise.
+            if (inFlight.size > 0 && hubTalksLately()) {
+                followWhenQuiet()
+                return
+            }
+            reopen("the runner's own socket to the hub is back")
         },
         stop: async () => {
             stopped = true
             clearInterval(silenceWatch)
             if (reconnect) clearTimeout(reconnect)
+            if (reopenWanted) clearTimeout(reopenWanted)
             try { ws?.close() } catch { /* already closed */ }
             for (const ac of inFlight.values()) {
                 ac.why = 'this runner stopped'
