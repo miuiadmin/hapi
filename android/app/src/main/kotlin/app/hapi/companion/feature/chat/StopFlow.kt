@@ -8,6 +8,7 @@ import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.wire.ForceStopOutcome
 import app.hapi.protocol.wire.ForceStopResponse
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -30,6 +31,31 @@ internal const val STOP_FORCE_AFTER_MS = 5_000L
  * `FORCE_STOP_DEADLINE_MS`): the hub ends a process within about half a minute.
  */
 internal const val FORCE_STOP_DEADLINE_MS = 35_000L
+
+/**
+ * Bounded auto-resend schedule for a stop whose requests were swallowed by a
+ * line drop / RST (web `STOP_RESEND_DELAYS_MS`): each wait longer than the
+ * one before; past them the stop stays as one the user can retry manually.
+ */
+internal val STOP_RESEND_DELAYS_MS: LongArray = longArrayOf(3_000L, 6_000L, 12_000L, 30_000L)
+
+/**
+ * Brief breath after SSE reconnect before auto-resending an owed abort (web
+ * `STOP_RESEND_AFTER_STREAM_MS`), giving replayed events a moment to report
+ * that the session already stopped.
+ */
+internal const val STOP_RESEND_AFTER_STREAM_MS = 500L
+
+/**
+ * Whether a stop failure happened on the line (RST, socket disconnect, timeout,
+ * or proxy 502/503/504 without a hub business code) rather than an explicit
+ * hub refusal (web `theLineFailed`).
+ */
+internal fun stopLineFailed(error: Throwable?): Boolean {
+    if (error == null || error is IOException) return true
+    return error is ApiError && error.code == null &&
+        (error.status == 502 || error.status == 503 || error.status == 504)
+}
 
 /**
  * - [STOPPING]: the abort is out; the agent has not stopped yet.
@@ -87,6 +113,13 @@ internal data class StopProgress(
     val over: Boolean = false,
     /** The notice was closed — its time up, or a touch on it: it stays closed for the rest of that stop. */
     val dismissed: Boolean = false,
+    /**
+     * The stop failed because the line dropped its requests (RST / network error
+     * / timeout / codeless proxy 502–504): an automatic `abort` resend is owed
+     * once the line or SSE stream recovers, unless the session stops or the user
+     * dismisses the notice.
+     */
+    val owed: Boolean = false,
 ) {
     /** A stop is under way. */
     val busy: Boolean get() = stopIsUnderWay(phase)
@@ -102,7 +135,7 @@ internal data class StopProgress(
     fun notice(parkedCount: Int): StopNoticeFacts? {
         val phase = phase ?: return null
         if (dismissed && phase != StopPhase.FAILED) return null
-        return StopNoticeFacts(phase, parkedCount, pausedTasks)
+        return StopNoticeFacts(phase, parkedCount, pausedTasks, owed)
     }
 }
 
@@ -113,6 +146,8 @@ internal data class StopNoticeFacts(
     val parkedCount: Int,
     /** Scheduled tasks paused because their prompt was waiting. */
     val pausedTasks: Int,
+    /** True while an automatic abort resend is owed after a line failure. */
+    val owed: Boolean = false,
 )
 
 /** What the user can do from the notice (web `StopNoticeActions`). */
@@ -209,7 +244,7 @@ internal fun stopNoticeFor(facts: StopNoticeFacts, actions: StopNoticeActions, c
         )
         StopPhase.FAILED -> StopNoticeView(
             title = context.getString(R.string.stop_notice_failed),
-            body = "",
+            body = if (facts.owed) context.getString(R.string.stop_notice_failed_line_body) else "",
             action = StopNoticeAction(context.getString(R.string.stop_notice_retry), actions.retry),
             durationMs = null,
         )
@@ -251,8 +286,11 @@ internal class StopFlow(
 
     private var attempt = 0
     private var forcing = false
+    private var resending = false
+    private var resends = 0
     private var wasRunning = running.value
     private var forceTimer: Job? = null
+    private var resendTimer: Job? = null
 
     init {
         // What the hub says of the session is what the notice goes by.
@@ -266,15 +304,13 @@ internal class StopFlow(
         if (mutable.value.busy) return
         val asked = ++attempt
         forcing = false
+        resending = false
+        resends = 0
+        clearResendTimer()
         // A new stop is a new notice, though the last one was closed.
         mutable.value = mutable.value.copy(dismissed = false)
         publish(StopPhase.STOPPING)
-        // Five seconds in, an agent still running is made to stop.
-        forceTimer?.cancel()
-        forceTimer = scope.launch {
-            delay(STOP_FORCE_AFTER_MS)
-            if (mutable.value.phase == StopPhase.STOPPING) beginForce(asked)
-        }
+        armForceTimer(asked)
         scope.launch {
             try {
                 abort(sessionId)
@@ -302,33 +338,133 @@ internal class StopFlow(
         beginForce(attempt)
     }
 
-    /** Closes the notice. The stop itself goes on. */
+    /** Closes the notice. The stop itself goes on, but any owed automatic resend stops. */
     fun dismiss() {
-        mutable.value = mutable.value.copy(dismissed = true)
+        clearResendTimer()
+        mutable.value = mutable.value.copy(dismissed = true, owed = false)
+    }
+
+    /**
+     * Called when SSE reconnects ([afterStream] = true, waiting [STOP_RESEND_AFTER_STREAM_MS]
+     * for replayed events to settle) or network connectivity returns ([afterStream] = false).
+     * If a previous stop failed on the line and is still owed, quietly re-sends `abort`.
+     */
+    fun onConnectionRecovered(afterStream: Boolean = true) {
+        val current = mutable.value
+        if (!current.owed || current.phase != StopPhase.FAILED || current.dismissed) return
+        clearResendTimer()
+        resendTimer = scope.launch {
+            if (afterStream) delay(STOP_RESEND_AFTER_STREAM_MS)
+            askAgain()
+        }
+    }
+
+    private fun armForceTimer(asked: Int) {
+        // Five seconds in, an agent still running is made to stop.
+        forceTimer?.cancel()
+        forceTimer = scope.launch {
+            delay(STOP_FORCE_AFTER_MS)
+            if (asked == attempt && mutable.value.phase == StopPhase.STOPPING) beginForce(asked)
+        }
+    }
+
+    private fun clearResendTimer() {
+        resendTimer?.cancel()
+        resendTimer = null
+    }
+
+    /**
+     * Quietly re-sends `abort` for an owed stop: the failed notice stays until
+     * the hub answers. If the hub accepts it, the stop moves back to STOPPING
+     * with a fresh 5 s escalation timer. If the line fails again, schedules the
+     * next bounded backoff wait.
+     */
+    private fun askAgain() {
+        clearResendTimer()
+        val current = mutable.value
+        if (!current.owed || current.phase != StopPhase.FAILED || current.dismissed || resending || !running.value) return
+        val asked = attempt
+        resending = true
+        scope.launch {
+            try {
+                abort(sessionId)
+                resending = false
+                if (asked != attempt || mutable.value.phase != StopPhase.FAILED) return@launch
+                publish(StopPhase.STOPPING)
+                armForceTimer(asked)
+                onAborted()
+            } catch (cancellation: CancellationException) {
+                resending = false
+                throw cancellation
+            } catch (error: Exception) {
+                resending = false
+                if (asked != attempt || mutable.value.phase != StopPhase.FAILED) return@launch
+                if (stopLineFailed(error)) {
+                    scheduleResendLater()
+                } else if (error is ApiError && error.code == "session_inactive") {
+                    publish(StopPhase.STOPPED)
+                } else {
+                    beginForce(asked)
+                }
+            }
+        }
+    }
+
+    private fun scheduleResendLater() {
+        clearResendTimer()
+        val current = mutable.value
+        if (!current.owed || current.dismissed || !running.value) return
+        if (resends >= STOP_RESEND_DELAYS_MS.size) return
+        val waitMs = STOP_RESEND_DELAYS_MS[resends++]
+        resendTimer = scope.launch {
+            delay(waitMs)
+            askAgain()
+        }
     }
 
     /** Have the hub end the session's process. The request's answer ends the stop, one way or the other. */
     private fun beginForce(asked: Int) {
         if (asked != attempt || forcing) return
         forcing = true
+        clearResendTimer()
         publish(StopPhase.FORCING)
         scope.launch {
             // No answer in time is a failed stop: the request is left to end on its own.
+            var failure: Exception? = null
             val result = try {
                 withTimeoutOrNull(FORCE_STOP_DEADLINE_MS) { forceStop(sessionId, canKill()) }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
+                failure = error
                 null
             }
             if (asked != attempt) return@launch
             forcing = false
-            publish(result?.let { PHASE_OF_OUTCOME.getValue(it.outcome) } ?: StopPhase.FAILED, result?.pausedTasks ?: 0)
+            if (result != null) {
+                publish(PHASE_OF_OUTCOME.getValue(result.outcome), result.pausedTasks, failedOnTheLine = false)
+            } else {
+                val lineFailed = stopLineFailed(failure)
+                publish(StopPhase.FAILED, failedOnTheLine = lineFailed)
+                if (mutable.value.owed) scheduleResendLater()
+            }
         }
     }
 
-    private fun publish(next: StopPhase?, pausedTasksNow: Int = 0) {
-        mutable.value = StopProgress(phase = next, pausedTasks = pausedTasksNow, dismissed = mutable.value.dismissed)
+    private fun publish(next: StopPhase?, pausedTasksNow: Int = 0, failedOnTheLine: Boolean = false) {
+        // Only a failed stop caused by a line drop can be owed; anything else clears owed & timers.
+        val nextOwed = next == StopPhase.FAILED && failedOnTheLine && !mutable.value.dismissed
+        if (!nextOwed) clearResendTimer()
+        if (next != StopPhase.STOPPING) {
+            forceTimer?.cancel()
+            forceTimer = null
+        }
+        mutable.value = StopProgress(
+            phase = next,
+            pausedTasks = pausedTasksNow,
+            dismissed = mutable.value.dismissed,
+            owed = nextOwed,
+        )
         runningEffect()
     }
 

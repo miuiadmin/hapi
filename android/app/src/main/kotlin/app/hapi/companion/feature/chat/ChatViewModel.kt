@@ -30,6 +30,7 @@ import app.hapi.data.store.SessionTasksState
 import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
+import app.hapi.companion.feature.home.GlobalConnectionNotice
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.apiErrorMessage
 import app.hapi.companion.feature.sessions.CursorReopenGate
@@ -45,6 +46,8 @@ import app.hapi.companion.feature.sessions.resolveCursorReopenGate
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
+import app.hapi.data.sse.ConnectionState
+import app.hapi.data.sse.OutageNotice
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.data.sse.SyncEventRouter
@@ -152,6 +155,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -599,6 +603,12 @@ sealed interface ChatNotice {
     /** The hub's word is that the message will not be had (web `queuedMessages.cancelled`). */
     data object SendCancelled : ChatNotice
 
+    /** The hub dropped its row without agent-side confirmation (`cancelledUnconfirmed`). */
+    data object SendCancelledUnconfirmed : ChatNotice
+
+    /** The hub could not confirm cancel because delivery is still busy (`cancelBusy`). */
+    data object SendCancelBusy : ChatNotice
+
     /** The hub has no such message yet; whether it was cancelled is checked again (`cancelPending`). */
     data object SendCancelPending : ChatNotice
 
@@ -634,6 +644,7 @@ sealed interface ChatNotice {
 /** What is said of a send stopped on its wire, in the chat's own words. */
 private fun AbortedSendSaying.asChatNotice(): ChatNotice = when (notice) {
     AbortedSendNotice.CANCELLED -> ChatNotice.SendCancelled
+    AbortedSendNotice.CANCELLED_UNCONFIRMED -> ChatNotice.SendCancelledUnconfirmed
     AbortedSendNotice.CANCEL_PENDING -> ChatNotice.SendCancelPending
     AbortedSendNotice.CANCEL_NOT_REACHED -> ChatNotice.SendCancelNotReached
     AbortedSendNotice.CANCEL_TOO_LATE -> ChatNotice.SendCancelTooLate
@@ -821,6 +832,12 @@ class ChatViewModel(
     uiDispatcher: CoroutineDispatcher = Dispatchers.Main,
     /** What a send's request runs on; it outlives [scope] (tests inject their dispatcher). */
     private val wireDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Process foreground state; cold-open auto-retry pauses while backgrounded (OPT-27). */
+    private val lifecycleForeground: StateFlow<Boolean> = MutableStateFlow(true),
+    /** Global connection banner state (Offline / Reconnecting / Syncing) for chat chrome (OPT-27). */
+    val globalConnectionNotice: StateFlow<GlobalConnectionNotice?> = MutableStateFlow(null),
+    /** Exponential backoff ladder for cold-open load failure retries (OPT-27). */
+    private val coldOpenRetryDelaysMs: List<Long> = DEFAULT_COLD_OPEN_RETRY_DELAYS_MS,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
     // executor. Share its lifetime, but serialize all history/lifecycle state
@@ -838,6 +855,9 @@ class ChatViewModel(
     private var initJob: Job? = null
     private var olderJob: Job? = null
     private var jumpJob: Job? = null
+    private var coldRetryObserver: Job? = null
+    private var coldRetryJob: Job? = null
+    private var coldRetryAttempt: Int = 0
     private val mutableHistoryPaging = MutableStateFlow(ChatHistoryPagingState())
     val historyPaging: StateFlow<ChatHistoryPagingState> = mutableHistoryPaging.asStateFlow()
     private val mutableJumpToken = MutableStateFlow(0L)
@@ -856,6 +876,10 @@ class ChatViewModel(
     private val transcriptProjection = TranscriptProjection()
     val reconnecting: StateFlow<Boolean> = sseEngine.reconnecting(subscriptionKey)
         .stateIn(scope, SharingStarted.Eagerly, false)
+
+    /** Session-pipe outage attribution (disconnect reason + optional HTTP code, OPT-27). */
+    val sessionOutageNotice: StateFlow<OutageNotice?> = sseEngine.connectionOutageNotice(subscriptionKey)
+        .stateIn(scope, SharingStarted.Eagerly, null)
 
     // ------------------------------------------- Cursor chat-store gate (C) --
 
@@ -1041,14 +1065,23 @@ class ChatViewModel(
         /**
          * The watchdog (web `SEND_WATCHDOG_MS`): its request has been out that long with no
          * answer, so the row says "Not sent" — with nothing after those words — and offers
-         * Retry, as a failed one does. Only how it looks: the request goes on, and what it
-         * settles to overwrites it. Said once at most; an answer being put on the row already,
-         * or a row the user took away, is left alone.
+         * Retry, as a failed one does, and the caller cancels the wedged in-flight request
+         * so subsequent sends and manual retries are not head-of-line blocked.
+         *
+         * Returns true when the watchdog actually fired on this attempt (so the caller
+         * should cancel [call]). If the hub already echoed the row via SSE before the timer
+         * expired, the echoed row is not downgraded to Failed.
          */
-        suspend fun sayItIsNotSent(store: MessageWindowStore) = answering.withLock {
+        suspend fun sayItIsNotSent(store: MessageWindowStore): Boolean = answering.withLock {
             if (!answered && !stopped) {
                 gaveUp = true
-                store.updateStatus(localId, MessageStatus.Failed)
+                val existing = store.state.value.messages.firstOrNull { it.localId == localId }
+                if (existing == null || existing.id == localId) {
+                    store.updateStatus(localId, MessageStatus.Failed)
+                }
+                true
+            } else {
+                false
             }
         }
     }
@@ -1185,6 +1218,9 @@ class ChatViewModel(
      */
     private val composerTouches = AtomicInteger(0)
     private val queuedOpPending = MutableStateFlow(false)
+
+    /** True while a queued-message cancel/edit/retry/deliver-now is in flight; keeps [PendingPanelHost] open. */
+    val queuedOperationPending: StateFlow<Boolean> = queuedOpPending.asStateFlow()
     private val permissionOverrides = MutableStateFlow<Map<String, PermissionRowOverride>>(emptyMap())
     private val configOpPending = MutableStateFlow(false)
     private val composerFocusRequest = MutableStateFlow(0L)
@@ -1624,30 +1660,76 @@ class ChatViewModel(
     }
 
     /**
+     * Whether at least one SSE pipe for this conversation is connected and has
+     * completed its handshake (web `useStreamsTrusted`): gates [ParkedTracker]
+     * so REST snapshots arriving before SSE reconnect never misclassify
+     * in-flight messages as parked, and wakes owed stop resends on recovery.
+     */
+    private val sseStreamsConnected: Flow<Boolean> = combine(
+        sseEngine.connectionState(subscriptionKey),
+        sseEngine.connectionState(SseSubscriptionKey.Global),
+    ) { sessionConn, globalConn ->
+        sessionConn.phase == ConnectionState.Phase.Connected ||
+            globalConn.phase == ConnectionState.Phase.Connected
+    }.distinctUntilChanged()
+
+    /**
      * Judged once the rows are placed, never while they are read (web
      * `useWaitingPlacement`'s effects): a row seen waiting with the agent free
      * is parked once its time is up, and the rows are read again with it so.
+     * Gated on [sseStreamsConnected] (unless busy, offline, or stopped) so
+     * REST-before-SSE recovery never falsely parks an in-flight message.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun parkWhatTheAgentLeaves() {
         windowStore.filterNotNull().flatMapLatest { store ->
-            combine(store.state, queuedOpPending, sessionStateFlow(), queueTicks) { window, opPending, session, _ ->
-                Triple(window, opPending, session)
+            combine(
+                store.state,
+                queuedOpPending,
+                sessionStateFlow(),
+                queueTicks,
+                sseStreamsConnected,
+                stopFlow.progress.map { it.parkedAtOnce }.distinctUntilChanged(),
+            ) { values ->
+                @Suppress("UNCHECKED_CAST")
+                ParkedJudgeInput(
+                    window = values[0] as MessageWindowState,
+                    opPending = values[1] as Boolean,
+                    session = values[2] as SessionLiveState,
+                    sseConnected = values[4] as Boolean,
+                    stopLeftWaiting = values[5] as Boolean,
+                )
             }
-        }.collect { (window, opPending, session) ->
+        }.collectLatest { input ->
             // Read without the flags, so that judging never reads what it is about to change.
-            val keys = buildQueuedRows(window, opPending, session, parked = null).filter { it.canBeParked }.map { it.waitingKey }
-            parked.judge(keys, session.thinking)
+            val keys = buildQueuedRows(input.window, input.opPending, input.session, parked = null)
+                .filter { it.canBeParked }
+                .map { it.waitingKey }
+            val judgeAllowed = shouldJudgeParked(
+                agentBusy = input.session.thinking,
+                sessionOffline = !input.session.active,
+                stopped = input.stopLeftWaiting,
+                sseConnected = input.sseConnected,
+            )
+            parked.judge(keys, input.session.thinking, judgeAllowed = judgeAllowed)
             while (true) {
-                val dueAt = parked.nextDueAt() ?: break
+                val dueAt = parked.nextDueAt(judgeAllowed = judgeAllowed) ?: break
                 delay((dueAt - now()).coerceAtLeast(0L))
                 parked.markDue()
                 parkedTick.value++
                 // A clock that did not move past the time leaves the rest for the next change.
-                if (parked.nextDueAt() == dueAt) break
+                if (parked.nextDueAt(judgeAllowed = judgeAllowed) == dueAt) break
             }
         }
     }
+
+    private data class ParkedJudgeInput(
+        val window: MessageWindowState,
+        val opPending: Boolean,
+        val session: SessionLiveState,
+        val sseConnected: Boolean,
+        val stopLeftWaiting: Boolean,
+    )
 
     // ------------------------------------------------------------- the stop --
 
@@ -1690,6 +1772,32 @@ class ChatViewModel(
             stopFlow.progress.map { it.parkedAtOnce }.distinctUntilChanged().collect { leftWaiting ->
                 parked.noteStopped(leftWaiting)
                 parkedTick.value++
+            }
+        }
+        uiScope.launch {
+            // When an SSE stream recovers after a line drop, re-send an owed stop abort.
+            sseStreamsConnected.collect { connected ->
+                if (connected) stopFlow.onConnectionRecovered(afterStream = true)
+            }
+        }
+        uiScope.launch { healStalledEchoes() }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun healStalledEchoes() {
+        // Heal any watchdog-cancelled send whose stored server echo arrives late via SSE.
+        windowStore.filterNotNull().flatMapLatest { store ->
+            store.state.map { state -> store to state.messages }
+        }.collect { (store, messages) ->
+            if (stalledLocalIds.isEmpty()) return@collect
+            for (row in messages) {
+                val lid = row.localId ?: continue
+                if (lid in stalledLocalIds && !row.isOptimistic) {
+                    stalledLocalIds.remove(lid)
+                    if (row.status == MessageStatus.Failed) {
+                        store.updateStatus(lid, successStatus())
+                    }
+                }
             }
         }
     }
@@ -1932,6 +2040,13 @@ class ChatViewModel(
                     scheduleHistoryPump()
                 }
             }
+            coldRetryObserver?.cancel()
+            coldRetryObserver = uiScope.launch {
+                combine(store.state, detailLoadFailed) { window, detailFailed -> window to detailFailed }
+                    .collect { (window, detailFailed) ->
+                        updateColdOpenAutoRetry(store, window, detailFailed)
+                    }
+            }
 
             // Subscribe only after the window exists: every routed message
             // event / gap resync then finds a peekable window, and the
@@ -1983,6 +2098,11 @@ class ChatViewModel(
         started = false
         historyObserver?.cancel()
         historyObserver = null
+        coldRetryObserver?.cancel()
+        coldRetryObserver = null
+        coldRetryJob?.cancel()
+        coldRetryJob = null
+        coldRetryAttempt = 0
         sseJob?.cancel()
         sseJob = null
         initJob?.cancel()
@@ -2006,6 +2126,8 @@ class ChatViewModel(
         }
         flushPendingDraft()
         flushAttachmentDraft()
+        lastSeenStore.flush(sessionId)
+        windowStore.value?.flushSnapshotsAsync()
         sseEngine.unsubscribe(subscriptionKey)
         sessionStore.releaseDetail(sessionId)
         scratchlist?.release(sessionId)
@@ -2059,12 +2181,63 @@ class ChatViewModel(
         }
     }
 
-    /** Initial-load error state → try again (detail + tail). */
+    /** Initial-load error state → try again immediately and reset automatic backoff (OPT-27). */
     fun retry() {
+        coldRetryJob?.cancel()
+        coldRetryJob = null
+        coldRetryAttempt = 0
         sseEngine.requestReconnect(subscriptionKey)
         scope.launch {
             loadDetail()
             windowStore.value?.let { store -> runCatching { store.syncTail(ensureAfterCurrent = true) } }
+        }
+    }
+
+    /**
+     * Exponential backoff auto-retry (`2s / 4s / 8s / 16s / 30s`) while a cold
+     * open sits in the empty-and-failed state, gated on page active + process
+     * foreground (OPT-27).
+     */
+    private fun updateColdOpenAutoRetry(
+        store: MessageWindowStore,
+        window: MessageWindowState,
+        detailFailed: Boolean,
+    ) {
+        if (!started || coldOpenRetryDelaysMs.isEmpty()) {
+            coldRetryJob?.cancel()
+            coldRetryJob = null
+            return
+        }
+        val syncSettled = window.syncGeneration > 0 && !window.isSyncingTail
+        val isColdFailed = window.messages.isEmpty() && syncSettled && (window.warning != null || detailFailed)
+        if (!isColdFailed) {
+            if (!window.isSyncingTail) {
+                // Settled without cold-open failure (or rows arrived): clear backoff.
+                coldRetryJob?.cancel()
+                coldRetryJob = null
+                coldRetryAttempt = 0
+            }
+            return
+        }
+        if (coldRetryJob?.isActive == true) return
+        val delayMs = coldOpenRetryDelaysMs[coldRetryAttempt.coerceAtMost(coldOpenRetryDelaysMs.lastIndex)]
+        coldRetryJob = uiScope.launch {
+            try {
+                lifecycleForeground.first { it }
+                delay(delayMs)
+                lifecycleForeground.first { it }
+                if (!started) return@launch
+                coldRetryAttempt += 1
+                withContext(workerContext) {
+                    loadDetail()
+                    runCatching { store.syncTail(ensureAfterCurrent = true) }
+                }
+            } finally {
+                coldRetryJob = null
+            }
+            // If the retry settled back into cold-open failure, arm the next step.
+            val current = store.state.value
+            updateColdOpenAutoRetry(store, current, detailLoadFailed.value)
         }
     }
 
@@ -2997,6 +3170,13 @@ class ChatViewModel(
     /** Failed rows sent again from this screen, by local id: a cancel of one is for a message that may be on its way twice. */
     private val retried: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    /**
+     * Local ids whose POST was cancelled by the 10 s send watchdog (web `stalledSends`):
+     * if the hub had already accepted the bytes and echoes a stored row (`id != localId`)
+     * over SSE afterwards, heal its inherited `Failed` badge back to `Sent`/`Queued`.
+     */
+    private val stalledLocalIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     private class SendPayload(val text: String, val attachments: List<AttachmentMetadata>?)
 
     /** Extract text + attachments from an optimistic user row's wire content. */
@@ -3088,7 +3268,19 @@ class ChatViewModel(
                 createdAt = next.createdAt,
             )
         }
-        synchronized(typedBehind) { typedBehind.addLast(next) }
+        synchronized(typedBehind) {
+            if (next.repeated) {
+                val iter = typedBehind.iterator()
+                while (iter.hasNext()) {
+                    val queued = iter.next()
+                    if (queued.localId == next.localId && !queued.stopped) {
+                        queued.stopped = true
+                        iter.remove()
+                    }
+                }
+            }
+            typedBehind.addLast(next)
+        }
         queueTick.value += 1
         sendQueue.trySend(next)
         if (pipeline?.isActive != true) pipeline = scope.launch { runTheWire() }
@@ -3130,8 +3322,20 @@ class ChatViewModel(
                 }
             }
         } catch (cancellation: CancellationException) {
-            // The request was aborted — a stop; the pipeline itself is not cancelled in here.
-            next.answer { false }
+            // The request was aborted — either by the user (next.stopped) or by the
+            // 10 s send watchdog (next.gaveUp); the pipeline itself is not cancelled in here.
+            // If the hub already echoed the row via SSE before the watchdog cancelled the
+            // stalled HTTP call, preserve the echoed row as sent/queued.
+            next.answer {
+                if (!next.stopped && next.gaveUp) {
+                    val existing = store.state.value.messages.firstOrNull { it.localId == localId }
+                    if (existing != null && existing.id != localId) {
+                        store.updateStatus(localId, successStatus())
+                        return@answer true
+                    }
+                }
+                false
+            }
         } catch (error: Exception) {
             if (next.stopped) next.answer { false }
             else if (error.isSessionInactive() && !leaving) resumeAndRetry(store, next)
@@ -3149,17 +3353,22 @@ class ChatViewModel(
 
     /**
      * Web `SEND_WATCHDOG_MS`: a POST that never settles would leave its row
-     * spinning for ever. Ten seconds after its request went out with no
-     * answer, the row is told it was not sent ([SendAttempt.sayItIsNotSent]) —
-     * a way to say it again, instead of an endless spinner. Nothing when there
-     * is no screen left whose row it could turn: what waits then goes out
-     * unseen ([finishWhatIsLeft]).
+     * spinning and block every subsequent message in this session until the
+     * 60 s socket read timeout. Ten seconds after its request went out with no
+     * answer, the row is told it was not sent ([SendAttempt.sayItIsNotSent])
+     * and the in-flight request is cancelled (`next.call?.cancel()`) so the
+     * pipeline unblocks immediately for queued messages and manual retries.
+     * Nothing when there is no screen left whose row it could turn: what waits
+     * then goes out unseen ([finishWhatIsLeft]).
      */
     private fun watchForAStall(store: MessageWindowStore, next: SendAttempt): Job? {
         if (!scope.isActive) return null
         return scope.launch {
             delay(SEND_WATCHDOG_MS)
-            next.sayItIsNotSent(store)
+            if (next.sayItIsNotSent(store)) {
+                stalledLocalIds += next.localId
+                next.call?.cancel()
+            }
         }
     }
 
@@ -3792,7 +4001,11 @@ class ChatViewModel(
             if (announce) {
                 when (response.status) {
                     "invoked" -> notice(ChatNotice.SendCancelTooLate)
-                    "cancelled" -> notice(ChatNotice.SendCancelled)
+                    "cancelled" -> notice(
+                        if (response.isUnconfirmedCancel) ChatNotice.SendCancelledUnconfirmed
+                        else ChatNotice.SendCancelled,
+                    )
+                    "busy" -> notice(ChatNotice.SendCancelBusy)
                 }
             }
             response.status
@@ -3889,6 +4102,7 @@ class ChatViewModel(
                     restoreEditSchedule(restoredSchedule, revisionAtEdit)
                 }
                 "invoked" -> _events.tryEmit(ChatEvent.Notice(ChatNotice.QueuedAlreadyDelivered))
+                "busy" -> notice(ChatNotice.SendEditBusyNotRestored)
                 else -> Unit
             }
         }
@@ -4344,15 +4558,19 @@ class ChatViewModel(
     }
 
     /**
-     * Asks the hub for the conversation again: what it holds replaces this
-     * copy, so a request the agent no longer waits for leaves the thread
-     * instead of standing there as waiting (web `recoverWindowAfterGapResume`).
-     * Best-effort — a readback that fails changes nothing.
+     * Asks the hub for the conversation again: both the message window and the
+     * session detail (`agentState.requests`) are refreshed so a permission card
+     * the agent no longer waits for leaves the thread even when SSE is down
+     * (web `recoverWindowAfterGapResume` + session detail refresh). Best-effort
+     * — a readback that fails changes nothing.
      */
     private fun askForTheConversationAgain() {
-        val store = windowStore.value ?: return
+        val store = windowStore.value
         scope.launch(workerContext) {
-            runCatching { store.syncTail(ensureAfterCurrent = true, allowingHistoryReset = true) }
+            if (store != null) {
+                launch { runCatching { store.syncTail(ensureAfterCurrent = true, allowingHistoryReset = true) } }
+            }
+            launch { runCatching { sessionStore.loadSessionDetail(sessionId) } }
         }
     }
 
@@ -5525,9 +5743,8 @@ class ChatViewModel(
         const val SEND_ORDERING_GRACE_MS: Long = 2_000
 
         /**
-         * How long a request may be out with no answer before its row says it was not sent and
-         * offers Retry (web `SEND_WATCHDOG_MS`). Only how the row looks: the request goes on,
-         * and what it settles to overwrites it.
+         * How long a request may be out with no answer before its row says it was not sent,
+         * cancels the stalled HTTP call to unblock the queue, and offers Retry (web `SEND_WATCHDOG_MS`).
          */
         const val SEND_WATCHDOG_MS: Long = 10_000
 
@@ -5535,6 +5752,15 @@ class ChatViewModel(
         const val EDIT_CONFIRM_WAIT_MS: Long = 8_000
 
         const val DRAFT_SAVE_DEBOUNCE_MS: Long = 300
+
+        /** Cold-open auto-retry exponential backoff ladder: 2s / 4s / 8s / 16s / 30s (OPT-27). */
+        val DEFAULT_COLD_OPEN_RETRY_DELAYS_MS: List<Long> = listOf(
+            2_000L,
+            4_000L,
+            8_000L,
+            16_000L,
+            30_000L,
+        )
 
         fun Exception.isSessionInactive(): Boolean =
             this is ApiError && status == 409 && code == "session_inactive"

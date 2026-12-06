@@ -16,8 +16,34 @@ import app.hapi.protocol.wire.QueuedStateResponse
 sealed interface MessagesQuery {
     val limit: Int
 
-    /** Newest page, no cursor. */
-    data class Latest(override val limit: Int) : MessagesQuery
+    /** Newest page, no cursor. [minConversation] asks the hub to widen past pure tool tails. */
+    data class Latest(
+        override val limit: Int,
+        val minConversation: Int? = null,
+    ) : MessagesQuery
+
+    /**
+     * Lightweight fingerprint manifest of the latest page
+     * (`rowHashes=1&knownEpoch=<epoch>[&manifestAnyEpoch=1]`). Modern hubs
+     * answer with `messages = []` and `page.rowHashes`; older hubs ignore the
+     * flags and answer with the full page.
+     */
+    data class Manifest(
+        override val limit: Int,
+        val knownEpoch: Long,
+        val manifestAnyEpoch: Boolean = true,
+    ) : MessagesQuery
+
+    /**
+     * Selective fetch of changed/missing rows of the latest page
+     * (`withRowHashes=1&knownEpoch=<epoch>&ids=<csv>`). If the session epoch
+     * moved on, the hub answers with the full latest page under the new epoch.
+     */
+    data class ByIds(
+        override val limit: Int,
+        val knownEpoch: Long,
+        val ids: List<String>,
+    ) : MessagesQuery
 
     /** Rows strictly older than the compound cursor. */
     data class Before(

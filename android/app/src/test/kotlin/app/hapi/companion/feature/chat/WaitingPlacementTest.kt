@@ -150,4 +150,30 @@ class WaitingPlacementTest {
         // Parked comes before where it waits.
         assertEquals(SendPhase.Parked, sendPhaseOf(row("a", parked = true, queued = true), agentBusy = true))
     }
+
+    @Test
+    fun `SSE Connected gate prevents falsely parking waiting rows before stream reconnect`() {
+        assertFalse(shouldJudgeParked(agentBusy = false, sessionOffline = false, stopped = false, sseConnected = false))
+        assertTrue(shouldJudgeParked(agentBusy = false, sessionOffline = false, stopped = false, sseConnected = true))
+        assertTrue(shouldJudgeParked(agentBusy = true, sessionOffline = false, stopped = false, sseConnected = false))
+        assertTrue(shouldJudgeParked(agentBusy = false, sessionOffline = true, stopped = false, sseConnected = false))
+        assertTrue(shouldJudgeParked(agentBusy = false, sessionOffline = false, stopped = true, sseConnected = false))
+
+        var now = 1_000L
+        val tracker = ParkedTracker(now = { now })
+
+        // SSE disconnected: judgeAllowed = false -> row is NOT stamped and nextDueAt is null.
+        tracker.judge(listOf("l-a"), agentBusy = false, judgeAllowed = false)
+        assertNull(tracker.nextDueAt(judgeAllowed = false))
+        now = 5_000L
+        tracker.markDue()
+        assertFalse(tracker.isParked("l-a", canBeParked = true))
+
+        // SSE connects at t=5_000 -> starts the 1_500ms timer from now.
+        tracker.judge(listOf("l-a"), agentBusy = false, judgeAllowed = true)
+        assertEquals(6_500L, tracker.nextDueAt(judgeAllowed = true))
+        now = 6_500L
+        tracker.markDue()
+        assertTrue(tracker.isParked("l-a", canBeParked = true))
+    }
 }

@@ -531,6 +531,8 @@
     <string name="chat_notice_send_cancel_not_reached">キャンセルをサーバーに届けられませんでした。もう一度試します</string>
     <string name="chat_notice_send_cancel_too_late">エージェントがすでにこのメッセージを取り込んだため、キャンセルできませんでした。</string>
     <string name="chat_notice_send_cancel_failed">キャンセルできませんでした。メッセージは残っています</string>
+    <string name="chat_notice_send_cancel_busy">キャンセルを確認できませんでした。メッセージは残っています。少ししてからもう一度試してください</string>
+    <string name="chat_notice_send_cancelled_unconfirmed">キューから削除しましたが、エージェントに接続できません。すでに受け取っている場合は実行されることがあります。</string>
     <string name="chat_notice_send_cancel_unconfirmed">キャンセルを確認できませんでした。会話を確認してください</string>
     <string name="chat_notice_send_edit_draft_kept">入力欄に下書きがあるため、このメッセージは元のまま残しました。</string>
     <string name="chat_notice_send_edit_already_invoked">メッセージはすでに送信されているため編集できません</string>
@@ -568,6 +570,7 @@
     <string name="stop_notice_detached">こちら側で停止しました</string>
     <string name="stop_notice_detached_body">エージェントのマシンに今は接続できません。接続が戻り次第、もう一度停止します。</string>
     <string name="stop_notice_failed">停止できませんでした</string>
+    <string name="stop_notice_failed_line_body">サーバーに接続できません。接続が戻り次第、自動でもう一度試します。</string>
     <string name="stop_notice_retry">再試行</string>
     <string name="pending_action_edit">このメッセージを編集</string>
     <string name="pending_action_cancel">このメッセージをキャンセル</string>
@@ -1316,4 +1319,23 @@
     <string name="settings_spawn_permission_mode">デフォルトの権限モード</string>
     <string name="settings_spawn_model">デフォルトのモデル</string>
     <string name="settings_spawn_model_desc">選択した Agent のデフォルトのモデル ID（フレーバーごと。フォーカスを外すと保存）。model が省略された場合に、新規セッションとピア起動で使用されます。</string>
+
+    <!-- Multi-URL failover & weak-network UX (OPT-20 + OPT-27). -->
+    <string name="settings_save">保存</string>
+    <string name="settings_hub_fallback_urls">予備エントリー URL</string>
+    <string name="settings_hub_fallback_urls_none">未設定</string>
+    <string name="settings_hub_fallback_urls_description">自動フェイルオーバー用のカンマ区切り HTTPS 予備エンドポイント</string>
+    <string name="settings_hub_fallback_urls_dialog_hint">予備の Hub URL をカンマ区切りで入力してください。プライマリ接続失敗時に自動で切り替わります。</string>
+    <string name="settings_hub_fallback_urls_placeholder">backup1.example.com:8443, https://backup2.example.com</string>
+    <string name="settings_hub_fallback_active_note">使用中の予備 URL: %1$s</string>
+    <string name="connection_offline">オフライン — ネットワーク接続を待っています</string>
+    <string name="chat_header_offline">オフライン</string>
+    <string name="chat_reconnecting_with_reason">再接続中（%1$s）… タップして再試行</string>
+    <string name="chat_syncing_latest_messages">最新のメッセージを同期中…</string>
+    <string name="chat_warning_sync_timeout">メッセージの同期がタイムアウトしました。接続を確認して再試行してください。</string>
+    <string name="chat_warning_network_error">ネットワークエラーによりメッセージを同期できませんでした。タップして再試行してください。</string>
+    <string name="chat_warning_refresh_tool_failed">一部のツール状態を更新できませんでした。タップして再試行してください。</string>
+    <string name="chat_warning_older_load_failed">過去のメッセージの読み込みに失敗しました。タップして再試行してください。</string>
+    <string name="chat_warning_sync_failed">メッセージの同期に失敗しました。タップして再試行してください。</string>
+    <string name="chat_attachment_uploading_percent">アップロード中 %1$d%%</string>
 </resources>

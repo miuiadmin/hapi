@@ -19,6 +19,7 @@ import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.wire.AttachmentMetadata
+import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.SyncEvent
 import kotlinx.serialization.json.JsonObject
@@ -113,6 +114,15 @@ class MessageWindowStore(
     /** Bumped by [clear]/[seedFrom] so a finished run stops chaining trailing runs. */
     private var controllerEpoch = 0
 
+    /**
+     * True right after a cold open (no prior local cursor) lands its initial
+     * short page: an immediate gap recovery (`recoverAfterGapResume`) skips
+     * the empty `After` catch-up round-trip and goes straight to the latest
+     * page / manifest reconcile (saving 1 RTT).
+     */
+    @Volatile
+    private var coldOpenPendingReconcile = false
+
     private class TailRun(val prefersLatest: Boolean, val pendingRecovery: Boolean) {
         lateinit var job: Deferred<Unit>
     }
@@ -173,6 +183,7 @@ class MessageWindowStore(
     }
 
     private fun startTailSyncLocked(allowingHistoryReset: Boolean = false): Deferred<Unit> {
+        val superseded = running
         val epoch = controllerEpoch
         val run = TailRun(
             prefersLatest = _state.value.preferLatestOnActivation,
@@ -184,6 +195,9 @@ class MessageWindowStore(
         // run it replaces cannot commit another page in between.
         run.job = scope.async(start = CoroutineStart.UNDISPATCHED) { runTailSync(allowingHistoryReset) }
         running = run
+        // Cancel the superseded sync job so its in-flight OkHttp call aborts
+        // immediately instead of competing for weak-network bandwidth.
+        superseded?.job?.cancel()
         run.job.invokeOnCompletion {
             synchronized(controllerLock) {
                 if (controllerEpoch != epoch || running !== run) return@invokeOnCompletion
@@ -243,13 +257,19 @@ class MessageWindowStore(
 
             if (!canIncrement) {
                 val requestBaseline = baseline()
-                val latestPageSize = if (initial.requiresLatestReset || pendingGapRecovery || initialCursor != null) {
-                    PAGE_SIZE
-                } else {
-                    INITIAL_PAGE_SIZE
-                }
-                val response = api.getMessages(sessionId, MessagesQuery.Latest(limit = latestPageSize))
+                val isColdFirstPage = !initial.requiresLatestReset && !pendingGapRecovery && initialCursor == null
+                val latestPageSize = if (isColdFirstPage) INITIAL_PAGE_SIZE else PAGE_SIZE
+                val minConversation = if (isColdFirstPage) FIRST_PAINT_MIN_CONVERSATION else null
+                val latest = fetchLatestOrManifestReconcile(
+                    limit = latestPageSize,
+                    minConversation = minConversation,
+                    knownEpoch = initial.epoch,
+                    requestBaseline = requestBaseline,
+                    allowManifest = !isColdFirstPage && !initial.requiresLatestReset,
+                    generation = generation,
+                ) ?: return
                 if (!isCurrentTailSync(generation)) return
+                coldOpenPendingReconcile = isColdFirstPage
                 update { previous ->
                     if (previous.syncGeneration != generation) return@update previous
                     // Even truncated history must validate the server epoch:
@@ -257,14 +277,14 @@ class MessageWindowStore(
                     // Preserve its reading anchor only after that validation.
                     if (!allowingHistoryReset && previous.viewMode == MessageViewMode.History &&
                         previous.requiresLatestReset && previous.epoch != null &&
-                        !response.page.reset && response.page.epoch == previous.epoch) return@update previous
+                        !latest.page.reset && latest.page.epoch == previous.epoch) return@update previous
                     MessageWindowLogic.applyLatestResponse(
                         previous,
-                        response.windowMessages(),
-                        response.page,
+                        latest.messages,
+                        latest.page,
                         replaceServerRows = initial.requiresLatestReset
                             || (preferLatestOnActivation && !pendingGapRecovery)
-                            || response.page.reset,
+                            || latest.page.reset,
                         requestBaseline = requestBaseline,
                     ).copy(preferLatestOnActivation = false, pendingGapRecovery = false)
                 }
@@ -275,7 +295,9 @@ class MessageWindowStore(
             var after: MessagePosition = initialCursor!!
             var until: MessagePosition? = null
             var catchUpReset = false
-            while (true) {
+            val skipCatchUp = pendingGapRecovery && coldOpenPendingReconcile
+            coldOpenPendingReconcile = false
+            while (!skipCatchUp) {
                 val requestBaseline = baseline()
                 val response = api.getMessages(
                     sessionId,
@@ -291,6 +313,7 @@ class MessageWindowStore(
                 if (!isCurrentTailSync(generation)) return
 
                 if (response.page.reset || response.page.direction == "latest") {
+                    catchUpReset = true
                     update { previous ->
                         if (previous.syncGeneration != generation) return@update previous
                         MessageWindowLogic.applyLatestResponse(
@@ -358,7 +381,14 @@ class MessageWindowStore(
                     // skips this block, the original cursor and the flag
                     // survive, and the next sync retries the whole recovery.
                     val requestBaseline = baseline()
-                    val response = api.getMessages(sessionId, MessagesQuery.Latest(limit = PAGE_SIZE))
+                    val latest = fetchLatestOrManifestReconcile(
+                        limit = PAGE_SIZE,
+                        minConversation = null,
+                        knownEpoch = _state.value.epoch,
+                        requestBaseline = requestBaseline,
+                        allowManifest = true,
+                        generation = generation,
+                    ) ?: return
                     if (!isCurrentTailSync(generation)) return
                     update { previous ->
                         if (previous.syncGeneration != generation) return@update previous
@@ -371,10 +401,10 @@ class MessageWindowStore(
                         )
                         MessageWindowLogic.applyLatestResponse(
                             previous,
-                            response.windowMessages(),
-                            response.page,
-                            replaceServerRows = response.page.reset
-                                || (previous.epoch != null && response.page.epoch != previous.epoch),
+                            latest.messages,
+                            latest.page,
+                            replaceServerRows = latest.page.reset
+                                || (previous.epoch != null && latest.page.epoch != previous.epoch),
                             requestBaseline = requestBaseline,
                             trimLimit = trimLimit,
                         )
@@ -396,7 +426,7 @@ class MessageWindowStore(
                     // message-context endpoint: bounded, newest first, and
                     // skipped for rows the catch-up already delivered fresh
                     // (at or after the recovery cursor).
-                    val pageOldest = MessageWindowLogic.pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
+                    val pageOldest = MessageWindowLogic.pagePosition(latest.page.nextBeforeAt, latest.page.nextBeforeSeq)
                     if (pageOldest != null) {
                         val refreshCandidates = _state.value.messages
                             .filter { message ->
@@ -769,11 +799,15 @@ class MessageWindowStore(
 
     /** Web `clearMessageWindow`: forget everything but keep generations poisoned. */
     suspend fun clear() {
-        synchronized(controllerLock) {
+        val superseded = synchronized(controllerLock) {
             controllerEpoch += 1
+            val current = running
             running = null
             trailingRequested = false
+            coldOpenPendingReconcile = false
+            current
         }
+        superseded?.job?.cancel()
         snapshots?.delete(sessionId)
         update { previous ->
             MessageWindowLogic.createState(sessionId).copy(
@@ -791,14 +825,29 @@ class MessageWindowStore(
      */
     suspend fun seedFrom(source: MessageWindowStore) {
         if (source.sessionId == sessionId) return
-        synchronized(controllerLock) {
+        val superseded = synchronized(controllerLock) {
             controllerEpoch += 1
+            val current = running
             running = null
             trailingRequested = false
+            coldOpenPendingReconcile = false
+            current
         }
+        superseded?.job?.cancel()
         val sourceState = source.state.value
         update { target -> MessageWindowLogic.seededState(sourceState, target) }
         persist()
+    }
+
+    /** Immediately flush any debounced disk snapshot for this session. */
+    suspend fun flushSnapshots() {
+        snapshots?.flush(sessionId)
+    }
+
+    /** Fire-and-forget flush on the store's hub scope (e.g., when closing a chat screen). */
+    fun flushSnapshotsAsync() {
+        if (snapshots == null) return
+        scope.launch { snapshots.flush(sessionId) }
     }
 
     // -------------------------------------------------------------- internals --
@@ -827,8 +876,95 @@ class MessageWindowStore(
         }
     }
 
+    private data class ReconciledLatestPage(
+        val messages: List<WindowMessage>,
+        val page: MessagesPage,
+    )
+
+    /**
+     * Fetch the latest page, using the Hub's fingerprint manifest protocol
+     * (`rowHashes=1&knownEpoch=<epoch>&manifestAnyEpoch=1` → `ids=...`) when
+     * the window already holds labelled cached rows. Older hubs that omit
+     * `page.rowHashes` transparently fall back to the full page returned in
+     * that same response.
+     */
+    private suspend fun fetchLatestOrManifestReconcile(
+        limit: Int,
+        minConversation: Int?,
+        knownEpoch: Long?,
+        requestBaseline: Map<String, WindowMessage>,
+        allowManifest: Boolean,
+        generation: Long,
+    ): ReconciledLatestPage? {
+        val cachedHashes: Map<String, String> = if (allowManifest && limit == PAGE_SIZE && knownEpoch != null) {
+            requestBaseline.values
+                .mapNotNull { row -> row.wire.rowHash?.let { row.id to it } }
+                .toMap()
+        } else {
+            emptyMap()
+        }
+        if (cachedHashes.isEmpty() || knownEpoch == null) {
+            val response = api.getMessages(
+                sessionId,
+                MessagesQuery.Latest(limit = limit, minConversation = minConversation),
+            )
+            if (!isCurrentTailSync(generation)) return null
+            return ReconciledLatestPage(response.windowMessages(), response.page)
+        }
+
+        val manifestResponse = api.getMessages(
+            sessionId,
+            MessagesQuery.Manifest(
+                limit = PAGE_SIZE,
+                knownEpoch = knownEpoch,
+                manifestAnyEpoch = true,
+            ),
+        )
+        if (!isCurrentTailSync(generation)) return null
+
+        val manifest = manifestResponse.page.rowHashes
+            // Older hub or explicit reset full page: the response already carries the rows.
+            ?: return ReconciledLatestPage(manifestResponse.windowMessages(), manifestResponse.page)
+
+        val changedIds = manifest
+            .filter { entry -> cachedHashes[entry.id] != entry.hash }
+            .map { it.id }
+
+        if (changedIds.size > RECONCILE_MAX_IDS) {
+            val full = api.getMessages(sessionId, MessagesQuery.Latest(limit = PAGE_SIZE))
+            if (!isCurrentTailSync(generation)) return null
+            return ReconciledLatestPage(full.windowMessages(), full.page)
+        }
+
+        val fetchedById: Map<String, WindowMessage> = if (changedIds.isEmpty()) {
+            emptyMap()
+        } else {
+            val idsResponse = api.getMessages(
+                sessionId,
+                MessagesQuery.ByIds(
+                    limit = PAGE_SIZE,
+                    knownEpoch = manifestResponse.page.epoch,
+                    ids = changedIds,
+                ),
+            )
+            if (!isCurrentTailSync(generation)) return null
+            if (idsResponse.page.epoch != manifestResponse.page.epoch) {
+                // Epoch moved between manifest and ByIds: hub returned the full page.
+                return ReconciledLatestPage(idsResponse.windowMessages(), idsResponse.page)
+            }
+            idsResponse.windowMessages().associateBy { it.id }
+        }
+
+        val reconstructed = manifest.mapNotNull { entry ->
+            fetchedById[entry.id] ?: requestBaseline[entry.id]
+        }
+        return ReconciledLatestPage(reconstructed, manifestResponse.page)
+    }
+
     private companion object {
         const val QUEUED_STATE_BATCH_SIZE = 1000
+        const val FIRST_PAINT_MIN_CONVERSATION = 1
+        const val RECONCILE_MAX_IDS = 64
 
         /** Gap recovery refreshes at most this many retained non-terminal
          *  tool-call rows through the message-context endpoint (newest

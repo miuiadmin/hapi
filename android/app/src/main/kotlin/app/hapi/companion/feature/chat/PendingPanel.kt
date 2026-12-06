@@ -215,6 +215,7 @@ internal fun PendingPanelHost(
     onCancel: (messageId: String) -> Unit,
     composerHeight: Dp,
     modifier: Modifier = Modifier,
+    operationPending: Boolean = false,
     now: () -> Long = System::currentTimeMillis,
 ) {
     // The session's tasks as far as this chat knows them: none where it has no task store.
@@ -226,11 +227,13 @@ internal fun PendingPanelHost(
         PendingSummary.of(rows, now, taskState.tasks, tasksFailed = taskState.error != null && !taskState.unsupported)
     }
 
-    // Nothing left to show: the panel goes with it.
-    LaunchedEffect(open, summary.visible) {
-        if (open && !summary.visible) onOpenChange(false)
+    // Nothing left to show: the panel goes with it — except while a cancel/edit
+    // is still in flight (its row was optimistically removed and may return as
+    // Indeterminate on a "busy" response).
+    LaunchedEffect(open, summary.visible, operationPending) {
+        if (open && !summary.visible && !operationPending) onOpenChange(false)
     }
-    if (!summary.visible) return
+    if (!summary.visible && !(open && operationPending)) return
 
     val close = { onOpenChange(false) }
     Box(modifier) {

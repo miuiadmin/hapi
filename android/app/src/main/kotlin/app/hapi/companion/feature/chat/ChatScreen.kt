@@ -36,7 +36,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import app.hapi.companion.feature.home.GlobalConnectionNotice
+import app.hapi.companion.feature.home.OfflineBanner
+import app.hapi.companion.feature.home.ReconnectingBanner
+import app.hapi.companion.feature.home.connectionFailureReasonText
 import app.hapi.companion.ui.components.Text
+import app.hapi.data.sse.ConnectionFailure
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.lifecycle.Lifecycle
@@ -202,6 +207,9 @@ internal fun ChatScreen(
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val foreground = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     val reconnecting by viewModel.reconnecting.collectAsState()
+    val sessionOutage by viewModel.sessionOutageNotice.collectAsState()
+    val globalConnectionNotice by viewModel.globalConnectionNotice.collectAsState()
+    val isOffline = globalConnectionNotice is GlobalConnectionNotice.Offline
     val historyPaging by viewModel.historyPaging.collectAsState()
     val jumpToken by viewModel.jumpToken.collectAsState()
     val jumpingLatest by viewModel.jumpingLatest.collectAsState()
@@ -521,7 +529,9 @@ internal fun ChatScreen(
         topBar = {
             ChatHeader(
                 header = state.header,
-                reconnecting = reconnecting,
+                reconnecting = reconnecting && !isOffline,
+                isOffline = isOffline,
+                disconnectFailure = sessionOutage?.failure,
                 onBack = onBack,
                 onRetry = viewModel::retry,
                 modifier = Modifier.onSizeChanged { headerHeight = it.height }.padding(end = HeaderActionsEnd),
@@ -720,6 +730,11 @@ internal fun ChatScreen(
                 // The header's notices, between the header and the thread as on
                 // the web (`SessionChat.tsx`), where its pending panel starts too.
                 Column(Modifier.onSizeChanged { noticesHeight = it.height }) {
+                    when (val notice = globalConnectionNotice) {
+                        GlobalConnectionNotice.Offline -> OfflineBanner()
+                        is GlobalConnectionNotice.Reconnecting -> if (!reconnecting) ReconnectingBanner(notice)
+                        else -> Unit
+                    }
                     // Metadata-driven via SSE, visible even while the transcript is
                     // still loading (#873).
                     cursorMigrationBanner?.let { CursorMigrationBanner(state = it) }
@@ -784,6 +799,17 @@ internal fun ChatScreen(
                         Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
                             DegradedBanner(warning, viewModel::retry)
                         }
+                    } else Unit
+                    if (
+                        !state.isInitialLoading &&
+                        !state.loadFailed &&
+                        state.isSyncingTail &&
+                        state.blocks.isNotEmpty() &&
+                        state.warning == null
+                    ) {
+                        Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) {
+                            SyncingTailPill()
+                        }
                     }
                 }
             }
@@ -791,6 +817,7 @@ internal fun ChatScreen(
     }
     // What waits behind the tab on the thread's right edge (web `PendingPanelHost`):
     // over the thread and the composer together, from under the header's notices.
+    val queuedOperationPending by viewModel.queuedOperationPending.collectAsState()
     PendingPanelHost(
         rows = queuedRows,
         // The session's tasks as this chat knows them (web `useSessionTasks`); null where it has no task store.
@@ -812,6 +839,7 @@ internal fun ChatScreen(
         onCancel = viewModel::cancelQueuedMessage,
         composerHeight = with(density) { composerStripHeight.toDp() },
         modifier = Modifier.fillMaxSize().padding(top = with(density) { (headerHeight + noticesHeight).toDp() }),
+        operationPending = queuedOperationPending,
     )
     }
 
@@ -1083,6 +1111,8 @@ internal fun ChatHeader(
     onBack: () -> Unit,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    isOffline: Boolean = false,
+    disconnectFailure: ConnectionFailure? = null,
     actions: @Composable RowScope.() -> Unit,
 ) {
     val toolbarHeight = maxOf(64.dp, with(LocalDensity.current) { 24.sp.toDp() + 16.sp.toDp() } + 16.dp)
@@ -1103,7 +1133,17 @@ internal fun ChatHeader(
         },
         // The bar insets its title 16px past the back button; the web's title
         // block follows it at 8 (`gap-2`): 52 from the edge, where it measures.
-        title = { Box(Modifier.offset(x = (-4).dp)) { ChatTitle(header, reconnecting, onRetry) } },
+        title = {
+            Box(Modifier.offset(x = (-4).dp)) {
+                ChatTitle(
+                    header = header,
+                    reconnecting = reconnecting,
+                    isOffline = isOffline,
+                    disconnectFailure = disconnectFailure,
+                    retry = onRetry,
+                )
+            }
+        },
         // web: the buttons are 8px apart; this row adds the rest of the 12px
         // the bar already pads by 4 (`p-3`).
         actions = {
@@ -1158,7 +1198,13 @@ internal fun HeaderAction(
 }
 
 @Composable
-private fun ChatTitle(header: ChatHeaderUi, reconnecting: Boolean, retry: () -> Unit) {
+private fun ChatTitle(
+    header: ChatHeaderUi,
+    reconnecting: Boolean,
+    isOffline: Boolean = false,
+    disconnectFailure: ConnectionFailure? = null,
+    retry: () -> Unit,
+) {
     Column(Modifier.heightIn(min = 48.dp).then(if (reconnecting) Modifier.clickable(onClick = retry) else Modifier),
         verticalArrangement = Arrangement.Center) {
         // web header title: text-base font-semibold (16/24, weight 600).
@@ -1200,6 +1246,9 @@ private fun ChatTitle(header: ChatHeaderUi, reconnecting: Boolean, retry: () -> 
                 }
             }
             val text = when {
+                isOffline -> stringResource(R.string.chat_header_offline)
+                reconnecting && disconnectFailure != null ->
+                    stringResource(R.string.chat_reconnecting_with_reason, connectionFailureReasonText(disconnectFailure))
                 reconnecting -> stringResource(R.string.chat_reconnecting_retry)
                 secondary != null -> headerSecondaryText(secondary, header.showLabels, now)
                 else -> ""
@@ -1209,7 +1258,7 @@ private fun ChatTitle(header: ChatHeaderUi, reconnecting: Boolean, retry: () -> 
                 style = LocalHapiTypeStyles.current.caption,
                 // web: Fast mode's one item is the success green.
                 color = when {
-                    reconnecting -> MaterialTheme.colorScheme.error
+                    isOffline || reconnecting -> MaterialTheme.colorScheme.error
                     secondary?.kind == HeaderSecondary.Kind.FAST_MODE -> StatusColors.Green
                     else -> hint
                 },
@@ -1254,6 +1303,58 @@ internal fun headerSecondaryText(item: HeaderSecondary, showLabels: Boolean, now
 }
 
 @Composable
+private fun SyncingTailPill() {
+    Surface(
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 2.dp,
+        shadowElevation = 2.dp,
+        modifier = Modifier.testTag("chat-syncing-tail-pill"),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            CircularProgressIndicator(
+                strokeWidth = 1.5.dp,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = stringResource(R.string.chat_syncing_latest_messages),
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
+    }
+}
+
+/**
+ * Maps raw English exception messages from `MessageWindowStore` into localized
+ * string resource ids so `DegradedBanner` never leaks raw socket exceptions
+ * (OPT-27).
+ */
+internal fun localizedWindowWarningRes(rawWarning: String): Int {
+    val lower = rawWarning.lowercase(Locale.ROOT)
+    return when {
+        "merged tool call" in lower -> R.string.chat_warning_refresh_tool_failed
+        "older messages" in lower || "history cursor" in lower -> R.string.chat_warning_older_load_failed
+        "timed out" in lower || "timeout" in lower -> R.string.chat_warning_sync_timeout
+        "unable to resolve" in lower ||
+            "connection abort" in lower ||
+            "connection reset" in lower ||
+            "failed to connect" in lower ||
+            "network is unreachable" in lower ||
+            "unexpected end of stream" in lower ||
+            "broken pipe" in lower ||
+            "offline" in lower ||
+            "econn" in lower ||
+            "socket" in lower -> R.string.chat_warning_network_error
+        else -> R.string.chat_warning_sync_failed
+    }
+}
+
+@Composable
 private fun DegradedBanner(warning: String, onRetry: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.errorContainer,
@@ -1262,7 +1363,7 @@ private fun DegradedBanner(warning: String, onRetry: () -> Unit) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = warning,
+                text = stringResource(localizedWindowWarningRes(warning)),
                 style = MaterialTheme.typography.labelMedium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1383,6 +1484,8 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         is ChatNotice.TranslateInputFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
         is ChatNotice.ClearConversationFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
         ChatNotice.SendCancelled -> says(R.string.chat_notice_send_cancelled)
+        ChatNotice.SendCancelledUnconfirmed -> says(R.string.chat_notice_send_cancelled_unconfirmed)
+        ChatNotice.SendCancelBusy -> says(R.string.chat_notice_send_cancel_busy)
         ChatNotice.SendCancelPending -> says(R.string.chat_notice_send_cancel_pending)
         ChatNotice.SendCancelNotReached -> says(R.string.chat_notice_send_cancel_not_reached)
         ChatNotice.SendCancelTooLate -> says(R.string.chat_notice_send_cancel_too_late)

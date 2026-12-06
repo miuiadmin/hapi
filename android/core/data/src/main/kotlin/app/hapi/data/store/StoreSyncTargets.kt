@@ -5,8 +5,8 @@ import app.hapi.data.sse.SyncTargets
 import app.hapi.protocol.wire.SyncEvent
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /**
@@ -49,6 +49,7 @@ class StoreSyncTargets(
      * task UI (tests without a store).
      */
     private val tasks: SessionTaskStore? = null,
+    internal val resyncQueue: GapResyncQueue = GapResyncQueue(scope),
 ) : SyncTargets {
 
     private val windowEvents: Channel<Pair<SseSubscriptionKey, SyncEvent>>? =
@@ -124,56 +125,90 @@ class StoreSyncTargets(
         this.scope.launch {
             onResyncEvent(true)
             try {
-                try {
-                    sessions.fullResync()
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (_: Exception) {
-                    // Offline: snapshot state stays; the next reconnect retries.
-                }
-                try {
-                    machines.refresh()
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (_: Exception) {
-                }
-                // What is known of the sessions' tasks is read again too (web: the task queries go with the rest).
-                tasks?.refreshAll()
-                // A session-pipe gap means that window's replay is unproven:
-                // run the window's gap recovery (web
-                // `recoverWindowAfterGapResume`: cursor catch-up + latest-page
-                // upsert) AND reconcile queued optimistic sends against the
-                // hub verdict (web `queued-state-reconciliation` — the drain
-                // includes the ensureAfterCurrent tail sync). The two steps
-                // run concurrently like web's two post-gap calls; the queued
-                // reconciliation's drain joins the recovery's run.
-                if (scope is SseSubscriptionKey.Session) {
-                    val store = messageWindows?.peek(scope.sessionId) ?: return@launch
-                    try {
-                        coroutineScope {
-                            launch {
-                                try {
-                                    store.recoverAfterGapResume()
-                                } catch (cancellation: CancellationException) {
-                                    throw cancellation
-                                } catch (_: Exception) {
-                                    // Failure lands in the window's warning state.
-                                }
+                val batch = buildList {
+                    when (scope) {
+                        is SseSubscriptionKey.Session -> {
+                            val sid = scope.sessionId
+                            val store = messageWindows?.peek(sid)
+                            if (store != null) {
+                                add(
+                                    GapResyncTask(
+                                        key = "messages:$sid",
+                                        priority = GapResyncPriority.MESSAGES,
+                                        run = { store.recoverAfterGapResume() },
+                                    ),
+                                )
+                                add(
+                                    GapResyncTask(
+                                        key = "queued-state:$sid",
+                                        priority = GapResyncPriority.MESSAGES,
+                                        run = { store.reconcileQueuedState() },
+                                    ),
+                                )
                             }
-                            try {
-                                store.reconcileQueuedState()
-                            } catch (cancellation: CancellationException) {
-                                throw cancellation
-                            } catch (_: Exception) {
-                                // Failure lands in the window's warning state.
+                            if (sessions is SessionDetailStore) {
+                                add(
+                                    GapResyncTask(
+                                        key = "session-detail:$sid",
+                                        priority = GapResyncPriority.DETAIL,
+                                        run = { sessions.loadSessionDetail(sid) },
+                                    ),
+                                )
+                            }
+                            add(
+                                GapResyncTask(
+                                    key = "sessions-list",
+                                    priority = GapResyncPriority.NORMAL,
+                                    run = { sessions.refresh() },
+                                ),
+                            )
+                            add(
+                                GapResyncTask(
+                                    key = "machines",
+                                    priority = GapResyncPriority.NORMAL,
+                                    run = { machines.refresh() },
+                                ),
+                            )
+                            if (tasks != null) {
+                                add(
+                                    GapResyncTask(
+                                        key = "tasks:$sid",
+                                        priority = GapResyncPriority.NORMAL,
+                                        run = { tasks.refreshNow(sid) },
+                                    ),
+                                )
                             }
                         }
-                    } catch (cancellation: CancellationException) {
-                        throw cancellation
-                    } catch (_: Exception) {
-                        // Failures land in the window's warning state.
+
+                        is SseSubscriptionKey.Global -> {
+                            add(
+                                GapResyncTask(
+                                    key = "sessions-list",
+                                    priority = GapResyncPriority.NORMAL,
+                                    run = { sessions.refresh() },
+                                ),
+                            )
+                            add(
+                                GapResyncTask(
+                                    key = "machines",
+                                    priority = GapResyncPriority.NORMAL,
+                                    run = { machines.refresh() },
+                                ),
+                            )
+                            tasks?.knownSessionIds()?.forEach { sid ->
+                                add(
+                                    GapResyncTask(
+                                        key = "tasks:$sid",
+                                        priority = GapResyncPriority.BACKGROUND,
+                                        run = { tasks.refreshNow(sid) },
+                                    ),
+                                )
+                            }
+                        }
                     }
                 }
+                val jobs = resyncQueue.enqueueBatch(batch)
+                jobs.awaitAll()
             } finally {
                 onResyncEvent(false)
             }

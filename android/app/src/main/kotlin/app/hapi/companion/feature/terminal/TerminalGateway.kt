@@ -82,7 +82,7 @@ interface TerminalGateway {
  * by the client on every attempt, so an expired JWT self-heals.
  */
 class SocketIoTerminalGateway(
-    baseUrl: String,
+    baseUrlProvider: () -> String,
     private val sessionId: String,
     tokenProvider: suspend () -> String?,
     private val listener: TerminalEventListener,
@@ -90,15 +90,31 @@ class SocketIoTerminalGateway(
     httpClient: OkHttpClient? = null,
 ) : TerminalGateway, SocketIoListener {
 
+    constructor(
+        baseUrl: String,
+        sessionId: String,
+        tokenProvider: suspend () -> String?,
+        listener: TerminalEventListener,
+        scope: CoroutineScope,
+        httpClient: OkHttpClient? = null,
+    ) : this(
+        baseUrlProvider = { baseUrl },
+        sessionId = sessionId,
+        tokenProvider = tokenProvider,
+        listener = listener,
+        scope = scope,
+        httpClient = httpClient,
+    )
+
     private val json = Json { ignoreUnknownKeys = true }
 
     private val client = SocketIoClient(
-        baseUrl = baseUrl,
+        baseUrlProvider = baseUrlProvider,
         namespace = NAMESPACE,
         tokenProvider = tokenProvider,
         listener = this,
         scope = scope,
-        httpClient = httpClient ?: defaultGatewayClient(),
+        httpClient = httpClient ?: SocketIoClient.sharedHttpClient,
     )
 
     override val isConnected: Boolean
@@ -107,6 +123,13 @@ class SocketIoTerminalGateway(
     override fun connect() = client.connect()
 
     override fun disconnect() = client.disconnect()
+
+    fun setLifecycleForeground(foreground: Boolean) = client.setLifecycleForeground(foreground)
+
+    fun onNetworkChanged(available: Boolean, routeChanged: Boolean = false) =
+        client.onNetworkChanged(available = available, routeChanged = routeChanged)
+
+    fun onEndpointChanged() = client.onEndpointChanged()
 
     override fun createTerminal(terminalId: String, cols: Int, rows: Int) {
         client.emit(
@@ -188,10 +211,3 @@ class SocketIoTerminalGateway(
         const val NAMESPACE = "/terminal"
     }
 }
-
-/** Same transport policy as [SocketIoClient]'s default: connect-phase timeout only. */
-private fun defaultGatewayClient(): OkHttpClient =
-    OkHttpClient.Builder()
-        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .pingInterval(0, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .build()

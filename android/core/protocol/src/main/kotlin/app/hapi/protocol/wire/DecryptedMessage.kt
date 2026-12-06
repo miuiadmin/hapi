@@ -41,6 +41,8 @@ data class DecryptedMessage(
     val scheduledAt: Long? = null,
     val deliveryState: String? = null,
     val contentRevision: Long? = null,
+    /** Server-computed content fingerprint when requested with `withRowHashes=1`. */
+    val rowHash: String? = null,
 ) {
     /** `invokedAt` collapsed to a plain value (both absent and `null` → null). */
     val invokedAtOrNull: Long? get() = invokedAt.valueOrNull()
@@ -74,6 +76,7 @@ internal object DecryptedMessageSerializer : KSerializer<DecryptedMessage> {
             },
             scheduledAt = obj["scheduledAt"].longOrNull,
             deliveryState = obj["deliveryState"].stringOrNull,
+            rowHash = obj["rowHash"].stringOrNull,
         )
     }
 
@@ -92,6 +95,7 @@ internal object DecryptedMessageSerializer : KSerializer<DecryptedMessage> {
             }
             value.scheduledAt?.let { put("scheduledAt", JsonPrimitive(it)) }
             value.deliveryState?.let { put("deliveryState", JsonPrimitive(it)) }
+            value.rowHash?.let { put("rowHash", JsonPrimitive(it)) }
         })
     }
 }

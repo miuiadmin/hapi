@@ -104,6 +104,9 @@ class SessionTaskStore(
     /** `session-tasks-changed`: the event names the session only; the tasks are read again. */
     fun onTasksChanged(sessionId: String) = refresh(sessionId)
 
+    /** Session ids whose tasks have been tracked in this store (for gap resync). */
+    fun knownSessionIds(): Set<String> = states.keys.toSet()
+
     /** Everything that is known of is read again (a `gap` handshake: the web's full refetch). */
     fun refreshAll() {
         states.keys.forEach(::refresh)

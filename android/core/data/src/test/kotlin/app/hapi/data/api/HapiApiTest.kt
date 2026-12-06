@@ -753,4 +753,163 @@ class HapiApiTest {
         assertEquals("hello world", result.text)
         assertEquals("en", result.language)
     }
+
+    // --------------------------------------------------- OPT-08 governance --
+
+    @Test
+    fun `HubSession configures 20s pingInterval, 16 maxRequestsPerHost, and isolates imageClient dispatcher`() {
+        assertEquals(20_000, session.apiClient.pingIntervalMillis)
+        assertEquals(16, session.apiClient.dispatcher.maxRequestsPerHost)
+        assertTrue(
+            session.apiClient.dispatcher !== session.imageClient.dispatcher,
+            "imageClient must have its own Dispatcher isolated from apiClient",
+        )
+        assertEquals(20_000, session.imageClient.pingIntervalMillis)
+        // Evicting connections must succeed without closing the session.
+        session.evictConnections()
+        server.enqueue(ok("""{"sessions":[]}"""))
+        val res = runBlocking { session.api.getSessions() }
+        assertTrue(res.sessions.isEmpty())
+    }
+
+    @Test
+    fun `HapiApi assigns graded callTimeouts per endpoint tier`() {
+        assertEquals(20_000, session.api.messagesClient.callTimeoutMillis)
+        assertEquals(30_000, session.api.writeClient.callTimeoutMillis)
+        assertEquals(120_000, session.api.archiveClient.callTimeoutMillis)
+        assertTrue(session.api.archiveClient.readTimeoutMillis >= 120_000)
+        assertEquals(5_000, session.api.visibilityClient.callTimeoutMillis)
+        assertEquals(0, session.api.exemptClient.callTimeoutMillis)
+    }
+
+    @Test
+    fun `HapiApi throws RequestTimedOutException on slow-trickle message fetch and write`() {
+        val fastTimeouts = HapiCallTimeouts(
+            messagesMs = 250L,
+            writeMs = 250L,
+            archiveMs = 2_000L,
+            visibilityMs = 200L,
+        )
+        val fastApi = HapiApi(
+            baseUrl = server.url("/"),
+            client = session.apiClient,
+            imageClient = session.imageClient,
+            authClient = session.apiClient,
+            callTimeouts = fastTimeouts,
+        )
+
+        // Slow trickle body: 1 byte every 200ms over a 200-byte response -> readTimeout never fires,
+        // but 250ms callTimeout must fire and throw RequestTimedOutException!
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"messages":[],"page":{"direction":"latest","limit":20,"epoch":1,"reset":false,"hasMore":false}}""")
+                .throttleBody(1, 120, java.util.concurrent.TimeUnit.MILLISECONDS),
+        )
+        val msgTimeout = assertFailsWith<RequestTimedOutException> {
+            runBlocking { fastApi.getMessages("s1", limit = 20) }
+        }
+        assertEquals(1L, msgTimeout.seconds)
+
+        // Stalled write (headers delayed past writeMs=250ms) -> throws RequestTimedOutException.
+        server.enqueue(
+            MockResponse()
+                .setHeadersDelay(1_000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .setBody("""{"ok":true}"""),
+        )
+        val writeTimeout = assertFailsWith<RequestTimedOutException> {
+            runBlocking { fastApi.abortSession("s1") }
+        }
+        assertEquals(1L, writeTimeout.seconds)
+
+        // Large file upload is EXEMPT from writeMs (succeeds even when slower than 250ms).
+        server.enqueue(
+            MockResponse()
+                .setHeadersDelay(450, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"success":true,"path":"/tmp/a.png"}"""),
+        )
+        val uploaded = runBlocking {
+            fastApi.uploadFile("s1", "a.png", "AAAA", "image/png")
+        }
+        assertTrue(uploaded.success)
+        assertEquals("/tmp/a.png", uploaded.path)
+    }
+
+    @Test
+    fun `OPT-19 messages manifest, minConversation, and ids query parameters serialize and parse rowHashes`() {
+        // 1. Cold open short page sends minConversation=1 and withRowHashes=1.
+        server.enqueue(
+            ok(
+                """{"messages":[{"id":"m1","seq":1,"createdAt":1000,"content":{"role":"user"},"rowHash":"h1"}],""" +
+                    """"page":{"direction":"latest","limit":20,"epoch":3,"reset":false,"hasMore":true}}""",
+            ),
+        )
+        val cold = runBlocking {
+            session.api.getMessages("s1", MessagesQuery.Latest(limit = 20, minConversation = 1))
+        }
+        val coldUrl = server.takeRequest().requestUrl!!
+        assertEquals("20", coldUrl.queryParameter("limit"))
+        assertEquals("1", coldUrl.queryParameter("minConversation"))
+        assertEquals("1", coldUrl.queryParameter("withRowHashes"))
+        assertEquals("h1", cold.messages.single().rowHash)
+
+        // 2. Manifest request sends rowHashes=1, knownEpoch, manifestAnyEpoch=1 and parses page.rowHashes.
+        server.enqueue(
+            ok(
+                """{"messages":[],"page":{"direction":"latest","limit":200,"epoch":4,"reset":false,"hasMore":false,""" +
+                    """"rowHashes":[{"id":"m1","hash":"h1"},{"id":"m2","hash":"h2"}]}}""",
+            ),
+        )
+        val manifest = runBlocking {
+            session.api.getMessages("s1", MessagesQuery.Manifest(limit = 200, knownEpoch = 3, manifestAnyEpoch = true))
+        }
+        val manifestUrl = server.takeRequest().requestUrl!!
+        assertEquals("200", manifestUrl.queryParameter("limit"))
+        assertEquals("1", manifestUrl.queryParameter("rowHashes"))
+        assertEquals("1", manifestUrl.queryParameter("withRowHashes"))
+        assertEquals("3", manifestUrl.queryParameter("knownEpoch"))
+        assertEquals("1", manifestUrl.queryParameter("manifestAnyEpoch"))
+        assertEquals(2, manifest.page.rowHashes?.size)
+        assertEquals("m2", manifest.page.rowHashes?.last()?.id)
+        assertEquals("h2", manifest.page.rowHashes?.last()?.hash)
+
+        // 3. ByIds request sends withRowHashes=1, knownEpoch, and comma-separated ids.
+        server.enqueue(
+            ok(
+                """{"messages":[{"id":"m2","seq":2,"createdAt":2000,"content":{"role":"agent"},"rowHash":"h2"}],""" +
+                    """"page":{"direction":"latest","limit":200,"epoch":4,"reset":false,"hasMore":false}}""",
+            ),
+        )
+        val byIds = runBlocking {
+            session.api.getMessages("s1", MessagesQuery.ByIds(limit = 200, knownEpoch = 4, ids = listOf("m2", "m3")))
+        }
+        val byIdsUrl = server.takeRequest().requestUrl!!
+        assertEquals("200", byIdsUrl.queryParameter("limit"))
+        assertEquals("1", byIdsUrl.queryParameter("withRowHashes"))
+        assertEquals("4", byIdsUrl.queryParameter("knownEpoch"))
+        assertEquals("m2,m3", byIdsUrl.queryParameter("ids"))
+        assertEquals("h2", byIds.messages.single().rowHash)
+    }
+
+    @Test
+    fun `OPT-27 uploadFile reports real-time upload progress through CountingRequestBody`() {
+        server.enqueue(ok("""{"success":true,"path":"/tmp/big.bin"}"""))
+        val progress = mutableListOf<Pair<Long, Long>>()
+        val payload = "A".repeat(16_384)
+        val response = runBlocking {
+            session.api.uploadFile(
+                sessionId = "s1",
+                filename = "big.bin",
+                contentBase64 = payload,
+                mimeType = "application/octet-stream",
+                onProgress = { written, total -> progress += written to total },
+            )
+        }
+        assertTrue(response.success)
+        assertTrue(progress.isNotEmpty())
+        assertEquals(0L, progress.first().first)
+        assertEquals(progress.last().second, progress.last().first)
+        assertTrue(progress.last().second > payload.length.toLong())
+    }
 }

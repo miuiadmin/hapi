@@ -322,4 +322,125 @@ class SocketIoClientTest {
             }
         }
     }
+
+    @Test
+    fun `survives 3 consecutive pre-onOpen connection failures and auto-reconnects when server recovers`() {
+        // First 3 attempts fail before onOpen (HTTP 503 handshake rejection).
+        // Previously transportLostHandled was only reset in onOpen, permanently
+        // killing reconnect after the 2nd consecutive failure!
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(503))
+        val recoveredSocket = ServerSocket()
+        server.enqueue(upgrade(recoveredSocket))
+
+        val listener = RecordingListener()
+        val client = SocketIoClient(
+            baseUrl = server.url("/").toString().removeSuffix("/"),
+            namespace = "/terminal",
+            tokenProvider = { "jwt-recovered" },
+            listener = listener,
+            scope = scope,
+            backoffFirstMs = 30,
+            backoffMaxMs = 60,
+        )
+
+        runBlocking {
+            withTimeout(10_000) {
+                client.connect()
+                awaitUntil("4th attempt opens after 3 consecutive failures") {
+                    recoveredSocket.sockets.isNotEmpty()
+                }
+                recoveredSocket.sockets.first().send(SocketIoFrames.encodeOpen())
+                awaitUntil("client sends CONNECT") {
+                    recoveredSocket.received.any { it.startsWith("40/terminal") }
+                }
+                recoveredSocket.sockets.first().send(SocketIoFrames.decodeConnectAck("/terminal"))
+                awaitUntil("connected after recovery") {
+                    listener.events.contains("connected:/terminal")
+                }
+                client.disconnect()
+            }
+        }
+        assertTrue(server.requestCount >= 4, "expected at least 4 attempts, got ${server.requestCount}")
+    }
+
+    @Test
+    fun `handshake timeout cancels stalled socket and reconnects`() {
+        // First socket upgrades WS but never sends engine.io OPEN or CONNECT ack.
+        val stalledSocket = ServerSocket()
+        val healthySocket = ServerSocket()
+        server.enqueue(upgrade(stalledSocket))
+        server.enqueue(upgrade(healthySocket))
+
+        val listener = RecordingListener()
+        val client = SocketIoClient(
+            baseUrl = server.url("/").toString().removeSuffix("/"),
+            namespace = "/terminal",
+            tokenProvider = { "jwt" },
+            listener = listener,
+            scope = scope,
+            backoffFirstMs = 30,
+            backoffMaxMs = 60,
+            handshakeTimeoutMs = 200,
+        )
+
+        runBlocking {
+            withTimeout(10_000) {
+                client.connect()
+                awaitUntil("stalled socket opened") { stalledSocket.sockets.isNotEmpty() }
+                // Wait for handshakeTimeoutMs to cancel stalledSocket and reconnect to healthySocket.
+                awaitUntil("reconnected to healthy socket after handshake timeout") {
+                    healthySocket.sockets.isNotEmpty()
+                }
+                healthySocket.sockets.first().send(SocketIoFrames.encodeOpen())
+                awaitUntil("CONNECT sent on healthy socket") {
+                    healthySocket.received.any { it.startsWith("40/terminal") }
+                }
+                healthySocket.sockets.first().send(SocketIoFrames.decodeConnectAck("/terminal"))
+                awaitUntil("connected on healthy socket") {
+                    listener.events.contains("connected:/terminal")
+                }
+                client.disconnect()
+            }
+        }
+    }
+
+    @Test
+    fun `background pauses reconnects and foreground or network recovery wakes immediately`() {
+        server.enqueue(MockResponse().setResponseCode(503))
+        val recoveredSocket = ServerSocket()
+        server.enqueue(upgrade(recoveredSocket))
+
+        val listener = RecordingListener()
+        val client = SocketIoClient(
+            baseUrl = server.url("/").toString().removeSuffix("/"),
+            namespace = "/terminal",
+            tokenProvider = { "jwt" },
+            listener = listener,
+            scope = scope,
+            backoffFirstMs = 30_000, // very long backoff so only explicit wake triggers 2nd attempt
+            backoffMaxMs = 30_000,
+        )
+
+        runBlocking {
+            withTimeout(10_000) {
+                client.connect()
+                awaitUntil("1st attempt hit server") { server.requestCount >= 1 }
+                // Go to background while waiting in backoff.
+                client.setLifecycleForeground(false)
+                delay(80)
+                assertEquals(1, server.requestCount, "background must not spin reconnects")
+
+                // Return to foreground -> wakes immediately without waiting 30s!
+                client.setLifecycleForeground(true)
+                awaitUntil("woke immediately on foreground") { recoveredSocket.sockets.isNotEmpty() }
+                recoveredSocket.sockets.first().send(SocketIoFrames.encodeOpen())
+                awaitUntil("CONNECT sent") { recoveredSocket.received.any { it.startsWith("40/terminal") } }
+                recoveredSocket.sockets.first().send(SocketIoFrames.decodeConnectAck("/terminal"))
+                awaitUntil("connected") { listener.events.contains("connected:/terminal") }
+                client.disconnect()
+            }
+        }
+    }
 }

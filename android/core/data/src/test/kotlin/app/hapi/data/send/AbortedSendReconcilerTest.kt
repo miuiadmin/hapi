@@ -505,7 +505,9 @@ private class FakeHub : AbortedSendApi, MessagesApi {
                 direction = when (query) {
                     is MessagesQuery.After -> "after"
                     is MessagesQuery.Before -> "before"
-                    is MessagesQuery.Latest -> "latest"
+                    is MessagesQuery.Latest,
+                    is MessagesQuery.Manifest,
+                    is MessagesQuery.ByIds -> "latest"
                 },
                 limit = 200, epoch = 1, reset = false, hasMore = false,
             ),

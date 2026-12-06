@@ -92,6 +92,8 @@ data class AbortedSend(
 enum class AbortedSendNotice {
     /** The hub's word is that the message will not be had. */
     CANCELLED,
+    /** The hub dropped its row with no agent side reachable to confirm cancellation. */
+    CANCELLED_UNCONFIRMED,
     /** The hub has no such message yet; it is asked again. */
     CANCEL_PENDING,
     /** The agent took it before the cancel could matter. */
@@ -595,8 +597,12 @@ class AbortedSendReconciler(
          * over with that. One sent again is not — another request of it may land as a new row — so
          * its entry stays, with what was said of the row kept with it.
          */
-        private suspend fun rowAnswered(localId: String, entry: AbortedSend, status: String) {
-            val word = when (status) {
+        private suspend fun rowAnswered(
+            localId: String,
+            entry: AbortedSend,
+            result: app.hapi.protocol.wire.CancelMessageResponse,
+        ) {
+            val word = when (result.status) {
                 "invoked" -> AbortedSendWord.TAKEN
                 "cancelled" -> AbortedSendWord.CANCELLED
                 else -> null
@@ -608,7 +614,15 @@ class AbortedSendReconciler(
                 return
             }
             if (word == AbortedSendWord.TAKEN) dropKeptCopiesOf(localId)
-            if (word != entry.word) say(if (word == AbortedSendWord.TAKEN) AbortedSendNotice.CANCEL_TOO_LATE else AbortedSendNotice.CANCELLED, localId)
+            val unconfirmed = result.isUnconfirmedCancel
+            if (word != entry.word) {
+                val notice = when {
+                    word == AbortedSendWord.TAKEN -> AbortedSendNotice.CANCEL_TOO_LATE
+                    unconfirmed -> AbortedSendNotice.CANCELLED_UNCONFIRMED
+                    else -> AbortedSendNotice.CANCELLED
+                }
+                say(notice, localId)
+            }
             settledBy(localId, entry, word)
         }
 
@@ -659,7 +673,7 @@ class AbortedSendReconciler(
                 }
                 unreachable -= localId
                 if (!ledger.isAborted(sessionId, localId)) return
-                rowAnswered(localId, entry, answer.status)
+                rowAnswered(localId, entry, answer)
             }
         }
 
@@ -808,7 +822,7 @@ class AbortedSendReconciler(
                 if (answer != null) unreachable -= localId
                 if (!ledger.isAborted(sessionId, localId)) return
                 // Not answered: asked about again on the next pass, which the end of this one schedules.
-                if (answer != null) rowAnswered(localId, entry, answer.status)
+                if (answer != null) rowAnswered(localId, entry, answer)
             }
         }
 
