@@ -54,8 +54,13 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     const [error, setError] = useState<string | null>(null)
     const openRef = useRef(isOpen)
     openRef.current = isOpen
+    // Each time the dialog is opened is one sitting. An answer that comes back after the dialog was
+    // closed (and maybe opened again for something else) belongs to the sitting it was asked in, not
+    // to what is on the screen now.
+    const sittingRef = useRef(0)
     useEffect(() => {
         openRef.current = isOpen
+        if (isOpen) sittingRef.current += 1
         return () => { openRef.current = false }
     }, [isOpen])
 
@@ -68,16 +73,21 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
 
     const handleConfirm = async () => {
         setError(null)
+        const sitting = sittingRef.current
         try {
             await onConfirm()
-            if (!keepOpenAfterConfirm) onClose()
+            // Closing is for the sitting that asked; a dialog opened again in the meantime is left to its owner.
+            if (!keepOpenAfterConfirm && openRef.current && sittingRef.current === sitting) onClose()
         } catch (err) {
             // The hub's reason when it gave one; never the HTTP status line with the raw body.
             const message = apiErrorMessage(err, t('dialog.error.default'))
-            if (openRef.current) {
+            if (openRef.current && sittingRef.current === sitting) {
                 setError(message)
-            } else {
-                onBackgroundError?.(message)
+            } else if (onBackgroundError) {
+                onBackgroundError(message)
+            } else if (openRef.current) {
+                // Nowhere else to say it: the dialog that is open is told, as before.
+                setError(message)
             }
         }
     }

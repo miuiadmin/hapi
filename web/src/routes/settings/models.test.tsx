@@ -740,6 +740,40 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
     })
 
+    it('does not show the refusal of one deletion inside the dialog of another opened after the first was closed', async () => {
+        // The hub's answer to deleting the gateway takes a while, and then refuses.
+        let refuseGateway!: (error: Error) => void
+        deleteModelCatalogSource.mockImplementation(() => new Promise((_, reject) => { refuseGateway = reject }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        // Ask to delete the gateway, confirm, and close the dialog while the answer is still out.
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Delete gateway' }))
+        const gatewayDialog = await screen.findByRole('dialog', { name: 'Delete this gateway?' })
+        fireEvent.click(within(gatewayDialog).getByRole('button', { name: 'Delete' }))
+        await waitFor(() => expect(deleteModelCatalogSource).toHaveBeenCalledTimes(1))
+        fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' })
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+        // Now ask to delete a model: a dialog of its own.
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Delete model' }))
+        const modelDialog = await screen.findByRole('dialog', { name: 'Delete this model?' })
+
+        // The gateway's refusal arrives now. It belongs under the list (its own dialog is gone), not in the model's dialog.
+        const body = JSON.stringify({ error: 'Home Mac and Company Mac still hold a key of this gateway', code: 'gateway-in-use' })
+        await act(async () => { refuseGateway(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'gateway-in-use', body)) })
+
+        expect(modelDialog).toHaveTextContent('Delete this model?')
+        expect(modelDialog).not.toHaveTextContent('still hold a key of this gateway')
+        expect(document.body).toHaveTextContent('Home Mac and Company Mac still hold a key of this gateway')
+        // Once the model's dialog is closed, the refusal is there under the list, in the page's own place for it.
+        fireEvent.click(within(modelDialog).getByRole('button', { name: 'Cancel' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(screen.getByRole('alert')).toHaveTextContent('Home Mac and Company Mac still hold a key of this gateway')
+        expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
+    })
+
     it('deletes a model after asking', async () => {
         renderPage()
         await screen.findByRole('region', { name: 'Home gateway' })
