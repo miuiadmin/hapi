@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+    MODEL_CALL_ADDRESS_RATE,
     MODEL_CALL_REASON_CODES,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
@@ -1029,20 +1030,50 @@ describe('calls the entry does not keep one by one', () => {
         const token = h.token('s1', 'm-home', [[WORK, 'claude']])
         await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))
         const before = lines(file(dir))
-        // As many as an honest minute holds (and fewer than the address's burst, so that the limit stays out of this), and none of them names a session.
-        for (let index = 0; index < 90; index += 1) expect((await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
-        for (let index = 0; index < 90; index += 1) expect((await statusOf(await call(h, request('not-a-token-anyone-was-given', 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
+        // As many as an honest minute holds (and fewer than the allowance tokenless calls have of their own, so that the limit stays out of this), and none of them names a session.
+        for (let index = 0; index < 40; index += 1) expect((await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
+        for (let index = 0; index < 40; index += 1) expect((await statusOf(await call(h, request('not-a-token-anyone-was-given', 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
         expect(lines(file(dir))).toBe(before)
-        expect(h.relay.refusedWithoutToken()).toEqual({ total: 180, lastHour: 180, byReason: { 'no-token': 90, 'token-unknown': 90 } })
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 80, lastHour: 80, byReason: { 'no-token': 40, 'token-unknown': 40 } })
         expect(h.relay.rateLimited()).toEqual({ total: 0, lastHour: 0, byScope: { session: 0, address: 0 } })
         // An hour later they are last hour's.
         h.clock.now += 61 * 60_000
-        expect(h.relay.refusedWithoutToken()).toEqual({ total: 180, lastHour: 0, byReason: { 'no-token': 90, 'token-unknown': 90 } })
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 80, lastHour: 0, byReason: { 'no-token': 40, 'token-unknown': 40 } })
         // A token that was one once is kept as a row: it says which session.
         h.relay.revokeSession('s1')
         expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES))).status).toBe(401)
-        expect(h.relay.refusedWithoutToken().total).toBe(181)
+        expect(h.relay.refusedWithoutToken().total).toBe(81)
     })
+
+    it('a flood without any token, from the address every session has behind the hub\'s reverse proxy, going faster than the refill for longer than the burst lasts, does not take the entry away from a session', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const proxy = { address: '127.0.0.1' }
+        const legit = async (): Promise<number> => {
+            h.relay.touch('s1')
+            return statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES, proxy))
+        }
+        // Before the flood: the session's call goes through.
+        expect(await legit()).toBe(200)
+        // The flood: no token at all, a fifth over the refill rate (what six sources at the hub's own per-source limit of 20 a second make), long enough to drain any burst.
+        const perSecond = Math.round(MODEL_CALL_ADDRESS_RATE.perSecond * 1.2)
+        const seconds = Math.ceil(MODEL_CALL_ADDRESS_RATE.burst / (perSecond - MODEL_CALL_ADDRESS_RATE.perSecond)) + 3
+        const seen: number[] = []
+        for (let second = 0; second < seconds; second += 1) {
+            h.clock.now += 1_000
+            for (let index = 0; index < perSecond; index += 1) expect([401, 429]).toContain(await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES, proxy)))
+            // The session's one honest call in that second.
+            seen.push(await legit())
+        }
+        expect(perSecond).toBeGreaterThan(MODEL_CALL_ADDRESS_RATE.perSecond)
+        // Every one of them went through: the flood spent nothing the session needed.
+        expect(seen).toEqual(Array.from({ length: seconds }, () => 200))
+        // The flood was answered — refused, and past its own allowance rate-limited — and none of it is a row.
+        expect(h.relay.refusedWithoutToken().total).toBeGreaterThan(0)
+        expect(h.relay.rateLimited().byScope.address).toBeGreaterThan(0)
+        expect(rows(h).filter((row) => row.sessionId === null)).toEqual([])
+    }, 30_000)
 
     it('more calls than the entry takes from one session, or from one address, are answered 429 with a code — counted, not kept — and an honest pace never meets it', async () => {
         const h = make({ tokenIdleMs: 60_000 })
@@ -1059,14 +1090,20 @@ describe('calls the entry does not keep one by one', () => {
         h.clock.now += 1_000
         for (let index = 0; index < 30; index += 1) expect((await ask(token, '203.0.113.7')).status).toBe(200)
         expect((await refusal(await ask(token, '203.0.113.7'))).status).toBe(429)
-        // An address: what all its callers do together, sessions or not; two hundred in a burst, then 429 even before the token is looked at.
-        for (let index = 0; index < 200; index += 1) expect((await statusOf(await ask(undefined, '198.51.100.5')))).toBe(401)
-        expect(await refusal(await ask(token, '198.51.100.5'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this address', reasonCode: 'rate-limited-address' } } })
-        expect(h.relay.refusedWithoutToken().total).toBe(200)
-        // A second later that address may go on: a hundred to the second.
+        // An address: only what its callers that carry a valid token do counts against it. Four fresh sessions, fifty each at once, take its two hundred; a fifth, with its own allowance intact, is told the address is over.
+        const fresh = ['s3', 's4', 's5', 's6'].map((id) => h.token(id, 'm-home', [[WORK, 'claude']]))
+        for (const t of fresh) for (let index = 0; index < 50; index += 1) expect((await ask(t, '198.51.100.5')).status).toBe(200)
+        const fifth = h.token('s7', 'm-home', [[WORK, 'claude']])
+        expect(await refusal(await ask(fifth, '198.51.100.5'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this address', reasonCode: 'rate-limited-address' } } })
+        // A second later that address has a hundred more, for whoever asks with a valid token.
         h.clock.now += 1_000
+        for (let index = 0; index < 60; index += 1) expect((await ask(fifth, '198.51.100.5')).status).toBe(200)
+        // Without a valid token a call does not touch that allowance — behind the hub's reverse proxy every caller has one address, and a flood with no token must not take the entry away from the sessions. Such calls have an allowance of their own, half the size, for the flood itself: within it 401 and counted, over it 429 and counted, never a row.
         for (let index = 0; index < 100; index += 1) expect((await statusOf(await ask(undefined, '198.51.100.5')))).toBe(401)
-        expect((await statusOf(await ask(undefined, '198.51.100.5')))).toBe(429)
+        expect(await refusal(await ask('not-a-token-anyone-was-given', '198.51.100.5'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this address', reasonCode: 'rate-limited-address' } } })
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 100, lastHour: 100, byReason: { 'no-token': 100 } })
+        // The sessions behind that address go on as if nothing had happened.
+        expect((await ask(fresh[0]!, '198.51.100.5')).status).toBe(200)
         // Counted, not kept: no row for any of it, and nothing in the body a page needs a sentence for.
         expect(h.relay.rateLimited()).toEqual({ total: 4, lastHour: 4, byScope: { session: 2, address: 2 } })
         expect(rows(h).filter((row) => row.end === 'refused' && (row.reasonCode === 'rate-limited-session' || row.reasonCode === 'rate-limited-address'))).toEqual([])

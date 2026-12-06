@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
     MODEL_CALL_ADDRESS_RATE,
+    MODEL_CALL_ANONYMOUS_RATE,
     MODEL_CALL_SESSION_RATE,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
@@ -209,7 +210,10 @@ export class ModelRelayService {
     private readonly limited = new Counters(() => this.now())
     private readonly limitedByScope = { session: 0, address: 0 }
     private readonly sessionAllowances = new Map<string, Allowance>()
+    /** Per address, for calls that carry a valid session token only. */
     private readonly addressAllowances = new Map<string, Allowance>()
+    /** Per address, for calls that carry none: apart from the other, so that a flood cannot crowd out the sessions behind the same address. */
+    private readonly anonymousAllowances = new Map<string, Allowance>()
     /** What went through the entry since the last line on the console. */
     private readonly window = { calls: 0, ok: 0, error: 0, refused: 0, byReason: new Map<string, number>(), opened: 0, closed: 0, dropped: 0 }
     /** When calls failed or were refused, with why: the last ten minutes are read off this for an alert. */
@@ -576,8 +580,6 @@ export class ModelRelayService {
      */
     async call(req: Request, agent: RelayAgent, sourceId: string, rest: string, client: { address: string | null } = { address: null }): Promise<Response> {
         const key = gatewayKey(sourceId, agent)
-        // The entry's own limit, before anything is read or looked up: what a flood costs is bounded by this, not by the hub.
-        if (!this.allowance(this.addressAllowances, client.address ?? '', MODEL_CALL_ADDRESS_RATE).take()) return this.tooMany('address')
         const authorization = req.headers.get('authorization')
         const bearer = Boolean(authorization?.startsWith('Bearer '))
         const token = bearer ? authorization!.slice(7) : req.headers.get('x-goog-api-key') ?? req.headers.get('x-api-key') ?? undefined
@@ -593,9 +595,11 @@ export class ModelRelayService {
             this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider, gateway: sourceId, model: null, end: 'refused', reason, reasonCode, status: null, bytesIn: 0, bytesOut: 0, ms: 0 })
             return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
         }
-        // Without a valid token a call names no session: counted, not kept — the page's rows are for calls.
-        if (token === undefined) return this.refuseNoToken(401, 'no session token', 'no-token')
-        if (!found || !record) return this.refuseNoToken(401, 'not a token of any live session', 'token-unknown')
+        // Without a valid token a call names no session: counted, not kept — the page's rows are for calls — and it has an allowance of its own.
+        if (token === undefined) return this.refuseNoToken(client, 401, 'no session token', 'no-token')
+        if (!found || !record) return this.refuseNoToken(client, 401, 'not a token of any live session', 'token-unknown')
+        // The address's allowance is spent on calls that carry a valid token only: behind the hub's reverse proxy every caller has one address (see MODEL_CALL_ADDRESS_RATE).
+        if (!this.allowance(this.addressAllowances, client.address ?? '', MODEL_CALL_ADDRESS_RATE).take()) return this.tooMany('address')
         if (this.now() - record.lastUsedAt >= this.tokenIdleMs) {
             this.revokeSession(found.sessionId)
             return refuse(401, 'the session token expired', 'token-expired')
@@ -668,8 +672,13 @@ export class ModelRelayService {
     }
 
     // ------------------------------------------------------------------ inside
-    /** A call without a valid session token: said so, and counted — never a row. */
-    private refuseNoToken(status: number, reason: string, reasonCode: ModelCallReasonCode): Response {
+    /**
+     * A call without a valid session token: said so, and counted — never a row. Past what the
+     * address may send without a token (`MODEL_CALL_ANONYMOUS_RATE`) it is answered 429 and
+     * counted as that: the flood itself is limited, and apart from the sessions' allowance.
+     */
+    private refuseNoToken(client: { address: string | null }, status: number, reason: string, reasonCode: ModelCallReasonCode): Response {
+        if (!this.allowance(this.anonymousAllowances, client.address ?? '', MODEL_CALL_ANONYMOUS_RATE).take()) return this.tooMany('address')
         this.noToken.note()
         this.noTokenByReason.set(reasonCode, (this.noTokenByReason.get(reasonCode) ?? 0) + 1)
         return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
