@@ -355,3 +355,25 @@ struct NewSessionLogicTests {
         }
     }
 }
+
+/// The create form's remembered dsh model while the machine's list
+/// cannot be read (review R2-clients-1). Every name here is made up.
+@Suite("New-session remembered model")
+struct NewSessionRememberedModelTests {
+    private let away = #"["hapi-bbbbbbbb","b-second"]"#
+    private let gone = #"["hapi-cccccccc","made-up-gone"]"#
+
+    @Test func aRememberedModelTheListCannotReadStaysVisibleAndIsWhatTheFormCreates() {
+        // Not read (yet): Default and the remembered model, as itself — not a
+        // Default the create would contradict.
+        let rows = AgentModelCatalog.newSessionModelOptions(flavor: .dsh, catalog: nil, selectedModel: gone)
+        #expect(rows.map(\.value) == ["auto", gone])
+        #expect(rows.last?.label == "made-up-gone")
+        // What goes out is what the field shows.
+        let request = NewSessionLogic.buildSpawnRequest(
+            form: NewSessionForm(agent: .dsh, model: gone), codexFastTierVisible: false
+        )
+        #expect(request.model == gone)
+    }
+
+}

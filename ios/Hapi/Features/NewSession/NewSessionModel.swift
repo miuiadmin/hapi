@@ -392,9 +392,12 @@ final class NewSessionModel {
         case .loaded(let response):
             return AgentModelCatalog.newSessionModelOptions(flavor: form.agent, response: response)
         case .loading, .failed:
+            // The list is not read (yet): Default stands in for it, and a
+            // model the form remembers stays visible as its own row.
             return AgentModelCatalog.newSessionModelOptions(
                 flavor: form.agent,
-                response: AgentModelsResponse(success: true)
+                catalog: nil,
+                selectedModel: form.model
             )
         case .hidden, .unsupported:
             return nil

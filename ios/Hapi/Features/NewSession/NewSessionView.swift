@@ -334,7 +334,10 @@ struct NewSessionView: View {
                     options: options,
                     selection: Binding(get: { model.form.model }, set: { model.setModel($0) })
                 )
-                .disabled(model.modelsLoading || model.modelsError != nil)
+                // While the list loads the picker waits; when the list could
+                // not be read it stays usable — Default and a remembered
+                // model are still a choice to make.
+                .disabled(model.modelsLoading)
                 if model.modelsLoading {
                     Text("Loading…")
                         .font(.caption)
