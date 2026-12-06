@@ -141,6 +141,8 @@ export type SpawnLaunchPlanner = (context: {
 export interface SpawnPlanOutcome {
     /** The gateway the session's agent process runs on; null when it is not one of the catalog's. */
     sourceId: string | null
+    /** The model string the runner was given for this start (the agent's own, or a dsh route value). */
+    model?: string
     /** The model the session had could not be used on its machine, and another was started instead. */
     fallback?: { from: string; to: string; reasonCode?: string }
     /** The model asked for cannot be used on its machine. */
@@ -153,8 +155,9 @@ function bareNameOf(model: string | undefined): string | null {
     return parseClaudeCatalogValue(model)?.model ?? parseDshModelValue(model)?.modelId ?? null
 }
 
-const outcomeOf = (plan: CatalogPlan): SpawnPlanOutcome => ({
+const outcomeOf = (model: string | undefined, plan: CatalogPlan): SpawnPlanOutcome => ({
     sourceId: plan.sourceId,
+    ...(model !== undefined ? { model } : {}),
     ...(plan.fallback ? { fallback: plan.fallback } : {}),
     ...(plan.unavailable ? { unavailable: plan.unavailable } : {}),
 })
@@ -591,7 +594,7 @@ export class RpcGateway {
             if (result && typeof result === 'object') {
                 const obj = result as Record<string, unknown>
                 if (obj.type === 'success' && typeof obj.sessionId === 'string') {
-                    return { type: 'success', sessionId: obj.sessionId, ...(planned ? { plan: outcomeOf(planned) } : {}) }
+                    return { type: 'success', sessionId: obj.sessionId, ...(planned ? { plan: outcomeOf(model, planned) } : {}) }
                 }
                 if (obj.type === 'error' && typeof obj.errorMessage === 'string') {
                     const code = obj.code === 'agent_unavailable' || obj.code === 'outside_workspace_roots'
