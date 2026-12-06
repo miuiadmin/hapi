@@ -64,6 +64,32 @@ export interface GatewayAccess {
 }
 
 const CLAUDE_ALIASES: ReadonlySet<string> = new Set(['default', 'auto', 'opus', 'sonnet', 'haiku', 'fable', 'opusplan'])
+
+/**
+ * What one launch plan may carry — the contract's `MODEL_LAUNCH_LIMITS`. The
+ * catalog itself holds more than any of these, and a plan past one is refused
+ * whole by the runner (then no session of the machine starts), so a plan keeps
+ * within them: what the session is on first, then what the owner ticked.
+ */
+const PLAN_LIMITS = { relaySources: 64, routes: 32, routeModels: 2000, ownModels: 2000, fixedModels: 500 } as const
+
+/**
+ * The candidates a plan keeps when it cannot keep all of them: the current
+ * ones, then the ticked ones, then the rest, as many as `limit`. Under the
+ * limit the order is the catalog's and nothing is moved.
+ */
+function pickPlanModels<T>(candidates: readonly T[], isCurrent: (candidate: T) => boolean, isTicked: (candidate: T) => boolean, limit: number): T[] {
+    if (candidates.length <= limit) return [...candidates]
+    const current = candidates.filter(isCurrent)
+    const ticked = candidates.filter((candidate) => !isCurrent(candidate) && isTicked(candidate))
+    const rest = candidates.filter((candidate) => !isCurrent(candidate) && !isTicked(candidate))
+    return [...current, ...ticked, ...rest].slice(0, limit)
+}
+
+/** Whether a model row is one the owner ticked and the gateway then stopped listing (`missing`, when the catalog says so). */
+function isMissing(row: ModelCatalogModel): boolean {
+    return (row as { missing?: unknown }).missing === true
+}
 const ALIAS_SEAT_KEYS: ReadonlyArray<[string, string]> = [
     ['opus', 'ANTHROPIC_DEFAULT_OPUS_MODEL'],
     ['sonnet', 'ANTHROPIC_DEFAULT_SONNET_MODEL'],
@@ -116,6 +142,9 @@ export function accessTo(
     const source = catalog.sources.find((candidate) => candidate.id === sourceId)
     if (!source || !source[agent]) return { available: false, reasonCode: 'no-key' }
     if (heldHere(catalog, machineId, agent).has(sourceId)) return { available: true }
+    // A gateway on a loopback address is the machine's that reported it (`machineId`, when the catalog says which): no other machine reaches it.
+    const localTo = (source as { machineId?: unknown }).machineId
+    if (typeof localTo === 'string' && localTo !== machineId) return { available: false, reasonCode: 'not-mounted' }
     const holders = keyHoldersOf(catalog, sourceId, agent)
     if (holders.length === 0) return { available: false, reasonCode: 'no-key' }
     if (!holders.some((holder) => online(holder))) {
@@ -211,10 +240,17 @@ export interface CatalogPlan {
     sourceId: string | null
     /** The asked-for model cannot be used on this machine (the pick was explicit). */
     unavailable?: { model: string; reasonCode: string }
-    /** The asked-for model could not be used and another was chosen instead (no explicit pick to refuse). */
-    fallback?: { from: string; to: string }
+    /** The asked-for model could not be used and another was chosen instead (no explicit pick to refuse); `reasonCode` says why the first was out of reach. */
+    fallback?: { from: string; to: string; reasonCode?: string }
     /** The model is on the gateway the machine itself uses for this agent, so an agent process started before the catalog can run it as it is. */
     ownGateway: boolean
+    /**
+     * The session's model is kept, but it is on a gateway out of reach from
+     * this machine just now (a model of the fixed route, which still lists
+     * it): a session that already has the model keeps it and may find the
+     * machine back; a new one is not started on it.
+     */
+    targetUnavailable?: { model: string; reasonCode: string }
 }
 
 interface ClaudeTarget {
@@ -233,9 +269,19 @@ function resolveClaudeTarget(
     model: string | null | undefined,
     modelSourceId: string | null | undefined,
     online: OnlineLookup
-): { target: ClaudeTarget | null; unavailable?: { model: string; reasonCode: string }; fallback?: string } {
+): { target: ClaudeTarget | null; unavailable?: { model: string; reasonCode: string }; fallback?: string; fallbackReason?: string } {
     const machine = catalog.machines[machineId]
     const ownId = ownSourceId(catalog, machineId, 'claude')
+    /** A model of the catalog that no gateway this machine can use just now has: why the gateway that has it is out of reach. */
+    const outOfReachReason = (claudeModel: string): string | undefined => {
+        const bare = stripClaude1mSuffix(claudeModel)
+        for (const source of catalog.sources) {
+            if (!source.claude || !modelsOf(catalog, source.id, 'claude').some((model) => model.model === bare || model.claudeModel === bare)) continue
+            const access = accessTo(catalog, machineId, source.id, 'claude', online)
+            if (!access.available) return access.reasonCode ?? 'unreachable'
+        }
+        return undefined
+    }
     const usable = (sourceId: string | undefined): ModelCatalogSource | undefined => {
         const source = catalog.sources.find((candidate) => candidate.id === sourceId)
         return source && accessTo(catalog, machineId, source.id, 'claude', online).available ? source : undefined
@@ -281,16 +327,32 @@ function resolveClaudeTarget(
         return { target: claudeTarget(source, row ?? null, claudeModel) }
     }
 
-    const lastSource = usable(modelSourceId ?? undefined)
+    const lastSourceId = modelSourceId ?? undefined
+    // The session's gateway is in the catalog, but cannot be used from this machine just now.
+    const away = Boolean(lastSourceId) && catalog.sources.some((source) => source.id === lastSourceId) && !usable(lastSourceId)
+    const lastSource = away ? undefined : usable(lastSourceId)
+    const awayReason = (): string => (lastSourceId ? accessTo(catalog, machineId, lastSourceId, 'claude', online).reasonCode : undefined) ?? 'unreachable'
 
     // A bare model id: the gateway that has it, the session's own first.
     if (askedModel) {
         const preferred = lastSource?.id ?? ownId
-        const ordered = orderedSources(catalog, machineId, 'claude').sort((a, b) => (a.id === preferred ? -1 : 0) - (b.id === preferred ? -1 : 0))
+        let ordered = orderedSources(catalog, machineId, 'claude').sort((a, b) => (a.id === preferred ? -1 : 0) - (b.id === preferred ? -1 : 0))
+        // The session was on a gateway that is out of reach: the same model is looked for on this machine's own
+        // gateway only — never on a third one — and the session is started on something else when even that has it not.
+        if (away) ordered = ordered.filter((source) => source.id === ownId)
         for (const source of ordered) {
             if (!accessTo(catalog, machineId, source.id, 'claude', online).available) continue
             const row = rowForClaudeModel(catalog, source, askedModel)
-            if (row) return { target: claudeTarget(source, row, claudeModelString(source, row)) }
+            if (row) return { target: claudeTarget(source, row, claudeModelString(source, row)), ...(away ? { fallbackReason: awayReason() } : {}) }
+        }
+        // A model of the catalog that no gateway this machine can use just now has is not handed over as a bare
+        // name: Claude Code would ask this machine's own gateway for a model that gateway does not have. The
+        // session starts on what that gateway starts on, and the plan says so.
+        const reason = away ? awayReason() : outOfReachReason(askedModel)
+        if (reason) {
+            const source = usable(ownId) ?? defaultSource(catalog, machineId, 'claude', online)
+            if (!source) return { target: null }
+            return { target: gatewayDefault(source), fallbackReason: reason }
         }
         // Known to Claude Code on this machine but not in the catalog: hand it over as it is.
         const own = usable(ownId)
@@ -367,11 +429,14 @@ function dshModelLabel(model: ModelCatalogModel): string {
  * the route that filed it said besides, and each model as that route defined
  * it. No key: `keyHere` says whether this machine holds one.
  */
-function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machineId: string): CatalogDshRoute {
+function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machineId: string, current?: string): CatalogDshRoute {
     const dsh = source.dsh
+    const rows = modelsOf(catalog, source.id, 'dsh')
+    // Within what a plan may carry: the session's model, then the ticked ones, then the rest.
+    const kept = new Set(pickPlanModels(rows, (row) => row.model === current, (row) => row.shownInPicker, PLAN_LIMITS.routeModels).map((row) => row.model))
     const rawModels: Record<string, unknown> = {}
-    for (const row of modelsOf(catalog, source.id, 'dsh')) {
-        if (row.dshModel) rawModels[row.model] = row.dshModel
+    for (const row of rows) {
+        if (row.dshModel && kept.has(row.model)) rawModels[row.model] = row.dshModel
     }
     return {
         route: catalogRouteName(source.id),
@@ -379,7 +444,7 @@ function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machine
         sourceId: source.id,
         baseUrl: source.baseUrl,
         apiKeyEnv: catalogKeyEnvName(source.id),
-        models: dshRouteEntries(catalog, source),
+        models: dshRouteEntries(catalog, source).filter((model) => kept.has(model.id)),
         ...(dsh?.protocol && dsh.protocol !== DSH_DEFAULT_PROTOCOL ? { api: dsh.protocol } : {}),
         ...(dsh?.provider && Object.keys(dsh.provider).length > 0 ? { provider: dsh.provider } : {}),
         ...(Object.keys(rawModels).length > 0 ? { rawModels } : {}),
@@ -416,7 +481,17 @@ function fixedRouteModel(catalog: ModelCatalog, row: ModelCatalogModel): DshMode
  * machine's own fixed route is not known (it is what the route is built from
  * and put back to): the route then stays the machine's own.
  */
-function fixedRoute(catalog: ModelCatalog, machineId: string): CatalogFixedRoute | undefined {
+/**
+ * A gateway as a route of the catalog: spoken to with its protocol, with what
+ * the route that filed it said besides, and each model as that route defined
+ * it. No key: `keyHere` says whether this machine holds one.
+ *
+ * `current` is the model the session is on, when that is one of the route's.
+ * Over the plan's limit the list keeps that model first, then the ticked
+ * ones, then the rest as far as the plan has room: a plan past the limit is
+ * refused whole by the runner, and then no session of the machine starts.
+ */
+function fixedRoute(catalog: ModelCatalog, machineId: string, current?: { sourceId: string | null; modelId: string | null }): CatalogFixedRoute | undefined {
     const machine = catalog.machines[machineId]?.dsh
     if (machine?.status !== 'routes' || !machine.ownLlmConfig) return undefined
     const own = heldHere(catalog, machineId, 'dsh')
@@ -430,7 +505,13 @@ function fixedRoute(catalog: ModelCatalog, machineId: string): CatalogFixedRoute
             models.push({ sourceId: source.id, model: fixedRouteModel(catalog, row) })
         }
     }
-    return models.length > 0 ? { models, original: machine.ownLlmConfig } : undefined
+    const kept = pickPlanModels(
+        models,
+        (entry) => current?.modelId === entry.model.id && (current.sourceId === null || current.sourceId === entry.sourceId),
+        (entry) => Boolean(catalogRowOf(catalog, entry)?.shownInPicker),
+        PLAN_LIMITS.fixedModels,
+    )
+    return kept.length > 0 ? { models: kept, original: machine.ownLlmConfig } : undefined
 }
 
 /** The catalog row of a model the fixed route lists. */
@@ -458,14 +539,16 @@ function dshProtocol(source: ModelCatalogSource): DshProtocol {
  * What the machine's own dsh route lists: every model the catalog holds for
  * its gateway, each with what the machine's own configuration says about it.
  */
-function dshOwnRoute(catalog: ModelCatalog, machineId: string): CatalogDshLaunch['own'] {
+function dshOwnRoute(catalog: ModelCatalog, machineId: string, current?: string): CatalogDshLaunch['own'] {
     const ownId = ownSourceId(catalog, machineId, 'dsh')
     const machine = catalog.machines[machineId]?.dsh
     if (!ownId || !machine?.ownLlmConfig) return undefined
     const own = new Map((machine.ownModels ?? []).map((entry) => [entry.id, entry]))
+    const rows = modelsOf(catalog, ownId, 'dsh')
     return {
         config: machine.ownLlmConfig,
-        models: modelsOf(catalog, ownId, 'dsh').map((model) => own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) }),
+        models: pickPlanModels(rows, (model) => model.model === current, (model) => model.shownInPicker, PLAN_LIMITS.ownModels)
+            .map((model) => own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) }),
     }
 }
 
@@ -512,7 +595,9 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             launch: { catalogRevision: catalog.revision, claude: { sourceId: target.source.id, baseUrl: target.source.baseUrl, env, keyHere: own } },
         }
         if (!own) plan.relay = { sources: [target.source.id] }
-        if (resolved.fallback) plan.fallback = { from: input.model ?? '', to: target.claudeModel }
+        if (resolved.fallback || resolved.fallbackReason) {
+            plan.fallback = { from: input.model ?? '', to: target.claudeModel, ...(resolved.fallbackReason ? { reasonCode: resolved.fallbackReason } : {}) }
+        }
         // "Default" stays default: Claude Code takes the model from the environment block.
         if (input.model === null || input.model === undefined || input.model === '' || input.model === 'default' || input.model === 'auto') plan.model = input.model
         return plan
@@ -527,17 +612,34 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     // with the gateways reached through the hub under it.
     const machineDsh = catalog.machines[machineId]?.dsh
     const ownId = ownSourceId(catalog, machineId, 'dsh')
-    const own = machineDsh?.status === 'managed' ? dshOwnRoute(catalog, machineId) : undefined
+    const parsed = typeof input.model === 'string' ? parseDshModelValue(input.model) : null
+    const currentModelId = parsed ? sourceIdOfCatalogRoute(parsed.route) || parsed.route === DSH_OWN_ROUTE ? parsed.modelId : undefined : undefined
+    const own = machineDsh?.status === 'managed' ? dshOwnRoute(catalog, machineId, parsed?.route === DSH_OWN_ROUTE ? parsed.modelId : undefined) : undefined
     const ownGateways = heldHere(catalog, machineId, 'dsh')
-    const routes: CatalogDshLaunch['routes'] = []
+    let routes: CatalogDshLaunch['routes'] = []
     if (machineDsh?.status !== 'routes') {
         for (const source of catalog.sources) {
             if (!source.dsh || ownGateways.has(source.id)) continue
             if (!accessTo(catalog, machineId, source.id, 'dsh', online).available) continue
-            routes.push(catalogRoute(catalog, source, machineId))
+            routes.push(catalogRoute(catalog, source, machineId, currentModelId))
         }
+        // Only as many routes as a plan may mount: the session's first, then those with a ticked model.
+        routes = pickPlanModels(
+            routes,
+            (route) => route.route === parsed?.route,
+            (route) => modelsOf(catalog, route.sourceId, 'dsh').some((row) => row.shownInPicker && route.models.some((model) => model.id === row.model)),
+            PLAN_LIMITS.routes,
+        )
     }
-    const fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId)
+    let fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId,
+        parsed?.route === DSH_OWN_ROUTE ? { sourceId: input.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
+    let elsewhere = [...new Set([...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...(fixed?.models.map((entry) => entry.sourceId) ?? [])])]
+    // The token is for as many gateways as a plan may name: past that, the fixed route keeps the models of the gateways that fit.
+    if (elsewhere.length > PLAN_LIMITS.relaySources && fixed) {
+        const fits = new Set(elsewhere.slice(0, PLAN_LIMITS.relaySources))
+        fixed = { ...fixed, models: fixed.models.filter((entry) => fits.has(entry.sourceId)) }
+        elsewhere = [...new Set([...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...fixed.models.map((entry) => entry.sourceId)])]
+    }
     const dshLaunch: CatalogDshLaunch | undefined = own || routes.length > 0 || fixed
         ? { ...(own ? { own } : {}), ...(fixed ? { fixed } : {}), routes }
         : undefined
@@ -546,11 +648,9 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
         ownGateway: false,
         ...(dshLaunch ? { launch: { catalogRevision: catalog.revision, dsh: dshLaunch } } : {}),
     }
-    const elsewhere = [...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...(fixed?.models.map((entry) => entry.sourceId) ?? [])]
-    if (elsewhere.length > 0) plan.relay = { sources: [...new Set(elsewhere)] }
+    if (elsewhere.length > 0) plan.relay = { sources: elsewhere }
     const ownRoutes = machineDsh?.status === 'routes' ? (machineDsh.ownRoutes ?? []) : []
 
-    const parsed = typeof input.model === 'string' ? parseDshModelValue(input.model) : null
     // (a) A route of the catalog.
     if (parsed && sourceIdOfCatalogRoute(parsed.route)) {
         const sourceId = sourceIdOfCatalogRoute(parsed.route) as string
@@ -564,7 +664,7 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             // The gateway is not mounted on this machine (or not any more): back to a default.
             plan.sourceId = ownId ?? null
             plan.model = null
-            plan.fallback = { from: input.model ?? '', to: plan.model ?? '' }
+            plan.fallback = { from: input.model ?? '', to: plan.model ?? '', reasonCode: accessTo(catalog, machineId, sourceId, 'dsh', online).reasonCode ?? 'not-mounted' }
             plan.ownGateway = Boolean(ownId)
         }
         return plan
@@ -584,8 +684,11 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             // Picked just now while no machine that holds the gateway's key is connected: refused, as any other gateway would be.
             // (A session that already has the model keeps it: the route lists it still, and the machine may come back.)
             const access = accessTo(catalog, machineId, hit.sourceId, 'dsh', online)
-            if (input.purpose === 'switch' && !access.available) {
-                return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' } }
+            if (!access.available) {
+                if (input.purpose === 'switch') {
+                    return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' } }
+                }
+                plan.targetUnavailable = { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' }
             }
             plan.sourceId = hit.sourceId
             return plan
@@ -661,7 +764,8 @@ function reasonWords(access: GatewayAccess): string | undefined {
     return access.available ? undefined : (access.reasonCode ?? 'unreachable')
 }
 
-function withAccess(access: GatewayAccess): Pick<ClaudeModelSummary, 'available' | 'unavailableReason'> {
+function withAccess(access: GatewayAccess, row?: ModelCatalogModel): Pick<ClaudeModelSummary, 'available' | 'unavailableReason'> {
+    if (row && isMissing(row)) return { available: false, unavailableReason: 'model-missing' }
     return access.available ? { available: true } : { available: false, unavailableReason: reasonWords(access) }
 }
 
@@ -672,7 +776,10 @@ export function claudePickerRows(
     online: OnlineLookup,
     current?: CurrentModel
 ): ClaudeModelSummary[] {
-    const currentTarget = resolveClaudeTarget(catalog, machineId, current?.model, current?.modelSourceId, online).target
+    // No session to be current for (the list of a machine, not of a session): no row is marked, and the page
+    // marks the row of the session it is opened for itself. A row marked here would stop it from looking.
+    const hasCurrent = current !== undefined
+    const currentTarget = hasCurrent ? resolveClaudeTarget(catalog, machineId, current?.model, current?.modelSourceId, online).target : undefined
     // A session is on a named model only when one was picked by name; "Default" and the aliases are the machine's own choice.
     const explicit = typeof current?.model === 'string' && current.model.trim() !== '' && !CLAUDE_ALIASES.has(current.model)
     const isCurrent = (sourceId: string, claudeModel: string): boolean =>
@@ -686,7 +793,7 @@ export function claudePickerRows(
     const defaultRow: ClaudeModelSummary = { value: 'default' }
     if (machineDefault?.claudeModel) {
         defaultRow.displayName = shownName(machineDefault.claudeModel)
-        defaultRow.isCurrent = !explicit && currentTarget !== null && currentTarget !== undefined
+        defaultRow.isCurrent = hasCurrent && !explicit && currentTarget !== null && currentTarget !== undefined
             && currentTarget.source.id === machineDefault.source.id && currentTarget.claudeModel === machineDefault.claudeModel
     }
     const rows: ClaudeModelSummary[] = [defaultRow]
@@ -700,7 +807,7 @@ export function claudePickerRows(
                 displayName: model.name ?? shownName(claudeModel),
                 sourceId: source.id,
                 sourceName: source.name,
-                ...withAccess(access),
+                ...withAccess(access, model),
                 ...(isCurrent(source.id, claudeModel) ? { isCurrent: true } : {}),
             }
         }
@@ -785,7 +892,7 @@ export function dshPickerRows(
                 name: row ? (fixedRouteModel(catalog, row).name ?? entry.model.id) : entry.model.id,
                 sourceId: entry.sourceId,
                 sourceName: source?.name ?? entry.sourceId,
-                ...withAccess(accessTo(catalog, machineId, entry.sourceId, 'dsh', online)),
+                ...withAccess(accessTo(catalog, machineId, entry.sourceId, 'dsh', online), row ?? undefined),
                 ...isCurrent(entry.sourceId, entry.model.id),
             })
         }
@@ -796,18 +903,18 @@ export function dshPickerRows(
     for (const source of orderedSources(catalog, machineId, 'dsh')) {
         const route = source.id === ownId ? DSH_OWN_ROUTE : catalogRouteName(source.id)
         const access = accessTo(catalog, machineId, source.id, 'dsh', online)
-        const rowOf = (modelId: string, name: string): DshModelSummary => ({
+        const rowOf = (modelId: string, name: string, catalogRow?: ModelCatalogModel): DshModelSummary => ({
             modelId: dshModelValue(route, modelId),
             name,
             sourceId: source.id,
             sourceName: source.name,
-            ...withAccess(access),
+            ...withAccess(access, catalogRow),
             ...isCurrent(source.id, modelId),
         })
         let currentListed = false
         for (const model of modelsOf(catalog, source.id, 'dsh')) {
             if (!model.shownInPicker) continue
-            const row = rowOf(model.model, dshModelLabel(model))
+            const row = rowOf(model.model, dshModelLabel(model), model)
             if (row.isCurrent) currentListed = true
             rows.push(row)
         }

@@ -411,7 +411,7 @@ describe('RpcGateway with the model catalog', () => {
         const planned: unknown[] = []
         gateway.setSpawnLaunchPlanner(async (context) => {
             planned.push(context)
-            return { launch, model: 'glm-5.4[1m]' }
+            return { launch, model: 'glm-5.4[1m]', sourceId: 'src_aaaaaaaa', ownGateway: true }
         })
 
         await gateway.spawnSession('machine-1', '/workspace', 'claude', 'src_aaaaaaaa:glm-5.4[1m]', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'session-9')
@@ -433,6 +433,24 @@ describe('RpcGateway with the model catalog', () => {
         const plain = JSON.parse(calls[calls.length - 1]!.params) as { model?: string; launch?: unknown }
         expect(plain.model).toBe('["deepseek-official","glm-5.3"]')
         expect(plain.launch).toBeUndefined()
+    })
+
+    it('does not start a new session on a model of the catalog it cannot run on just now: it answers model_unavailable with the reason, and sends nothing', async () => {
+        const { gateway, calls } = createGateway()
+        // A new session names a catalog model; the plan could not start on it (replaced, or a fixed-route model whose gateway is away).
+        gateway.setSpawnLaunchPlanner(async () => ({ sourceId: 'src_aaaaaaaa', ownGateway: false, model: 'glm-5.4', fallback: { from: 'src_bbbbbbbb:qwen4-max', to: 'glm-5.4', reasonCode: 'machine-offline' } }))
+        const replaced = await gateway.spawnSession('machine-1', '/workspace', 'claude', 'src_bbbbbbbb:qwen4-max')
+        expect(replaced).toEqual({ type: 'error', code: 'model_unavailable', reasonCode: 'machine-offline', message: expect.stringContaining('machine-offline'), childStarted: false })
+
+        gateway.setSpawnLaunchPlanner(async () => ({ sourceId: 'src_bbbbbbbb', ownGateway: false, targetUnavailable: { model: 'qwen4-max', reasonCode: 'machine-old-runner' } }))
+        const away = await gateway.spawnSession('machine-1', '/workspace', 'claude', 'src_bbbbbbbb:qwen4-max')
+        expect(away).toEqual({ type: 'error', code: 'model_unavailable', reasonCode: 'machine-old-runner', message: expect.stringContaining('machine-old-runner'), childStarted: false })
+        expect(calls).toHaveLength(0)
+
+        // Not a catalog value (a name Claude Code knows on the machine): replaced as before, not refused.
+        gateway.setSpawnLaunchPlanner(async () => ({ sourceId: 'src_aaaaaaaa', ownGateway: true, model: 'glm-5.4', fallback: { from: 'made-up-model', to: 'glm-5.4', reasonCode: 'machine-offline' } }))
+        await gateway.spawnSession('machine-1', '/workspace', 'claude', 'made-up-model')
+        expect(calls).toHaveLength(1)
     })
 
     it('sends a launch plan with a session config change only when the caller has one', async () => {
