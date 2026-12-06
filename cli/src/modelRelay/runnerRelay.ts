@@ -174,6 +174,16 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     let stopped = false
     let attempt = 0
     let reconnect: ReturnType<typeof setTimeout> | null = null
+    /** The hub's /health is being asked before a try: a try is as good as under way, and no second one is started beside it. */
+    let looking = false
+    /** A retry is armed: when it fires its handle is dropped, so that nobody clears a timer that already rang and takes that for a try waiting. */
+    const arm = (delay: number): void => {
+        reconnect = setTimeout(() => {
+            reconnect = null
+            connect()
+        }, delay)
+        reconnect.unref?.()
+    }
     /** Refused upgrades in a row, since when, and how many of the slow retries were made; a socket that opens, or a hub whose /health names the relay socket, ends the streak. */
     let refused = 0
     let refusedSince: number | null = null
@@ -403,7 +413,9 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         if (stopped) return
         if (deps.healthFetch && lookAtHealth) {
             lookAtHealth = false
+            looking = true
             void hubHasRelay(deps.healthFetch, hubEntry()).then((hasRelay) => {
+                looking = false
                 if (stopped) return
                 if (hasRelay === true) endRefusals() // whatever refusals came before were a restart, not a hub without the relay socket
                 if (hasRelay === false) {
@@ -411,8 +423,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                     logger.warn(`the hub at ${entry} does not know calls between runners (its /health names no relay socket): it is of a build from before them, or has gone back to one. No relay socket is opened until it says otherwise; looking again in ${Math.round(NO_RELAY_RELOOK_MS / 60_000)} minutes.`)
                     audit({ event: 'hub-without-relay', retryInMs: NO_RELAY_RELOOK_MS })
                     lookAtHealth = true
-                    reconnect = setTimeout(connect, NO_RELAY_RELOOK_MS)
-                    reconnect.unref?.()
+                    arm(NO_RELAY_RELOOK_MS)
                 } else {
                     openSocket()
                 }
@@ -467,8 +478,11 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             }
             bodies.clear()
             cancelledEarly.clear()
-            if (ws === socket) ws = null
+            const wasCurrent = ws === socket
+            if (wasCurrent) ws = null
             if (stopped) return
+            // A socket the hub replaced with a newer one of this runner's is not the runner's any more: the newer one is, and its own closing is what would reconnect.
+            if (!wasCurrent) return
             let delay: number
             if (event.code === NOT_AN_UPGRADE) {
                 refused += 1
@@ -488,8 +502,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             } else {
                 delay = Math.min(5000, 500 * 2 ** attempt++)
             }
-            reconnect = setTimeout(connect, delay)
-            reconnect.unref?.()
+            arm(delay)
         }
         ws = socket
     }
@@ -568,6 +581,8 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 return
             }
             if (!ws) {
+                // A try is under way already (the hub's /health is being asked for it): it will open the socket; a second one beside it would only be replaced.
+                if (looking) return
                 // Not connected, with a try waiting: the runner's own socket has just reached the hub, so that try is made now.
                 if (reconnect) {
                     clearTimeout(reconnect)
