@@ -268,15 +268,25 @@ fun HapiNavigation() {
         }
     }
 
-    // A push notification was tapped (B-M4a): open that session's chat over
-    // home. Multi-hub caveat: the payload names no hub, so the chat opens
-    // against the ACTIVE hub — for a session living on another paired hub the
-    // screen shows its not-found state (the workers, by contrast, do resolve
-    // across hubs; see PushActionRunner). Unpaired app: ignore.
+    // A push notification was tapped (B-M4a): switch to EXTRA_HUB_URL when
+    // supplied and paired (preventing multi-hub mixups), then open that
+    // session's chat over home while tap-time prefetch runs in parallel.
     val pendingOpenSession by graph.pendingOpenSessionId.collectAsState()
-    LaunchedEffect(pendingOpenSession) {
+    val pendingOpenHubUrl by graph.pendingOpenSessionHubUrl.collectAsState()
+    LaunchedEffect(pendingOpenSession, pendingOpenHubUrl, registryState.activeHubUrl, activeHubGraph) {
         val sessionId = pendingOpenSession ?: return@LaunchedEffect
+        val targetHubUrl = pendingOpenHubUrl
+            ?.takeIf { it.isNotBlank() }
+            ?.let { app.hapi.data.auth.HubUrls.normalize(it) ?: it }
+        if (targetHubUrl != null && targetHubUrl in registryState.hubs) {
+            if (registryState.activeHubUrl != targetHubUrl) {
+                graph.hubRegistry.setActiveHub(targetHubUrl)
+                return@LaunchedEffect
+            }
+            if (activeHubGraph?.hubUrl != targetHubUrl) return@LaunchedEffect
+        }
         graph.pendingOpenSessionId.value = null
+        graph.pendingOpenSessionHubUrl.value = null
         if (graph.hubRegistry.activeHubUrl != null) {
             navController.navigate(Routes.chat(sessionId)) {
                 // Keep the stack shallow: back always lands on the list.
@@ -753,6 +763,7 @@ fun HapiNavigation() {
             FileViewerScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
+                imageLoader = hubGraph.imageLoader,
             )
         }
 

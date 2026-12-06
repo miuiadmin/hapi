@@ -222,6 +222,23 @@ class HubGraph(
     )
 
     /**
+     * Tap-time concurrent prefetch: hydrates any persisted snapshot for
+     * [sessionId], marks activation so cached re-entry prefers latest, and
+     * starts `syncTail()`. `MessageWindowStore.syncTail()` single-flights with
+     * `ChatViewModel` when Compose navigation lands — zero duplicate requests.
+     */
+    fun prefetchSessionTail(sessionId: String) {
+        if (sessionId.isBlank()) return
+        scope.launch {
+            runCatching {
+                val store = messageWindows.open(sessionId)
+                store.activate()
+                store.syncTail()
+            }
+        }
+    }
+
+    /**
      * Sends the user stopped while their request was on the wire, and what
      * settles them (web `lib/abortedSends` + `AbortedSendReconciler`): one
      * for every chat of this hub, living as long as the app, and kept on

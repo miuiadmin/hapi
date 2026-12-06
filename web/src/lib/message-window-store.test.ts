@@ -2921,6 +2921,88 @@ describe('reasoning snapshot compaction', () => {
     })
 })
 
+describe('live text snapshot compaction', () => {
+    function makeLiveTextMessage(
+        id: string,
+        streamId: string,
+        seq: number,
+        at: number,
+        live = true,
+        text = `chunk-${seq}`
+    ): DecryptedMessage {
+        return {
+            id,
+            seq,
+            localId: null,
+            content: {
+                role: 'agent',
+                content: {
+                    type: 'codex',
+                    data: {
+                        type: 'message',
+                        id: streamId,
+                        message: text,
+                        ...(live ? { live: true, streamSnapshot: true } : {})
+                    }
+                }
+            },
+            createdAt: at,
+            invokedAt: at
+        } as DecryptedMessage
+    }
+
+    it('keeps only the newest live text snapshot per liveTextStreamId', () => {
+        const id = sessionId('live-text-compaction')
+        const snapshots = Array.from({ length: 5 }, (_, index) =>
+            makeLiveTextMessage(`live-${index}`, 'text-stream-1', index + 1, index + 1)
+        )
+        const others = [
+            makeUserMessage({ id: 'user-1', seq: 10, invokedAt: 10, createdAt: 10 }),
+            makeUserMessage({ id: 'user-2', seq: 11, invokedAt: 11, createdAt: 11 })
+        ]
+        ingestIncomingMessages(id, [...snapshots, ...others])
+
+        expect(getMessageWindowState(id).messages.map((message) => message.id))
+            .toEqual(['live-4', 'user-1', 'user-2'])
+    })
+
+    it('prevents a flood of live text snapshots from evicting conversation rows', () => {
+        const id = sessionId('live-text-window-budget')
+        const conversation = Array.from({ length: 50 }, (_, index) =>
+            makeUserMessage({
+                id: `talk-${index}`,
+                seq: index + 1,
+                invokedAt: index + 1,
+                createdAt: index + 1
+            })
+        )
+        const flood = Array.from({ length: VISIBLE_WINDOW_SIZE }, (_, index) =>
+            makeLiveTextMessage(`live-${index}`, 'text-stream-1', 100 + index, 100 + index)
+        )
+        ingestIncomingMessages(id, [...conversation, ...flood])
+
+        const kept = getMessageWindowState(id).messages
+        for (const message of conversation) {
+            expect(kept.some((candidate) => candidate.id === message.id)).toBe(true)
+        }
+        expect(kept.filter((message) => message.id.startsWith('live-'))).toHaveLength(1)
+        expect(kept.at(-1)?.id).toBe(`live-${VISIBLE_WINDOW_SIZE - 1}`)
+    })
+
+    it('keeps live text streams independent from reasoning streams sharing the same id', () => {
+        const id = sessionId('live-text-and-reasoning-namespace')
+        ingestIncomingMessages(id, [
+            makeReasoningMessage('r-1', 'shared-stream', 1, 1),
+            makeReasoningMessage('r-2', 'shared-stream', 2, 2),
+            makeLiveTextMessage('t-1', 'shared-stream', 3, 3),
+            makeLiveTextMessage('t-2', 'shared-stream', 4, 4)
+        ])
+
+        expect(getMessageWindowState(id).messages.map((message) => message.id))
+            .toEqual(['r-2', 't-2'])
+    })
+})
+
 describe('gap recovery', () => {
     function toolCallRow(id: string, seq: number, at: number, status: 'in_progress' | 'completed'): DecryptedMessage {
         return {

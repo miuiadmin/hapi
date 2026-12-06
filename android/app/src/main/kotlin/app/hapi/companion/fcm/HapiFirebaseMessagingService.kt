@@ -39,6 +39,10 @@ class HapiFirebaseMessagingService : FirebaseMessagingService() {
         }
         // In-app language (B-M5a): notification strings resolve from this
         // service context, which per-app locales miss on API < 33.
-        PushNotifications.show(localizedForAppLanguage(graph.appLanguage.value), payload)
+        PushNotifications.show(
+            localizedForAppLanguage(graph.appLanguage.value),
+            payload,
+            hubUrl = payload.hubUrl ?: graph.hubRegistry.activeHubUrl,
+        )
     }
 }

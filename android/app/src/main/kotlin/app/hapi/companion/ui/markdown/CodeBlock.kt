@@ -71,6 +71,10 @@ private const val HIGHLIGHT_CACHE_SIZE = 200
 private const val COLLAPSE_LINE_THRESHOLD = 18
 private const val COLLAPSE_CHAR_THRESHOLD = 1800
 
+/** Upper bound on lines/chars laid out when [CodeBlock] is in its collapsed preview state. */
+private const val COLLAPSE_PREVIEW_MIN_LINES = 24
+private const val COLLAPSE_PREVIEW_MAX_CHARS = 2_400
+
 /** The gutter's `px-3` (`getCodeGutterTrack`: Nch + 1.5rem). */
 private val GUTTER_PADDING = 24.dp
 
@@ -182,6 +186,26 @@ fun CodeBlock(
     // Nothing left to lay out still takes its line.
     val oneLine = if (shown.isEmpty()) with(LocalDensity.current) { bodyStyle.lineHeight.toDp() } else 0.dp
     val collapsed = collapseLongContent && (code.length > COLLAPSE_CHAR_THRESHOLD || lines > COLLAPSE_LINE_THRESHOLD)
+    // When collapsed, only highlight and lay out the visible prefix instead of
+    // measuring tens of thousands of hidden lines just to clip them at collapsedHeight.
+    val previewMaxLines = remember(collapsedHeight, bodyStyle) {
+        val lineHeightSp = bodyStyle.lineHeight.value.coerceAtLeast(12f)
+        maxOf(COLLAPSE_PREVIEW_MIN_LINES, (collapsedHeight.value / lineHeightSp).toInt() + 6)
+    }
+    val renderedCode = remember(shown, collapsed, previewMaxLines) {
+        if (collapsed) truncateCollapsedPreview(shown, previewMaxLines, COLLAPSE_PREVIEW_MAX_CHARS) else shown
+    }
+    val renderedLines = remember(renderedCode, lines, collapsed) {
+        if (collapsed) countLines(renderedCode) else lines
+    }
+    val lineNumbers = remember(startLine, renderedLines) {
+        buildString(renderedLines * 5) {
+            for (i in 0 until renderedLines) {
+                if (i > 0) append('\n')
+                append(startLine + i)
+            }
+        }
+    }
     // CSS `uppercase`; Compose 1.8 has no text transform, so the label itself is.
     val label = (title?.takeIf { it.isNotBlank() } ?: language?.takeIf { it != "unknown" } ?: fallbackLabel)
         .lowercase().uppercase()
@@ -251,7 +275,7 @@ fun CodeBlock(
                 if (codeWrap.wrap) {
                     // Web pre-wrap + break-word: soft wraps at container width.
                     Text(
-                        text = highlightedCode(shown, language, textColor),
+                        text = highlightedCode(renderedCode, language, textColor),
                         style = bodyStyle,
                         softWrap = true,
                         color = textColor,
@@ -271,19 +295,19 @@ fun CodeBlock(
                         // header's fill; then the code at `pl-4 pr-8 pt-3 pb-3`.
                         Row {
                             Text(
-                                text = (startLine until startLine + lines).joinToString("\n"),
+                                text = lineNumbers,
                                 style = bodyStyle,
                                 color = tokens.hint.copy(alpha = 0.70f),
                                 textAlign = TextAlign.End,
                                 softWrap = false,
                                 modifier = Modifier
                                     .testTag("code-gutter")
-                                    .widthIn(min = gutterWidth(bodyStyle, maxOf(digits(startLine + lines - 1), 3)))
+                                    .widthIn(min = gutterWidth(bodyStyle, maxOf(digits(startLine + renderedLines - 1), 3)))
                                     .background(colors.codeHeaderBackground)
                                     .padding(top = 12.dp, bottom = 12.dp, start = 8.dp, end = 12.dp),
                             )
                             Text(
-                                text = highlightedCode(shown, language, textColor),
+                                text = highlightedCode(renderedCode, language, textColor),
                                 style = bodyStyle,
                                 softWrap = false,
                                 color = textColor,
@@ -391,6 +415,28 @@ private fun countLines(code: String): Int {
     var lines = 1
     for (ch in code) if (ch == '\n') lines += 1
     return lines
+}
+
+/**
+ * Truncates [code] to at most [maxLines] lines and [maxChars] characters for
+ * collapsed preview rendering, so huge outputs never highlight or measure
+ * thousands of off-screen lines.
+ */
+internal fun truncateCollapsedPreview(code: String, maxLines: Int, maxChars: Int): String {
+    if (code.isEmpty()) return code
+    val charBound = minOf(code.length, maxChars)
+    var lines = 1
+    var end = charBound
+    for (i in 0 until charBound) {
+        if (code[i] == '\n') {
+            if (lines >= maxLines) {
+                end = i
+                break
+            }
+            lines += 1
+        }
+    }
+    return if (end == code.length) code else code.substring(0, end)
 }
 
 private fun applyHighlights(code: String, highlights: List<CodeHighlight>): AnnotatedString {

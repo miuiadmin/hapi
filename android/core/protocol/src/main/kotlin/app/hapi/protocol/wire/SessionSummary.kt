@@ -11,7 +11,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class SessionSummary(
     val id: String,
-    val active: Boolean,
+    val active: Boolean = false,
     val thinking: Boolean = false,
     val activeAt: Long = 0,
     val updatedAt: Long = 0,

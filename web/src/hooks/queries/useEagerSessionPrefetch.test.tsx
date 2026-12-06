@@ -233,4 +233,61 @@ describe('useEagerSessionPrefetch', () => {
         await flush(1000)
         expect(getSession.mock.calls.map(([id]) => id).sort()).toEqual(['s1', 's2'])
     })
+
+    it('does not abort in-flight GETs on SSE list re-renders or targetKey changes; aborts only on unmount', async () => {
+        const signals = new Map<string, AbortSignal>()
+        const pending = new Map<string, ReturnType<typeof deferred<typeof detail>>>()
+        getSession.mockImplementation((id: string, opts?: { signal?: AbortSignal }) => {
+            if (opts?.signal) signals.set(id, opts.signal)
+            const d = deferred<typeof detail>()
+            pending.set(id, d)
+            opts?.signal?.addEventListener('abort', () => d.reject(opts.signal?.reason), { once: true })
+            return d.promise
+        })
+
+        const { rerender, unmount } = setup([row('s1', true), row('s2', true), row('s3', true)])
+        await flush(200)
+        expect(getSession.mock.calls.map(([id]) => id)).toEqual(['s1', 's2'])
+        expect(signals.get('s1')?.aborted).toBe(false)
+        expect(signals.get('s2')?.aborted).toBe(false)
+
+        // SSE re-render with reordered / fresh array reference (same targetKey): no abort, no duplicate request.
+        rerender({ list: [row('s3', true), row('s2', true), row('s1', true)], eager: true, baseline: false, sseConnected: false })
+        await flush(500)
+        expect(signals.get('s1')?.aborted).toBe(false)
+        expect(signals.get('s2')?.aborted).toBe(false)
+        expect(getSession).toHaveBeenCalledTimes(2)
+
+        // Target set changes (s4 added): in-flight s1 and s2 stay alive; only pending queue is replaced.
+        rerender({ list: [row('s1', true), row('s2', true), row('s4', true)], eager: true, baseline: false, sseConnected: false })
+        await flush(0)
+        expect(signals.get('s1')?.aborted).toBe(false)
+        expect(signals.get('s2')?.aborted).toBe(false)
+
+        // Completing s1 frees a slot and picks up s4 from the new target set.
+        await act(async () => { pending.get('s1')!.resolve(detail) })
+        await flush(200)
+        expect(getSession.mock.calls.map(([id]) => id)).toEqual(['s1', 's2', 's4'])
+        expect(signals.get('s2')?.aborted).toBe(false)
+        expect(signals.get('s4')?.aborted).toBe(false)
+
+        // True unmount aborts all remaining in-flight prefetches.
+        unmount()
+        expect(signals.get('s2')?.aborted).toBe(true)
+        expect(signals.get('s4')?.aborted).toBe(true)
+    })
+
+    it('respects React Query staleTime and skips sessions fetched within 30s', async () => {
+        queryClient.setQueryData(queryKeys.session('fresh-1'), detail)
+        const { rerender } = setup([row('fresh-1', true), row('cold-1', true)])
+        await flush(500)
+        expect(getSession.mock.calls.map(([id]) => id)).toEqual(['cold-1'])
+
+        // Advance past 30s staleTime and change targetKey to trigger a fresh pass.
+        await flush(31_000)
+        getSession.mockClear()
+        rerender({ list: [row('fresh-1', true), row('cold-1', true), row('cold-2', true)], eager: true, baseline: false, sseConnected: false })
+        await flush(1000)
+        expect(getSession.mock.calls.map(([id]) => id).sort()).toEqual(['cold-1', 'cold-2', 'fresh-1'])
+    })
 })

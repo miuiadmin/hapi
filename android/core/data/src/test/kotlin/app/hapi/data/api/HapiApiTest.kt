@@ -1006,4 +1006,36 @@ class HapiApiTest {
         assertEquals(progress.last().second, progress.last().first)
         assertTrue(progress.last().second > payload.length.toLong())
     }
+
+    @Test
+    fun `R3-11 getSessions requests view=slim and decodes omitted default fields safely`() {
+        // Slim projection omits `active: false`, `thinking: false`, `model`, `activeAt`, `readState`, etc.
+        server.enqueue(
+            ok(
+                """{"sessions":[""" +
+                    """{"id":"inactive-slim","updatedAt":1000,"metadataVersion":1,"agentStateVersion":1,"todosUpdatedAt":0,""" +
+                    """"metadata":{"path":"/work/demo","lastModelError":{"eventId":"e1","kind":"rate_limit"}}},""" +
+                    """{"id":"active-slim","active":true,"updatedAt":2000,"metadataVersion":2,"agentStateVersion":3,"todosUpdatedAt":0,"metadata":null}""" +
+                    """]}""",
+            ),
+        )
+        val response = runBlocking { session.api.getSessions(limit = 50, order = "updatedAt") }
+        val url = server.takeRequest().requestUrl!!
+        assertEquals("/api/sessions", url.encodedPath)
+        assertEquals("slim", url.queryParameter("view"))
+        assertEquals("50", url.queryParameter("limit"))
+        assertEquals("updatedAt", url.queryParameter("order"))
+
+        assertEquals(2, response.sessions.size)
+        val inactive = response.sessions[0]
+        assertEquals("inactive-slim", inactive.id)
+        assertEquals(false, inactive.active)
+        assertEquals(false, inactive.thinking)
+        assertEquals(0L, inactive.activeAt)
+        assertEquals(0, inactive.pendingRequestsCount)
+        assertTrue(inactive.pendingRequests.isEmpty())
+        assertEquals("/work/demo", inactive.metadata?.path)
+        assertEquals("", inactive.metadata?.lastModelError?.rawSnippet)
+        assertEquals(true, response.sessions[1].active)
+    }
 }

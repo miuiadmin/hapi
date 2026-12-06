@@ -180,6 +180,25 @@ describe('failure paths', () => {
         expect(row.code).toBe('superseded')
     })
 
+    it('an externally aborted request → status 0 + phase network + code aborted', async () => {
+        useCustomFetch((_url, init) => new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        }))
+        const controller = new AbortController()
+        const request = fetchThroughAuthProxy('https://hub.example/api/sessions/s-1', {
+            headers: { authorization: 'Bearer t' },
+            signal: controller.signal
+        })
+        const rejected = expect(request).rejects.toMatchObject({ name: 'AbortError' })
+        controller.abort(new DOMException('Prefetch cancelled', 'AbortError'))
+        await rejected
+        await settle()
+        const row = httpEvents()[0]!
+        expect(row.status).toBe(0)
+        expect(row.phase).toBe('network')
+        expect(row.code).toBe('aborted')
+    })
+
     it('a line that fails is not written down as a timeout', async () => {
         useCustomFetch(() => {
             throw new TypeError('Failed to fetch')

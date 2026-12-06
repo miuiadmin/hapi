@@ -1026,4 +1026,30 @@ class MessageWindowStoreTest {
         val reader = WindowSnapshots(dir = dir, io = Dispatchers.Unconfined)
         assertEquals("a-final", reader.load("stream-session")?.messages?.single()?.id)
     }
+
+    @Test
+    fun `R3-11 WindowSnapshots defaults to 2000ms debounce`() = runTest {
+        assertEquals(2_000L, WindowSnapshots.DEFAULT_DEBOUNCE_MS)
+        val dir = temp.newFolder()
+        val snapshots = WindowSnapshots(
+            dir = dir,
+            io = Dispatchers.Unconfined,
+            scope = backgroundScope,
+        )
+        snapshots.save(
+            "s-default-debounce",
+            PersistedMessageWindow(
+                messages = listOf(agentRow("a-1", 1, 1000L).asWindowMessage()),
+                epoch = 1,
+            ),
+        )
+        advanceTimeBy(1_999L)
+        runCurrent()
+        assertEquals(0, snapshots.diskWriteCount)
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(1, snapshots.diskWriteCount)
+        val reader = WindowSnapshots(dir = dir, io = Dispatchers.Unconfined)
+        assertEquals("a-1", reader.load("s-default-debounce")?.messages?.single()?.id)
+    }
 }

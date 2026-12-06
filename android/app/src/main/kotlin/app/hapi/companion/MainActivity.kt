@@ -193,11 +193,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Notification tap: stash the target session for `HapiNavigation`. */
+    /** Notification tap: stash the target session (and hub) and kick off tap-time tail prefetch immediately. */
     private fun handleOpenSessionIntent(intent: Intent?) {
         if (intent?.action != PushNotifications.ACTION_OPEN_SESSION) return
         val sessionId = intent.getStringExtra(PushNotifications.EXTRA_SESSION_ID) ?: return
+        val hubUrl = intent.getStringExtra(PushNotifications.EXTRA_HUB_URL)?.takeIf { it.isNotBlank() }
+        appGraph.pendingOpenSessionHubUrl.value = hubUrl
         appGraph.pendingOpenSessionId.value = sessionId
+        appGraph.prefetchSessionTail(sessionId, hubUrl)
     }
 
     /**

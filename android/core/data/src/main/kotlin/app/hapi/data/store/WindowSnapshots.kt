@@ -2,6 +2,7 @@ package app.hapi.data.store
 
 import app.hapi.protocol.window.PersistedMessageWindow
 import app.hapi.protocol.wire.HapiJson
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -14,7 +15,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToStream
 
 /**
  * Per-session message-window snapshots on disk: one JSON file per session in
@@ -140,13 +143,14 @@ class WindowSnapshots(
         writeToDiskBlocking(sessionId, snapshot)
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun writeToDiskBlocking(sessionId: String, snapshot: PersistedMessageWindow) {
         dir.mkdirs()
         val target = fileFor(sessionId)
         val temp = File(dir, target.name + ".tmp")
-        FileOutputStream(temp).use { stream ->
-            stream.write(json.encodeToString(PersistedMessageWindow.serializer(), snapshot).toByteArray())
-            stream.fd.sync()
+        BufferedOutputStream(FileOutputStream(temp)).use { stream ->
+            json.encodeToStream(PersistedMessageWindow.serializer(), snapshot, stream)
+            stream.flush()
         }
         if (!temp.renameTo(target)) {
             // Windows-style rename-over-existing failure; best effort swap.
@@ -175,7 +179,7 @@ class WindowSnapshots(
 
     companion object {
         const val DEFAULT_MAX_SESSIONS = 10
-        const val DEFAULT_DEBOUNCE_MS = 500L
+        const val DEFAULT_DEBOUNCE_MS = 2_000L
         private const val SUFFIX = ".window.json"
     }
 }

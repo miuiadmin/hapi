@@ -1,9 +1,9 @@
 import type { AgentState } from '@/types/api'
-import type { ChatBlock, NormalizedMessage, NormalizedAgentContent } from '@/chat/types'
-import { reduceChatBlocks, getLatestThreadGoal, type ReduceChatBlocksOptions } from '@/chat/reducer'
+import type { AgentReasoningBlock, AgentTextBlock, ChatBlock, NormalizedMessage, NormalizedAgentContent } from '@/chat/types'
+import { reduceChatBlocks, getLatestThreadGoal, type LatestUsage, type ReduceChatBlocksOptions } from '@/chat/reducer'
 import { getPermissions, isChangeTitleToolName } from '@/chat/reducerTools'
 import { dedupeAgentEvents, foldApiErrorEvents } from '@/chat/reducerEvents'
-import { mergeCliOutputBlocks } from '@/chat/reducerCliOutput'
+import { isCliOutputText, mergeCliOutputBlocks } from '@/chat/reducerCliOutput'
 import { isSubagentToolName } from '@/chat/subagentTool'
 import { asString } from '@hapi/protocol'
 
@@ -216,6 +216,92 @@ function stitchSeam(previous: ChatBlock[], appended: ChatBlock[]): ChatBlock[] {
     ]
 }
 
+function isUsageVisibleInParentContext(msg: NormalizedMessage): boolean {
+    if (msg.isSidechain) return false
+    return msg.usage?.scope_role !== 'child'
+}
+
+function buildLatestUsage(msg: NormalizedMessage): LatestUsage | null {
+    if (!msg.usage || !isUsageVisibleInParentContext(msg)) return null
+    const usage = msg.usage
+    const contextSize = typeof usage.context_tokens === 'number'
+        ? usage.context_tokens
+        : (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0) + usage.input_tokens
+    return {
+        inputTokens: usage.input_tokens,
+        outputTokens: usage.output_tokens,
+        cacheCreation: usage.cache_creation_input_tokens ?? 0,
+        cacheRead: usage.cache_read_input_tokens ?? 0,
+        contextSize,
+        contextWindow: usage.context_window ?? null,
+        model: msg.model ?? null,
+        timestamp: msg.createdAt
+    }
+}
+
+/**
+ * Whether `normalized` differs from `state.normalized` solely in the trailing
+ * message growing the same streaming text/reasoning block (`streamId`). When
+ * true, `reduceChatBlocksWithTailAppend` can O(1) shallow-copy the last
+ * `ChatBlock` and skip `fullReduce()` while preserving byte-identical output.
+ */
+export function canPatchTrailingStreamInPlace(
+    state: TailAppendReduceState,
+    normalized: NormalizedMessage[]
+): boolean {
+    const len = state.normalized.length
+    if (len === 0 || normalized.length !== len) return false
+    if (state.result.blocks.length === 0) return false
+
+    const prevLast = state.normalized[len - 1]
+    const nextLast = normalized[len - 1]
+    if (prevLast === nextLast) return false
+
+    for (let index = 0; index < len - 1; index += 1) {
+        if (state.normalized[index] !== normalized[index]) return false
+    }
+
+    if (prevLast.isSidechain || nextLast.isSidechain) return false
+    if (prevLast.role !== 'agent' || nextLast.role !== 'agent') return false
+    if (prevLast.content.length !== 1 || nextLast.content.length !== 1) return false
+
+    const prevPart = prevLast.content[0]
+    const nextPart = nextLast.content[0]
+    if (prevPart.type !== 'text' && prevPart.type !== 'reasoning') return false
+    if (nextPart.type !== prevPart.type) return false
+    if (nextPart.type !== 'text' && nextPart.type !== 'reasoning') return false
+
+    const prevStreamId = nonBlankStreamId(prevPart.streamId)
+    const nextStreamId = nonBlankStreamId(nextPart.streamId)
+    if (!prevStreamId || prevStreamId !== nextStreamId) return false
+
+    if (nextPart.text.length < prevPart.text.length) return false
+
+    const lastBlock = state.result.blocks[state.result.blocks.length - 1]
+    const expectedKind = nextPart.type === 'text' ? 'agent-text' : 'agent-reasoning'
+    if (lastBlock.kind !== expectedKind || lastBlock.id !== nextStreamId) return false
+    if (lastBlock.roundSummary !== undefined) return false
+
+    // Only patch when prevLast was the sole row behind lastBlock so replacing
+    // it preserves createdAt/localId/sourceMessageIds identically to fullReduce.
+    if (lastBlock.sourceMessageIds?.length !== 1 || lastBlock.sourceMessageIds[0] !== prevLast.id) {
+        return false
+    }
+
+    if (nextPart.type === 'text') {
+        if (isSentinelAutoReply(nextLast)) return false
+        if (isCliOutputText(nextPart.text, nextLast.meta)) return false
+    } else if (nextPart.text.trim().length === 0) {
+        return false
+    }
+
+    const prevHasParentUsage = Boolean(prevLast.usage && isUsageVisibleInParentContext(prevLast))
+    const nextHasParentUsage = Boolean(nextLast.usage && isUsageVisibleInParentContext(nextLast))
+    if (prevHasParentUsage && !nextHasParentUsage) return false
+
+    return true
+}
+
 export function reduceChatBlocksWithTailAppend(
     state: TailAppendReduceState | null,
     params: {
@@ -237,6 +323,51 @@ export function reduceChatBlocksWithTailAppend(
         }
         const result = reduceChatBlocks(normalized, agentState, options)
         return { result, state: createTailAppendReduceState(sessionId, normalized, agentState, result, pendingRequestTargetId) }
+    }
+
+    if (
+        state !== null
+        && state.sessionId === sessionId
+        && state.pendingRequestTargetId === pendingRequestTargetId
+        && state.agentState === agentState
+        && !hasPendingPermissions(agentState)
+        && canPatchTrailingStreamInPlace(state, normalized)
+    ) {
+        const nextLast = normalized[normalized.length - 1]
+        const nextPart = nextLast.role === 'agent' ? nextLast.content[0] : null
+        const prevBlocks = state.result.blocks
+        const lastBlock = prevBlocks[prevBlocks.length - 1] as AgentTextBlock | AgentReasoningBlock
+        const patchedLast: AgentTextBlock | AgentReasoningBlock = {
+            ...lastBlock,
+            sourceMessageIds: [nextLast.id],
+            localId: nextLast.localId,
+            createdAt: nextLast.createdAt,
+            invokedAt: nextLast.invokedAt,
+            usage: nextLast.usage,
+            model: nextLast.model,
+            text: nextPart && (nextPart.type === 'text' || nextPart.type === 'reasoning') ? nextPart.text : lastBlock.text,
+            meta: nextLast.meta
+        }
+        const blocks = prevBlocks.slice()
+        blocks[blocks.length - 1] = patchedLast
+        const result: ReduceChatBlocksResult = {
+            blocks,
+            hasReadyEvent: state.result.hasReadyEvent,
+            latestUsage: buildLatestUsage(nextLast) ?? state.result.latestUsage,
+            latestGoal: params.goalStateMessages ? getLatestThreadGoal(goalSource) : state.result.latestGoal
+        }
+        return {
+            result,
+            state: {
+                sessionId,
+                normalized,
+                agentState,
+                pendingRequestTargetId,
+                result,
+                toolCallIds: state.toolCallIds,
+                streamIds: state.streamIds
+            }
+        }
     }
 
     if (

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { reduceChatBlocks } from './reducer'
 import {
+    canPatchTrailingStreamInPlace,
     reduceChatBlocksWithTailAppend,
     type TailAppendReduceState
 } from './reducerTailAppend'
@@ -499,5 +500,80 @@ describe('reduceChatBlocksWithTailAppend', () => {
                 expect(outcome.result).toEqual(reduceChatBlocks(window, null))
             }
         }
+    })
+
+    it('patches trailing streaming text growth in O(1) without running fullReduce', () => {
+        const u1 = userMessage('u1', 'write a story', 1)
+        const a0 = agentMessage('a0', [textPart('intro', 'uuid-0')], 2)
+        const snap1 = agentMessage('snap-1', [textPart('Once upon', 'uuid-s1', 'stream-text-1')], 3)
+        const snap2 = agentMessage('snap-2', [textPart('Once upon a time', 'uuid-s2', 'stream-text-1')], 4, {
+            model: 'claude-sonnet',
+            usage: { input_tokens: 10, output_tokens: 20, context_tokens: 30, context_window: 200 }
+        })
+        const snap3 = agentMessage('snap-3', [textPart('Once upon a time in a galaxy', 'uuid-s3', 'stream-text-1')], 5, {
+            model: 'claude-sonnet',
+            usage: { input_tokens: 10, output_tokens: 35, context_tokens: 45, context_window: 200 }
+        })
+
+        const first = reduceChatBlocksWithTailAppend(null, {
+            sessionId: SESSION,
+            normalized: [u1, a0, snap1],
+            agentState: null
+        })
+        const nextWindow2 = [u1, a0, snap2]
+        expect(canPatchTrailingStreamInPlace(first.state, nextWindow2)).toBe(true)
+
+        const second = reduceChatBlocksWithTailAppend(first.state, {
+            sessionId: SESSION,
+            normalized: nextWindow2,
+            agentState: null
+        })
+        expect(second.result).toEqual(reduceChatBlocks(nextWindow2, null))
+        // Prefix blocks preserve exact object identity; only the trailing block is shallow-copied.
+        expect(second.result.blocks[0]).toBe(first.result.blocks[0])
+        expect(second.result.blocks[1]).toBe(first.result.blocks[1])
+        expect(second.result.blocks[2]).not.toBe(first.result.blocks[2])
+        expect(second.result.blocks[2]).toMatchObject({ kind: 'agent-text', id: 'stream-text-1', text: 'Once upon a time' })
+
+        const nextWindow3 = [u1, a0, snap3]
+        expect(canPatchTrailingStreamInPlace(second.state, nextWindow3)).toBe(true)
+        const third = reduceChatBlocksWithTailAppend(second.state, {
+            sessionId: SESSION,
+            normalized: nextWindow3,
+            agentState: null
+        })
+        expect(third.result).toEqual(reduceChatBlocks(nextWindow3, null))
+        expect(third.result.blocks[0]).toBe(first.result.blocks[0])
+        expect(third.result.blocks[1]).toBe(first.result.blocks[1])
+    })
+
+    it('patches trailing reasoning stream growth in place and falls back on non-matching cases', () => {
+        const u1 = userMessage('u1', 'think', 1)
+        const r1 = agentMessage('r1', [{ type: 'reasoning', text: 'step 1', uuid: 'u1', streamId: 'r-stream', parentUUID: null }], 2)
+        const r2 = agentMessage('r2', [{ type: 'reasoning', text: 'step 1, step 2', uuid: 'u2', streamId: 'r-stream', parentUUID: null }], 3)
+        const first = reduceChatBlocksWithTailAppend(null, {
+            sessionId: SESSION,
+            normalized: [u1, r1],
+            agentState: null
+        })
+
+        expect(canPatchTrailingStreamInPlace(first.state, [u1, r2])).toBe(true)
+        const second = reduceChatBlocksWithTailAppend(first.state, {
+            sessionId: SESSION,
+            normalized: [u1, r2],
+            agentState: null
+        })
+        expect(second.result).toEqual(reduceChatBlocks([u1, r2], null))
+        expect(second.result.blocks[0]).toBe(first.result.blocks[0])
+
+        // Shrinking text, different streamId, or changed prefix must not take in-place patch.
+        const shrunk = agentMessage('r3', [{ type: 'reasoning', text: 's', uuid: 'u3', streamId: 'r-stream', parentUUID: null }], 4)
+        expect(canPatchTrailingStreamInPlace(second.state, [u1, shrunk])).toBe(false)
+
+        const otherStream = agentMessage('r4', [{ type: 'reasoning', text: 'step 1, step 2, step 3', uuid: 'u4', streamId: 'other-stream', parentUUID: null }], 5)
+        expect(canPatchTrailingStreamInPlace(second.state, [u1, otherStream])).toBe(false)
+
+        const u1Clone = userMessage('u1', 'think', 1)
+        expect(canPatchTrailingStreamInPlace(second.state, [u1Clone, r2])).toBe(false)
     })
 })

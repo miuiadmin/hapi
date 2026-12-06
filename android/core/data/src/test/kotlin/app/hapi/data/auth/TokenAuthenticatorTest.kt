@@ -92,7 +92,7 @@ class TokenAuthenticatorTest {
 
         assertEquals(3, server.requestCount)
         val first = server.takeRequest()
-        assertEquals("/api/sessions", first.path)
+        assertEquals("/api/sessions?view=slim", first.path)
         assertEquals("Bearer $jwt1", first.getHeader("Authorization"))
 
         val auth = server.takeRequest()
@@ -103,7 +103,7 @@ class TokenAuthenticatorTest {
         assertEquals(accessToken, authBody.getValue("accessToken").jsonPrimitive.content)
 
         val retry = server.takeRequest()
-        assertEquals("/api/sessions", retry.path)
+        assertEquals("/api/sessions?view=slim", retry.path)
         assertEquals("Bearer $jwt2", retry.getHeader("Authorization"))
 
         val stored = store.get(hubUrl)

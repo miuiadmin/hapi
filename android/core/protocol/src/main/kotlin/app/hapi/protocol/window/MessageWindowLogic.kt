@@ -4,6 +4,7 @@ import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.hasExplicitNullInvokedAt
 import app.hapi.protocol.wire.stringOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Pure state transitions of the message window — a function-for-function port
@@ -130,20 +131,44 @@ object MessageWindowLogic {
     }
 
     /**
-     * Web `dropSupersededReasoningSnapshots`: collapse a reasoning stream to
-     * the one snapshot that still says something. The CLI re-sends a growing
-     * buffer under a stable stream id every few hundred milliseconds and the
-     * timeline folds those rows into a single block, so spending window budget
-     * on the older ones is what pushes the surrounding conversation out of
-     * reach. Rows with no stream id are left alone.
+     * Web `getTextLiveStreamId`: the stream id of a replaceable live text
+     * snapshot (`role == "agent"`, `content.type == "codex"`,
+     * `data.type == "message"`, `data.live == true`, non-blank `data.id`), or
+     * null for anything else (including settled text messages).
      */
-    private fun dropSupersededReasoningSnapshots(messages: List<WindowMessage>): List<WindowMessage> {
+    private fun liveTextStreamId(message: WindowMessage): String? {
+        val outer = message.wire.content as? JsonObject ?: return null
+        if (outer["role"].stringOrNull != "agent") return null
+        val content = outer["content"] as? JsonObject ?: return null
+        if (content["type"].stringOrNull != "codex") return null
+        val data = content["data"] as? JsonObject ?: return null
+        if (data["type"].stringOrNull != "message") return null
+        if (data["live"] != JsonPrimitive(true)) return null
+        val id = data["id"].stringOrNull ?: return null
+        return id.takeIf { it.isNotBlank() }
+    }
+
+    private fun snapshotStreamKey(message: WindowMessage): String? {
+        reasoningStreamId(message)?.let { return "reasoning:$it" }
+        liveTextStreamId(message)?.let { return "live-text:$it" }
+        return null
+    }
+
+    /**
+     * Web `dropSupersededSnapshots`: collapse reasoning streams and live text
+     * streams to the one newest snapshot per stream id. The CLI re-sends a
+     * growing buffer under a stable stream id every few hundred milliseconds
+     * and the timeline folds those rows into a single block, so spending window
+     * budget on the older ones pushes the surrounding conversation out of
+     * reach. Rows with no matching stream id are left alone.
+     */
+    private fun dropSupersededSnapshots(messages: List<WindowMessage>): List<WindowMessage> {
         val newestByStream = LinkedHashMap<String, WindowMessage>()
         for (message in messages) {
-            val streamId = reasoningStreamId(message) ?: continue
-            val incumbent = newestByStream[streamId]
+            val streamKey = snapshotStreamKey(message) ?: continue
+            val incumbent = newestByStream[streamKey]
             if (incumbent == null) {
-                newestByStream[streamId] = message
+                newestByStream[streamKey] = message
                 continue
             }
             // Fall back to arrival order when either row predates seq
@@ -156,22 +181,22 @@ object MessageWindowLogic {
             } else {
                 true
             }
-            if (newer) newestByStream[streamId] = message
+            if (newer) newestByStream[streamKey] = message
         }
         if (newestByStream.isEmpty()) return messages
         val survivors = newestByStream.values.mapTo(HashSet()) { it.id }
-        return messages.filter { reasoningStreamId(it) == null || it.id in survivors }
+        return messages.filter { snapshotStreamKey(it) == null || it.id in survivors }
     }
 
     /**
      * Trim to [regularLimit] while never dropping queued rows: superseded
-     * reasoning snapshots are collapsed first, the regular budget shrinks by
-     * the queued count, `agent-run-*` rows trim against their own
+     * reasoning and live text snapshots are collapsed first, the regular budget
+     * shrinks by the queued count, `agent-run-*` rows trim against their own
      * [AGENT_RUN_WINDOW_SIZE] bucket, and queued rows are re-merged afterwards
      * (web `trimPreservingQueued`).
      */
     private fun trimPreservingQueued(incoming: List<WindowMessage>, regularLimit: Int, mode: TrimMode): Trim {
-        val messages = dropSupersededReasoningSnapshots(incoming)
+        val messages = dropSupersededSnapshots(incoming)
         val queued = messages.filter { it.isQueuedForInvocation }
         val queuedIds = queued.mapTo(HashSet()) { it.id }
         val nonQueued = messages.filter { it.id !in queuedIds }
@@ -706,15 +731,27 @@ object MessageWindowLogic {
             || state.oldestPosition != null
             || state.newestPosition != null
 
-    fun toPersisted(state: MessageWindowState): PersistedMessageWindow = PersistedMessageWindow(
-        messages = state.messages,
-        hasMore = state.hasMore,
-        oldestPositionAt = state.oldestPosition?.at,
-        oldestPositionSeq = state.oldestPosition?.seq,
-        newestPositionAt = state.newestPosition?.at,
-        newestPositionSeq = state.newestPosition?.seq,
-        epoch = state.epoch,
-    )
+    /** Tail cap for persisted cold-start snapshots — paints the first screen instantly while cutting write amplification. */
+    const val PERSISTED_TAIL_LIMIT = 80
+
+    fun toPersisted(state: MessageWindowState): PersistedMessageWindow {
+        val trimmed = state.messages.size > PERSISTED_TAIL_LIMIT
+        val persistedMessages = if (trimmed) state.messages.takeLast(PERSISTED_TAIL_LIMIT) else state.messages
+        val oldest = if (trimmed) {
+            derivePosition(persistedMessages, PositionEnd.Oldest) ?: state.oldestPosition
+        } else {
+            state.oldestPosition
+        }
+        return PersistedMessageWindow(
+            messages = persistedMessages,
+            hasMore = state.hasMore || trimmed,
+            oldestPositionAt = oldest?.at,
+            oldestPositionSeq = oldest?.seq,
+            newestPositionAt = state.newestPosition?.at,
+            newestPositionSeq = state.newestPosition?.seq,
+            epoch = state.epoch,
+        )
+    }
 
     /**
      * Rebuild a state from a persisted snapshot (web `hydrateState`):

@@ -103,12 +103,12 @@ internal object CodeHighlighter {
      * Operators, which every grammar the web uses draws in the keyword
      * colour: assignment, comparison, arrows, arithmetic. A colon is one in
      * the scripts (a type follows it there) and punctuation elsewhere.
+     * Pre-compiled once instead of recompiling on every highlight call.
      */
-    private fun operators(script: Boolean): Regex {
-        val pairs = "===|!==|==|!=|<=|>=|&&|\\|\\||=>|->|:=|\\+=|-=|\\*=|/=|%=|[=+*/%&!?-]"
-        val signs = if (script) "[=+*/%&!?:-]" else "[=+*/%&!?-]"
-        return Regex("$pairs|$signs")
-    }
+    private val OPERATORS_SCRIPT = Regex("===|!==|==|!=|<=|>=|&&|\\|\\||=>|->|:=|\\+=|-=|\\*=|/=|%=|[=+*/%&!?:-]")
+    private val OPERATORS_OTHER = Regex("===|!==|==|!=|<=|>=|&&|\\|\\||=>|->|:=|\\+=|-=|\\*=|/=|%=|[=+*/%&!?-]")
+
+    internal fun operators(script: Boolean): Regex = if (script) OPERATORS_SCRIPT else OPERATORS_OTHER
 
     /** The web's `resolveLanguage`: the name a fence's language goes by; `null` for plain text. */
     fun resolve(raw: String?): String? {

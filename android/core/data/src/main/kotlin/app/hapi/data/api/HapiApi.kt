@@ -437,9 +437,10 @@ class HapiApi internal constructor(
 
     // ------------------------------------------------------------ sessions --
 
-    /** `GET /api/sessions` — `order = "updatedAt"` for pure recency. */
+    /** `GET /api/sessions?view=slim` — `order = "updatedAt"` for pure recency. */
     suspend fun getSessions(limit: Int? = null, order: String? = null): SessionsResponse {
         val target = url("api", "sessions").apply {
+            addQueryParameter("view", "slim")
             limit?.let { addQueryParameter("limit", it.toString()) }
             order?.let { addQueryParameter("order", it) }
         }
