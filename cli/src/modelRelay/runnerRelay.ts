@@ -26,7 +26,8 @@ import { MachineKeyStore, keyFor, type HeldAgent } from './machineKeys'
  *     runner is on another hub entry), and is opened again when a hub that
  *     sends its ping goes silent. A hub of an earlier build, which has no such
  *     socket, is told from `/health` where that can be had, and is not tried
- *     every few seconds.
+ *     every few seconds; a hub restarting for a few seconds is not mistaken
+ *     for one.
  */
 
 type AuthStyle = IncomingAuthStyle
@@ -177,7 +178,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     let hubDownCount = 0
     let openedAfterDowns = 0
     let heardFromHubAt = 0
-    /** The hub has shown that it sends its ping (a hub of an earlier build never does, and is not held silent). */
+    /** This connection has heard the hub's ping: from then on it is held silent when nothing comes. A hub of an earlier build never sends it and is not held silent — on every connection anew, since the hub may have been rolled back in between. */
     let pingsSeen = false
     const silenceMs = deps.silenceMs ?? SILENCE_MS
     const heard = (): void => { heardFromHubAt = Date.now() }
@@ -410,6 +411,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         // take a socket still connecting for one made for another entry.
         openedFor = entry
         openedAfterDowns = hubDownCount
+        pingsSeen = false
         socket.onopen = () => {
             attempt = 0
             refused = 0

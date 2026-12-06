@@ -451,6 +451,31 @@ describe('startRunnerRelay', () => {
             }
         })
 
+        it('a hub that sent its ping and then stopped — rolled back to a build with the socket but without the ping — is left alone, as one that never sent it is: not reopened every 45 seconds, with the calls under way cut each time', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                const { relay, socket } = startRelay(keys, 'machine-1', { silenceMs: 45_000 })
+                socket.open()
+                // The hub of the new build: its ping is seen.
+                socket.receiveText('{"t":"ping"}')
+                await vi.advanceTimersByTimeAsync(15_000)
+                socket.receiveText('{"t":"ping"}')
+                // The hub goes away and comes back as a build from before the ping: it still takes the socket, but sends only WebSocket pings, which no client shows.
+                socket.closeFromServer(1006, '')
+                await vi.advanceTimersByTimeAsync(600)
+                expect(sockets).toHaveLength(2)
+                sockets[1]!.open()
+                // Six minutes on it: the socket stays, nothing is reopened.
+                for (let tick = 0; tick < 24; tick += 1) await vi.advanceTimersByTimeAsync(15_000)
+                expect(sockets).toHaveLength(2)
+                expect(relay.connected()).toBe(true)
+                expect(audits().filter((audit) => audit.event === 'reopened')).toEqual([])
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
         it('the runner starting while its own socket comes up on the entry the relay socket is still connecting to: the relay socket is not started over, and nothing says the entry changed', async () => {
             const keys = keyStore([])
             // /health answers at once: the hub has the relay socket.
