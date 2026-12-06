@@ -861,11 +861,18 @@ export type ModelCallRateLimited = z.infer<typeof ModelCallRateLimitedSchema>
 export const MODEL_CALL_SESSION_RATE = { perSecond: 30, burst: 60 } as const
 /**
  * What the entry takes from one address: 100 calls a second, 200 at once. Behind the hub's reverse
- * proxy every caller shares that one address, so there it is the ceiling on the hub as a whole —
- * far above any honest load, and low enough that a flood costs the hub seconds, not minutes. The
+ * proxy every caller has that one address (the hub does not read `X-Forwarded-For`), so there all
+ * the sessions share a single allowance — which is why it is charged for calls that carry a valid
+ * session token only: a flood that has no token must not take the entry away from them. The
  * proxy's own limit, per source, stays the first line.
  */
 export const MODEL_CALL_ADDRESS_RATE = { perSecond: 100, burst: 200 } as const
+/**
+ * What the entry takes from one address in calls that carry no valid session token: 50 a second,
+ * 100 at once. This is for the flood itself — no row, no work; over it the answer is 429 — and it
+ * is kept apart from `MODEL_CALL_ADDRESS_RATE`, so that it can never crowd out a session.
+ */
+export const MODEL_CALL_ANONYMOUS_RATE = { perSecond: 50, burst: 100 } as const
 
 export const ModelCallAuditResponseSchema = z.object({
     /** How long the hub keeps these records. */

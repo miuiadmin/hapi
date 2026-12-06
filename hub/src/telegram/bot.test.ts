@@ -65,15 +65,17 @@ describe('HappyBot.start', () => {
 })
 
 describe('HappyBot hub alerts', () => {
-    it('says something of the hub itself to every chat bound to the bot, whatever its namespace, as a plain message; a chat that cannot be reached is said on the console and the others are asked all the same', async () => {
+    it('says something of the hub itself to every chat bound to the bot in the default namespace — the scope the relay knows machines in — as a plain message; a chat that cannot be reached is said on the console and the others are asked all the same', async () => {
+        const users = [
+            { platformUserId: '101', namespace: 'default' },
+            { platformUserId: '102', namespace: 'default' },
+            { platformUserId: '102', namespace: 'team' },
+            { platformUserId: '103', namespace: 'team' },
+            { platformUserId: 'not-a-number', namespace: 'default' },
+        ]
         const store = {
             users: {
-                getUsersByPlatform: () => [
-                    { platformUserId: '101', namespace: 'default' },
-                    { platformUserId: '102', namespace: 'default' },
-                    { platformUserId: '102', namespace: 'team' },
-                    { platformUserId: 'not-a-number', namespace: 'default' },
-                ],
+                getUsersByPlatformAndNamespace: (platform: string, namespace: string) => (platform === 'telegram' && namespace === 'default' ? users.filter((user) => user.namespace === 'default') : []),
                 getUser: () => null,
             },
         } as unknown as Store
@@ -88,6 +90,7 @@ describe('HappyBot hub alerts', () => {
         try {
             await bot.sendHubAlert('25 call(s) through the entry failed or were refused in the last 10 minutes (holder-relay-disconnected 25)')
             // Each chat once, whatever how many users it is bound for; the one that could not be reached is not retried.
+            // A chat bound in another namespace only (103) is not told: the relay's calls are the default namespace's.
             const message = '25 call(s) through the entry failed or were refused in the last 10 minutes (holder-relay-disconnected 25)'
             expect(sent).toEqual([[102, message]])
             expect(errorSpy).toHaveBeenCalledTimes(1)
@@ -102,7 +105,7 @@ describe('HappyBot hub alerts', () => {
             syncEngine: {} as unknown as SyncEngine,
             botToken: '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11',
             publicUrl: 'https://example.com',
-            store: { users: { getUsersByPlatform: () => [], getUser: () => null } } as unknown as Store,
+            store: { users: { getUsersByPlatformAndNamespace: () => [], getUser: () => null } } as unknown as Store,
         })
         const api = bot.getBot().api as unknown as { sendMessage: (chatId: number, text: string) => Promise<unknown> }
         let asked = 0
