@@ -98,6 +98,19 @@ describe('model catalog changes on the wire', () => {
         expect((await other.request('/api/model-catalog/sources/src_aaaaaaaa/discover', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status).toBe(409)
     })
 
+    it('answers the status with a reason of its own when the status itself cannot be read', async () => {
+        const failing = { getModelCatalog: () => ({ status: async () => { throw new Error('Cannot read /tmp/a-home/settings.json. Please fix or remove the file and restart.') } }) } as unknown as SyncEngine
+        const other = new Hono<WebAppEnv>()
+        other.use('*', async (c, next) => {
+            c.set('namespace', 'default')
+            await next()
+        })
+        other.route('/api', createModelCatalogRoutes(() => failing))
+        const response = await other.request('/api/model-catalog')
+        expect(response.status).toBe(503)
+        expect(await response.json()).toEqual({ error: 'The status of the model catalog could not be read: Cannot read /tmp/a-home/settings.json. Please fix or remove the file and restart.', code: 'catalog-status-unavailable' })
+    })
+
     it('are for the hub owner only', async () => {
         const other = new Hono<WebAppEnv>()
         other.use('*', async (c, next) => {

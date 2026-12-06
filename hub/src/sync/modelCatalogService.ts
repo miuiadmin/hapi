@@ -844,15 +844,25 @@ export class ModelCatalogService {
                 holds: catalog ? this.holdsOf(catalog, machineId) : { claude: null, dsh: [] },
             })
         }
+        // Whether the owner switched the catalog off, and whether a catalog waits to be acknowledged, is in the settings file.
+        // The page must learn why a broken catalog is not served even when that file cannot be read: best effort then.
+        let disabled: boolean | null = null
+        let unreadable = this.unreadablePending
+        try {
+            disabled = await this.isSwitchedOff()
+            unreadable = unreadable || await this.isUnreadable()
+        } catch (error) {
+            if (!this.broken) throw error
+        }
         return {
             catalog: catalog
                 // A gateway as it is stored: nothing in it is a secret, and no key is shown — there is none to show.
                 ? { revision: catalog.revision, updatedAt: catalog.updatedAt, sources: catalog.sources.map((source) => ({ ...source })), models: catalog.models.map((model) => ({ ...model })) }
                 : null,
             machines: rows,
-            disabled: await this.isSwitchedOff(),
+            disabled,
             broken: this.broken,
-            unreadable: this.unreadablePending || await this.isUnreadable(),
+            unreadable,
         }
     }
 

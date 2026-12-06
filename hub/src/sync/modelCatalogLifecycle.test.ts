@@ -776,5 +776,22 @@ describe('what the page can see', () => {
         })
     })
 
+    describe('a hub whose start could not take the stored keys out, and whose settings file cannot be read', () => {
+        it('still answers the status, with the reason', async () => {
+            const h = await setup()
+            writeFileSync(getSettingsFile(h.dir), '{ "modelCatalog": { "revision": 1, ')
+            __resetSettingsReadCacheForTests()
+            const spy = spyOn(console, 'error').mockImplementation(() => undefined)
+            try {
+                h.service = new ModelCatalogService(h.deps)
+                h.service.markBroken('migration-failed')
+                await h.service.ensureLoaded()
+                // Whether the owner switched the catalog off cannot be said; the rest can.
+                expect(await h.service.status()).toMatchObject({ broken: 'migration-failed', catalog: null, disabled: null, unreadable: false })
+            } finally {
+                spy.mockRestore()
+            }
+        })
+    })
 })
 })

@@ -713,9 +713,12 @@ export const ModelCatalogStatusResponseSchema = z.object({
      * restarts does not bring it back, and machines answer the model lists
      * themselves again. Only reading a machine from the page switches it on.
      */
-    disabled: z.boolean(),
     /**
-     * Why the catalog is not served at all, or `null` when it is.
+     * The owner switched the catalog off. `null` when the hub cannot say —
+     * the catalog is broken and the settings file cannot be read.
+     */
+    disabled: z.boolean().nullable(),
+    /**
      * Why the catalog is not served at all, or `null` when it is. In either
      * case the catalog is neither read, changed, planned nor relayed until
      * the hub is restarted with the cause fixed; every change answers 503
