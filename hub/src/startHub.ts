@@ -306,6 +306,10 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     const modelRelay = new ModelRelayService({
         isKnownMachine: (machineId) => Boolean(syncEngine?.getMachine(machineId)),
         ...(config.dataDir ? { dataDir: config.dataDir } : {}),
+        // What the relay wants said out loud (calls failing in numbers, a machine online without
+        // its relay socket) goes out as the hub's other notifications do; `HAPI_MODEL_RELAY_ALERTS`
+        // turns it off, and a hub with no channel for it hears it on the console only.
+        ...(notificationHub ? { notify: (message: string) => notificationHub.sendHubAlert(message) } : {}),
     })
     syncEngine.setModelRelay(modelRelay)
     modelRelay.startTimers()

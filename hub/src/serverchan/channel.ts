@@ -61,6 +61,11 @@ export class ServerChanChannel implements NotificationChannel {
         await this.send('HAPI Session completed', `${agentName} · ${name}\n\n会话已结束。\n\n${url}`)
     }
 
+    /** Something of the hub itself, of no session: said whatever the page shows, as one message. */
+    async sendHubAlert(message: string): Promise<void> {
+        await this.send('HAPI hub', message)
+    }
+
     private async send(title: string, desp: string): Promise<void> {
         const url = `https://sctapi.ftqq.com/${this.sendKey}.send`
         const body = new URLSearchParams({

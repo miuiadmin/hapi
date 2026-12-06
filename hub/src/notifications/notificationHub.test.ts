@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, spyOn } from 'bun:test'
 import type { Session, SyncEvent, SyncEventListener, SyncEngine } from '../sync/syncEngine'
 import type { SessionEndReason } from '@hapi/protocol'
 import type {
@@ -897,3 +897,44 @@ describe('NotificationHub', () => {
         hub.stop()
     })
 })
+
+describe('NotificationHub: what it says of the hub itself', () => {
+    const engine = () => new FakeSyncEngine() as unknown as SyncEngine
+
+    it('goes through every channel that can say it, and only through those; a channel that fails is said on the console and is no one else\'s problem', async () => {
+        const said: string[] = []
+        const listening = Object.assign(new StubChannel(), { sendHubAlert: async (message: string) => { said.push(message) } })
+        const failing = Object.assign(new StubChannel(), { sendHubAlert: async () => { throw new Error('no signal') } })
+        const plain = new StubChannel()
+        const errors: string[] = []
+        const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+        const hub = new NotificationHub(engine(), [plain, failing, listening])
+        try {
+            await hub.sendHubAlert('machine Work laptop (m-work) has been online for 6 minutes without its relay socket connected')
+            expect(said).toEqual(['machine Work laptop (m-work) has been online for 6 minutes without its relay socket connected'])
+            expect(errors).toHaveLength(1)
+            expect(errors[0]).toContain('hub alert')
+            expect(errors[0]).toContain('no signal')
+            // Nothing of a session is said to a channel that only speaks of sessions.
+            expect(plain.readySessions).toEqual([])
+            expect(plain.permissionSessions).toEqual([])
+        } finally {
+            hub.stop()
+            spy.mockRestore()
+        }
+    })
+
+    it('with no channel at all it is silent: nothing is sent, nothing is said', async () => {
+        const errors: string[] = []
+        const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+        const hub = new NotificationHub(engine(), [])
+        try {
+            await hub.sendHubAlert('nothing to hear it')
+            expect(errors).toEqual([])
+        } finally {
+            hub.stop()
+            spy.mockRestore()
+        }
+    })
+})
+
