@@ -102,8 +102,9 @@ const SILENCE_MS = 3 * MODEL_RELAY_PING_MS
 const PING = '{"t":"ping"}'
 /** An upgrade the hub answered otherwise than with 101 comes to the runner as this close code. */
 const NOT_AN_UPGRADE = 1002
-/** Refused this many times in a row, the hub has no relay socket: from then on the retries are minutes apart. */
+/** Refused this many times in a row, and for this long: a hub that is restarting answers so for a few seconds — only when it goes on like this do the retries become minutes apart. */
 const REFUSED_BEFORE_SLOW = 3
+const REFUSED_SPAN_MS = 10_000
 const SLOW_RETRY_MS = 60_000
 const SLOW_RETRY_MAX_MS = 15 * 60_000
 /** `/health` said the hub has no relay socket: looked at again after this, and nothing tried until then. */
@@ -168,8 +169,15 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     let stopped = false
     let attempt = 0
     let reconnect: ReturnType<typeof setTimeout> | null = null
-    /** Refused upgrades in a row; the next that opens ends the streak. */
+    /** Refused upgrades in a row, since when, and how many of the slow retries were made; a socket that opens, or a hub whose /health names the relay socket, ends the streak. */
     let refused = 0
+    let refusedSince: number | null = null
+    let slowTries = 0
+    const endRefusals = (): void => {
+        refused = 0
+        refusedSince = null
+        slowTries = 0
+    }
     /** Whether `/health` is looked at before the next try. */
     let lookAtHealth = deps.healthFetch !== undefined
     /** The hub entry the current socket was opened for. */
@@ -384,6 +392,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             lookAtHealth = false
             void hubHasRelay(deps.healthFetch, hubEntry()).then((hasRelay) => {
                 if (stopped) return
+                if (hasRelay === true) endRefusals() // whatever refusals came before were a restart, not a hub without the relay socket
                 if (hasRelay === false) {
                     const entry = hubEntry()
                     logger.warn(`the hub at ${entry} does not know calls between runners (its /health names no relay socket): it is of a build from before them, or has gone back to one. No relay socket is opened until it says otherwise; looking again in ${Math.round(NO_RELAY_RELOOK_MS / 60_000)} minutes.`)
@@ -414,7 +423,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         pingsSeen = false
         socket.onopen = () => {
             attempt = 0
-            refused = 0
+            endRefusals()
             heard()
             // The hub registers every token it still knows on a socket that opens. What this runner
             // remembered from before — of which a token withdrawn while the socket was gone, a word
@@ -448,12 +457,20 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             if (ws === socket) ws = null
             if (stopped) return
             let delay: number
-            if (event.code === NOT_AN_UPGRADE && ++refused >= REFUSED_BEFORE_SLOW) {
-                // The hub answered something else than an upgrade, again and again: it has no relay socket.
-                delay = Math.min(SLOW_RETRY_MAX_MS, SLOW_RETRY_MS * 2 ** (refused - REFUSED_BEFORE_SLOW))
-                lookAtHealth = true
-                if (refused === REFUSED_BEFORE_SLOW) {
-                    logger.warn(`the hub at ${entry} did not take the relay socket ${refused} times in a row (it answers something else than an upgrade): a hub from before calls between runners does that. Trying again in a minute, then less often.`)
+            if (event.code === NOT_AN_UPGRADE) {
+                refused += 1
+                refusedSince ??= Date.now()
+            }
+            const goneOnFor = refusedSince === null ? 0 : Date.now() - refusedSince
+            if (event.code === NOT_AN_UPGRADE && refused >= REFUSED_BEFORE_SLOW && goneOnFor >= REFUSED_SPAN_MS) {
+                // Ten seconds of "not an upgrade" is no restart of a few seconds. Mostly it is one that takes longer,
+                // or the hub cannot be reached for another reason; `/health` is looked at before each of these tries,
+                // and a hub that has no relay socket at all is said so there.
+                delay = Math.min(SLOW_RETRY_MAX_MS, SLOW_RETRY_MS * 2 ** slowTries)
+                slowTries += 1
+                lookAtHealth = deps.healthFetch !== undefined
+                if (slowTries === 1) {
+                    logger.warn(`the hub at ${entry} has not taken the relay socket for ${Math.round(goneOnFor / 1000)} s now (${refused} tries: it answers something else than an upgrade). Most likely it is still restarting, or cannot be reached; trying again in a minute, then less often.`)
                 }
             } else {
                 delay = Math.min(5000, 500 * 2 ** attempt++)
@@ -510,7 +527,15 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 hubDownCount += 1
                 return
             }
-            if (!ws) return // not connected: the retries will go to the entry the runner is on by then
+            if (!ws) {
+                // Not connected, with a try waiting: the runner's own socket has just reached the hub, so that try is made now.
+                if (reconnect) {
+                    clearTimeout(reconnect)
+                    reconnect = null
+                    connect()
+                }
+                return
+            }
             if (openedFor === entry && openedAfterDowns === hubDownCount) return
             reopen(openedFor === entry ? "the runner's own socket to the hub is back" : 'the runner is on another hub entry')
         },

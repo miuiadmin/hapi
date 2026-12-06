@@ -395,7 +395,7 @@ describe('startRunnerRelay', () => {
             }
         })
 
-        it('a hub that will not take the relay socket (it answers something else than an upgrade): after three tries the retries are minutes apart, and one line says why', async () => {
+        it('a hub that will not take the relay socket (it answers something else than an upgrade): while the refusals are seconds apart the retries stay seconds apart; once they have gone on for ten seconds they become minutes apart, and one line says why', async () => {
             vi.useFakeTimers()
             try {
                 const keys = keyStore([])
@@ -405,6 +405,7 @@ describe('startRunnerRelay', () => {
                 // Nothing usable from /health (an old hub has no such answer): the socket is tried as always.
                 expect(health.asks).toBe(1)
                 const refused = (socket: FakeSocket): void => socket.closeFromServer(1002, 'Expected 101 status code')
+                // 0, 0.5, 1.5, 3.5, 7.5 s: refused each time — as a hub that is restarting for a few seconds would refuse them too.
                 refused(sockets[0]!)
                 await vi.advanceTimersByTimeAsync(600)
                 expect(sockets).toHaveLength(2)
@@ -412,40 +413,101 @@ describe('startRunnerRelay', () => {
                 await vi.advanceTimersByTimeAsync(1_100)
                 expect(sockets).toHaveLength(3)
                 refused(sockets[2]!)
-                // Three in a row: said in plain words, and the next try is a minute away, then two, four...
-                await vi.advanceTimersByTimeAsync(59_000)
-                expect(sockets).toHaveLength(3)
-                const said = log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')
-                expect(said).toMatch(/did not take the relay socket/)
-                expect(said).toMatch(/before calls between runners/)
-                expect(said).not.toContain(HUB_TOKEN)
-                await vi.advanceTimersByTimeAsync(2_000)
+                expect(log.warn).not.toHaveBeenCalled()
+                await vi.advanceTimersByTimeAsync(2_100)
                 expect(sockets).toHaveLength(4)
                 refused(sockets[3]!)
-                await vi.advanceTimersByTimeAsync(119_000)
-                expect(sockets).toHaveLength(4)
-                await vi.advanceTimersByTimeAsync(2_000)
+                await vi.advanceTimersByTimeAsync(4_100)
                 expect(sockets).toHaveLength(5)
-                expect(log.warn).toHaveBeenCalledTimes(1)
-                // A hub that takes it at last ends the streak: the ladder starts over.
-                sockets[4]!.open()
-                sockets[4]!.closeFromServer(1006, '')
-                await vi.advanceTimersByTimeAsync(600)
+                refused(sockets[4]!)
+                expect(log.warn).not.toHaveBeenCalled()
+                // The sixth, twelve and a half seconds after the first: said in plain words — restarting, most likely — and the next try is a minute away, then two, four...
+                await vi.advanceTimersByTimeAsync(5_100)
                 expect(sockets).toHaveLength(6)
                 refused(sockets[5]!)
-                await vi.advanceTimersByTimeAsync(1_100)
+                await vi.advanceTimersByTimeAsync(59_000)
+                expect(sockets).toHaveLength(6)
+                const said = log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')
+                expect(said).toMatch(/Most likely it is still restarting/)
+                expect(said).not.toMatch(/before calls between runners/)
+                expect(said).not.toContain(HUB_TOKEN)
+                await vi.advanceTimersByTimeAsync(2_000)
                 expect(sockets).toHaveLength(7)
                 refused(sockets[6]!)
-                await vi.advanceTimersByTimeAsync(2_100)
-                expect(sockets).toHaveLength(8)
-                refused(sockets[7]!)
-                await vi.advanceTimersByTimeAsync(59_000)
-                expect(sockets).toHaveLength(8)
-                expect(log.warn).toHaveBeenCalledTimes(2)
+                await vi.advanceTimersByTimeAsync(119_000)
+                expect(sockets).toHaveLength(7)
                 await vi.advanceTimersByTimeAsync(2_000)
+                expect(sockets).toHaveLength(8)
+                expect(log.warn).toHaveBeenCalledTimes(1)
+                // A hub that takes it at last ends the streak: the ladder starts over.
+                sockets[7]!.open()
+                sockets[7]!.closeFromServer(1006, '')
+                await vi.advanceTimersByTimeAsync(600)
                 expect(sockets).toHaveLength(9)
-                // `/health` was looked at at the start, and before the first slow retry of each streak: four times.
-                expect(health.asks).toBe(4)
+                refused(sockets[8]!)
+                await vi.advanceTimersByTimeAsync(1_100)
+                expect(sockets).toHaveLength(10)
+                // `/health` was looked at at the start, and before each slow retry: three times.
+                expect(health.asks).toBe(3)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('the hub restarting behind its reverse proxy for five seconds: the relay socket is back with the hub, within seconds — not a minute later — and nothing says the hub is of an earlier build', async () => {
+            vi.useFakeTimers()
+            try {
+                let up = false
+                const made: FakeSocket[] = []
+                // What the proxy does with the upgrade while the hub is down (502, which Bun's client reports as 1002), answered as the runner's event loop gets to it.
+                const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                    const socket = new FakeSocket(url, headers)
+                    made.push(socket)
+                    void Promise.resolve().then(() => { if (up) socket.open(); else socket.closeFromServer(1002, 'Expected 101 status code') })
+                    return socket as unknown as WebSocket
+                }
+                const healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> = () => Promise.resolve(up ? Response.json({ status: 'ok', capabilities: { modelRelay: true } }) : new Response('502 Bad Gateway', { status: 502 }))
+                const relay = startRunnerRelay({ machineId: 'machine-1', keys: keyStore([]), hubEntry: () => hubEntry, socketFactory, healthFetch })
+                relays.push(relay)
+                // 0, 0.5, 1.5, 3.5 s: refused, the hub is down.
+                await vi.advanceTimersByTimeAsync(5_500)
+                expect(made).toHaveLength(4)
+                expect(relay.connected()).toBe(false)
+                expect(log.warn).not.toHaveBeenCalled()
+                // The hub is up at 5 s; the runner's own socket is back at 5.5 s and says so: the try waiting for 7.5 s is made now.
+                up = true
+                relay.hubSocket('disconnected', hubEntry)
+                relay.hubSocket('connected', hubEntry)
+                await vi.advanceTimersByTimeAsync(100)
+                expect(relay.connected()).toBe(true)
+                expect(made).toHaveLength(5)
+                expect(log.warn).not.toHaveBeenCalled()
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('the same restart without the runner\'s own socket to tell it: the retries keep their seconds while the refusals are seconds apart, so the socket is back at the hub\'s next try', async () => {
+            vi.useFakeTimers()
+            try {
+                let up = false
+                const made: FakeSocket[] = []
+                const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                    const socket = new FakeSocket(url, headers)
+                    made.push(socket)
+                    void Promise.resolve().then(() => { if (up) socket.open(); else socket.closeFromServer(1002, 'Expected 101 status code') })
+                    return socket as unknown as WebSocket
+                }
+                const healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> = () => Promise.resolve(up ? Response.json({ status: 'ok', capabilities: { modelRelay: true } }) : new Response('502 Bad Gateway', { status: 502 }))
+                const relay = startRunnerRelay({ machineId: 'machine-1', keys: keyStore([]), hubEntry: () => hubEntry, socketFactory, healthFetch })
+                relays.push(relay)
+                await vi.advanceTimersByTimeAsync(5_000)
+                up = true
+                await vi.advanceTimersByTimeAsync(2_600)
+                // Tried at 0, 0.5, 1.5, 3.5, 7.5 s: the fifth found the hub up.
+                expect(made).toHaveLength(5)
+                expect(relay.connected()).toBe(true)
+                expect(log.warn).not.toHaveBeenCalled()
             } finally {
                 vi.useRealTimers()
             }
