@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { logger } from '@/ui/logger'
-import { getSharedHubEntryManager, resolveDynamicModelRelayUrl } from '@/api/hubEntryManager'
+import { resolveDynamicModelRelayUrl } from '@/api/hubEntryManager'
 import type { CatalogDshRoute } from './sessionLaunch'
 import { deframingFetch } from './relayFrames'
 
@@ -53,11 +53,6 @@ function normalizeHubEntries(entries: readonly string[] | undefined): string[] {
         if (entry && !out.includes(entry)) out.push(entry)
     }
     return out
-}
-
-/** Whether an address is one of the entries given — the entry itself, or the entry and a path (never the entry and a port or a longer name). */
-function onAnEntryOf(entries: readonly string[], url: string): boolean {
-    return entries.some((entry) => url === entry || url.startsWith(`${entry}/`))
 }
 
 const HOP_BY_HOP_REQUEST_HEADERS: ReadonlySet<string> = new Set([
@@ -464,19 +459,17 @@ export class SessionModelProxy {
      * The switch is followed only among the entries this session may use: the
      * table says which they are, and the entry the runner is on says which of
      * them goes first. With a table, that is the entry the rewrite names being
-     * one of the table's — whoever names it. Without one, the session has the
-     * single entry its addresses are built on: a resolver given outright is
-     * followed as it is, and the runner's file only when that one entry is
-     * among the entries this process's own manager knows (the runner moved
-     * within a ring this process knows too). An address built on an entry
-     * nothing here knows is sent as it is, and the table is tried from it.
+     * one of the table's — whoever names it; an address is then sent as it was
+     * built, and the table is tried from it. Without one, the session has the
+     * single entry its addresses are built on, and the runner's file is
+     * followed only from an entry this process's own ring holds (that is
+     * `resolveDynamicModelRelayUrl`'s own rule); a resolver given outright is
+     * followed as it is.
      */
     private onTheEntryTheRunnerIsOn(upstreamUrl: string): string {
         const rewritten = resolveDynamicModelRelayUrl(upstreamUrl, this.resolveHubEntry)
-        if (rewritten === upstreamUrl) return rewritten
-        if (this.hubEntries.length > 1) return this.hubEntryOf(rewritten) === null ? upstreamUrl : rewritten
-        if (this.resolveHubEntry !== undefined) return rewritten
-        return onAnEntryOf(getSharedHubEntryManager().getEntries(), upstreamUrl) ? rewritten : upstreamUrl
+        if (rewritten === upstreamUrl || this.hubEntries.length <= 1) return rewritten
+        return this.hubEntryOf(rewritten) === null ? upstreamUrl : rewritten
     }
 
     /**
