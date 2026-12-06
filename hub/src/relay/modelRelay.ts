@@ -199,6 +199,8 @@ export class ModelRelayService {
     private readonly gateways = new Map<string, RelayGateway>()
     /** Gateway key → the machines that hold a key for it. */
     private readonly holders = new Map<string, string[]>()
+    /** The key a call names when it names a gateway by an id it no longer has (merged into another on upgrade) → that gateway's key now. */
+    private readonly formerKeys = new Map<string, string>()
     private readonly sockets = new Map<string, RelaySocket>()
     private readonly sessions = new Map<string, SessionRecord>()
     private readonly byHash = new Map<string, { sessionId: string; token: SessionToken }>()
@@ -358,12 +360,17 @@ export class ModelRelayService {
     setCatalog(catalog: ModelCatalog | null): void {
         this.gateways.clear()
         this.holders.clear()
+        this.formerKeys.clear()
         for (const source of catalog?.sources ?? []) {
+            // Ids this gateway had before (an upgrade merges gateways of one address and keeps the survivor's
+            // earlier ids as former ones): a session given the gateway under one of them goes on naming it so.
+            const formerIds = (source as { formerIds?: unknown }).formerIds
             for (const agent of RELAY_AGENTS) {
                 if (!source[agent]) continue
                 const key = gatewayKey(source.id, agent)
                 this.gateways.set(key, { id: source.id, agent, protocol: agent === 'dsh' ? dshProtocolOf(source) : 'anthropic-messages', gatewayBase: source.baseUrl })
                 this.holders.set(key, keyHoldersOf(catalog as ModelCatalog, source.id, agent))
+                if (Array.isArray(formerIds)) for (const formerId of formerIds) if (typeof formerId === 'string') this.formerKeys.set(gatewayKey(formerId, agent), key)
             }
         }
         if (this.sockets.size > 0) {
@@ -585,7 +592,9 @@ export class ModelRelayService {
      * or an ordinary HTTP error said before anything began.
      */
     async call(req: Request, agent: RelayAgent, sourceId: string, rest: string, client: { address: string | null } = { address: null }): Promise<Response> {
-        const key = gatewayKey(sourceId, agent)
+        // What the call names, and what the catalog calls that gateway now (the same, unless the id was merged away).
+        const asked = gatewayKey(sourceId, agent)
+        const key = this.currentKey(asked)
         const authorization = req.headers.get('authorization')
         const bearer = Boolean(authorization?.startsWith('Bearer '))
         const token = bearer ? authorization!.slice(7) : req.headers.get('x-goog-api-key') ?? req.headers.get('x-api-key') ?? undefined
@@ -598,7 +607,7 @@ export class ModelRelayService {
             this.window.refused += 1
             this.window.byReason.set(reasonCode, (this.window.byReason.get(reasonCode) ?? 0) + 1)
             this.failures.push({ at: this.now(), code: reasonCode })
-            this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider, gateway: sourceId, model: null, end: 'refused', reason, reasonCode, status: null, bytesIn: 0, bytesOut: 0, ms: 0 })
+            this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider, gateway: this.gateways.get(key)?.id ?? sourceId, model: null, end: 'refused', reason, reasonCode, status: null, bytesIn: 0, bytesOut: 0, ms: 0 })
             return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
         }
         // Without a valid token a call names no session: counted, not kept — the page's rows are for calls — and it has an allowance of its own.
@@ -610,7 +619,8 @@ export class ModelRelayService {
             this.revokeSession(found.sessionId)
             return refuse(401, 'the session token expired', 'token-expired')
         }
-        if (!found.token.gateways.includes(key)) return refuse(403, 'this session was not given this gateway', 'gateway-not-given')
+        // The token was given the gateway under the id of its time — the one the call names, or another that is the same gateway now.
+        if (!found.token.gateways.some((given) => given === asked || this.currentKey(given) === key)) return refuse(403, 'this session was not given this gateway', 'gateway-not-given')
         const gateway = this.gateways.get(key)
         if (!gateway) return refuse(404, 'no such gateway', 'gateway-unknown')
         if (!this.allowance(this.sessionAllowances, found.sessionId, MODEL_CALL_SESSION_RATE).take()) return this.tooMany('session')
@@ -721,6 +731,11 @@ export class ModelRelayService {
             : ["the machine holding this gateway's key is not online", 'holder-offline', holders[0] ?? null]
     }
 
+    /** The key of the gateway as the catalog has it now: a former id of a gateway leads to that gateway. */
+    private currentKey(key: string): string {
+        return this.formerKeys.get(key) ?? key
+    }
+
     /** A connected machine that holds a key for the gateway: the first one in the catalog's order. */
     private holderOf(key: string): RelaySocket | undefined {
         for (const machineId of this.holders.get(key) ?? []) {
@@ -733,7 +748,8 @@ export class ModelRelayService {
     /** Tell the runners that hold one of the gateways' keys the token's hash — one runner only when `only` is named. */
     private register(sessionId: string, record: SessionRecord, token: SessionToken, only?: RelaySocket): void {
         const byHolder = new Map<string, RelayGateway[]>()
-        for (const key of token.gateways) {
+        for (const wanted of token.gateways) {
+            const key = this.currentKey(wanted)
             const gateway = this.gateways.get(key)
             if (!gateway) continue
             for (const holder of this.holders.get(key) ?? []) byHolder.set(holder, [...(byHolder.get(holder) ?? []), gateway])

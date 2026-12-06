@@ -577,6 +577,38 @@ describe('the entry a session calls', () => {
         expect(rows(h)).toHaveLength(1)
     })
 
+    it('a token that names a gateway by an id the catalog has since merged into another still calls it: the catalog\'s id now is looked up, sent to the runner, and written down', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        // The catalog as it was when the session was given its token: the company gateway under its first id.
+        const FIRST = 'src_oldoldoo'
+        const before = catalog()
+        h.relay.setCatalog({
+            ...before,
+            sources: before.sources.map((source) => (source.id === WORK ? { ...source, id: FIRST } : source)),
+            machines: { ...before.machines, 'm-work': { ...before.machines['m-work']!, claude: { ...before.machines['m-work']!.claude!, ownSourceId: FIRST } } },
+        })
+        const token = h.token('s1', 'm-home', [[FIRST, 'claude']])
+        expect(said(work).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ sources: [expect.objectContaining({ id: FIRST })] })
+        // The hub is upgraded: two gateways of one address are merged into one, and the first id is kept as a former one of the survivor.
+        const after = catalog()
+        h.relay.setCatalog({ ...after, sources: after.sources.map((source) => (source.id === WORK ? { ...source, formerIds: [FIRST] } : source)) } as ModelCatalog)
+        // The session goes on naming the old id: the call goes through, and the runner is asked with the catalog's id.
+        const response = await call(h, request(token, 'claude', FIRST, MESSAGES, { body: BODY }), 'claude', FIRST, MESSAGES)
+        expect(response.status).toBe(200)
+        const open = said(work).filter((frame) => frame.t === 'open').at(-1)
+        expect(open).toMatchObject({ source: { id: WORK, agent: 'claude', gatewayBase: 'https://work.example.com/api' } })
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: open!.id }))
+        await readAnswer(response.body!)
+        expect(rows(h)[0]).toMatchObject({ gateway: WORK, end: 'ok' })
+        // The runner was told of the token for the catalog's gateway, under that id.
+        expect(said(work).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ tokenHash: sha(token), sources: [expect.objectContaining({ id: WORK })] })
+        // And a session that names the new id with a token that was given the old one is let through: it is the same gateway.
+        expect((await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)))).toBe(200)
+        // A former id is not a gateway of its own any more: nothing merges into it.
+        expect(h.relay.recentCalls(1)[0]).toMatchObject({ gateway: WORK })
+    })
+
     it('finds the token wherever the caller\'s protocol keeps its key, and names the model from the body or, for the google protocol, from the path', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')
