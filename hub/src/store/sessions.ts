@@ -99,9 +99,11 @@ const HUB_OWNED_METADATA_FIELDS = [
     'translateInput',
     'forkedFrom',
     'conversationBranch',
-    // Which gateway of the model catalog the session runs on: the hub writes it when the session is started,
-    // before the CLI's create-time snapshot, which knows nothing of the catalog.
-    'modelSourceId'
+    // Which gateway of the model catalog the session runs on, and whether it was started on another model than
+    // its own: the hub writes both when the session is started, before the CLI's create-time snapshot, which
+    // knows nothing of the catalog.
+    'modelSourceId',
+    'modelFallback'
 ] as const
 
 const CONTRIBUTION_FIELDS = ['externalRefs'] as const

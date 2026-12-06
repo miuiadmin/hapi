@@ -3168,9 +3168,11 @@ export class SessionCache {
         if (!session || !currentMetadata) return
         if ((currentMetadata.modelSourceId ?? null) === sourceId) return
 
-        const nextMetadata = { ...currentMetadata }
+        // Both fields are the hub's to keep across the CLI's metadata snapshots (the store carries them forward
+        // when a write leaves them out), so clearing one says so explicitly: `null` is that signal.
+        const nextMetadata: Record<string, unknown> = { ...currentMetadata }
         if (sourceId === null) {
-            delete nextMetadata.modelSourceId
+            nextMetadata.modelSourceId = null
         } else {
             nextMetadata.modelSourceId = sourceId
         }
@@ -3180,6 +3182,40 @@ export class SessionCache {
             session.metadataVersion,
             session.namespace,
             // Written before the session's process starts, on its preallocated row: that row must stay adoptable.
+            { touchUpdatedAt: false, preservePreallocation: true }
+        )
+        if (result.result === 'error') {
+            return
+        }
+        const parsed = MetadataSchema.safeParse(result.value)
+        if (!parsed.success) {
+            return
+        }
+        session.metadata = parsed.data
+        session.metadataVersion = result.version
+    }
+
+    /**
+     * That the session was started on another model than the one it is on
+     * (`null`: it was not, or it is back on its own). Written by the hub as
+     * the session starts; the same care for a preallocated row as above.
+     */
+    setModelFallback(sessionId: string, fallback: NonNullable<Session['metadata']>['modelFallback'] | null): void {
+        const session = this.getSession(sessionId)
+        const currentMetadata = session?.metadata
+        if (!session || !currentMetadata) return
+        const nextMetadata: Record<string, unknown> = { ...currentMetadata }
+        if (fallback === null) {
+            if (nextMetadata.modelFallback === undefined) return
+            nextMetadata.modelFallback = null
+        } else {
+            nextMetadata.modelFallback = fallback
+        }
+        const result = this.store.sessions.updateSessionMetadata(
+            session.id,
+            nextMetadata,
+            session.metadataVersion,
+            session.namespace,
             { touchUpdatedAt: false, preservePreallocation: true }
         )
         if (result.result === 'error') {

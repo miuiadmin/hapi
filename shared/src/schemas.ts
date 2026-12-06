@@ -437,6 +437,20 @@ export const MetadataSchema = z.object({
     // Which gateway of the hub's model catalog `session.model` was chosen
     // from (claude / dsh). Two gateways can offer the same model name.
     modelSourceId: z.string().max(64).optional(),
+    // The session was started on another model than the one it is on, because
+    // that one's gateway was out of reach from its machine when it was
+    // started (the hub's model catalog): what it is on, what it runs on now,
+    // when that began, and the catalog's code for why. The hub's to write;
+    // gone once the owner picks a model, or a reopen starts the session on
+    // its own model again.
+    modelFallback: z.object({
+        from: z.string().max(512),
+        fromSourceId: z.string().max(64).nullable(),
+        to: z.string().max(512),
+        toSourceId: z.string().max(64).nullable(),
+        at: z.number(),
+        reasonCode: z.string().max(64),
+    }).optional(),
     // Structured session↔contribution links (e.g. GitHub PRs). tiann/hapi#1160.
     externalRefs: ExternalRefsSchema.optional(),
     lastModelError: z.object({

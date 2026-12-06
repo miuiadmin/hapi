@@ -89,12 +89,15 @@ import {
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
     type ModelLaunchPlan,
+    parseClaudeCatalogValue,
+    parseDshModelValue,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
 import type { CatalogPlan } from './modelCatalogPlans'
+import { ModelUnavailableError } from './modelCatalogService'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
 // Codex can spend 30s awaiting startup after preflight and process creation.
@@ -142,6 +145,12 @@ export interface SpawnPlanOutcome {
     fallback?: { from: string; to: string; reasonCode?: string }
     /** The model asked for cannot be used on its machine. */
     unavailable?: { model: string; reasonCode: string }
+}
+
+/** The model string the agent itself is given for a catalog value (what follows the gateway in it); null for anything else. */
+function bareNameOf(model: string | undefined): string | null {
+    if (model === undefined) return null
+    return parseClaudeCatalogValue(model)?.model ?? parseDshModelValue(model)?.modelId ?? null
 }
 
 const outcomeOf = (plan: CatalogPlan): SpawnPlanOutcome => ({
@@ -488,10 +497,12 @@ export class RpcGateway {
         | {
             type: 'error'
             message: string
-            code?: 'agent_unavailable' | 'outside_workspace_roots' | 'rpc_target_missing' | 'engine_unresponsive'
+            code?: 'agent_unavailable' | 'outside_workspace_roots' | 'rpc_target_missing' | 'engine_unresponsive' | 'model_unavailable'
             agent?: AgentFlavor
             /** Explicit false = no OS child; stub safe to delete (#1911 B3). */
             childStarted?: boolean
+            /** With `model_unavailable`: the catalog's code of why (the page puts it into words). */
+            reasonCode?: string
         }
     > {
         try {
@@ -501,12 +512,22 @@ export class RpcGateway {
                 // The catalog only ever narrows what a session runs on. When it cannot
                 // answer, the session starts as it would have without it.
                 try {
-                    planned = await this.spawnLaunchPlanner({
-                        machineId,
-                        agent,
-                        model,
-                        sessionId: reservedSessionId ?? existingSessionId,
-                    })
+                    const sessionId = reservedSessionId ?? existingSessionId
+                    planned = await this.spawnLaunchPlanner({ machineId, agent, model, sessionId })
+                    if (planned?.unavailable) {
+                        if (!existingSessionId) {
+                            // A new session asked for a model this machine cannot use just now: it is not started
+                            // at all. The catalog's value would otherwise reach the agent as a model name.
+                            return { type: 'error', code: 'model_unavailable', reasonCode: planned.unavailable.reasonCode, message: new ModelUnavailableError(planned.unavailable).message, childStarted: false }
+                        }
+                        // A session that already is on that model is started on what can be used instead: the
+                        // same model name on this machine's own gateway, else what that gateway starts on.
+                        const asked = model
+                        const again = await this.spawnLaunchPlanner({ machineId, agent, model: bareNameOf(model), sessionId })
+                        planned = again
+                            ? { ...again, fallback: { from: asked ?? '', to: again.model ?? again.launch?.claude?.env.ANTHROPIC_MODEL ?? '', reasonCode: planned.unavailable.reasonCode } }
+                            : null
+                    }
                     if (planned) {
                         launch = planned.launch
                         if (planned.model !== undefined) model = planned.model ?? undefined

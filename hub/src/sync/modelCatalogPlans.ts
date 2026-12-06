@@ -211,8 +211,8 @@ export interface CatalogPlan {
     sourceId: string | null
     /** The asked-for model cannot be used on this machine (the pick was explicit). */
     unavailable?: { model: string; reasonCode: string }
-    /** The asked-for model could not be used and another was chosen instead (no explicit pick to refuse). */
-    fallback?: { from: string; to: string }
+    /** The asked-for model could not be used and another was chosen instead (no explicit pick to refuse); `reasonCode` says why the first was out of reach. */
+    fallback?: { from: string; to: string; reasonCode?: string }
     /** The model is on the gateway the machine itself uses for this agent, so an agent process started before the catalog can run it as it is. */
     ownGateway: boolean
 }
@@ -233,9 +233,19 @@ function resolveClaudeTarget(
     model: string | null | undefined,
     modelSourceId: string | null | undefined,
     online: OnlineLookup
-): { target: ClaudeTarget | null; unavailable?: { model: string; reasonCode: string }; fallback?: string } {
+): { target: ClaudeTarget | null; unavailable?: { model: string; reasonCode: string }; fallback?: string; fallbackReason?: string } {
     const machine = catalog.machines[machineId]
     const ownId = ownSourceId(catalog, machineId, 'claude')
+    /** A model of the catalog that no gateway this machine can use just now has: why the gateway that has it is out of reach. */
+    const outOfReachReason = (claudeModel: string): string | undefined => {
+        const bare = stripClaude1mSuffix(claudeModel)
+        for (const source of catalog.sources) {
+            if (!source.claude || !modelsOf(catalog, source.id, 'claude').some((model) => model.model === bare || model.claudeModel === bare)) continue
+            const access = accessTo(catalog, machineId, source.id, 'claude', online)
+            if (!access.available) return access.reasonCode ?? 'unreachable'
+        }
+        return undefined
+    }
     const usable = (sourceId: string | undefined): ModelCatalogSource | undefined => {
         const source = catalog.sources.find((candidate) => candidate.id === sourceId)
         return source && accessTo(catalog, machineId, source.id, 'claude', online).available ? source : undefined
@@ -281,16 +291,32 @@ function resolveClaudeTarget(
         return { target: claudeTarget(source, row ?? null, claudeModel) }
     }
 
-    const lastSource = usable(modelSourceId ?? undefined)
+    const lastSourceId = modelSourceId ?? undefined
+    // The session's gateway is in the catalog, but cannot be used from this machine just now.
+    const away = Boolean(lastSourceId) && catalog.sources.some((source) => source.id === lastSourceId) && !usable(lastSourceId)
+    const lastSource = away ? undefined : usable(lastSourceId)
+    const awayReason = (): string => (lastSourceId ? accessTo(catalog, machineId, lastSourceId, 'claude', online).reasonCode : undefined) ?? 'unreachable'
 
     // A bare model id: the gateway that has it, the session's own first.
     if (askedModel) {
         const preferred = lastSource?.id ?? ownId
-        const ordered = orderedSources(catalog, machineId, 'claude').sort((a, b) => (a.id === preferred ? -1 : 0) - (b.id === preferred ? -1 : 0))
+        let ordered = orderedSources(catalog, machineId, 'claude').sort((a, b) => (a.id === preferred ? -1 : 0) - (b.id === preferred ? -1 : 0))
+        // The session was on a gateway that is out of reach: the same model is looked for on this machine's own
+        // gateway only — never on a third one — and the session is started on something else when even that has it not.
+        if (away) ordered = ordered.filter((source) => source.id === ownId)
         for (const source of ordered) {
             if (!accessTo(catalog, machineId, source.id, 'claude', online).available) continue
             const row = rowForClaudeModel(catalog, source, askedModel)
-            if (row) return { target: claudeTarget(source, row, claudeModelString(source, row)) }
+            if (row) return { target: claudeTarget(source, row, claudeModelString(source, row)), ...(away ? { fallbackReason: awayReason() } : {}) }
+        }
+        // A model of the catalog that no gateway this machine can use just now has is not handed over as a bare
+        // name: Claude Code would ask this machine's own gateway for a model that gateway does not have. The
+        // session starts on what that gateway starts on, and the plan says so.
+        const reason = away ? awayReason() : outOfReachReason(askedModel)
+        if (reason) {
+            const source = usable(ownId) ?? defaultSource(catalog, machineId, 'claude', online)
+            if (!source) return { target: null }
+            return { target: gatewayDefault(source), fallbackReason: reason }
         }
         // Known to Claude Code on this machine but not in the catalog: hand it over as it is.
         const own = usable(ownId)
@@ -512,7 +538,9 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             launch: { catalogRevision: catalog.revision, claude: { sourceId: target.source.id, baseUrl: target.source.baseUrl, env, keyHere: own } },
         }
         if (!own) plan.relay = { sources: [target.source.id] }
-        if (resolved.fallback) plan.fallback = { from: input.model ?? '', to: target.claudeModel }
+        if (resolved.fallback || resolved.fallbackReason) {
+            plan.fallback = { from: input.model ?? '', to: target.claudeModel, ...(resolved.fallbackReason ? { reasonCode: resolved.fallbackReason } : {}) }
+        }
         // "Default" stays default: Claude Code takes the model from the environment block.
         if (input.model === null || input.model === undefined || input.model === '' || input.model === 'default' || input.model === 'auto') plan.model = input.model
         return plan
@@ -564,7 +592,7 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             // The gateway is not mounted on this machine (or not any more): back to a default.
             plan.sourceId = ownId ?? null
             plan.model = null
-            plan.fallback = { from: input.model ?? '', to: plan.model ?? '' }
+            plan.fallback = { from: input.model ?? '', to: plan.model ?? '', reasonCode: accessTo(catalog, machineId, sourceId, 'dsh', online).reasonCode ?? 'not-mounted' }
             plan.ownGateway = Boolean(ownId)
         }
         return plan

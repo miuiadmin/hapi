@@ -6295,7 +6295,7 @@ export class SyncEngine {
             // an RPC call — the CLI is not running yet. The updated value will be
             // passed to the spawned process when the session is resumed.
             this.sessionCache.applySessionConfig(sessionId, config)
-            if (planned) this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
+            if (planned) this.noteModelSwitch(sessionId, planned)
             this.releaseSessionModelCatalog(sessionId, config)
             return
         }
@@ -6336,8 +6336,14 @@ export class SyncEngine {
         }
 
         this.sessionCache.applySessionConfig(sessionId, applied)
-        if (planned) this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
+        if (planned) this.noteModelSwitch(sessionId, planned)
         this.releaseSessionModelCatalog(sessionId, config)
+    }
+
+    /** A model was picked for the session: it says which gateway that model is on, and nothing stands in for it. */
+    private noteModelSwitch(sessionId: string, planned: { sourceId: string | null }): void {
+        this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
+        this.sessionCache.setModelFallback(sessionId, null)
     }
 
     /** How long a model pick waits for a session's process to say what it can do, when the session is active and it has not said yet. */
@@ -6576,6 +6582,26 @@ export class SyncEngine {
      * gateway first.
      */
     private noteSpawnPlan(sessionId: string, plan: SpawnPlanOutcome | undefined): void {
+        const session = this.sessionCache.getSession(sessionId)
+        if (!session) return
+        if (plan?.fallback) {
+            // The session could not be started on the model it is on. The row keeps saying which model that is
+            // and which gateway it belongs to; this says what runs instead, so that nobody takes a task that
+            // ran on another model for one that ran on the asked-for one.
+            const fallback = {
+                from: plan.fallback.from,
+                fromSourceId: session.metadata?.modelSourceId ?? null,
+                to: plan.fallback.to,
+                toSourceId: plan.sourceId,
+                at: Date.now(),
+                reasonCode: plan.fallback.reasonCode ?? 'unreachable',
+            }
+            this.sessionCache.setModelFallback(sessionId, fallback)
+            console.warn(`[MODEL CATALOG] session ${sessionId} is on ${fallback.from || 'no model'} (gateway ${fallback.fromSourceId ?? 'none'}), which cannot be used where it runs (${fallback.reasonCode}); started on ${fallback.to || 'the machine\'s default'} (gateway ${fallback.toSourceId ?? 'none'})`)
+            return
+        }
+        // Started on the model it is on: nothing stands in for it any more.
+        this.sessionCache.setModelFallback(sessionId, null)
         if (plan?.sourceId) this.sessionCache.setModelSourceId(sessionId, plan.sourceId)
     }
 

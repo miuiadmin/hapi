@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -83,9 +83,10 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             const created = engine.getOrCreateSession(key, { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor, capabilities: { ...WRAPPER_OF_THIS_BUILD, ...capabilities }, ...metadata }, { requests: {}, completedRequests: {} }, 'default')
             return engine.getSession(created.id)!
         }
-        /** The company machine goes away; nothing else changes. */
+        /** The company machine goes away; the home machine stays. */
         const workOffline = (): void => {
             ;(engine as unknown as { machineCache: { expireInactive: (now: number) => void } }).machineCache.expireInactive(Date.now() + 60_000)
+            engine.handleMachineAlive({ machineId: 'm-home', time: Date.now() })
         }
         const workOnline = (): void => { engine.handleMachineAlive({ machineId: 'm-work', time: Date.now() }) }
         const spawns = (): Sent[] => sent.filter((call) => call.method.endsWith(':spawn-happy-session'))
@@ -148,5 +149,118 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         const spawn = spawns().at(-1)!.params as { model?: string; launch?: ModelLaunchPlan }
         expect(spawn.model).toBe('shared-model')
         expect(spawn.launch?.claude?.sourceId).toBe(workId)
+    })
+
+    /** As the hub reopens a session: its stored model, its own id, through `resumeSession`. */
+    const reopen = async (engine: SyncEngine, sessionId: string) => {
+        ;(engine.getSession(sessionId) as { active: boolean }).active = false
+        return await engine.resumeSession(sessionId, 'default')
+    }
+    const fallbackNote = (engine: SyncEngine, sessionId: string) => engine.getSession(sessionId)?.metadata?.modelFallback
+
+    it('a new session that names a gateway out of reach just now is not started at all, and says why', async () => {
+        const { engine, sourceAt, spawns, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        workOffline()
+
+        const id = 'a0000000-0000-4000-8000-000000000002'
+        const spawned = await engine.spawnSession('m-home', '/tmp/project', 'claude', `${workId}:shared-model`,
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            undefined, undefined, 'remote', 'default', undefined, { reservedSessionId: id })
+        expect(spawned).toEqual({ type: 'error', code: 'model_unavailable', reasonCode: 'machine-offline', message: expect.stringContaining('machine-offline'), childStarted: false })
+        // The catalog's value never reaches the runner as a model name, and no half-made session is left behind.
+        expect(spawns()).toHaveLength(0)
+        expect(engine.getSession(id)).toBeUndefined()
+    })
+
+    it('a Claude session reopened while the other machine is away starts on the home gateway\'s model of the same name, and its row says so', async () => {
+        const { engine, sourceAt, session, spawns, workOffline, workOnline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        const row = session('switched-same-name', 'claude')
+        await engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })
+
+        const warn = spyOn(console, 'warn').mockImplementation(() => {})
+        workOffline()
+        try {
+            const reopened = await reopen(engine, row.id)
+            expect(reopened.type).toBe('success')
+            // One line, saying which session, which model and gateway it is on, what runs instead, and why.
+            const said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+            expect(said).toContain(`session ${row.id}`)
+            expect(said).toContain('machine-offline')
+            expect(said).toContain('shared-model')
+        } finally {
+            warn.mockRestore()
+        }
+        const spawn = lastSpawn(spawns())
+        expect(spawn.launch?.claude).toMatchObject({ sourceId: homeId, keyHere: true, env: { ANTHROPIC_MODEL: 'shared-model' } })
+        const after = engine.getSession(row.id)!
+        // The session is still the one on the other machine's model; what runs instead is written next to that.
+        expect(after.metadata?.modelSourceId).toBe(workId)
+        expect(after.metadata?.modelFallback).toEqual({ from: 'shared-model', fromSourceId: workId, to: 'shared-model', toSourceId: homeId, at: expect.any(Number), reasonCode: 'machine-offline' })
+
+        // The other machine is back and the session is opened again: it starts on its own model, and the note is gone.
+        workOnline()
+        await reopen(engine, row.id)
+        expect(lastSpawn(spawns()).launch?.claude?.sourceId).toBe(workId)
+        expect(fallbackNote(engine, row.id)).toBeUndefined()
+    })
+
+    it('a model only the other gateway has is not handed to the home gateway as a bare name: the session starts on what the home gateway starts on', async () => {
+        const { engine, sourceAt, session, spawns, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        const row = session('switched-unique-name', 'claude')
+        await engine.applySessionConfig(row.id, { model: `${workId}:work-only` })
+
+        workOffline()
+        await reopen(engine, row.id)
+        const spawn = lastSpawn(spawns())
+        expect(spawn.model).toBe('home-only')
+        expect(spawn.launch?.claude).toMatchObject({ sourceId: homeId, keyHere: true, env: { ANTHROPIC_MODEL: 'home-only' } })
+        expect(fallbackNote(engine, row.id)).toEqual({ from: 'work-only', fromSourceId: workId, to: 'home-only', toSourceId: homeId, at: expect.any(Number), reasonCode: 'machine-offline' })
+    })
+
+    it('a row that still holds the catalog\'s value, reopened while the gateway is away, starts on the same model name on the home gateway', async () => {
+        const { engine, sourceAt, spawns, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        // A session whose process never said which model it runs (it never came up): the row keeps the catalog's value.
+        const id = 'a0000000-0000-4000-8000-000000000003'
+        engine.getOrCreateSession('never-reported', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', startedBy: 'runner', capabilities: WRAPPER_OF_THIS_BUILD }, null, 'default', `${workId}:shared-model`, undefined, undefined, id)
+        ;(engine as unknown as { sessionCache: { setModelSourceId: (sessionId: string, sourceId: string) => void } }).sessionCache.setModelSourceId(id, workId)
+
+        workOffline()
+        await reopen(engine, id)
+        const spawn = lastSpawn(spawns())
+        expect(spawn.model).toBe('shared-model')
+        expect(spawn.launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'shared-model' } })
+        expect(fallbackNote(engine, id)).toMatchObject({ from: `${workId}:shared-model`, fromSourceId: workId, to: 'shared-model', toSourceId: homeId, reasonCode: 'machine-offline' })
+    })
+
+    it('picking a model for the session clears the note', async () => {
+        const { engine, sourceAt, session, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        const row = session('switched-then-picked', 'claude')
+        await engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })
+        workOffline()
+        await reopen(engine, row.id)
+        expect(fallbackNote(engine, row.id)).toBeDefined()
+
+        await engine.applySessionConfig(row.id, { model: `${homeId}:home-only` })
+        expect(fallbackNote(engine, row.id)).toBeUndefined()
+        expect(engine.getSession(row.id)?.metadata?.modelSourceId).toBe(homeId)
     })
 })
