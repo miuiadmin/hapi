@@ -19,6 +19,8 @@ import app.hapi.companion.feature.newsession.NewSessionLogic.usesSharedPermissio
 import app.hapi.companion.feature.newsession.NewSessionLogic.worktreeNameError
 import app.hapi.data.api.ApiError
 import app.hapi.companion.feature.sessions.apiErrorMessage
+import app.hapi.companion.feature.sessions.modelUnavailableReasonEn
+import app.hapi.companion.feature.sessions.modelUnavailableRefusal
 import app.hapi.data.store.MachineListStore
 import app.hapi.protocol.catalog.AgentFlavor
 import app.hapi.protocol.catalog.CodexCollaborationMode
@@ -139,6 +141,11 @@ class NewSessionStrings(
     val claudeLoadFailed: String = "Failed to load Claude models",
     /** A Claude selection the hub's list no longer has (web `newSession.claudeModel.notListed`). */
     val claudeModelNotListed: String = "no longer listed",
+    /**
+     * Why the model picked cannot be used where the session would run, by the hub's reason code of a spawn it
+     * refused with `model_unavailable` (web `modelCatalog.reason.*`). The defaults are the English sentences.
+     */
+    val modelUnavailableReason: (reasonCode: String?) -> String = ::modelUnavailableReasonEn,
     /** Variant-picker placeholder + the create-time variant guard error. */
     val selectVariant: String = "Select variant",
     /** Grok `auto` permission row suffix when the account/CLI lacks Auto. */
@@ -1243,11 +1250,20 @@ class NewSessionViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                spawnError.value = when (error.code) {
-                    "runner_upgrade_required" -> strings.runnerUpgradeRequired
-                    "agent_unavailable" -> strings.selectedAgentUnavailable
-                    "outside_workspace_roots" -> strings.directoryOutsideWorkspaceRoots
-                    else -> error.message ?: strings.createFailed
+                val refused = modelUnavailableRefusal(error)
+                if (refused != null) {
+                    // The model picked cannot be used where the session would run — mostly its gateway's machine
+                    // went away after the list was drawn. Said in the page's words; the form stays as it is; the
+                    // list is read again so that the row shows why.
+                    spawnError.value = strings.modelUnavailableReason(refused.reasonCode)
+                    readModelCatalogAgain()
+                } else {
+                    spawnError.value = when (error.code) {
+                        "runner_upgrade_required" -> strings.runnerUpgradeRequired
+                        "agent_unavailable" -> strings.selectedAgentUnavailable
+                        "outside_workspace_roots" -> strings.directoryOutsideWorkspaceRoots
+                        else -> error.message ?: strings.createFailed
+                    }
                 }
             } catch (error: Exception) {
                 spawnError.value = error.message ?: strings.createFailed
@@ -2202,6 +2218,15 @@ class NewSessionViewModel(
         prefsData.value = updated
         runCatching { prefs.writePrefs(updated) }
         runCatching { prefs.clearDraft() }
+    }
+
+    /** After the hub refused the model picked: the machine's model list is read again, the once-per-machine skip aside. */
+    private fun readModelCatalogAgain() {
+        when (form.value.agent) {
+            "claude" -> claudeKey = null
+            "dsh" -> dshKey = null
+        }
+        refreshFlavorCatalogs()
     }
 
     // ------------------------------------------------------------ mapping --

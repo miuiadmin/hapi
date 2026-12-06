@@ -91,6 +91,7 @@ import app.hapi.companion.feature.scratchlist.ScratchlistViewModel
 import app.hapi.companion.feature.sessions.InMemorySessionListOrderStore
 import app.hapi.companion.feature.sessions.SessionListOrderStore
 import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.feature.sessions.modelUnavailableReasonRes
 import app.hapi.companion.feature.share.ShareScreen
 import app.hapi.companion.feature.share.ShareSessionGateway
 import app.hapi.companion.feature.share.ShareTarget
@@ -1410,4 +1411,5 @@ private fun newSessionStrings(context: Context) = NewSessionStrings(
     grokAutoUnavailable = context.getString(R.string.new_session_grok_auto_unavailable),
     modelDefault = context.getString(R.string.new_session_model_default),
     claudeModelNotListed = context.getString(R.string.new_session_model_not_listed),
+    modelUnavailableReason = { reasonCode -> context.getString(modelUnavailableReasonRes(reasonCode)) },
 )

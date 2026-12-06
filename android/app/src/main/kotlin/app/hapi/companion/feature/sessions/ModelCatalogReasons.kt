@@ -36,3 +36,20 @@ fun modelUnavailableReasonRes(reasonCode: String?): Int = when (reasonCode) {
 /** [modelUnavailableReasonRes] said in the page's language. */
 fun modelUnavailableReason(context: Context, reasonCode: String?): String =
     context.getString(modelUnavailableReasonRes(reasonCode))
+
+/**
+ * The same sentences in English (the web's `en.ts`), for a seam that has no
+ * `Context` to resolve a resource in (`NewSessionStrings` in JVM tests).
+ * `ModelCatalogStringsTest` holds them to the app's English table.
+ */
+fun modelUnavailableReasonEn(reasonCode: String?): String = when (reasonCode) {
+    "http-401", "http-403" -> "Wrong key"
+    "network", "timeout" -> "This machine can't connect"
+    "machine-offline" -> "That machine is offline"
+    "machine-old-runner" -> "That machine's hapi needs an update"
+    "session-started-before-catalog" ->
+        "This session was started before the model list existed. Reopen it once to switch to a model of another gateway."
+    "session-started-locally" ->
+        "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway."
+    else -> "This machine can't use it"
+}
