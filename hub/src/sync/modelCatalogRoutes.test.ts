@@ -235,10 +235,15 @@ describe('reading a machine with dsh routes of its own', () => {
         expect(ownRoute(third, 'gwAAnthropic')?.displayName).toBe('Renamed on the machine')
         expect(sourceOfRoute(third, 'gwAAnthropic')?.name).toBe('Gateway A, anthropic protocol')
         expect(sourceOfRoute(third, 'gwAGemini')?.dsh).toEqual({ protocol: 'google-generative-ai' })
-        // The gateways of a route that lost its key, and of one that is gone, stay in the list for the machines that can reach them.
+        // The gateways of a route that lost its key, and of one that is gone, stay in the list. Their models do too, but
+        // what was shown only because the machine used them is not shown any more: nobody holds the gateway's key.
         expect(third.sources).toHaveLength(first.sources.length)
         expect(third.sources.map((source) => source.id)).toEqual(first.sources.map((source) => source.id))
-        expect(third.models).toEqual(first.models)
+        const outOfReach = new Set([byName(third, 'Gateway B').id, byName(third, 'A proxy on this machine').id])
+        const shape = (row: ModelCatalog['models'][number]) => [row.id, row.model, row.agents, row.origin]
+        expect(third.models.map(shape)).toEqual(first.models.map(shape))
+        expect(third.models.filter((row) => outOfReach.has(row.sourceId)).map((row) => [row.model, row.shownInPicker])).toEqual([['sonnet-x', false], ['local-m-1', false]])
+        expect(third.models.filter((row) => !outOfReach.has(row.sourceId))).toEqual(first.models.filter((row) => !outOfReach.has(row.sourceId)))
         expect(keyHoldersOf(third, byName(third, 'Gateway B').id, 'dsh')).toEqual([])
         expect(keyHoldersOf(third, sourceOfRoute(third, 'gwA')!.id, 'dsh')).toEqual(['m-work'])
     })

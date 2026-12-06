@@ -272,16 +272,26 @@ export function normalizeGatewayUrl(baseUrl: string): string {
     return baseUrl.trim().replace(/\/+$/, '')
 }
 
-/** The name a machine gave one of its dsh routes, made unique among the gateways. */
-function routeName(catalog: ModelCatalog, displayName: string): string {
-    const base = displayName.trim().slice(0, 64) || 'Gateway'
+/** A name no other gateway has: the one given, else with ` (2)`, ` (3)`… appended. */
+function uniqueName(catalog: ModelCatalog, base: string): string {
     const taken = new Set(catalog.sources.map((source) => source.name))
-    if (!taken.has(base)) return base
+    const head = base.trim().slice(0, 64) || 'Gateway'
+    if (!taken.has(head)) return head
     for (let n = 2; ; n += 1) {
         const suffix = ` (${n})`
-        const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`
+        const candidate = `${head.slice(0, 64 - suffix.length)}${suffix}`
         if (!taken.has(candidate)) return candidate
     }
+}
+
+/** The name a machine gave one of its dsh routes, made unique among the gateways. */
+function routeName(catalog: ModelCatalog, displayName: string): string {
+    return uniqueName(catalog, displayName)
+}
+
+/** Whether another gateway already has this name. */
+export function gatewayNameTaken(catalog: ModelCatalog, name: string, exceptSourceId: string): boolean {
+    return catalog.sources.some((source) => source.id !== exceptSourceId && source.name === name)
 }
 
 /** How dsh talks to a gateway. A gateway without a protocol is one the fixed route reaches. */
@@ -302,7 +312,15 @@ function nameForNewGateway(catalog: ModelCatalog, baseUrl: string, machineName: 
     if (known && !catalog.sources.some((source) => source.name === known)) return known
     const byMachine = `${machineName}的网关`
     if (machineName && !catalog.sources.some((source) => source.name === byMachine)) return byMachine
-    return hostname
+    // Two machines with one name, or a renamed one: the host name then, made unique like any other.
+    return uniqueName(catalog, hostname)
+}
+
+/** Whether two gateways are one: the same address, and for dsh spoken to with the same protocol. */
+function sameGateway(a: ModelCatalogSource, b: ModelCatalogSource): boolean {
+    if (normalizeGatewayUrl(a.baseUrl) !== normalizeGatewayUrl(b.baseUrl)) return false
+    if (a.claude && b.claude) return true
+    return Boolean(a.dsh && b.dsh && dshProtocolOf(a) === dshProtocolOf(b))
 }
 
 export interface UpsertSourceOptions {
@@ -764,7 +782,16 @@ export function mergeCollectedSetup(
     machine.setupFingerprint = stamps.setupFingerprint ?? previous?.setupFingerprint
     machine.readWith = stamps.readWith ?? MODEL_CATALOG_READ_VERSION
     catalog.machines = { ...catalog.machines, [machineId]: machine as ModelCatalog['machines'][string] }
+    unshowModelsNobodyUses(catalog)
     return catalog
+}
+
+/** The models a launch plan may carry where the contract caps a list: the current one first, then the ticked ones, then the rest — each group in the order given, none twice, at most `limit`. */
+export function pickPlanModels<T>(candidates: readonly T[], isCurrent: (candidate: T) => boolean, isTicked: (candidate: T) => boolean, limit: number): T[] {
+    const current = candidates.filter(isCurrent)
+    const ticked = candidates.filter((candidate) => !isCurrent(candidate) && isTicked(candidate))
+    const rest = candidates.filter((candidate) => !isCurrent(candidate) && !isTicked(candidate))
+    return [...current, ...ticked, ...rest].slice(0, Math.max(0, limit))
 }
 
 /** The machines that hold a key for a gateway for an agent: those read with the gateway as their own. */
@@ -781,16 +808,84 @@ export function keyHoldersOf(catalog: ModelCatalog, sourceId: string, agent: Mod
 }
 
 /**
+ * Take a gateway out of the catalog with the models under it. Whoever asks
+ * made sure no machine holds its key (`machinesHoldingOf`). Says how many
+ * models went with it.
+ */
+export function removeSource(catalog: ModelCatalog, sourceId: string): number {
+    const before = catalog.models.length
+    catalog.sources = catalog.sources.filter((source) => source.id !== sourceId)
+    catalog.models = catalog.models.filter((model) => model.sourceId !== sourceId)
+    return before - catalog.models.length
+}
+
+/** Take one model out of the catalog. */
+export function removeModel(catalog: ModelCatalog, modelId: string): void {
+    catalog.models = catalog.models.filter((model) => model.id !== modelId)
+}
+
+/** Move a gateway to another address: the gateway it would be one with, when there is one. */
+export function readdressSource(catalog: ModelCatalog, sourceId: string, baseUrl: string): { moved: true } | { moved: false; takenBy: string } {
+    const source = catalog.sources.find((candidate) => candidate.id === sourceId)
+    if (!source) return { moved: true }
+    const normalized = normalizeGatewayUrl(baseUrl)
+    const other = catalog.sources.find((candidate) => candidate.id !== sourceId && sameGateway(candidate, { ...source, baseUrl: normalized }))
+    if (other) return { moved: false, takenBy: other.id }
+    source.baseUrl = normalized
+    return { moved: true }
+}
+
+/** Every machine that holds a key for a gateway, for either agent, in the order of the catalog's records. */
+export function machinesHoldingOf(catalog: ModelCatalog, sourceId: string): string[] {
+    return [...new Set([...keyHoldersOf(catalog, sourceId, 'claude'), ...keyHoldersOf(catalog, sourceId, 'dsh')])]
+}
+
+/** The machines that still use a model, as their records say: it would come back at their next read. */
+export function machinesUsingModel(catalog: ModelCatalog, row: ModelCatalogModel): string[] {
+    const out: string[] = []
+    const id = stripClaude1mSuffix(row.model)
+    for (const [machineId, machine] of Object.entries(catalog.machines)) {
+        const claude = row.agents.includes('claude') && machine.claude?.ownSourceId === row.sourceId && claudeModelsInUse(machine.claude.seats).includes(id)
+        const dsh = row.agents.includes('dsh') && machine.dsh && (
+            (machine.dsh.ownSourceId === row.sourceId && (machine.dsh.ownModels ?? []).some((entry) => entry.id === row.model))
+            || (machine.dsh.ownRoutes ?? []).some((route) => route.sourceId === row.sourceId && route.models.some((entry) => entry.id === row.model))
+        )
+        if (claude || dsh) out.push(machineId)
+    }
+    return out
+}
+
+/**
+ * Models shown only because a machine used them stop being shown once no
+ * machine holds a key for their gateway any more (it moved away, or was
+ * forgotten). The owner's ticks are theirs and stay; what they added by hand
+ * and what they ticked stays shown.
+ */
+function unshowModelsNobodyUses(catalog: ModelCatalog): void {
+    const holders = new Map(catalog.sources.map((source) => [source.id, machinesHoldingOf(catalog, source.id)]))
+    for (const row of catalog.models) {
+        if (row.shownInPicker && !row.tickChosen && row.origin === 'machine' && (holders.get(row.sourceId)?.length ?? 0) === 0) row.shownInPicker = false
+    }
+}
+
+/**
  * Fold a gateway's model list into the catalog. Models nobody uses yet are
  * kept unticked; a model that was already there only gains the agent whose
  * key could see it.
+ *
+ * With `listedBy` — the latest list each machine holding a key for the
+ * gateway got — the models are also pruned: one the gateway was found to
+ * list before (`origin: 'discovered'`) that no holder's list has any more is
+ * dropped for that agent, unless the owner ticked or unticked it themselves:
+ * it stays, `missing`. Nothing is pruned while no holder has a list.
  */
 export function mergeProbedModels(
     current: ModelCatalog,
     sourceId: string,
     agent: ModelCatalogAgent,
     listedModelIds: readonly string[],
-    now: number
+    now: number,
+    listedBy?: (machineId: string) => readonly string[] | undefined
 ): { catalog: ModelCatalog; added: number } {
     let added = 0
     const catalog: ModelCatalog = { ...current, sources: current.sources.map((source) => ({ ...source })), models: current.models.map((model) => ({ ...model })) }
@@ -801,6 +896,31 @@ export function mergeProbedModels(
     }
     const source = catalog.sources.find((candidate) => candidate.id === sourceId)
     if (source) source.discoveredAt = now
+    if (listedBy) pruneUnlisted(catalog, sourceId, agent, listedBy)
     return { catalog, added }
+}
+
+function pruneUnlisted(catalog: ModelCatalog, sourceId: string, agent: ModelCatalogAgent, listedBy: (machineId: string) => readonly string[] | undefined): void {
+    const lists = keyHoldersOf(catalog, sourceId, agent).map(listedBy).filter((list): list is readonly string[] => list !== undefined)
+    if (lists.length === 0) return
+    const kept: ModelCatalogModel[] = []
+    for (const row of catalog.models) {
+        if (row.sourceId !== sourceId || !row.agents.includes(agent) || row.origin !== 'discovered') {
+            kept.push(row)
+            continue
+        }
+        if (lists.some((list) => list.includes(row.model))) {
+            if (row.missing) delete row.missing
+            kept.push(row)
+            continue
+        }
+        if (row.tickChosen) {
+            row.missing = true
+            kept.push(row)
+            continue
+        }
+        if (row.agents.length > 1) kept.push({ ...row, agents: row.agents.filter((other) => other !== agent) })
+    }
+    catalog.models = kept
 }
 

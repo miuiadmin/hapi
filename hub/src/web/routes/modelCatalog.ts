@@ -77,6 +77,20 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
         return await run(c, engine, () => engine.getModelCatalog().updateSource(c.req.param('id'), body))
     })
 
+    // Delete a gateway nobody holds a key for, with its models (409 `gateway-in-use`, with `machines`, otherwise).
+    app.delete('/model-catalog/sources/:id', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return await run(c, engine, () => engine.getModelCatalog().deleteSource(c.req.param('id')))
+    })
+
+    // Delete a model (409 `model-in-use`, with `machines`, for one a machine still runs on).
+    app.delete('/model-catalog/models/:id', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return await run(c, engine, () => engine.getModelCatalog().deleteModel(c.req.param('id')))
+    })
+
     app.post('/model-catalog/models', async (c) => {
         const engine = catalog(c, getSyncEngine)
         if (engine instanceof Response) return engine

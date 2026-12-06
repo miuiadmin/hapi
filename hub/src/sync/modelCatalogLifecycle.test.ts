@@ -1,0 +1,357 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { MACHINE_CAPABILITIES } from '@hapi/protocol'
+import {
+    ModelLaunchPlanSchema,
+    claudeCatalogValue,
+    type CollectModelSetupRequest,
+    type CollectModelSetupV2Response,
+    type ModelCatalog,
+    type ModelCatalogModel,
+    type ProbeModelSourcesRequest,
+    type ProbeModelSourcesResponse,
+} from '@hapi/protocol/modelCatalog'
+import { __resetSettingsReadCacheForTests, getSettingsFile } from '../config/settings'
+import type { ModelRelayService } from '../relay/modelRelay'
+import type { Machine } from './machineCache'
+import { ModelCatalogService, type ModelCatalogServiceDeps } from './modelCatalogService'
+
+/**
+ * Keeping the catalog tidy, and what the hub hands out of it: gateways and
+ * models can go, a gateway can move, what nobody uses any more stops being
+ * shown, and a plan the runner would refuse is never handed to it.
+ */
+
+const HOME_URL = 'https://home.example.com'
+const OLD = 'https://old.example.com'
+const NEW = 'https://new.example.com'
+
+function machine(id: string, options: { capable?: boolean; active?: boolean; name?: string } = {}): Machine {
+    const capabilities = options.capable === false ? [MACHINE_CAPABILITIES.ModelCatalog] : [MACHINE_CAPABILITIES.ModelCatalog, MACHINE_CAPABILITIES.ModelRelay]
+    return { id, namespace: 'default', active: options.active ?? true, metadata: { host: `${id}.local`, displayName: options.name ?? id, capabilities } } as unknown as Machine
+}
+
+/** A machine whose Claude Code runs on a gateway: the models of its seats are in use there. */
+const claudeOn = (baseUrl: string, models = ['m-1', 'm-2']): CollectModelSetupV2Response => ({
+    claude: { status: 'managed', baseUrl, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: models[0]!, ANTHROPIC_DEFAULT_HAIKU_MODEL: models[1]! } },
+    dsh: { status: 'unconfigured', baseUrl: null, hasKey: false, defaultModelId: null, models: [] },
+})
+
+interface Harness {
+    dir: string
+    service: ModelCatalogService
+    machines: Map<string, Machine>
+    reports: Record<string, CollectModelSetupV2Response | Error>
+    probes: Array<{ machineId: string; request: ProbeModelSourcesRequest }>
+    /** What the runner answers of a probe: the model lists, per gateway. */
+    listed: Record<string, { claude?: string[]; dsh?: string[] }>
+    tokens: number[]
+    changed: number
+    clock: { now: number }
+    deps: ModelCatalogServiceDeps
+}
+
+const dirs: string[] = []
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** What a refused change comes back as, as plain data. */
+const refusal = (work: Promise<unknown>): Promise<{ name: string; code?: string; machines?: string[]; sourceId?: string; message: string }> =>
+    work.then(() => { throw new Error('not refused') }, (error: unknown) => {
+        const refused = error as { name: string; code?: string; message: string; extra?: Record<string, unknown> }
+        // What the route answers with: the code and what came with it, next to the message.
+        return { name: refused.name, code: refused.code, message: refused.message, ...(refused.extra ?? {}) }
+    })
+
+async function setup(): Promise<Harness> {
+    const dir = mkdtempSync(join(tmpdir(), 'hapi-catalog-lifecycle-'))
+    dirs.push(dir)
+    __resetSettingsReadCacheForTests()
+    const h: Harness = {
+        dir,
+        service: null as unknown as ModelCatalogService,
+        machines: new Map([['m-home', machine('m-home', { name: 'Home' })], ['m-work', machine('m-work', { name: 'Work' })]]),
+        reports: {},
+        probes: [],
+        listed: {},
+        tokens: [],
+        changed: 0,
+        clock: { now: 1_000 },
+        deps: null as unknown as ModelCatalogServiceDeps,
+    }
+    h.deps = {
+        dataDir: () => dir,
+        collect: async (machineId: string, _request: CollectModelSetupRequest) => {
+            const report = h.reports[machineId] ?? claudeOn(HOME_URL)
+            if (report instanceof Error) throw report
+            return structuredClone(report)
+        },
+        probe: async (machineId: string, request: ProbeModelSourcesRequest) => {
+            h.probes.push({ machineId, request })
+            const results = request.sources.map((source) => {
+                // A gateway lists its models for Claude Code; for dsh only when the test says so.
+                const lists = h.listed[source.id] ?? { claude: [`${source.id}-listed-claude`] }
+                return {
+                    id: source.id,
+                    claude: { state: 'reachable' as const, reasonCode: 'ok', ...(lists.claude ? { listedModelIds: lists.claude } : {}) },
+                    dsh: { state: 'reachable' as const, reasonCode: 'ok', ...(lists.dsh ? { listedModelIds: lists.dsh } : {}) },
+                }
+            })
+            return { results } satisfies ProbeModelSourcesResponse
+        },
+        listMachines: () => [...h.machines.values()],
+        getMachine: (machineId) => h.machines.get(machineId),
+        getSession: () => undefined,
+        onCatalogChanged: () => { h.changed += 1 },
+        now: () => h.clock.now,
+        relay: {
+            setCatalog: () => undefined,
+            tokenFor: () => { h.tokens.push(1); return 'token-of-this-session-0001' },
+            revokeAll: () => 0,
+            revokeSession: () => true,
+            recentCalls: () => [],
+        } as unknown as ModelRelayService,
+    }
+    h.service = new ModelCatalogService(h.deps)
+    await h.service.ensureLoaded()
+    return h
+}
+
+const stored = (h: Harness): ModelCatalog => JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')).modelCatalog as ModelCatalog
+const sourceAt = async (h: Harness, baseUrl: string) => (await h.service.status()).catalog!.sources.find((source) => source.baseUrl === baseUrl)!
+const rowOf = async (h: Harness, model: string, sourceId?: string) =>
+    (await h.service.status()).catalog!.models.find((row) => row.model === model && (sourceId === undefined || row.sourceId === sourceId))!
+
+describe('keeping the catalog tidy', () => {
+    beforeEach(() => { __resetSettingsReadCacheForTests() })
+    afterEach(() => {
+        __resetSettingsReadCacheForTests()
+        while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+    })
+
+    it('lets the owner delete a gateway nobody holds a key for, with its models; one some machine holds is refused, naming the machines', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const held = await sourceAt(h, HOME_URL)
+        const refused = await refusal(h.service.deleteSource(held.id))
+        expect(refused.name).toBe('ModelCatalogError')
+        expect(refused.code).toBe('gateway-in-use')
+        expect(refused.machines).toEqual(['m-home'])
+        expect(refused.message).toContain('m-home')
+        expect((await h.service.status()).catalog?.sources).toHaveLength(1)
+
+        // The machine moves to another address: the old gateway is left with nobody holding its key.
+        h.reports['m-home'] = claudeOn(NEW)
+        await h.service.collectMachine('m-home')
+        const old = await sourceAt(h, HOME_URL)
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.holds.claude).not.toBe(old.id)
+        const after = await h.service.deleteSource(old.id)
+        expect(after.catalog?.sources.map((source) => source.baseUrl)).toEqual([NEW])
+        expect(after.catalog?.models.every((row) => row.sourceId !== old.id)).toBe(true)
+        // Gone from the file too.
+        expect(stored(h).sources).toHaveLength(1)
+    })
+
+    it('lets the owner delete a model; one a machine still runs on is refused, naming the machine', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const home = await sourceAt(h, HOME_URL)
+        const inUse = await rowOf(h, 'm-1')
+        const listed = await rowOf(h, `${home.id}-listed-claude`)
+        // Added by hand and ticked: a row the owner may want gone.
+        await h.service.addModel({ sourceId: home.id, model: 'wrong-one' })
+        const wrong = await rowOf(h, 'wrong-one')
+
+        expect(await refusal(h.service.deleteModel(inUse.id))).toMatchObject({ code: 'model-in-use', machines: ['m-home'] })
+        // A model only listed, and one added by hand: gone.
+        const after = await h.service.deleteModel(listed.id)
+        expect(after.catalog?.models.some((row) => row.id === listed.id)).toBe(false)
+        expect((await h.service.deleteModel(wrong.id)).catalog?.models.some((row) => row.id === wrong.id)).toBe(false)
+        // A model the machine used to run on and no longer does (the owner never ticked it) can go too.
+        h.reports['m-home'] = claudeOn(HOME_URL, ['m-3', 'm-4'])
+        await h.service.collectMachine('m-home')
+        expect((await h.service.deleteModel(inUse.id)).catalog?.models.some((row) => row.id === inUse.id)).toBe(false)
+        await expect(h.service.deleteModel('m_zzzzzzzz')).rejects.toThrow('Model not found')
+    })
+
+    it('lets the owner move a gateway to another address, but not onto an address another gateway has', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-work')
+        h.reports['m-work'] = claudeOn(NEW)
+        await h.service.collectMachine('m-work')
+        const home = await sourceAt(h, HOME_URL)
+        const work = await sourceAt(h, NEW)
+        expect(await refusal(h.service.updateSource(home.id, { baseUrl: `${NEW}/` }))).toMatchObject({ code: 'gateway-exists', sourceId: work.id })
+
+        // Moved: the same gateway (sessions name it by id), with its models and ticks, at the new address.
+        await h.service.setShown({ ids: [(await rowOf(h, 'm-1')).id], shown: false })
+        const rowsBefore = (await h.service.status()).catalog!.models.filter((row) => row.sourceId === home.id).length
+        const moved = await h.service.updateSource(home.id, { baseUrl: 'https://moved.example.com/v1' })
+        expect(moved.catalog?.sources.find((source) => source.id === home.id)).toMatchObject({ baseUrl: 'https://moved.example.com/v1', name: 'Home的网关' })
+        expect(moved.catalog?.models.filter((row) => row.sourceId === home.id)).toHaveLength(rowsBefore)
+        expect(moved.catalog?.models.find((row) => row.model === 'm-1')).toMatchObject({ shownInPicker: false, tickChosen: true })
+        // The next read of the machine, now saying the new address, lands on the same gateway.
+        h.reports['m-home'] = claudeOn('https://moved.example.com/v1')
+        await h.service.collectMachine('m-home')
+        expect((await h.service.status()).catalog?.sources.map((source) => source.baseUrl).sort()).toEqual([NEW, 'https://moved.example.com/v1'].sort())
+        expect(work.id).toBe((await sourceAt(h, NEW)).id)
+    })
+
+    it('refuses a gateway name another gateway has; names it gives itself are unique too', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-work')
+        h.reports['m-work'] = claudeOn(NEW)
+        await h.service.collectMachine('m-work')
+        const home = await sourceAt(h, HOME_URL)
+        const work = await sourceAt(h, NEW)
+        expect(await refusal(h.service.updateSource(home.id, { name: work.name }))).toMatchObject({ code: 'name-taken' })
+        // The same name it already has is not a collision.
+        expect((await h.service.updateSource(home.id, { name: (await sourceAt(h, HOME_URL)).name })).catalog?.sources).toHaveLength(2)
+    })
+
+    it('stops showing the models of a gateway nobody holds a key for any more, unless the owner ticked them', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const home = await sourceAt(h, HOME_URL)
+        const untickedByOwner = await rowOf(h, 'm-1')
+        await h.service.setShown({ ids: [untickedByOwner.id], shown: true })
+        const listed = await rowOf(h, `${home.id}-listed-claude`)
+        await h.service.setShown({ ids: [listed.id], shown: true })
+
+        // The machine moves away: its old gateway has nobody left holding its key.
+        const oldId = home.id
+        h.reports['m-home'] = claudeOn(NEW)
+        await h.service.collectMachine('m-home')
+        const status = await h.service.status()
+        const rowsOfOld = (model: string) => status.catalog!.models.filter((row) => row.model === model && row.sourceId === oldId)
+        // Shown only because the machine used them: not shown any more.
+        expect(rowsOfOld('m-2').map((row) => [row.shownInPicker, row.tickChosen])).toEqual([[false, undefined]])
+        // The owner's ticks are theirs: kept.
+        expect(rowsOfOld('m-1').map((row) => [row.shownInPicker, row.tickChosen])).toEqual([[true, true]])
+        expect(rowsOfOld(`${oldId}-listed-claude`).map((row) => [row.shownInPicker, row.tickChosen])).toEqual([[true, true]])
+        // The gateway the machine moved to shows what it runs on, as before.
+        expect(status.catalog!.models.filter((row) => row.sourceId !== oldId && row.shownInPicker).length).toBeGreaterThan(0)
+    })
+
+    it('drops the models a gateway no longer lists when it is discovered again, unless the owner ticked them: those stay, marked missing', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const home = await sourceAt(h, HOME_URL)
+        h.listed[home.id] = { claude: ['listed-a', 'listed-b'] }
+        await h.service.probeMachine('m-home', true)
+        expect((await h.service.status()).catalog?.models.map((row) => row.model)).toEqual(expect.arrayContaining(['listed-a', 'listed-b']))
+        const ticked = await rowOf(h, 'listed-b')
+        await h.service.setShown({ ids: [ticked.id], shown: true })
+
+        // The gateway lists something else now.
+        h.clock.now += 60_000
+        h.listed[home.id] = { claude: ['listed-c'] }
+        await h.service.discover(home.id, 'm-home')
+        const after = await h.service.status()
+        const byModel = Object.fromEntries(after.catalog!.models.map((row) => [row.model, row]))
+        expect(byModel['listed-a']).toBeUndefined()
+        expect(byModel['listed-b']).toMatchObject({ shownInPicker: true, tickChosen: true, missing: true })
+        expect(byModel['listed-c']).toMatchObject({ shownInPicker: false, origin: 'discovered' })
+        expect(byModel['m-1']?.missing).toBeUndefined()
+        // Listed again: the mark goes.
+        h.clock.now += 60_000
+        h.listed[home.id] = { claude: ['listed-b', 'listed-c'] }
+        await h.service.discover(home.id, 'm-home')
+        expect((await rowOf(h, 'listed-b'))?.missing).toBeUndefined()
+        expect((await rowOf(h, 'listed-b'))?.shownInPicker).toBe(true)
+    })
+})
+
+describe('what the hub hands out', () => {
+    beforeEach(() => { __resetSettingsReadCacheForTests() })
+    afterEach(() => {
+        __resetSettingsReadCacheForTests()
+        while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+    })
+
+    /** Two dsh gateways of other machines, `count` models each, on a machine whose own dsh routes another tool wrote. */
+    function catalogWith(count: number): ModelCatalog {
+        const models: ModelCatalogModel[] = []
+        for (let i = 0; i < count; i += 1) {
+            models.push({ id: `m_${String(i).padStart(8, '0')}`, sourceId: 'src_aaaaaaab', model: `a-${i}`, agents: ['dsh'], shownInPicker: i < 3, origin: 'discovered' })
+            models.push({ id: `m_${String(i + 100000).padStart(8, '0')}`, sourceId: 'src_aaaaaaac', model: `b-${i}`, agents: ['dsh'], shownInPicker: false, origin: 'discovered' })
+        }
+        models.push({ id: 'm_ffffffff', sourceId: 'src_aaaaaaaa', model: 'own-model', agents: ['dsh'], shownInPicker: true, origin: 'machine' })
+        return {
+            revision: 1,
+            updatedAt: 1,
+            sources: [
+                { id: 'src_aaaaaaaa', name: 'Own', baseUrl: 'http://127.0.0.1:1', dsh: {}, discoveredAt: null, machineId: 'm-work' },
+                { id: 'src_aaaaaaab', name: 'A', baseUrl: 'https://a.example.com', dsh: {}, discoveredAt: 1 },
+                { id: 'src_aaaaaaac', name: 'B', baseUrl: 'https://b.example.com', dsh: {}, discoveredAt: 1 },
+            ],
+            models,
+            machines: {
+                'm-work': {
+                    name: 'Work', collectedAt: 1, readWith: 3,
+                    dsh: { status: 'routes', defaultModelId: 'own-model', ownSourceId: 'src_aaaaaaaa', ownLlmConfig: { maxTokens: 1 }, ownModels: [{ id: 'own-model' }], ownRoutes: [] },
+                },
+                'm-home': {
+                    name: 'Home', collectedAt: 1, readWith: 3,
+                    dsh: { status: 'managed', defaultModelId: 'a-0', ownSourceId: 'src_aaaaaaab', ownModels: [{ id: 'a-0' }], ownLlmConfig: { maxTokens: 1 }, ownRoutes: [{ routeId: 'llm-deepseek', displayName: 'A', sourceId: 'src_aaaaaaab', models: [{ id: 'a-0' }] }] },
+                },
+            },
+        }
+    }
+
+    async function setupWith(count: number): Promise<Harness> {
+        const h = await setup()
+        writeSettings(h, { modelCatalog: catalogWith(count) })
+        h.service = new ModelCatalogService(h.deps)
+        await h.service.ensureLoaded()
+        return h
+    }
+    const writeSettings = (h: Harness, settings: Record<string, unknown>): void => {
+        writeFileSync(getSettingsFile(h.dir), JSON.stringify(settings))
+        __resetSettingsReadCacheForTests()
+    }
+
+    for (const count of [200, 240]) {
+        it(`hands a dsh session on the machine with its own routes a plan the contract accepts (${count * 2} models under the fixed route)`, async () => {
+            const h = await setupWith(count)
+            const plan = await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 'sess-1', purpose: 'spawn' })
+            expect(plan?.launch).toBeDefined()
+            expect(ModelLaunchPlanSchema.safeParse(plan!.launch).success).toBe(true)
+        })
+    }
+
+    for (const count of [251, 300]) {
+        it(`does not hand out a plan the contract would refuse (${count * 2} models under the fixed route): the session starts as without the catalog, and no token is asked for`, async () => {
+            const h = await setupWith(count)
+            const errors: string[] = []
+            const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+            try {
+                const plan = await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 'sess-1', purpose: 'spawn' })
+                // As when the catalog does not answer for a machine: the session starts the way it did before the catalog.
+                expect(plan).toEqual({ sourceId: null, ownGateway: false })
+                expect(h.tokens).toEqual([])
+                expect(errors.join('\n')).toContain('launch plan')
+            } finally {
+                spy.mockRestore()
+            }
+        })
+    }
+
+    it('picks for a launch plan the models it can carry: the current one first, then the ticked ones, then the rest', async () => {
+        const { pickPlanModels } = await import('../config/modelCatalog')
+        const candidates = Array.from({ length: 600 }, (_unused, i) => `m-${i}`)
+        const picked = pickPlanModels(candidates, (model) => model === 'm-599', (model) => Number(model.slice(2)) >= 500, 500)
+        expect(picked).toHaveLength(500)
+        // The current one first, then the other ticked ones (in their order), then the rest — and nothing twice.
+        expect(picked.slice(0, 100)).toEqual(['m-599', ...Array.from({ length: 99 }, (_unused, i) => `m-${500 + i}`)])
+        expect(picked.slice(100, 103)).toEqual(['m-0', 'm-1', 'm-2'])
+        expect(new Set(picked).size).toBe(500)
+        expect(picked).not.toContain('m-401')
+        // Everything fits: the order is kept.
+        expect(pickPlanModels(['a', 'b', 'c'], () => false, () => true, 500)).toEqual(['a', 'b', 'c'])
+    })
+
+})

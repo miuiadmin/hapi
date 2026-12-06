@@ -185,6 +185,11 @@ export const ModelCatalogModelSchema = z.object({
      * theirs: reading a machine again leaves it as it is.
      */
     tickChosen: z.boolean().optional(),
+    /**
+     * The gateway no longer lists this model (the owner ticked it, so it was kept
+     * rather than dropped). Gone as soon as a gateway lists it again.
+     */
+    missing: z.boolean().optional(),
     origin: z.enum(['machine', 'discovered', 'manual']),
 })
 
@@ -452,6 +457,24 @@ export const CLAUDE_LAUNCH_BLANK_ENV_KEYS = [
 
 // ---------------------------------------------------------------------------
 
+/**
+ * What a launch plan may carry, and how it relates to what the catalog may
+ * hold (64 gateways, 4000 models, 4000 in one model list):
+ * - `relaySources` (64) is the catalog's number of gateways: every gateway fits.
+ * - `routes` (32) is half of that: a dsh session mounts at most 32 gateways as
+ *   routes. The planner puts the machine's own and held gateways first.
+ * - `routeModels` (2000) is half of the catalog's models: one route (and the
+ *   machine's own) carries at most 2000 models, while one gateway may list
+ *   4000. The planner cuts each list: the session's model, then the ticked ones.
+ * - `fixedModels` (500) is an eighth: the pointed fixed route carries at most
+ *   500 models, while the catalog may hold 4000 dsh models across its
+ *   gateways. The planner cuts the same way, then the rest.
+ * So what the catalog can hold, a plan either carries or cuts by a known
+ * rule — and the hub checks every plan against these before it asks for the
+ * session's token; one that does not fit is not handed out.
+ */
+export const MODEL_LAUNCH_LIMITS = { relaySources: 64, routes: 32, routeModels: 2000, fixedModels: 500 } as const
+
 export const ModelLaunchPlanSchema = z.object({
     catalogRevision: z.number().int().min(1),
     claude: z.object({
@@ -467,7 +490,7 @@ export const ModelLaunchPlanSchema = z.object({
         /** The machine's fixed route, spoken to as the machine itself does; its key stays where the machine keeps it. */
         own: z.object({
             config: z.record(z.string(), z.unknown()),
-            models: z.array(DshModelEntrySchema).max(2000),
+            models: z.array(DshModelEntrySchema).max(MODEL_LAUNCH_LIMITS.routeModels),
         }).strict().optional(),
         routes: z.array(z.object({
             route: z.string().regex(CATALOG_DSH_ROUTE_PATTERN),
@@ -479,12 +502,12 @@ export const ModelLaunchPlanSchema = z.object({
             api: DshProtocolSchema.optional(),
             /** What the route that filed the gateway said besides these fields (for example `reasoning`), written as it was. */
             provider: z.record(z.string(), z.unknown()).optional(),
-            models: z.array(DshModelEntrySchema).max(2000),
+            models: z.array(DshModelEntrySchema).max(MODEL_LAUNCH_LIMITS.routeModels),
             /** The definitions of the models as the machine's route has them, by id: written as they are in place of the typed entry. */
             rawModels: z.record(z.string(), z.unknown()).optional(),
             /** This machine holds a key for the gateway. */
             keyHere: z.boolean(),
-        }).strict()).max(32),
+        }).strict()).max(MODEL_LAUNCH_LIMITS.routes),
         /**
          * A machine whose own dsh routes another tool wrote: that row is left
          * alone, and the fixed route is pointed at the session's proxy with
@@ -493,7 +516,7 @@ export const ModelLaunchPlanSchema = z.object({
          * (nothing secret in it): what the route is back to once this is off.
          */
         fixed: z.object({
-            models: z.array(FixedRouteModelSchema).max(500),
+            models: z.array(FixedRouteModelSchema).max(MODEL_LAUNCH_LIMITS.fixedModels),
             original: z.record(z.string(), z.unknown()),
         }).strict().optional(),
     }).strict().optional(),
@@ -505,7 +528,7 @@ export const ModelLaunchPlanSchema = z.object({
     relay: z.object({
         token: z.string().min(16).max(256),
         /** The gateways the token is good for. */
-        sources: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).min(1).max(64),
+        sources: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).min(1).max(MODEL_LAUNCH_LIMITS.relaySources),
     }).strict().optional(),
 }).strict()
 
@@ -673,6 +696,12 @@ export type ModelCallAuditResponse = z.infer<typeof ModelCallAuditResponseSchema
 
 export const UpdateModelCatalogSourceRequestSchema = z.object({
     name: optionalTrimmedString(64),
+    /**
+     * Move the gateway to another address: it keeps its id (sessions name it
+     * by that), its models and its ticks. Another gateway must not already
+     * have the address (409 `gateway-exists`).
+     */
+    baseUrl: gatewayUrl.optional(),
     fastModel: z.preprocess(
         (value) => (typeof value === 'string' && value.trim() === '' ? null : value),
         z.string().trim().min(1).max(256).nullable().optional()

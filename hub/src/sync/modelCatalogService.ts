@@ -2,6 +2,7 @@ import { MACHINE_CAPABILITIES, type AgentFlavor } from '@hapi/protocol'
 import {
     MODEL_CATALOG_READ_VERSION,
     MODEL_RELAY_AUDIT_DAYS,
+    ModelLaunchPlanSchema,
     claudeModelString,
     type AddModelCatalogModelRequest,
     type CollectModelSetupRequest,
@@ -25,10 +26,17 @@ import type { ClaudeModelsResponse, DshModelsResponse } from '@hapi/protocol/api
 import {
     disableModelCatalog,
     machineReportOf,
+    machinesHoldingOf,
+    machinesUsingModel,
     mergeCollectedSetup,
     mergeProbedModels,
     readModelCatalog,
     readModelCatalogDisabled,
+    readdressSource,
+    gatewayNameTaken,
+    normalizeGatewayUrl,
+    removeModel,
+    removeSource,
     updateModelCatalog,
     upsertModel,
     type ModelCatalogMutation,
@@ -478,12 +486,17 @@ export class ModelCatalogService {
             await this.commit((current) => {
                 if (!current) return null
                 let next = current
+                // The latest list each machine got from a gateway: what no holder's list has any more is dropped.
+                const listedBy = (machineId: string, sourceId: string, agent: ModelCatalogAgent): string[] | undefined => {
+                    const probe = this.reachability.get(machineId, sourceId)?.[agent]
+                    return probe?.state === 'reachable' && probe.listedModelIds?.length ? probe.listedModelIds : undefined
+                }
                 for (const result of response.results) {
                     if (result.claude.state === 'reachable' && result.claude.listedModelIds?.length) {
-                        next = mergeProbedModels(next, result.id, 'claude', result.claude.listedModelIds, this.now()).catalog
+                        next = mergeProbedModels(next, result.id, 'claude', result.claude.listedModelIds, this.now(), (machineId) => listedBy(machineId, result.id, 'claude')).catalog
                     }
                     if (result.dsh.state === 'reachable' && result.dsh.listedModelIds?.length) {
-                        next = mergeProbedModels(next, result.id, 'dsh', result.dsh.listedModelIds, this.now()).catalog
+                        next = mergeProbedModels(next, result.id, 'dsh', result.dsh.listedModelIds, this.now(), (machineId) => listedBy(machineId, result.id, 'dsh')).catalog
                     }
                 }
                 return { catalog: next, result: null }
@@ -546,6 +559,14 @@ export class ModelCatalogService {
             // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
             ...(ctx.purpose === 'switch' && session ? { canRelay: session.metadata?.capabilities?.modelRelay === true } : {}),
         })
+        // A plan the contract would refuse is never handed out: the runner would refuse the whole session
+        // ("Invalid session launch plan"). Checked before a session token is asked for.
+        if (plan.launch && !ModelLaunchPlanSchema.safeParse(plan.launch).success) {
+            const issues = ModelLaunchPlanSchema.safeParse(plan.launch)
+            const why = issues.success ? '' : (issues.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).slice(0, 3).join('; '))
+            console.error(`[MODEL CATALOG] the launch plan for a ${ctx.agent} session on machine ${ctx.machineId} does not fit the contract (${why}); it is not handed out and the session starts as without the catalog`)
+            return { sourceId: null, ownGateway: false }
+        }
         const { relay: needed, ...rest } = plan
         if (!needed || !plan.launch || !ctx.sessionId) return rest
         const relay = this.deps.relay
@@ -647,6 +668,10 @@ export class ModelCatalogService {
         }
     }
 
+    private logChange(what: string): void {
+        console.log(`[MODEL CATALOG] the hub owner ${what}`)
+    }
+
     async updateSource(sourceId: string, patch: UpdateModelCatalogSourceRequest): Promise<ModelCatalogStatusResponse> {
         this.assertServable()
         const touchesClaude = patch.fastModel !== undefined || patch.context1m !== undefined
@@ -655,6 +680,13 @@ export class ModelCatalogService {
             const next = copyOf(current)
             const source = next.sources.find((candidate) => candidate.id === sourceId)
             if (!source) throw new Error('Gateway not found')
+            if (patch.name && gatewayNameTaken(next, patch.name, sourceId)) {
+                throw new ModelCatalogError('name-taken', `Another gateway is named "${patch.name}" already`)
+            }
+            if (patch.baseUrl !== undefined) {
+                const moved = readdressSource(next, sourceId, patch.baseUrl)
+                if (!moved.moved) throw new ModelCatalogError('gateway-exists', `Another gateway already has the address ${normalizeGatewayUrl(patch.baseUrl)}`, 409, { sourceId: moved.takenBy })
+            }
             // Which machines hold a key is read from the machines; there is no key here to give.
             if (touchesClaude && !source.claude) throw new Error('Claude Code does not use this gateway')
             if (patch.name) source.name = patch.name
@@ -665,6 +697,49 @@ export class ModelCatalogService {
             }
             return { catalog: next, result: null }
         })
+        return await this.status()
+    }
+
+    /** Delete a gateway and the models under it. Only one no machine holds a key for: the others say which machines (`gateway-in-use`). */
+    async deleteSource(sourceId: string): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
+        let deleted: { name: string; models: number } | null = null
+        await this.commit((current) => {
+            if (!current) return null
+            const next = copyOf(current)
+            const source = next.sources.find((candidate) => candidate.id === sourceId)
+            if (!source) throw new Error('Gateway not found')
+            const holders = machinesHoldingOf(next, sourceId)
+            if (holders.length > 0) {
+                throw new ModelCatalogError('gateway-in-use', `This gateway's key is held by ${holders.join(', ')}: have those machines use another address (or forget them) before deleting it`, 409, { machines: holders })
+            }
+            deleted = { name: source.name, models: removeSource(next, sourceId) }
+            return { catalog: next, result: null }
+        })
+        if (deleted) this.logChange(`deleted gateway ${sourceId} ("${deleted.name}") and its ${deleted.models} model(s)`)
+        return await this.status()
+    }
+
+    /** Delete one model. One a machine still uses would come back at that machine's next read: refused (`model-in-use`), naming the machines. */
+    async deleteModel(id: string): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
+        let deleted: { model: string; sourceId: string } | null = null
+        await this.commit((current) => {
+            if (!current) return null
+            const next = copyOf(current)
+            const row = next.models.find((candidate) => candidate.id === id)
+            if (!row) throw new Error('Model not found')
+            if (row.origin === 'machine') {
+                const users = machinesUsingModel(next, row)
+                if (users.length > 0) {
+                    throw new ModelCatalogError('model-in-use', `This model is still used on ${users.join(', ')} and would come back at their next read: untick it instead`, 409, { machines: users })
+                }
+            }
+            deleted = { model: row.model, sourceId: row.sourceId }
+            removeModel(next, id)
+            return { catalog: next, result: null }
+        })
+        if (deleted) this.logChange(`deleted model ${id} ("${deleted.model}" of gateway ${deleted.sourceId})`)
         return await this.status()
     }
 
