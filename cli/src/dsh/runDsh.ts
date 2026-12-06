@@ -10,7 +10,7 @@ import {
     applyFixedRouteKeyToEnv,
     cleanupCatalogDshOverlay,
     perSessionCatalogDshOverlayPath,
-    readSessionLaunchFromEnv,
+    readSessionLaunch,
     recordFixedRoute,
     writeCatalogDshOverlay,
 } from '@/agentModelConfig/sessionLaunch'
@@ -53,8 +53,10 @@ export async function runDsh(opts: {
     const startedBy = opts.startedBy ?? 'terminal'
     const startingMode = 'remote' as const
 
-    // Read and immediately delete HAPI_MODEL_LAUNCH: the hub's plan (which carries no key) is not for children.
-    const initialLaunch = await readSessionLaunchFromEnv()
+    // Read the hub's plan (which carries no key). The runner put it on this process's standard input — never in
+    // its environment, which the OS keeps readable for as long as the process lives — and ended it; started any
+    // other way, nothing is read.
+    const initialLaunch = await readSessionLaunch({ startedBy })
     let sessionModelProxy: SessionModelProxy | null = null
     // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
     onTurnAborted(() => { sessionModelProxy?.abortInFlight() })

@@ -1,0 +1,352 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
+import { handLaunchPlanToWrapper, launchPlanStdio } from '@/agentModelConfig/launchHandover'
+import type { startRunnerControlServer } from './controlServer'
+
+// How the runner starts a session's wrapper, exercised through the real runner closure.
+// The hub's plan carries the session's token: it goes in over the wrapper's standard
+// input and never into its environment, which the operating system keeps as it was at
+// exec for as long as the process lives, readable by any process of the same user.
+
+const mocks = vi.hoisted(() => ({
+    controlServer: vi.fn(),
+    readRuntimes: vi.fn(),
+    findRuntime: vi.fn(),
+    reapOrphans: vi.fn<typeof import('./orphanReap')['reapRunnerSpawnedOrphans']>(),
+    kill: vi.fn(),
+    isProcessAlive: vi.fn<(pid: number) => boolean>(() => true),
+    spawnHappyCLI: vi.fn(),
+    warn: vi.fn(),
+}))
+
+vi.mock('./controlServer', () => ({ startRunnerControlServer: mocks.controlServer }))
+vi.mock('./controlClient', () => ({
+    isRunnerRunningCurrentlyInstalledHappyVersion: async () => false,
+    stopRunner: async () => {},
+    getInstalledCliMtimeMs: () => undefined,
+    waitForRunnerHandoff: async () => false,
+    cleanupRunnerState: async () => {},
+}))
+vi.mock('@/persistence', async importOriginal => ({
+    ...await importOriginal<typeof import('@/persistence')>(),
+    acquireRunnerLock: async () => ({}),
+    releaseRunnerLock: async () => {},
+}))
+vi.mock('@/ui/auth', () => ({ authAndSetupMachineIfNeeded: async () => ({ machineId: 'machine' }) }))
+vi.mock('@/ui/logger', () => ({
+    logger: {
+        debug: () => {},
+        debugLargeJson: () => {},
+        warn: mocks.warn,
+    },
+}))
+vi.mock('@/ui/doctor', () => ({ getEnvironmentInfo: () => ({}) }))
+vi.mock('@/agent/agentAvailability', () => ({ getAgentAvailability: () => ({ available: true }), agentUnavailableMessage: () => '' }))
+vi.mock('@/modules/common/cursorModelsPrewarm', () => ({ scheduleCursorModelsPrewarm: () => {} }))
+vi.mock('@/codex/shared/registry', () => ({
+    readRuntimes: mocks.readRuntimes,
+    findRuntime: mocks.findRuntime,
+    runtimeAuthHash: () => 'test-auth',
+    runtimeMayBeAlive: () => true,
+}))
+vi.mock('@/runner/orphanReap', () => ({
+    reapRunnerSpawnedOrphans: mocks.reapOrphans,
+    findStopSessionOrphanTargets: vi.fn(),
+    listWindowsProcessesWithCommandLine: vi.fn(),
+}))
+vi.mock('@/utils/process', async importOriginal => ({
+    ...await importOriginal<typeof import('@/utils/process')>(),
+    isWindows: () => false,
+    isProcessAlive: mocks.isProcessAlive,
+    getProcessStartMarker: () => 'generation',
+    getProcessThreadGroupId: () => null,
+    killProcess: mocks.kill,
+    killProcessTreeByPid: mocks.kill,
+    killProcessByChildProcess: mocks.kill,
+}))
+vi.mock('@/utils/spawnHappyCLI', () => ({ spawnHappyCLI: mocks.spawnHappyCLI }))
+vi.mock('@/api/api', () => ({
+    ApiClient: {
+        create: async () => ({
+            getOrCreateMachine: async () => ({ id: 'machine-1' }),
+            machineSyncClient: () => ({
+                setRPCHandlers: vi.fn(),
+                connect: vi.fn(),
+                shutdown: vi.fn(),
+                updateRunnerState: async () => {},
+                reportSessionChildExited: vi.fn(),
+            }),
+        }),
+    },
+}))
+
+import { configuration } from '@/configuration'
+import { startRunner } from './run'
+
+type RunnerHandlers = Parameters<typeof startRunnerControlServer>[0]
+type SpawnOptions = { stdio: unknown; env: NodeJS.ProcessEnv }
+
+const TOKEN = 'sess-token-0123456789abcdef'
+const HUB_ENTRY = 'https://hub.example.com'
+const PLAN = {
+    catalogRevision: 7,
+    claude: {
+        sourceId: 'src_bbbbbbbb',
+        baseUrl: 'https://gw-b.example.com',
+        env: { ANTHROPIC_MODEL: 'made-up-model' },
+        keyHere: false,
+    },
+    relay: { token: TOKEN, sources: ['src_bbbbbbbb'] },
+}
+
+/** The pipe the runner writes the plan into, as a child's `stdin`: what was written, whether it was ended; an error can be made to come out of it. */
+type FakeStdin = EventEmitter & { written: string[]; ended: boolean; failWith: NodeJS.ErrnoException | null; end: (...args: unknown[]) => void }
+function makeFakeStdin(): FakeStdin {
+    const stdin = new EventEmitter() as FakeStdin
+    stdin.written = []
+    stdin.ended = false
+    stdin.failWith = null
+    stdin.end = (...args: unknown[]) => {
+        stdin.written.push(...args.filter((arg): arg is string => typeof arg === 'string'))
+        stdin.ended = true
+        if (stdin.failWith) {
+            const error = stdin.failWith
+            process.nextTick(() => stdin.emit('error', error))
+        }
+    }
+    return stdin
+}
+
+type FakeChild = EventEmitter & { pid: number; stdin: FakeStdin; stderr: EventEmitter }
+
+function makeFakeChild(pid: number): FakeChild {
+    const child = new EventEmitter() as FakeChild
+    child.pid = pid
+    child.stderr = new EventEmitter()
+    child.stdin = makeFakeStdin()
+    return child
+}
+
+describe('the runner hands a session its launch plan on standard input', () => {
+    let handlers: RunnerHandlers
+    let runnerPromise: Promise<void>
+    let home: string
+    let captured: Error
+
+    beforeAll(async () => {
+        home = mkdtempSync(join(tmpdir(), 'hapi-launch-handover-'))
+        captured = new Error('runner stopped after control handlers captured')
+        handlers = {} as RunnerHandlers
+        mocks.controlServer.mockImplementation(async (capturedHandlers: RunnerHandlers) => {
+            handlers = capturedHandlers
+            return { port: 0, stop: async () => {} }
+        })
+        vi.spyOn(process, 'on').mockReturnValue(process)
+        vi.spyOn(process, 'exit').mockImplementation(() => { throw captured })
+        vi.stubEnv('HAPI_RUNNER_HANDOFF_FROM_PID', '')
+        vi.stubEnv('HAPI_RUNNER_HEARTBEAT_INTERVAL', '3600000')
+        vi.stubEnv('HAPI_DISABLE_VERSION_HANDOFF', '1')
+        vi.stubEnv('HAPI_API_FALLBACK_URLS', '')
+        Object.defineProperty(configuration, 'runnerStateFile', { value: join(home, 'runner.json'), configurable: true })
+        runnerPromise = startRunner()
+        await vi.waitFor(() => expect(handlers.spawnSession).toBeTypeOf('function'))
+    })
+
+    afterAll(async () => {
+        handlers.requestShutdown()
+        await expect(runnerPromise).rejects.toBe(captured)
+        vi.restoreAllMocks()
+        vi.unstubAllEnvs()
+        rmSync(home, { recursive: true, force: true })
+    })
+
+    beforeEach(() => {
+        vi.clearAllMocks()
+        mocks.readRuntimes.mockResolvedValue([])
+        mocks.findRuntime.mockResolvedValue(undefined)
+        mocks.reapOrphans.mockResolvedValue(null)
+        mocks.kill.mockResolvedValue(true)
+        mocks.isProcessAlive.mockImplementation(() => true)
+        mocks.spawnHappyCLI.mockImplementation(() => { throw new Error('no child queued for spawn') })
+    })
+
+    // The spawn registers its child asynchronously (workspace validation runs
+    // first), so the confirming webhook is retried until the awaiter resolves.
+    async function confirmSpawn(spawnPromise: Promise<unknown>, sessionId: string, pid: number): Promise<void> {
+        const metadata = {
+            path: home,
+            host: 'localhost',
+            machineId: 'machine',
+            hostPid: pid,
+            startedBy: 'runner',
+            lifecycleState: 'running',
+        }
+        let settled = false
+        void spawnPromise.then(() => { settled = true }, () => { settled = true })
+        const deadline = Date.now() + 4_000
+        while (!settled && Date.now() < deadline) {
+            handlers.onHappySessionWebhook(sessionId, metadata as never)
+            await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        if (!settled) throw new Error(`Spawn ${sessionId} was not confirmed by webhook`)
+    }
+
+    async function spawnWithPlan(): Promise<{ child: FakeChild; options: SpawnOptions; result: unknown }> {
+        const child = makeFakeChild(7100)
+        mocks.spawnHappyCLI.mockImplementation(() => child)
+        const spawnPromise = handlers.spawnSession({
+            directory: home,
+            agent: 'claude',
+            existingSessionId: 'sess-plan',
+            launch: PLAN,
+            hubEntry: HUB_ENTRY,
+        })
+        await confirmSpawn(spawnPromise, 'sess-plan', 7100)
+        const result = await spawnPromise
+        const options = mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions
+        return { child, options, result }
+    }
+
+    it('a session with a plan gets it on a pipe, ended; its environment has the entry but no plan and no token', async () => {
+        const { child, options, result } = await spawnWithPlan()
+
+        expect(result).toEqual({ type: 'success', sessionId: 'sess-plan' })
+        // Standard input is the pipe the plan is written into.
+        expect(options.stdio).toEqual(['pipe', 'pipe', 'pipe'])
+        expect(child.stdin.written.join('')).toBe(JSON.stringify(PLAN))
+        expect(child.stdin.ended).toBe(true)
+        // The environment the child is started with: the hub's entry (no secret), and no plan.
+        expect(HAPI_MODEL_LAUNCH_ENV in options.env).toBe(false)
+        expect(options.env[HAPI_HUB_ENTRY_ENV]).toBe(HUB_ENTRY)
+        const environment = JSON.stringify(options.env)
+        expect(environment).not.toContain(TOKEN)
+        expect(environment).not.toContain('"relay"')
+        expect(mocks.warn).not.toHaveBeenCalled()
+    })
+
+    it('a session without a plan is started as before: nothing on its standard input, no entry named', async () => {
+        const child = makeFakeChild(7101)
+        mocks.spawnHappyCLI.mockImplementation(() => child)
+        const spawnPromise = handlers.spawnSession({ directory: home, agent: 'claude', existingSessionId: 'sess-plain' })
+        await confirmSpawn(spawnPromise, 'sess-plain', 7101)
+        await expect(spawnPromise).resolves.toEqual({ type: 'success', sessionId: 'sess-plain' })
+
+        const options = mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions
+        expect(options.stdio).toEqual(['ignore', 'pipe', 'pipe'])
+        expect(HAPI_MODEL_LAUNCH_ENV in options.env).toBe(false)
+        expect(HAPI_HUB_ENTRY_ENV in options.env).toBe(false)
+        expect(child.stdin.ended).toBe(false)
+    })
+
+    it('a pipe that cannot take the plan is said in one line (never the plan), and the session still starts', async () => {
+        const child = makeFakeChild(7102)
+        child.stdin.failWith = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+        mocks.spawnHappyCLI.mockImplementation(() => child)
+        const spawnPromise = handlers.spawnSession({
+            directory: home,
+            agent: 'claude',
+            existingSessionId: 'sess-broken-pipe',
+            launch: PLAN,
+            hubEntry: HUB_ENTRY,
+        })
+        await confirmSpawn(spawnPromise, 'sess-broken-pipe', 7102)
+        await expect(spawnPromise).resolves.toEqual({ type: 'success', sessionId: 'sess-broken-pipe' })
+        await vi.waitFor(() => expect(mocks.warn).toHaveBeenCalledOnce())
+        const warning = String(mocks.warn.mock.calls[0]![0])
+        expect(warning).toMatch(/launch plan could not be handed over/)
+        expect(warning).toMatch(/EPIPE/)
+        expect(warning).not.toContain(TOKEN)
+        // The plan is in no environment either way.
+        expect(HAPI_MODEL_LAUNCH_ENV in (mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions).env).toBe(false)
+    })
+})
+
+/**
+ * What the operating system kept of a live process's initial environment,
+ * read once the process is running (its marker is in what is shown): right
+ * after the spawn nothing of it is there yet. macOS shows it after the command
+ * line (`ps -E`) and only for processes of binaries that are not Apple's own —
+ * which is why the processes here run on the test's own runtime —; Linux keeps
+ * it in a file of its own.
+ */
+async function processEnvironmentOf(pid: number, marker: string): Promise<string | null> {
+    const read = (): string => {
+        if (process.platform === 'linux') {
+            try { return readFileSync(`/proc/${pid}/environ`, 'utf8') } catch { return '' }
+        }
+        try { return execFileSync('ps', ['-E', '-p', String(pid), '-o', 'command='], { encoding: 'utf8' }) } catch { return '' }
+    }
+    const deadline = Date.now() + 5_000
+    for (;;) {
+        const kept = read()
+        if (kept.includes(marker)) return kept
+        if (Date.now() > deadline) return null
+        await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+}
+
+const describeWhereTheOsShowsIt = ['darwin', 'linux'].includes(process.platform) ? describe : describe.skip
+
+describeWhereTheOsShowsIt('a real wrapper process started the way the runner starts one', () => {
+    const children: ChildProcess[] = []
+    const dirs: string[] = []
+    /** Reads its standard input to its end into a file, then stays alive: what a wrapper does with the plan first. */
+    const READER = "const fs=require('node:fs');const chunks=[];process.stdin.on('data',c=>chunks.push(c));process.stdin.on('end',()=>fs.writeFileSync(process.env.HAPI_LAUNCH_PROBE_OUT,Buffer.concat(chunks)));setInterval(()=>{},1000)"
+    const STAYS_ALIVE = "setInterval(()=>{},1000)"
+
+    async function stop(child: ChildProcess): Promise<void> {
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL')
+            await new Promise<void>((resolve) => { child.once('exit', () => resolve()); setTimeout(resolve, 2_000) })
+        }
+    }
+
+    afterAll(async () => {
+        for (const child of children) await stop(child)
+        while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+    })
+
+    it('gets the plan on its standard input, and what the OS kept of its environment holds no plan and no token', async (ctx) => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-launch-real-'))
+        dirs.push(dir)
+        const env = { PATH: '/usr/bin:/bin', HAPI_LAUNCH_PROBE: '1', HAPI_LAUNCH_PROBE_OUT: join(dir, 'plan.txt') }
+
+        // Control, the old way: a process started with the plan in its environment does show it.
+        const old = spawn(process.execPath, ['-e', STAYS_ALIVE], { stdio: 'ignore', env: { ...env, [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(PLAN) } })
+        children.push(old)
+        const keptOld = await processEnvironmentOf(old.pid!, 'HAPI_LAUNCH_PROBE=')
+        if (keptOld === null) {
+            await stop(old)
+            ctx.skip()
+            return
+        }
+        expect(keptOld).toContain(`${HAPI_MODEL_LAUNCH_ENV}=`)
+        expect(keptOld).toContain('"relay"')
+        await stop(old)
+
+        const child = spawn(process.execPath, ['-e', READER], { stdio: [launchPlanStdio(PLAN), 'ignore', 'ignore'], env })
+        children.push(child)
+        handLaunchPlanToWrapper(child, PLAN)
+        await vi.waitFor(() => {
+            expect(existsSync(join(dir, 'plan.txt'))).toBe(true)
+            expect(readFileSync(join(dir, 'plan.txt'), 'utf8')).toBe(JSON.stringify(PLAN))
+        }, { timeout: 10_000, interval: 20 })
+
+        // The process is alive and past its reading: this is its initial environment, not a transient one.
+        const kept = await processEnvironmentOf(child.pid!, 'HAPI_LAUNCH_PROBE=')
+        expect(kept).not.toBeNull()
+        expect(kept).not!.toContain(`${HAPI_MODEL_LAUNCH_ENV}=`)
+        expect(kept).not.toContain('"relay"')
+        expect(kept).not.toContain(TOKEN)
+    })
+
+    it('a wrapper without a plan gets nothing on its standard input', () => {
+        expect(launchPlanStdio(undefined)).toBe('ignore')
+        expect(launchPlanStdio(PLAN)).toBe('pipe')
+    })
+})

@@ -11,7 +11,7 @@ import { withBotCliAllowedTools } from '@/modules/bot/allowedTools';
 import { isBotSession } from '@/modules/bot/replyVia';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings';
-import { filterClaudeLaunchEnv, readSessionLaunchFromEnv } from '@/agentModelConfig/sessionLaunch';
+import { filterClaudeLaunchEnv, readSessionLaunch } from '@/agentModelConfig/sessionLaunch';
 import { onTurnAborted } from '@/agentModelConfig/turnAbort';
 import {
     SessionModelProxy,
@@ -67,9 +67,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     logger.debugLargeJson('[START] HAPI process started', getEnvironmentInfo());
     logger.debug(`[START] Options: startedBy=${startedBy}, startingMode=${options.startingMode}`);
 
-    // Read and immediately remove HAPI_MODEL_LAUNCH before any child is spawned. The hub's plan carries no key;
-    // the one thing it may need of this machine (Claude Code's own key) is read into this process's memory here.
-    const initialLaunch = await readSessionLaunchFromEnv();
+    // Read the hub's plan before any child is spawned. The runner put it on this process's standard input
+    // (never in its environment, which the OS keeps readable for as long as the process lives) and ended it;
+    // started any other way, nothing is read. The hub's plan carries no key; the one thing it may need of
+    // this machine (Claude Code's own key) is read into this process's memory here.
+    const initialLaunch = await readSessionLaunch({ startedBy });
     const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
     let sessionModelProxy: SessionModelProxy | null = null;
     // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
