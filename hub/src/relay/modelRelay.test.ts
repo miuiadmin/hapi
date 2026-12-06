@@ -369,6 +369,25 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         expect(said(again).filter((frame) => frame.t === 'revoke')).toEqual([])
     })
 
+    it('a runner whose relay socket is open before the hub has its catalog is told every token the moment the catalog is there', async () => {
+        // The hub comes up with the relay first; the catalog is read a moment later, and a runner's relay socket often gets back before that.
+        const h = make()
+        h.relay.setCatalog(null)
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // Nothing to tell it: no gateway is known yet, so no holder of any key is either.
+        expect(said(work)).toEqual([])
+        // The catalog arrives: every token of every session is registered again, wherever its keys are held.
+        h.relay.setCatalog(catalog())
+        expect(said(work)).toEqual([{ t: 'register', session: 's1', tokenHash: sha(token), sources: [expect.objectContaining({ id: WORK, agent: 'claude' })] }])
+        expect(said(h.connect('m-none'))).toEqual([])
+        // So a call of a session that was opened before the hub restarted goes through at once.
+        expect(await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).toBe(200)
+        // And told again (a catalog change), the runner is not told twice of what it holds: one registration per token and holder.
+        h.relay.setCatalog(catalog())
+        expect(said(work).filter((frame) => frame.t === 'register')).toHaveLength(2)
+    })
+
     it('keeps the hashes of session tokens in a file the hub restarts on, and never a token', async () => {
         const dir = dataDir()
         const file = join(dir, 'model-relay-tokens.json')

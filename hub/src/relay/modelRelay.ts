@@ -186,7 +186,12 @@ export class ModelRelayService {
         for (const timer of this.timers.splice(0)) clearInterval(timer)
     }
 
-    /** The hub's catalog: which gateways there are, for which agent, and which machines hold a key for each. */
+    /**
+     * The hub's catalog: which gateways there are, for which agent, and which machines hold a key for each.
+     * A runner's relay socket that was open before this is told every token now, as one that opens
+     * after it is told in `onOpen`: which of the two came first must not matter to a session that
+     * calls through a gateway from before the hub restarted.
+     */
     setCatalog(catalog: ModelCatalog | null): void {
         this.gateways.clear()
         this.holders.clear()
@@ -197,6 +202,9 @@ export class ModelRelayService {
                 this.gateways.set(key, { id: source.id, agent, protocol: agent === 'dsh' ? dshProtocolOf(source) : 'anthropic-messages', gatewayBase: source.baseUrl })
                 this.holders.set(key, keyHoldersOf(catalog as ModelCatalog, source.id, agent))
             }
+        }
+        if (this.sockets.size > 0) {
+            for (const [sessionId, record] of this.sessions) for (const token of record.tokens) this.register(sessionId, record, token)
         }
     }
 
