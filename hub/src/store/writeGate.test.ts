@@ -111,24 +111,24 @@ afterEach(() => {
 })
 
 describe('the write gate while the database is the hub\'s alone', () => {
-    it('handles everything as it comes, asking the database at most fifty times a second', () => {
+    it('handles everything as it comes, asking the database at most two hundred times a second', () => {
         const rig = make()
         for (let i = 0; i < 500; i += 1) expect(rig.gate.run(rig.event(`e${i}`, 'socket-1'))).toBe('ran')
         expect(rig.handled).toHaveLength(500)
-        expect(rig.probed.length).toBeGreaterThan(0)
-        expect(rig.probed.length).toBeLessThanOrEqual(10)
+        expect(rig.probed).toHaveLength(1)
         expect(rig.gate.stats().state).toBe('open')
         expect(rig.busyTimeout()).toBe(BUSY_TIMEOUT_MS)
         expect(rig.clock.pending()).toBe(0)
         expect(rig.lines).toEqual([])
     })
 
-    it('the answer is asked again after twenty milliseconds, and not reused before', () => {
+    it('the answer is asked again after five milliseconds, and not reused before', () => {
         const rig = make()
         rig.gate.run(rig.event('a'))
+        rig.clock.after(4)
         rig.gate.run(rig.event('b'))
         expect(rig.probed).toHaveLength(1)
-        rig.clock.after(21)
+        rig.clock.after(1)
         rig.gate.run(rig.event('c'))
         expect(rig.probed).toHaveLength(2)
         expect(rig.handled).toEqual(['a', 'b', 'c'])

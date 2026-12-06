@@ -29,8 +29,8 @@ export const BUSY_TIMEOUT_MS = 5_000
 const HESITATING_BUSY_TIMEOUT_MS = 500
 /** Paused: another process holds the database for long; a statement of the hub's that meets it gives up at once, and its caller hears so. */
 const PAUSED_BUSY_TIMEOUT_MS = 50
-/** The probe's answer is good for this long: it is asked at most fifty times a second. */
-const PROBE_CACHE_MS = 20
+/** The probe's answer is good for this long: it is asked at most two hundred times a second. The shorter, the fewer the events let through into a lock taken a moment after an answer — their writes would be the first to wait on it. */
+const PROBE_CACHE_MS = 5
 /** A lock gone within this long is a batch, not a pause. */
 export const HESITATION_MS = 500
 const HESITATION_POLL_MS = 25
@@ -157,7 +157,7 @@ export class WriteGate {
      * database now. A no makes the gate hold, as an event it kept would have, so that what comes next is not handled
      * either until the database answers.
      *
-     * The database is asked each time, not answered from the gate's twenty milliseconds of memory: a write that went
+     * The database is asked each time, not answered from the gate's few milliseconds of memory: a write that went
      * on would hold the whole hub for the lock, and there are few enough of these to ask.
      */
     canWrite(): boolean {
