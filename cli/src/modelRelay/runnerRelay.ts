@@ -182,6 +182,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         refused = 0
         refusedSince = null
         slowTries = 0
+        attempt = 0 // the ladder of retries starts over
     }
     /** A reopen the runner's own socket asked for, waited for while calls are under way on a socket the hub still talks on. */
     let reopenWanted: ReturnType<typeof setTimeout> | null = null

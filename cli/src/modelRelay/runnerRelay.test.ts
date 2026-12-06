@@ -557,6 +557,36 @@ describe('startRunnerRelay', () => {
             expect(relay.connected()).toBe(true)
         })
 
+        it('/health saying the hub has the relay socket ends the streak: the try after a slow one is half a second later, not a minute', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                // Nothing usable from /health while the refusals begin (as with a hub behind a proxy that is down)…
+                let usable = false
+                const made: FakeSocket[] = []
+                const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                    const socket = new FakeSocket(url, headers)
+                    made.push(socket)
+                    void Promise.resolve().then(() => socket.closeFromServer(1002, 'Expected 101 status code'))
+                    return socket as unknown as WebSocket
+                }
+                const healthFetch: NonNullable<RunnerRelayDeps['healthFetch']> = () => Promise.resolve(usable ? Response.json({ status: 'ok', capabilities: { modelRelay: true } }) : new Response(null, { status: 502 }))
+                relays.push(startRunnerRelay({ machineId: 'machine-1', keys, hubEntry: () => hubEntry, socketFactory, healthFetch }))
+                await vi.advanceTimersByTimeAsync(13_000)
+                expect(made).toHaveLength(6)
+                // …and the truth from the slow retry on: the hub has the relay socket, whatever it answers the upgrade.
+                usable = true
+                await vi.advanceTimersByTimeAsync(59_600)
+                expect(made).toHaveLength(7)
+                // Without that word the next try would be two minutes out; with it the streak is over and the ladder starts again.
+                await vi.advanceTimersByTimeAsync(600)
+                expect(made).toHaveLength(8)
+                expect(made[7]!.url).toBe('wss://hub.example.com/api/runner-relay?machineId=machine-1')
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
         it('looks at the hub\'s /health before it tries: a hub that says it has no relay socket is not tried until a later look; one that answers nothing usable is tried as always', async () => {
             vi.useFakeTimers()
             try {
