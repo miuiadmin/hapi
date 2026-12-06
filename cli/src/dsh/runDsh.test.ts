@@ -327,7 +327,7 @@ describe('runDsh', () => {
         expect(mutators.length).toBeGreaterThan(0)
         const next = mutators[0]({ capabilities: { terminal: true }, flavor: 'dsh' })
         expect(next).toEqual({
-            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
+            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true, dshDurableDelivery: true },
             flavor: 'dsh',
         })
     })

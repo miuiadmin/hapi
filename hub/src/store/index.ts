@@ -257,16 +257,22 @@ export class Store {
         namespace: string
     ): boolean {
         return this.db.transaction(() => {
-            const changes = this.messages.setMessagesDeliveryState(sessionId, localIds, state)
-            const now = Date.now()
-            if (changes > 0) {
-                this.sessions.touchSessionUpdatedAt(sessionId, now, namespace)
-            }
             const session = this.sessions.getSessionByNamespace(sessionId, namespace)
-            if (!session) {
-                throw new Error('session not found after steer delivery transition')
+            if (!session) throw new Error('session not found before delivery transition')
+            const ids = [...new Set(localIds)]
+            const metadata = session.metadata
+            const confirmEntireBatch = metadata != null && typeof metadata === 'object'
+                && 'flavor' in metadata && metadata.flavor === 'dsh'
+            if (confirmEntireBatch) {
+                const rows = this.messages.getLocalMessageStates(sessionId, ids)
+                // Send now and explicit Retry can already have transitioned the
+                // same row. Acknowledge the resulting state, not just a write.
+                // Never authorize only part of a multi-message ACP prompt.
+                if (ids.length === 0 || rows.length !== ids.length || rows.some(row => row.invokedAt !== null)) return false
             }
-            return changes > 0
+            const changes = this.messages.setMessagesDeliveryState(sessionId, ids, state)
+            if (changes > 0) this.sessions.touchSessionUpdatedAt(sessionId, Date.now(), namespace)
+            return confirmEntireBatch || changes > 0
         })()
     }
 

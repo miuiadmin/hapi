@@ -148,7 +148,7 @@ export async function runDsh(opts: {
     // own gateway. No other write here rebuilds `capabilities`.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true, dshDurableDelivery: true }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))

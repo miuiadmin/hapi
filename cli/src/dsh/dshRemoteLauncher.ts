@@ -92,10 +92,6 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     /** Bumped at the top of every handleAbort; lets the respawn branch detect
      *  an abort that landed while the replacement session was being created. */
     private abortGeneration = 0
-    /** Bumped alongside abortGeneration for terminal aborts only (exit,
-     * switch-to-local, kill): those reset the pending queue, so the loop's
-     * mid-prep batch checks must drop instead of requeueing. */
-    private terminalAbortCount = 0
     private currentBackendModel: string | null = null
     /** Live reasoning-effort preference ('' = Provider default); re-applied on respawn. */
     private currentReasoningEffort: string | null = null
@@ -356,12 +352,8 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 break
             }
             let batchSettled = false
-            const requeue = () => {
-                if (!this.session.queue.isClosed()) {
-                    this.session.queue.unshiftBatch(batch)
-                    batchSettled = true
-                }
-            }
+            let batchDeliverySettled = false
+            const localIds = batch.items.flatMap(({ localId }) => localId ? [localId] : [])
             try {
             if (this.shouldExit) {
                 // Terminal teardown flipped while this batch sat in the wait:
@@ -377,7 +369,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             // waitForMessagesAndGetAsString cannot be discarded that way — the
             // generation mismatch is what drops it.
             const generationAtDequeue = this.abortGeneration
-            const terminalAbortsAtDequeue = this.terminalAbortCount
+
 
             if (this.abortCompletion) {
                 // An abort is closing (or just closed) the ACP session; let it
@@ -456,17 +448,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     this.messageBuffer.addMessage(`DSH reconnect failed: ${message}`, 'status')
                 }
                 if (!reconnected) {
-                    // A plain Stop that landed inside the failed reconnect
-                    // still owns this dequeued, un-ACKed batch: requeue it for
-                    // the post-stop drain instead of silently dropping it
-                    // with the retry-for-next-message continue. A terminal
-                    // abort already reset the queue — nothing to put back.
-                    if (generationAtDequeue !== this.abortGeneration
-                        && !this.shouldExit
-                        && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                        requeue()
-                        this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; the queued message will run after the stop settles', 'status')
-                    }
+
                     if (this.session.queue.size() === 0 && !this.shouldExit) {
                         this.session.sendSessionEvent({ type: 'ready' })
                     }
@@ -474,19 +456,8 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     continue
                 }
                 if (generationAtDequeue !== this.abortGeneration) {
-                    // A user stop landed while the replacement backend was
-                    // being established. A terminal abort (exit/switch/kill)
-                    // reset the queue, so this already-dequeued batch must
-                    // not run (same contract as the mid-prompt reconnect
-                    // below). A plain Stop preserves the queue — the batch
-                    // was dequeued but never hub-ACKed, so it goes back for
-                    // the post-stop drain instead of vanishing.
-                    if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                        requeue()
-                        this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; the queued message will run after the stop settles', 'status')
-                    } else {
-                        this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; dropping the queued message', 'status')
-                    }
+                    // A stopped batch stays uninvoked; do not automatically resend it.
+                    this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; dropping the queued message', 'status')
                     if (this.session.queue.size() === 0 && !this.shouldExit) {
                         this.session.sendSessionEvent({ type: 'ready' })
                     }
@@ -504,7 +475,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 // Restore that same durable session, or retire the failed
                 // process before the next batch tries again.
                 const generationBeforeRespawn = this.abortGeneration
-                const terminalAbortsBeforeRespawn = this.terminalAbortCount
+
                 try {
                     acpSessionId = await this.restorePinnedSession(backend, acpSessionId)
                 } catch (error) {
@@ -521,18 +492,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     await backend.disconnect({ waitForTransport: true }).catch(error => logger.debug('[dsh-acp] disconnect after recovery failed', error))
                     if (canSwitch()) this.reportUndispatched('DSH could not restore the existing session.')
                     this.session.onThinkingChange(false)
-                    // A plain Stop that raced the failed restart still owns
-                    // this dequeued, un-ACKed batch: requeue it for the
-                    // post-stop drain instead of dropping it (mirrors the
-                    // respawn drop branches). Without a racing abort the
-                    // contract stands: drop, keep the ended marker, and let
-                    // the next message retry recovery on the rebuilt backend.
-                    if (generationBeforeRespawn !== this.abortGeneration
-                        && !this.shouldExit
-                        && terminalAbortsBeforeRespawn === this.terminalAbortCount) {
-                        requeue()
-                        this.messageBuffer.addMessage('Aborted while restarting the DSH session; the queued message will run after the stop settles', 'status')
-                    }
+
                     if (this.session.queue.size() === 0 && !this.shouldExit) {
                         this.session.sendSessionEvent({ type: 'ready' })
                     }
@@ -550,18 +510,9 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     }
                 }
                 if (generationBeforeRespawn !== this.abortGeneration) {
-                    // Aborted mid-recreation: the fresh session is treated as
-                    // ended so the next loop respawns cleanly. A terminal
-                    // abort reset the queue — drop the batch; a plain Stop
-                    // preserves it, and the already-dequeued, hub-ACKed rows
-                    // go back for the post-stop drain.
+                    // A stopped batch stays uninvoked; do not automatically resend it.
                     this.acpSessionEnded = true
-                    if (!this.shouldExit && terminalAbortsBeforeRespawn === this.terminalAbortCount) {
-                        requeue()
-                        this.messageBuffer.addMessage('Aborted while restarting the DSH session; the queued message will run after the stop settles', 'status')
-                    } else {
-                        this.messageBuffer.addMessage('Aborted while restarting the DSH session; dropping the queued message', 'status')
-                    }
+                    this.messageBuffer.addMessage('Aborted while restarting the DSH session; dropping the queued message', 'status')
                     // kill() drops are sibling drop branches too: an empty
                     // queue still owes the idle 'ready' signal.
                     if (this.session.queue.size() === 0 && !this.shouldExit) {
@@ -609,12 +560,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                         this.opts.onModelRollback?.(this.currentBackendModel)
                     }
                     if (generationAtDequeue !== this.abortGeneration) {
-                        if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                            requeue()
-                            this.messageBuffer.addMessage('Aborted while switching the DSH model; the queued message will run after the stop settles', 'status')
-                        } else {
-                            this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
-                        }
+                        this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
                         if (this.session.queue.size() === 0 && !this.shouldExit) {
                             this.session.sendSessionEvent({ type: 'ready' })
                         }
@@ -668,12 +614,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     }
                 }
                 if (generationAtDequeue !== this.abortGeneration) {
-                    if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                        requeue()
-                        this.messageBuffer.addMessage('Aborted while switching the DSH model; the queued message will run after the stop settles', 'status')
-                    } else {
-                        this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
-                    }
+                    this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
                     if (this.session.queue.size() === 0 && !this.shouldExit) {
                         this.session.sendSessionEvent({ type: 'ready' })
                     }
@@ -704,12 +645,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     this.opts.onEffortRollback?.(this.liveEffortPreference())
                 }
                 if (generationAtDequeue !== this.abortGeneration) {
-                    if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                        requeue()
-                        this.messageBuffer.addMessage('Aborted while switching the DSH reasoning effort; the queued message will run after the stop settles', 'status')
-                    } else {
-                        this.messageBuffer.addMessage('Aborted while switching the DSH reasoning effort; dropping the queued message', 'status')
-                    }
+                    this.messageBuffer.addMessage('Aborted while switching the DSH reasoning effort; dropping the queued message', 'status')
                     if (this.session.queue.size() === 0 && !this.shouldExit) {
                         this.session.sendSessionEvent({ type: 'ready' })
                     }
@@ -740,17 +676,8 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 prompt = [{ type: 'text', text: batch.message }]
             }
             if (generationAtDequeue !== this.abortGeneration) {
-                // A user stop landed while the prompt content was being
-                // prepared (image reads await). A terminal abort reset the
-                // queue — drop the batch; a plain Stop preserves it, and the
-                // dequeued but never hub-ACKed rows go back for the post-stop
-                // drain (same contract as the reconnect windows).
-                if (!this.shouldExit && terminalAbortsAtDequeue === this.terminalAbortCount) {
-                    requeue()
-                    this.messageBuffer.addMessage('Aborted while preparing the DSH prompt; the queued message will run after the stop settles', 'status')
-                } else {
-                    this.messageBuffer.addMessage('Aborted while preparing the DSH prompt; dropping the queued message', 'status')
-                }
+                // A stopped batch stays uninvoked; do not automatically resend it.
+                this.messageBuffer.addMessage('Aborted while preparing the DSH prompt; dropping the queued message', 'status')
                 this.session.onThinkingChange(false)
                 await this.permissionHandler?.cancelAll('Prompt finished')
                 if (this.session.queue.size() === 0 && !this.shouldExit) {
@@ -761,7 +688,6 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             this.session.onThinkingChange(true)
 
             const stopped = () => signal.aborted || generationAtDequeue !== this.abortGeneration || this.shouldExit
-            const localIds = batch.items.flatMap(({ localId }) => localId ? [localId] : [])
             const sendPrompt = async (target: NonNullable<typeof this.backend>, id: string) => {
                 let guarded = false
                 let mayHaveWritten = false
@@ -794,6 +720,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     throw error
                 } finally {
                     if (guarded && !batchSettled) {
+                        batchDeliverySettled = true
                         if (!mayHaveWritten) {
                             const restored = await this.session.client.setSteerDeliveryState(localIds, 'queued')
                             this.session.queue.finishBatchDispatch(batch, !restored)
@@ -921,6 +848,11 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             }
             } finally {
                 if (!batchSettled) {
+                    // A forced retry may already be marked dispatching by the
+                    // Hub, even if DSH preparation failed before prompting.
+                    if (!batchDeliverySettled && localIds.length > 0) {
+                        await this.session.client.setSteerDeliveryState(localIds, 'queued')
+                    }
                     this.session.queue.releaseBatch(batch)
                 }
             }
@@ -1652,22 +1584,14 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         // around its resume/new-session `await`s to detect aborts that land
         // inside that window.
         this.abortGeneration += 1
-        // exit / switch / kill tear the pending queue down, so a batch the
-        // loop already holds is dropped rather than put back (the
-        // terminalAbortCount comparisons in the main loop).
-        if (leavingRemote) this.terminalAbortCount += 1
-        // Tear the queue down synchronously, BEFORE awaiting the close: the
-        // in-flight prompt can complete while the close request is still on
-        // the wire, and the loop would then dequeue a follow-up queued before
-        // the stop with an already-incremented generation — the dequeue-site
-        // generation check cannot catch that ordering, and a reset scheduled
-        // after the await is too late. Aborting (and replacing) the controller
-        // first also unparks a waiting loop iteration via the captured signal
-        // so it re-waits on the fresh controller instead of spinning on the
-        // aborted one.
+        // A plain Stop takes the batch currently being prepared or run out of
+        // circulation but does not discard later queued messages. Terminal
+        // teardown releases all unstarted rows without acknowledging them.
         this.abortController.abort()
         this.abortController = new AbortController()
-        this.session.queue.reset()
+        const waitingIds = leavingRemote ? this.session.queue.pendingLocalIds() : []
+        if (leavingRemote) this.session.queue.reset()
+        if (waitingIds.length > 0) void this.session.client.setSteerDeliveryState(waitingIds, 'queued')
         // Record the abort synchronously: the main loop awaits
         // abortCompletion before dequeuing the next message. Also arm the
         // implicit-end detector: this cancel may (on a custom wrapper) close

@@ -1784,6 +1784,29 @@ describe('DshRemoteLauncher', () => {
         expect(harness.promptsSent).toEqual([])
     })
 
+    it('drops the stopped batch but dispatches separately queued followups', async () => {
+        let release!: () => void
+        harness.promptBlocker = new Promise<void>(resolve => { release = resolve })
+        const queue = createQueue()
+        const session = createSession(queue)
+        queue.push('stop this batch', {}, 'first')
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+        try {
+            await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
+            queue.push('keep this later batch', {}, 'later')
+            await (launcher as unknown as { handleAbort: () => Promise<void> }).handleAbort()
+            release()
+            await vi.waitFor(() => expect(harness.promptsSent).toEqual([[{ type: 'text', text: 'keep this later batch' }]]))
+            expect(queue.cancelByLocalId('first')).toBe(false)
+            expect(queue.cancelByLocalId('later')).toBe('consumed')
+        } finally {
+            release()
+            queue.close()
+            await done
+        }
+    })
+
     it('fences Stop and reuse between the actual write and its late acknowledgement', async () => {
         let acknowledge!: () => void
         harness.afterPromptWrite = () => new Promise<void>(resolve => { acknowledge = resolve })
@@ -2815,6 +2838,7 @@ describe('DshRemoteLauncher', () => {
             queue.push('first', {})
             let waitedOn: AbortSignal | null = null
             const launcher = new DshRemoteLauncher(session as never, {
+                turnRetries: 2,
                 waitBeforeTurnRetry: (ms, signal) => { waitedOn = signal; return delayUnlessAborted(ms, signal) }
             })
             const done = launcher.launch()
@@ -2962,7 +2986,7 @@ describe('DshRemoteLauncher', () => {
                 ['first', {}],
                 ['second', { imageAttachments: [] }]
             ])
-            const launcher = new DshRemoteLauncher(session as never, { waitBeforeTurnRetry: async () => {} })
+            const launcher = new DshRemoteLauncher(session as never, { turnRetries: 2, waitBeforeTurnRetry: async () => {} })
 
             await launcher.launch()
 

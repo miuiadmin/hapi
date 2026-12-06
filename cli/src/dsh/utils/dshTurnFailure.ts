@@ -217,9 +217,9 @@ export function dshTurnFailureHint(message: string): string | null {
     return null
 }
 
-/** How many times a transiently failed turn is sent again unless `HAPI_DSH_TURN_RETRIES`
- * (or the launcher's `turnRetries` option) says otherwise. */
-export const DSH_DEFAULT_TURN_RETRIES = 2
+/** A new ACP prompt is a new native turn even if the old attempt issued no
+ * tools. Keep whole-turn retries opt-in; DSH can retry model requests itself. */
+export const DSH_DEFAULT_TURN_RETRIES = 0
 
 /** A failed attempt that already ran this long is not repeated. dsh retries a hung
  * request its full budget inside the turn — six attempts against a 300 s idle
