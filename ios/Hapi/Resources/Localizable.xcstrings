@@ -760,6 +760,29 @@
         }
       }
     },
+    "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル一覧は今すぐ答えられません。少ししてからもう一度試すか、まずこのマシン独自のモデルを選んでください。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список моделей сейчас недоступен. Попробуйте позже или пока выберите модель этого компьютера."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型清单这会儿答不了，稍后再试，或者先选这台机器自己的模型"
+          }
+        }
+      }
+    },
     "This device could not create the passkey: %@" : {
       "extractionState" : "manual",
       "localizations" : {

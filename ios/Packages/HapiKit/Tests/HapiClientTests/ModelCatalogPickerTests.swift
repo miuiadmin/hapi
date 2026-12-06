@@ -216,6 +216,9 @@ struct ModelCatalogPickerTests {
         #expect(ModelCatalogText.unavailableReason("not-mounted") == "This machine can't use it")
         // A ticked model the gateway did not offer on its last read is not this machine's fault.
         #expect(ModelCatalogText.unavailableReason("model-missing") == "The gateway did not list this model last time")
+        // A new session the catalog could not give a launch plan for is not the machine's fault either.
+        #expect(ModelCatalogText.unavailableReason("catalog-unavailable")
+            == "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now.")
         #expect(ModelCatalogText.unavailableReason("made-up-code") == "This machine can't use it")
         #expect(ModelCatalogText.unavailableReason(nil) == "This machine can't use it")
     }
@@ -249,6 +252,10 @@ struct ModelCatalogPickerTests {
         // session cannot be moved.
         #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "model-missing") == ModelCatalogText.modelMissing)
         #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "not-mounted") == ModelCatalogText.unavailable)
+        // Only a new session gets this one: the hub could not hand its
+        // runner the launch plan.
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "catalog-unavailable")
+            == ModelCatalogText.catalogUnavailable)
         #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-before-catalog")
             == ModelCatalogText.startedBeforeCatalog)
         #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-locally")
@@ -639,6 +646,10 @@ struct ModelRefusalTextTests {
         // A newer hub's code, or none: still words.
         #expect(refusal("made-up-code").errorDescription == "This machine can't use it")
         #expect(refusal(nil).errorDescription == "This machine can't use it")
+        // A new session on a catalog model the hub could not hand a launch
+        // plan for: said by its own code, not as "this machine can't use it".
+        #expect(refusal("catalog-unavailable").errorDescription
+            == "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now.")
     }
 
     @Test func theReasonCodeStaysReadableOnTheError() {
