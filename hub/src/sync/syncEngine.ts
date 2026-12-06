@@ -586,7 +586,8 @@ export class SyncEngine {
 
     /** The catalog changed on disk: the pickers are answered from it from now on, and running sessions are looked at. */
     private noteCatalogChanged(catalog: ModelCatalog | null): void {
-        for (const machine of this.machineCache.getMachinesByNamespace('default')) {
+        // The lists are answered from the catalog for a machine whoever's session asks: dropped for every machine.
+        for (const machine of this.machineCache.getMachines()) {
             this.modelListCache.release(machine.id)
         }
         this.catalogChangeTail = this.catalogChangeTail.then(() => this.refreshRunningPlans(catalog)).catch(() => undefined)
@@ -614,7 +615,8 @@ export class SyncEngine {
         if (!before) return
         const changed = new Set([...before].filter(([id, key]) => keys.get(id) !== key).map(([id]) => id))
         if (changed.size === 0) return
-        for (const session of this.sessionCache.getSessionsByNamespace('default')) {
+        // A session of any namespace can run on one of the catalog's machines (the runners are the default namespace's; the sessions are not all its).
+        for (const session of this.sessionCache.getSessions()) {
             if (!session.active || session.metadata?.capabilities?.modelRelay !== true) continue
             const flavor = session.metadata.flavor
             if ((flavor !== 'claude' && flavor !== 'dsh') || !session.metadata.machineId) continue
@@ -4723,6 +4725,8 @@ export class SyncEngine {
                     throw new Error(spawn.message)
                 }
                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
+                // Like any other start: the child says which gateway of the catalog it runs on, and what runs instead of its model when it had to be another.
+                this.noteSpawnPlan(childId, spawn.plan)
                 await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' })
             } catch (error) {
                 warning = `Launch outcome is uncertain. Inspect this child before retrying: ${error instanceof Error ? error.message : String(error)}`
@@ -5282,6 +5286,8 @@ export class SyncEngine {
             if (spawn.type !== 'success') {
                 throw new Error(spawn.message)
             }
+            // Like any other start: the child says which gateway of the catalog it runs on, and what runs instead of its model when it had to be another.
+            this.noteSpawnPlan(childId, spawn.plan)
             // CLI bootstrap can replace the provisional fork metadata before
             // the child becomes ready. Restore the generated fork title only
             // when startup left the child without an explicit title or summary.
@@ -6439,7 +6445,11 @@ export class SyncEngine {
     private async renewRelayPlan(sessionId: string): Promise<void> {
         const outcome = await this.pushCurrentPlan(sessionId, true)
         if (outcome !== 'refused') return
-        console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more and its process could not be given a new plan; the prompt goes out as it is`)
+        // The plan carried a token minted for this push, and the hub holds it now; the process did not take the
+        // plan and goes on with the swept one. Withdrawn again, so that the next prompt finds no token and tries
+        // once more — instead of taking the hub's for the process's and leaving every call refused.
+        this.modelRelay?.revokeSession(sessionId)
+        console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more and its process could not be given a new plan; the prompt goes out as it is, and the new plan is tried again on the next`)
     }
 
     /**
@@ -6472,13 +6482,20 @@ export class SyncEngine {
             return 'refused'
         }
         if (plan.sourceId) this.sessionCache.setModelSourceId(sessionId, plan.sourceId)
+        // The process took the plan for the session's own model: nothing stands in for that model any more.
+        this.sessionCache.setModelFallback(sessionId, null)
         return 'pushed'
     }
 
-    /** A model was picked for the session: it says which gateway that model is on, and nothing stands in for it. */
+    /**
+     * A model was picked for the session and its process took the plan: it
+     * says which gateway that model is on; nothing stands in for the model,
+     * and what the process runs on is the catalog's answer of now.
+     */
     private noteModelSwitch(sessionId: string, planned: { sourceId: string | null }): void {
         this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
         this.sessionCache.setModelFallback(sessionId, null)
+        this.sessionCache.setModelPlanStale(sessionId, null)
     }
 
     /** How long a model pick waits for a session's process to say what it can do, when the session is active and it has not said yet. */
@@ -6731,6 +6748,19 @@ export class SyncEngine {
     }
 
     /**
+     * The model a session is reopened on. One that was last started on another
+     * model than its own, because the gateway of its own was away, is opened
+     * on its own model again: the gateway may be back by now, and the catalog
+     * says which it is — when it is still away, the session starts on the
+     * replacement once more and the note stays. `session.model` holds what the
+     * process last reported, which is the replacement's name by then; the note
+     * is the one place the session's own model is left.
+     */
+    private modelToReopenWith(sessionId: string): string | undefined {
+        return this.sessionCache.getSession(sessionId)?.metadata?.modelFallback?.from || undefined
+    }
+
+    /**
      * A session that was just started says which gateway of the catalog its
      * process runs on — the same field a model switch writes. Without it the
      * row keeps only the agent's own model string once the first keepalive
@@ -6742,6 +6772,12 @@ export class SyncEngine {
         if (!session) return
         // However this start went, the process runs on the catalog's answer of now.
         this.sessionCache.setModelPlanStale(sessionId, null)
+        if (!plan?.fallback && session.metadata?.modelFallback?.from && session.metadata.modelFallback.from !== session.model) {
+            // Started on its own model again: the row says that model again, and not the replacement the last process
+            // reported — also before this process has said a word.
+            this.sessionCache.applySessionConfig(sessionId, { model: session.metadata.modelFallback.from })
+            session.model = session.metadata.modelFallback.from
+        }
         if (plan?.fallback) {
             // The session could not be started on the model it is on. The row keeps saying which model that is
             // and which gateway it belongs to; this says what runs instead, so that nobody takes a task that
@@ -7931,7 +7967,7 @@ export class SyncEngine {
                 targetMachine.id,
                 directory,
                 flavor,
-                session.model ?? undefined,
+                this.modelToReopenWith(access.sessionId) ?? session.model ?? undefined,
                 session.modelReasoningEffort ?? undefined,
                 undefined,
                 undefined,

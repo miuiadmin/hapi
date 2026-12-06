@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { Hono } from 'hono'
-import { dshModelValue } from '@hapi/protocol/modelCatalog'
+import { ModelLaunchPlanSchema, dshModelValue } from '@hapi/protocol/modelCatalog'
 import type { WebAppEnv } from '../web/middleware/auth'
 import { createMachinesRoutes } from '../web/routes/machines'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -170,6 +170,77 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
     }
     const fallbackNote = (engine: SyncEngine, sessionId: string) => engine.getSession(sessionId)?.metadata?.modelFallback
 
+    it('a forked child that could not be started on the parent\'s model says what runs instead', async () => {
+        const { engine, gateway, sourceAt, session, spawns, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        gateway.forkConversation = (async () => ({ nativeSessionId: 'forked-native-session' })) as never
+
+        const parent = session('fork-parent-away', 'claude', { startedBy: 'runner' }, { conversationHistory: { forkCurrent: true } })
+        ;(engine.getSession(parent.id) as { active: boolean }).active = true
+        await engine.applySessionConfig(parent.id, { model: `${workId}:work-only` })
+        // The company machine is asleep when the owner forks.
+        const warn = spyOn(console, 'warn').mockImplementation(() => {})
+        workOffline()
+        let forked: Awaited<ReturnType<SyncEngine['forkConversation']>>
+        try {
+            forked = await engine.forkConversation(parent.id, 'default')
+        } finally {
+            warn.mockRestore()
+        }
+        expect(forked.type).toBe('success')
+        if (forked.type !== 'success') return
+        // The child could not be started on `work-only`: it runs on the home gateway's default instead, and its row says so.
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'home-only' } })
+        expect(fallbackNote(engine, forked.sessionId)).toEqual({ from: 'work-only', fromSourceId: workId, to: 'home-only', toSourceId: homeId, at: expect.any(Number), reasonCode: 'machine-offline' })
+    })
+
+    it('a branched child started on another machine\'s gateway remembers that gateway, as a session started any other way does', async () => {
+        const { engine, sourceAt, session, spawns } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const parent = session('branch-parent', 'claude')
+        const result = await engine.branchConversation(parent.id, 'default', {
+            requestId: 'b0000000-0000-4000-8000-000000000001', agent: 'claude', model: `${workId}:shared-model`,
+            workspace: 'current', boundary: 'before', instruction: 'go on from here',
+        })
+        expect(result.type).toBe('success')
+        if (result.type !== 'success') return
+        // Started on the other gateway's model: the row says which gateway, so that a reopen does not take it to the home one.
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: workId, env: { ANTHROPIC_MODEL: 'shared-model' } })
+        expect(engine.getSession(result.sessionId)?.metadata?.modelSourceId).toBe(workId)
+    })
+
+    it('a new dsh session of a machine with fixed routes names a model whose definition is past the contract: started with the plan, not with the catalog\'s value', async () => {
+        const { engine, gateway, spawns } = make()
+        const HOME_GW = 'https://home-gw.example.com', WORK_GW = 'https://work-gw.example.com'
+        // Machines whose dsh routes are their own: a fixed route of their own, and one route with a key — the work machine's lists a model with a bound no plan may carry.
+        const routesReport = (which: 'home' | 'work', gatewayUrl: string, models: Array<Record<string, unknown>>): CollectModelSetupV2Response => ({
+            claude: { status: 'managed', baseUrl: which === 'work' ? WORK : HOME, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: `${which}-only` } },
+            dsh: {
+                status: 'routes', baseUrl: null, hasKey: false, defaultModelId: null, models: [],
+                ownLlmConfig: { baseURL: 'https://own.example.com', maxTokens: 8192 },
+                routes: [{ routeId: 'llm-pi-ai', displayName: `${which} AI`, api: 'anthropic-messages', baseUrl: gatewayUrl, hasKey: true, machineLocal: false, models }],
+            },
+        })
+        gateway.collectModelSetup = async (machineId: string) => structuredClone(routesReport(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? WORK_GW : HOME_GW, machineId === 'm-work' ? [{ id: 'big-ctx', name: 'Big', contextWindow: 1_000_000_000 }] : [{ id: 'home-ds', name: 'Home DS' }])) as never
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+
+        const result = await engine.spawnSession('m-home', '/tmp/project', 'dsh', dshModelValue('deepseek-official', 'big-ctx'),
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            undefined, undefined, 'remote', 'default', undefined, { reservedSessionId: 'a0000000-0000-4000-8000-00000000000a' })
+        expect(result.type).toBe('success')
+        const spawn = lastSpawn(spawns())
+        // With the plan that puts the model under the fixed route (its bound left out), never the catalog's value as a model dsh does not know.
+        // The machine's own gateway's model is not under the route in a session of the hub's; the other one is, without the bound.
+        expect(spawn.launch?.dsh?.fixed?.models).toEqual([{ sourceId: expect.any(String), model: { id: 'big-ctx', name: 'Big' } }])
+        expect(ModelLaunchPlanSchema.safeParse(spawn.launch).success).toBe(true)
+    })
+
     it('a new session that names a gateway out of reach just now is not started at all, and says why', async () => {
         const { engine, sourceAt, spawns, workOffline } = make()
         await engine.getModelCatalog().collectMachine('m-home')
@@ -259,6 +330,55 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect(fallbackNote(engine, id)).toMatchObject({ from: `${workId}:shared-model`, fromSourceId: workId, to: 'shared-model', toSourceId: homeId, reasonCode: 'machine-offline' })
     })
 
+    it('a session reopened onto another model while the gateway was away starts on its own model again once the gateway is back', async () => {
+        const { engine, sourceAt, session, spawns, workOffline, workOnline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        const row = session('unique-then-back', 'claude')
+        await engine.applySessionConfig(row.id, { model: `${workId}:work-only` })
+        const reopen = async () => {
+            ;(engine.getSession(row.id) as { active: boolean }).active = false
+            return await engine.resumeSession(row.id, 'default')
+        }
+
+        // Reopened while the other machine is away: it runs on the home gateway's default, and the row says so.
+        workOffline()
+        expect((await reopen()).type).toBe('success')
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'home-only' } })
+        expect(fallbackNote(engine, row.id)).toMatchObject({ from: 'work-only', fromSourceId: workId, to: 'home-only', toSourceId: homeId })
+        // The wrapper's first keepalive reports the model it was in fact started on, in the agent's own words.
+        engine.handleSessionAlive({ sid: row.id, time: Date.now(), model: 'home-only' })
+
+        // Still away, opened again: the same replacement, and the note stays.
+        expect((await reopen()).type).toBe('success')
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'home-only' } })
+        expect(fallbackNote(engine, row.id)).toMatchObject({ from: 'work-only', fromSourceId: workId })
+
+        // The other machine is back and the session is opened again: it is the session on `work-only` again.
+        workOnline()
+        expect((await reopen()).type).toBe('success')
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: workId, env: { ANTHROPIC_MODEL: 'work-only' } })
+        expect(fallbackNote(engine, row.id)).toBeUndefined()
+        expect(engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+    })
+
+    it('a running session picked onto a model only the sleeping machine\'s gateway has: refused, not swapped without a word', async () => {
+        const { engine, sourceAt, session, configured, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const row = session('picked-by-bare-name', 'claude')
+        ;(engine.getSession(row.id) as { active: boolean }).active = true
+        workOffline()
+
+        // `work-only` is a model of the catalog (the other gateway's), picked just now by its name.
+        await expect(engine.applySessionConfig(row.id, { model: 'work-only' })).rejects.toMatchObject({ reasonCode: 'machine-offline' })
+        expect(configured).toHaveLength(0)
+        expect(engine.getSession(row.id)?.model).not.toBe('home-only')
+        expect(fallbackNote(engine, row.id)).toBeUndefined()
+    })
+
     it('picking a model for the session clears the note', async () => {
         const { engine, sourceAt, session, workOffline } = make()
         await engine.getModelCatalog().collectMachine('m-home')
@@ -274,6 +394,46 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         await engine.applySessionConfig(row.id, { model: `${homeId}:home-only` })
         expect(fallbackNote(engine, row.id)).toBeUndefined()
         expect(engine.getSession(row.id)?.metadata?.modelSourceId).toBe(homeId)
+    })
+
+    describe('a new session that names its model while the catalog cannot answer', () => {
+        /** Through the gateway, as the create route and a bot do; a fresh stub id, so it is a new session. */
+        const start = (gateway: RpcGateway, model: string) => gateway.spawnSession('m-home', '/tmp/project', 'claude', model,
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            undefined, undefined, undefined, 'remote', undefined, 'a0000000-0000-4000-8000-00000000000b', undefined)
+
+        it('the catalog threw: not the catalog\'s value as a model name, with no plan', async () => {
+            const { engine, gateway, sourceAt, spawns } = make()
+            await engine.getModelCatalog().collectMachine('m-home')
+            await engine.getModelCatalog().collectMachine('m-work')
+            const workId = await sourceAt(WORK)
+            gateway.setSpawnLaunchPlanner(async () => { throw new Error('the catalog could not be read just now') })
+
+            const result = await start(gateway, `${workId}:shared-model`)
+            // Claude Code would ask the home gateway for a model that gateway does not have.
+            expect(result).toMatchObject({ type: 'error', code: 'model_unavailable', childStarted: false })
+            expect(spawns()).toHaveLength(0)
+        })
+
+        it('the plan did not fit the contract, so the catalog answered with nothing to start with: the same', async () => {
+            const { engine, gateway, sourceAt, spawns } = make()
+            await engine.getModelCatalog().collectMachine('m-home')
+            await engine.getModelCatalog().collectMachine('m-work')
+            const workId = await sourceAt(WORK)
+            gateway.setSpawnLaunchPlanner(async () => ({ sourceId: null, ownGateway: false }))
+
+            const result = await start(gateway, `${workId}:shared-model`)
+            expect(result).toMatchObject({ type: 'error', code: 'model_unavailable', childStarted: false })
+            expect(spawns()).toHaveLength(0)
+        })
+
+        it('a name the agent knows on the machine, with the catalog silent, starts as it would have without the catalog', async () => {
+            const { gateway, spawns } = make()
+            gateway.setSpawnLaunchPlanner(async () => { throw new Error('the catalog could not be read just now') })
+
+            expect((await start(gateway, 'made-up-model')).type).toBe('success')
+            expect(lastSpawn(spawns()).model).toBe('made-up-model')
+        })
     })
 
     it('a session that is not running can be set to another machine\'s model before it is ever opened', async () => {
@@ -410,6 +570,50 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(said).toContain(`session ${row.id}`)
             expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'still here?' })])
         })
+
+        it('a renewal the process did not take is tried again on the next prompt', async () => {
+            const h = make()
+            const { row, token, nightPasses } = await relayed(h, 'idle-transient')
+            await token()
+            nightPasses()
+            expect(h.engine.getModelRelay()!.touch(row.id)).toBe(false)
+
+            // The first push after that is lost on the way (the process did not answer in time).
+            let pushes = 0
+            h.gateway.requestSessionConfig = (async () => { pushes += 1; throw new Error('RPC timed out') }) as never
+            const warn = spyOn(console, 'warn').mockImplementation(() => {})
+            try {
+                await h.engine.sendMessage(row.id, { text: 'good morning' })
+            } finally {
+                warn.mockRestore()
+            }
+            expect(pushes).toBe(1)
+            // The prompt went out all the same.
+            expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'good morning' })])
+
+            // The process still holds the swept token: the next prompt tries once more, and this time it is taken.
+            h.gateway.requestSessionConfig = (async (sessionId: string, config: unknown, extra: unknown) => {
+                pushes += 1
+                h.configured.push({ sessionId, config, extra })
+                return { applied: { model: 'shared-model' } }
+            }) as never
+            await h.engine.sendMessage(row.id, { text: 'still there?' })
+            expect(pushes).toBe(2)
+            // And once it is taken, no more: the hub has the token the process holds.
+            await h.engine.sendMessage(row.id, { text: 'third' })
+            expect(pushes).toBe(2)
+        })
+
+        it('and while the hub still holds the token the process has, a prompt pushes nothing', async () => {
+            const h = make()
+            const { row, token } = await relayed(h, 'token-kept')
+            await token()
+            // The Claude wrapper restarts Claude Code before the next message whenever a plan arrives: a plan is pushed only when it carries a new token.
+            await h.engine.sendMessage(row.id, { text: 'one' })
+            await h.engine.sendMessage(row.id, { text: 'two' })
+            expect(h.configured.slice(1)).toHaveLength(0)
+            expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'one' }), expect.objectContaining({ text: 'two' })])
+        })
     })
 
     describe('the create route of the web', () => {
@@ -505,6 +709,22 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(staleNote(h, row.id)).toBeUndefined()
         })
 
+        it('a session of another namespace that runs on the machine is looked after the same way', async () => {
+            const h = make()
+            const { row, workId } = await running(h, 'live-tenant')
+            // The same session, in a namespace of its own (the catalog is the default namespace's runners', but a session anywhere can run on their machines).
+            const tenantId = 'a0000000-0000-4000-8000-00000000000c'
+            h.engine.getOrCreateSession('tenant-session', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'tenant', `${workId}:shared-model`, undefined, undefined, tenantId)
+            ;(h.engine.getSession(tenantId) as { active: boolean }).active = true
+            await h.engine.applySessionConfig(tenantId, { model: `${workId}:shared-model` })
+            expect(h.engine.getSession(tenantId)?.namespace).toBe('tenant')
+            const pushes = h.configured.length
+
+            await readWorkAgain(h, WORK2)
+            expect(h.configured.slice(pushes).map((call) => call.sessionId).sort()).toEqual([row.id, tenantId].sort())
+            expect(staleNote(h, tenantId)).toBeUndefined()
+        })
+
         it('a read that changes nothing touches no session', async () => {
             const h = make()
             await running(h, 'live-reread')
@@ -545,7 +765,61 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect((await h.engine.resumeSession(row.id, 'default')).type).toBe('success')
             expect(staleNote(h, row.id)).toBeUndefined()
         })
-    })
+
+        it('a session marked stale because a push was refused is current again once a model pick goes through', async () => {
+            const h = make()
+            const WORK2 = 'https://work2.example.com'
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const row = h.session('stale-then-picked', 'claude')
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            const workId = await h.sourceAt(WORK)
+            await h.engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })
+            // The gateway moves; the process cannot be given the new plan just now.
+            h.gateway.requestSessionConfig = (async () => { throw new Error('RPC handler not registered: set-session-config') }) as never
+            h.gateway.collectModelSetup = async (machineId: string) => structuredClone(report(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? WORK2 : HOME)) as never
+            await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
+            await h.engine.whenCatalogChangesSettled()
+            expect(staleNote(h, row.id)).toBeDefined()
+
+            // Later the owner picks a model and the process takes the plan: what it runs on is the catalog's answer of now.
+            const newId = await h.sourceAt(WORK2)
+            h.gateway.requestSessionConfig = (async (sessionId: string, config: unknown, extra: unknown) => {
+                h.configured.push({ sessionId, config, extra })
+                return { applied: { model: (config as { model?: unknown }).model as string } }
+            }) as never
+            await h.engine.applySessionConfig(row.id, { model: `${newId}:shared-model` })
+            expect(staleNote(h, row.id)).toBeUndefined()
+        })
+
+        it('a session that ran on a fallback is given its own model again when the gateway moves: the fallback note goes', async () => {
+            const h = make()
+            const WORK2 = 'https://work2.example.com'
+            await h.engine.getModelCatalog().collectMachine('m-home')
+            await h.engine.getModelCatalog().collectMachine('m-work')
+            const row = h.session('fallback-then-moved', 'claude')
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            const workId = await h.sourceAt(WORK)
+            await h.engine.applySessionConfig(row.id, { model: `${workId}:shared-model` })
+            // Reopened while the other machine was away: it runs on the home gateway's model of the same name.
+            h.workOffline()
+            expect((await reopen(h.engine, row.id)).type).toBe('success')
+            ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+            expect(fallbackNote(h.engine, row.id)).toMatchObject({ fromSourceId: workId })
+
+            // The gateway moves; the other machine is up and holds the new one: the running session is given the plan for its own model.
+            h.workOnline()
+            const pushes = h.configured.length
+            h.gateway.collectModelSetup = async (machineId: string) => structuredClone(report(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? WORK2 : HOME)) as never
+            await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
+            await h.engine.whenCatalogChangesSettled()
+            const pushed = h.configured.slice(pushes)
+            expect(pushed).toHaveLength(1)
+            const newId = await h.sourceAt(WORK2)
+            expect((pushed[0]!.extra as { launch: ModelLaunchPlan }).launch.claude).toMatchObject({ sourceId: newId, env: { ANTHROPIC_MODEL: 'shared-model' } })
+            // Its process now runs on its own model, on the new gateway: nothing stands in for it any more.
+            expect(fallbackNote(h.engine, row.id)).toBeUndefined()
+        })    })
 
     describe('a token given for a start that did not happen', () => {
         const relayKnows = (h: ReturnType<typeof make>, sessionId: string): boolean => h.engine.getModelRelay()!.touch(sessionId)

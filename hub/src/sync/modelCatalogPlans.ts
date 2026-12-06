@@ -97,6 +97,23 @@ export function isActiveFor(catalog: ModelCatalog | null, machineId: string, age
     return status === 'managed' || status === 'routes' || status === 'unconfigured'
 }
 
+/**
+ * The gateway an id names in the catalog as it is now. When the catalog
+ * merges two gateways with one address it keeps one id and says which it
+ * swallowed (`formerIds`); a session that recorded the other id, or a dsh
+ * route named after it, means the gateway that stayed. Anything else is
+ * itself. (The catalog package's `canonicalGatewayId`, by this signature; a
+ * local copy until it is exported from `config/modelCatalog.ts`.)
+ */
+function canonicalGatewayId(catalog: ModelCatalog, id: string): string {
+    for (const source of catalog.sources) {
+        if (source.id === id) return id
+        const former = (source as { formerIds?: unknown }).formerIds
+        if (Array.isArray(former) && former.includes(id)) return source.id
+    }
+    return id
+}
+
 /** The catalog gateway behind the machine's fixed dsh route (its own `llm-deepseek`), on a machine whose dsh the catalog manages. */
 function ownSourceId(catalog: ModelCatalog, machineId: string, agent: CatalogAgent): string | undefined {
     const machineAgent = catalog.machines[machineId]?.[agent]
@@ -132,6 +149,8 @@ export function accessTo(
     agent: CatalogAgent,
     online: OnlineLookup
 ): GatewayAccess {
+    // An id the catalog merged away is the gateway that stayed.
+    sourceId = canonicalGatewayId(catalog, sourceId)
     const source = catalog.sources.find((candidate) => candidate.id === sourceId)
     if (!source || !source[agent]) return { available: false, reasonCode: 'no-key' }
     if (heldHere(catalog, machineId, agent).has(sourceId)) return { available: true }
@@ -258,7 +277,8 @@ function resolveClaudeTarget(
     machineId: string,
     model: string | null | undefined,
     modelSourceId: string | null | undefined,
-    online: OnlineLookup
+    online: OnlineLookup,
+    purpose: 'spawn' | 'switch' = 'spawn'
 ): { target: ClaudeTarget | null; unavailable?: { model: string; reasonCode: string }; fallback?: string; fallbackReason?: string } {
     const machine = catalog.machines[machineId]
     const ownId = ownSourceId(catalog, machineId, 'claude')
@@ -273,7 +293,7 @@ function resolveClaudeTarget(
         return undefined
     }
     const usable = (sourceId: string | undefined): ModelCatalogSource | undefined => {
-        const source = catalog.sources.find((candidate) => candidate.id === sourceId)
+        const source = sourceId === undefined ? undefined : catalog.sources.find((candidate) => candidate.id === canonicalGatewayId(catalog, sourceId))
         return source && accessTo(catalog, machineId, source.id, 'claude', online).available ? source : undefined
     }
     const gatewayDefault = (source: ModelCatalogSource): ClaudeTarget => {
@@ -292,7 +312,7 @@ function resolveClaudeTarget(
     if (typeof model === 'string' && model.trim().length > 0) {
         const parsed = parseClaudeCatalogValue(model)
         if (parsed) {
-            askedSourceId = parsed.sourceId
+            askedSourceId = canonicalGatewayId(catalog, parsed.sourceId)
             askedModel = parsed.model
         } else if (CLAUDE_ALIASES.has(model)) {
             askedAlias = model
@@ -317,7 +337,7 @@ function resolveClaudeTarget(
         return { target: claudeTarget(source, row ?? null, claudeModel) }
     }
 
-    const lastSourceId = modelSourceId ?? undefined
+    const lastSourceId = modelSourceId ? canonicalGatewayId(catalog, modelSourceId) : undefined
     // The session's gateway is in the catalog, but cannot be used from this machine just now.
     const away = Boolean(lastSourceId) && catalog.sources.some((source) => source.id === lastSourceId) && !usable(lastSourceId)
     const lastSource = away ? undefined : usable(lastSourceId)
@@ -340,6 +360,8 @@ function resolveClaudeTarget(
         // session starts on what that gateway starts on, and the plan says so.
         const reason = away ? awayReason() : outOfReachReason(askedModel)
         if (reason) {
+            // Picked just now: refused, as any other model this machine cannot use is (dsh's routes are). Only a session that already has the model is started on something else.
+            if (purpose === 'switch') return { target: null, unavailable: { model: askedModel, reasonCode: reason } }
             const source = usable(ownId) ?? defaultSource(catalog, machineId, 'claude', online)
             if (!source) return { target: null }
             return { target: gatewayDefault(source), fallbackReason: reason }
@@ -442,22 +464,46 @@ function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machine
     }
 }
 
+/**
+ * What the contract lets a model of a plan say of itself (`DshModelEntrySchema`).
+ * The catalog keeps a model's definition as the route that filed it gave it,
+ * and a machine's own as the machine told dsh — neither is checked against
+ * these — while a plan with a value past one is refused whole. So a plan
+ * leaves such a value out: no bound is better than one the runner will not
+ * take.
+ */
+const MODEL_BOUNDS = { name: 256, contextWindow: 100_000_000, maxTokens: 10_000_000 } as const
+const boundWithin = (value: unknown, cap: number): number | undefined =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= cap ? value : undefined
+const nameWithin = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() && value.trim().length <= MODEL_BOUNDS.name ? value : undefined
+
+/** A model's definition as a plan may carry it. */
+function planModelEntry(entry: DshModelEntry): DshModelEntry {
+    const name = nameWithin(entry.name)
+    const contextWindow = boundWithin(entry.contextWindow, MODEL_BOUNDS.contextWindow)
+    const maxTokens = boundWithin(entry.maxTokens, MODEL_BOUNDS.maxTokens)
+    return {
+        id: entry.id,
+        ...(name ? { name } : {}),
+        ...(contextWindow ? { contextWindow } : {}),
+        ...(maxTokens ? { maxTokens } : {}),
+    }
+}
+
 /** A model as the fixed route's plugin takes it: its id and name, and the two limits every route agrees on. */
 function fixedRouteModel(catalog: ModelCatalog, row: ModelCatalogModel): DshModelEntry {
     // What a machine that runs the model on its own fixed route told dsh about it, else what a route that filed its gateway did.
     const own = Object.values(catalog.machines).find((machine) => machine.dsh?.ownSourceId === row.sourceId)?.dsh?.ownModels?.find((entry) => entry.id === row.model)
     const defined = row.dshModel
-    const positive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-    const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined)
-    const contextWindow = positive(defined?.contextWindow) ? defined.contextWindow : positive(own?.contextWindow) ? own.contextWindow : undefined
-    const maxTokens = positive(defined?.maxTokens) ? defined.maxTokens : positive(own?.maxTokens) ? own.maxTokens : undefined
-    const name = row.name ?? text(own?.name) ?? text(defined?.name)
-    return {
+    return planModelEntry({
         id: row.model,
-        ...(name ? { name } : {}),
-        ...(contextWindow ? { contextWindow } : {}),
-        ...(maxTokens ? { maxTokens } : {}),
-    }
+        ...(row.name ?? nameWithin(own?.name) ?? nameWithin(defined?.name) ? { name: row.name ?? nameWithin(own?.name) ?? nameWithin(defined?.name)! } : {}),
+        ...(boundWithin(defined?.contextWindow, MODEL_BOUNDS.contextWindow) ?? boundWithin(own?.contextWindow, MODEL_BOUNDS.contextWindow)
+            ? { contextWindow: boundWithin(defined?.contextWindow, MODEL_BOUNDS.contextWindow) ?? boundWithin(own?.contextWindow, MODEL_BOUNDS.contextWindow)! } : {}),
+        ...(boundWithin(defined?.maxTokens, MODEL_BOUNDS.maxTokens) ?? boundWithin(own?.maxTokens, MODEL_BOUNDS.maxTokens)
+            ? { maxTokens: boundWithin(defined?.maxTokens, MODEL_BOUNDS.maxTokens) ?? boundWithin(own?.maxTokens, MODEL_BOUNDS.maxTokens)! } : {}),
+    })
 }
 
 /**
@@ -538,7 +584,7 @@ function dshOwnRoute(catalog: ModelCatalog, machineId: string, current?: string)
     return {
         config: machine.ownLlmConfig,
         models: withinPlanLimit(rows, (model) => model.model === current, (model) => model.shownInPicker, MODEL_LAUNCH_LIMITS.routeModels)
-            .map((model) => own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) }),
+            .map((model) => planModelEntry(own.get(model.model) ?? { id: model.model, ...(model.name ? { name: model.name } : {}) })),
     }
 }
 
@@ -569,7 +615,7 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     }
 
     if (agent === 'claude') {
-        const resolved = resolveClaudeTarget(catalog, machineId, input.model, input.modelSourceId, online)
+        const resolved = resolveClaudeTarget(catalog, machineId, input.model, input.modelSourceId, online, input.purpose ?? 'spawn')
         if (resolved.unavailable) {
             return { sourceId: null, ownGateway: false, unavailable: resolved.unavailable }
         }
@@ -643,8 +689,9 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
 
     // (a) A route of the catalog.
     if (parsed && sourceIdOfCatalogRoute(parsed.route)) {
-        const sourceId = sourceIdOfCatalogRoute(parsed.route) as string
-        if (routes.some((route) => route.route === parsed.route)) {
+        // A route is named after its gateway's id; one named after an id the catalog merged away is the route that stayed.
+        const sourceId = canonicalGatewayId(catalog, sourceIdOfCatalogRoute(parsed.route) as string)
+        if (routes.some((route) => route.sourceId === sourceId)) {
             plan.sourceId = sourceId
         } else if (input.purpose === 'switch') {
             // Picked just now, and the gateway is not mounted on this machine: refuse the pick, never run something else.
@@ -836,7 +883,7 @@ export function dshPickerRows(
     // The gateway the session's model is on is the one its stored value names, when it names one — also when that
     // gateway cannot be used just now: the plan would move the session elsewhere when it next starts, but the list
     // shows where the model is (greyed, with the reason), not under the machine's own gateway as if it were usable.
-    const namedSourceId = parsed ? sourceIdOfCatalogRoute(parsed.route) : null
+    const namedSourceId = parsed && sourceIdOfCatalogRoute(parsed.route) ? canonicalGatewayId(catalog, sourceIdOfCatalogRoute(parsed.route) as string) : null
     const currentSourceId = namedSourceId ?? plan.sourceId
     const currentModelId = parsed?.modelId
     const isCurrent = (sourceId: string | null | undefined, modelId: string): { isCurrent?: true } =>
@@ -870,7 +917,8 @@ export function dshPickerRows(
         // The fixed route as the hub points it: the ticked models of the gateways reached through the
         // hub (and the one the session is on, even when it was unticked), whether the gateway can be
         // used just now or not — one that cannot is greyed, with the reason.
-        const fixed = fixedRoute(catalog, machineId)
+        // Built with the session's model kept, as the plan is: past the route's limit its row must still be there.
+        const fixed = fixedRoute(catalog, machineId, parsed?.route === DSH_OWN_ROUTE ? { sourceId: current?.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
         const currentFixed = parsed?.route === DSH_OWN_ROUTE ? fixed?.models.find((entry) => entry.model.id === parsed.modelId) : undefined
         for (const entry of fixed?.models ?? []) {
             if (entry !== currentFixed && !catalogRowOf(catalog, entry)?.shownInPicker) continue
