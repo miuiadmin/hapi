@@ -10,7 +10,7 @@ import { ModelCatalogAddModelRow, ModelCatalogGatewayCard } from '@/components/s
 import { MachineAction, machinesNotReady, ModelCatalogMachines } from '@/components/settings/ModelCatalogMachines'
 import { SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
-import { catalogLoadErrorMessage } from '@/lib/modelCatalogLabels'
+import { catalogLoadErrorMessage, machineActionOutcome } from '@/lib/modelCatalogLabels'
 import type { en } from '@/lib/locales'
 
 const HINT_CLASS = 'text-[var(--app-hint)]'
@@ -103,6 +103,8 @@ export default function SettingsModelsPage() {
     const [acknowledgeError, setAcknowledgeError] = useState<string | null>(null)
     const [machineAction, setMachineAction] = useState<MachineAction | null>(null)
     const [machineError, setMachineError] = useState<{ machineId: string; message: string } | null>(null)
+    // Said under a machine's row when the hub did not carry out an action of the page and it is not a failure.
+    const [machineNote, setMachineNote] = useState<{ machineId: string; message: string } | null>(null)
     // Machine names in the sentence of the page's own language ("Home and Company" / "家里和公司").
     const listNames = useMemo(() => {
         try {
@@ -123,9 +125,13 @@ export default function SettingsModelsPage() {
     function runMachineAction(action: MachineAction) {
         setMachineAction(action)
         setMachineError(null)
+        setMachineNote(null)
         const call = action.kind === 'recollect' ? mutations.recollect : mutations.probe
         call.mutateAsync(action.machineId).catch((error: unknown) => {
-            setMachineError({ machineId: action.machineId, message: apiErrorMessage(error, t('modelCatalog.machine.actionFailed')) })
+            // A refusal that is not a failure (the machine's runner is not back yet) is a note under the row; the rest an error.
+            const outcome = machineActionOutcome(t, error, t('modelCatalog.machine.actionFailed'))
+            if (outcome.kind === 'note') setMachineNote({ machineId: action.machineId, message: outcome.message })
+            else setMachineError({ machineId: action.machineId, message: outcome.message })
         }).finally(() => {
             setMachineAction((current) => (current === action ? null : current))
         })
@@ -136,6 +142,7 @@ export default function SettingsModelsPage() {
             machines={machines}
             busy={machineAction}
             error={machineError}
+            note={machineNote}
             onRecollect={(machineId) => runMachineAction({ machineId, kind: 'recollect' })}
             onProbe={(machineId) => runMachineAction({ machineId, kind: 'probe' })}
             onForget={(machineId) => {
