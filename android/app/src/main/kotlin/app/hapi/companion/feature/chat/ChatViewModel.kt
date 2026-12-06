@@ -82,6 +82,7 @@ import app.hapi.protocol.chat.ForkPreviewView
 import app.hapi.protocol.chat.NormalizedMessage
 import app.hapi.protocol.chat.SessionStatusData
 import app.hapi.protocol.chat.TeamRosterModel
+import app.hapi.protocol.chat.NormalizedAgentContent
 import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupingOptions
@@ -1485,6 +1486,8 @@ class ChatViewModel(
 
     // Pipeline memo state — touched only inside the single uiState map stage.
     private val normalizeCache = HashMap<String, NormalizeCacheEntry>()
+    @Volatile
+    private var truncatedMessageIdsByBlockKey: Map<String, Set<String>> = emptyMap()
     private var previousGroups: List<ToolGroupBlock> = emptyList()
     internal val markdownCache = MarkdownRenderCache()
     private var previousMarkdownSources = emptySet<String>()
@@ -2164,10 +2167,38 @@ class ChatViewModel(
     /** Single-flight guard for the park pipeline (web `parkPending`). */
     private val parkPending = AtomicBoolean(false)
 
+    /**
+     * On-demand full message fetch (`R3-12`): when a collapsible card (tool,
+     * reasoning, plan, event) expands or opens its inspector, loads every
+     * truncated backing window message in place. Safe no-op when the block has
+     * no truncated rows or the hub does not support single-message fetch.
+     */
+    fun ensureFullMessageForBlock(blockId: String) {
+        if (blockId.isBlank()) return
+        val index = truncatedMessageIdsByBlockKey
+        val messageIds = index[blockId]
+            ?: index[blockId.substringBefore(':')]
+            ?: return
+        messageIds.forEach(::loadFullMessage)
+    }
+
+    /** Directly fetch and replace one truncated message by id (`R3-12`). */
+    fun loadFullMessage(messageId: String) {
+        if (messageId.isBlank()) return
+        val store = windowStore.value ?: return
+        scope.launch(workerContext) {
+            runCatching { store.loadFullMessage(messageId) }
+        }
+    }
+
     /** Chat-upload seams for scratchlist promote staging (see [ScratchlistPromoter]). */
     private val queueStagingUploader = ScratchlistPromoter.ChatUploader { id, filename, bytes, mimeType ->
         try {
-            val response = api.uploadFile(id, filename, chatUploadBase64(bytes), mimeType)
+            val response = if (bytes.size > app.hapi.data.api.HapiApi.CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+                api.uploadFileBytes(id, filename, bytes, mimeType)
+            } else {
+                api.uploadFile(id, filename, chatUploadBase64(bytes), mimeType)
+            }
             if (response.success) response.path else null
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -5848,10 +5879,36 @@ class ChatViewModel(
 
         val normalized = ArrayList<NormalizedMessage>(visibleMessages.size)
         val seen = HashSet<String>(visibleMessages.size * 2)
+        val truncatedIndex = HashMap<String, MutableSet<String>>()
+        fun indexTruncated(message: WindowMessage, item: NormalizedMessage?) {
+            if (message.wire.truncatedContent == null) return
+            truncatedIndex.getOrPut(message.id) { LinkedHashSet() }.add(message.id)
+            val agent = item as? NormalizedMessage.Agent ?: return
+            agent.content.forEachIndexed { idx, part ->
+                val indexedKey = "${message.id}:$idx"
+                truncatedIndex.getOrPut(indexedKey) { LinkedHashSet() }.add(message.id)
+                when (part) {
+                    is NormalizedAgentContent.ToolUse ->
+                        truncatedIndex.getOrPut(part.id) { LinkedHashSet() }.add(message.id)
+                    is NormalizedAgentContent.ToolResult ->
+                        truncatedIndex.getOrPut(part.toolUseId) { LinkedHashSet() }.add(message.id)
+                    is NormalizedAgentContent.Reasoning ->
+                        part.streamId?.takeIf { it.isNotBlank() }?.let { sid ->
+                            truncatedIndex.getOrPut(sid) { LinkedHashSet() }.add(message.id)
+                        }
+                    is NormalizedAgentContent.Text ->
+                        part.streamId?.takeIf { it.isNotBlank() }?.let { sid ->
+                            truncatedIndex.getOrPut(sid) { LinkedHashSet() }.add(message.id)
+                        }
+                    else -> Unit
+                }
+            }
+        }
         for (message in visibleMessages) {
             if (!seen.add(message.id)) continue
             val cached = normalizeCache[message.id]
             if (cached != null && cached.source === message) {
+                indexTruncated(message, cached.normalized)
                 cached.normalized?.let(normalized::add)
                 continue
             }
@@ -5870,9 +5927,11 @@ class ChatViewModel(
                 bare
             }
             normalizeCache[message.id] = NormalizeCacheEntry(message, next)
+            indexTruncated(message, next)
             next?.let(normalized::add)
         }
         normalizeCache.keys.retainAll(seen)
+        truncatedMessageIdsByBlockKey = truncatedIndex
 
         val agentState = inputs.detail?.agentState
         val reduced = reduceChatBlocks(normalized, agentState)

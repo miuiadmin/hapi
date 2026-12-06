@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.chat.attachments
 
 import app.hapi.data.api.AttachmentUploadApi
+import app.hapi.data.api.HapiApi
 import app.hapi.protocol.wire.AttachmentMetadata
 import java.util.Base64
 import kotlin.coroutines.cancellation.CancellationException
@@ -383,15 +384,25 @@ class ComposerAttachments(
         lateinit var job: Job
         job = scope.launch {
             try {
-                val base64 = withContext(encodeDispatcher) { Base64.getEncoder().encodeToString(bytes) }
                 val path = try {
-                    val response = api.uploadFile(
-                        sessionId = sessionId,
-                        filename = filename,
-                        contentBase64 = base64,
-                        mimeType = mimeType,
-                        onProgress = { written, total -> updateProgress(id, written, total) },
-                    )
+                    val response = if (bytes.size > HapiApi.CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+                        api.uploadFileBytes(
+                            sessionId = sessionId,
+                            filename = filename,
+                            bytes = bytes,
+                            mimeType = mimeType,
+                            onProgress = { written, total -> updateProgress(id, written, total) },
+                        )
+                    } else {
+                        val base64 = withContext(encodeDispatcher) { Base64.getEncoder().encodeToString(bytes) }
+                        api.uploadFile(
+                            sessionId = sessionId,
+                            filename = filename,
+                            contentBase64 = base64,
+                            mimeType = mimeType,
+                            onProgress = { written, total -> updateProgress(id, written, total) },
+                        )
+                    }
                     if (response.success) response.path else null
                 } catch (cancellation: CancellationException) {
                     throw cancellation

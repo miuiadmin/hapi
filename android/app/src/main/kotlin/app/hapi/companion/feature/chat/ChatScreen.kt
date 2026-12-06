@@ -512,6 +512,7 @@ internal fun ChatScreen(
             sendFailures = viewModel.sendFailures,
             sendResumeFailures = viewModel.sendResumeFailures,
             sendAwaitingCancel = viewModel.sendAwaitingCancel,
+            ensureFullMessage = viewModel::ensureFullMessageForBlock,
         )
     }
 

@@ -107,6 +107,9 @@ class SyncEventRouter(private val targets: SyncTargets) {
             is SyncEvent.MessageCancelled,
             is SyncEvent.ScheduledMatured,
             is SyncEvent.MessagesInvalidated,
+            is SyncEvent.StreamDelta,
+            is SyncEvent.StreamBaseline,
+            is SyncEvent.StreamEnd,
             -> targets.onMessageEvent(scope, event)
 
             is SyncEvent.MachineUpdated -> targets.onMachineEvent(scope, event)

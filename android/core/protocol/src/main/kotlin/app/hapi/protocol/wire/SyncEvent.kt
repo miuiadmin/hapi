@@ -171,6 +171,48 @@ sealed interface SyncEvent {
         val localId: String? = null,
     ) : SyncEvent
 
+    /** Incremental delta chunk for an in-flight text/reasoning stream (`R3-08`). */
+    @Serializable
+    data class StreamDelta(
+        override val namespace: String? = null,
+        val sessionId: String,
+        val streamId: String,
+        /** `'text' | 'reasoning'`. */
+        val kind: String,
+        val seq: Long,
+        val offset: Int,
+        val delta: String,
+        val createdAt: Long? = null,
+    ) : SyncEvent
+
+    /** Full accumulated baseline sent to a newly subscribed `streamDelta=1` client (`R3-08`). */
+    @Serializable
+    data class StreamBaseline(
+        override val namespace: String? = null,
+        val sessionId: String,
+        val streamId: String,
+        /** `'text' | 'reasoning'`. */
+        val kind: String,
+        val seq: Long,
+        val offset: Int,
+        val text: String,
+        val createdAt: Long? = null,
+    ) : SyncEvent
+
+    /** Terminal marker closing an active delta stream (`R3-08`). */
+    @Serializable
+    data class StreamEnd(
+        override val namespace: String? = null,
+        val sessionId: String,
+        val streamId: String,
+        /** `'text' | 'reasoning'`. */
+        val kind: String,
+        val finalText: String? = null,
+        val localId: String? = null,
+        /** `'completed' | 'idle-timeout' | 'session-ended' | 'overflow'`. */
+        val reason: String? = null,
+    ) : SyncEvent
+
     /** Staleness-watchdog food; carries no SSE `id`. */
     @Serializable
     data class Heartbeat(
@@ -248,15 +290,40 @@ object SyncEvents {
             "messages-indeterminate" -> SyncEvent.MessagesIndeterminate.serializer()
             "messages-requeued" -> SyncEvent.MessagesRequeued.serializer()
             "message-cancelled" -> SyncEvent.MessageCancelled.serializer()
+            "stream-delta" -> SyncEvent.StreamDelta.serializer()
+            "stream-baseline" -> SyncEvent.StreamBaseline.serializer()
+            "stream-end" -> SyncEvent.StreamEnd.serializer()
             "heartbeat" -> SyncEvent.Heartbeat.serializer()
             "connection-changed" -> SyncEvent.ConnectionChanged.serializer()
             else -> return SyncEvent.Unknown(type = type, raw = obj)
         }
         return try {
-            HapiJson.decodeFromJsonElement(strategy, obj)
+            val decoded = HapiJson.decodeFromJsonElement(strategy, obj)
+            if (!isValidStreamEvent(decoded)) {
+                SyncEvent.Unknown(type = type, raw = obj)
+            } else {
+                decoded
+            }
         } catch (_: Exception) {
             SyncEvent.Unknown(type = type, raw = obj)
         }
+    }
+
+    private fun isValidStreamEvent(event: SyncEvent): Boolean = when (event) {
+        is SyncEvent.StreamDelta ->
+            event.streamId.isNotEmpty()
+                && (event.kind == "text" || event.kind == "reasoning")
+                && event.seq >= 0L
+                && event.offset >= 0
+        is SyncEvent.StreamBaseline ->
+            event.streamId.isNotEmpty()
+                && (event.kind == "text" || event.kind == "reasoning")
+                && event.seq >= 0L
+                && event.offset >= 0
+        is SyncEvent.StreamEnd ->
+            event.streamId.isNotEmpty()
+                && (event.kind == "text" || event.kind == "reasoning")
+        else -> true
     }
 
     private fun parseMachineUpdated(obj: JsonObject): SyncEvent {

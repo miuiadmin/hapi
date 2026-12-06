@@ -23,6 +23,7 @@ private class FakeUploadApi : AttachmentUploadApi {
     class UploadCall(val sessionId: String, val filename: String, val contentBase64: String, val mimeType: String)
 
     val uploads = MutableStateFlow<List<UploadCall>>(emptyList())
+    val byteUploads = MutableStateFlow<List<Pair<String, Int>>>(emptyList())
     val deletes = MutableStateFlow<List<String>>(emptyList())
 
     /** Results consumed per call; empty ⇒ success with a derived path. */
@@ -63,6 +64,20 @@ private class FakeUploadApi : AttachmentUploadApi {
         }
         val scripted = results.removeFirstOrNull()
             ?: Result.success(UploadFileResponse(success = true, path = "/uploads/$filename"))
+        return scripted.getOrThrow()
+    }
+
+    override suspend fun uploadFileBytes(
+        sessionId: String,
+        filename: String,
+        bytes: ByteArray,
+        mimeType: String,
+        onProgress: ((bytesWritten: Long, totalBytes: Long) -> Unit)?,
+    ): UploadFileResponse {
+        byteUploads.value = byteUploads.value + (filename to bytes.size)
+        onProgress?.invoke(bytes.size.toLong(), bytes.size.toLong())
+        val scripted = results.removeFirstOrNull()
+            ?: Result.success(UploadFileResponse(success = true, path = "/uploads/chunked/$filename"))
         return scripted.getOrThrow()
     }
 
@@ -494,5 +509,20 @@ class ComposerAttachmentsTest {
 
         assertEquals(setOf("/uploads/a.jpg"), api.deletes.first { it.isNotEmpty() }.toSet())
         assertEquals(listOf("b"), tray.items.first { it.size == 1 }.map { it.id })
+    }
+
+    @Test
+    fun `R3-13 attachments larger than 2 MiB route through raw uploadFileBytes instead of single-shot base64`() = runTest {
+        val api = FakeUploadApi()
+        val tray = harness(backgroundScope, api)
+        val bigSize = app.hapi.data.api.HapiApi.CHUNKED_UPLOAD_THRESHOLD_BYTES + 256
+        val bigBytes = ByteArray(bigSize) { 42 }
+
+        tray.add(prepared(id = "big", filename = "video.bin", mimeType = "application/octet-stream", bytes = bigBytes, previewBytes = null))
+
+        val chip = tray.items.first { it.size == 1 && it[0].status == ComposerAttachmentStatus.Ready }[0]
+        assertEquals("video.bin", chip.filename)
+        assertEquals(listOf("video.bin" to bigSize), api.byteUploads.value)
+        assertTrue(api.uploads.value.isEmpty(), "large file must bypass single-shot base64 uploadFile")
     }
 }

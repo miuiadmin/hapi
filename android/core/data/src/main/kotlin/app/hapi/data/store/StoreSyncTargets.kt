@@ -270,6 +270,9 @@ class StoreSyncTargets(
         is SyncEvent.MessageCancelled -> sessionId
         is SyncEvent.MessagesInvalidated -> sessionId
         is SyncEvent.ScheduledMatured -> sessionId
+        is SyncEvent.StreamDelta -> sessionId
+        is SyncEvent.StreamBaseline -> sessionId
+        is SyncEvent.StreamEnd -> sessionId
         is SyncEvent.SessionRemoved -> sessionId
         else -> null
     }

@@ -20,12 +20,17 @@ import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.OptionalField
 import app.hapi.protocol.wire.QueuedStateResponse
+import app.hapi.protocol.wire.SingleMessageResponse
 import app.hapi.protocol.wire.SyncEvent
+import app.hapi.protocol.wire.TruncatedContentMeta
 import java.io.File
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -33,7 +38,10 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import org.junit.Rule
 import org.junit.Test
@@ -1051,5 +1059,273 @@ class MessageWindowStoreTest {
         assertEquals(1, snapshots.diskWriteCount)
         val reader = WindowSnapshots(dir = dir, io = Dispatchers.Unconfined)
         assertEquals("a-1", reader.load("s-default-debounce")?.messages?.single()?.id)
+    }
+
+    @Test
+    fun `R3-08 stream-delta, stream-baseline, and stream-end stitch live text and reasoning and supersede cleanly on settled message`() = runTest {
+        val queries = mutableListOf<MessagesQuery>()
+        val api = object : MessagesApi {
+            override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
+                queries += query
+                return latestPage(emptyList(), epoch = 1)
+            }
+            override suspend fun getQueuedState(sessionId: String, localIds: List<String>) =
+                QueuedStateResponse(emptyList(), emptyList())
+            override suspend fun getMessageContext(sessionId: String, messageId: String) = null
+        }
+
+        val store = MessageWindowStore("delta-s1", api, backgroundScope)
+
+        fun extractedMessageText(id: String): String? {
+            val row = store.state.value.messages.firstOrNull { it.id == id } ?: return null
+            val outer = row.wire.content as? JsonObject ?: return null
+            val content = outer["content"] as? JsonObject ?: return null
+            val data = content["data"] as? JsonObject ?: return null
+            return (data["message"] as? JsonPrimitive)?.contentOrNull
+        }
+
+        // Incremental text deltas starting from offset 0
+        store.onMessageEvent(
+            SyncEvent.StreamDelta(
+                sessionId = "delta-s1",
+                streamId = "st-1",
+                kind = "text",
+                seq = 1,
+                offset = 0,
+                delta = "Hello",
+                createdAt = 1000L,
+            ),
+        )
+        store.onMessageEvent(
+            SyncEvent.StreamDelta(
+                sessionId = "delta-s1",
+                streamId = "st-1",
+                kind = "text",
+                seq = 2,
+                offset = 5,
+                delta = " world",
+                createdAt = 1000L,
+            ),
+        )
+        // Duplicate / replayed delta is ignored idempotently without resync
+        store.onMessageEvent(
+            SyncEvent.StreamDelta(
+                sessionId = "delta-s1",
+                streamId = "st-1",
+                kind = "text",
+                seq = 2,
+                offset = 5,
+                delta = " world",
+                createdAt = 1000L,
+            ),
+        )
+        assertEquals("Hello world", extractedMessageText("live-stream:st-1"))
+        assertTrue(queries.isEmpty(), "contiguous/duplicate deltas must not trigger syncTail")
+
+        // Stream baseline seeds a reasoning stream mid-flight, then delta appends
+        store.onMessageEvent(
+            SyncEvent.StreamBaseline(
+                sessionId = "delta-s1",
+                streamId = "st-r1",
+                kind = "reasoning",
+                seq = 3,
+                offset = 6,
+                text = "Think ",
+                createdAt = 1100L,
+            ),
+        )
+        store.onMessageEvent(
+            SyncEvent.StreamDelta(
+                sessionId = "delta-s1",
+                streamId = "st-r1",
+                kind = "reasoning",
+                seq = 4,
+                offset = 6,
+                delta = "deeply",
+                createdAt = 1100L,
+            ),
+        )
+        assertEquals("Think deeply", extractedMessageText("live-stream:st-r1"))
+
+        // stream-end with finalText keeps final text until settled message-received replaces it
+        store.onMessageEvent(
+            SyncEvent.StreamEnd(
+                sessionId = "delta-s1",
+                streamId = "st-1",
+                kind = "text",
+                finalText = "Hello world!",
+                reason = "completed",
+            ),
+        )
+        assertEquals("Hello world!", extractedMessageText("live-stream:st-1"))
+
+        // Settled message-received with matching data.id atomically replaces live-stream:st-1
+        val settled = DecryptedMessage(
+            id = "msg-final-1",
+            seq = 10L,
+            createdAt = 1200L,
+            invokedAt = OptionalField.Present(1200L),
+            content = buildJsonObject {
+                put("role", "agent")
+                put("content", buildJsonObject {
+                    put("type", "codex")
+                    put("data", buildJsonObject {
+                        put("type", "message")
+                        put("id", "st-1")
+                        put("message", "Hello world!")
+                        put("streamSnapshot", true)
+                    })
+                })
+            },
+        )
+        store.onMessageEvent(SyncEvent.MessageReceived(sessionId = "delta-s1", message = settled))
+        assertNull(store.state.value.messages.firstOrNull { it.id == "live-stream:st-1" })
+        assertEquals("Hello world!", extractedMessageText("msg-final-1"))
+
+        // stream-end without finalText cleans up the ephemeral live-stream row
+        store.onMessageEvent(
+            SyncEvent.StreamEnd(
+                sessionId = "delta-s1",
+                streamId = "st-r1",
+                kind = "reasoning",
+                reason = "completed",
+            ),
+        )
+        assertNull(store.state.value.messages.firstOrNull { it.id == "live-stream:st-r1" })
+    }
+
+    @Test
+    fun `R3-08 offset jump during stream-delta drops corrupted stream and self-heals via syncTail`() = runTest {
+        val queries = mutableListOf<MessagesQuery>()
+        val api = object : MessagesApi {
+            override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
+                queries += query
+                return latestPage(listOf(agentRow("healed-1", 5, 5000L)), epoch = 2)
+            }
+            override suspend fun getQueuedState(sessionId: String, localIds: List<String>) =
+                QueuedStateResponse(emptyList(), emptyList())
+            override suspend fun getMessageContext(sessionId: String, messageId: String) = null
+        }
+
+        val store = MessageWindowStore("delta-jump", api, backgroundScope)
+        store.onMessageEvent(
+            SyncEvent.StreamDelta(
+                sessionId = "delta-jump",
+                streamId = "st-gap",
+                kind = "text",
+                seq = 1,
+                offset = 0,
+                delta = "Hi",
+                createdAt = 1000L,
+            ),
+        )
+        assertEquals(listOf("live-stream:st-gap"), store.state.value.messages.map { it.id })
+
+        // Jump from expected offset 2 -> 10: must drop partial stream and call syncTail()
+        store.onMessageEvent(
+            SyncEvent.StreamDelta(
+                sessionId = "delta-jump",
+                streamId = "st-gap",
+                kind = "text",
+                seq = 3,
+                offset = 10,
+                delta = "skipped",
+                createdAt = 1000L,
+            ),
+        )
+        runCurrent()
+
+        assertEquals(1, queries.size, "offset jump must trigger syncTail() self-healing")
+        assertEquals(listOf("healed-1"), store.state.value.messages.map { it.id })
+    }
+
+    @Test
+    fun `R3-12 previewMode propagates to queries and loadFullMessage deduplicates concurrent fetches and replaces in place`() = runTest {
+        val queries = mutableListOf<MessagesQuery>()
+        val getMessageCalls = mutableListOf<String>()
+        val gate = CompletableDeferred<Unit>()
+
+        val truncatedRow = DecryptedMessage(
+            id = "m-trunc",
+            seq = 1L,
+            createdAt = 1000L,
+            invokedAt = OptionalField.Present(1000L),
+            rowHash = "hash-m1",
+            truncatedContent = TruncatedContentMeta(originalBytes = 12_000L, fields = listOf("thinking")),
+            content = buildJsonObject {
+                put("role", "agent")
+                put("content", buildJsonObject {
+                    put("type", "codex")
+                    put("data", buildJsonObject {
+                        put("type", "reasoning")
+                        put("id", "r-1")
+                        put("message", "short preview…[truncated]")
+                    })
+                })
+            },
+        )
+        val fullRow = DecryptedMessage(
+            id = "m-trunc",
+            seq = 1L,
+            createdAt = 1000L,
+            invokedAt = OptionalField.Present(1000L),
+            content = buildJsonObject {
+                put("role", "agent")
+                put("content", buildJsonObject {
+                    put("type", "codex")
+                    put("data", buildJsonObject {
+                        put("type", "reasoning")
+                        put("id", "r-1")
+                        put("message", "complete untruncated reasoning text")
+                    })
+                })
+            },
+        )
+
+        val api = object : MessagesApi {
+            override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
+                queries += query
+                return latestPage(listOf(truncatedRow), epoch = 3)
+            }
+            override suspend fun getQueuedState(sessionId: String, localIds: List<String>) =
+                QueuedStateResponse(emptyList(), emptyList())
+            override suspend fun getMessageContext(sessionId: String, messageId: String) = null
+            override suspend fun getMessage(sessionId: String, messageId: String): SingleMessageResponse? {
+                getMessageCalls += messageId
+                gate.await()
+                return if (messageId == "m-trunc") SingleMessageResponse(fullRow) else null
+            }
+        }
+
+        val store = MessageWindowStore("preview-s1", api, backgroundScope, previewMode = true)
+        store.syncTail()
+
+        val firstQuery = queries.single() as MessagesQuery.Latest
+        assertTrue(firstQuery.previewMode, "store with previewMode=true must pass previewMode on Latest queries")
+        assertEquals(12_000L, store.state.value.messages.single().wire.truncatedContent?.originalBytes)
+
+        // Launch 3 concurrent loadFullMessage("m-trunc") calls -> deduplicated into 1 network request!
+        val d1 = async { store.loadFullMessage("m-trunc") }
+        val d2 = async { store.loadFullMessage("m-trunc") }
+        val d3 = async { store.loadFullMessage("m-trunc") }
+        runCurrent()
+        assertEquals(listOf("m-trunc"), getMessageCalls, "concurrent loadFullMessage must deduplicate to 1 request")
+
+        gate.complete(Unit)
+        val results = awaitAll(d1, d2, d3)
+        assertTrue(results.all { it?.id == "m-trunc" && it.wire.truncatedContent == null })
+
+        // In-place replacement clears truncatedContent and preserves existing rowHash for manifest reconcile
+        val updated = store.state.value.messages.single()
+        assertNull(updated.wire.truncatedContent)
+        assertEquals("hash-m1", updated.wire.rowHash)
+
+        // Calling loadFullMessage again on an already-full message is a zero-RPC fast path
+        val cached = store.loadFullMessage("m-trunc")
+        assertEquals("m-trunc", cached?.id)
+        assertEquals(1, getMessageCalls.size)
+
+        // Older hub returning null degrades cleanly without throwing
+        assertNull(store.loadFullMessage("m-older-hub"))
     }
 }

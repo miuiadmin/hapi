@@ -124,6 +124,7 @@ internal fun ChatHost(
         object : ChatInspectionActions {
             override fun openTool(id: String) {
                 pauseReading()
+                viewModel.ensureFullMessageForBlock(id)
                 viewModel.inspection.retainTool(id)
                 val process = viewModel.inspection.tool(id)?.value?.let(::opensToolProcess) == true
                 navigation.navigate("${if (process) "process" else "tool"}/${Uri.encode(id)}")
@@ -135,6 +136,7 @@ internal fun ChatHost(
             }
             override fun openMessage(id: String) {
                 pauseReading()
+                viewModel.ensureFullMessageForBlock(id)
                 viewModel.inspection.retainMessage(id)
                 navigation.navigate("message/${Uri.encode(id)}")
             }
@@ -159,7 +161,13 @@ internal fun ChatHost(
         handledReset = reset
     }
     val interactions = remember(state.flavor, state.permissionOverrides, viewModel) {
-        ChatInteractions(state.flavor, state.permissionOverrides, viewModel::resolvePermission, viewModel::retryFailedMessage)
+        ChatInteractions(
+            flavor = state.flavor,
+            permissionOverrides = state.permissionOverrides,
+            resolvePermission = viewModel::resolvePermission,
+            retryFailedMessage = viewModel::retryFailedMessage,
+            ensureFullMessage = viewModel::ensureFullMessageForBlock,
+        )
     }
     val openFile: (String, Int?) -> Unit = { path, line -> pauseReading(); onOpenFile(path, line) }
     CompositionLocalProvider(

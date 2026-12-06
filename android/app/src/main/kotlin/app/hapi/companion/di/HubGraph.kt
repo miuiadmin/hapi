@@ -222,6 +222,7 @@ class HubGraph(
         scope = scope,
         snapshots = WindowSnapshots(File(snapshotDir, "windows"), scope = scope),
         historyRetentionLimit = app.hapi.protocol.window.OLDER_LOAD_WINDOW_SIZE,
+        previewMode = true,
     )
 
     /**

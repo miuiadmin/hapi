@@ -735,8 +735,9 @@ object MessageWindowLogic {
     const val PERSISTED_TAIL_LIMIT = 80
 
     fun toPersisted(state: MessageWindowState): PersistedMessageWindow {
-        val trimmed = state.messages.size > PERSISTED_TAIL_LIMIT
-        val persistedMessages = if (trimmed) state.messages.takeLast(PERSISTED_TAIL_LIMIT) else state.messages
+        val durable = state.messages.filterNot { it.id.startsWith("live-stream:") }
+        val trimmed = durable.size > PERSISTED_TAIL_LIMIT
+        val persistedMessages = if (trimmed) durable.takeLast(PERSISTED_TAIL_LIMIT) else durable
         val oldest = if (trimmed) {
             derivePosition(persistedMessages, PositionEnd.Oldest) ?: state.oldestPosition
         } else {
