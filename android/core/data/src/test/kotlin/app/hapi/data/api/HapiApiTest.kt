@@ -1038,4 +1038,153 @@ class HapiApiTest {
         assertEquals("", inactive.metadata?.lastModelError?.rawSnippet)
         assertEquals(true, response.sessions[1].active)
     }
+
+    @Test
+    fun `R3-13 uploadFileBytes uses direct upload for payloads at or below 2 MiB`() {
+        server.enqueue(ok("""{"success":true,"path":"/uploads/small.bin"}"""))
+        val payload = ByteArray(1024) { (it % 251).toByte() }
+        val response = runBlocking {
+            session.api.uploadFileBytes("s1", "small.bin", payload, "application/octet-stream")
+        }
+        assertTrue(response.success)
+        assertEquals("/uploads/small.bin", response.path)
+        val req = server.takeRequest()
+        assertEquals("/api/sessions/s1/upload", req.requestUrl!!.encodedPath)
+        assertEquals("POST", req.method)
+    }
+
+    @Test
+    fun `R3-13 uploadFileBytes chunks files above 2 MiB with per-chunk retry backoff and finalize`() {
+        val retryDelays = mutableListOf<Long>()
+        val api = HapiApi(
+            baseUrl = server.url("/"),
+            client = okhttp3.OkHttpClient(),
+            uploadRetryDelayMs = { retryDelays += it },
+        )
+        val totalSize = HapiApi.CHUNKED_UPLOAD_THRESHOLD_BYTES + 1024 // 2 MiB + 1 KiB -> 2 chunks
+        val payload = ByteArray(totalSize) { ((it * 31) and 0xff).toByte() }
+
+        // 1. Init chunked upload
+        server.enqueue(ok("""{"success":true,"uploadId":"up-abc","chunkSize":${HapiApi.DEFAULT_UPLOAD_CHUNK_BYTES}}"""))
+        // 2. Chunk 0 succeeds on first try
+        server.enqueue(ok("""{"success":true,"receivedBytes":${HapiApi.DEFAULT_UPLOAD_CHUNK_BYTES}}"""))
+        // 3. Chunk 1 fails transiently with 503, then 500, then succeeds!
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(503).setBody("""{"success":false,"error":"busy"}"""))
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(500).setBody("""{"success":false,"error":"transient"}"""))
+        server.enqueue(ok("""{"success":true,"receivedBytes":$totalSize}"""))
+        // 4. Finalize returns uploaded path
+        server.enqueue(ok("""{"success":true,"path":"/uploads/large.bin"}"""))
+
+        val progress = mutableListOf<Pair<Long, Long>>()
+        val response = runBlocking {
+            api.uploadFileBytes(
+                sessionId = "s1",
+                filename = "large.bin",
+                bytes = payload,
+                mimeType = "application/octet-stream",
+                onProgress = { written, total -> progress += written to total },
+            )
+        }
+
+        assertTrue(response.success)
+        assertEquals("/uploads/large.bin", response.path)
+        assertEquals(listOf(250L, 500L), retryDelays, "exponential backoff delays on transient chunk failures")
+        assertTrue(progress.isNotEmpty())
+        assertEquals(totalSize.toLong() to totalSize.toLong(), progress.last())
+
+        val initReq = server.takeRequest()
+        assertEquals("/api/sessions/s1/uploads", initReq.requestUrl!!.encodedPath)
+        assertTrue(initReq.body.readUtf8().contains(""""size":$totalSize"""))
+
+        val chunk0Req = server.takeRequest()
+        assertEquals("/api/sessions/s1/uploads/up-abc/chunk", chunk0Req.requestUrl!!.encodedPath)
+        assertEquals("0", chunk0Req.requestUrl!!.queryParameter("index"))
+        assertEquals(HapiApi.DEFAULT_UPLOAD_CHUNK_BYTES.toLong(), chunk0Req.bodySize)
+        assertTrue(chunk0Req.body.readByteArray().contentEquals(payload.copyOfRange(0, HapiApi.DEFAULT_UPLOAD_CHUNK_BYTES)))
+
+        val chunk1Try1 = server.takeRequest()
+        assertEquals("1", chunk1Try1.requestUrl!!.queryParameter("index"))
+        val chunk1Try2 = server.takeRequest()
+        assertEquals("1", chunk1Try2.requestUrl!!.queryParameter("index"))
+        val chunk1Try3 = server.takeRequest()
+        assertEquals("1", chunk1Try3.requestUrl!!.queryParameter("index"))
+        assertEquals(1024L, chunk1Try3.bodySize)
+        assertTrue(chunk1Try3.body.readByteArray().contentEquals(payload.copyOfRange(HapiApi.DEFAULT_UPLOAD_CHUNK_BYTES, totalSize)))
+
+        val finalizeReq = server.takeRequest()
+        assertEquals("/api/sessions/s1/uploads/up-abc/finalize", finalizeReq.requestUrl!!.encodedPath)
+    }
+
+    @Test
+    fun `R3-13 uploadFileBytes falls back to direct upload when an older hub returns 404 on init`() {
+        val totalSize = HapiApi.CHUNKED_UPLOAD_THRESHOLD_BYTES + 16
+        val payload = ByteArray(totalSize) { 7 }
+
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(404).setBody("""{"error":"Not Found"}"""))
+        server.enqueue(ok("""{"success":true,"path":"/uploads/legacy-fallback.bin"}"""))
+
+        val response = runBlocking {
+            session.api.uploadFileBytes("s1", "legacy.bin", payload, "application/octet-stream")
+        }
+        assertTrue(response.success)
+        assertEquals("/uploads/legacy-fallback.bin", response.path)
+        assertEquals("/api/sessions/s1/uploads", server.takeRequest().requestUrl!!.encodedPath)
+        assertEquals("/api/sessions/s1/upload", server.takeRequest().requestUrl!!.encodedPath)
+    }
+
+    @Test
+    fun `R3-13 uploadFileBytes aborts chunked upload on non-retryable chunk error`() {
+        val totalSize = HapiApi.CHUNKED_UPLOAD_THRESHOLD_BYTES + 16
+        val payload = ByteArray(totalSize) { 9 }
+
+        server.enqueue(ok("""{"success":true,"uploadId":"up-fail","chunkSize":${HapiApi.DEFAULT_UPLOAD_CHUNK_BYTES}}"""))
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(400).setBody("""{"success":false,"error":"bad chunk","code":"upload_invalid_chunk"}"""))
+        server.enqueue(ok("""{"success":true}"""))
+
+        var caught: ApiError? = null
+        try {
+            runBlocking {
+                session.api.uploadFileBytes("s1", "bad.bin", payload, "application/octet-stream")
+            }
+        } catch (error: ApiError) {
+            caught = error
+        }
+        assertEquals(400, caught?.status)
+        assertEquals("/api/sessions/s1/uploads", server.takeRequest().requestUrl!!.encodedPath)
+        assertEquals("/api/sessions/s1/uploads/up-fail/chunk", server.takeRequest().requestUrl!!.encodedPath)
+        assertEquals("/api/sessions/s1/uploads/up-fail/abort", server.takeRequest().requestUrl!!.encodedPath)
+    }
+
+    @Test
+    fun `R3-12 getMessages supports previewMode=1 and getMessage fetches full message or null on 404`() {
+        server.enqueue(
+            ok(
+                """{"messages":[{"id":"m1","seq":1,"createdAt":1000,"content":{"role":"agent","content":{"type":"text","text":"hi"}},"truncatedContent":{"originalBytes":8192,"fields":["tool_result"]}}],""" +
+                    """"page":{"limit":50,"direction":"latest","hasMore":false,"epoch":2,"reset":false}}""",
+            ),
+        )
+        val previewPage = runBlocking {
+            session.api.getMessages("s1", MessagesQuery.Latest(limit = 50, previewMode = true))
+        }
+        val listUrl = server.takeRequest().requestUrl!!
+        assertEquals("1", listUrl.queryParameter("previewMode"))
+        assertEquals(8192L, previewPage.messages.single().truncatedContent?.originalBytes)
+        assertEquals(listOf("tool_result"), previewPage.messages.single().truncatedContent?.fields)
+
+        server.enqueue(
+            ok(
+                """{"message":{"id":"m1","seq":1,"createdAt":1000,"content":{"role":"agent","content":{"type":"text","text":"full-body"}}}}""",
+            ),
+        )
+        val full = runBlocking { session.api.getMessage("s1", "m1") }
+        val singleUrl = server.takeRequest().requestUrl!!
+        assertEquals("/api/sessions/s1/messages/m1", singleUrl.encodedPath)
+        assertEquals("m1", full?.message?.id)
+        assertEquals(null, full?.message?.truncatedContent)
+
+        // Older hub / missing message -> 404 returns null cleanly
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(404).setBody("""{"error":"Message not found"}"""))
+        val missing = runBlocking { session.api.getMessage("s1", "m-missing") }
+        assertEquals(null, missing)
+    }
 }

@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.rememberMessageTimestamp
 import app.hapi.companion.ui.components.FitCentered
 import app.hapi.companion.ui.components.FlexRow
@@ -76,6 +78,10 @@ fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
     val compact = remember(block) { getCompactionPresentation(block.event) }
     if (compact != null && (compact.hasSummary || compact.tokenDelta != null)) {
         var expanded by rememberSaveable(block.id) { mutableStateOf(false) }
+        val interactions = LocalChatInteractions.current
+        LaunchedEffect(block.id, expanded) {
+            if (expanded) interactions?.ensureFullMessage?.invoke(block.id)
+        }
         val hint = MaterialTheme.hapi.hint
         val tokens = MaterialTheme.hapiTokens
         // (Lines whole, as the web's 16px line boxes are.)

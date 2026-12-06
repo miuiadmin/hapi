@@ -4,6 +4,7 @@ import { COPILOT_AGENT_MODES, type CopilotAgentMode } from './copilotModes'
 import { CODEX_COLLABORATION_MODES, PERMISSION_MODES } from './modes'
 import { AgentConfigDescriptorSchema } from './agentConfig'
 import { githubPrIdentityKey, isValidGitHubHost } from './projectRegistry'
+import { StreamBaselineEventSchema, StreamDeltaEventSchema, StreamEndEventSchema } from './sse'
 
 export const PermissionModeSchema = z.enum(PERMISSION_MODES)
 export const CodexCollaborationModeSchema = z.enum(CODEX_COLLABORATION_MODES)
@@ -675,7 +676,15 @@ export const DecryptedMessageSchema = z.object({
      * compares it with a manifest page to see which of its rows the hub would
      * now serve differently.
      */
-    rowHash: z.string().optional()
+    rowHash: z.string().optional(),
+    /**
+     * Non-destructive truncation metadata attached when `GET /sessions/:id/messages?previewMode=1`
+     * shortens collapsible tool/thinking content for fast first paint.
+     */
+    truncatedContent: z.object({
+        originalBytes: z.number().int().nonnegative(),
+        fields: z.array(z.string())
+    }).optional()
 })
 
 export type DecryptedMessage = z.infer<typeof DecryptedMessageSchema>
@@ -1043,6 +1052,9 @@ export const SyncEventSchema = z.discriminatedUnion('type', [
         type: z.literal('message-received'),
         message: DecryptedMessageSchema
     }),
+    StreamDeltaEventSchema,
+    StreamBaselineEventSchema,
+    StreamEndEventSchema,
     SessionChangedSchema.extend({
         type: z.literal('messages-invalidated'),
         reason: z.literal('rewind').optional(),

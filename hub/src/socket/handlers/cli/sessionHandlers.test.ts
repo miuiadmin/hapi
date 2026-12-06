@@ -1023,4 +1023,93 @@ describe('messages-consumed optional receipt callback', () => {
         expect(getAgentTerminalReplay(session.id)).toBe('')
         store.close()
     })
+
+    it('routes message-stream-delta and message-stream-end with zero SQLite writes and cleans up on socket disconnect (R3-08)', () => {
+        const store = new Store(':memory:')
+        const session = store.sessions.getOrCreateSession('stream-delta-handler', { path: '/tmp' }, null, 'default')
+        const socket = new FakeSocket()
+        const webEvents: SyncEvent[] = []
+        const progressCalls: string[] = []
+        const accessErrors: string[] = []
+        let allow = true
+
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {
+            store,
+            resolveSessionAccess: () => allow
+                ? { ok: true, value: session as StoredSession }
+                : { ok: false, reason: 'access-denied' },
+            emitAccessError: (_scope, _id, reason) => { accessErrors.push(reason) },
+            onWebappEvent: (event) => { webEvents.push(event) },
+            onAgentProgress: (sid) => { progressCalls.push(sid) }
+        })
+
+        socket.trigger('message-stream-delta', {
+            sid: session.id,
+            streamId: 'st-1',
+            kind: 'text',
+            seq: 1,
+            offset: 0,
+            delta: 'Hello'
+        })
+        expect(store.messages.getAllMessages(session.id)).toHaveLength(0)
+        expect(progressCalls).toEqual([session.id])
+        expect(webEvents[0]).toMatchObject({
+            type: 'stream-delta',
+            sessionId: session.id,
+            streamId: 'st-1',
+            kind: 'text',
+            seq: 1,
+            offset: 0,
+            delta: 'Hello'
+        })
+
+        // Unauthorized stream-delta is rejected.
+        allow = false
+        socket.trigger('message-stream-delta', {
+            sid: session.id,
+            streamId: 'st-denied',
+            kind: 'text',
+            seq: 1,
+            offset: 0,
+            delta: 'nope'
+        })
+        expect(accessErrors).toEqual(['access-denied'])
+        expect(webEvents).toHaveLength(1)
+
+        // Disconnect flushes stream-end for active streams on this socket.
+        allow = true
+        socket.trigger('disconnect', undefined)
+        expect(webEvents[1]).toMatchObject({
+            type: 'stream-end',
+            sessionId: session.id,
+            streamId: 'st-1',
+            kind: 'text',
+            reason: 'session-ended'
+        })
+
+        // Explicit message-stream-end removes active tracking and emits completed.
+        socket.trigger('message-stream-delta', {
+            sid: session.id,
+            streamId: 'st-2',
+            kind: 'reasoning',
+            seq: 1,
+            offset: 0,
+            delta: 'hmm'
+        })
+        socket.trigger('message-stream-end', {
+            sid: session.id,
+            streamId: 'st-2',
+            kind: 'reasoning',
+            finalText: 'hmm'
+        })
+        expect(webEvents.at(-1)).toMatchObject({
+            type: 'stream-end',
+            sessionId: session.id,
+            streamId: 'st-2',
+            kind: 'reasoning',
+            finalText: 'hmm',
+            reason: 'completed'
+        })
+        store.close()
+    })
 })

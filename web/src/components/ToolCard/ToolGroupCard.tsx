@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/use-translation'
 import { formatDuration } from '@/chat/presentation'
+import { useExpandTruncatedMessages } from '@/hooks/useExpandTruncatedMessages'
 
 const TIMING_INTERVAL_MS = 1000
 
@@ -277,6 +278,12 @@ export function ToolGroupCard(props: {
         () => props.block.tools.find((tool) => tool.id === selectedToolId) ?? null,
         [props.block.tools, selectedToolId]
     )
+    const isLoadingSelectedToolFullContent = useExpandTruncatedMessages(
+        ctx.api,
+        ctx.sessionId,
+        selectedTool !== null,
+        selectedTool?.truncatedMessageIds,
+    )
     const selectedPresentation = useMemo(() => {
         if (!selectedTool) return null
         return getToolPresentation({
@@ -434,7 +441,11 @@ export function ToolGroupCard(props: {
                             <DialogHeader className="text-left">
                                 <DialogTitle>{selectedPresentation.title}</DialogTitle>
                             </DialogHeader>
-                            <ToolDetailDialogContent block={selectedTool} metadata={props.metadata} />
+                            <ToolDetailDialogContent
+                                block={selectedTool}
+                                metadata={props.metadata}
+                                loadingFullContent={isLoadingSelectedToolFullContent}
+                            />
                         </>
                     ) : null}
                 </DialogContent>

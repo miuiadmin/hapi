@@ -91,6 +91,8 @@ internal fun HomeTopBar(
     onSignOut: () -> Unit,
     /** Starts a session from the header, as the web's `+` does; null hides it. */
     onNewSession: (() -> Unit)? = null,
+    /** Opens the New Bot dialog from the header when the hub supports bots; null hides it. */
+    onNewBot: (() -> Unit)? = null,
     /** The web header's summary line: machine name and its session count; null hides it. */
     machine: Pair<String, Int>? = null,
     /**
@@ -208,6 +210,21 @@ internal fun HomeTopBar(
                                 Icon(
                                     HapiIcons.Plus,
                                     contentDescription = stringResource(R.string.new_session_fab),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
+                        )
+                    }
+                    onNewBot?.let { open ->
+                        HeaderGlyph(
+                            onClick = open,
+                            size = 36.dp,
+                            tint = MaterialTheme.hapiTokens.link,
+                            modifier = Modifier.testTag("home-new-bot-button"),
+                            glyph = {
+                                Icon(
+                                    HapiIcons.Bot,
+                                    contentDescription = stringResource(R.string.bots_new),
                                     modifier = Modifier.size(20.dp),
                                 )
                             },

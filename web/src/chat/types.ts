@@ -147,6 +147,11 @@ export type NormalizedAgentContent =
     | { type: 'summary'; summary: string }
     | { type: 'sidechain'; uuid: string; parentUUID: string | null; prompt: string }
 
+export type TruncatedContentMetadata = {
+    originalBytes: number
+    fields: string[]
+}
+
 export type NormalizedMessage = ({
     role: 'user'
     content: { type: 'text'; text: string; attachments?: AttachmentMetadata[] }
@@ -183,6 +188,8 @@ export type NormalizedMessage = ({
     agentTimestamp?: number | null
     /** True when a user message was steered into an active turn (mid-turn). */
     steered?: boolean
+    /** Non-destructive preview truncation metadata from `previewMode=1`. */
+    truncatedContent?: TruncatedContentMetadata
 }
 
 export type ToolPermission = {
@@ -269,6 +276,8 @@ export type AgentReasoningBlock = {
     id: string
     /** Raw HAPI message ids represented by a coalesced streaming block. */
     sourceMessageIds?: string[]
+    /** Raw HAPI message ids carrying `truncatedContent` for on-demand full expansion. */
+    truncatedMessageIds?: string[]
     localId: string | null
     createdAt: number
     invokedAt?: number | null
@@ -336,6 +345,8 @@ export type AgentEventBlock = {
 export type ToolCallBlock = {
     kind: 'tool-call'
     id: string
+    /** Raw HAPI message ids carrying `truncatedContent` for on-demand full expansion. */
+    truncatedMessageIds?: string[]
     localId: string | null
     createdAt: number
     invokedAt?: number | null

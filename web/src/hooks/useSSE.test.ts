@@ -9,6 +9,7 @@ import { queryKeys } from '@/lib/query-keys'
 import { BOT_INVALIDATION_DELAY_MS } from '@/hooks/queries/useBots'
 import { isSubscriptionTornDown, resetSubscriptionLivenessForTests } from '@/lib/sseSubscriptionLiveness'
 import { resetStreamLive, streamsAreLive, streamsTrusted } from '@/lib/streamLive'
+import { clearMessageWindow, getMessageWindowState } from '@/lib/message-window-store'
 import {
     applySessionDetailPatch,
     isGlobalScopedMessageStreamEvent,
@@ -1585,5 +1586,101 @@ describe('useSSE handshake info', () => {
             TestBroadcastChannel.channels.clear()
             delete (navigator as unknown as { locks?: unknown }).locks
         }
+    })
+
+    it('R3-08: appends streamDelta=1 on single-session SSE URL and routes stream-baseline / stream-delta / stream-end + gap callback', () => {
+        const queryClient = new QueryClient()
+        const wrapper = ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client: queryClient }, children)
+        const sessionId = 'sse-delta-session-1'
+        clearMessageWindow(sessionId)
+        const onStreamGap = vi.fn()
+        const receivedTypes: string[] = []
+
+        const globalHook = renderHook(() => useSSE({
+            enabled: true,
+            token: 'token-1',
+            baseUrl: 'https://hub.test',
+            scope: 'global',
+            summaryOnly: true,
+            subscription: { all: true },
+            onEvent: () => {}
+        }), { wrapper })
+
+        const sessionHook = renderHook(() => useSSE({
+            enabled: true,
+            token: 'token-1',
+            baseUrl: 'https://hub.test',
+            scope: 'full',
+            summaryOnly: false,
+            subscription: { sessionId },
+            onEvent: (ev) => { receivedTypes.push(ev.type) },
+            onStreamGap
+        }), { wrapper })
+
+        expect(FakeEventSource.instances).toHaveLength(2)
+        const globalUrl = new URL(FakeEventSource.instances[0]!.url)
+        const sessionUrl = new URL(FakeEventSource.instances[1]!.url)
+        expect(globalUrl.searchParams.has('streamDelta')).toBe(false)
+        expect(sessionUrl.searchParams.get('streamDelta')).toBe('1')
+
+        const sessionEs = FakeEventSource.instances[1]!
+        act(() => {
+            sessionEs.simulateMessage({
+                type: 'stream-baseline',
+                sessionId,
+                streamId: 'st-1',
+                kind: 'text',
+                seq: 1,
+                offset: 5,
+                text: 'Hello',
+                createdAt: 1_000
+            })
+            sessionEs.simulateMessage({
+                type: 'stream-delta',
+                sessionId,
+                streamId: 'st-1',
+                kind: 'text',
+                seq: 2,
+                offset: 5,
+                delta: ' world',
+                createdAt: 1_000
+            })
+        })
+
+        const liveMsg = getMessageWindowState(sessionId).messages.find((m) => m.id === 'live-stream:st-1')
+        expect((liveMsg?.content as { content: { data: { message: string } } }).content.data.message).toBe('Hello world')
+        expect(onStreamGap).not.toHaveBeenCalled()
+
+        // Non-contiguous offset jump invokes onStreamGap for tail-sync self-healing.
+        act(() => {
+            sessionEs.simulateMessage({
+                type: 'stream-delta',
+                sessionId,
+                streamId: 'st-1',
+                kind: 'text',
+                seq: 5,
+                offset: 99,
+                delta: 'jumped',
+                createdAt: 1_000
+            })
+            sessionEs.simulateMessage({
+                type: 'stream-end',
+                sessionId,
+                streamId: 'st-1',
+                kind: 'text',
+                finalText: 'Final text',
+                reason: 'completed'
+            })
+        })
+
+        expect(onStreamGap).toHaveBeenCalledWith(sessionId)
+        expect(receivedTypes).toEqual(['stream-baseline', 'stream-delta', 'stream-delta', 'stream-end'])
+        const endedMsg = getMessageWindowState(sessionId).messages.find((m) => m.id === 'live-stream:st-1')
+        expect((endedMsg?.content as { content: { data: { message: string } } }).content.data.message).toBe('Final text')
+
+        sessionHook.unmount()
+        globalHook.unmount()
+        clearMessageWindow(sessionId)
     })
 })

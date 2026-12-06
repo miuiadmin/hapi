@@ -1,4 +1,4 @@
-import { sanitizeTelemetryText, telemetryFingerprint } from '@hapi/protocol/telemetry'
+import { sanitizeTelemetryText, telemetryFingerprint } from './protocol'
 import { captureEvent, drainPendingHttpObservations, flushPageHideNow, flushQueue } from './queue'
 import { state } from './state'
 

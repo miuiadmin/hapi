@@ -1,7 +1,46 @@
-import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
+import { constants as zlibConstants, zstdCompressSync as nodeZstdCompressSync, zstdDecompressSync as nodeZstdDecompressSync } from 'node:zlib'
+import { MODEL_RELAY_FRAME, MODEL_RELAY_MAX_BODY_BYTES, parseZstdFrameContentSize } from '@hapi/protocol/modelCatalog'
 
 /** The content type the hub's entry answers with: the gateway's answer in frames, not its bytes as they are. */
 export const MODEL_RELAY_CONTENT_TYPE = 'application/vnd.hapi.model-relay'
+
+/** Whether the current JS runtime supports synchronous zstd compression and bounded decompression. */
+export function hasZstdSupport(): boolean {
+    const bunOk = typeof Bun !== 'undefined' && typeof Bun.zstdCompressSync === 'function'
+    const nodeOk = typeof nodeZstdCompressSync === 'function' && typeof nodeZstdDecompressSync === 'function'
+    return (bunOk || nodeOk) && typeof nodeZstdDecompressSync === 'function'
+}
+
+/** Compress `input` with zstd at `level` (uses `Bun.zstdCompressSync` on Bun, `node:zlib` on Node). */
+export function zstdCompressRelay(input: Uint8Array, level: number): Uint8Array | null {
+    if (typeof Bun !== 'undefined' && typeof Bun.zstdCompressSync === 'function') {
+        return Bun.zstdCompressSync(input, { level })
+    }
+    if (typeof nodeZstdCompressSync === 'function') {
+        const buf = nodeZstdCompressSync(input, { params: { [zlibConstants.ZSTD_c_compressionLevel]: level } })
+        return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    }
+    return null
+}
+
+/**
+ * Validate RFC 8878 `Frame_Content_Size` against `maxBytes` before decompressing,
+ * then run bounded native decompression so Zip-Bombs (declared or streamed) cannot blow memory.
+ */
+export function safeZstdDecompressRelay(input: Uint8Array, maxBytes: number = MODEL_RELAY_MAX_BODY_BYTES): Uint8Array {
+    const info = parseZstdFrameContentSize(input)
+    if (!info.valid) {
+        throw new Error('invalid compressed relay frame')
+    }
+    if (info.contentSize !== null && info.contentSize > maxBytes) {
+        throw new Error(`compressed relay frame declared size (${info.contentSize}) exceeds limit (${maxBytes})`)
+    }
+    const out = nodeZstdDecompressSync(input, { maxOutputLength: maxBytes })
+    if (out.byteLength > maxBytes) {
+        throw new Error(`decompressed relay frame size (${out.byteLength}) exceeds limit (${maxBytes})`)
+    }
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
+}
 
 const HEADER = 'content-type'
 const INITIAL_BUFFER_BYTES = 4096
@@ -39,7 +78,8 @@ function toAbortError(reason: unknown): Error {
  * any answer began is an ordinary HTTP error, which agents report at once.
  * Any other response — from the hub or from anywhere else — passes as it is.
  */
-export function deframingFetch(real: typeof fetch = fetch): typeof fetch {
+export function deframingFetch(real: typeof fetch = fetch, options?: { maxDecompressedFrameBytes?: number }): typeof fetch {
+    const maxDecompressedFrameBytes = options?.maxDecompressedFrameBytes ?? MODEL_RELAY_MAX_BODY_BYTES
     return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const response = await real(input, init)
         if (response.status !== 200 || (response.headers.get(HEADER) ?? '').toLowerCase() !== MODEL_RELAY_CONTENT_TYPE || !response.body) return response
@@ -144,6 +184,8 @@ export function deframingFetch(real: typeof fetch = fetch): typeof fetch {
                             head.resolve(JSON.parse(decoder.decode(payload)) as { status: number; headers: Record<string, string> })
                         } else if (type === MODEL_RELAY_FRAME.DATA) {
                             controller.enqueue(payload)
+                        } else if (type === MODEL_RELAY_FRAME.DATA_ZSTD) {
+                            controller.enqueue(safeZstdDecompressRelay(payload, maxDecompressedFrameBytes))
                         } else if (type === MODEL_RELAY_FRAME.END) {
                             ended = true
                         } else if (type === MODEL_RELAY_FRAME.ERROR) {
@@ -177,6 +219,7 @@ export function deframingFetch(real: typeof fetch = fetch): typeof fetch {
                 head.reject(error)
                 failed.reject(message)
                 try { controller.error(error) } catch { /* already closed */ }
+                reader.cancel().catch(() => undefined)
             } finally {
                 signal?.removeEventListener('abort', onSignalAbort)
             }

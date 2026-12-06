@@ -1,14 +1,16 @@
 import { useId } from 'react'
 import type { ExternalRef, GithubPrExternalRef } from '@/types/api'
+import type {
+    PrChipDisplayProfile,
+    PrChipTone,
+    ResolvedPrChipDisplay
+} from '@hapi/protocol'
 import {
     DEFAULT_PR_CHIP_DISPLAY,
     formatGithubPrChipLabel,
     getPrimaryGithubPrRef,
     resolveGithubPrChipDisplay,
-    type PrChipDisplayProfile,
-    type PrChipTone,
-    type ResolvedPrChipDisplay
-} from '@hapi/protocol'
+} from '@/lib/protocolLite'
 import { cn } from '@/lib/utils'
 import { formatRelativeTime } from '@/lib/relativeTime'
 import { useTranslation } from '@/lib/use-translation'

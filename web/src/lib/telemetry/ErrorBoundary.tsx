@@ -1,5 +1,5 @@
 import React from 'react'
-import { sanitizeTelemetryText, telemetryFingerprint } from '@hapi/protocol/telemetry'
+import { sanitizeTelemetryText, telemetryFingerprint } from './protocol'
 import { activateWaitingServiceWorkerAndReload } from '@/lib/lazyWithRetry'
 import { captureEvent } from './queue'
 

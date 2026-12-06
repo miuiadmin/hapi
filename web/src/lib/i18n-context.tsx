@@ -1,6 +1,5 @@
 import { createContext, useEffect, useState, useCallback, type ReactNode } from 'react'
 import { getTelegramWebApp, isTelegramEnvironment } from '@/hooks/useTelegram'
-import enDictionary from './locales/en'
 
 export type Locale = 'en' | 'zh-CN' | 'ru' | 'ja'
 
@@ -14,32 +13,67 @@ export type I18nContextValue = {
 
 export const I18nContext = createContext<I18nContextValue | null>(null)
 
-// Only the English dictionary ships in the entry bundle: it is the fallback
-// every locale renders against while (and if) its own dictionary is loading.
-// The other locales are separate chunks fetched on demand, which keeps three
-// ~100KB string tables out of the sessions-list first paint.
-const lazyLocaleLoaders: { [K in Exclude<Locale, 'en'>]: () => Promise<{ default: Translations }> } = {
+// Minimal English bootstrap strings rendered during initial hydration, auth,
+// or if a locale chunk fails to load. All full dictionaries (including `en`)
+// are code-split into separate chunks and preloaded in parallel with boot.
+const BOOTSTRAP_EN: Translations = {
+    'loading': 'Loading…',
+    'authorizing': 'Authorizing…',
+    'loading.session': 'Loading session…',
+    'loading.messages': 'Loading messages…',
+    'login.title': 'HAPI',
+    'login.subtitle': 'Vibe Coding Anytime, Anywhere',
+    'login.bind.title': 'Bind Telegram',
+    'login.submit': 'Sign In',
+    'login.bind.submit': 'Bind',
+    'login.submitting': 'Signing in…',
+    'login.bind.submitting': 'Binding…',
+    'login.placeholder': 'Access token',
+    'login.error.enterToken': 'Please enter an access token',
+    'login.error.bindingUnavailable': 'Binding is unavailable.',
+    'login.error.loginUnavailable': 'Login is unavailable.',
+    'login.error.bindFailed': 'Binding failed',
+    'login.error.authFailed': 'Authentication failed',
+    'login.error.redirected': 'Request was redirected',
+    'login.passkey.or': 'or',
+    'login.passkey.submit': 'Sign in with a passkey',
+    'login.passkey.popupBlocked': 'Allow popups for this site to sign in with a passkey.',
+    'login.passkey.failed': 'Passkey sign-in failed. The passkey may not be registered on this hub.',
+    'login.passkey.revoked': 'This passkey stopped working because the access token was rotated. Sign in with the access token and add the passkey again.',
+    'dialog.error.default': 'Operation failed. Please try again.',
+    'button.cancel': 'Cancel',
+    'button.close': 'Close',
+    'button.retry': 'Retry',
+    'offline.title': 'Offline',
+    'syncing.title': 'Syncing…',
+    'reconnecting.message': 'Reconnecting...',
+    'pwa.update.title': 'New version available',
+    'pwa.update.reload': 'Reload',
+}
+
+// All locales (including English) are separate chunks fetched on demand so the
+// entry bundle does not ship ~150KB of string tables before boot.
+const lazyLocaleLoaders: { [K in Locale]: () => Promise<{ default: Translations }> } = {
+    en: () => import('./locales/en'),
     'zh-CN': () => import('./locales/zh-CN'),
     ru: () => import('./locales/ru'),
     ja: () => import('./locales/ja'),
 }
 
-// Widen the `as const` literal dictionary to Translations for keyed lookups.
-const en: Translations = enDictionary
-const loadedDictionaries: Partial<Record<Locale, Translations>> = { en }
+const loadedDictionaries: Partial<Record<Locale, Translations>> = {}
 const localeLoadPending = new Map<Locale, Promise<void>>()
 
 /**
- * Load (once) the dictionary for a non-English locale. Resolves when the
- * dictionary is available in `loadedDictionaries`; failures reject and clear
- * the in-flight marker so a later switch can retry.
+ * Load (once) the dictionary for a locale. Resolves when the dictionary is
+ * available in `loadedDictionaries`; failures reject and clear the in-flight
+ * marker so a later switch can retry.
  */
 export function isLocaleDictionaryLoaded(locale: Locale): boolean {
-    return locale === 'en' || Boolean(loadedDictionaries[locale])
+    return Boolean(loadedDictionaries[locale])
 }
 
 export function loadLocaleDictionary(locale: Locale): Promise<void> {
-    if (locale === 'en' || loadedDictionaries[locale]) return Promise.resolve()
+    if (loadedDictionaries[locale]) return Promise.resolve()
     let pending = localeLoadPending.get(locale)
     if (!pending) {
         pending = lazyLocaleLoaders[locale]()
@@ -54,9 +88,9 @@ export function loadLocaleDictionary(locale: Locale): Promise<void> {
     return pending
 }
 
-// Start the initial locale's fetch before React renders so non-English users
-// see their language on the first meaningful paint (the chunk downloads in
-// parallel with the rest of the boot sequence).
+// Start the initial locale's fetch before React renders so users see their
+// language on the first meaningful paint (the chunk downloads in parallel
+// with the rest of the boot sequence).
 if (typeof window !== 'undefined') {
     void loadLocaleDictionary(detectInitialLocale()).catch(() => {})
 }
@@ -157,18 +191,16 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const [dictVersion, setDictVersion] = useState(0)
 
   useEffect(() => {
-    // English ships in the entry bundle — nothing to load, no version bump.
-    // A bump would rebuild `t` (and every row reading it) even when the
-    // dictionary never changed, which defeats row memoization.
-    if (locale === 'en') return
+    // Skip when already loaded (e.g. preloaded in main.tsx or test setup) so
+    // we do not bump `dictVersion` unnecessarily and defeat row memoization.
+    if (isLocaleDictionaryLoaded(locale)) return
     let cancelled = false
-    const wasLoaded = isLocaleDictionaryLoaded(locale)
     loadLocaleDictionary(locale)
       .then(() => {
-        if (!cancelled && !wasLoaded) setDictVersion((version) => version + 1)
+        if (!cancelled) setDictVersion((version) => version + 1)
       })
       .catch(() => {
-        // Keep the English fallback; switching again retries the load.
+        // Keep the bootstrap fallback; switching again retries the load.
       })
     return () => {
       cancelled = true
@@ -182,10 +214,10 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const t = useCallback((key: string, params?: Record<string, string | number>): string => {
-    const dict = (locale !== 'en' ? loadedDictionaries[locale] : undefined) ?? en
-    const value = dict[key]
-    const fallback = en[key] ?? key
-    return interpolate(value ?? fallback, params)
+    const dict = loadedDictionaries[locale]
+    const enDict = loadedDictionaries.en
+    const value = dict?.[key] ?? enDict?.[key] ?? BOOTSTRAP_EN[key] ?? key
+    return interpolate(value, params)
   }, [locale, dictVersion])
 
   useEffect(() => {

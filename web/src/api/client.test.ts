@@ -1475,3 +1475,48 @@ describe('ApiClient counts each failed request to the endpoint pool once', () =>
         }
     })
 })
+
+describe('R3-12 previewMode & getMessage API client support', () => {
+    it('appends previewMode=1 only when previewMode is true and fetches full message via GET /api/sessions/:id/messages/:messageId', async () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+            const url = String(input)
+            if (url.includes('/messages/msg-42')) {
+                return new Response(JSON.stringify({
+                    message: {
+                        id: 'msg-42',
+                        seq: 42,
+                        localId: null,
+                        content: { role: 'agent', content: { type: 'text', text: 'full content' } },
+                        createdAt: 1_000
+                    }
+                }), { status: 200, headers: { 'content-type': 'application/json' } })
+            }
+            return new Response(JSON.stringify({
+                messages: [],
+                page: {
+                    limit: 20,
+                    hasMore: false,
+                    nextBeforeSeq: null,
+                    nextBeforeAt: null,
+                    nextAfterSeq: null,
+                    nextAfterAt: null,
+                    epoch: 1
+                }
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+        })
+        try {
+            const api = new ApiClient('test-token', { baseUrl: 'https://primary.hub.test' })
+            await api.getMessages('sess-1', { limit: 20, previewMode: true })
+            await api.getMessages('sess-1', { limit: 20 })
+            const full = await api.getMessage('sess-1', 'msg-42')
+
+            const urls = fetchSpy.mock.calls.map(([input]) => String(input))
+            expect(urls[0]).toContain('previewMode=1')
+            expect(urls[1]).not.toContain('previewMode=')
+            expect(urls[2]).toBe('https://primary.hub.test/api/sessions/sess-1/messages/msg-42')
+            expect(full.message.id).toBe('msg-42')
+        } finally {
+            fetchSpy.mockRestore()
+        }
+    })
+})

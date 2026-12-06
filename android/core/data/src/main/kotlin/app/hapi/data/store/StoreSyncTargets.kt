@@ -49,6 +49,7 @@ class StoreSyncTargets(
      * task UI (tests without a store).
      */
     private val tasks: SessionTaskStore? = null,
+    private val bots: BotStore? = null,
     internal val resyncQueue: GapResyncQueue = GapResyncQueue(scope),
 ) : SyncTargets {
 
@@ -119,6 +120,14 @@ class StoreSyncTargets(
 
     override fun onHandshake(scope: SseSubscriptionKey, subscriptionId: String?) {
         onHandshakeEvent(scope, subscriptionId)
+    }
+
+    override fun onBotsChanged(scope: SseSubscriptionKey, event: SyncEvent.BotsChanged) {
+        bots?.scheduleRefresh()
+    }
+
+    override fun onBotItemsChanged(scope: SseSubscriptionKey, event: SyncEvent.BotItemsChanged) {
+        bots?.notifyLedgerChanged(event.botId)
     }
 
     override fun requestFullResync(scope: SseSubscriptionKey) {
@@ -204,6 +213,15 @@ class StoreSyncTargets(
                                     ),
                                 )
                             }
+                            if (bots != null) {
+                                add(
+                                    GapResyncTask(
+                                        key = "bots",
+                                        priority = GapResyncPriority.NORMAL,
+                                        run = { bots.refresh() },
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -252,6 +270,9 @@ class StoreSyncTargets(
         is SyncEvent.MessageCancelled -> sessionId
         is SyncEvent.MessagesInvalidated -> sessionId
         is SyncEvent.ScheduledMatured -> sessionId
+        is SyncEvent.StreamDelta -> sessionId
+        is SyncEvent.StreamBaseline -> sessionId
+        is SyncEvent.StreamEnd -> sessionId
         is SyncEvent.SessionRemoved -> sessionId
         else -> null
     }

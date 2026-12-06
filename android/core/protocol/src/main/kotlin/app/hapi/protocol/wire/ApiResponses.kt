@@ -804,13 +804,48 @@ data class OpencodeReasoningEffortResponse(
     val error: String? = null,
 )
 
-/** `POST /api/sessions/:id/upload` (RPC-wrapped: check [success]). */
+/** `POST /api/sessions/:id/upload` and `POST /api/sessions/:id/uploads/:uploadId/finalize`. */
 @Serializable
 data class UploadFileResponse(
     val success: Boolean,
     /** Pass through as `AttachmentMetadata.path` when sending the message. */
     val path: String? = null,
     val error: String? = null,
+    val code: String? = null,
+)
+
+/** `POST /api/sessions/:id/uploads` (`InitChunkedUploadResponse`). */
+@Serializable
+data class InitChunkedUploadResponse(
+    val success: Boolean,
+    val uploadId: String? = null,
+    val chunkSize: Int? = null,
+    val maxUploadBytes: Long? = null,
+    val error: String? = null,
+    val code: String? = null,
+)
+
+/** `POST /api/sessions/:id/uploads/:uploadId/chunk?index=<n>` (`UploadChunkResponse`). */
+@Serializable
+data class UploadChunkResponse(
+    val success: Boolean,
+    val receivedBytes: Long? = null,
+    val error: String? = null,
+    val code: String? = null,
+)
+
+/** `POST /api/sessions/:id/uploads/:uploadId/abort` (`AbortChunkedUploadResponse`). */
+@Serializable
+data class AbortChunkedUploadResponse(
+    val success: Boolean,
+    val error: String? = null,
+    val code: String? = null,
+)
+
+/** `GET /api/sessions/:id/messages/:messageId` — full untruncated message (`R3-12`). */
+@Serializable
+data class SingleMessageResponse(
+    val message: DecryptedMessage,
 )
 
 /** `POST /api/sessions/:id/upload/delete` (RPC-wrapped: check [success]). */

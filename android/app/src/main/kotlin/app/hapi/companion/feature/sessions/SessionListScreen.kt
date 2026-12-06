@@ -213,6 +213,8 @@ fun SessionListScreen(
     sessionExport: SessionExportSupport? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
+    val botListState by viewModel.botListState.collectAsState()
+    val showBotsSection = !state.isSearching && !state.hasActiveFilters && state.activeMachineFilter == null
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
     // Said into the app's toasts, as the web's are (web `addToast`); what the web reports to its
     // failure dialog — an archive or a reopen that failed — goes to the app's one queue of those.
@@ -312,16 +314,32 @@ fun SessionListScreen(
                     .weight(1f),
             ) {
                 if (state.rows.isEmpty()) {
-                    when {
-                        state.isSearching -> SearchEmptyState(query = state.searchQuery)
-                        state.showUnreadOnly -> UnreadEmptyState()
-                        state.showActiveOnly -> ActiveEmptyState()
-                        else -> EmptyState(
-                            hasLoaded = state.hasLoaded,
-                            isOffline = state.isOffline,
-                            hasDateFilter = state.dateRange != null,
-                            hasFilters = state.hasActiveFilters,
-                        )
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        if (showBotsSection) {
+                            BotsSection(
+                                state = botListState,
+                                onOpenSession = { sessionId ->
+                                    viewModel.onSessionOpened(sessionId)
+                                    onOpenSession(sessionId)
+                                },
+                                onArchiveBot = viewModel::archiveBot,
+                                onRetry = viewModel::refreshBots,
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            when {
+                                state.isSearching -> SearchEmptyState(query = state.searchQuery)
+                                state.showUnreadOnly -> UnreadEmptyState()
+                                state.showActiveOnly -> ActiveEmptyState()
+                                else -> EmptyState(
+                                    hasLoaded = state.hasLoaded,
+                                    isOffline = state.isOffline,
+                                    hasDateFilter = state.dateRange != null,
+                                    hasFilters = state.hasActiveFilters,
+                                )
+                            }
+                        }
                     }
                 } else {
                     SessionRows(
@@ -333,6 +351,21 @@ fun SessionListScreen(
                         activeFirst = state.order.activeFirst,
                         showPrChip = state.githubPrAwarenessEnabled,
                         prChipDisplay = state.prChipDisplay,
+                        botsHeader = if (showBotsSection) {
+                            {
+                                BotsSection(
+                                    state = botListState,
+                                    onOpenSession = { sessionId ->
+                                        viewModel.onSessionOpened(sessionId)
+                                        onOpenSession(sessionId)
+                                    },
+                                    onArchiveBot = viewModel::archiveBot,
+                                    onRetry = viewModel::refreshBots,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         onOpen = { sessionId ->
                             viewModel.onSessionOpened(sessionId)
                             onOpenSession(sessionId)
@@ -669,6 +702,8 @@ internal fun SessionRows(
     showPrChip: Boolean = false,
     /** Hub `prChipDisplay` profile overrides. */
     prChipDisplay: PrChipDisplayProfile? = null,
+    /** Optional top Bots section header rendered above session sections. */
+    botsHeader: (@Composable () -> Unit)? = null,
     /** A fixed clock, for specimens; null = the list's own, ticked once a minute. */
     nowMs: Long? = null,
 ) {
@@ -683,6 +718,11 @@ internal fun SessionRows(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 6.dp, end = 8.dp, bottom = 8.dp),
     ) {
+        if (botsHeader != null) {
+            item(key = "bots-section-header", contentType = { HEADER }) {
+                botsHeader()
+            }
+        }
         var sectionsSoFar = 0
         // `gap-1`: 4px before every section but the first.
         fun gap(key: String) {

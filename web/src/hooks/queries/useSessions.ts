@@ -1,8 +1,16 @@
+import { useEffect } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { compareSessionSummaries, mergeReadState } from '@hapi/protocol'
+import { compareSessionSummaries } from '@hapi/protocol'
+import { mergeReadState } from '@/lib/protocolLite'
 import type { ApiClient } from '@/api/client'
 import type { SessionsResponse, SessionSummary } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
+import {
+    getActiveOfflineCacheScope,
+    isIndexedDbAvailable,
+    readOfflineMeta,
+    writeOfflineMeta
+} from '@/lib/offlineCache'
 import { reconcileAttachedJobsFromCache } from './reconcileAttachedJobs'
 
 export type UseSessionsOptions = {
@@ -53,6 +61,29 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
     refetch: () => Promise<unknown>
 } {
     const queryClient = useQueryClient()
+
+    // Seed empty query cache from IndexedDB for 0ms offline/cold first paint.
+    // `updatedAt: 0` marks the seed stale so the background network fetch still runs.
+    useEffect(() => {
+        if (!api || !isIndexedDbAvailable()) return
+        if (queryClient.getQueryData<SessionsResponse>(queryKeys.sessions) !== undefined) return
+        let cancelled = false
+        const scope = getActiveOfflineCacheScope()
+        void readOfflineMeta<SessionSummary[]>(scope, 'sessions').then((cached) => {
+            if (cancelled || !Array.isArray(cached) || cached.length === 0) return
+            queryClient.setQueryData<SessionsResponse>(
+                queryKeys.sessions,
+                (prev) => prev ?? { sessions: cached },
+                { updatedAt: 0 }
+            )
+        }).catch(() => {
+            // fail-silent
+        })
+        return () => {
+            cancelled = true
+        }
+    }, [api, queryClient])
+
     const query = useQuery({
         queryKey: queryKeys.sessions,
         queryFn: async ({ signal }) => {
@@ -79,7 +110,11 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
                     }
                 }).sort(compareSessionSummaries)
             }
-            return reconcileAttachedJobsFromCache(withClocks, current)
+            const reconciled = reconcileAttachedJobsFromCache(withClocks, current)
+            if (isIndexedDbAvailable()) {
+                void writeOfflineMeta(getActiveOfflineCacheScope(), 'sessions', reconciled.sessions)
+            }
+            return reconciled
         },
         enabled: Boolean(api) && (options.enabled ?? true),
         refetchInterval: options.eagerInterval

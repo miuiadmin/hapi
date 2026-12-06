@@ -1,5 +1,3 @@
-import { mergeReadState } from '@hapi/protocol'
-import { unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -12,7 +10,14 @@ import {
     toSessionSummary,
     toSessionSummaryMetadata
 } from '@hapi/protocol'
-import { MachinePatchSchema, MachineSchema, SessionPatchSchema, SessionSchema } from '@hapi/protocol/schemas'
+import {
+    isMachineRecord,
+    isSessionRecord,
+    mergeReadState,
+    parseMachinePatch,
+    parseSessionPatch,
+    unwrapRoleWrappedRecordEnvelope
+} from '@/lib/protocolLite'
 import type {
     Machine,
     MachinesResponse,
@@ -30,7 +35,18 @@ import { queueBotLedgerInvalidation, queueBotSummariesInvalidation } from '@/hoo
 import { applyAgyCatalogAnnouncement } from '@/lib/agyCatalogAnnouncement'
 import { markSubscriptionTornDown, reviveSubscription } from '@/lib/sseSubscriptionLiveness'
 import { noteStreamEnded, noteStreamHandshake, noteStreamOpened } from '@/lib/streamLive'
-import { clearMessageWindow, getMessageWindowState, ingestIncomingMessages, markMessagesConsumed, markMessagesIndeterminate, markMessagesDispatching, markMessagesRequeued, removeOptimisticMessage, updateMessageStatus } from '@/lib/message-window-store'
+import {
+    applyStreamBaseline,
+    applyStreamDelta,
+    applyStreamEnd,
+    clearMessageWindow,
+    ingestIncomingMessages,
+    markMessagesConsumed,
+    markMessagesIndeterminate,
+    markMessagesDispatching,
+    markMessagesRequeued,
+    removeOptimisticMessage
+} from '@/lib/windowStoreBridge'
 import {
     armSessionStall,
     disarmSessionStall,
@@ -130,10 +146,6 @@ const INVALIDATION_BATCH_MS = 16
 // converges through whichever path eventually delivers.
 const WAKE_HANDSHAKE_FALLBACK_MS = 5_000
 
-function isSessionRecord(value: unknown): value is Session {
-    return SessionSchema.safeParse(value).success
-}
-
 /**
  * True when the only difference between two summaries is `activeAt`.
  *
@@ -222,15 +234,7 @@ export function isRenderIrrelevantPatch(current: SessionSummary, next: SessionSu
 }
 
 function getSessionPatch(value: unknown): SessionPatch | null {
-    const parsed = SessionPatchSchema.safeParse(value)
-    if (!parsed.success) {
-        return null
-    }
-    return Object.keys(parsed.data).length > 0 ? parsed.data : null
-}
-
-function isMachineRecord(value: unknown): value is Machine {
-    return MachineSchema.safeParse(value).success
+    return parseSessionPatch(value)
 }
 
 /** Observation helper (turn_latency): classify a message-received payload as
@@ -253,11 +257,7 @@ function agentMessageEventKind(content: unknown): string | null {
 }
 
 function getMachinePatch(value: unknown): { active?: boolean; activeAt?: number; updatedAt?: number } | null {
-    const parsed = MachinePatchSchema.safeParse(value)
-    if (!parsed.success) {
-        return null
-    }
-    return Object.keys(parsed.data).length > 0 ? parsed.data : null
+    return parseMachinePatch(value)
 }
 
 function getVisibilityState(): VisibilityState {
@@ -273,7 +273,8 @@ function buildEventsUrl(
     subscription: SSESubscription,
     visibility: VisibilityState,
     lastEventId: string | null,
-    summaryOnly?: boolean
+    summaryOnly?: boolean,
+    streamDelta?: boolean
 ): string {
     const params = new URLSearchParams()
     params.set('token', token)
@@ -286,6 +287,9 @@ function buildEventsUrl(
     }
     if (subscription.sessionId) {
         params.set('sessionId', subscription.sessionId)
+    }
+    if (streamDelta) {
+        params.set('streamDelta', '1')
     }
     if (subscription.machineId) {
         params.set('machineId', subscription.machineId)
@@ -341,8 +345,12 @@ export function useSSE(options: {
     scope?: SSEScope
     /** When true, appends `summaryOnly=1` so the hub skips non-selected message bodies on global streams (OPT-05). */
     summaryOnly?: boolean
+    /** When true (defaults to true for single-session streams), appends `streamDelta=1` for compact live delta frames (R3-08). */
+    streamDelta?: boolean
     hubClock?: import('@/lib/hubClock').HubClock
     onEvent: (event: SyncEvent) => void
+    /** Called when an incoming `stream-delta` frame skips an offset so the caller can trigger tail sync self-healing. */
+    onStreamGap?: (sessionId: string) => void
     /**
      * Fires on the server's connection-changed handshake. `resumed` is true
      * when the hub replayed everything missed since the last connection, so
@@ -368,6 +376,7 @@ export function useSSE(options: {
     const onAuthErrorRef = useRef(options.onAuthError)
     const onErrorRef = useRef(options.onError)
     const onToastRef = useRef(options.onToast)
+    const onStreamGapRef = useRef(options.onStreamGap)
     const eventSourceRef = useRef<EventSource | null>(null)
     const invalidationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const pendingInvalidationsRef = useRef<{
@@ -432,15 +441,20 @@ export function useSSE(options: {
         onToastRef.current = options.onToast
     }, [options.onToast])
 
+    useEffect(() => {
+        onStreamGapRef.current = options.onStreamGap
+    }, [options.onStreamGap])
+
     const hasToken = Boolean(options.token)
 
     const subscription = options.subscription ?? {}
     const scope = options.scope ?? 'full'
     const summaryOnly = Boolean(options.summaryOnly)
+    const streamDelta = options.streamDelta ?? (Boolean(subscription.sessionId) && !summaryOnly)
 
     const subscriptionKey = useMemo(() => {
-        return `${scope}|${subscription.all ? '1' : '0'}|${summaryOnly ? '1' : '0'}|${subscription.sessionId ?? ''}|${subscription.machineId ?? ''}`
-    }, [scope, subscription.all, summaryOnly, subscription.sessionId, subscription.machineId])
+        return `${scope}|${subscription.all ? '1' : '0'}|${summaryOnly ? '1' : '0'}|${streamDelta ? '1' : '0'}|${subscription.sessionId ?? ''}|${subscription.machineId ?? ''}`
+    }, [scope, subscription.all, summaryOnly, streamDelta, subscription.sessionId, subscription.machineId])
 
     const activeEndpointPool = options.endpointPool ?? getConfiguredEndpointPool(options.baseUrl)
     const [poolOrigin, setPoolOrigin] = useState<string>(() => (
@@ -1047,6 +1061,37 @@ export function useSSE(options: {
                 disarmWakeRestFallback(!resumed)
             }
 
+            if (event.type === 'stream-baseline') {
+                try {
+                    noteSessionMessage(event.sessionId)
+                } catch {
+                    // fail-silent
+                }
+                applyStreamBaseline(event.sessionId, event)
+                onEventRef.current(event)
+                return
+            }
+
+            if (event.type === 'stream-delta') {
+                try {
+                    noteSessionMessage(event.sessionId)
+                } catch {
+                    // fail-silent
+                }
+                const outcome = applyStreamDelta(event.sessionId, event)
+                if (outcome === 'gap') {
+                    onStreamGapRef.current?.(event.sessionId)
+                }
+                onEventRef.current(event)
+                return
+            }
+
+            if (event.type === 'stream-end') {
+                applyStreamEnd(event.sessionId, event)
+                onEventRef.current(event)
+                return
+            }
+
             if (event.type === 'message-received') {
                 try {
                     noteSessionMessage(event.sessionId)
@@ -1346,7 +1391,7 @@ export function useSSE(options: {
         const url = buildEventsUrl(effectiveTransportOrigin, tokenRef.current, {
             ...subscription,
             sessionId: subscription.sessionId ?? undefined
-        }, connectVisibility, resumeCursor, summaryOnly)
+        }, connectVisibility, resumeCursor, summaryOnly, streamDelta)
         const liveEventSource = new EventSource(url)
         eventSource = liveEventSource
         noteStreamOpened()
@@ -1526,7 +1571,7 @@ export function useSSE(options: {
             setSubscriptionId(null)
             setSubscriptionVisibility(null)
         }
-    }, [effectiveTransportOrigin, activeEndpointPool, options.enabled, options.scope, hasToken, options.hubClock, scope, summaryOnly, subscriptionKey, effectiveRole, queryClient, reconnectNonce])
+    }, [effectiveTransportOrigin, activeEndpointPool, options.enabled, options.scope, hasToken, options.hubClock, scope, summaryOnly, streamDelta, subscriptionKey, effectiveRole, queryClient, reconnectNonce])
 
     return { subscriptionId, subscriptionVisibility, isSharedFollower }
 }

@@ -87,6 +87,25 @@ interface AttachmentUploadApi {
         onProgress: ((bytesWritten: Long, totalBytes: Long) -> Unit)?,
     ): UploadFileResponse = uploadFile(sessionId, filename, contentBase64, mimeType)
 
+    /**
+     * Raw-byte upload entry point (`R3-13`): [HapiApi] routes payloads above
+     * `2 MiB` through the hub's chunked binary upload endpoints
+     * (`POST /api/sessions/:id/uploads` + `2 MiB` chunks with per-chunk backoff
+     * retry + `/finalize`, with small-file and legacy-hub fallback to direct
+     * base64 upload). Defaults to base64 + [uploadFile] so existing test fakes
+     * remain source-compatible without change.
+     */
+    suspend fun uploadFileBytes(
+        sessionId: String,
+        filename: String,
+        bytes: ByteArray,
+        mimeType: String,
+        onProgress: ((bytesWritten: Long, totalBytes: Long) -> Unit)? = null,
+    ): UploadFileResponse {
+        val base64 = java.util.Base64.getEncoder().encodeToString(bytes)
+        return uploadFile(sessionId, filename, base64, mimeType, onProgress)
+    }
+
     /** `POST /api/sessions/:id/upload/delete` — best-effort orphan cleanup. */
     suspend fun deleteUpload(sessionId: String, path: String): DeleteUploadResponse
 }

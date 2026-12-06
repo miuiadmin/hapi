@@ -1,5 +1,5 @@
 import { createConfiguration, type ConfigSource } from './configuration'
-import { Store } from './store'
+import { Store, resolveOnlinePruneConfig, type OnlineMessagePruner } from './store'
 import { SyncEngine, type SyncEvent } from './sync/syncEngine'
 import { NotificationHub } from './notifications/notificationHub'
 import type { NotificationChannel } from './notifications/notificationTypes'
@@ -126,6 +126,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     let visibilityTracker: VisibilityTracker | null = null
     let notificationHub: NotificationHub | null = null
     let tunnelManager: TunnelManager | null = null
+    let onlineMessagePruner: OnlineMessagePruner | null = null
 
     // Load configuration (async - loads from env/file with persistence)
     const relayApiDomain = process.env.HAPI_RELAY_API || 'relay.hapi.run'
@@ -465,8 +466,47 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         })
     }
 
+    // R3-15: Built-in gentle online message + FTS + events pruner.
+    // Disabled by default to avoid conflicting with host timers (`hapi-db-trim.timer`);
+    // activates only when `HAPI_ONLINE_PRUNE_ENABLED=1` or `HAPI_ONLINE_PRUNE_INTERVAL_MS` is set.
+    const onlinePruneConfig = resolveOnlinePruneConfig(process.env)
+    if (onlinePruneConfig.enabled) {
+        onlineMessagePruner = store.createOnlineMessagePruner({
+            batchSize: onlinePruneConfig.batchSize,
+            yieldMs: onlinePruneConfig.yieldMs,
+            maxMessagesPerSession: onlinePruneConfig.maxMessagesPerSession,
+            eventsRetentionMs: onlinePruneConfig.eventsRetentionMs,
+            incrementalVacuumPages: onlinePruneConfig.incrementalVacuumPages,
+            intervalMs: onlinePruneConfig.intervalMs,
+            onPassComplete: (stats) => {
+                if (
+                    stats.prunedMessages > 0
+                    || stats.prunedOrphanLookupRows > 0
+                    || stats.prunedOrphanShortRows > 0
+                    || stats.prunedOrphanFtsRows > 0
+                    || stats.prunedEvents > 0
+                ) {
+                    console.log(
+                        `[Store] Online prune pass: messages=${stats.prunedMessages} across ${stats.prunedSessions} session(s), `
+                        + `search=${stats.prunedSearchEntries}, orphans=${stats.prunedOrphanLookupRows + stats.prunedOrphanShortRows + stats.prunedOrphanFtsRows}, `
+                        + `events=${stats.prunedEvents}, vacuum=${stats.incrementalVacuumRan}`
+                    )
+                }
+            },
+            onError: (error) => {
+                console.error('[Store] Online prune pass failed:', error)
+            }
+        })
+        onlineMessagePruner.start()
+        console.log(
+            `[Store] Online pruner enabled (interval=${onlinePruneConfig.intervalMs}ms, `
+            + `maxMessagesPerSession=${onlinePruneConfig.maxMessagesPerSession}, batchSize=${onlinePruneConfig.batchSize})`
+        )
+    }
+
     return {
         stop: async () => {
+            await onlineMessagePruner?.stop()
             await tunnelManager?.stop()
             await happyBot?.stop()
             notificationHub?.stop()

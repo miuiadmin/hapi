@@ -19,6 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -39,6 +40,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
+import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.ui.markdown.Markdown
 import app.hapi.companion.ui.theme.HapiTheme
@@ -75,7 +77,11 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
     // composable, and only the *initial* fold follows the preference anyway
     // (stack Chat settings `reasoningCollapsed`; Android ships collapsed).
     val chatSettings = LocalChatSettings.current
+    val interactions = LocalChatInteractions.current
     var expanded by rememberSaveable(block.id) { mutableStateOf(chatSettings.reasoningCollapsed.not()) }
+    LaunchedEffect(block.id, expanded) {
+        if (expanded) interactions?.ensureFullMessage?.invoke(block.id)
+    }
     val hint = MaterialTheme.hapi.hint
     val chevronRotation by animateFloatAsState(if (expanded) 90f else 0f, label = "reasoning-chevron")
     val divider = MaterialTheme.hapi.divider

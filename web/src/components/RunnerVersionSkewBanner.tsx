@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { isMachineCapabilitySkewed, cliBinaryUpdatedOnDisk } from '@hapi/protocol/runnerCapabilities'
+import { isMachineCapabilitySkewed, cliBinaryUpdatedOnDisk } from '@/lib/protocolLite'
 import type { Machine } from '@/types/api'
 import { useMachines } from '@/hooks/queries/useMachines'
 import { useTranslation } from '@/lib/use-translation'

@@ -1,5 +1,18 @@
 package app.hapi.data.api
 
+import app.hapi.data.store.BotApi
+import app.hapi.protocol.wire.BotDeletedResponse
+import app.hapi.protocol.wire.BotItemCommentRequest
+import app.hapi.protocol.wire.BotItemEventsResponse
+import app.hapi.protocol.wire.BotItemListResponse
+import app.hapi.protocol.wire.BotListResponse
+import app.hapi.protocol.wire.BotResponse
+import app.hapi.protocol.wire.BotWorkersResponse
+import app.hapi.protocol.wire.CreateBotItemRequest
+import app.hapi.protocol.wire.CreateBotRequest
+import app.hapi.protocol.wire.NeedsYouResponse
+import app.hapi.protocol.wire.UpdateBotItemRequest
+import app.hapi.protocol.wire.UpdateBotRequest
 import app.hapi.protocol.wire.SessionReadStateRequest
 import app.hapi.protocol.wire.SessionReadStateResponse
 import app.hapi.data.auth.HubUrls
@@ -122,6 +135,11 @@ import app.hapi.protocol.wire.TranscriptionResponse
 import app.hapi.protocol.wire.UnregisterDeviceRequest
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
 import app.hapi.protocol.wire.UpdateSessionSummaryRequest
+import app.hapi.protocol.wire.AbortChunkedUploadResponse
+import app.hapi.protocol.wire.InitChunkedUploadRequest
+import app.hapi.protocol.wire.InitChunkedUploadResponse
+import app.hapi.protocol.wire.SingleMessageResponse
+import app.hapi.protocol.wire.UploadChunkResponse
 import app.hapi.protocol.wire.UploadFileRequest
 import app.hapi.protocol.wire.UploadFileResponse
 import app.hapi.protocol.wire.UsageQuotasResponse
@@ -130,13 +148,17 @@ import app.hapi.protocol.wire.VisibilityRequest
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
@@ -197,7 +219,8 @@ class HapiApi internal constructor(
     private val imageClient: OkHttpClient = client,
     private val authClient: OkHttpClient = client,
     internal val callTimeouts: HapiCallTimeouts = HapiCallTimeouts.DEFAULT,
-) : ChatSessionApi, SessionTasksApi {
+    private val uploadRetryDelayMs: suspend (Long) -> Unit = { delay(it) },
+) : ChatSessionApi, SessionTasksApi, BotApi {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
         hubUrl: String,
@@ -506,6 +529,7 @@ class HapiApi internal constructor(
         knownEpoch: Long? = null,
         manifestAnyEpoch: Boolean = false,
         ids: List<String>? = null,
+        previewMode: Boolean = false,
     ): MessagesResponse {
         val target = url("api", "sessions", sessionId, "messages").apply {
             beforeAt?.let { addQueryParameter("beforeAt", it.toString()) }
@@ -522,6 +546,7 @@ class HapiApi internal constructor(
             knownEpoch?.let { addQueryParameter("knownEpoch", it.toString()) }
             if (manifestAnyEpoch) addQueryParameter("manifestAnyEpoch", "1")
             if (!ids.isNullOrEmpty()) addQueryParameter("ids", ids.joinToString(","))
+            if (previewMode) addQueryParameter("previewMode", "1")
         }
         return request("GET", target.build(), tier = CallTimeoutTier.MESSAGES)
     }
@@ -533,6 +558,7 @@ class HapiApi internal constructor(
             limit = query.limit,
             minConversation = query.minConversation,
             withRowHashes = true,
+            previewMode = query.previewMode,
         )
         is MessagesQuery.Manifest -> getMessages(
             sessionId,
@@ -548,6 +574,7 @@ class HapiApi internal constructor(
             withRowHashes = true,
             knownEpoch = query.knownEpoch,
             ids = query.ids,
+            previewMode = query.previewMode,
         )
         is MessagesQuery.Before -> getMessages(
             sessionId,
@@ -555,6 +582,7 @@ class HapiApi internal constructor(
             beforeSeq = query.beforeSeq,
             beforeAt = query.beforeAt,
             withRowHashes = true,
+            previewMode = query.previewMode,
         )
         is MessagesQuery.After -> getMessages(
             sessionId,
@@ -565,6 +593,7 @@ class HapiApi internal constructor(
             untilAt = query.untilAt,
             epoch = query.epoch,
             withRowHashes = true,
+            previewMode = query.previewMode,
         )
     }
 
@@ -576,6 +605,22 @@ class HapiApi internal constructor(
      */
     override suspend fun getMessageContext(sessionId: String, messageId: String): MessageContextResponse? =
         request("GET", url("api", "sessions", sessionId, "messages", messageId, "context").build(), tier = CallTimeoutTier.MESSAGES)
+
+    /**
+     * `GET /api/sessions/:id/messages/:messageId` — fetches one full,
+     * untruncated message (`R3-12`) for on-demand expansion of `previewMode=1`
+     * rows. Returns `null` on 404 (older hub or pruned message) so callers
+     * degrade gracefully without error banners.
+     */
+    override suspend fun getMessage(sessionId: String, messageId: String): SingleMessageResponse? = try {
+        request(
+            "GET",
+            url("api", "sessions", sessionId, "messages", messageId).build(),
+            tier = CallTimeoutTier.MESSAGES,
+        )
+    } catch (error: ApiError) {
+        if (error.status == 404) null else throw error
+    }
 
     /**
      * `POST /api/sessions/:id/messages` — responds `{ok: true}` only; the
@@ -1052,6 +1097,47 @@ class HapiApi internal constructor(
     suspend fun getMachineAgentAvailability(machineId: String): AgentAvailabilityResponse =
         request("GET", url("api", "machines", machineId, "agent-availability").build())
 
+    // ------------------------------------------------------------------ bots --
+
+    override suspend fun listBots(): BotListResponse =
+        request("GET", url("api", "bots").build())
+
+    override suspend fun createBot(request: CreateBotRequest): BotResponse =
+        request("POST", url("api", "bots").build(), request.toJsonBody())
+
+    override suspend fun getBot(botId: String): BotResponse =
+        request("GET", url("api", "bots", botId).build())
+
+    override suspend fun updateBot(botId: String, request: UpdateBotRequest): BotResponse =
+        request("PATCH", url("api", "bots", botId).build(), request.toJsonBody())
+
+    override suspend fun archiveBot(botId: String): BotDeletedResponse =
+        request("DELETE", url("api", "bots", botId).build())
+
+    override suspend fun listBotItems(botId: String): BotItemListResponse =
+        request("GET", url("api", "bots", botId, "items").build())
+
+    override suspend fun createBotItem(botId: String, request: CreateBotItemRequest) {
+        request<Unit>("POST", url("api", "bots", botId, "items").build(), request.toJsonBody())
+    }
+
+    override suspend fun updateBotItem(botId: String, itemId: String, request: UpdateBotItemRequest) {
+        request<Unit>("PATCH", url("api", "bots", botId, "items", itemId).build(), request.toJsonBody())
+    }
+
+    override suspend fun commentBotItem(botId: String, itemId: String, request: BotItemCommentRequest) {
+        request<Unit>("POST", url("api", "bots", botId, "items", itemId, "comments").build(), request.toJsonBody())
+    }
+
+    override suspend fun listBotItemEvents(botId: String, itemId: String): BotItemEventsResponse =
+        request("GET", url("api", "bots", botId, "items", itemId, "events").build())
+
+    override suspend fun getBotNeedsYou(botId: String): NeedsYouResponse =
+        request("GET", url("api", "bots", botId, "needs-you").build())
+
+    override suspend fun listBotWorkers(botId: String): BotWorkersResponse =
+        request("GET", url("api", "bots", botId, "workers").build())
+
     /** `POST /api/machines/:id/list-directory` (RPC-wrapped: check `success`). */
     suspend fun listMachineDirectory(
         machineId: String,
@@ -1432,6 +1518,225 @@ class HapiApi internal constructor(
         )
     }
 
+    /** `POST /api/sessions/:id/uploads` — initialize a chunked binary upload (`R3-13`). */
+    suspend fun initChunkedUpload(
+        sessionId: String,
+        filename: String,
+        size: Long,
+        mimeType: String,
+    ): InitChunkedUploadResponse =
+        request(
+            "POST",
+            url("api", "sessions", sessionId, "uploads").build(),
+            InitChunkedUploadRequest(filename = filename, size = size, mimeType = mimeType).toJsonBody(),
+        )
+
+    /** `POST /api/sessions/:id/uploads/:uploadId/chunk?index=<n>` — upload one raw binary chunk (`R3-13`). */
+    suspend fun uploadFileChunk(
+        sessionId: String,
+        uploadId: String,
+        index: Int,
+        bytes: ByteArray,
+        offset: Int = 0,
+        length: Int = bytes.size - offset,
+        onProgress: ((bytesWritten: Long, totalBytes: Long) -> Unit)? = null,
+    ): UploadChunkResponse {
+        val rawBody = bytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE, offset, length)
+        val body = if (onProgress != null) {
+            app.hapi.data.net.CountingRequestBody(rawBody, onProgress)
+        } else {
+            rawBody
+        }
+        val target = url("api", "sessions", sessionId, "uploads", uploadId, "chunk")
+            .addQueryParameter("index", index.toString())
+            .build()
+        return request("POST", target, body, tier = CallTimeoutTier.EXEMPT)
+    }
+
+    /** `POST /api/sessions/:id/uploads/:uploadId/finalize` — commit a chunked upload (`R3-13`). */
+    suspend fun finalizeChunkedUpload(sessionId: String, uploadId: String): UploadFileResponse =
+        request(
+            "POST",
+            url("api", "sessions", sessionId, "uploads", uploadId, "finalize").build(),
+            EMPTY_JSON,
+            tier = CallTimeoutTier.EXEMPT,
+        )
+
+    /** `POST /api/sessions/:id/uploads/:uploadId/abort` — best-effort cleanup of a failed chunked upload (`R3-13`). */
+    suspend fun abortChunkedUpload(sessionId: String, uploadId: String): AbortChunkedUploadResponse =
+        request(
+            "POST",
+            url("api", "sessions", sessionId, "uploads", uploadId, "abort").build(),
+            EMPTY_JSON,
+        )
+
+    /**
+     * Smart raw-byte upload (`R3-13`):
+     * - Payloads `<= 2 MiB` fall back directly to single-shot base64 `POST /api/sessions/:id/upload`.
+     * - Payloads `> 2 MiB` use the hub's chunked binary upload endpoints
+     *   (`POST /uploads` -> `2 MiB` chunks with per-chunk exponential backoff retry
+     *   -> `POST /uploads/:uploadId/finalize`), calling `/abort` best-effort on error.
+     * - If an older hub or runner answers `404`/`405`/`501` or `rpc_target_missing`
+     *   at init time and the payload fits within the legacy 50 MiB cap, seamlessly
+     *   falls back to direct base64 `uploadFile`.
+     */
+    override suspend fun uploadFileBytes(
+        sessionId: String,
+        filename: String,
+        bytes: ByteArray,
+        mimeType: String,
+        onProgress: ((bytesWritten: Long, totalBytes: Long) -> Unit)?,
+    ): UploadFileResponse {
+        if (bytes.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+            return uploadFile(
+                sessionId = sessionId,
+                filename = filename,
+                contentBase64 = Base64.getEncoder().encodeToString(bytes),
+                mimeType = mimeType,
+                onProgress = onProgress,
+            )
+        }
+
+        val initResponse = try {
+            initChunkedUpload(sessionId, filename, bytes.size.toLong(), mimeType)
+        } catch (error: ApiError) {
+            if (shouldFallbackToDirectUpload(error, bytes.size)) {
+                return uploadFile(
+                    sessionId = sessionId,
+                    filename = filename,
+                    contentBase64 = Base64.getEncoder().encodeToString(bytes),
+                    mimeType = mimeType,
+                    onProgress = onProgress,
+                )
+            }
+            throw error
+        }
+
+        val uploadId = initResponse.uploadId?.takeIf { it.isNotBlank() }
+        if (!initResponse.success || uploadId == null) {
+            if (initResponse.code == "rpc_target_missing" && bytes.size <= LEGACY_DIRECT_UPLOAD_MAX_BYTES) {
+                return uploadFile(
+                    sessionId = sessionId,
+                    filename = filename,
+                    contentBase64 = Base64.getEncoder().encodeToString(bytes),
+                    mimeType = mimeType,
+                    onProgress = onProgress,
+                )
+            }
+            return UploadFileResponse(
+                success = false,
+                error = initResponse.error ?: "Failed to initialize chunked upload",
+                code = initResponse.code,
+            )
+        }
+
+        val chunkSize = (initResponse.chunkSize ?: DEFAULT_UPLOAD_CHUNK_BYTES)
+            .coerceIn(1, DEFAULT_UPLOAD_CHUNK_BYTES)
+        val totalBytes = bytes.size.toLong()
+
+        try {
+            var offset = 0
+            var chunkIndex = 0
+            while (offset < bytes.size) {
+                val length = minOf(chunkSize, bytes.size - offset)
+                val uploadedBeforeChunk = offset.toLong()
+                val chunkResponse = uploadChunkWithRetry(
+                    sessionId = sessionId,
+                    uploadId = uploadId,
+                    index = chunkIndex,
+                    bytes = bytes,
+                    offset = offset,
+                    length = length,
+                    onProgress = onProgress?.let { callback ->
+                        { written, _ ->
+                            callback((uploadedBeforeChunk + written).coerceAtMost(totalBytes), totalBytes)
+                        }
+                    },
+                )
+                if (!chunkResponse.success) {
+                    withContext(NonCancellable) {
+                        runCatching { abortChunkedUpload(sessionId, uploadId) }
+                    }
+                    return UploadFileResponse(
+                        success = false,
+                        error = chunkResponse.error ?: "Failed to upload chunk $chunkIndex",
+                        code = chunkResponse.code,
+                    )
+                }
+                offset += length
+                chunkIndex += 1
+            }
+
+            val finalResponse = finalizeChunkedUpload(sessionId, uploadId)
+            if (finalResponse.success) {
+                onProgress?.invoke(totalBytes, totalBytes)
+            }
+            return finalResponse
+        } catch (cancellation: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching { abortChunkedUpload(sessionId, uploadId) }
+            }
+            throw cancellation
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                runCatching { abortChunkedUpload(sessionId, uploadId) }
+            }
+            throw error
+        }
+    }
+
+    private suspend fun uploadChunkWithRetry(
+        sessionId: String,
+        uploadId: String,
+        index: Int,
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        onProgress: ((bytesWritten: Long, totalBytes: Long) -> Unit)?,
+    ): UploadChunkResponse {
+        var attempt = 0
+        while (true) {
+            try {
+                val response = uploadFileChunk(
+                    sessionId = sessionId,
+                    uploadId = uploadId,
+                    index = index,
+                    bytes = bytes,
+                    offset = offset,
+                    length = length,
+                    onProgress = onProgress,
+                )
+                if (response.success || !isRetryableChunkCode(response.code) || attempt >= CHUNK_UPLOAD_MAX_RETRIES) {
+                    return response
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Throwable) {
+                if (!isRetryableChunkError(error) || attempt >= CHUNK_UPLOAD_MAX_RETRIES) {
+                    throw error
+                }
+            }
+            val backoffMs = CHUNK_UPLOAD_RETRY_BASE_DELAY_MS * (1L shl attempt)
+            uploadRetryDelayMs(backoffMs)
+            attempt += 1
+        }
+    }
+
+    private fun shouldFallbackToDirectUpload(error: ApiError, sizeBytes: Int): Boolean {
+        if (sizeBytes > LEGACY_DIRECT_UPLOAD_MAX_BYTES) return false
+        return error.status == 404 || error.status == 405 || error.status == 501 ||
+            (error.status == 503 && error.code == "rpc_target_missing")
+    }
+
+    private fun isRetryableChunkError(error: Throwable): Boolean = when (error) {
+        is RequestTimedOutException, is IOException -> true
+        is ApiError -> error.status == 429 || error.status == 408 || error.status >= 500
+        else -> false
+    }
+
+    private fun isRetryableChunkCode(code: String?): Boolean =
+        code == "engine_unresponsive" || code == "rpc_timeout"
+
     /** `POST /api/sessions/:id/upload/delete`. */
     override suspend fun deleteUpload(sessionId: String, path: String): DeleteUploadResponse =
         request(
@@ -1632,15 +1937,31 @@ class HapiApi internal constructor(
             RealtimeTranscriptionTokenRequest(provider, language).toJsonBody(),
         )
 
-    private companion object {
-        fun requireHttpsBaseUrl(raw: String): HttpUrl = HubUrls.normalize(raw)
+    companion object {
+        private fun requireHttpsBaseUrl(raw: String): HttpUrl = HubUrls.normalize(raw)
             ?.toHttpUrl()
             ?: throw IllegalArgumentException("Invalid HTTPS hub URL: $raw")
 
-        val JSON_MEDIA_TYPE = "application/json".toMediaType()
+        private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+
+        /** Payloads strictly above 2 MiB use chunked binary upload (`R3-13`). */
+        const val CHUNKED_UPLOAD_THRESHOLD_BYTES: Int = 2 * 1024 * 1024
+
+        /** Default and maximum binary chunk size (2 MiB, matching hub `UPLOAD_CHUNK_MAX_BYTES`). */
+        const val DEFAULT_UPLOAD_CHUNK_BYTES: Int = 2 * 1024 * 1024
+
+        /** Legacy single-shot base64 upload cap (50 MiB) for older-hub fallback. */
+        const val LEGACY_DIRECT_UPLOAD_MAX_BYTES: Int = 50 * 1024 * 1024
+
+        /** Max retry attempts per chunk after the initial attempt (3 retries = 4 total attempts). */
+        const val CHUNK_UPLOAD_MAX_RETRIES: Int = 3
+
+        /** Base exponential backoff delay for transient chunk upload failures. */
+        const val CHUNK_UPLOAD_RETRY_BASE_DELAY_MS: Long = 250L
 
         /** Reusable `{}` body for POSTs whose zod schema is an empty object. */
-        val EMPTY_JSON: RequestBody = "{}".toRequestBody(JSON_MEDIA_TYPE)
+        private val EMPTY_JSON: RequestBody = "{}".toRequestBody(JSON_MEDIA_TYPE)
     }
 }
 

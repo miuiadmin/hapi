@@ -283,6 +283,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
                             fileName={props.block.fileName}
                             label={props.block.fileName}
                             fileSize={fileSize}
+                            loading="lazy"
                             buttonClassName="block max-h-[min(28rem,60vh)] max-w-full cursor-zoom-in rounded-xl text-left"
                             imageClassName="max-h-[min(28rem,60vh)] max-w-full rounded-xl object-contain"
                             imageStyle={imageStyle}

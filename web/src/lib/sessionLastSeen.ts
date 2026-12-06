@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
-import { EMPTY_READ_STATE, mergeReadState, type SessionReadState, type SessionReadStateRequest } from '@hapi/protocol'
+import type { SessionReadState, SessionReadStateRequest } from '@hapi/protocol'
+import { EMPTY_READ_STATE, mergeReadState } from '@/lib/protocolLite'
 import { randomId } from '@/lib/randomId'
 import { relieveStoragePressure } from '@/lib/storagePressure'
 

@@ -37,6 +37,7 @@ import { createUsageRoutes } from './routes/usage'
 import { createActivityRoutes } from './routes/activity'
 import { createGitRoutes } from './routes/git'
 import { createCliRoutes } from './routes/cli'
+import { BlobRendezvous, createBlobTransferRoutes } from './blobRendezvous'
 import { createCodexDesktopRoutes } from './routes/codexDesktop'
 import { createLocalSessionRoutes } from './routes/localSessions/createLocalSessionRoutes'
 import { PI_LOCAL_SESSION_SOURCE, OPENCODE_LOCAL_SESSION_SOURCE, CLAUDE_LOCAL_SESSION_SOURCE, DSH_LOCAL_SESSION_SOURCE } from './routes/localSessions/sources'
@@ -390,8 +391,11 @@ export function createWebApp(options: {
     modelRelay?: ModelRelayService | null
     /** Where a call to the entry came from, for the entry's own rate limit. */
     entryClientOf?: ClientOf
+    /** One-time ticket pipe for raw binary CLI <-> client streaming bypass (`R3-13`). */
+    blobRendezvous?: BlobRendezvous
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
+    const blobRendezvous = options.blobRendezvous ?? new BlobRendezvous()
 
     // Hub-plane perf timing (telemetry P0): outermost so the sample spans the
     // whole stack (CORS, auth, handlers, compression). Fail-silent; skips the
@@ -476,6 +480,9 @@ export function createWebApp(options: {
     // those ask for the hub's own token in `Authorization`, while the entry takes a session's token
     // wherever the caller's protocol keeps its key, and checks it itself.
     if (options.modelRelay) app.route('/cli', createModelCallRoutes(options.modelRelay, options.entryClientOf))
+    // Raw binary streaming bypass: strictly authenticated by one-time 32-byte hex ticket
+    // (no cookie or bearer token required; mounted ahead of bearer-gated `/cli` routes).
+    app.route('/cli', createBlobTransferRoutes(blobRendezvous))
     app.route('/cli', createCliRoutes(options.getSyncEngine))
 
     app.route('/api', createAuthRoutes(options.jwtSecret, options.store))
@@ -495,7 +502,7 @@ export function createWebApp(options: {
     app.route('/api', createBootstrapRoutes(options.getSyncEngine))
     app.route('/api', createPasskeyManagementRoutes(passkeyDeps))
     app.route('/api', createEventsRoutes(options.getSseManager, options.getSyncEngine, options.getVisibilityTracker))
-    app.route('/api', createSessionsRoutes(options.getSyncEngine))
+    app.route('/api', createSessionsRoutes(options.getSyncEngine, { blobRendezvous }))
     app.route('/api', createMessagesRoutes(options.getSyncEngine))
     app.route('/api', createSessionTaskRoutes(options.getSyncEngine))
     app.route('/api', createBotRoutes(options.getSyncEngine))
@@ -509,7 +516,7 @@ export function createWebApp(options: {
     app.route('/api', createModelCatalogRoutes(options.getSyncEngine))
     app.route('/api', createUsageRoutes(options.store, options.getSyncEngine, configuration.dataDir))
     app.route('/api', createActivityRoutes(options.store))
-    app.route('/api', createGitRoutes(options.getSyncEngine))
+    app.route('/api', createGitRoutes(options.getSyncEngine, { blobRendezvous }))
     // 中文注释：这里提供两类 Codex 辅助能力：扫描本地 transcript 以导入到 Hapi，以及按需重启 Codex Desktop 客户端。
     app.route('/api', createCodexDesktopRoutes({
         store: options.store,

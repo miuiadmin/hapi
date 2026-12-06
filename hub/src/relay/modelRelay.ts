@@ -2,22 +2,33 @@ import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
 import {
     MODEL_CALL_ADDRESS_RATE,
     MODEL_CALL_ANONYMOUS_RATE,
     MODEL_CALL_SESSION_RATE,
+    MODEL_RELAY_ACCEPT_ENCODING_HEADER,
     MODEL_RELAY_ACK_TIMEOUT_MS,
     MODEL_RELAY_BODY_CHUNK_BYTES,
+    MODEL_RELAY_BODY_ENCODING_HEADER,
+    MODEL_RELAY_CAP_DOWN_ZSTD,
+    MODEL_RELAY_CAP_REQ_ZSTD,
+    MODEL_RELAY_CAPS_HEADER,
     MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
     MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_MAX_CALL_MS,
+    MODEL_RELAY_MODEL_HEADER,
     MODEL_RELAY_PING_MS,
     MODEL_RELAY_PONG_TIMEOUT_MS,
+    MODEL_RELAY_RAW_BYTES_HEADER,
     MODEL_RELAY_RUNNER_PATH,
     MODEL_RELAY_TOKEN_IDLE_MS,
     MODEL_RELAY_TTFB_TIMEOUT_MS,
+    MODEL_RELAY_WS_STREAM_ID_MASK,
+    MODEL_RELAY_WS_ZSTD_BIT,
+    parseZstdFrameContentSize,
     type DshProtocol,
     type ModelCallAuditRow,
     type ModelCallRateLimited,
@@ -105,6 +116,10 @@ interface Stream {
     controller: ReadableStreamDefaultController<Uint8Array>
     bytesIn: number
     bytesOut: number
+    reqEncoding?: 'zstd'
+    wireBytesIn?: number
+    acceptDownZstd: boolean
+    downCompressed: boolean
     startedAt: number
     done: boolean
     /** What the gateway answered, from the holder's head frame; null until it did. */
@@ -144,6 +159,8 @@ interface SocketWatchdogState {
     lastPongAt: number
     /** The runner has shown that it answers the hub's ping in a frame of its own; one of an earlier build never does, and is not held to it. */
     supportsProtocolV2: boolean
+    /** Negotiated capabilities announced by the runner in its `hello` control frame (e.g. `req-zstd`, `down-zstd`). */
+    caps: Set<string>
 }
 type RelaySocket = import('bun').ServerWebSocket<{ machineId: string; relayPing?: ReturnType<typeof setInterval>; heardFrom?: number }>
 type End = 'ok' | 'cancelled' | 'error'
@@ -221,6 +238,20 @@ const HOP_BY_HOP = new Set(['host', 'connection', 'keep-alive', 'transfer-encodi
 const TOKEN_PLACES = ['authorization', 'x-api-key', 'x-goog-api-key']
 const sha = (value: string): string => createHash('sha256').update(value).digest('hex')
 const utf8 = new TextEncoder()
+
+/** Validate RFC 8878 Frame_Content_Size and run bounded zstd decompression (used only on rolling-upgrade fallback paths). */
+function safeZstdDecompress(bytes: Uint8Array, maxBytes: number): Uint8Array | null {
+    const info = parseZstdFrameContentSize(bytes)
+    if (!info.valid) return null
+    if (info.contentSize !== null && info.contentSize > maxBytes) return null
+    try {
+        const out = zstdDecompressSync(bytes, { maxOutputLength: maxBytes })
+        if (out.byteLength > maxBytes) return null
+        return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
+    } catch {
+        return null
+    }
+}
 
 function parsePositiveMsEnv(name: string): number | undefined {
     const raw = process.env[name]
@@ -667,7 +698,7 @@ export class ModelRelayService {
         const previous = this.sockets.get(ws.data.machineId)
         // The new socket is the runner's from now on, whatever becomes of the old one.
         this.sockets.set(ws.data.machineId, ws)
-        this.socketState.set(ws, { lastPongAt: this.now(), supportsProtocolV2: false })
+        this.socketState.set(ws, { lastPongAt: this.now(), supportsProtocolV2: false, caps: new Set() })
         this.window.opened += 1
         this.relayDownSince.delete(ws.data.machineId)
         ws.data.heardFrom = this.now()
@@ -731,11 +762,25 @@ export class ModelRelayService {
         if (state) state.lastPongAt = ws.data.heardFrom
         if (typeof message === 'string') {
             // A frame that is not JSON is the runner's doing, not Bun's to catch: dropped, said, and the socket stays.
-            let frame: { t: string; id?: number; ids?: unknown; ts?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
+            let frame: { t: string; id?: number; ids?: unknown; caps?: unknown; ts?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
             try {
                 frame = JSON.parse(message)
             } catch {
                 this.log(`dropped a text frame from machine ${ws.data.machineId} that is not JSON (${message.length} characters)`)
+                return
+            }
+            if (frame.t === 'hello') {
+                if (state) {
+                    state.supportsProtocolV2 = true
+                    state.caps.clear()
+                    if (Array.isArray(frame.caps)) {
+                        for (const cap of frame.caps.slice(0, 32)) {
+                            if (typeof cap === 'string' && cap.length > 0 && cap.length <= 64) {
+                                state.caps.add(cap)
+                            }
+                        }
+                    }
+                }
                 return
             }
             // The runner's own words in this protocol: it asks whether the hub is there, answers the hub's asking, owns up to a call.
@@ -797,7 +842,10 @@ export class ModelRelayService {
         }
         const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : message instanceof Uint8Array ? message : new Uint8Array(message)
         if (bytes.byteLength < 4) return
-        const stream = this.streams.get(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0))
+        const rawId = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0)
+        const isZstd = (rawId & MODEL_RELAY_WS_ZSTD_BIT) !== 0
+        const streamId = rawId & MODEL_RELAY_WS_STREAM_ID_MASK
+        const stream = this.streams.get(streamId)
         if (!stream || stream.ws !== ws || stream.done) return
         // The gateway's bytes are the runner's owning up to the call as much as an ack is.
         if (!stream.acked) {
@@ -807,6 +855,31 @@ export class ModelRelayService {
         }
         this.resetDataIdleTimer(stream)
         const payload = bytes.subarray(4)
+        if (isZstd) {
+            if (stream.acceptDownZstd) {
+                const info = parseZstdFrameContentSize(payload)
+                if (!info.valid || (info.contentSize !== null && info.contentSize > MODEL_RELAY_MAX_BODY_BYTES)) {
+                    this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: 'invalid or oversized compressed response frame' }))
+                    this.abortAt(stream, 'error', 'invalid or oversized compressed response frame', 'runner-error')
+                    this.closeController(stream)
+                    return
+                }
+                stream.downCompressed = true
+                stream.bytesOut += info.contentSize ?? payload.byteLength
+                this.emit(stream, this.dataFrame(MODEL_RELAY_FRAME.DATA_ZSTD, payload))
+            } else {
+                const decompressed = safeZstdDecompress(payload, MODEL_RELAY_MAX_BODY_BYTES)
+                if (!decompressed) {
+                    this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: 'invalid or oversized compressed response frame' }))
+                    this.abortAt(stream, 'error', 'invalid or oversized compressed response frame', 'runner-error')
+                    this.closeController(stream)
+                    return
+                }
+                stream.bytesOut += decompressed.byteLength
+                this.emit(stream, this.dataFrame(MODEL_RELAY_FRAME.DATA, decompressed))
+            }
+            return
+        }
         stream.bytesOut += payload.byteLength
         this.emit(stream, this.dataFrame(MODEL_RELAY_FRAME.DATA, payload))
     }
@@ -852,13 +925,13 @@ export class ModelRelayService {
         const found = token === undefined ? undefined : this.byHash.get(sha(token))
         const record = found ? this.sessions.get(found.sessionId) : undefined
         /** The refusal is written down with its code; one for want of a holder names the machine that was missing. */
-        const refuse = (status: number, reason: string, reasonCode: ModelCallReasonCode, provider: string | null = null): Response => {
+        const refuse = (status: number, reason: string, reasonCode: ModelCallReasonCode, provider: string | null = null, extraHeaders?: Record<string, string>): Response => {
             this.window.calls += 1
             this.window.refused += 1
             this.window.byReason.set(reasonCode, (this.window.byReason.get(reasonCode) ?? 0) + 1)
             this.failures.push({ at: this.now(), code: reasonCode })
             this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider, gateway: this.gateways.get(key)?.id ?? sourceId, model: null, end: 'refused', reason, reasonCode, status: null, bytesIn: 0, bytesOut: 0, ms: 0 })
-            return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
+            return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status, headers: extraHeaders })
         }
         // Without a valid token a call names no session: counted, not kept — the page's rows are for calls — and it has an allowance of its own.
         if (token === undefined) return this.refuseNoToken(client, 401, 'no session token', 'no-token')
@@ -884,11 +957,40 @@ export class ModelRelayService {
         // round-robin body chunks): refuse new calls so frames of another call are
         // not dropped behind an overloaded socket.
         const buffered = (typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0) + this.getPendingBodyBytes(ws)
-        if (buffered > this.maxWsBufferedBytes) return refuse(503, "the machine holding this gateway's key is overloaded", 'holder-frame-dropped', ws.data.machineId)
+        if (buffered > this.maxWsBufferedBytes) return refuse(503, "the machine holding this gateway's key is overloaded", 'holder-frame-dropped', ws.data.machineId, this.responseCapsHeaders(ws))
+        const rawEncodingHeader = req.headers.get(MODEL_RELAY_BODY_ENCODING_HEADER)?.trim().toLowerCase() ?? ''
+        if (rawEncodingHeader && rawEncodingHeader !== 'zstd') {
+            return refuse(400, 'unsupported relay request body encoding', 'body-too-large', null, this.responseCapsHeaders(ws))
+        }
+        const isZstdRequest = rawEncodingHeader === 'zstd'
+        let declaredRawBytes: number | null = null
+        if (isZstdRequest) {
+            const rawBytesHeader = req.headers.get(MODEL_RELAY_RAW_BYTES_HEADER)?.trim() ?? ''
+            if (!/^\d+$/.test(rawBytesHeader)) {
+                return refuse(400, 'missing or invalid relay raw body size', 'body-too-large', null, this.responseCapsHeaders(ws))
+            }
+            const parsedRawBytes = Number(rawBytesHeader)
+            if (!Number.isSafeInteger(parsedRawBytes) || parsedRawBytes < 0 || parsedRawBytes > MODEL_RELAY_MAX_BODY_BYTES) {
+                return refuse(413, 'the request is larger than the hub takes', 'body-too-large', null, this.responseCapsHeaders(ws))
+            }
+            declaredRawBytes = parsedRawBytes
+        }
         const declared = Number(req.headers.get('content-length') ?? '0')
-        if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes', 'body-too-large')
+        if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes', 'body-too-large', null, this.responseCapsHeaders(ws))
         const body = new Uint8Array(await req.arrayBuffer())
-        if (body.byteLength > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes', 'body-too-large')
+        if (body.byteLength > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes', 'body-too-large', null, this.responseCapsHeaders(ws))
+        if (isZstdRequest) {
+            const zstdInfo = parseZstdFrameContentSize(body)
+            if (!zstdInfo.valid) {
+                return refuse(400, 'invalid compressed request body', 'body-too-large', null, this.responseCapsHeaders(ws))
+            }
+            if (zstdInfo.contentSize !== null && zstdInfo.contentSize > MODEL_RELAY_MAX_BODY_BYTES) {
+                return refuse(413, 'the request is larger than the hub takes', 'body-too-large', null, this.responseCapsHeaders(ws))
+            }
+            if (zstdInfo.contentSize !== null && declaredRawBytes !== null && zstdInfo.contentSize !== declaredRawBytes) {
+                return refuse(400, 'relay raw body size does not match compressed frame header', 'body-too-large', null, this.responseCapsHeaders(ws))
+            }
+        }
         // What was so before the body was read may not be any more: the session may have ended, the runner
         // closed its socket (a restart, the hub's own restart a moment ago). Look again.
         if (this.byHash.get(found.token.hash)?.token !== found.token) return refuse(401, 'not a token of any live session', 'token-unknown')
@@ -897,18 +999,55 @@ export class ModelRelayService {
         // Re-check holder socket backpressure after reading the request body in case
         // another concurrent call filled the socket queue while awaiting arrayBuffer().
         const bufferedAfterRead = (typeof holder.getBufferedAmount === 'function' ? holder.getBufferedAmount() : 0) + this.getPendingBodyBytes(holder)
-        if (bufferedAfterRead > this.maxWsBufferedBytes) return refuse(503, "the machine holding this gateway's key is overloaded", 'holder-frame-dropped', holder.data.machineId)
+        if (bufferedAfterRead > this.maxWsBufferedBytes) return refuse(503, "the machine holding this gateway's key is overloaded", 'holder-frame-dropped', holder.data.machineId, this.responseCapsHeaders(holder))
         record.lastUsedAt = this.now()
         this.tokensUsedSinceWrite = true
 
-        let model: string | null = null
-        try {
-            const parsed = JSON.parse(new TextDecoder().decode(body)) as { model?: unknown }
-            if (typeof parsed.model === 'string') model = parsed.model
-        } catch { /* a body that is not JSON names no model */ }
+        const holderCaps = this.socketState.get(holder)?.caps
+        const holderSupportsReqZstd = holderCaps?.has(MODEL_RELAY_CAP_REQ_ZSTD) ?? false
+        const holderSupportsDownZstd = holderCaps?.has(MODEL_RELAY_CAP_DOWN_ZSTD) ?? false
+        const acceptDownZstd = (req.headers.get(MODEL_RELAY_ACCEPT_ENCODING_HEADER)?.toLowerCase() ?? '')
+            .split(',')
+            .some((tokenPart) => tokenPart.trim() === 'zstd')
+
+        let wireBody: Uint8Array = body
+        let wireBodyEncoding: 'zstd' | undefined
+        let rawBodyBytes = body.byteLength
+        let reqEncoding: 'zstd' | undefined
+        let wireBytesIn: number | undefined
+        if (isZstdRequest) {
+            reqEncoding = 'zstd'
+            wireBytesIn = body.byteLength
+            if (holderSupportsReqZstd) {
+                // Zero-decompression passthrough directly to capable Runner.
+                wireBody = body
+                wireBodyEncoding = 'zstd'
+                rawBodyBytes = declaredRawBytes!
+            } else {
+                // Rolling-upgrade fallback: old Runner does not support req-zstd, so Hub safely decompresses.
+                const decompressed = safeZstdDecompress(body, MODEL_RELAY_MAX_BODY_BYTES)
+                if (!decompressed) {
+                    return refuse(413, 'the request is larger than the hub takes', 'body-too-large', null, this.responseCapsHeaders(holder))
+                }
+                wireBody = decompressed
+                wireBodyEncoding = undefined
+                rawBodyBytes = decompressed.byteLength
+            }
+        }
+
+        const headerModelRaw = req.headers.get(MODEL_RELAY_MODEL_HEADER)?.trim()
+        const headerModel = headerModelRaw && headerModelRaw.length <= 256 && !/[\r\n]/.test(headerModelRaw) ? headerModelRaw : null
+        let model: string | null = headerModel
+        if (model === null && wireBodyEncoding !== 'zstd') {
+            try {
+                const parsed = JSON.parse(new TextDecoder().decode(wireBody)) as { model?: unknown }
+                if (typeof parsed.model === 'string') model = parsed.model
+            } catch { /* a body that is not JSON names no model */ }
+        }
         if (!model && gateway.protocol === 'google-generative-ai') model = /\/models\/([^:]+):/.exec(rest)?.[1] ?? null
 
-        const id = this.nextId++
+        const id = this.nextId
+        this.nextId = this.nextId >= MODEL_RELAY_WS_STREAM_ID_MASK ? 1 : this.nextId + 1
         const caller = record.machine
         let stream!: Stream
         const answer = new ReadableStream<Uint8Array>({
@@ -921,8 +1060,12 @@ export class ModelRelayService {
                     caller,
                     model,
                     controller,
-                    bytesIn: body.byteLength,
+                    bytesIn: rawBodyBytes,
                     bytesOut: 0,
+                    reqEncoding,
+                    wireBytesIn,
+                    acceptDownZstd,
+                    downCompressed: false,
                     startedAt: this.now(),
                     done: false,
                     status: null,
@@ -943,10 +1086,10 @@ export class ModelRelayService {
         const headers: Record<string, string> = {}
         req.headers.forEach((value, name) => {
             const lower = name.toLowerCase()
-            if (!HOP_BY_HOP.has(lower) && !TOKEN_PLACES.includes(lower)) headers[lower] = value
+            if (!HOP_BY_HOP.has(lower) && !TOKEN_PLACES.includes(lower) && !lower.startsWith('x-hapi-relay-')) headers[lower] = value
         })
         this.streams.set(id, stream)
-        const openSent = this.enqueueControl(holder, JSON.stringify({
+        const openFrame: Record<string, unknown> = {
             t: 'open',
             id,
             session: found.sessionId,
@@ -956,14 +1099,31 @@ export class ModelRelayService {
             method: req.method,
             path: rest,
             headers,
-            bodyBytes: body.byteLength,
-        }))
+            bodyBytes: wireBody.byteLength,
+        }
+        if (wireBodyEncoding === 'zstd') {
+            openFrame.bodyEncoding = 'zstd'
+            openFrame.rawBodyBytes = rawBodyBytes
+        }
+        if (model !== null && (headerModel !== null || holderSupportsReqZstd)) {
+            openFrame.model = model
+        }
+        if (acceptDownZstd && holderSupportsDownZstd) {
+            openFrame.acceptDownZstd = true
+        }
+        const openSent = this.enqueueControl(holder, JSON.stringify(openFrame))
         let handed = openSent
-        if (handed && body.byteLength > 0) {
+        if (handed && wireBody.byteLength > 0) {
             stream.sendingInitialBody = true
-            handed = this.enqueueBody(holder, stream, body)
+            handed = this.enqueueBody(holder, stream, wireBody)
             stream.sendingInitialBody = false
             if (stream.initialBodySendFailed) handed = false
+        }
+        const responseHeaders: Record<string, string> = {
+            'content-type': 'application/vnd.hapi.model-relay',
+            'cache-control': 'no-cache',
+            'x-accel-buffering': 'no',
+            ...this.responseCapsHeaders(holder),
         }
         if (!handed) {
             // Bun dropped a frame: the runner has half a call at most. The call is ended here and now,
@@ -977,11 +1137,7 @@ export class ModelRelayService {
             // and `finish` has run — set here, the keep-alive would never be cleared, and would hold the call for good.
             return new Response(answer, {
                 status: 200,
-                headers: {
-                    'content-type': 'application/vnd.hapi.model-relay',
-                    'cache-control': 'no-cache',
-                    'x-accel-buffering': 'no',
-                },
+                headers: responseHeaders,
             })
         }
         // Start ACK_TIMEOUT immediately after `open` is sent — do not wait for
@@ -992,11 +1148,7 @@ export class ModelRelayService {
 
         return new Response(answer, {
             status: 200,
-            headers: {
-                'content-type': 'application/vnd.hapi.model-relay',
-                'cache-control': 'no-cache',
-                'x-accel-buffering': 'no',
-            },
+            headers: responseHeaders,
         })
     }
 
@@ -1047,6 +1199,17 @@ export class ModelRelayService {
     /** The key of the gateway as the catalog has it now: a former id of a gateway leads to that gateway. */
     private currentKey(key: string): string {
         return this.formerKeys.get(key) ?? key
+    }
+
+    /** Advertisable relay capabilities of `ws` for `X-Hapi-Relay-Caps` response headers. */
+    private responseCapsHeaders(ws: RelaySocket | undefined): Record<string, string> {
+        if (!ws) return {}
+        const caps = this.socketState.get(ws)?.caps
+        if (!caps || caps.size === 0) return {}
+        const advertised: string[] = []
+        if (caps.has(MODEL_RELAY_CAP_REQ_ZSTD)) advertised.push(MODEL_RELAY_CAP_REQ_ZSTD)
+        if (caps.has(MODEL_RELAY_CAP_DOWN_ZSTD)) advertised.push(MODEL_RELAY_CAP_DOWN_ZSTD)
+        return advertised.length > 0 ? { [MODEL_RELAY_CAPS_HEADER]: advertised.join(',') } : {}
     }
 
     /** A connected machine that holds a key for the gateway: the first one in the catalog's order. */
@@ -1457,6 +1620,9 @@ export class ModelRelayService {
             bytesIn: stream.bytesIn,
             bytesOut: stream.bytesOut,
             ms: this.now() - stream.startedAt,
+            ...(stream.reqEncoding ? { reqEncoding: stream.reqEncoding } : {}),
+            ...(stream.wireBytesIn !== undefined ? { wireBytesIn: stream.wireBytesIn } : {}),
+            ...(stream.downCompressed ? { downCompressed: true } : {}),
         })
         this.window.calls += 1
         if (end === 'error') {

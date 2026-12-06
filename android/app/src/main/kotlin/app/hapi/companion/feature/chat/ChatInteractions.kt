@@ -47,6 +47,12 @@ data class ChatInteractions(
      * answered for yet (web `sendIsAwaitingCancel`): no Retry and no Edit.
      */
     val sendAwaitingCancel: StateFlow<Set<String>>? = null,
+    /**
+     * On-demand full message fetch (`R3-12`): triggered when a collapsible card
+     * (reasoning, tool details, plan, compact summary) expands so a row
+     * delivered under `previewMode=1` is replaced in place with its full body.
+     */
+    val ensureFullMessage: (blockId: String) -> Unit = {},
 )
 
 /** Dynamic local: override churn invalidates readers only, not the whole tree. */

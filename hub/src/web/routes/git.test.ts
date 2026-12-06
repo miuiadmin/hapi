@@ -3,13 +3,17 @@ import { Hono } from 'hono'
 import { RpcTargetMissingError, RpcTimeoutError } from '../../sync/rpcGateway'
 import type { Session, SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
+import { BlobRendezvous, createBlobTransferRoutes } from '../blobRendezvous'
 import { createGitRoutes, type GeneratedImageCacheOptions } from './git'
 
 function buildApp(
     engine: Partial<SyncEngine>,
-    options?: { generatedImageCache?: GeneratedImageCacheOptions }
+    options?: { generatedImageCache?: GeneratedImageCacheOptions; blobRendezvous?: BlobRendezvous }
 ): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
+    if (options?.blobRendezvous) {
+        app.route('/cli', createBlobTransferRoutes(options.blobRendezvous))
+    }
     app.use('*', async (c, next) => {
         c.set('namespace', 'default')
         await next()
@@ -211,6 +215,127 @@ describe('generated images route', () => {
         now += 60_001
         await app.request('/api/sessions/session-1/generated-images/img-a')
         expect(rpcCalls).toBe(5)
+    })
+
+    it('streams generated images via BlobRendezvous bypass when CLI supports blob-push-request', async () => {
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42])
+        const session = { id: 'session-1', namespace: 'default', active: true } as unknown as Session
+        const blobRendezvous = new BlobRendezvous({ ttlMs: 5_000 })
+        let rpcCalls = 0
+        let app!: Hono<WebAppEnv>
+
+        const engine = {
+            resolveSessionAccess: () => ({ ok: true as const, sessionId: 'session-1', session }),
+            supportsBlobPush: () => true,
+            requestBlobPush: (_sid: string, payload: { ticket: string; kind: string; imageId?: string }) => {
+                expect(payload.kind).toBe('generated-image')
+                expect(payload.imageId).toBe('img-stream')
+                void app.request(`/cli/blob-transfer/${payload.ticket}`, {
+                    method: 'PUT',
+                    headers: {
+                        'content-type': 'image/png',
+                        'content-length': String(pngBytes.byteLength),
+                        'x-blob-filename': 'bypass.png'
+                    },
+                    body: pngBytes
+                })
+                return true
+            },
+            readGeneratedImage: async () => {
+                rpcCalls += 1
+                return { success: true, content: '', mimeType: 'image/png', fileName: 'fallback.png' }
+            }
+        } as unknown as Partial<SyncEngine>
+
+        app = buildApp(engine, { blobRendezvous })
+
+        const response = await app.request('/api/sessions/session-1/generated-images/img-stream')
+        expect(response.status).toBe(200)
+        expect(response.headers.get('content-type')).toBe('image/png')
+        expect(response.headers.get('content-length')).toBe(String(pngBytes.byteLength))
+        expect(response.headers.get('content-disposition')).toBe('inline; filename="bypass.png"')
+        expect(response.headers.get('etag')).toBe('"img-stream"')
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(pngBytes)
+        // Zero JSON-RPC ReadGeneratedImage calls!
+        expect(rpcCalls).toBe(0)
+        expect(blobRendezvous.pendingCount).toBe(0)
+    })
+
+    it('falls back seamlessly to JSON-RPC ReadGeneratedImage for older CLIs or bypass timeout', async () => {
+        const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+        const session = { id: 'session-1', namespace: 'default', active: true } as unknown as Session
+        const blobRendezvous = new BlobRendezvous({ ttlMs: 30 })
+        let rpcCalls = 0
+
+        // Old CLI (supportsBlobPush = false)
+        const legacyEngine = {
+            resolveSessionAccess: () => ({ ok: true as const, sessionId: 'session-1', session }),
+            supportsBlobPush: () => false,
+            readGeneratedImage: async () => {
+                rpcCalls += 1
+                return {
+                    success: true,
+                    content: pngBytes.toString('base64'),
+                    mimeType: 'image/png',
+                    fileName: 'legacy.png'
+                }
+            }
+        } as unknown as Partial<SyncEngine>
+
+        const legacyRes = await buildApp(legacyEngine, { blobRendezvous }).request('/api/sessions/session-1/generated-images/img-old')
+        expect(legacyRes.status).toBe(200)
+        expect(new Uint8Array(await legacyRes.arrayBuffer())).toEqual(new Uint8Array(pngBytes))
+        expect(rpcCalls).toBe(1)
+
+        // Capable CLI whose PUT times out -> falls back to RPC instead of failing the user.
+        const timeoutEngine = {
+            resolveSessionAccess: () => ({ ok: true as const, sessionId: 'session-1', session }),
+            supportsBlobPush: () => true,
+            requestBlobPush: () => true, // never PUTs -> expires after 30ms
+            readGeneratedImage: async () => {
+                rpcCalls += 1
+                return {
+                    success: true,
+                    content: pngBytes.toString('base64'),
+                    mimeType: 'image/png',
+                    fileName: 'recovered.png'
+                }
+            }
+        } as unknown as Partial<SyncEngine>
+
+        const fallbackRes = await buildApp(timeoutEngine, { blobRendezvous }).request('/api/sessions/session-1/generated-images/img-timeout-fallback')
+        expect(fallbackRes.status).toBe(200)
+        expect(new Uint8Array(await fallbackRes.arrayBuffer())).toEqual(new Uint8Array(pngBytes))
+        expect(rpcCalls).toBe(2)
+    })
+
+    it('returns 404 directly when CLI aborts blob transfer with not_found', async () => {
+        const session = { id: 'session-1', namespace: 'default', active: true } as unknown as Session
+        const blobRendezvous = new BlobRendezvous({ ttlMs: 5_000 })
+        let rpcCalls = 0
+        let app!: Hono<WebAppEnv>
+
+        const engine = {
+            resolveSessionAccess: () => ({ ok: true as const, sessionId: 'session-1', session }),
+            supportsBlobPush: () => true,
+            requestBlobPush: (_sid: string, payload: { ticket: string }) => {
+                void app.request(`/cli/blob-transfer/${payload.ticket}`, {
+                    method: 'DELETE',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ code: 'not_found', status: 404, error: 'Generated image not found' })
+                })
+                return true
+            },
+            readGeneratedImage: async () => {
+                rpcCalls += 1
+                return { success: false, error: 'Generated image not found' }
+            }
+        } as unknown as Partial<SyncEngine>
+
+        app = buildApp(engine, { blobRendezvous })
+        const response = await app.request('/api/sessions/session-1/generated-images/img-absent')
+        expect(response.status).toBe(404)
+        expect(rpcCalls).toBe(0)
     })
 })
 

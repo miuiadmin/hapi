@@ -15,11 +15,12 @@ import { configuration } from '@/configuration'
 import { sessionSocketReconnectOptions } from './socketReconnect'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from "@hapi/protocol"
 import type { SessionEndReason } from '@hapi/protocol'
-import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
+import type { ClientToServerEvents, ServerToClientEvents, StreamKind, TerminalOutputPayload, Update } from '@hapi/protocol'
 import {
     AgentTerminalInputPayloadSchema,
     AgentTerminalRefreshPayloadSchema,
     AgentTerminalResizePayloadSchema,
+    BlobPushRequestPayloadSchema,
     TerminalClosePayloadSchema,
     TerminalOpenPayloadSchema,
     TerminalResizePayloadSchema,
@@ -39,6 +40,7 @@ import type {
 import { AgentStateSchema, CliMessagesResponseSchema, MetadataSchema, UserMessageSchema } from './types'
 import { RpcHandlerManager } from './rpc/RpcHandlerManager'
 import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
+import { handleBlobPushRequest } from '../modules/common/handlers/files'
 import { cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
 import { TerminalManager } from '@/terminal/TerminalManager'
 import { applyVersionedAck } from './versionedUpdate'
@@ -173,7 +175,40 @@ export const BACKFILL_RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000, 30
 export const BACKFILL_MAX_RETRIES = 6
 
 const MAX_PENDING_DROPPABLE_EVENTS = 256
+const MAX_ACTIVE_OUTBOUND_STREAMS = 64
 const MATERIALIZATION_RETRY_MIN_MS = 1_000
+
+function parseAgentStreamPayload(body: unknown): {
+    kind: StreamKind
+    streamId: string
+    text: string
+    live: boolean
+} | null {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return null
+    }
+    const record = body as Record<string, unknown>
+    const kind: StreamKind | null = record.type === 'message'
+        ? 'text'
+        : record.type === 'reasoning'
+            ? 'reasoning'
+            : null
+    if (!kind) {
+        return null
+    }
+    const streamId = typeof record.id === 'string' && record.id.trim().length > 0
+        ? record.id
+        : null
+    if (!streamId || typeof record.message !== 'string') {
+        return null
+    }
+    return {
+        kind,
+        streamId,
+        text: record.message,
+        live: record.live === true
+    }
+}
 const MATERIALIZATION_RETRY_MAX_MS = 30_000
 const UPDATE_METADATA_ACK_TIMEOUT_MS = 5_000
 /** How long `update-state` waits for the hub's ack; see `updateAgentState`. */
@@ -423,6 +458,7 @@ export class ApiSessionClient extends EventEmitter {
     private metadataChangedDuringAttempt = false
     private agentStateChangedDuringAttempt = false
     private readonly pendingOutboundEvents: PendingOutboundEvent[] = []
+    private readonly activeOutboundStreams = new Map<string, { kind: StreamKind; text: string; seq: number }>()
     private didWarnPendingQueueFull = false
 
     constructor(token: string, session: Session, options: ApiSessionClientOptions = {}) {
@@ -449,7 +485,10 @@ export class ApiSessionClient extends EventEmitter {
         })
 
         if (this.metadata?.path) {
-            registerCommonHandlers(this.rpcHandlerManager, this.metadata.path)
+            registerCommonHandlers(this.rpcHandlerManager, this.metadata.path, {
+                getHubUrl: () => this.hubEntryManager.getActiveBaseUrl(),
+                getHubHeaders: () => buildHubRequestHeaders({})
+            })
         }
 
         if (options.hubEntryManager) {
@@ -649,6 +688,7 @@ export class ApiSessionClient extends EventEmitter {
             logger.debug('[API] Socket disconnected:', reason)
             this.clearReconnectSyncTimer()
             this.clearBackfillRetryTimer(true)
+            this.activeOutboundStreams.clear()
             this.rpcHandlerManager.onSocketDisconnect()
             if (!this.allowReconnect) {
                 this.terminalManager.closeAll()
@@ -741,6 +781,23 @@ export class ApiSessionClient extends EventEmitter {
             this.agentTerminalActive = false
             this.clearAgentTerminalPendingOutput()
         }))
+
+        // R3-13: Lightweight control directive asking CLI to stream raw binary
+        // directly to Hub `/cli/blob-transfer/:ticket` without Base64 bloat.
+        socket.on('blob-push-request', (data: unknown) => {
+            if (this.socket !== socket) return
+            const parsed = BlobPushRequestPayloadSchema.safeParse(data)
+            if (!parsed.success || parsed.data.sessionId !== this.sessionId) {
+                return
+            }
+            void handleBlobPushRequest(parsed.data, {
+                workingDirectory: this.metadata?.path,
+                getHubUrl: () => this.hubEntryManager.getActiveBaseUrl(),
+                getHubHeaders: () => buildHubRequestHeaders({})
+            }).catch((error) => {
+                logger.debug('[API] blob-push-request failed:', error)
+            })
+        })
 
         socket.on('update', async (data: Update, ack?: (response: { removed: boolean; inFlight?: boolean; indeterminate?: boolean; accepted?: boolean; consumed?: boolean }) => void) => {
             if (this.socket !== socket) return
@@ -1677,6 +1734,16 @@ export class ApiSessionClient extends EventEmitter {
             }
         }
 
+        if (!isExternalUserMessage(body) && body.type === 'assistant') {
+            const raw = body as Record<string, unknown>
+            if (typeof raw.streamId === 'string' && this.activeOutboundStreams.has(`text:${raw.streamId}`)) {
+                this.endStreamDelta(raw.streamId, 'text')
+            }
+            if (typeof raw.reasoningStreamId === 'string' && this.activeOutboundStreams.has(`reasoning:${raw.reasoningStreamId}`)) {
+                this.endStreamDelta(raw.reasoningStreamId, 'reasoning')
+            }
+        }
+
         this.emitOrQueue(() => {
             this.socket.emit('message', {
                 sid: this.sessionId,
@@ -1732,7 +1799,98 @@ export class ApiSessionClient extends EventEmitter {
         void this.materialize()
     }
 
+    sendStreamDelta(
+        streamId: string,
+        kind: StreamKind,
+        delta: string,
+        offset: number,
+        createdAt?: number
+    ): void {
+        const key = `${kind}:${streamId}`
+        const prev = this.activeOutboundStreams.get(key)
+        const nextSeq = (prev?.seq ?? 0) + 1
+        if (!prev && offset === 0) {
+            this.activeOutboundStreams.set(key, { kind, text: delta, seq: nextSeq })
+            while (this.activeOutboundStreams.size > MAX_ACTIVE_OUTBOUND_STREAMS) {
+                const oldestKey = this.activeOutboundStreams.keys().next().value
+                if (oldestKey === undefined) break
+                this.activeOutboundStreams.delete(oldestKey)
+            }
+        } else if (prev && offset === prev.text.length) {
+            prev.text += delta
+            prev.seq = nextSeq
+        } else if (prev) {
+            prev.seq = nextSeq
+        }
+
+        this.emitOrQueue(() => {
+            this.socket.emit('message-stream-delta', {
+                sid: this.sessionId,
+                streamId,
+                kind,
+                seq: nextSeq,
+                offset,
+                delta,
+                ...(createdAt !== undefined ? { createdAt } : {})
+            })
+        }, 'droppable')
+    }
+
+    endStreamDelta(
+        streamId: string,
+        kind: StreamKind,
+        options?: { finalText?: string; localId?: string }
+    ): void {
+        this.activeOutboundStreams.delete(`${kind}:${streamId}`)
+        this.emitOrQueue(() => {
+            this.socket.emit('message-stream-end', {
+                sid: this.sessionId,
+                streamId,
+                kind,
+                ...(options?.finalText !== undefined ? { finalText: options.finalText } : {}),
+                ...(options?.localId !== undefined ? { localId: options.localId } : {})
+            })
+        }, 'droppable')
+    }
+
     sendAgentMessage(body: unknown, localId?: string): void {
+        const streamPayload = !localId ? parseAgentStreamPayload(body) : null
+        if (streamPayload && streamPayload.live && this.state === 'active' && this.socket.connected) {
+            const key = `${streamPayload.kind}:${streamPayload.streamId}`
+            const prev = this.activeOutboundStreams.get(key)
+            if (!prev) {
+                if (streamPayload.text.length > 0) {
+                    this.sendStreamDelta(streamPayload.streamId, streamPayload.kind, streamPayload.text, 0)
+                    return
+                }
+            } else if (streamPayload.text === prev.text) {
+                return
+            } else if (
+                streamPayload.text.length > prev.text.length
+                && streamPayload.text.startsWith(prev.text)
+            ) {
+                this.sendStreamDelta(
+                    streamPayload.streamId,
+                    streamPayload.kind,
+                    streamPayload.text.slice(prev.text.length),
+                    prev.text.length
+                )
+                return
+            } else {
+                // Non-prefix rewrite: close the delta buffer and fall back to
+                // sending the full snapshot for 100% correctness.
+                this.endStreamDelta(streamPayload.streamId, streamPayload.kind)
+            }
+        } else if (streamPayload && !streamPayload.live) {
+            const key = `${streamPayload.kind}:${streamPayload.streamId}`
+            if (this.activeOutboundStreams.has(key)) {
+                this.endStreamDelta(streamPayload.streamId, streamPayload.kind, {
+                    finalText: streamPayload.text,
+                    ...(localId ? { localId } : {})
+                })
+            }
+        }
+
         const content = {
             role: 'agent',
             content: {
@@ -2552,6 +2710,7 @@ export class ApiSessionClient extends EventEmitter {
         this.materializationRetryAbortController = null
         this.awaitingMaterializedConnection = false
         this.pendingOutboundEvents.length = 0
+        this.activeOutboundStreams.clear()
         this.pendingMessages.length = 0
         this.pendingHubPromptEchoes.length = 0
         this.pendingConsumedAcks.clear()

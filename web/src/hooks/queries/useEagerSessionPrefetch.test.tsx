@@ -9,9 +9,11 @@ import {
     EAGER_PREFETCH_TOP_N,
     MAX_PREFETCH_IN_FLIGHT,
     PREFETCH_FAILURE_BACKOFF_MS,
+    SLOW_MAX_PREFETCH_IN_FLIGHT,
     prefetchBackoffMs,
     useEagerSessionPrefetch
 } from './useEagerSessionPrefetch'
+import { recordNetworkRttSample, resetNetworkProfileForTests } from '@/lib/networkProfile'
 
 function row(id: string, active = false): SessionSummary {
     return { id, active } as unknown as SessionSummary
@@ -55,12 +57,14 @@ function setup(sessions: SessionSummary[], options: { eager?: boolean; baseline?
 
 beforeEach(() => {
     vi.useFakeTimers()
+    resetNetworkProfileForTests()
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     getSession = vi.fn().mockResolvedValue(detail)
     Object.defineProperty(api, 'getSession', { value: getSession, configurable: true, writable: true })
 })
 
 afterEach(() => {
+    resetNetworkProfileForTests()
     vi.restoreAllMocks()
     vi.useRealTimers()
 })
@@ -289,5 +293,61 @@ describe('useEagerSessionPrefetch', () => {
         rerender({ list: [row('fresh-1', true), row('cold-1', true), row('cold-2', true)], eager: true, baseline: false, sseConnected: false })
         await flush(1000)
         expect(getSession.mock.calls.map(([id]) => id).sort()).toEqual(['cold-1', 'cold-2', 'fresh-1'])
+    })
+
+    it('R3-14: drops concurrency to 1 under slow network profile and pauses prefetch under save-data', async () => {
+        const originalConn = Object.getOwnPropertyDescriptor(navigator, 'connection')
+        try {
+            // 1. Slow profile via high sliding p75 RTT -> concurrency capped at SLOW_MAX_PREFETCH_IN_FLIGHT (1).
+            recordNetworkRttSample(900)
+            recordNetworkRttSample(950)
+            recordNetworkRttSample(1000)
+
+            const pending: Array<ReturnType<typeof deferred<typeof detail>>> = []
+            getSession.mockImplementation(() => {
+                const d = deferred<typeof detail>()
+                pending.push(d)
+                return d.promise
+            })
+            const slowHook = setup([row('slow-1', true), row('slow-2', true), row('slow-3', true)])
+            await flush(1_000)
+            expect(getSession).toHaveBeenCalledTimes(SLOW_MAX_PREFETCH_IN_FLIGHT)
+            await act(async () => { pending[0]!.resolve(detail) })
+            await flush(250)
+            expect(getSession).toHaveBeenCalledTimes(2)
+            slowHook.unmount()
+
+            // 2. save-data profile -> pauses prefetch completely.
+            getSession.mockClear()
+            getSession.mockResolvedValue(detail)
+            resetNetworkProfileForTests()
+            const listeners = new Set<() => void>()
+            const conn = {
+                effectiveType: '4g',
+                saveData: true,
+                addEventListener: (_t: string, cb: () => void) => listeners.add(cb),
+                removeEventListener: (_t: string, cb: () => void) => listeners.delete(cb)
+            }
+            Object.defineProperty(navigator, 'connection', { value: conn, configurable: true, writable: true })
+
+            const saveDataHook = setup([row('sd-1', true), row('sd-2', true)])
+            await flush(1_000)
+            expect(getSession).not.toHaveBeenCalled()
+
+            // Disabling save-data resumes prefetch.
+            act(() => {
+                conn.saveData = false
+                for (const cb of [...listeners]) cb()
+            })
+            await flush(1_000)
+            expect(getSession.mock.calls.map(([id]) => id).sort()).toEqual(['sd-1', 'sd-2'])
+            saveDataHook.unmount()
+        } finally {
+            if (originalConn) {
+                Object.defineProperty(navigator, 'connection', originalConn)
+            } else {
+                Reflect.deleteProperty(navigator as unknown as Record<string, unknown>, 'connection')
+            }
+        }
     })
 })

@@ -449,6 +449,7 @@ type SourceAwareReasoningMessagePart = {
     text: string
     sourceMessageId?: string
     sourceMessageIds?: string[]
+    truncatedMessageIds?: string[]
 }
 
 // A block that kept both its live and terminal rows carries several source
@@ -469,11 +470,13 @@ function createTextMessagePart(block: VisibleChatBlock, text: string): SourceAwa
 function createReasoningMessagePart(block: VisibleChatBlock, text: string): SourceAwareReasoningMessagePart {
     const sourceMessageIds = getSourceMessageIdsForBlock(block)
     const sourceMessageId = sourceMessageIds[0]
+    const truncatedMessageIds = block.kind === 'agent-reasoning' ? block.truncatedMessageIds : undefined
     return {
         type: 'reasoning',
         text,
         ...(sourceMessageId ? { sourceMessageId } : {}),
-        ...(sourceMessageIds.length > 0 ? { sourceMessageIds } : {})
+        ...(sourceMessageIds.length > 0 ? { sourceMessageIds } : {}),
+        ...(truncatedMessageIds && truncatedMessageIds.length > 0 ? { truncatedMessageIds } : {})
     }
 }
 

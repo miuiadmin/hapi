@@ -1,12 +1,17 @@
 package app.hapi.companion.feature.sessions
 
 import app.hapi.data.sse.ConnectionState
+import app.hapi.data.store.BotListState
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenState
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
 import app.hapi.companion.feature.settings.DisplaySettings
+import app.hapi.protocol.wire.AgentAvailabilityResponse
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.BotSummary
+import app.hapi.protocol.wire.CreateBotRequest
 import app.hapi.protocol.wire.CursorChatStoreStatus
 import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.GithubPrExternalRef
@@ -339,6 +344,10 @@ class SessionListViewModel(
     private val features: StateFlow<FeaturesResponse?> = MutableStateFlow(null),
     /** Triggers a background `/api/features` refresh on entry / pull-to-refresh. */
     private val onRefreshFeatures: (() -> Unit)? = null,
+    /** Hub bot summaries (`GET /api/bots`). */
+    private val botStore: BotStore? = null,
+    /** Checks agent availability on a machine for CreateBotDialog. */
+    private val botAgentAvailability: (suspend (String) -> AgentAvailabilityResponse)? = null,
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
@@ -362,6 +371,9 @@ class SessionListViewModel(
     private val lastRefreshedAt = MutableStateFlow<Long?>(null)
     private val connectionStatus = delayedConnectionStatus(connectionState)
         .stateIn(scope, SharingStarted.Eagerly, null)
+
+    val botListState: StateFlow<BotListState> = botStore?.bots ?: MutableStateFlow(BotListState.Unsupported)
+    val machinesList: StateFlow<List<Machine>> get() = machineStore.machines
 
     /** Transient date-range lens; null = no date filtering (web: unpersisted `useState`). */
     private val dateRange = MutableStateFlow<SessionDateRange?>(null)
@@ -681,6 +693,7 @@ class SessionListViewModel(
     fun refresh(showIndicator: Boolean = true) {
         refreshTimeZone()
         onRefreshFeatures?.invoke()
+        botStore?.refreshNow()
         if (refreshJob?.isActive == true) {
             if (showIndicator) isRefreshing.value = true
             return
@@ -984,6 +997,20 @@ class SessionListViewModel(
     suspend fun removePrimaryExternalRef(sessionId: String) {
         runOnScope(scope) { sessionStore.removePrimaryExternalRef(sessionId) }
     }
+
+    fun refreshBots() {
+        botStore?.refreshNow()
+    }
+
+    suspend fun archiveBot(botId: String) {
+        botStore?.archiveBot(botId) ?: error("bots not wired")
+    }
+
+    suspend fun createBot(request: CreateBotRequest): BotSummary =
+        botStore?.createBot(request) ?: error("bots not wired")
+
+    suspend fun checkBotAgentAvailability(machineId: String): AgentAvailabilityResponse =
+        botAgentAvailability?.invoke(machineId) ?: error("agent availability not wired")
 
     /**
      * `DELETE /sessions/:id` with optimistic removal — suspending so the delete

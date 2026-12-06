@@ -1051,6 +1051,8 @@ private class SessionListViewModelHolder : ViewModel() {
             groupDisplayPrefs = groupDisplayPrefs,
             features = hubGraph.features,
             onRefreshFeatures = hubGraph::refreshFeaturesAsync,
+            botStore = hubGraph.botStore,
+            botAgentAvailability = hubGraph.session.api::getMachineAgentAvailability,
         ).also { model = it }
     }
 

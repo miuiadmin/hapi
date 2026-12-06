@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, type ApiClient } from '@/api/client'
-import { buildForkPreviewView, type ForkPreviewView } from '@/lib/forkPreview'
+import type { ForkPreviewView } from '@/lib/forkPreview'
 import { useTranslation } from '@/lib/use-translation'
 import type { ForkBoundary, ForkPreviewResponse } from '@hapi/protocol/forkBoundary'
 
@@ -123,7 +123,10 @@ export function useForkFlow(options: UseForkFlowOptions): ForkFlow {
         setErrorWasConnectFailure(false)
         setErrorIntent(null)
         try {
-            const response = await api.forkPreview(sessionRef.current.id, intent, messageLocalId)
+            const [response, { buildForkPreviewView }] = await Promise.all([
+                api.forkPreview(sessionRef.current.id, intent, messageLocalId),
+                import('@/lib/forkPreview'),
+            ])
             if (seq !== requestSeq.current) return
             pendingRequestRef.current = null
             lastFailedRequestRef.current = null

@@ -1,5 +1,5 @@
 import type { ApiClient } from '@/api/client'
-import { INITIAL_PAGE_SIZE, getReconcileManifestEpoch, noteSessionTap } from '@/lib/message-window-store'
+import { INITIAL_PAGE_SIZE, getReconcileManifestEpoch, noteSessionTap } from '@/lib/windowStoreBridge'
 import { prepareSessionOpenResourceTimings } from '@/lib/sessionOpenTrace'
 
 /**

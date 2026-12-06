@@ -200,6 +200,14 @@ data class UploadFileRequest(
     val mimeType: String,
 )
 
+/** `POST /api/sessions/:id/uploads` (`InitChunkedUploadRequestSchema`). */
+@Serializable
+data class InitChunkedUploadRequest(
+    val filename: String,
+    val size: Long,
+    val mimeType: String,
+)
+
 /** `POST /api/sessions/:id/upload/delete` (`DeleteUploadRequestSchema`). */
 @Serializable
 data class DeleteUploadRequest(

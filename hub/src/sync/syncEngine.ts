@@ -21,7 +21,21 @@ import type { SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
 import type { CopilotReasoningEffortResponse, ImplementCodexPlanResult, KimiReasoningEffortResponse } from '@hapi/protocol/apiTypes'
 import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SyncEvent } from '@hapi/protocol/types'
-import { hasConversationMessageContent, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
+import type { StreamBaselineEvent } from '@hapi/protocol'
+import {
+    getLiveReasoningStreamId,
+    getReasoningStreamId,
+    getTextLiveStreamId,
+    getTextStreamId,
+    hasConversationMessageContent,
+    unwrapRoleWrappedRecordEnvelope
+} from '@hapi/protocol/messages'
+import {
+    ActiveStreamBuffer,
+    buildLegacyLiveSnapshotMessage,
+    toStreamBaselineEvent,
+    type ActiveStreamEntry
+} from './activeStreamBuffer'
 import { readAutoTitlePerTurnEnabled } from '../config/autoTitlePerTurn'
 import { readAgentModelConfig, writeAgentModelConfig } from '../config/agentModelConfig'
 import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
@@ -826,13 +840,20 @@ export class SyncEngine {
      */
     private readonly pendingAutoBridgeReconcile = new Set<string>()
 
+    private readonly sseManager: SSEManager
+    private readonly activeStreamBuffer = new ActiveStreamBuffer()
+
     constructor(
         private readonly store: Store,
         private readonly io: Server,
         rpcRegistry: RpcRegistry,
         sseManager: SSEManager,
     ) {
+        this.sseManager = sseManager
         this.eventPublisher = new EventPublisher(sseManager, (event) => this.resolveNamespace(event))
+        this.sseManager.setActiveStreamBaselineProvider?.((namespace, sessionId, all) =>
+            this.getActiveStreamBaselines(namespace, sessionId, all)
+        )
         this.sessionCache = new SessionCache(store, this.eventPublisher, {
             // mergeSessionData is the single choke point that deletes rows for
             // merges — resume-id rotation here and sessionCache's internal
@@ -924,6 +945,8 @@ export class SyncEngine {
         for (const timer of this.stops.pendingAbortTimers.values()) clearTimeout(timer)
         this.stops.pendingAbortTimers.clear()
         this.stops.pendingAbortArmedAt.clear()
+        this.activeStreamBuffer?.clear()
+        this.sseManager?.setActiveStreamBaselineProvider?.(null)
         this.receiptService?.dispose()
     }
 
@@ -1228,6 +1251,98 @@ export class SyncEngine {
         return this.messageService.getMessageContext(sessionId, messageId)
     }
 
+    getMessage(sessionId: string, messageId: string): DecryptedMessage | null {
+        const stored = this.store.messages.getMessageById(sessionId, messageId)
+        if (!stored) {
+            return null
+        }
+        return {
+            id: stored.id,
+            seq: stored.seq,
+            ...(stored.contentRevision ? { contentRevision: stored.contentRevision } : {}),
+            localId: stored.localId,
+            content: stored.content,
+            createdAt: stored.createdAt,
+            invokedAt: stored.invokedAt,
+            scheduledAt: stored.scheduledAt,
+            ...(stored.deliveryState ? { deliveryState: stored.deliveryState } : {}),
+            ...(stored.deliveryPending ? { deliveryPending: true as const } : {})
+        }
+    }
+
+    getActiveStreamBaselines(
+        namespace: string,
+        sessionId: string | null,
+        all: boolean
+    ): StreamBaselineEvent[] {
+        if (!this.activeStreamBuffer) {
+            return []
+        }
+        if (sessionId) {
+            const session = this.getSession(sessionId)
+            if (!session || session.namespace !== namespace) {
+                return []
+            }
+            return this.activeStreamBuffer
+                .getSessionStreams(sessionId)
+                .map((entry) => toStreamBaselineEvent(entry, namespace))
+        }
+        if (!all) {
+            return []
+        }
+        const baselines: StreamBaselineEvent[] = []
+        for (const entry of this.activeStreamBuffer.getAllStreams()) {
+            const session = this.getSession(entry.sessionId)
+            if (session && session.namespace === namespace) {
+                baselines.push(toStreamBaselineEvent(entry, namespace))
+            }
+        }
+        return baselines
+    }
+
+    sweepIdleActiveStreams(now = Date.now()): number {
+        if (!this.activeStreamBuffer) {
+            return 0
+        }
+        const evicted = this.activeStreamBuffer.sweepIdle(now)
+        this.emitStreamEndForEntries(evicted, 'idle-timeout')
+        return evicted.length
+    }
+
+    private broadcastLegacyLiveSnapshot(entry: ActiveStreamEntry): void {
+        const namespace = this.getSession(entry.sessionId)?.namespace
+        if (!namespace) {
+            return
+        }
+        this.sseManager.broadcast(
+            {
+                type: 'message-received',
+                sessionId: entry.sessionId,
+                namespace,
+                message: buildLegacyLiveSnapshotMessage(entry)
+            },
+            { legacyOnly: true }
+        )
+    }
+
+    private emitStreamEndForEntries(
+        entries: readonly ActiveStreamEntry[],
+        reason: 'idle-timeout' | 'session-ended' | 'overflow'
+    ): void {
+        for (const entry of entries) {
+            if (entry.legacySnapshotDirty) {
+                this.broadcastLegacyLiveSnapshot(entry)
+            }
+            this.eventPublisher.emit({
+                type: 'stream-end',
+                sessionId: entry.sessionId,
+                streamId: entry.streamId,
+                kind: entry.kind,
+                reason
+            })
+        }
+    }
+
     /** Inline image preview of one stored attachment (served to the web on demand). */
     getMessageAttachmentPreview(
         sessionId: string,
@@ -1347,6 +1462,51 @@ export class SyncEngine {
             return
         }
 
+        if (event.type === 'stream-delta' && event.sessionId) {
+            const now = Date.now()
+            const liveSession = this.sessionCache.getSession(event.sessionId)
+            if (!liveSession?.active || now - liveSession.activeAt > MESSAGE_LIVENESS_RETOUCH_MS) {
+                this.sessionCache.markSessionActive(event.sessionId)
+            }
+            if (!this.getSession(event.sessionId)) {
+                this.sessionCache.refreshSession(event.sessionId)
+            }
+            const result = this.activeStreamBuffer.appendDelta({
+                sessionId: event.sessionId,
+                streamId: event.streamId,
+                kind: event.kind,
+                seq: event.seq,
+                offset: event.offset,
+                delta: event.delta,
+                createdAt: event.createdAt,
+                now
+            })
+            if (result.status === 'overflow') {
+                if (result.entry) {
+                    this.emitStreamEndForEntries([result.entry], 'overflow')
+                }
+                return
+            }
+            if (result.status !== 'appended') {
+                return
+            }
+            this.eventPublisher.emit(event)
+            if (this.activeStreamBuffer.shouldEmitLegacySnapshot(event.sessionId, event.streamId, now)) {
+                this.activeStreamBuffer.markLegacySnapshotEmitted(event.sessionId, event.streamId, now)
+                this.broadcastLegacyLiveSnapshot(result.entry)
+            }
+            return
+        }
+
+        if (event.type === 'stream-end' && event.sessionId) {
+            const removed = this.activeStreamBuffer.endStream(event.sessionId, event.streamId)
+            if (removed && removed.legacySnapshotDirty) {
+                this.broadcastLegacyLiveSnapshot(removed)
+            }
+            this.eventPublisher.emit(event)
+            return
+        }
+
         if (event.type === 'message-received' && event.sessionId) {
             // Ingest traffic is itself liveness evidence. Session heartbeats
             // ride a separate channel that can stall independently (NAT state
@@ -1360,6 +1520,40 @@ export class SyncEngine {
                 this.sessionCache.refreshSession(event.sessionId)
             }
             this.sessionCache.syncReadState(event.sessionId)
+
+            // A settled message supersedes any in-memory delta stream with the
+            // same stream id; clean up the buffer and notify streamDelta=1 clients.
+            const content = event.message?.content
+            const settledTextStreamId = getTextLiveStreamId(content) === null
+                ? getTextStreamId(content)
+                : null
+            if (settledTextStreamId !== null && this.activeStreamBuffer) {
+                const cleared = this.activeStreamBuffer.endStream(event.sessionId, settledTextStreamId)
+                if (cleared) {
+                    this.eventPublisher.emit({
+                        type: 'stream-end',
+                        sessionId: event.sessionId,
+                        streamId: settledTextStreamId,
+                        kind: 'text',
+                        reason: 'completed'
+                    })
+                }
+            }
+            const settledReasoningStreamId = getLiveReasoningStreamId(content) === null
+                ? getReasoningStreamId(content)
+                : null
+            if (settledReasoningStreamId !== null && this.activeStreamBuffer) {
+                const cleared = this.activeStreamBuffer.endStream(event.sessionId, settledReasoningStreamId)
+                if (cleared) {
+                    this.eventPublisher.emit({
+                        type: 'stream-end',
+                        sessionId: event.sessionId,
+                        streamId: settledReasoningStreamId,
+                        kind: 'reasoning',
+                        reason: 'completed'
+                    })
+                }
+            }
         }
 
         // Emit chat updates before ledger capture so SSE is not blocked on
@@ -1686,6 +1880,8 @@ export class SyncEngine {
         const shouldRetryDedup = !ownsPiAttempt && !isPiAttemptChild && (!isCursorAcp || this.sessionReadyIds.has(payload.sid))
 
         this.sessionCache.handleSessionEnd(payload)
+        const clearedStreams = this.activeStreamBuffer?.clearSession(payload.sid) ?? []
+        this.emitStreamEndForEntries(clearedStreams, 'session-ended')
         this.markSteerDispatchesUncertain(this.sessionCache.getSession(payload.sid))
         // The process that reached other machines' gateways with the session's token is gone: the token goes
         // with it (a later start gets a new one). Not on a handoff to a local terminal: the process taking
@@ -3592,8 +3788,11 @@ export class SyncEngine {
         // A session that just went away may be a worker someone waits on; the
         // expiry does not pass through handleRealtimeEvent, so say it here.
         for (const id of expired) {
+            const cleared = this.activeStreamBuffer?.clearSession(id) ?? []
+            this.emitStreamEndForEntries(cleared, 'session-ended')
             this.receiptService?.onExpired(id)
         }
+        this.sweepIdleActiveStreams()
         // Sort by most recent first so dedup keeps the newest session when multiple
         // duplicates for the same agent thread expire in the same sweep.
         const sorted = expired
@@ -9374,6 +9573,17 @@ export class SyncEngine {
         options?: { signal?: AbortSignal }
     ): Promise<RpcGeneratedImageResponse> {
         return await this.rpcGateway.readGeneratedImage(sessionId, imageId, options)
+    }
+
+    supportsBlobPush(sessionId: string): boolean {
+        return this.rpcGateway.supportsBlobPush(sessionId)
+    }
+
+    requestBlobPush(
+        sessionId: string,
+        payload: Parameters<RpcGateway['requestBlobPush']>[1]
+    ): boolean {
+        return this.rpcGateway.requestBlobPush(sessionId, payload)
     }
 
     async listDirectory(sessionId: string, path: string): Promise<RpcListDirectoryResponse> {

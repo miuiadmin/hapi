@@ -1,4 +1,4 @@
-import { mergeReadState } from '@hapi/protocol'
+import { mergeReadState } from '@/lib/protocolLite'
 import type { Session, SessionPatch } from '@/types/api'
 
 // Pure session-patch application logic, extracted from useSSE.ts so the rules

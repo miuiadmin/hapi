@@ -72,6 +72,7 @@ import {
 } from '../clientSession'
 import { jsonWithWeakEtag } from '../weakEtag'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
+import type { BlobRendezvous } from '../blobRendezvous'
 
 export {
     computeSessionDetailWeakEtag,
@@ -89,6 +90,7 @@ const MAX_CONTENT_SEARCH_QUERY_CHARACTERS = 200
 
 export type SessionsRouteOptions = {
     isGithubPrAwarenessEnabled?: () => boolean
+    blobRendezvous?: BlobRendezvous
 }
 
 function defaultGithubPrAwarenessEnabled(): boolean {
