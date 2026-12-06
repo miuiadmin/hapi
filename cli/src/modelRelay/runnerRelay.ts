@@ -152,6 +152,14 @@ const REFUSALS_FULL_REPEAT_MS = 60 * 60_000
 /** The retries of an ordinary close: half a second, then twice that, up to five seconds. A hub that restarts is back within seconds, and is tried again within seconds. */
 const RETRY_BASE_MS = 500
 const RETRY_MAX_MS = 5_000
+/**
+ * The first waits after the hub closed the socket because a newer connection of this runner took its place. A runner that
+ * has just started is in a handover, most likely: the runner it replaces goes out within seconds, and when it does the
+ * machine must not be left without a relay socket for long — so the first few tries are seconds apart. Two runners that
+ * stay on one machine for good (a stray one beside the one the launcher owns) are past these in seven seconds, and
+ * then wait the long, jittered wait as before.
+ */
+const REPLACED_EARLY_WAITS_MS: readonly number[] = [1_000, 2_000, 4_000]
 
 /** Where a runner keeps its relay socket on a hub entry: after whatever path prefix the entry has, like the runner's own socket. */
 export const relaySocketUrlFor = (hubEntry: string, machineId: string): string => {
@@ -293,6 +301,8 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     let looking = false
     /** Which try is this one: a look at `/health` answers only the try that asked, not one set aside for another meanwhile. */
     let tries = 0
+    /** How many times, since this process started, the hub closed its socket because a newer connection of this runner took its place. Never reset: the first few are a handover's, the rest are two runners that do not give way. */
+    let replacements = 0
     /** Refused upgrades in a row, since when, and how many of the slow retries were made; a socket that opens, or a hub whose /health names the relay socket, ends the streak. */
     let refused = 0
     let refusedSince: number | null = null
@@ -730,8 +740,12 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             }
             let delay: number
             if (replaced) {
-                // Two runners on one machine id would else reopen each other's socket every half second. Ten seconds at the least, and more each time until half a minute.
-                delay = computeRelayReconnectDelay(attempt++, { replaced: true, random })
+                replacements += 1
+                // A runner that has just started tries again in a second or two, three times: see `REPLACED_EARLY_WAITS_MS`.
+                // Then two runners on one machine id would else reopen each other's socket every second or two: ten seconds at the least, more each time until half a minute.
+                delay = replacements <= REPLACED_EARLY_WAITS_MS.length
+                    ? REPLACED_EARLY_WAITS_MS[replacements - 1]!
+                    : computeRelayReconnectDelay(attempt++, { replaced: true, random })
             } else if (event.code === NOT_AN_UPGRADE) {
                 refused += 1
                 refusedSince ??= clock()

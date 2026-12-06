@@ -1571,7 +1571,7 @@ describe('startRunnerRelay', () => {
             expect(relay.connected()).toBe(false)
         })
 
-        it('uses 10-30s backoff on 4001 when not confirmed superseded and does not reset attempt on immediate open', async () => {
+        it('a runner that has just started, replaced again and again, comes back after 1, 2 and 4 seconds; from the fourth time on it waits ten seconds and more with jitter — and an immediate open does not reset that', async () => {
             const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
             const keys = keyStore([])
             const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
@@ -1592,24 +1592,76 @@ describe('startRunnerRelay', () => {
             const first = sockets[0]!
             first.open()
             setTimeoutSpy.mockClear()
-
-            // Immediately closed with 4001 before stableResetMs elapses: attempt 0 -> 12500ms (10s..15s midpoint).
+            /** The one wait the runner armed for its next try, and how long it is. */
+            const armed = (): { fire: () => void; ms: number } => {
+                const waits = setTimeoutSpy.mock.calls.filter((call) => /^function connect\(/.test(String(call[0])))
+                expect(waits).toHaveLength(1)
+                setTimeoutSpy.mockClear()
+                return { fire: waits[0]![0] as () => void, ms: waits[0]![1] as number }
+            }
             first.closeFromServer(4001, 'replaced')
-            const firstReconnect = setTimeoutSpy.mock.calls.find((call) => /^function connect\(/.test(String(call[0])))
-            expect(firstReconnect).toBeDefined()
-            expect(firstReconnect![1]).toBeGreaterThanOrEqual(10_000)
-            expect(firstReconnect![1]).toBeLessThanOrEqual(30_000)
+            let wait = armed()
+            const waits = [wait.ms]
+            for (let round = 0; round < 4; round += 1) {
+                // The try is made, and the socket it opens is replaced at once by the older runner coming back.
+                wait.fire()
+                const socket = sockets[sockets.length - 1]!
+                socket.open()
+                socket.closeFromServer(4001, 'replaced')
+                wait = armed()
+                waits.push(wait.ms)
+            }
+            // A handover: the runner it replaces is going out, so the first three tries are seconds apart. Then two runners that do not
+            // give way: 10 s at the least with jitter (12.5 s with this random), more each time — an immediate open does not reset that.
+            expect(waits).toEqual([1_000, 2_000, 4_000, 12_500, 20_000])
+        })
 
-            // Trigger the scheduled reconnect directly and simulate another immediate open -> 4001 flap:
-            // attempt must have escalated to 1 (20_000ms midpoint) instead of resetting at onopen.
-            setTimeoutSpy.mockClear()
-            ;(firstReconnect![0] as () => void)()
-            const second = sockets[1]!
-            second.open()
-            second.closeFromServer(4001, 'replaced')
-            const secondReconnect = setTimeoutSpy.mock.calls.find((call) => /^function connect\(/.test(String(call[0])))
-            expect(secondReconnect).toBeDefined()
-            expect(secondReconnect![1]).toBe(20_000)
+        it('the short waits are a handover\'s, counted for the life of the process: once they are used up, a connection that stayed does not bring them back', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                const made: FakeSocket[] = []
+                const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                    const socket = new FakeSocket(url, headers)
+                    made.push(socket)
+                    return socket as unknown as WebSocket
+                }
+                const relay = startRunnerRelay({ machineId: 'machine-1', keys, hubEntry: () => hubEntry, socketFactory, isSuperseded: () => false, stableResetMs: 1_000, random: () => 0.5 })
+                relays.push(relay)
+                // Replaced four times in a row, each try back at once: back after 1 s, 2 s, 4 s, then 12.5 s.
+                made[0]!.open()
+                made[0]!.closeFromServer(4001, 'replaced')
+                await vi.advanceTimersByTimeAsync(1_000)
+                expect(made).toHaveLength(2)
+                made[1]!.open()
+                made[1]!.closeFromServer(4001, 'replaced')
+                await vi.advanceTimersByTimeAsync(1_999)
+                expect(made).toHaveLength(2)
+                await vi.advanceTimersByTimeAsync(1)
+                expect(made).toHaveLength(3)
+                made[2]!.open()
+                made[2]!.closeFromServer(4001, 'replaced')
+                await vi.advanceTimersByTimeAsync(3_999)
+                expect(made).toHaveLength(3)
+                await vi.advanceTimersByTimeAsync(1)
+                expect(made).toHaveLength(4)
+                made[3]!.open()
+                made[3]!.closeFromServer(4001, 'replaced')
+                await vi.advanceTimersByTimeAsync(12_499)
+                expect(made).toHaveLength(4)
+                await vi.advanceTimersByTimeAsync(1)
+                expect(made).toHaveLength(5)
+                // The fifth connection stays a long while, past `stableResetMs`; replaced once more: the long wait again — the short ones are not a runner's to have twice.
+                made[4]!.open()
+                await vi.advanceTimersByTimeAsync(60_000)
+                made[4]!.closeFromServer(4001, 'replaced')
+                await vi.advanceTimersByTimeAsync(4_000)
+                expect(made).toHaveLength(5)
+                await vi.advanceTimersByTimeAsync(30_000)
+                expect(made).toHaveLength(6)
+            } finally {
+                vi.useRealTimers()
+            }
         })
 
         it('resets reconnect attempt counter only after connection stays open past stableResetMs', async () => {

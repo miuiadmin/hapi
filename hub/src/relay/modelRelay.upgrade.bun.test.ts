@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import { randomBytes } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { connect } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { MODEL_RELAY_FRAME, type ModelCatalog } from '@hapi/protocol/modelCatalog'
 import { ModelRelayService } from './modelRelay'
 
@@ -170,6 +173,43 @@ function silentRunnerOn(port: number, machineId: string): Promise<{ opened: Prom
     socket.on('error', () => { /* destroyed by the test */ })
     return Promise.resolve({ opened, destroy: () => socket.destroy() })
 }
+
+/**
+ * The runner going out, of the build in production: it connects, and half a second after being let go of (4001) it
+ * connects again — that build's first wait — for as long as it is there. It has no call to answer here.
+ */
+function oldRunner(port: number, machineId: string): { connected: () => boolean; sockets: () => number; stop: () => void } {
+    let current: WebSocket | null = null
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let made = 0
+    const connectAgain = (): void => {
+        if (stopped) return
+        made += 1
+        const socket = new WebSocket(`ws://127.0.0.1:${port}/api/runner-relay?machineId=${machineId}`)
+        socket.binaryType = 'arraybuffer'
+        socket.onopen = () => { current = socket }
+        socket.onmessage = () => { /* nothing to answer here */ }
+        socket.onclose = () => {
+            if (current === socket) current = null
+            if (stopped) return
+            timer = setTimeout(connectAgain, 500)
+        }
+        socket.onerror = () => { /* let go of by the hub */ }
+    }
+    connectAgain()
+    return {
+        connected: () => current !== null && current.readyState === 1,
+        sockets: () => made,
+        stop: () => {
+            stopped = true
+            if (timer) clearTimeout(timer)
+            try { current?.close() } catch { /* already closed */ }
+        },
+    }
+}
+
+interface RunnerLike { connected: () => boolean; stop: () => Promise<void> }
 
 /** A runner of this build as far as its opening words go: a real client that, once open, says what it is told. */
 function runnerThatSays(port: number, machineId: string): { whenOpened: Promise<void>; say: (frame: Record<string, unknown>) => void; close: () => void } {
@@ -363,4 +403,46 @@ describe('the relay of this build behind a real Bun server, and the runner that 
         console.log(`[relay upgrade] the call ended ${waited} ms after the new socket said it was gone (the drain, 20 s, never reached)`)
         await response.body!.cancel().catch(() => {})
     }, 20_000)
+})
+
+describe('a handover on one machine: the new runner starts while the old one, of the build in production, is still there', () => {
+    it('the old one takes the socket back each time it is let go of, until it goes out — and the new runner is back within three seconds of that', async () => {
+        // The runner of this build, loaded here (not imported: the hub's type check does not reach into the cli), with a home of its own.
+        const home = mkdtempSync(join(tmpdir(), 'hapi-relay-handover-'))
+        process.env.HAPI_HOME = home
+        try {
+            const cliSource = join(import.meta.dir, '..', '..', '..', 'cli', 'src')
+            const { configuration } = (await import(join(cliSource, 'configuration.ts'))) as { configuration: { _setCliApiToken: (token: string) => void } }
+            configuration._setCliApiToken('fixture-token')
+            const { startRunnerRelay } = (await import(join(cliSource, 'modelRelay', 'runnerRelay.ts'))) as { startRunnerRelay: (deps: unknown) => RunnerLike }
+            const { relay, port } = make({ drainTimeoutMs: 5_000 })
+            const base = `http://127.0.0.1:${port}`
+            const old = oldRunner(port, 'm-work')
+            await until(() => relay.isConnected('m-work') && old.connected(), 'the old runner connected', 5_000)
+            // Keys in memory only, and none: nothing is read from any directory, and no call is made.
+            const keys = { held: async () => [], stamp: async () => 'stamp' }
+            let made = 0
+            const fresh = startRunnerRelay({
+                machineId: 'm-work', keys, hubEntry: () => base, silenceMs: 3_000, pingMs: 100,
+                socketFactory: (url: string, headers: Record<string, string>) => { made += 1; return new WebSocket(url, { headers }) },
+            })
+            await until(() => fresh.connected(), 'the new runner connected', 5_000)
+            // The two run side by side for a moment, each taking the socket back from the other; then the old one goes out, as a runner being replaced does.
+            await sleep(2_500)
+            const wentOutAt = Date.now()
+            const socketsByThen = { fresh: made, old: old.sockets() }
+            old.stop()
+            await until(() => fresh.connected(), 'the new runner connected again', 10_000)
+            const gap = Date.now() - wentOutAt
+            // A runner that has just started, replaced, tries again after 1, 2 and 4 seconds: with the old one going out within seconds, the machine is without a relay socket for a second or two — not the ten to thirty it would wait once those are used up.
+            expect(gap).toBeLessThan(3_000)
+            await sleep(1_500)
+            expect(fresh.connected()).toBe(true)
+            console.log(`[relay upgrade] handover: the new runner was back ${gap} ms after the old one went out (by then ${socketsByThen.fresh} socket(s) of the new runner's, ${socketsByThen.old} of the old one's)`)
+            await fresh.stop()
+            relay.stopTimers()
+        } finally {
+            rmSync(home, { recursive: true, force: true })
+        }
+    }, 30_000)
 })
