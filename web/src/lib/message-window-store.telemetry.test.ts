@@ -5,11 +5,15 @@ import type { DecryptedMessage, MessagesResponse } from '@/types/api'
 import {
     clearMessageWindow,
     collectWindowInventory,
+    flushPersistedMessageWindowsNow,
     getMessageWindowState,
     recoverWindowAfterGapResume,
+    resetWindowStorageBookkeepingForTests,
     subscribeMessageWindow,
     syncTailMessages,
 } from '@/lib/message-window-store'
+import { resetOfflineCacheForTests } from '@/lib/offlineCache'
+import { installFakeIndexedDb } from '@/lib/offlineCache.testHelper'
 
 vi.mock('@/lib/telemetryClient', () => ({
     telemetryClient: { capture: vi.fn(), setTrigger: vi.fn() },
@@ -182,7 +186,10 @@ describe('load_incomplete signals', () => {
 })
 
 describe('collectWindowInventory', () => {
-    it('reports held windows, persistence, activity and storage bytes (raw.length metric)', async () => {
+    it('reports held windows, persistence, activity and storage bytes (IDB + memory)', async () => {
+        resetOfflineCacheForTests()
+        resetWindowStorageBookkeepingForTests()
+        const fakeIdb = installFakeIndexedDb()
         const persistedId = sessionId('persisted')
         const memoryOnlyId = sessionId('memory-only')
         const api = createApi(async (target, query) => {
@@ -192,16 +199,15 @@ describe('collectWindowInventory', () => {
             return latestResponse([agentMessage(`${target}-m1`, 1, 1_000)], 1)
         })
 
-        await syncTailMessages(api, persistedId)
-        // Let the store's 200ms persist debounce flush (real timers; the
-        // write itself is what makes the window observable as persisted).
-        await new Promise((resolve) => setTimeout(resolve, 260))
-        await syncTailMessages(api, memoryOnlyId)
-        // memoryOnlyId never persists: strip its storage behind the store's back
-        localStorage.removeItem(`hapi:message-window:v3:${memoryOnlyId}`)
-
         const unsubscribe = subscribeMessageWindow(persistedId, () => {})
         try {
+            await syncTailMessages(api, persistedId)
+            // Flush the trailing-edge IDB persistence immediately and let async IDB settle.
+            flushPersistedMessageWindowsNow()
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            // memoryOnlyId has not flushed to IDB yet (within the 1,500ms trailing window).
+            await syncTailMessages(api, memoryOnlyId)
+
             const inventory = collectWindowInventory()
             expect(inventory.sessionsHeld).toBeGreaterThanOrEqual(2)
 
@@ -213,14 +219,16 @@ describe('collectWindowInventory', () => {
             expect(inventory.windows.some((w) => w.active)).toBe(true)
 
             const memoryOnly = inventory.windows.find((w) => !w.persisted)
-            if (memoryOnly) {
-                expect(memoryOnly.approxBytes).toBeGreaterThan(0)
-            }
+            expect(memoryOnly).toBeDefined()
+            expect(memoryOnly!.approxBytes).toBeGreaterThan(0)
 
             expect(inventory.storageUsedBytes).toBeGreaterThan(0)
             expectSchemaValid('client_window_inventory', inventory)
         } finally {
             unsubscribe()
+            resetOfflineCacheForTests()
+            resetWindowStorageBookkeepingForTests()
+            fakeIdb.restore()
         }
     })
 

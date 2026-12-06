@@ -42,6 +42,7 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi:queued-edit-recovery',
     'hapi:message-window:v2:',
     'hapi:message-window:v3:', // cached transcript windows + their __lru__ index (device-local)
+    'hapi-offline-cache', // IndexedDB offline cache db name (device-local)
     'hapi:aborted-sends:v1', // sends cancelled in flight, until the hub's answer settles (device-local); one list, as an earlier version kept them
     'hapi:aborted-send:v2:', // the same, one entry per key
     'hapi:send-outbox:v1', // sends that left the composer and are not the hub's yet (device-local)

@@ -16,7 +16,6 @@ import { useSessions } from '@/hooks/queries/useSessions'
 import { useReconnectingState } from '@/hooks/useReconnectingState'
 import { reportSseConnected, reportSseDisconnected, useSseConnected } from '@/lib/sseHealth'
 import { noteSseDisconnected } from '@/lib/sseTelemetryObserver'
-import { collectWindowInventory } from '@/lib/message-window-store'
 import { recordSessionEntry } from '@/chat/sessionVisitTelemetry'
 import { telemetryClient } from '@/lib/telemetryClient'
 import { useSyncingState } from '@/hooks/useSyncingState'
@@ -26,7 +25,7 @@ import { useVisibilityReporter } from '@/hooks/useVisibilityReporter'
 import { APP_SSE_STALE_ONLY_PREFIXES, appGapResyncQueue, getAppSseResyncRefreshes, type GapResyncTask } from '@/lib/sseResync'
 import { refreshAllAgyCatalogs } from '@/lib/agyCatalogAnnouncement'
 import { AppContextProvider } from '@/lib/app-context'
-import { activateMessageWindow, clearMessageWindow, recoverWindowAfterGapResume, rewindMessageWindow, syncTailMessages, windowNeedsReconcile } from '@/lib/message-window-store'
+import { activateMessageWindow, clearMessageWindow, collectWindowInventory, recoverWindowAfterGapResume, rewindMessageWindow, syncTailMessages, windowNeedsReconcile } from '@/lib/windowStoreBridge'
 import { sessionHandshakeAction } from '@/lib/sessionStreamHandshake'
 import { useAppGoBack } from '@/hooks/useAppGoBack'
 import { useSessionTailFallback } from '@/hooks/useSessionTailFallback'
@@ -37,7 +36,6 @@ import { requireHubUrlForLogin } from '@/lib/runtime-config'
 import { getAppGlobalSseSubscription, getAppSessionSseSubscription } from '@/lib/appSseSubscriptions'
 import { canUseAppBadging, useAppBadge } from '@/hooks/useAppBadge'
 import { useAppBadgePreference } from '@/hooks/useAppBadgePreference'
-import { reconcileQueuedStateAfterConnect } from '@/lib/queued-state-reconciliation'
 import { LoginPrompt } from '@/components/LoginPrompt'
 import { SessionActionErrorDialog } from '@/components/SessionActionErrorDialog'
 import { InstallPrompt } from '@/components/InstallPrompt'
@@ -53,7 +51,16 @@ import { ToastContainer } from '@/components/ToastContainer'
 import { PwaUpdateProvider } from '@/lib/pwa-update-context'
 import { ToastProvider, useAddToast } from '@/lib/toast-context'
 import { getNotificationClickHref, NOTIFICATION_CLICK_ACK_TYPE } from '@/lib/notificationClick'
-import type { SyncEvent } from '@/types/api'
+import {
+    buildOfflineCacheScope,
+    clearOfflineAuthHint,
+    decodeJwtClaims,
+    isIndexedDbAvailable,
+    readOfflineMeta,
+    setActiveOfflineCacheScope,
+    writeOfflineMeta
+} from '@/lib/offlineCache'
+import type { Machine, SessionSummary, SyncEvent } from '@/types/api'
 
 type ToastEvent = Extract<SyncEvent, { type: 'toast' }>
 
@@ -268,6 +275,7 @@ function AppInner() {
             return
         }
         baseUrlRef.current = baseUrl
+        bootstrappedBaseUrlRef.current = null
         isFirstConnectRef.current = true
         syncTokenRef.current += 1
         sessionSyncTokenRef.current += 1
@@ -275,6 +283,40 @@ function AppInner() {
         appGapResyncQueue.pruneCancelled()
         queryClient.clear()
     }, [baseUrl, queryClient])
+
+    const offlineScope = useMemo(
+        () => buildOfflineCacheScope(baseUrl, token ? decodeJwtClaims(token).ns : 'default'),
+        [baseUrl, token]
+    )
+
+    useEffect(() => {
+        setActiveOfflineCacheScope(offlineScope)
+    }, [offlineScope])
+
+    // Cold-start offline seed: hydrate cached sessions & machines from IndexedDB
+    // immediately so the list paints at 0ms while POST /api/auth + GET /api/bootstrap
+    // refresh silently in the background (`updatedAt: 0` marks seeds stale).
+    useEffect(() => {
+        if (!token || !isIndexedDbAvailable()) return
+        let cancelled = false
+        void Promise.all([
+            readOfflineMeta<SessionSummary[]>(offlineScope, 'sessions'),
+            readOfflineMeta<Machine[]>(offlineScope, 'machines')
+        ]).then(([cachedSessions, cachedMachines]) => {
+            if (cancelled) return
+            if (Array.isArray(cachedSessions) && cachedSessions.length > 0) {
+                queryClient.setQueryData(['sessions'], (prev: unknown) => prev ?? { sessions: cachedSessions }, { updatedAt: 0 })
+            }
+            if (Array.isArray(cachedMachines) && cachedMachines.length > 0) {
+                queryClient.setQueryData(['machines'], (prev: unknown) => prev ?? { machines: cachedMachines }, { updatedAt: 0 })
+            }
+        }).catch(() => {
+            // fail-silent
+        })
+        return () => {
+            cancelled = true
+        }
+    }, [offlineScope, token, queryClient])
 
     useEffect(() => {
         sessionSyncTokenRef.current += 1
@@ -291,18 +333,25 @@ function AppInner() {
     useEffect(() => {
         if (!api || !token || bootstrappedBaseUrlRef.current === baseUrlRef.current) return
         bootstrappedBaseUrlRef.current = baseUrlRef.current
+        const scopeForBootstrap = offlineScope
         let cancelled = false
         void api.getBootstrap().then((payload) => {
             if (cancelled) return
-            // Seed only into EMPTY caches: bootstrap is a large cold payload
-            // that can land after the standalone GETs or live SSE patches
-            // already resolved — a full replace would roll the cache back
-            // and flash away applied patches/read states until the next
-            // refetch. An empty-only seed keeps the warm-write direction
-            // one-way (network/SSE always wins over the snapshot).
-            queryClient.setQueryData(['sessions'], (prev: unknown) => prev ?? { sessions: payload.sessions })
-            queryClient.setQueryData(['machines'], (prev: unknown) => prev ?? { machines: payload.machines })
+            // Seed into EMPTY or offline-seeded (`dataUpdatedAt === 0`) caches:
+            // never roll back fresher live network/SSE data (`dataUpdatedAt > 0`).
+            const sessionsState = queryClient.getQueryState(['sessions'])
+            if (!sessionsState || sessionsState.data === undefined || sessionsState.dataUpdatedAt === 0) {
+                queryClient.setQueryData(['sessions'], { sessions: payload.sessions })
+            }
+            const machinesState = queryClient.getQueryState(['machines'])
+            if (!machinesState || machinesState.data === undefined || machinesState.dataUpdatedAt === 0) {
+                queryClient.setQueryData(['machines'], { machines: payload.machines })
+            }
             queryClient.setQueryData(['features'], (prev: unknown) => prev ?? payload.features)
+            if (isIndexedDbAvailable()) {
+                void writeOfflineMeta(scopeForBootstrap, 'sessions', payload.sessions)
+                void writeOfflineMeta(scopeForBootstrap, 'machines', payload.machines)
+            }
         }).catch(() => {
             // A failed bootstrap leg is not fatal: the per-key queries fall
             // back to their own network fetches exactly as before.
@@ -311,7 +360,7 @@ function AppInner() {
         return () => {
             cancelled = true
         }
-    }, [api, token, queryClient])
+    }, [api, token, offlineScope, queryClient])
 
     const clearSignInUrl = useCallback((dropLaunchData = false) => {
         const cleanParams = (value: string, prefix: '?' | '#') => {
@@ -338,9 +387,10 @@ function AppInner() {
     const abandonRecovery = useCallback(() => {
         if (authSource?.type === 'telegram' || isTelegramApp()) return
         cancelRecovery()
+        void clearOfflineAuthHint(offlineScope)
         clearAuth()
         clearSignInUrl(true)
-    }, [authSource, cancelRecovery, clearSignInUrl, clearAuth])
+    }, [authSource, cancelRecovery, clearSignInUrl, clearAuth, offlineScope])
 
     useEffect(() => {
         if (!api || !token) {
@@ -502,7 +552,10 @@ function AppInner() {
             // this connection's to check, and it needs no tail sync first.
             void appGapResyncQueue.enqueue({
                 isCancelled,
-                run: () => reconcileQueuedStateAfterConnect(api, sessionId, { sync: false })
+                run: async () => {
+                    const { reconcileQueuedStateAfterConnect } = await import('@/lib/queued-state-reconciliation')
+                    await reconcileQueuedStateAfterConnect(api, sessionId, { sync: false })
+                }
             }).catch((error) => {
                 console.error('Failed to reconcile queued state after SSE connect:', error)
             })
@@ -521,7 +574,10 @@ function AppInner() {
             if (isCancelled()) return
             void appGapResyncQueue.enqueue({
                 isCancelled,
-                run: () => reconcileQueuedStateAfterConnect(api, sessionId, { sync: false })
+                run: async () => {
+                    const { reconcileQueuedStateAfterConnect } = await import('@/lib/queued-state-reconciliation')
+                    await reconcileQueuedStateAfterConnect(api, sessionId, { sync: false })
+                }
             }).catch((error) => {
                 console.error('Failed to reconcile queued state after SSE connect:', error)
             })
@@ -588,6 +644,11 @@ function AppInner() {
         onToast: handleToast
     })
 
+    const handleStreamGap = useCallback((gapSessionId: string) => {
+        if (!api) return
+        void syncTailMessages(api, gapSessionId)
+    }, [api])
+
     const { subscriptionId: sessionSubscriptionId, subscriptionVisibility: sessionSubscriptionVisibility } = useSSE({
         enabled: sseEnabled && Boolean(sessionEventSubscription),
         token: token ?? '',
@@ -597,10 +658,12 @@ function AppInner() {
         subscription: sessionEventSubscription ?? undefined,
         scope: 'full',
         summaryOnly: false,
+        streamDelta: true,
         onConnect: handleSessionSseConnect,
         onDisconnect: handleSessionSseDisconnect,
         onAuthError: handleSseClosed,
-        onEvent: handleSseEvent
+        onEvent: handleSseEvent,
+        onStreamGap: handleStreamGap
     })
 
     // A conversation left for good is not a conversation whose stream is down: the next one's stream is another's.

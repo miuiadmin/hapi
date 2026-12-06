@@ -3,6 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import type { SessionSummary } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
+import { useNetworkProfile } from '@/lib/networkProfile'
 import { SESSION_DETAIL_STALE_TIME_MS } from './useSession'
 
 /** How many of the topmost sessions (after the list's own sort) get their
@@ -23,6 +24,8 @@ const PREFETCH_STAGGER_MS = 200
  * cadence on a healthy link and backs off by itself when the link is slow.
  */
 export const MAX_PREFETCH_IN_FLIGHT = 2
+/** Reduced prefetch concurrency when the network profile degrades to `'slow'` (R3-14). */
+export const SLOW_MAX_PREFETCH_IN_FLIGHT = 1
 
 /**
  * A failed prefetch pauses the next one for this long. Each consecutive
@@ -82,6 +85,12 @@ export function useEagerSessionPrefetch(
     sseConnected: boolean = false
 ): void {
     const queryClient = useQueryClient()
+    const networkProfile = useNetworkProfile()
+    const maxInFlight = networkProfile === 'save-data'
+        ? 0
+        : networkProfile === 'slow'
+            ? SLOW_MAX_PREFETCH_IN_FLIGHT
+            : MAX_PREFETCH_IN_FLIGHT
     // Outlives one effect run: requests started by an earlier batch keep
     // their slot until they settle, so target-set updates cannot stack up
     // more of them or trigger an abort storm.
@@ -138,7 +147,7 @@ export function useEagerSessionPrefetch(
     }, [])
 
     useEffect(() => {
-        if ((!eager && !baseline) || !api || targetKey === '') return
+        if ((!eager && !baseline) || !api || targetKey === '' || maxInFlight <= 0) return
         if (!isOnline()) return
 
         const ids = [...targetsRef.current.entries()]
@@ -177,7 +186,7 @@ export function useEagerSessionPrefetch(
             if (stopped || unmountedRef.current) return
             // Full: a releasing slot schedules the continuation. Offline or
             // backing off: this batch pauses until conditions clear.
-            if (inFlightRef.current >= MAX_PREFETCH_IN_FLIGHT) return
+            if (inFlightRef.current >= maxInFlight) return
             if (!isOnline() || Date.now() < pausedUntilRef.current) return
 
             let sessionId: string | null = null
@@ -261,7 +270,7 @@ export function useEagerSessionPrefetch(
 
         const startBatch = () => {
             if (stopped || unmountedRef.current) return
-            const slots = Math.min(MAX_PREFETCH_IN_FLIGHT, ids.length)
+            const slots = Math.min(maxInFlight, ids.length)
             for (let i = 0; i < slots; i++) {
                 scheduleNext(i * PREFETCH_STAGGER_MS)
             }
@@ -293,5 +302,5 @@ export function useEagerSessionPrefetch(
             for (const timer of staggerTimers) clearTimeout(timer)
             staggerTimers.clear()
         }
-    }, [eager, baseline, sseConnected, api, targetKey, queryClient])
+    }, [eager, baseline, sseConnected, maxInFlight, api, targetKey, queryClient])
 }

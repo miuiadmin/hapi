@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import QRCode from 'qrcode'
 import { useNavigate } from '@tanstack/react-router'
 import { CloseIcon } from '@/components/icons'
 import { isTelegramApp } from '@/hooks/useTelegram'
@@ -105,15 +104,25 @@ function PromoCopy(props: { platform: StorePlatform }) {
 function QrCode(props: { value: string; label: string }) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null)
     useEffect(() => {
-        if (!canvasRef.current) return
-        QRCode.toCanvas(canvasRef.current, props.value, {
-            errorCorrectionLevel: 'M',
-            margin: 1,
-            scale: 3,
-            color: { dark: '#000000', light: '#ffffff' },
-        }).catch(() => {
-            // Non-fatal: the store buttons below still work.
-        })
+        const canvas = canvasRef.current
+        if (!canvas) return
+        let cancelled = false
+        void import('qrcode')
+            .then(({ default: QRCode }) => {
+                if (cancelled || !canvasRef.current) return
+                return QRCode.toCanvas(canvasRef.current, props.value, {
+                    errorCorrectionLevel: 'M',
+                    margin: 1,
+                    scale: 3,
+                    color: { dark: '#000000', light: '#ffffff' },
+                })
+            })
+            .catch(() => {
+                // Non-fatal: the store buttons below still work.
+            })
+        return () => {
+            cancelled = true
+        }
     }, [props.value])
     return <canvas ref={canvasRef} role="img" aria-label={props.label} className="h-24 w-24 rounded-md" />
 }

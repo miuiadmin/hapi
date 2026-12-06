@@ -6,6 +6,7 @@ import { isCodexContent, isSkippableAgentContent, normalizeAgentRecord } from '@
 import { normalizeUserRecord } from '@/chat/normalizeUser'
 
 export function normalizeDecryptedMessage(message: DecryptedMessage): NormalizedMessage | null {
+    const truncated = message.truncatedContent ? { truncatedContent: message.truncatedContent } : {}
     const record = unwrapRoleWrappedRecordEnvelope(message.content)
     if (!record) {
         return {
@@ -16,14 +17,15 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
             isSidechain: false,
             content: [{ type: 'text', text: safeStringify(message.content), uuid: message.id, parentUUID: null }],
             status: message.status,
-            originalText: message.originalText
+            originalText: message.originalText,
+            ...truncated
         }
     }
 
     if (record.role === 'user') {
         const normalized = normalizeUserRecord(message.id, message.localId, message.createdAt, record.content, record.meta)
         return normalized
-            ? { ...normalized, status: message.status, originalText: message.originalText, invokedAt: message.invokedAt, steered: message.steered }
+            ? { ...normalized, status: message.status, originalText: message.originalText, invokedAt: message.invokedAt, steered: message.steered, ...truncated }
             : {
                 id: message.id,
                 localId: message.localId,
@@ -35,7 +37,8 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
                 status: message.status,
                 originalText: message.originalText,
                 invokedAt: message.invokedAt,
-                steered: message.steered
+                steered: message.steered,
+                ...truncated
             }
     }
     if (record.role === 'agent') {
@@ -47,7 +50,7 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
             return null
         }
         return normalized
-            ? { ...normalized, status: message.status, originalText: message.originalText, invokedAt: message.invokedAt }
+            ? { ...normalized, status: message.status, originalText: message.originalText, invokedAt: message.invokedAt, ...truncated }
             : {
                 id: message.id,
                 localId: message.localId,
@@ -58,7 +61,8 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
                 meta: record.meta,
                 status: message.status,
                 originalText: message.originalText,
-                invokedAt: message.invokedAt
+                invokedAt: message.invokedAt,
+                ...truncated
             }
     }
 
@@ -72,6 +76,7 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
         meta: record.meta,
         status: message.status,
         originalText: message.originalText,
-        invokedAt: message.invokedAt
+        invokedAt: message.invokedAt,
+        ...truncated
     }
 }

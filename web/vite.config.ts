@@ -60,13 +60,14 @@ function getVendorChunkName(id: string): string | undefined {
         return 'vendor-react'
     }
 
-    // Shared UI primitives (radix, qrcode, cva/clsx/tailwind-merge) are used
-    // by both the entry (SessionList dialogs/buttons, promo QR) and the lazy
+    // Shared UI primitives (radix, cva/clsx/tailwind-merge) are used
+    // by both the entry (SessionList dialogs/buttons) and the lazy
     // assistant-ui chunk; without their own group rollup merges them into
     // vendor-assistant, dragging that whole chunk into the entry preload.
+    // qrcode is dynamically imported on demand inside NativeAppPromo and stays
+    // out of vendor-ui so it never ships on first paint.
     if (
         id.includes('/node_modules/@radix-ui/')
-        || id.includes('/node_modules/qrcode/')
         || id.includes('/node_modules/class-variance-authority/')
         || id.includes('/node_modules/clsx/')
         || id.includes('/node_modules/tailwind-merge/')
@@ -197,7 +198,11 @@ export default defineConfig({
         VitePWA({
             // User-controlled reload avoids mid-session surprise reloads (autoUpdate reloads all tabs).
             registerType: 'prompt',
-            includeAssets: ['favicon.ico', 'apple-touch-icon-180x180.png', 'mask-icon.svg'],
+            // Icons and favicon live in public/ and are already matched by
+            // injectManifest.globPatterns below; disabling includeManifestIcons
+            // and omitting includeAssets avoids writing all 12 icon entries twice
+            // into self.__WB_MANIFEST.
+            includeManifestIcons: false,
             strategies: 'injectManifest',
             srcDir: 'src',
             filename: 'sw.ts',
@@ -309,19 +314,15 @@ export default defineConfig({
                 }
             },
             injectManifest: {
-                // Exclude legacy `.woff` fonts (modern PWA browsers use `.woff2`).
-                globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
-                // KaTeX fonts keep their stable filenames across releases, so
-                // they must NOT match the default dontCacheBustURLsMatching
-                // (/^assets\//): Workbox then gives each font a content-hash
-                // revision, and a same-named font that changed after an
-                // upgrade gets a new precache key that refreshes existing
-                // installations instead of surviving worker updates forever.
-                dontCacheBustURLsMatching: /^assets\/(?!fonts\/)/,
+                // Exclude legacy `.woff` fonts and lazy KaTeX `.woff2` fonts (cached
+                // via CacheFirst on first math render in src/sw.ts).
+                globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+                // All precached assets under assets/ are content-hashed.
+                dontCacheBustURLsMatching: /^assets\//,
                 // Keep SW install lean on weak networks: exclude heavy on-demand
                 // chunks (syntax grammars, Mermaid/Cytoscape/Wardley diagrams,
                 // html2canvas, Voice SDK, Terminal/xterm, secondary locales,
-                // and legacy .woff fonts — retaining .woff2) — all excluded
+                // KaTeX runtime/fonts, lazy SessionPage & modals) — all excluded
                 // assets are cached via CacheFirst on first use in src/sw.ts.
                 globIgnores: [
                     '**/shiki-*.js',
@@ -377,8 +378,34 @@ export default defineConfig({
                     '**/Mermaid*.js',
                     '**/MarkdownRenderer-*.js',
                     '**/SessionChat-*.js',
+                    '**/SessionPage-*.js',
+                    '**/SessionHeader-*.js',
+                    '**/SessionDateRangePicker-*.js',
+                    '**/ToolGroupCard-*.js',
                     '**/useConciseChatMode-*.js',
+                    '**/message-window-store-*.js',
+                    '**/toolGroups-*.js',
+                    '**/normalize-*.js',
+                    '**/presentation-*.js',
+                    '**/useSendMessage-*.js',
+                    '**/forkPreview-*.js',
+                    '**/dictationSend-*.js',
+                    '**/queued*.js',
+                    '**/AbortedSessionReconciler-*.js',
+                    '**/RealtimeSession-*.js',
+                    '**/languages-*.js',
+                    '**/schemas-*.js',
+                    '**/apiTypes-*.js',
+                    '**/bots-*.js',
+                    '**/peerSpawnDefaults-*.js',
+                    '**/ModelCatalogList-*.js',
+                    '**/piModelGroups-*.js',
                     '**/grokModels-*.js',
+                    '**/*Dialog-*.js',
+                    '**/browser-*.js',
+                    '**/modes-*.js',
+                    '**/messages-*.js',
+                    '**/composer-*.js',
                     '**/files-*.js',
                     '**/file-*.js',
                     '**/WorkspaceBrowser-*.js',
@@ -394,7 +421,12 @@ export default defineConfig({
                     '**/shortcuts-*.js',
                     '**/layout-*.js',
                     '**/katex*.woff',
+                    '**/katex*.woff2',
                     '**/KaTeX_*.woff',
+                    '**/KaTeX_*.woff2',
+                    '**/katex*.js',
+                    '**/rehype-katex*.js',
+                    '**/qrcode*.js',
                 ],
                 // The SPA entry contains the complete multi-agent control surface.
                 // Keep it available offline after adding Pi history import instead

@@ -10,47 +10,22 @@ import {
 import {
     activateMessageWindow,
     clearMessageWindow,
-    getMessageWindowState,
+    getMessageWindowEpoch,
     ingestIncomingMessages,
     rewindMessageWindow,
     syncTailMessages
-} from '@/lib/message-window-store'
-import type { MessageWindowState } from '@/lib/message-window-store'
+} from '@/lib/windowStoreBridge'
 
-vi.mock('@/lib/message-window-store', () => ({
+vi.mock('@/lib/windowStoreBridge', () => ({
     activateMessageWindow: vi.fn(),
     clearMessageWindow: vi.fn(),
-    getMessageWindowState: vi.fn(),
+    getMessageWindowEpoch: vi.fn(),
     ingestIncomingMessages: vi.fn(),
     rewindMessageWindow: vi.fn(),
     syncTailMessages: vi.fn((): Promise<void> => Promise.resolve())
 }))
 
 const api = {} as Parameters<typeof useSessionTailFallback>[0]['api']
-
-function windowState(overrides: Partial<MessageWindowState> = {}): MessageWindowState {
-    return {
-        sessionId: 'sess-1',
-        messages: [],
-        hasMore: false,
-        oldestSeq: null,
-        newestSeq: null,
-        epoch: 1,
-        isSyncingTail: false,
-        preferLatestOnActivation: false,
-        isLoadingMore: false,
-        warning: null,
-        loadFailed: false,
-        viewMode: 'tail',
-        requiresLatestReset: false,
-        pendingGapRecovery: false,
-        hasMoreNewer: false,
-        messagesVersion: 0,
-        historyVersion: 0,
-        tailRevision: 0,
-        ...overrides
-    }
-}
 
 function messageReceived(sessionId: string, messageId: string): SyncEvent {
     return {
@@ -70,7 +45,7 @@ describe('useSessionTailFallback', () => {
 
     beforeEach(() => {
         vi.clearAllMocks()
-        vi.mocked(getMessageWindowState).mockReturnValue(windowState())
+        vi.mocked(getMessageWindowEpoch).mockReturnValue(1)
         vi.mocked(queryClient.getQueryData).mockReturnValue(undefined)
     })
 
@@ -97,7 +72,7 @@ describe('useSessionTailFallback', () => {
     })
 
     it('does not seed a window that was never opened', () => {
-        vi.mocked(getMessageWindowState).mockReturnValue(windowState({ epoch: null }))
+        vi.mocked(getMessageWindowEpoch).mockReturnValue(null)
         const { result } = render('sess-1')
         act(() => {
             result.current(messageReceived('sess-1', 'm-1'))

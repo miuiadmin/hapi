@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { useTranslation } from '@/lib/use-translation'
 import { cn } from '@/lib/utils'
 import { CheckIcon } from '@/components/icons'
@@ -11,7 +11,10 @@ import {
     type MachineFilterItem,
     type MachineFilterMenuAnchor
 } from '@/components/MachineFilterBar'
-import { SessionDateFilterMenuRow, SessionDateRangePicker } from '@/components/SessionDateFilter'
+import { SessionDateFilterMenuRow } from '@/components/SessionDateFilter'
+import { lazyWithRetry } from '@/lib/lazyWithRetry'
+
+const SessionDateRangePicker = lazyWithRetry(() => import('@/components/SessionDateRangePicker').then((m) => ({ default: m.SessionDateRangePicker })), { preloadInTests: true })
 import {
     isDefaultSessionListView,
     type SessionListSort,
@@ -354,20 +357,22 @@ export function SessionListViewMenu(props: {
                 </>
             ) : null}
             {open && datePickerOpen && props.onDateRangeChange ? (
-                <SessionDateRangePicker
-                    start={props.customStart ?? ''}
-                    end={props.customEnd ?? ''}
-                    sessionActivityDates={props.sessionActivityDates ?? new Set()}
-                    onChange={props.onDateRangeChange}
-                    onClear={() => {
-                        props.onDateRangeChange?.('', '')
-                        dateFilterButtonRef.current?.focus()
-                    }}
-                    onClose={closeDatePicker}
-                    align="right"
-                    anchorRef={dateFilterButtonRef}
-                    horizontalCenterRef={props.datePickerCenterRef}
-                />
+                <Suspense fallback={null}>
+                    <SessionDateRangePicker
+                        start={props.customStart ?? ''}
+                        end={props.customEnd ?? ''}
+                        sessionActivityDates={props.sessionActivityDates ?? new Set()}
+                        onChange={props.onDateRangeChange}
+                        onClear={() => {
+                            props.onDateRangeChange?.('', '')
+                            dateFilterButtonRef.current?.focus()
+                        }}
+                        onClose={closeDatePicker}
+                        align="right"
+                        anchorRef={dateFilterButtonRef}
+                        horizontalCenterRef={props.datePickerCenterRef}
+                    />
+                </Suspense>
             ) : null}
         </div>
     )

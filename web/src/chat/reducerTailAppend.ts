@@ -298,6 +298,7 @@ export function canPatchTrailingStreamInPlace(
     const prevHasParentUsage = Boolean(prevLast.usage && isUsageVisibleInParentContext(prevLast))
     const nextHasParentUsage = Boolean(nextLast.usage && isUsageVisibleInParentContext(nextLast))
     if (prevHasParentUsage && !nextHasParentUsage) return false
+    if (Boolean(prevLast.truncatedContent) !== Boolean(nextLast.truncatedContent)) return false
 
     return true
 }

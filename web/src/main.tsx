@@ -10,7 +10,7 @@ import { initializeFontScale } from '@/hooks/useFontScale'
 import { getTelegramWebApp, isTelegramEnvironment, loadTelegramSdk } from './hooks/useTelegram'
 import { queryClient } from './lib/query-client'
 import { createAppRouter } from './router'
-import { I18nProvider } from './lib/i18n-context'
+import { detectInitialLocale, I18nProvider, loadLocaleDictionary } from './lib/i18n-context'
 import { restoreSpaRedirect } from './lib/spaRedirect'
 import { installScrollRestorationGuard } from './lib/scrollStorageGuard'
 import { installVitePreloadErrorHandler } from './lib/lazyWithRetry'
@@ -55,11 +55,17 @@ async function bootstrap() {
     installScrollRestorationGuard()
     initializeFontScale()
 
-    // Only load Telegram SDK in Telegram environment (with 3s timeout)
+    // Only load Telegram SDK in Telegram environment (with 3s timeout).
+    // Preload the active locale dictionary in parallel with Telegram SDK init
+    // so the first render already has full translations ready.
     const isTelegram = isTelegramEnvironment()
     document.documentElement.dataset.telegramApp = isTelegram ? 'true' : 'false'
+    const initialLocalePromise = loadLocaleDictionary(detectInitialLocale()).catch(() => {})
     if (isTelegram) {
         await loadTelegramSdk()
+        await loadLocaleDictionary(detectInitialLocale()).catch(() => {})
+    } else {
+        await initialLocalePromise
     }
 
     // Handle GitHub Pages 404 redirect for SPA routing

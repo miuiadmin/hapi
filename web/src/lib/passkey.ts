@@ -1,21 +1,21 @@
 import { PASSKEY_ORIGIN, passkeyBase64url } from '@hapi/protocol/passkey'
-import {
-    browserSupportsWebAuthn,
-    WebAuthnError
-} from '@simplewebauthn/browser'
 import { ApiClient, ApiError } from '@/api/client'
 
 /** WebAuthn needs a secure context; plain-HTTP LAN addresses are not one. */
 export function isPasskeySupported(): boolean {
-    return typeof window !== 'undefined' && window.isSecureContext && browserSupportsWebAuthn()
+    return typeof window !== 'undefined'
+        && window.isSecureContext
+        && 'PublicKeyCredential' in window
+        && typeof window.PublicKeyCredential === 'function'
 }
 
 /** The user dismissed or timed out the browser's passkey sheet. */
 export function isPasskeyCancelled(error: unknown): boolean {
-    if (error instanceof WebAuthnError) {
-        return error.code === 'ERROR_CEREMONY_ABORTED' || error.name === 'NotAllowedError'
+    if (error instanceof Error) {
+        const code = (error as { code?: unknown }).code
+        return code === 'ERROR_CEREMONY_ABORTED' || error.name === 'NotAllowedError'
     }
-    return error instanceof Error && error.name === 'NotAllowedError'
+    return false
 }
 
 const CALLBACK_MESSAGE = 'hapi-passkey-callback'

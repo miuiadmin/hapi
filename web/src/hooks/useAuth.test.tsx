@@ -55,6 +55,13 @@ vi.mock('@/api/client', () => ({ ApiClient: h.MockApiClient, ApiError: h.MockApi
 
 // Imported after the mock is registered (vi.mock is hoisted).
 import { useAuth } from '@/hooks/useAuth'
+import {
+    buildOfflineCacheScope,
+    readOfflineAuthHint,
+    resetOfflineCacheForTests,
+    writeOfflineAuthHint
+} from '@/lib/offlineCache'
+import { installFakeIndexedDb } from '@/lib/offlineCache.testHelper'
 
 type ApiWithOptions = {
     id: number
@@ -669,4 +676,88 @@ it('aborts an abandoned recovery and ignores its late credential response', asyn
     expect(result.current.connectionError).toBeNull()
     expect(h.getAuthCount()).toBe(1)
     unmount()
+})
+
+describe('useAuth — R3-10 offline auth_hint optimistic cold start', () => {
+    let fakeIdb: ReturnType<typeof installFakeIndexedDb>
+
+    beforeEach(() => {
+        resetOfflineCacheForTests()
+        fakeIdb = installFakeIndexedDb()
+    })
+
+    afterEach(() => {
+        resetOfflineCacheForTests()
+        fakeIdb.restore()
+    })
+
+    it('hydrates unexpired auth_hint for 0ms optimistic first paint while silently refreshing POST /api/auth', async () => {
+        const expMs = Date.now() + 10 * 60_000
+        const cachedJwt = makeJwtWithExp(Math.floor(expMs / 1000))
+        const freshJwt = makeJwtWithExp(Math.floor((Date.now() + 20 * 60_000) / 1000))
+        const scope = buildOfflineCacheScope('https://hub.test', 'default')
+        await writeOfflineAuthHint(scope, {
+            user: { id: 1, firstName: 'Cached' },
+            jwt: cachedJwt,
+            expMs,
+            savedAt: Date.now()
+        })
+
+        let resolveAuth!: (value: { token: string; user: { id: string } }) => void
+        h.setAuthenticateImpl(() => new Promise((resolve) => { resolveAuth = resolve }))
+
+        const source = { type: 'accessToken' as const, token: 'secret-token' }
+        const { result, unmount } = renderHook(() => useAuth(source, 'https://hub.test'))
+
+        // Before POST /api/auth settles, unexpired auth_hint unlocks optimistic session & api.
+        await waitFor(() => expect(result.current.token).toBe(cachedJwt))
+        expect(result.current.isLoading).toBe(false)
+        expect(result.current.api).not.toBeNull()
+        const optimisticApi = result.current.api
+
+        // Background POST /api/auth succeeds: upgrades token without churning ApiClient identity.
+        await act(async () => {
+            resolveAuth({ token: freshJwt, user: { id: 'u1' } })
+        })
+        await waitFor(() => expect(result.current.token).toBe(freshJwt))
+        expect(result.current.api).toBe(optimisticApi)
+        unmount()
+    })
+
+    it('keeps optimistic session on transient offline error and falls back to login only on explicit 401', async () => {
+        const expMs = Date.now() + 10 * 60_000
+        const cachedJwt = makeJwtWithExp(Math.floor(expMs / 1000))
+        const scope = buildOfflineCacheScope('https://hub.test', 'default')
+        await writeOfflineAuthHint(scope, {
+            user: { id: 1, firstName: 'Cached' },
+            jwt: cachedJwt,
+            expMs,
+            savedAt: Date.now()
+        })
+
+        // 1. Transient network failure: preserves optimistic session!
+        h.setAuthenticateImpl(async () => { throw new TypeError('Failed to fetch') })
+        const source = { type: 'accessToken' as const, token: 'secret-token' }
+        const { result, unmount } = renderHook(() => useAuth(source, 'https://hub.test'))
+
+        await waitFor(() => expect(result.current.token).toBe(cachedJwt))
+        expect(result.current.error).toBeNull()
+        expect(await readOfflineAuthHint(scope)).not.toBeNull()
+        unmount()
+
+        // 2. Explicit 401 rejection: clears auth_hint and drops session to login!
+        h.resetAuth()
+        let rejectAuth!: (err: unknown) => void
+        h.setAuthenticateImpl(() => new Promise((_resolve, reject) => { rejectAuth = reject }))
+        const second = renderHook(() => useAuth(source, 'https://hub.test'))
+        await waitFor(() => expect(second.result.current.token).toBe(cachedJwt))
+
+        await act(async () => {
+            rejectAuth(new h.MockApiError('Unauthorized', 401))
+        })
+        await waitFor(() => expect(second.result.current.token).toBeNull())
+        expect(second.result.current.error).toContain('Session expired')
+        expect(await readOfflineAuthHint(scope)).toBeNull()
+        second.unmount()
+    })
 })

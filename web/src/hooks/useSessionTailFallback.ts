@@ -5,11 +5,11 @@ import type { SessionsResponse, SyncEvent } from '@/types/api'
 import {
     activateMessageWindow,
     clearMessageWindow,
-    getMessageWindowState,
+    getMessageWindowEpoch,
     ingestIncomingMessages,
     rewindMessageWindow,
     syncTailMessages
-} from '@/lib/message-window-store'
+} from '@/lib/windowStoreBridge'
 import { queryKeys } from '@/lib/query-keys'
 
 /**
@@ -60,7 +60,7 @@ export function useSessionTailFallback(options: {
         if (event.type === 'message-received') {
             // Only extend a window the user has actually opened; seeding a
             // window from one event would race the full page load.
-            if (getMessageWindowState(selectedId).epoch !== null) {
+            if (getMessageWindowEpoch(selectedId) !== null) {
                 ingestIncomingMessages(selectedId, [event.message])
             }
             return

@@ -1,7 +1,10 @@
-import { useEffect, useSyncExternalStore } from 'react'
+import { Suspense, useEffect, useSyncExternalStore } from 'react'
 import type { ApiClient } from '@/api/client'
 import { getAbortedSendSessions, listUnsettledAbortedSends, pruneAbortedSends, subscribeAbortedSends } from '@/lib/abortedSends'
-import { useAbortedSendReconciler, type AbortedSendProbeTiming } from '@/hooks/mutations/useAbortedSendReconciler'
+import type { AbortedSendProbeTiming } from '@/hooks/mutations/useAbortedSendReconciler'
+import { lazyWithRetry } from '@/lib/lazyWithRetry'
+
+const AbortedSessionReconciler = lazyWithRetry(() => import('@/components/AbortedSessionReconciler'))
 
 const NO_SESSIONS: string[] = []
 
@@ -19,12 +22,14 @@ export function AbortedSendReconciler(props: { api: ApiClient | null; timing?: A
     // Entries too old to matter are dropped in an effect: the list above is read while rendering.
     useEffect(() => { pruneAbortedSends() }, [sessions])
     useLastWord(props.api)
-    return sessions.map((sessionId) => <SessionReconciler key={sessionId} api={props.api} sessionId={sessionId} timing={props.timing} />)
-}
-
-function SessionReconciler(props: { api: ApiClient | null; sessionId: string; timing?: AbortedSendProbeTiming }) {
-    useAbortedSendReconciler(props.api, props.sessionId, props.timing)
-    return null
+    if (sessions.length === 0) return null
+    return (
+        <Suspense fallback={null}>
+            {sessions.map((sessionId) => (
+                <AbortedSessionReconciler key={sessionId} api={props.api} sessionId={sessionId} timing={props.timing} />
+            ))}
+        </Suspense>
+    )
 }
 
 /**

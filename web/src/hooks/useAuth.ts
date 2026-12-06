@@ -3,6 +3,18 @@ import { AuthProxyRedirectError } from '@/api/authProxy'
 import { ApiClient, ApiError } from '@/api/client'
 import type { AuthResponse } from '@/types/api'
 import { isAuthRejectionStatus, TELEGRAM_AUTH_DISABLED_MESSAGE, type AuthConnectionFailure } from '@/lib/authConnection'
+import {
+    buildOfflineCacheScope,
+    clearOfflineAuthHint,
+    decodeJwtClaims,
+    inferAuthSourceNamespace,
+    isIndexedDbAvailable,
+    readOfflineAuthHint,
+    readOfflineMeta,
+    setActiveOfflineCacheScope,
+    writeOfflineAuthHint,
+    writeOfflineMeta
+} from '@/lib/offlineCache'
 
 const AUTH_REQUEST_TIMEOUT_MS = 15_000
 
@@ -12,23 +24,37 @@ export type AuthSource =
     | { type: 'passkey'; session: string }
 
 function decodeJwtExpMs(token: string): number | null {
-    const parts = token.split('.')
-    if (parts.length < 2) return null
+    return decodeJwtClaims(token).expMs
+}
 
-    const payloadBase64Url = parts[1] ?? ''
-    const payloadBase64 = payloadBase64Url
-        .replace(/-/g, '+')
-        .replace(/_/g, '/')
-        .padEnd(Math.ceil(payloadBase64Url.length / 4) * 4, '=')
-
-    try {
-        const decoded = globalThis.atob(payloadBase64)
-        const payload = JSON.parse(decoded) as { exp?: unknown }
-        if (typeof payload.exp !== 'number') return null
-        return payload.exp * 1000
-    } catch {
-        return null
+async function resolveAuthHintScope(baseUrl: string, source: AuthSource): Promise<string> {
+    const inferred = inferAuthSourceNamespace(source)
+    if (inferred !== null) {
+        return buildOfflineCacheScope(baseUrl, inferred)
     }
+    const rememberedNs = await readOfflineMeta<string>(
+        buildOfflineCacheScope(baseUrl, '__origin__'),
+        `ns_${source.type}`
+    )
+    return buildOfflineCacheScope(baseUrl, rememberedNs ?? 'default')
+}
+
+function persistAuthHint(baseUrl: string, source: AuthSource, auth: AuthResponse): string {
+    const { expMs, ns } = decodeJwtClaims(auth.token)
+    const scope = buildOfflineCacheScope(baseUrl, ns)
+    setActiveOfflineCacheScope(scope)
+    if (isIndexedDbAvailable() && expMs !== null && expMs > Date.now()) {
+        void writeOfflineAuthHint(scope, {
+            user: auth.user,
+            jwt: auth.token,
+            expMs,
+            savedAt: Date.now()
+        })
+        if (source.type !== 'accessToken') {
+            void writeOfflineMeta(buildOfflineCacheScope(baseUrl, '__origin__'), `ns_${source.type}`, ns)
+        }
+    }
+    return scope
 }
 
 function getAuthPayload(
@@ -111,6 +137,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
     const transientFailureCountRef = useRef<number>(0)
     const nextTransientRetryAtRef = useRef<number>(0)
     const lastErrorKindRef = useRef<AuthErrorKind | null>(null)
+    const activeScopeRef = useRef<string | null>(null)
 
     const isCurrentSession =
         session !== null &&
@@ -177,6 +204,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                 nextTransientRetryAtRef.current = 0
                 lastErrorKindRef.current = null
                 tokenRef.current = auth.token
+                activeScopeRef.current = persistAuthHint(baseUrl, currentSource, auth)
                 setSession({ token: auth.token, user: auth.user, authSource: currentSource, baseUrl })
                 setError(null)
                 setConnectionFailure(null)
@@ -191,11 +219,15 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                 setConnectionFailure(null)
                 const kind = controller.signal.aborted ? 'transient' : classifyAuthError(error)
                 lastErrorKindRef.current = kind
+                const hasActiveToken = hadToken || tokenRef.current !== null
 
                 if (currentSource.type === 'telegram' && kind === 'not_bound') {
                     transientFailureCountRef.current = 0
                     nextTransientRetryAtRef.current = 0
                     tokenRef.current = null
+                    if (activeScopeRef.current) {
+                        void clearOfflineAuthHint(activeScopeRef.current)
+                    }
                     setSession(null)
                     setError(null)
                     setConnectionFailure(null)
@@ -207,9 +239,14 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                     transientFailureCountRef.current = 0
                     nextTransientRetryAtRef.current = 0
                     tokenRef.current = null
+                    if (activeScopeRef.current) {
+                        void clearOfflineAuthHint(activeScopeRef.current)
+                    } else if (isIndexedDbAvailable()) {
+                        void resolveAuthHintScope(baseUrl, currentSource).then((scope) => clearOfflineAuthHint(scope))
+                    }
                     setSession(null)
                     setNeedsBinding(false)
-                    if (hadToken) {
+                    if (hasActiveToken) {
                         const msg = currentSource.type === 'telegram'
                             ? 'Session expired. Reopen the Mini App from Telegram.'
                             : 'Session expired. Please login again.'
@@ -225,7 +262,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                     nextTransientRetryAtRef.current = 0
                     setTransientRetryTick(0)
                     const isExpired = expMs !== null ? Date.now() >= expMs : false
-                    if (!hadToken || isExpired || options?.hardFail) {
+                    if (!hasActiveToken || isExpired || options?.hardFail) {
                         tokenRef.current = null
                         setSession(null)
                         setNeedsBinding(false)
@@ -235,15 +272,15 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                 }
 
                 // Transient network / gateway failure: schedule bounded retries.
-                // Preserve an active session even past JWT expMs so flaky networks
-                // do not dump authenticated users onto the login prompt.
+                // Preserve an active (or optimistic offline) session even past JWT expMs
+                // so flaky or offline networks do not dump authenticated users onto login.
                 setConnectionFailure({ source: currentSource, baseUrl, failure: error instanceof ApiError && (!controller.signal.aborted || !isAuthRejectionStatus(error.status)) ? { status: error.status,
                     ...(error.status === 503 && error.code === TELEGRAM_AUTH_DISABLED_MESSAGE ? { diagnostic: TELEGRAM_AUTH_DISABLED_MESSAGE } : {}) } : {} })
                 const attempt = transientFailureCountRef.current + 1
                 transientFailureCountRef.current = attempt
-                nextTransientRetryAtRef.current = Date.now() + getTransientRetryDelayMs(attempt, hadToken)
+                nextTransientRetryAtRef.current = Date.now() + getTransientRetryDelayMs(attempt, hasActiveToken)
                 setTransientRetryTick((tick) => tick + 1)
-                if (!hadToken) {
+                if (!hasActiveToken) {
                     setNeedsBinding(false)
                     setError(error instanceof Error ? error.message : 'Auth failed')
                 }
@@ -289,6 +326,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
             refreshPromiseRef.current = null
             setTransientRetryTick(0)
             tokenRef.current = auth.token
+            activeScopeRef.current = persistAuthHint(baseUrl, currentSource, auth)
             setSession({ token: auth.token, user: auth.user, authSource: currentSource, baseUrl })
             setNeedsBinding(false)
             // Persist the CLI access token so Settings → Companion pairing QR
@@ -341,6 +379,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
         transientFailureCountRef.current = 0
         nextTransientRetryAtRef.current = 0
         lastErrorKindRef.current = null
+        activeScopeRef.current = null
         setTransientRetryTick(0)
         setSession(null)
         setError(null)
@@ -358,6 +397,27 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
         }
 
         setIsLoading(true)
+        if (isIndexedDbAvailable()) {
+            void resolveAuthHintScope(baseUrl, authSource)
+                .then(async (scope) => {
+                    const hint = await readOfflineAuthHint(scope)
+                    return { scope, hint }
+                })
+                .then(({ scope, hint }) => {
+                    if (authEpochRef.current !== epoch || !hint) return
+                    if (tokenRef.current !== null) return
+                    if (lastErrorKindRef.current === 'rejected' || lastErrorKindRef.current === 'not_bound') return
+                    activeScopeRef.current = scope
+                    setActiveOfflineCacheScope(scope)
+                    tokenRef.current = hint.jwt
+                    setSession({ token: hint.jwt, user: hint.user, authSource, baseUrl })
+                    setError(null)
+                    setIsLoading(false)
+                })
+                .catch(() => {
+                    // fail-silent: fall back to normal POST /api/auth
+                })
+        }
         void refreshAuth({ force: true }).finally(() => {
             if (authEpochRef.current === epoch) {
                 setIsLoading(false)

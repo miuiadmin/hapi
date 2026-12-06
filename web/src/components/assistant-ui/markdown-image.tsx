@@ -1,6 +1,7 @@
 import { useEffect, useState, type ComponentPropsWithoutRef } from 'react'
 import { useOptionalHappyChatContext } from '@/components/AssistantChat/context'
 import { ImagePreview } from '@/components/ImagePreview'
+import { generatedMediaPool } from '@/lib/generatedMediaPool'
 import { cn } from '@/lib/utils'
 import {
     getMarkdownImageMimeType,
@@ -96,8 +97,12 @@ export function ChatMarkdownImage(props: ComponentPropsWithoutRef<'img'>) {
         }
 
         setState({ key: sourceKey, dataUrl: null, failed: false, loaded: false })
-        void api.readSessionFile(sessionId, localPath, MAX_MARKDOWN_IMAGE_BYTES).then((result) => {
-            if (!active) return
+        const controller = new AbortController()
+        void generatedMediaPool.run(
+            () => api.readSessionFile(sessionId, localPath, MAX_MARKDOWN_IMAGE_BYTES),
+            controller.signal,
+        ).then((result) => {
+            if (!active || controller.signal.aborted) return
             const mimeType = getMarkdownImageMimeType(localPath)
             const tooLarge = result.size !== undefined && result.size > MAX_MARKDOWN_IMAGE_BYTES
             if (!result.success || !result.content || !mimeType || tooLarge) {
@@ -112,11 +117,14 @@ export function ChatMarkdownImage(props: ComponentPropsWithoutRef<'img'>) {
                 loaded: false,
             })
         }).catch(() => {
-            if (active) setState({ key: sourceKey, dataUrl: null, failed: true, loaded: false })
+            if (active && !controller.signal.aborted) {
+                setState({ key: sourceKey, dataUrl: null, failed: true, loaded: false })
+            }
         })
 
         return () => {
             active = false
+            controller.abort()
         }
     }, [api, localPath, sessionId, source.kind, sourceKey, workspacePath])
 

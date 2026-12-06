@@ -1,4 +1,4 @@
-import { MESSAGES_PAGE_MAX } from '@hapi/protocol/apiTypes'
+import { MESSAGES_PAGE_MAX } from '@/lib/protocolLite'
 import type { MessagesResponse } from '@/types/api'
 
 /**

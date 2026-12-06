@@ -8,7 +8,6 @@ import {
     MARKDOWN_PLUGINS_STANDALONE,
     MARKDOWN_PLUGINS_STANDALONE_WITH_BREAKS,
     MARKDOWN_PLUGINS_WITH_BREAKS,
-    MARKDOWN_REHYPE_PLUGINS,
     MARKDOWN_COMPONENTS_BY_LANGUAGE,
     MARKDOWN_CLASSNAME,
     defaultComponents,
@@ -17,6 +16,8 @@ import {
     UriConfirmProvider,
     type MarkdownFileSearch,
 } from '@/components/assistant-ui/markdown-text'
+import { useMarkdownRehypePlugins } from '@/lib/lazyKatex'
+import { preprocessMarkdownSource } from '@/lib/remark-repair-tables'
 import { SyntaxHighlighter } from '@/components/assistant-ui/shiki-highlighter'
 import type { CodeHeaderProps, SyntaxHighlighterProps } from '@assistant-ui/react-markdown'
 import { cn } from '@/lib/utils'
@@ -96,17 +97,23 @@ function StandaloneMarkdownContent(props: MarkdownRendererProps) {
         [props.sessionId, props.filePath, props.workspacePath, props.fileSearch]
     )
 
+    const preprocessedContent = useMemo(
+        () => preprocessMarkdownSource(props.content),
+        [props.content]
+    )
+    const rehypePlugins = useMarkdownRehypePlugins(preprocessedContent)
+
     return (
         <MarkdownFileBaseContext.Provider value={fileBase}>
             <UriConfirmProvider>
                 <div className={cn(MARKDOWN_CLASSNAME, props.className)}>
                     <ReactMarkdown
                         remarkPlugins={props.preserveSingleLineBreaks ? MARKDOWN_PLUGINS_STANDALONE_WITH_BREAKS : MARKDOWN_PLUGINS_STANDALONE}
-                        rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
+                        rehypePlugins={rehypePlugins}
                         components={components}
                         urlTransform={denyOnlyTransform}
                     >
-                        {props.content}
+                        {preprocessedContent}
                     </ReactMarkdown>
                 </div>
             </UriConfirmProvider>
@@ -118,13 +125,15 @@ function MarkdownContent(props: MarkdownRendererProps) {
     const mergedComponents = props.components
         ? { ...defaultComponents, ...props.components }
         : defaultComponents
+    const rehypePlugins = useMarkdownRehypePlugins(props.content)
 
     return (
         <UriConfirmProvider>
             <TextMessagePartProvider text={props.content}>
                 <MarkdownTextPrimitive
+                    preprocess={preprocessMarkdownSource}
                     remarkPlugins={props.preserveSingleLineBreaks ? MARKDOWN_PLUGINS_WITH_BREAKS : MARKDOWN_PLUGINS}
-                    rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
+                    rehypePlugins={rehypePlugins}
                     components={mergedComponents}
                     componentsByLanguage={MARKDOWN_COMPONENTS_BY_LANGUAGE}
                     urlTransform={denyOnlyTransform}

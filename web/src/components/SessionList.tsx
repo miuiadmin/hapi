@@ -1,6 +1,7 @@
 import { isLiveLifecycleState } from '@hapi/protocol/sessionLifecycle'
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+import { Suspense, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import * as Popover from '@radix-ui/react-popover'
+import { lazyWithRetry } from '@/lib/lazyWithRetry'
 import { SessionListScrollAnchor } from './SessionListScrollAnchor'
 import type { SessionContentSearchResponse, SessionSummary } from '@/types/api'
 import type { ApiClient } from '@/api/client'
@@ -19,9 +20,6 @@ import { useIsMutating, useQueryClient } from '@tanstack/react-query'
 import { showPendingArchives } from '@/lib/sessionArchiveLook'
 import { SessionActionMenu } from '@/components/SessionActionMenu'
 import { GroupActionMenu } from '@/components/GroupActionMenu'
-import { SessionExportDialog } from '@/components/SessionExportDialog'
-import { RenameSessionDialog } from '@/components/RenameSessionDialog'
-import { RenameGroupDialog } from '@/components/RenameGroupDialog'
 import {
     applyGroupDisplayNames,
     getGroupCustomName,
@@ -31,10 +29,7 @@ import {
     sortPinnedGroupsFirst,
     type GroupSettings
 } from '@/lib/groupSettings'
-import { LinkPrDialog } from '@/components/LinkPrDialog'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
-import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
-import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
 import { ProjectGroupRow } from '@/components/ProjectGroupRow'
 import { ArchiveIcon, CheckIcon, CopyIcon, InfoIcon, LoaderIcon, MarkAllReadIcon, PinOffIcon } from '@/components/icons'
 import { FloatingStatusPill } from '@/components/FloatingStatusPill'
@@ -153,11 +148,9 @@ import { getMachinePlatform, presentMachineHealth } from '@/lib/machineHealth'
 import { MachineFilterBar, MachineSummaryRow } from '@/components/MachineFilterBar'
 import { BotsSection } from '@/components/Bots/BotsSection'
 import { BotIcon } from '@/components/Bots/BotIcon'
-import { CreateBotDialog } from '@/components/Bots/CreateBotDialog'
 import { useBotHomeChatGuard, useBots } from '@/hooks/queries/useBots'
 import { useSessionListMachineFilter } from '@/hooks/useSessionListMachineFilter'
 import { useForkFlow } from '@/hooks/useForkFlow'
-import { ForkPreviewDialog } from '@/components/AssistantChat/ForkPreviewDialog'
 import { useTransientScrollbar } from '@/hooks/useTransientScrollbar'
 import { useCursorChatStoreStatus } from '@/hooks/queries/useCursorChatStoreStatus'
 import { useFeatures, type FeaturesResponse } from '@/hooks/queries/useFeatures'
@@ -167,12 +160,21 @@ import {
     DEFAULT_PR_CHIP_DISPLAY,
     getPrimaryGithubPrRef,
     resolveGithubPrChipDisplay
-} from '@hapi/protocol'
+} from '@/lib/protocolLite'
 import { formatGithubPrChipDetailParts, SessionPrChip } from '@/components/SessionPrChip'
 import { useScratchlistSessionIds } from '@/hooks/queries/useScratchlistSessionIds'
-import { CalendarIcon, formatDateValue, parseLocalDate, SessionDateRangePicker } from '@/components/SessionDateFilter'
+import { CalendarIcon, formatDateValue, parseLocalDate } from '@/components/SessionDateFilter'
+
+const SessionExportDialog = lazyWithRetry(() => import('@/components/SessionExportDialog').then((m) => ({ default: m.SessionExportDialog })), { preloadInTests: true })
+const RenameSessionDialog = lazyWithRetry(() => import('@/components/RenameSessionDialog').then((m) => ({ default: m.RenameSessionDialog })), { preloadInTests: true })
+const RenameGroupDialog = lazyWithRetry(() => import('@/components/RenameGroupDialog').then((m) => ({ default: m.RenameGroupDialog })), { preloadInTests: true })
+const LinkPrDialog = lazyWithRetry(() => import('@/components/LinkPrDialog').then((m) => ({ default: m.LinkPrDialog })), { preloadInTests: true })
+const ArchiveSessionDialog = lazyWithRetry(() => import('@/components/ArchiveSessionDialog').then((m) => ({ default: m.ArchiveSessionDialog })), { preloadInTests: true })
+const DeleteSessionDialog = lazyWithRetry(() => import('@/components/DeleteSessionDialog').then((m) => ({ default: m.DeleteSessionDialog })), { preloadInTests: true })
+const CreateBotDialog = lazyWithRetry(() => import('@/components/Bots/CreateBotDialog').then((m) => ({ default: m.CreateBotDialog })), { preloadInTests: true })
+const ForkPreviewDialog = lazyWithRetry(() => import('@/components/AssistantChat/ForkPreviewDialog').then((m) => ({ default: m.ForkPreviewDialog })), { preloadInTests: true })
+const SessionDateRangePicker = lazyWithRetry(() => import('@/components/SessionDateRangePicker').then((m) => ({ default: m.SessionDateRangePicker })), { preloadInTests: true })
 import { Spinner } from '@/components/Spinner'
-import { transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
 import { useAddToast } from '@/lib/toast-context'
 import {
     shedToolbarSlots,
@@ -1109,21 +1111,23 @@ export function SessionListSearch(props: {
                     returnDateFocus()
                 }}
             />
-            <SessionDateRangePicker
-                start={props.customStart!}
-                end={props.customEnd!}
-                sessionActivityDates={props.sessionActivityDates!}
-                onChange={props.onDateRangeChange!}
-                onClear={() => {
-                    props.onDateRangeChange!('', '')
-                    returnDateFocus()
-                }}
-                onClose={() => {
-                    setDatePickerOpen(false)
-                    returnDateFocus()
-                }}
-                align={props.expanded ? 'right' : 'left'}
-            />
+            <Suspense fallback={null}>
+                <SessionDateRangePicker
+                    start={props.customStart!}
+                    end={props.customEnd!}
+                    sessionActivityDates={props.sessionActivityDates!}
+                    onChange={props.onDateRangeChange!}
+                    onClear={() => {
+                        props.onDateRangeChange!('', '')
+                        returnDateFocus()
+                    }}
+                    onClose={() => {
+                        setDatePickerOpen(false)
+                        returnDateFocus()
+                    }}
+                    align={props.expanded ? 'right' : 'left'}
+                />
+            </Suspense>
         </>
     ) : null
 
@@ -1569,6 +1573,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
             // Follow it so the operator lands on the live session.
             if (result.sessionId && result.sessionId !== s.id) {
                 retargetSharePendingTransfer(s.id, result.sessionId)
+                const { transferComposerDraftThenNavigate } = await import('@/lib/composer-draft-transfer')
                 await transferComposerDraftThenNavigate(
                     s.id,
                     result.sessionId,
@@ -1858,15 +1863,17 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
             />
 
             {forkFlow.preview ? (
-                <ForkPreviewDialog
-                    isOpen
-                    view={forkFlow.preview.view}
-                    prefixMayHaveMore={forkFlow.preview.view.prefixTruncated}
-                    stale={forkFlow.stale}
-                    loading={forkFlow.loading}
-                    onCancel={forkFlow.closePreview}
-                    onConfirm={forkFlow.confirmPreview}
-                />
+                <Suspense fallback={null}>
+                    <ForkPreviewDialog
+                        isOpen
+                        view={forkFlow.preview.view}
+                        prefixMayHaveMore={forkFlow.preview.view.prefixTruncated}
+                        stale={forkFlow.stale}
+                        loading={forkFlow.loading}
+                        onCancel={forkFlow.closePreview}
+                        onConfirm={forkFlow.confirmPreview}
+                    />
+                </Suspense>
             ) : null}
 
             {forkFlow.legacyFallback ? (
@@ -1904,57 +1911,67 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
             ) : null}
 
             {renameOpen ? (
-                <RenameSessionDialog
-                    isOpen={true}
-                    onClose={() => setRenameOpen(false)}
-                    currentName={sessionName}
-                    currentTitleLocked={s.metadata?.titleLocked === true}
-                    hasCustomName={Boolean(s.metadata?.name)}
-                    sessionId={s.id}
-                    onRename={renameSession}
-                    onSuggestTitle={api && titleSuggestionAvailable ? suggestSessionTitle : undefined}
-                    onUpdateSummary={api && titleSuggestionAvailable ? updateSessionSummary : undefined}
-                    isPending={isPending}
-                />
+                <Suspense fallback={null}>
+                    <RenameSessionDialog
+                        isOpen={true}
+                        onClose={() => setRenameOpen(false)}
+                        currentName={sessionName}
+                        currentTitleLocked={s.metadata?.titleLocked === true}
+                        hasCustomName={Boolean(s.metadata?.name)}
+                        sessionId={s.id}
+                        onRename={renameSession}
+                        onSuggestTitle={api && titleSuggestionAvailable ? suggestSessionTitle : undefined}
+                        onUpdateSummary={api && titleSuggestionAvailable ? updateSessionSummary : undefined}
+                        isPending={isPending}
+                    />
+                </Suspense>
             ) : null}
 
-            <LinkPrDialog
-                isOpen={linkPrOpen}
-                onClose={() => setLinkPrOpen(false)}
-                currentPrimaryLabel={primaryPrRef ? `${primaryPrRef.repo}#${primaryPrRef.number}` : null}
-                onUpsert={upsertExternalRef}
-                onRemovePrimary={primaryPrRef ? removePrimaryExternalRef : undefined}
-                isPending={isPending}
-            />
+            {linkPrOpen ? (
+                <Suspense fallback={null}>
+                    <LinkPrDialog
+                        isOpen={true}
+                        onClose={() => setLinkPrOpen(false)}
+                        currentPrimaryLabel={primaryPrRef ? `${primaryPrRef.repo}#${primaryPrRef.number}` : null}
+                        onUpsert={upsertExternalRef}
+                        onRemovePrimary={primaryPrRef ? removePrimaryExternalRef : undefined}
+                        isPending={isPending}
+                    />
+                </Suspense>
+            ) : null}
 
             {exportOpen ? (
-                <SessionExportDialog
-                    isOpen={true}
-                    onClose={() => setExportOpen(false)}
-                    sessionId={s.id}
-                    api={api}
-                />
+                <Suspense fallback={null}>
+                    <SessionExportDialog
+                        isOpen={true}
+                        onClose={() => setExportOpen(false)}
+                        sessionId={s.id}
+                        api={api}
+                    />
+                </Suspense>
             ) : null}
 
             {archiveOpen ? (
-                <ArchiveSessionDialog
-                    isOpen={true}
-                    onClose={() => setArchiveOpen(false)}
-                    sessionId={s.id}
-                    sessionName={sessionName}
-                    // The row reads as inactive from the click on (the list's
-                    // overlay), which is no proof the agent stopped yet: keep
-                    // the window on its neutral "archiving" copy while the
-                    // request runs rather than claiming a disconnect.
-                    active={quickArchivePending || s.active}
-                    // The conversation first; only once it is gone does the bot that lived in it go with it.
-                    onConfirm={async () => {
-                        await archiveSession()
-                        await botHomeChat.archiveBotAfterRemoval()
-                    }}
-                    warning={botHomeChat.archiveWarning}
-                    isPending={isPending || botHomeChat.isArchivingBot}
-                />
+                <Suspense fallback={null}>
+                    <ArchiveSessionDialog
+                        isOpen={true}
+                        onClose={() => setArchiveOpen(false)}
+                        sessionId={s.id}
+                        sessionName={sessionName}
+                        // The row reads as inactive from the click on (the list's
+                        // overlay), which is no proof the agent stopped yet: keep
+                        // the window on its neutral "archiving" copy while the
+                        // request runs rather than claiming a disconnect.
+                        active={quickArchivePending || s.active}
+                        // The conversation first; only once it is gone does the bot that lived in it go with it.
+                        onConfirm={async () => {
+                            await archiveSession()
+                            await botHomeChat.archiveBotAfterRemoval()
+                        }}
+                        warning={botHomeChat.archiveWarning}
+                        isPending={isPending || botHomeChat.isArchivingBot}
+                    />
+                </Suspense>
             ) : null}
 
         </>
@@ -1989,13 +2006,17 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
         }
         await botHomeChat.archiveBotAfterRemoval()
     }
-    return <DeleteSessionDialog isOpen api={api} sessionId={session.id} onClose={onClose}
-        description={`${t('dialog.delete.description', { name: getSessionTitle(session) })}${runningAttachedJob
-            ? ` ${t('dialog.delete.attachedJob')}`
-            : ''}${botHomeChat.deleteWarning
-            ? ` ${botHomeChat.deleteWarning}`
-            : ''}`}
-        onConfirm={handleDelete} isPending={isPending || botHomeChat.isArchivingBot} />
+    return (
+        <Suspense fallback={null}>
+            <DeleteSessionDialog isOpen api={api} sessionId={session.id} onClose={onClose}
+                description={`${t('dialog.delete.description', { name: getSessionTitle(session) })}${runningAttachedJob
+                    ? ` ${t('dialog.delete.attachedJob')}`
+                    : ''}${botHomeChat.deleteWarning
+                    ? ` ${botHomeChat.deleteWarning}`
+                    : ''}`}
+                onConfirm={handleDelete} isPending={isPending || botHomeChat.isArchivingBot} />
+        </Suspense>
+    )
 }
 
 type PullToRefreshState = 'idle' | 'pulling' | 'ready'
@@ -3774,16 +3795,18 @@ export function SessionList(props: {
                 </FloatingStatusPill>
             ) : null}
             <div ref={scrollContainerRef} className="app-scroll-y session-list-scrollbar-left scrollbar-auto-hide min-h-0 flex-1">
-            {botsSupported ? (
-                <CreateBotDialog
-                    isOpen={createBotOpen}
-                    onClose={() => { setCreateBotOpen(false) }}
-                    api={api}
-                    onCreated={(bot) => {
-                        setCreateBotOpen(false)
-                        if (bot.homeChatSessionId) props.onSelect(bot.homeChatSessionId)
-                    }}
-                />
+            {botsSupported && createBotOpen ? (
+                <Suspense fallback={null}>
+                    <CreateBotDialog
+                        isOpen={true}
+                        onClose={() => { setCreateBotOpen(false) }}
+                        api={api}
+                        onCreated={(bot) => {
+                            setCreateBotOpen(false)
+                            if (bot.homeChatSessionId) props.onSelect(bot.homeChatSessionId)
+                        }}
+                    />
+                </Suspense>
             ) : null}
             <QuickUnpinFocusContext.Provider value={quickUnpinFocusRef}>
             <SessionListScrollAnchor sessions={props.sessions} className="mx-auto flex w-full max-w-content flex-col gap-1 pl-1.5 pr-2 pb-2">
@@ -3947,17 +3970,19 @@ export function SessionList(props: {
                 centerTitle
                 destructive
             />
-            <RenameGroupDialog
-                isOpen={renameGroupTarget !== null}
-                onClose={() => setRenameGroupTarget(null)}
-                currentName={renameGroupTarget?.displayName ?? ''}
-                directory={renameGroupTarget?.directory ?? null}
-                onRename={(name) => {
-                    if (renameGroupTarget) {
-                        renameGroup(renameGroupTarget.key, name)
-                    }
-                }}
-            />
+            {renameGroupTarget !== null ? (
+                <Suspense fallback={null}>
+                    <RenameGroupDialog
+                        isOpen={true}
+                        onClose={() => setRenameGroupTarget(null)}
+                        currentName={renameGroupTarget.displayName}
+                        directory={renameGroupTarget.directory}
+                        onRename={(name) => {
+                            renameGroup(renameGroupTarget.key, name)
+                        }}
+                    />
+                </Suspense>
+            ) : null}
             <GroupActionMenu
                 isOpen={groupMenu !== null}
                 onClose={() => setGroupMenu(null)}

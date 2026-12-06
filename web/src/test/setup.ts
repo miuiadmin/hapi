@@ -1,16 +1,24 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
-import { afterEach } from 'vitest'
+import { afterEach, beforeEach } from 'vitest'
 import { loadLocaleDictionary } from '@/lib/i18n-context'
+import { loadRehypeKatex } from '@/lib/lazyKatex'
+import { flushLazyComponentsForTests } from '@/lib/lazyWithRetry'
 
-// Locale dictionaries load lazily in the app (route-level code splitting),
-// but tests assert localized strings synchronously. Warm every dictionary
-// before the first test so `t()` resolves without an await in each suite.
+// Locale dictionaries and KaTeX load lazily in the app (code splitting),
+// but tests assert localized strings and rendered math synchronously. Warm
+// them before the first test so `t()` and KaTeX resolve without awaits.
 await Promise.all([
+    loadLocaleDictionary('en'),
     loadLocaleDictionary('zh-CN'),
     loadLocaleDictionary('ru'),
     loadLocaleDictionary('ja'),
+    loadRehypeKatex(),
 ])
+
+beforeEach(async () => {
+    await flushLazyComponentsForTests()
+})
 
 afterEach(() => {
     cleanup()
