@@ -664,7 +664,10 @@ export class ApiClient {
      * s, and three of those answers in a row must not move the page to another
      * entry, and back, re-opening both event streams with each move. A 5xx with
      * any other body (a proxy's page, or nothing) is the origin failing, as
-     * before. The answer is the error the caller gets either way.
+     * before. The answer is the error the caller gets either way. The two blob
+     * readers, which do not go through `request`, tell it the same way from the
+     * body of a 5xx: a session whose machine is offline is answered 503 for
+     * each of its generated images.
      */
     private noteFailedAnswer(origin: string | null, status: number, body: string): void {
         if (isTransportFailureStatus(status) && parseErrorDisplay(body) !== undefined) {
@@ -1545,7 +1548,8 @@ export class ApiClient {
                 ...(wait.signal ? { signal: wait.signal } : {})
             }
             let res = await fetchThroughAuthProxy(url, fetchInit)
-            this.noteTransportResponse(requestOrigin, res.status)
+            // A 5xx is told to the pool once its body is read (below): whether it is the hub's own answer is in the body.
+            if (!isTransportFailureStatus(res.status)) this.noteTransportResponse(requestOrigin, res.status)
             // Hub returns ETag + immutable Cache-Control (#927). Default fetch cache stores 200
             // responses so remounts avoid RPC; on 304 the body is empty — read from cache.
             if (res.status === 304) {
@@ -1560,8 +1564,11 @@ export class ApiClient {
                 }
             }
             if (!res.ok) {
-                failureNoted = true
                 const body = await res.text().catch(() => undefined)
+                // A 5xx with the hub's own error body (a session whose machine is offline: 503 `rpc_target_missing`) is the hub
+                // answering, and the entry carried it — told as `request` tells it, from the body.
+                if (isTransportFailureStatus(res.status)) this.noteFailedAnswer(requestOrigin, res.status, body ?? '')
+                failureNoted = true
                 const code = body ? parseErrorCode(body) : undefined
                 throw new ApiError(`HTTP ${res.status}`, res.status, code, body)
             }
@@ -2983,7 +2990,8 @@ export class ApiClient {
                     ...(wait.signal ? { signal: wait.signal } : {})
                 }
             )
-            this.noteTransportResponse(requestOrigin, response.status)
+            // A 5xx is told to the pool once its body is read (below): whether it is the hub's own answer is in the body.
+            if (!isTransportFailureStatus(response.status)) this.noteTransportResponse(requestOrigin, response.status)
             if (response.status === 401 && attempt === 0 && this.onUnauthorized) {
                 wait.stopWaiting()
                 const refreshed = await this.onUnauthorized()
@@ -2993,6 +3001,12 @@ export class ApiClient {
                 }
             }
             if (!response.ok) {
+                if (isTransportFailureStatus(response.status)) {
+                    // Told as `request` tells it, from the body: a 5xx with the hub's own error body is the hub answering,
+                    // and the entry carried it.
+                    const body = await response.text().catch(() => '')
+                    this.noteFailedAnswer(requestOrigin, response.status, body)
+                }
                 failureNoted = true
                 throw new ApiError(`${errorLabel} (${response.status})`, response.status)
             }
