@@ -78,6 +78,35 @@ function withinPlanLimit<T>(candidates: readonly T[], isCurrent: (candidate: T) 
     return candidates.length <= limit ? [...candidates] : pickPlanModels(candidates, isCurrent, isTicked, limit)
 }
 
+/**
+ * Whether a spawn or a pick named a model of the catalog: Claude's
+ * `src_…:model`, a route of the catalog, or — on a machine whose fixed
+ * route the catalog points at the session's proxy — a model under that
+ * route. Such a model was picked for where it is; a name Claude Code or
+ * dsh knows on the machine was not. The catalog's value is never handed
+ * to an agent as a model name without the plan that puts it on its
+ * gateway.
+ */
+export function namesACatalogModel(model: string | undefined, plan: Pick<CatalogPlan, 'launch'> | null): boolean {
+    if (model === undefined) return false
+    if (parseClaudeCatalogValue(model)) return true
+    const route = parseDshModelValue(model)?.route
+    if (route === undefined) return false
+    return Boolean(sourceIdOfCatalogRoute(route)) || (route === DSH_OWN_ROUTE && Boolean(plan?.launch?.dsh?.fixed))
+}
+
+/** The model a stored value names, without its gateway or route and without Claude's `[1m]`: what two values name the same model by. */
+function modelNamedBy(value: string): string | undefined {
+    return parseClaudeCatalogValue(value)?.model ?? parseDshModelValue(value)?.modelId ?? (CLAUDE_ALIASES.has(value) ? undefined : value)
+}
+
+/** Whether two stored model values (a catalog value, a dsh route value, or a bare name) name the same model. */
+export function namesTheSameModel(one: string, other: string): boolean {
+    const a = modelNamedBy(one)
+    const b = modelNamedBy(other)
+    return a !== undefined && b !== undefined && stripClaude1mSuffix(a) === stripClaude1mSuffix(b)
+}
+
 /** Whether a model row is one the owner ticked and the gateway then stopped listing (`missing`, when the catalog says so). */
 function isMissing(row: ModelCatalogModel): boolean {
     return (row as { missing?: unknown }).missing === true
@@ -681,11 +710,22 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             const access = accessTo(catalog, machineId, sourceId, 'dsh', online)
             return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.available ? 'not-mounted' : (access.reasonCode ?? 'unreachable') } }
         } else {
-            // The gateway is not mounted on this machine (or not any more): back to a default.
-            plan.sourceId = ownId ?? null
-            plan.model = null
-            plan.fallback = { from: input.model ?? '', to: plan.model ?? '', reasonCode: accessTo(catalog, machineId, sourceId, 'dsh', online).reasonCode ?? 'not-mounted' }
-            plan.ownGateway = Boolean(ownId)
+            // The gateway is not in the catalog any more (it was read again at another address, or the catalog was
+            // switched off and read again): the model is looked for where the gateway went — by its id, on one other
+            // mounted route and on no other. Found, the session starts on its own model, under the route as it is now.
+            // Gone: not in the catalog, or in it with no machine holding its key any more (the row a gateway read again at another address leaves behind).
+            const gone = !catalog.sources.some((source) => source.id === sourceId) || keyHoldersOf(catalog, sourceId, 'dsh').length === 0
+            const elsewhere = gone ? routes.filter((route) => route.models.some((model) => model.id === parsed.modelId)) : []
+            if (elsewhere.length === 1) {
+                plan.model = dshModelValue(elsewhere[0]!.route, parsed.modelId)
+                plan.sourceId = elsewhere[0]!.sourceId
+            } else {
+                // Not mounted on this machine (or not any more), or not to be told from other gateways' models of that id: back to a default.
+                plan.sourceId = ownId ?? null
+                plan.model = null
+                plan.fallback = { from: input.model ?? '', to: plan.model ?? '', reasonCode: accessTo(catalog, machineId, sourceId, 'dsh', online).reasonCode ?? 'not-mounted' }
+                plan.ownGateway = Boolean(ownId)
+            }
         }
         return plan
     }

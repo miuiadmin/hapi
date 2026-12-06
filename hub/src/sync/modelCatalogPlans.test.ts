@@ -712,6 +712,33 @@ describe('model catalog plans', () => {
         expect(marked('')).toEqual([])
     })
 
+    it('a dsh route value whose gateway is not in the catalog any more is planned on the one route that has its model — on one other mounted route and no other', () => {
+        const c = catalog()
+        // A value naming a route the catalog no longer has (its gateway was read again at another address, or the catalog was switched off and read again).
+        const gone = dshModelValue('hapi-eeeeeeee', 'deepseek-v4-flash')
+        // One other mounted route lists that model: the session starts on its own model, under the route as it is now.
+        const again = plan('m-home', 'dsh', gone)!
+        expect(again).toMatchObject({ sourceId: DS, model: dshModelValue('hapi-cccccccc', 'deepseek-v4-flash') })
+        expect(again.fallback).toBeUndefined()
+        expect(ModelLaunchPlanSchema.safeParse(again.launch).success).toBe(true)
+        // Still in the catalog, but with no machine holding its key any more (the row a gateway read again at another address leaves behind): gone the same.
+        // Another mounted route lists a model of that id — the one the gateway became: found there.
+        c.sources.push(source(GPT, 'Gateway A', 'https://gw-a.example.com', { dsh: {} }))
+        c.models.push(row('m_00000011', GPT, 'deepseek-v4-flash', ['dsh'], true))
+        c.machines['m-gpt'] = { name: 'GPT box', collectedAt: 6, dsh: { status: 'routes', defaultModelId: null, ownRoutes: [{ routeId: 'gateway', displayName: 'Gateway A', sourceId: GPT, models: [{ id: 'deepseek-v4-flash' }] }] } }
+        c.machines['m-ds']!.dsh!.ownRoutes = []
+        expect(buildModelLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: dshModelValue('hapi-cccccccc', 'deepseek-v4-flash'), modelSourceId: DS, online: allOnline, purpose: 'spawn' })).toMatchObject({
+            sourceId: GPT, model: dshModelValue('hapi-dddddddd', 'deepseek-v4-flash'),
+        })
+        // Two other mounted routes list a model of that id: not to be told apart — back to a default, and it says so.
+        c.machines['m-ds']!.dsh!.ownRoutes = [{ routeId: 'deepseek', displayName: 'DeepSeek', sourceId: DS, models: [{ id: 'deepseek-v4-flash' }] }]
+        expect(buildModelLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: gone, modelSourceId: 'src_eeeeeeee', online: allOnline, purpose: 'spawn' })).toMatchObject({
+            sourceId: HOME, model: null, fallback: { from: gone, reasonCode: 'no-key' },
+        })
+        // The named gateway is still in the catalog and only away: as before, back to the machine's own default.
+        expect(plan('m-home', 'dsh', dshModelValue('hapi-cccccccc', 'deepseek-v4-flash'), undefined, online('m-home'))).toMatchObject({ sourceId: HOME, model: null, fallback: { from: dshModelValue('hapi-cccccccc', 'deepseek-v4-flash'), reasonCode: 'machine-offline' } })
+    })
+
     it("keeps the model a dsh session is on under the gateway it is on — greyed, with the reason, while that gateway's key holder is away — instead of listing it under the machine's own gateway as usable", () => {
         const pick = dshModelValue('hapi-cccccccc', 'deepseek-reasoner')
         const away = dshPickerRows(catalog(), 'm-home', online('m-home'), { model: pick, modelSourceId: DS })
