@@ -1274,6 +1274,7 @@ export default {
   'modelCatalog.reason.startedBeforeCatalog': 'Этот сеанс был начат до того, как появился список моделей. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.',
   'modelCatalog.reason.startedLocally': 'Этот сеанс был возобновлён из терминала. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.',
   'modelCatalog.reason.modelMissing': 'В прошлый раз шлюз не указал эту модель',
+  'modelCatalog.reason.catalogUnavailable': 'Список моделей сейчас не может ответить. Попробуйте чуть позже или выберите собственную модель этой машины.',
   'modelCatalog.fallback.title': 'Работает на другой модели, не на запланированной',
   'modelCatalog.fallback.body': 'Сейчас работает на {to}; планировалась {from} ({reason}).',
   'modelCatalog.fallback.modelOnGateway': '{model} на {gateway}',

@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { MODEL_CALL_REASON_CODES } from '@hapi/protocol/modelCatalog'
+import { MODEL_UNAVAILABLE_WORDS } from '@/lib/modelCatalogLabels'
 import { en, ja, ru, zhCN } from '@/lib/locales'
 import { formatTaskInterval, formatTaskIntervalCount, intervalToMs } from '@/lib/sessionTasks'
 
@@ -561,6 +562,25 @@ describe('model settings copy', () => {
                 expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
                 expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
             }
+        }
+    })
+
+    it('has every code\'s own sentence for a model that cannot be used, in every locale, apart from the generic one', () => {
+        const ownKeys = [...new Set(Object.values(MODEL_UNAVAILABLE_WORDS).flatMap((words) => ('own' in words ? [words.own] : [])))]
+        // machineOffline, machineOldRunner, modelMissing, catalogUnavailable, startedLocally, startedBeforeCatalog.
+        expect(ownKeys.length).toBeGreaterThanOrEqual(6)
+        for (const key of ownKeys) {
+            expect(en[key], `en should define ${key}`).toBeTruthy()
+            for (const [locale, dict] of dictionaries) {
+                expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+                expect(dict[key], `${locale} ${key} is its own sentence`).not.toBe(dict['modelCatalog.reason.unavailable'])
+            }
+        }
+        // The one for a list that could not answer says what to do: try again, or a model of this machine's own.
+        expect(en['modelCatalog.reason.catalogUnavailable']).toContain('Try again')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict['modelCatalog.reason.catalogUnavailable'], locale).not.toBe(dict['modelCatalog.reason.unavailable'])
         }
     })
 

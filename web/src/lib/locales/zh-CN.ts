@@ -1448,6 +1448,7 @@ export default {
   'modelCatalog.reason.startedBeforeCatalog': '这个会话是升级前开的，重开一次之后才能切到其他网关的模型',
   'modelCatalog.reason.startedLocally': '这个会话是在终端里续开的，重开一次之后才能切到其他网关的模型',
   'modelCatalog.reason.modelMissing': '网关最近没有列出这个模型',
+  'modelCatalog.reason.catalogUnavailable': '模型清单这会儿答不了。稍后再试，或者先选这台机器自己的模型。',
   'modelCatalog.fallback.title': '跑在别的模型上，不是原定的那个',
   'modelCatalog.fallback.body': '这次是在 {to} 上跑的，原定是 {from}（{reason}）。',
   'modelCatalog.fallback.modelOnGateway': '{gateway} 的 {model}',

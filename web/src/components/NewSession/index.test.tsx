@@ -874,6 +874,31 @@ describe('NewSession launch preferences', () => {
         expect(mocks.spawnSession).not.toHaveBeenCalled()
     })
 
+    it('says so in its own words when the hub could not start a new session on a catalog model because its list could not answer', async () => {
+        // 409 model_unavailable with `catalog-unavailable`: not a thing with the machine — the list could not be asked,
+        // or answered with nothing to start with. The sentence tells what to do instead.
+        const body = JSON.stringify({ error: 'This model cannot be used on this machine (catalog-unavailable)', code: 'model_unavailable', reasonCode: 'catalog-unavailable' })
+        mocks.spawnSession.mockRejectedValueOnce(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'model_unavailable', body))
+        savePreferredAgent('claude')
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        expect(await screen.findByText('modelCatalog.reason.catalogUnavailable')).toBeInTheDocument()
+        expect(screen.queryByText('modelCatalog.reason.unavailable')).toBeNull()
+        expect(screen.queryByText(/catalog-unavailable\)/)).toBeNull()
+    })
+
     it('keeps the hub\'s sentence for any other refusal of a new session', async () => {
         mocks.spawnSession.mockRejectedValueOnce(new Error('Workspace root not allowed'))
         savePreferredAgent('claude')

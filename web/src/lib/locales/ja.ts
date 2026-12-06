@@ -1356,6 +1356,7 @@ export default {
   'modelCatalog.reason.startedBeforeCatalog': 'このセッションはモデル一覧ができる前に開始されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。',
   'modelCatalog.reason.startedLocally': 'このセッションはターミナルで再開されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。',
   'modelCatalog.reason.modelMissing': 'ゲートウェイは前回このモデルを一覧しませんでした',
+  'modelCatalog.reason.catalogUnavailable': 'モデル一覧は今応答できません。少ししてからもう一度試すか、このマシン独自のモデルを選んでください。',
   'modelCatalog.fallback.title': '予定とは別のモデルで動いています',
   'modelCatalog.fallback.body': '今回は {to} で動いています。予定していたのは {from} です（{reason}）。',
   'modelCatalog.fallback.modelOnGateway': '{gateway} の {model}',

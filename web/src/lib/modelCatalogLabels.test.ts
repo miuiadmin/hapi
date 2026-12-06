@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ApiError } from '@/api/client'
-import { zhCN } from '@/lib/locales'
-import { formatChipUnavailableReason, formatModelUnavailableReason, modelSwitchRefusalMessage } from './modelCatalogLabels'
+import { en, zhCN } from '@/lib/locales'
+import { MODEL_UNAVAILABLE_REASON_CODES, MODEL_UNAVAILABLE_WORDS, formatChipUnavailableReason, formatModelUnavailableReason, modelSwitchRefusalMessage } from './modelCatalogLabels'
 
 const t = (key: string) => key
 
@@ -33,6 +33,28 @@ describe('model catalog reason codes in words', () => {
     it('says so when the gateway did not list a ticked model the last time it was read', () => {
         // Not "this machine can't use it": the model is the owner's own tick, the gateway just stopped listing it.
         expect(formatModelUnavailableReason(t, 'model-missing')).toBe('modelCatalog.reason.modelMissing')
+    })
+
+    it('says so when the hub\'s model list could not answer for a new session\'s model', () => {
+        // Not "this machine can't use it": nothing is the matter with the machine; the list could not be asked, or
+        // answered with nothing a session can be started with. The sentence says what to do instead.
+        expect(formatModelUnavailableReason(t, 'catalog-unavailable')).toBe('modelCatalog.reason.catalogUnavailable')
+    })
+
+    it('has one row for every code the hub writes for a pick, a new session and a switch, each with its own sentence or the one generic sentence', () => {
+        const english: Record<string, string> = en
+        const generic = 'modelCatalog.reason.unavailable'
+        for (const code of MODEL_UNAVAILABLE_REASON_CODES) {
+            const words = MODEL_UNAVAILABLE_WORDS[code]
+            if ('own' in words) {
+                // Its own sentence, in the page's words, and not the generic one.
+                expect(formatModelUnavailableReason(t, code), code).toBe(words.own)
+                expect(words.own, `${code} has its own sentence`).not.toBe(generic)
+                expect(english[words.own], `en has ${words.own}`).toBeTruthy()
+            } else {
+                expect(formatModelUnavailableReason(t, code), code).toBe(generic)
+            }
+        }
     })
 
     it('has shorter words for the chips, and names a missing key', () => {

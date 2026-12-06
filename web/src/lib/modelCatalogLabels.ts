@@ -1,37 +1,89 @@
 import { ApiError, apiErrorMessage } from '@/api/client'
+import type { en } from '@/lib/locales'
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 
 /**
+ * Every reason code the hub writes when a model cannot be used where a session
+ * runs or would start: on a picker's row (`unavailableReason`), and on a
+ * refused new session or switch (409 `model_unavailable`, `reasonCode`).
+ *
+ * The hub keeps no list of its own, so this is its sites, read one by one
+ * (2026-12-06): `accessTo` and `isMissing` in `hub/src/sync/modelCatalogPlans.ts`
+ * (`machine-offline`, `machine-old-runner`, `no-key`, `model-missing`); the
+ * planner's own fallbacks in the same file (`not-mounted` for a dsh route that
+ * is not mounted on the machine, `unreachable` when reachability gave no
+ * reason); the refusals of a new session in `hub/src/sync/rpcGateway.ts`
+ * (`catalog-unavailable`, and `unavailable` when a replaced model's plan kept
+ * no reason); the refusals of a switch to a process that cannot take a plan in
+ * `hub/src/sync/syncEngine.ts` (`session-started-locally`,
+ * `session-started-before-catalog`). A code the hub adds has to be listed here.
+ */
+export const MODEL_UNAVAILABLE_REASON_CODES = [
+    'machine-offline',
+    'machine-old-runner',
+    'no-key',
+    'not-mounted',
+    'unreachable',
+    'model-missing',
+    'catalog-unavailable',
+    'unavailable',
+    'session-started-locally',
+    'session-started-before-catalog',
+] as const
+
+export type ModelUnavailableReasonCode = (typeof MODEL_UNAVAILABLE_REASON_CODES)[number]
+
+/**
+ * What the page says for each of those codes: a sentence of its own (a key the
+ * English dictionary has), or the one sentence for "this machine cannot use
+ * it", which is also what a probe's code it has no words for gets. A code
+ * listed without a row here, or a row whose key the dictionary lacks, stops the
+ * type check.
+ */
+export const MODEL_UNAVAILABLE_WORDS: {
+    [K in ModelUnavailableReasonCode]: { own: `modelCatalog.reason.${string}` & keyof typeof en } | { generic: true }
+} = {
+    // The gateway's key is on another machine, and no machine that holds one is connected.
+    'machine-offline': { own: 'modelCatalog.reason.machineOffline' },
+    // A machine that holds the key is connected, but its hapi is of a build that cannot make the call.
+    'machine-old-runner': { own: 'modelCatalog.reason.machineOldRunner' },
+    // No machine holds the gateway's key: for the picker, a model this machine cannot use (the settings page's chip has its own words for it).
+    'no-key': { generic: true },
+    // dsh: the gateway's route is not mounted on this machine.
+    'not-mounted': { generic: true },
+    // The planner's fallback when the gateway's reachability gave no reason.
+    'unreachable': { generic: true },
+    // Ticked by the owner, so it is listed, but the gateway did not offer it the last time it was read.
+    'model-missing': { own: 'modelCatalog.reason.modelMissing' },
+    // A new session named a model of the list, and the list could not answer, or answered with nothing a session can be started with.
+    'catalog-unavailable': { own: 'modelCatalog.reason.catalogUnavailable' },
+    // A new session's model was replaced and the plan recorded no reason why.
+    'unavailable': { generic: true },
+    // Resumed from a terminal on the machine: its process started without a launch plan, so it cannot call another gateway through the hub.
+    'session-started-locally': { own: 'modelCatalog.reason.startedLocally' },
+    // Started before the model list existed: one reopen, and it can switch to another gateway's model.
+    'session-started-before-catalog': { own: 'modelCatalog.reason.startedBeforeCatalog' },
+}
+
+/**
  * Turns a hub reachability / unavailability reason code into plain words for
- * the model picker rows: a refused key, a machine that cannot connect, the
- * machine that holds the gateway's key being away, and anything else as a
- * model this machine cannot use.
+ * the model picker rows and a refused new session or switch: a refused key, a
+ * machine that cannot connect, the machine that holds the gateway's key being
+ * away, and anything else as a model this machine cannot use.
  */
 export function formatModelUnavailableReason(t: Translate, reasonCode?: string): string {
+    // What a probe of the gateway from this machine found: a refused key, a gateway it could not connect to.
     if (reasonCode === 'http-401' || reasonCode === 'http-403') {
         return t('modelCatalog.reason.badKey')
     }
     if (reasonCode === 'network' || reasonCode === 'timeout') {
         return t('modelCatalog.reason.unreachable')
     }
-    // The gateway's key is on another machine, and no machine that holds one is connected.
-    if (reasonCode === 'machine-offline') {
-        return t('modelCatalog.reason.machineOffline')
-    }
-    // A machine that holds the key is connected, but its hapi is of a build that cannot make the call.
-    if (reasonCode === 'machine-old-runner') {
-        return t('modelCatalog.reason.machineOldRunner')
-    }
-    // Resumed from a terminal on the machine: its process started without a launch plan, so it cannot call another gateway through the hub.
-    if (reasonCode === 'session-started-locally') {
-        return t('modelCatalog.reason.startedLocally')
-    }
-    // Ticked by the owner, so it is listed, but the gateway did not offer it the last time it was read.
-    if (reasonCode === 'model-missing') {
-        return t('modelCatalog.reason.modelMissing')
-    }
-    return t('modelCatalog.reason.unavailable')
+    const words = reasonCode && Object.hasOwn(MODEL_UNAVAILABLE_WORDS, reasonCode)
+        ? MODEL_UNAVAILABLE_WORDS[reasonCode as ModelUnavailableReasonCode]
+        : undefined
+    return words && 'own' in words ? t(words.own) : t('modelCatalog.reason.unavailable')
 }
 
 /**
@@ -73,9 +125,6 @@ export function modelSwitchRefusalMessage(t: Translate, error: unknown): string 
         reasonCode = (JSON.parse(error.body ?? '') as { reasonCode?: unknown }).reasonCode
     } catch {
         reasonCode = undefined
-    }
-    if (reasonCode === 'session-started-before-catalog') {
-        return t('modelCatalog.reason.startedBeforeCatalog')
     }
     return formatModelUnavailableReason(t, typeof reasonCode === 'string' ? reasonCode : undefined)
 }
