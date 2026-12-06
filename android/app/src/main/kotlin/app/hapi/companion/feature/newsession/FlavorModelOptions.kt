@@ -110,7 +110,12 @@ object FlavorModelOptions {
      * Claude options (web NewSession `claudeModelOptions`, built by
      * `getClaudeLaunchModelOptions`). Until the hub's catalog answers — no
      * [catalogRevision] — the built-in list stands
-     * ([NewSessionCatalogs.CLAUDE_MODELS]). Then the catalog's rows replace
+     * ([NewSessionCatalogs.CLAUDE_MODELS]), with the selection as a row of
+     * its own after Default when it is not one of the five (a remembered
+     * catalog model on a hub without the catalog, or whose list could not be
+     * read): the select shows the first row's label for a selection no row
+     * has, so without that row the field would read "Default" while a create
+     * went out with the model (web `withCurrentModelOption`). Then the catalog's rows replace
      * the aliases: each under its gateway's name, a row this machine cannot
      * use disabled with the hub's code. The selection stays even when the
      * list no longer has it, [notListedSuffix] saying so under its label, so
@@ -122,7 +127,12 @@ object FlavorModelOptions {
         selectedModel: String,
         notListedSuffix: String,
     ): List<OptionItem> {
-        if (catalogRevision == null) return NewSessionCatalogs.CLAUDE_MODELS
+        val selected = selectedModel.trim().takeIf { it.isNotEmpty() && it != "auto" && it != "default" }
+        if (catalogRevision == null) {
+            val builtIn = NewSessionCatalogs.CLAUDE_MODELS
+            if (selected == null || builtIn.any { it.value == selected }) return builtIn
+            return builtIn.take(1) + OptionItem(selected, modelNameOf(selected)) + builtIn.drop(1)
+        }
         val rows = mutableListOf<OptionItem>()
         for (row in catalog) {
             val value = row.value.trim()
@@ -136,18 +146,22 @@ object FlavorModelOptions {
                 unavailableReason = if (disabled) row.unavailableReason else null,
             )
         }
-        val selected = selectedModel.trim().takeIf { it.isNotEmpty() && it != "auto" && it != "default" }
         val options = mutableListOf(OptionItem("auto", "Default"))
         if (selected != null && rows.none { it.value == selected }) {
             // A saved model the list no longer offers (web `withCurrentModelOption`), named by its model, not the raw value.
-            val parsed = ModelCatalog.parseClaudeCatalogValue(selected)
-            options += OptionItem(selected, ClaudeModels.label(parsed?.second ?: selected) ?: parsed?.second ?: selected)
+            options += OptionItem(selected, modelNameOf(selected))
         }
         options += rows
         val isGone = selected != null && rows.none { it.value == selected }
         return options.map { option ->
             if (isGone && option.value == selected) option.copy(label = "${option.label} ($notListedSuffix)") else option
         }
+    }
+
+    /** How the picker names a selection: a catalog value (`src_xxxxxxxx:model`) by its model, an alias by its label. */
+    private fun modelNameOf(value: String): String {
+        val model = ModelCatalog.parseClaudeCatalogValue(value)?.second ?: value
+        return ClaudeModels.label(model) ?: model
     }
 
     // ------------------------------------------------------------------ dsh --
