@@ -668,6 +668,29 @@
         }
       }
     },
+    "The gateway did not list this model last time" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゲートウェイは前回このモデルを一覧しませんでした"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В прошлый раз шлюз не указал эту модель"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网关最近没有列出这个模型"
+          }
+        }
+      }
+    },
     "The hub could not register the passkey (HTTP %lld)." : {
       "extractionState" : "manual",
       "localizations" : {

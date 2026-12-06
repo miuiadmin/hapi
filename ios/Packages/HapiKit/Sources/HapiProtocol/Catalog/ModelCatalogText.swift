@@ -18,6 +18,9 @@ public enum ModelCatalogText {
     /// `machine-old-runner`: a machine holding the key is connected, but its
     /// hapi is of a build that cannot make the call.
     public static let machineOldRunner = "That machine's hapi needs an update"
+    /// `model-missing`: the model was ticked, so it is listed, but the
+    /// gateway did not offer it the last time it was read.
+    public static let modelMissing = "The gateway did not list this model last time"
     /// The create form's mark on a selected model the catalog no longer
     /// offers (web `newSession.claudeModel.notListed`).
     public static let noLongerListed = "no longer listed"
@@ -50,6 +53,7 @@ public enum ModelCatalogText {
         case "network", "timeout": return unreachable
         case "machine-offline": return machineOffline
         case "machine-old-runner": return machineOldRunner
+        case "model-missing": return modelMissing
         default: return unavailable
         }
     }

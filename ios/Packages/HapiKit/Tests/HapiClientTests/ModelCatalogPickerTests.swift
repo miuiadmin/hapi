@@ -214,8 +214,74 @@ struct ModelCatalogPickerTests {
         #expect(ModelCatalogText.unavailableReason("machine-old-runner") == "That machine's hapi needs an update")
         #expect(ModelCatalogText.unavailableReason("no-key") == "This machine can't use it")
         #expect(ModelCatalogText.unavailableReason("not-mounted") == "This machine can't use it")
+        // A ticked model the gateway did not offer on its last read is not this machine's fault.
+        #expect(ModelCatalogText.unavailableReason("model-missing") == "The gateway did not list this model last time")
         #expect(ModelCatalogText.unavailableReason("made-up-code") == "This machine can't use it")
         #expect(ModelCatalogText.unavailableReason(nil) == "This machine can't use it")
+    }
+
+    @Test func everyCodeTheHubPutsOnARowOrARefusalReadsAsOnTheWeb() {
+        // The hub's table of picker-row codes (handbook §3.12; the refusal
+        // of a switch or a new session draws on the same codes plus two of
+        // its own): which ones have a sentence of their own and which read
+        // as the plain "cannot use it" is decided there, the same for every
+        // client. A code the hub adds has to be added here and there.
+        let ownWords = [
+            "machine-offline": ModelCatalogText.machineOffline,
+            "machine-old-runner": ModelCatalogText.machineOldRunner,
+            "model-missing": ModelCatalogText.modelMissing,
+            "http-401": ModelCatalogText.badKey,
+            "http-403": ModelCatalogText.badKey,
+            "network": ModelCatalogText.unreachable,
+            "timeout": ModelCatalogText.unreachable,
+        ]
+        for (code, words) in ownWords {
+            #expect(ModelCatalogText.unavailableReason(code) == words)
+            #expect(words != ModelCatalogText.unavailable)
+        }
+        // No machine holds the key / not on the fixed route / the rest:
+        // the plain sentence, as on the web. So the two fallbacks the hub
+        // itself can write (`unreachable`, `unavailable`).
+        for code in ["no-key", "not-mounted", "http-404", "bad-response", "unreachable", "unavailable"] {
+            #expect(ModelCatalogText.unavailableReason(code) == ModelCatalogText.unavailable)
+        }
+        // A refused switch or new session: the row codes, or why this
+        // session cannot be moved.
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "model-missing") == ModelCatalogText.modelMissing)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "not-mounted") == ModelCatalogText.unavailable)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-before-catalog")
+            == ModelCatalogText.startedBeforeCatalog)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-locally")
+            == ModelCatalogText.startedLocally)
+    }
+
+    @Test func aModelTheGatewayStoppedListingIsGreyedWithItsOwnReason() {
+        // The hub lists a ticked model the gateway did not offer on its last
+        // read — greyed, `unavailableReason: 'model-missing'`. The row must
+        // not blame this machine.
+        let response = ClaudeModelsResponse(
+            success: true,
+            catalogRevision: 5,
+            availableModels: [
+                ClaudeModelSummary(value: "default", displayName: "a-small"),
+                ClaudeModelSummary(value: "src_aaaaaaaa:a-big", displayName: "A Big",
+                                  sourceId: "src_aaaaaaaa", sourceName: "Gateway A", available: true),
+                ClaudeModelSummary(value: "src_aaaaaaaa:a-gone", displayName: "A Gone",
+                                  sourceId: "src_aaaaaaaa", sourceName: "Gateway A",
+                                  available: false, unavailableReason: "model-missing"),
+            ]
+        )
+        let row = ClaudeModelCatalog.sessionOptions(
+            response: response, currentModel: nil, currentSourceId: nil
+        ).options.last
+        #expect(row?.disabled == true)
+        #expect(row?.disabledReason == ModelCatalogText.modelMissing)
+        // The create form's row says the same.
+        let form = ClaudeModelCatalog.newSessionOptions(
+            response: response, selectedModel: "auto", notListedSuffix: "x"
+        ).last
+        #expect(form?.disabled == true)
+        #expect(form?.disabledReason == row?.disabledReason)
     }
 }
 
