@@ -178,6 +178,18 @@ export const PRIMARY_ENTRY_PROBE_INTERVAL_MS = DEFAULT_PRIMARY_PROBE_INTERVAL_MS
 /** @deprecated Backward-compatible alias for `PRIMARY_ENTRY_PROBE_INTERVAL_MS`. */
 export const PRIMARY_ENTRY_RETRY_DELAY_MS = DEFAULT_PRIMARY_PROBE_INTERVAL_MS
 const MACHINE_UPDATE_ACK_TIMEOUT_MS = 5_000
+/**
+ * How long an update of the machine's metadata or state is kept up, at most,
+ * when no deadline is given for it. One attempt may wait
+ * `MACHINE_UPDATE_ACK_TIMEOUT_MS` for the hub's acknowledgement, and a hub
+ * that is away makes an attempt fail at once: without a deadline of its own
+ * the update would be tried again every quarter of a second to a second for as
+ * long as the runner runs, once per call made (the keepalive makes one
+ * whenever this machine's CLI changed under it). Half a minute is longer than
+ * the hub takes to come back. An update given up is not lost for good where it
+ * matters: the runner's state is sent again whenever its own socket connects.
+ */
+export const MACHINE_UPDATE_DEADLINE_MS = 30_000
 
 export class ApiMachineClient {
     private socket!: Socket<ServerToClientEvents, ClientToServerEvents>
@@ -186,6 +198,7 @@ export class ApiMachineClient {
     private readonly injectedHubEntryManager?: HubEntryManager
     private readonly primaryProbeFetch?: typeof globalThis.fetch
     private readonly persistActiveHubEntry: boolean
+    private readonly updateDeadlineMs: number
     private hubEntryManager: HubEntryManager | null = null
     private ownsHubEntryManager = false
     private hubEntryUnsubscribe: (() => void) | null = null
@@ -240,11 +253,14 @@ export class ApiMachineClient {
             hubEntryManager?: HubEntryManager
             primaryProbeFetch?: typeof globalThis.fetch
             persistActiveHubEntry?: boolean
+            /** How long an update of the machine's metadata or state is kept up when no deadline is given for it (`MACHINE_UPDATE_DEADLINE_MS`; tests pass a shorter one). */
+            updateDeadlineMs?: number
         } = {}
     ) {
         this.injectedHubEntryManager = deps.hubEntryManager
         this.primaryProbeFetch = deps.primaryProbeFetch
         this.persistActiveHubEntry = deps.persistActiveHubEntry ?? false
+        this.updateDeadlineMs = deps.updateDeadlineMs ?? MACHINE_UPDATE_DEADLINE_MS
         this.initialRelayEntry = this.currentHubEntry()
 
         this.pathPolicy = new MachinePathPolicy({
@@ -885,6 +901,8 @@ export class ApiMachineClient {
     private createUpdateAbortScope(options?: { signal?: AbortSignal; timeoutMs?: number }): {
         signal: AbortSignal
         deadlineAt: number | null
+        /** The deadline the update was given, in ms from its start: the caller's, or the client's own. */
+        timeoutMs: number
         cleanup: () => void
     } {
         const controller = new AbortController()
@@ -895,16 +913,19 @@ export class ApiMachineClient {
             this.shutdownAbortController.signal.addEventListener('abort', onAbort, { once: true })
             options?.signal?.addEventListener('abort', onAbort, { once: true })
         }
+        // Every update has a deadline: the one given for it, or the client's own.
+        const timeoutMs = options?.timeoutMs ?? this.updateDeadlineMs
         let deadlineAt: number | null = null
         let timeoutHandle: ReturnType<typeof setTimeout> | null = null
-        if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
-            deadlineAt = Date.now() + options.timeoutMs
-            timeoutHandle = setTimeout(onAbort, options.timeoutMs)
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+            deadlineAt = Date.now() + timeoutMs
+            timeoutHandle = setTimeout(onAbort, timeoutMs)
             timeoutHandle.unref?.()
         }
         return {
             signal: controller.signal,
             deadlineAt,
+            timeoutMs,
             cleanup: () => {
                 if (timeoutHandle) {
                     clearTimeout(timeoutHandle)
@@ -914,6 +935,14 @@ export class ApiMachineClient {
                 options?.signal?.removeEventListener('abort', onAbort)
             }
         }
+    }
+
+    /** Why an update that was not taken is no longer being tried: the runner is stopping, or the hub did not take it in time. */
+    private sayWhyAnUpdateEnded(event: 'machine-update-metadata' | 'machine-update-state', timeoutMs: number): string {
+        return this.shutdownAbortController.signal.aborted
+            ? `[API MACHINE] ${event} is no longer tried: the runner is stopping`
+            : `[API MACHINE] ${event} is no longer tried: the hub did not take it within ${timeoutMs} ms`
+                + (event === 'machine-update-state' ? ' (it is sent again whenever this runner\'s own socket connects)' : '')
     }
 
     async updateMachineMetadata(
@@ -964,7 +993,7 @@ export class ApiMachineClient {
             })
         } catch (error) {
             if (scope.signal.aborted) {
-                logger.debug('[API MACHINE] Aborted machine-update-metadata due to shutdown or deadline')
+                logger.debug(this.sayWhyAnUpdateEnded('machine-update-metadata', scope.timeoutMs))
                 return
             }
             throw error
@@ -1021,7 +1050,7 @@ export class ApiMachineClient {
             })
         } catch (error) {
             if (scope.signal.aborted) {
-                logger.debug('[API MACHINE] Aborted machine-update-state due to shutdown or deadline')
+                logger.debug(this.sayWhyAnUpdateEnded('machine-update-state', scope.timeoutMs))
                 return
             }
             throw error

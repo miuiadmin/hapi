@@ -16,8 +16,12 @@ import {
     isNetworkFailoverError,
     normalizeHubEntryUrl,
     readActiveHubEntryFile,
+    resolveDynamicModelRelayUrl,
     resolveFailoverThreshold,
+    setSharedHubEntryManager,
+    resetSharedHubEntryManagerForTests,
     writeActiveHubEntryFile,
+    HUB_ENTRY_ENV_VAR,
     type HubEntryChangeReason,
 } from './hubEntryManager'
 
@@ -411,5 +415,67 @@ describe('HubEntryManager', () => {
         } finally {
             rmSync(tmpDir, { recursive: true, force: true })
         }
+    })
+})
+
+describe('resolveDynamicModelRelayUrl', () => {
+    const primary = 'https://primary.example'
+    const fallback = 'https://fallback-a.example'
+    const CALL = '/cli/model-call/claude/src_aaaaaaaa/v1/messages'
+    let previousEntry: string | undefined
+
+    beforeEach(() => {
+        previousEntry = process.env[HUB_ENTRY_ENV_VAR]
+        resetSharedHubEntryManagerForTests()
+    })
+
+    afterEach(() => {
+        resetSharedHubEntryManagerForTests()
+        if (previousEntry === undefined) delete process.env[HUB_ENTRY_ENV_VAR]
+        else process.env[HUB_ENTRY_ENV_VAR] = previousEntry
+    })
+
+    /** This process's view of the hub: the primary and one fallback, with nothing on disk. */
+    function knowTheRing(): HubEntryManager {
+        const manager = new HubEntryManager({ primaryUrl: primary, fallbackUrlsEnv: fallback, enablePrimaryProbe: false, stateFilePath: null })
+        setSharedHubEntryManager(manager)
+        return manager
+    }
+
+    it('puts a relayed address on the entry the runner is on now, when the entry the address was built on is one of the ring\'s', () => {
+        const manager = knowTheRing()
+        process.env[HUB_ENTRY_ENV_VAR] = primary
+        // The runner is on the primary, as the address was built.
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}`)).toBe(`${primary}${CALL}`)
+        // The runner moves to the fallback: the next call goes on there, from whichever entry it was built, with the rest as it was.
+        manager.selectEntry(fallback, 'external-sync')
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}?beta=true`)).toBe(`${fallback}${CALL}?beta=true`)
+        expect(resolveDynamicModelRelayUrl(`${fallback}${CALL}`)).toBe(`${fallback}${CALL}`)
+        // The runner is back on the primary.
+        manager.selectEntry(primary, 'primary-recovered')
+        expect(resolveDynamicModelRelayUrl(`${fallback}${CALL}`)).toBe(`${primary}${CALL}`)
+    })
+
+    it('leaves alone an address that is not on one of the ring\'s entries: a gateway reached directly, or an entry only the environment names', () => {
+        const manager = knowTheRing()
+        manager.selectEntry(fallback, 'external-sync')
+        // A gateway this machine holds the key for: not the hub's address at all.
+        expect(resolveDynamicModelRelayUrl('https://gw.example.com/v1/messages')).toBe('https://gw.example.com/v1/messages')
+        expect(resolveDynamicModelRelayUrl('/cli/model-call/claude/src_aaaaaaaa/v1/messages')).toBe('/cli/model-call/claude/src_aaaaaaaa/v1/messages')
+
+        // The environment names the entry the session's addresses were built on, and it is not one of this process's ring.
+        // The hub entry manager does not adopt such an entry as its own; the address is not moved to another hub either.
+        process.env[HUB_ENTRY_ENV_VAR] = 'https://elsewhere.example'
+        expect(manager.getEntries()).not.toContain('https://elsewhere.example')
+        expect(resolveDynamicModelRelayUrl('https://elsewhere.example/cli/model-call/claude/src_aaaaaaaa/v1/messages'))
+            .toBe('https://elsewhere.example/cli/model-call/claude/src_aaaaaaaa/v1/messages')
+    })
+
+    it('follows a resolver given outright, and leaves the address alone when it has nothing to say', () => {
+        knowTheRing()
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}`, () => fallback)).toBe(`${fallback}${CALL}`)
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}`, () => null)).toBe(`${primary}${CALL}`)
+        // Only a hub relay address is ever rewritten.
+        expect(resolveDynamicModelRelayUrl('https://gw.example.com/v1/messages', () => fallback)).toBe('https://gw.example.com/v1/messages')
     })
 })

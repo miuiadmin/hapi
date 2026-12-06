@@ -236,6 +236,35 @@ describe('deframingFetch', () => {
         await vi.waitFor(() => expect(hub.state.cancelled).toBe(1))
         expect((await reader.read()).done).toBe(true)
     })
+
+    it('a call the agent gives up on in the middle of the answer is let go cleanly — the agent is gone — and the hub is no longer read', async () => {
+        const hub = heldOpenHub()
+        const agent = new AbortController()
+        const pending = deframingFetch(hub.realFetch)('https://hub.example.com/x', { signal: agent.signal })
+        hub.say(head(200, { 'content-type': 'text/event-stream' }), data('first'))
+        const response = await pending
+        const reader = response.body!.getReader()
+        expect(new TextDecoder().decode((await reader.read()).value)).toBe('first')
+
+        // The agent cancels (the signal the session's proxy holds for the turn): this is not the hub's doing.
+        // What is left of the answer is let go and the body simply ends; nobody is reading it any more.
+        agent.abort()
+        await vi.waitFor(() => expect(hub.state.cancelled).toBe(1))
+        expect((await reader.read()).done).toBe(true)
+    })
+
+    it('the hub trailing off in the middle of the answer, by contrast, makes the body fail rather than end', async () => {
+        // (Said next to the test above so that the two are not confused: a hub that trails off is an error.)
+        const hub = heldOpenHub()
+        const pending = deframingFetch(hub.realFetch)('https://hub.example.com/x')
+        hub.say(head(200, { 'content-type': 'text/event-stream' }), data('first'))
+        const response = await pending
+        const reader = response.body!.getReader()
+        expect(new TextDecoder().decode((await reader.read()).value)).toBe('first')
+
+        hub.close()
+        await expect(reader.read()).rejects.toThrow('the call through the hub was cut before the gateway said it was done')
+    })
 })
 
 describe('deframingFetch: an answer that ends before any head', () => {

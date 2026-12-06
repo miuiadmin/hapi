@@ -366,6 +366,53 @@ describe('SessionModelProxy', () => {
         await expect(res.text()).rejects.toThrow()
     })
 
+    it('a framed answer whose response the hub ends cleanly, without the frame that says the call ended, is cut too: what came is delivered, then the agent\'s connection is broken — never a finished answer', async () => {
+        // The connection to the hub need not break for the answer to be cut: a hub that stops, or something between
+        // it and this machine, can end the response as a well-formed one. What says the call is over is the hub's
+        // END frame, and only that.
+        const wholeFrame = relayData('event: message_start\n')
+        for (const [lastWords, wholeFrameCame] of [[wholeFrame, true], [wholeFrame.subarray(0, 9), false]] as const) {
+            const hub = await startUpstream((_req, res) => {
+                res.writeHead(200, { 'content-type': FRAMED })
+                res.write(relayHead(200, { 'content-type': 'text/event-stream' }))
+                // No END frame; the response is ended as any complete one is.
+                res.end(lastWords)
+            })
+            const proxy = await SessionModelProxy.start({
+                claude: { baseUrl: hub, authEnvName: 'ANTHROPIC_AUTH_TOKEN', apiKey: 'sess-token-0123456789abcdef' },
+            })
+            proxies.push(proxy)
+
+            let res: Response
+            let failed: unknown
+            try {
+                res = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${proxy.token}` },
+                    body: '{}',
+                })
+            } catch (error) {
+                failed = error
+            }
+            if (failed !== undefined) {
+                // Not one byte of the answer had gone out when the cut came (no whole frame came, so the head of the
+                // response was still unsent): the agent's request fails outright. An error too — never an answer.
+                expect(wholeFrameCame).toBe(false)
+                expect(failed).toBeInstanceOf(Error)
+                continue
+            }
+            // The head came, so the agent has the gateway's status.
+            expect(res!.status).toBe(200)
+            const reader = res!.body!.getReader()
+            if (wholeFrameCame) {
+                // A whole data frame came before the end: it is delivered as the gateway's...
+                expect(new TextDecoder().decode((await reader.read()).value)).toBe('event: message_start\n')
+            }
+            // ...and then the connection is cut. Half a frame is passed on as nothing.
+            await expect(reader.read()).rejects.toThrow()
+        }
+    })
+
     it('blocks self-forwarding loops (502) and never leaks keys in 502 error bodies', async () => {
         const proxy = await SessionModelProxy.start()
         proxies.push(proxy)

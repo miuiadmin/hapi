@@ -812,9 +812,15 @@ export function getActiveHubBaseUrl(explicitApiUrl?: string): string {
 
 /**
  * Dynamically rewrites a Hub model-relay URL (`<hubEntry>/cli/model-call/...`)
- * to use the currently active Hub entry when the original prefix belongs to this
- * process's configured Hub entries (or when an explicit resolver is supplied).
- * Direct (non-relayed) gateway URLs are returned unchanged.
+ * to use the currently active Hub entry when the original prefix is one of
+ * this process's configured Hub entries (or when an explicit resolver is
+ * supplied). Direct (non-relayed) gateway URLs are returned unchanged.
+ *
+ * Only an entry of this process's own ring is followed to another one. An
+ * address built on an entry the environment names but the ring does not hold
+ * is left as it is: the manager does not adopt such an entry as its own
+ * either (see the constructor), and a call that was planned for that hub is
+ * not sent to a different one in its stead.
  */
 export function resolveDynamicModelRelayUrl(
     upstreamUrl: string,
@@ -836,11 +842,7 @@ export function resolveDynamicModelRelayUrl(
     }
 
     const manager = getSharedHubEntryManager()
-    const envHubEntry = process.env[HUB_ENTRY_ENV_VAR]
-        ? normalizeHubEntryUrl(process.env[HUB_ENTRY_ENV_VAR])
-        : ''
     const isKnownHubPrefix = manager.getEntries().includes(prefix)
-        || (envHubEntry !== '' && prefix === envHubEntry)
 
     if (!isKnownHubPrefix) {
         return upstreamUrl

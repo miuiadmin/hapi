@@ -290,6 +290,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
    * stop must not be cut off by it, nor end as exit code 1.
    */
   let shutdownFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Whether the cleanup has begun: the fallback's line says which it found — a start that never got that far, or a cleanup still waiting. */
+  let cleanupStarted = false;
   let resolvesWhenShutdownRequested = new Promise<({ source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string })>((resolve) => {
     requestShutdown = (source, errorMessage) => {
       logger.debug(`[RUNNER RUN] Requesting shutdown (source: ${source}, errorMessage: ${errorMessage})`);
@@ -299,7 +301,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       if (shutdownFallbackTimer !== null) clearTimeout(shutdownFallbackTimer);
       shutdownFallbackTimer = setTimeout(async () => {
         shutdownFallbackTimer = null;
-        logger.debug('[RUNNER RUN] Startup malfunctioned, forcing exit with code 1');
+        logger.debug(cleanupStarted
+          ? '[RUNNER RUN] The cleanup has not finished one second after the shutdown was asked for — a step is still waiting, as it does when the hub cannot be reached; forcing exit with code 1'
+          : '[RUNNER RUN] Startup malfunctioned, forcing exit with code 1');
 
         // Give time for logs to be flushed
         await new Promise(resolve => setTimeout(resolve, 100))
@@ -2495,6 +2499,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
     // Setup signal handlers
     const cleanupAndShutdown = async (source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string) => {
+      cleanupStarted = true;
       logger.debug(`[RUNNER RUN] Starting proper cleanup (source: ${source}, errorMessage: ${errorMessage})...`);
 
       // Clear health check interval
