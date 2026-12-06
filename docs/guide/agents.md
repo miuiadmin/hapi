@@ -377,6 +377,17 @@ npm install -g @deepseek-ai/dsh@0.2.0-rc.2
 hapi dsh
 ```
 
+### Interactive questions
+
+With the official `dsh --profile acp` launch, DSH asks through the existing HAPI
+question card and waits in the same turn until you answer, skip, or stop. This
+uses DSH's native question tool rather than a timed MCP tool call. There is no
+new Hub setting or change to your DSH profile. The installed DSH must provide
+`@deepseek-ai/dsh-tool-ask-user` and the native question service (verified with
+`0.2.2-rc.5`). A custom ACP command keeps its existing behavior; if it wraps the
+official CLI and forwards `--patch`, opt in with `HAPI_DSH_NATIVE_QUESTIONS=1`.
+Set `HAPI_DSH_NATIVE_QUESTIONS=0` to disable the integration.
+
 The standalone legacy demo is still published as `@deepseek-ai/dsh-acp-demo`; use
 it through an explicit override and an exact version such as `0.1.0-rc.7` rather
 than npm's stale `latest` tag:

@@ -226,6 +226,29 @@ describe('AcpPermissionHandler questions for the user', () => {
         expect(handler.hasPendingRequests()).toBe(false)
     })
 
+    it('keeps native questions through early permission cleanup and cancels only the aborted request', async () => {
+        const { client, handler } = setupWithHandler('yolo')
+        const a = new AbortController()
+        const b = new AbortController()
+        const left = handler.askUserUntilCancelled(questionInput, a.signal)
+        const right = handler.askUserUntilCancelled(questionInput, b.signal)
+        const state = () => client.updateAgentState.mock.calls.reduce((state, [apply]) => apply(state), {} as any)
+        const [leftId, rightId] = Object.keys(state().requests)
+        expect(leftId).toBeTruthy()
+        expect(rightId).toBeTruthy()
+
+        await handler.cancelAll('Stopping ACP approvals', { keepNativeQuestions: true })
+        expect(Object.keys(state().requests)).toEqual([leftId, rightId])
+        a.abort()
+        await expect(left).resolves.toMatchObject({ status: 'canceled' })
+        expect(Object.keys(state().requests)).toEqual([rightId])
+        expect(state().completedRequests[leftId]).toMatchObject({ status: 'canceled', decision: 'abort' })
+        await answerQuestion(client, { id: rightId, approved: true, answers: { '0': ['RED', '雨'] } })
+        await expect(right).resolves.toEqual({ status: 'answered', answers: [{ id: '0', selected: ['RED'], custom: '雨' }] })
+        b.abort()
+        expect(state().completedRequests[rightId]).toMatchObject({ status: 'approved' })
+    })
+
     it('cancels an open question even when replying to a permission request fails', async () => {
         const { backend, handler, request } = setupWithHandler('request-review', {
             autoApprovalRules: { alwaysToolNameHints: [], alwaysToolIdHints: [] }

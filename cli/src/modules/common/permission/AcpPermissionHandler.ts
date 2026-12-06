@@ -305,6 +305,7 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
     /** Synthetic ask-user escalations (MCP ask_user_question bridge). Keyed by
      * the same request id registered in the agent-state pending map; resolved
      * from Permission responses that carry `answers`. */
+    private readonly nativeAskIds = new Set<string>()
     private readonly askUserResolvers = new Map<string, (outcome: AcpAskUserOutcome) => void>()
     private readonly pendingBackendRequests = new Map<string, PermissionRequest>()
     private readonly userWaitEnds = new Map<string, () => void>()
@@ -529,16 +530,43 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
                     filter: (toolName) => toolName === 'ask_user_question'
                 });
             }
-            const id = `askuser-${randomUUID()}`
-            this.askUserResolvers.set(id, resolve)
-            this.addPendingRequest(id, 'ask_user_question', idOrInput, {
-                resolve: () => {},
-                reject: (error) => {
-                    this.askUserResolvers.delete(id)
-                    resolve({ status: 'canceled', reason: error.message })
-                }
-            }, toolCallId)
+            this.registerAskUser(idOrInput, resolve, toolCallId)
         })
+    }
+
+    /** Native questions have no deadline; only this request's own signal can
+     * cancel its card. Do not supersede a distinct, concurrent native call. */
+    askUserUntilCancelled(input: unknown, signal: AbortSignal): Promise<AcpAskUserOutcome> {
+        if (signal.aborted) return Promise.resolve({ status: 'canceled' })
+        return new Promise(resolve => {
+            const cancelled = () => {
+                if (!this.askUserResolvers.has(id)) return
+                this.pendingRequests.get(id)?.reject(new Error('Question cancelled'))
+                this.pendingRequests.delete(id)
+                this.finalizeRequest(id, { status: 'canceled', reason: 'Question cancelled', decision: 'abort' })
+            }
+            const id = this.registerAskUser(input, outcome => {
+                this.nativeAskIds.delete(id)
+                signal.removeEventListener('abort', cancelled)
+                resolve(outcome)
+            })
+            this.nativeAskIds.add(id)
+            signal.addEventListener('abort', cancelled, { once: true })
+            if (signal.aborted) cancelled()
+        })
+    }
+
+    private registerAskUser(input: unknown, resolve: (outcome: AcpAskUserOutcome) => void, toolCallId?: string): string {
+        const id = `askuser-${randomUUID()}`
+        this.askUserResolvers.set(id, resolve)
+        this.addPendingRequest(id, 'ask_user_question', input, {
+            resolve: () => {},
+            reject: (error) => {
+                this.askUserResolvers.delete(id)
+                resolve({ status: 'canceled', reason: error.message })
+            }
+        }, toolCallId)
+        return id
     }
 
     protected async handlePermissionResponse(
@@ -652,7 +680,7 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
         return this.pendingBackendRequests.size > 0 || this.userQuestions.size > 0
     }
 
-    async cancelAll(reason: string): Promise<void> {
+    async cancelAll(reason: string, options?: { keepNativeQuestions?: boolean }): Promise<void> {
         // Questions first: answering them cannot fail, while a permission
         // reply can throw once the agent process is gone.
         const questions = Array.from(this.userQuestions.entries())
@@ -670,7 +698,8 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
         this.cancelPendingRequests({
             completedReason: reason,
             rejectMessage: reason,
-            decision: 'abort'
+            decision: 'abort',
+            filter: options?.keepNativeQuestions ? (_tool, id) => !this.nativeAskIds.has(id) : undefined,
         })
     }
 }

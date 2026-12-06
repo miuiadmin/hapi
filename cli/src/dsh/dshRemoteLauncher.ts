@@ -1,4 +1,5 @@
 import React from 'react'
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { RPC_METHODS } from '@hapi/protocol'
 import { logger } from '@/ui/logger'
@@ -18,6 +19,7 @@ import type { AcpConfigOptionDescriptor } from '@/agent/backends/acp'
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
 import { isPeerToolsDisabled, withPeerToolsPreference } from '@/modules/common/peerTools'
 import { createDshBackend } from './utils/dshBackend'
+import { shouldUseDshNativeQuestions, startDshQuestionBridge, type DshQuestionBridge } from './utils/dshQuestionBridge'
 import {
     managedDshOverlayPath,
     withCatalogDshOverlayEnv,
@@ -112,6 +114,8 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     private respawnInProgress = false
     /** HAPI MCP bridge HTTP server; mounted into every (re)established session. */
     private happyServer: { stop: () => void } | null = null
+    private questionBridge: DshQuestionBridge | null = null
+    private readonly questionTokens = new WeakMap<NonNullable<DshRemoteLauncher['backend']>, string>()
     /** ACP form of the hapi MCP bridge servers (name/command/args/env). */
     private acpMcpServers: McpServerStdio[] = []
     /** Answers, right before a message is dispatched, whether the dsh child
@@ -296,26 +300,29 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         // Peer-tools gating matches the other flavors: the backend env gets
         // the session's captured preference, and buildHapiMcpBridge itself
         // drops list_peers from the auto-approved shortlist when disabled.
+        if (shouldUseDshNativeQuestions(process.env)) {
+            this.questionBridge = await startDshQuestionBridge({
+                authorize: (token, sessionId) => !!this.backend && !!this.permissionHandler && !this.shouldExit
+                    && !this.abortController.signal.aborted && !this.abortCompletion
+                    && this.questionTokens.get(this.backend) === token
+                    && (sessionId === undefined || sessionId === this.acpSessionId),
+                ask: (input, signal) => this.permissionHandler!.askUserUntilCancelled(input, signal),
+            })
+        }
         const { server: happyServer, mcpServers } = await buildHapiMcpBridge(this.session.client, {
             enableChangeTitle: false,
             skillLookup: { workingDirectory: this.session.path, flavor: 'dsh' },
-            // DSH's automation-only ACP profile omits its native ask-user
-            // tool (no UI to answer over raw ACP). The MCP bridge provides
-            // `ask_user_question` instead; the questions surface through the
-            // permission bridge as the interactive AskUserQuestion card on
-            // every HAPI client, and the answer batch returns to the model
-            // in-band as the tool result. The closure reads the CURRENT
-            // handler: establishBackend swaps it on every respawn, and the
-            // tool can only run once a session exists.
-            askUserTool: {
-                escalate: async (input) => {
+            // Keep the old bridge only for explicitly configured ACP adapters
+            // that do not use the official DSH Cordis profile.
+            ...(!this.questionBridge ? { askUserTool: {
+                escalate: async (input: unknown) => {
                     const handler = this.permissionHandler
                     if (!handler) {
                         return { status: 'canceled' as const, reason: 'DSH session is not established' }
                     }
                     return await handler.askUser(input)
                 }
-            }
+            } } : {})
         })
         this.happyServer = happyServer
         this.acpMcpServers = toAcpMcpServers(mcpServers)
@@ -865,6 +872,17 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.messageBuffer.addMessage(message, 'status')
     }
 
+    private createBackend(env: NodeJS.ProcessEnv): NonNullable<DshRemoteLauncher['backend']> {
+        const bridge = this.questionBridge
+        const token = bridge ? randomUUID() : null
+        const backend = createDshBackend(env, {
+            permissionMode: this.opts.permissionMode,
+            ...(bridge && token ? { questionBridge: { patchPath: bridge.patchPath, url: bridge.url, token } } : {}),
+        })
+        if (token) this.questionTokens.set(backend, token)
+        return backend
+    }
+
     private resolveBackendEnv(includeCatalog = true): NodeJS.ProcessEnv {
         const machineOverlayPath = managedDshOverlayPath(join(configuration.happyHomeDir, 'agent-model-config'))
         const peerEnv = withPeerToolsPreference(this.session.client.peerToolsDisabled ?? isPeerToolsDisabled())
@@ -940,7 +958,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             if (this.reloadGate?.isCandidateCoolingDown(generation)) throw new Error('The updated DSH is cooling down after a failed restore; try again shortly')
         }
         const catalogRevision = opts.prepared ? opts.prepared.catalogRevision : this.pendingCatalogRevision
-        const backend = opts.prepared?.backend ?? createDshBackend(env, { permissionMode: this.opts.permissionMode })
+        const backend = opts.prepared?.backend ?? this.createBackend(env)
         if (this.catalogOverlayPath) {
             logger.debug('[dsh-acp] starting dsh with the model catalog routes', {
                 revision: catalogRevision,
@@ -1176,7 +1194,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.session.sendSessionEvent({ type: 'message', message: statusMessage })
         this.messageBuffer.addMessage(statusMessage, 'status')
         const prepared = {
-            backend: createDshBackend(env, { permissionMode: this.opts.permissionMode }),
+            backend: this.createBackend(env),
             fingerprint,
             generation,
             catalogFixedProxy: this.pendingCatalogFixedProxy,
@@ -1368,6 +1386,9 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     }
 
     protected async cleanup(): Promise<void> {
+        const bridge = this.questionBridge
+        this.questionBridge = null
+        await bridge?.stop().catch(error => logger.debug('[dsh-acp] question bridge cleanup failed', error))
         this.clearAbortHandlers(this.session.client.rpcHandlerManager)
         this.reloadGate = null
         await this.permissionHandler?.cancelAll('Session ended')
@@ -1633,8 +1654,10 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.armModelsReadiness().reject(new Error('DSH session is stopped; it will resume on the next turn'))
         let confirmed = false
         try {
-            // Release pending approval requests as close drains the session.
-            const cancellingPermissions = this.retiringPermissionHandler?.cancelAll('User aborted')
+            // Release ACP approvals so close can drain, while DSH itself
+            // cancels native question waits. Returning an error to the tool
+            // before the DSH turn aborts could let the model continue briefly.
+            const cancellingPermissions = this.retiringPermissionHandler?.cancelAll('User aborted', { keepNativeQuestions: true })
             void cancellingPermissions?.catch(error => logger.debug('[dsh-acp] Stop permission cleanup failed', error))
             try {
                 await backend.closeSessionForStop(id)
@@ -1654,8 +1677,10 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                 }
             }
         } finally {
+            const retired = this.retiringPermissionHandler
             this.retiringBackend = null
             this.retiringPermissionHandler = null
+            if (!this.unconfirmedRetirement) await retired?.cancelAll('User aborted')
         }
     }
 

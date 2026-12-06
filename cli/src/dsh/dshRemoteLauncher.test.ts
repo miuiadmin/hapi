@@ -24,7 +24,7 @@ const harness = vi.hoisted(() => ({
     // backend from its replacement apart.
     backend: null as Record<string, ReturnType<typeof vi.fn>> | null,
     backends: [] as Array<Record<string, ReturnType<typeof vi.fn>>>,
-    createCalls: [] as Array<{ env?: Record<string, string | undefined>; opts?: { permissionMode?: string } }>,
+    createCalls: [] as Array<{ env?: Record<string, string | undefined>; opts?: Parameters<typeof import('./utils/dshBackend').createDshBackend>[1] }>,
     newSessionConfig: null as unknown,
     newSessionCalls: [] as unknown[],
     promptSessionIds: [] as string[],
@@ -118,7 +118,7 @@ vi.mock('./utils/dshBackend', async (importOriginal) => {
     const actual = await importOriginal<typeof import('./utils/dshBackend')>()
     return {
         ...actual,
-        createDshBackend: vi.fn((env?: unknown, opts?: { permissionMode?: string }) => {
+        createDshBackend: vi.fn((env?: unknown, opts?: Parameters<typeof actual.createDshBackend>[1]) => {
             harness.createCalls.push({
                 env: env as Record<string, string | undefined> | undefined,
                 opts
@@ -382,6 +382,7 @@ function createSessionWithMode(mode?: DshMode) {
 
 describe('DshRemoteLauncher', () => {
     afterEach(() => {
+        vi.unstubAllEnvs()
         harness.backend = null
         harness.backends = []
         harness.createCalls = []
@@ -2378,7 +2379,10 @@ describe('DshRemoteLauncher', () => {
         expect([...lines]).not.toContain('Turn truncated: context limit reached')
     })
 
-    it('mounts the hapi MCP bridge servers on the ACP session', async () => {
+    it('mounts the other MCP tools without a second ask tool on official DSH', async () => {
+        vi.stubEnv('HAPI_DSH_NATIVE_QUESTIONS', undefined)
+        vi.stubEnv('HAPI_DSH_ACP_COMMAND', undefined)
+        vi.stubEnv('HAPI_DSH_ACP_ARGS_JSON', undefined)
         const { buildHapiMcpBridge } = await import('@/codex/utils/buildHapiMcpBridge')
         const stop = vi.fn()
         vi.mocked(buildHapiMcpBridge).mockResolvedValueOnce({
@@ -2395,7 +2399,11 @@ describe('DshRemoteLauncher', () => {
         expect(buildHapiMcpBridge).toHaveBeenCalledWith(session.client, {
             enableChangeTitle: false,
             skillLookup: { workingDirectory: '/tmp/dsh-test', flavor: 'dsh' },
-            askUserTool: { escalate: expect.any(Function) }
+        })
+        expect(harness.createCalls[0].opts?.questionBridge).toEqual({
+            patchPath: expect.stringMatching(/hapi-dsh-questions-.*[\\/]patch\.yml$/),
+            url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/question$/),
+            token: expect.any(String),
         })
         expect(harness.newSessionCalls[0]).toEqual({
             cwd: '/tmp/dsh-test',
@@ -2410,11 +2418,9 @@ describe('DshRemoteLauncher', () => {
         expect(stop).toHaveBeenCalled()
     })
 
-    it('routes the MCP ask_user_question escalation through the permission bridge', async () => {
-        // DSH's ACP profile ships no native ask-user tool; the bridge tool
-        // escalates through the CURRENT permission handler so every client
-        // renders the interactive AskUserQuestion card. The captured
-        // askUserTool callback is what the MCP server invokes.
+    it('retains MCP ask fallback for explicitly configured ACP adapters', async () => {
+        vi.stubEnv('HAPI_DSH_NATIVE_QUESTIONS', undefined)
+        vi.stubEnv('HAPI_DSH_ACP_COMMAND', '/custom/dsh-adapter')
         const { buildHapiMcpBridge } = await import('@/codex/utils/buildHapiMcpBridge')
         let escalate: ((input: unknown) => Promise<unknown>) | undefined
         vi.mocked(buildHapiMcpBridge).mockImplementationOnce(
