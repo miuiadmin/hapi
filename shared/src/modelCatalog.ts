@@ -512,12 +512,20 @@ export const ModelLaunchPlanSchema = z.object({
 export type ModelLaunchPlan = z.infer<typeof ModelLaunchPlanSchema>
 
 // ---------------------------------------------------------------------------
-// Runner -> wrapper process: what the session's proxy is given. The one place
-// outside the machine's own configuration files where a key value is: in the
-// wrapper's memory, handed over in its environment and dropped from there as
-// soon as it is read — never written anywhere. A gateway that is not on this
-// machine has the hub's entry for its address and the session's token where
-// its key would be, with `framed` set: the entry's answer comes in frames.
+// Runner -> wrapper process: what the session's proxy is given. The plan is
+// handed over on the wrapper's standard input, which the runner ends — not in
+// its environment, which stays readable for as long as the process lives and
+// so is no place for the session's token the plan carries. The environment
+// holds only what is no secret: the hub's entry, and, where the runner has
+// more than one, the table of its entries. The one place outside the
+// machine's own configuration files where a key value can be is the wrapper's
+// memory (this machine's own Claude Code key when the plan asks for it, or
+// the keys of a plan from a hub of the previous build), and it is written
+// nowhere. A gateway that is not on this machine has the hub's entry for its
+// address and the session's token where its key would be, with `framed` set:
+// the entry's answer comes in frames. During the upgrade window a wrapper
+// that a runner of the previous build started still takes the plan from its
+// environment once and drops it from there.
 // ---------------------------------------------------------------------------
 
 export const SessionLaunchPlanSchema = z.object({
