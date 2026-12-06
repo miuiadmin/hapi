@@ -411,7 +411,7 @@ describe('RpcGateway with the model catalog', () => {
         const planned: unknown[] = []
         gateway.setSpawnLaunchPlanner(async (context) => {
             planned.push(context)
-            return { launch, model: 'glm-5.4[1m]' }
+            return { launch, model: 'glm-5.4[1m]', sourceId: 'src_aaaaaaaa', ownGateway: true }
         })
 
         await gateway.spawnSession('machine-1', '/workspace', 'claude', 'src_aaaaaaaa:glm-5.4[1m]', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'session-9')

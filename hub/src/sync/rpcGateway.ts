@@ -94,6 +94,7 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
+import type { CatalogPlan } from './modelCatalogPlans'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
 // Codex can spend 30s awaiting startup after preflight and process creation.
@@ -127,7 +128,27 @@ export type SpawnLaunchPlanner = (context: {
     agent: AgentFlavor
     model?: string | null
     sessionId?: string
-}) => Promise<{ launch?: ModelLaunchPlan; model?: string | null } | null>
+}) => Promise<CatalogPlan | null>
+
+/**
+ * What the model catalog said about a session that was started. Carried back
+ * to the caller so the session's row can say what its process was started on:
+ * the catalog's answer is otherwise lost between the plan and the runner.
+ */
+export interface SpawnPlanOutcome {
+    /** The gateway the session's agent process runs on; null when it is not one of the catalog's. */
+    sourceId: string | null
+    /** The model the session had could not be used on its machine, and another was started instead. */
+    fallback?: { from: string; to: string; reasonCode?: string }
+    /** The model asked for cannot be used on its machine. */
+    unavailable?: { model: string; reasonCode: string }
+}
+
+const outcomeOf = (plan: CatalogPlan): SpawnPlanOutcome => ({
+    sourceId: plan.sourceId,
+    ...(plan.fallback ? { fallback: plan.fallback } : {}),
+    ...(plan.unavailable ? { unavailable: plan.unavailable } : {}),
+})
 
 export class RpcTargetMissingError extends Error {
     readonly code: 'handler-not-registered' | 'socket-disconnected' | 'foreign-namespace'
@@ -458,7 +479,12 @@ export class RpcGateway {
         /** Claude: resume the spawned child truncated to this entry uuid. */
         resumeSessionAt?: string
     ): Promise<
-        | { type: 'success'; sessionId: string }
+        | {
+            type: 'success'
+            sessionId: string
+            /** What the model catalog said about this start; absent when it said nothing. */
+            plan?: SpawnPlanOutcome
+        }
         | {
             type: 'error'
             message: string
@@ -470,11 +496,12 @@ export class RpcGateway {
     > {
         try {
             let launch: ModelLaunchPlan | undefined
+            let planned: CatalogPlan | null = null
             if (this.spawnLaunchPlanner && (agent === 'claude' || agent === 'dsh')) {
                 // The catalog only ever narrows what a session runs on. When it cannot
                 // answer, the session starts as it would have without it.
                 try {
-                    const planned = await this.spawnLaunchPlanner({
+                    planned = await this.spawnLaunchPlanner({
                         machineId,
                         agent,
                         model,
@@ -486,6 +513,7 @@ export class RpcGateway {
                     }
                 } catch {
                     launch = undefined
+                    planned = null
                 }
             }
             const result = await this.machineRpc(
@@ -521,7 +549,7 @@ export class RpcGateway {
             if (result && typeof result === 'object') {
                 const obj = result as Record<string, unknown>
                 if (obj.type === 'success' && typeof obj.sessionId === 'string') {
-                    return { type: 'success', sessionId: obj.sessionId }
+                    return { type: 'success', sessionId: obj.sessionId, ...(planned ? { plan: outcomeOf(planned) } : {}) }
                 }
                 if (obj.type === 'error' && typeof obj.errorMessage === 'string') {
                     const code = obj.code === 'agent_unavailable' || obj.code === 'outside_workspace_roots'

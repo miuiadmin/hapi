@@ -3179,7 +3179,8 @@ export class SessionCache {
             nextMetadata,
             session.metadataVersion,
             session.namespace,
-            { touchUpdatedAt: false }
+            // Written before the session's process starts, on its preallocated row: that row must stay adoptable.
+            { touchUpdatedAt: false, preservePreallocation: true }
         )
         if (result.result === 'error') {
             return

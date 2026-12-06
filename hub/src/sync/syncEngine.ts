@@ -194,6 +194,7 @@ export type {
     RpcReadFileResponse,
     RpcUploadFileResponse
 } from './rpcGateway'
+import type { SpawnPlanOutcome } from './rpcGateway'
 
 export type ResumeSessionResult =
     | { type: 'success'; sessionId: string }
@@ -5101,6 +5102,8 @@ export class SyncEngine {
             forkedFrom: sessionId,
             startedBy: 'runner',
             capabilities: source.metadata?.capabilities,
+            // The child starts on the parent's model: on the same gateway of the catalog, when that names one.
+            ...(source.metadata?.modelSourceId ? { modelSourceId: source.metadata.modelSourceId } : {}),
             conversationHistoryPoints: Object.fromEntries(
                 Object.entries(source.metadata?.conversationHistoryPoints ?? {})
                     .filter(([localId]) => copiedLocalIds.has(localId))
@@ -6560,8 +6563,20 @@ export class SyncEngine {
                 message: `Runner reported unexpected session id ${result.sessionId} (expected ${allocatedSessionId})`,
             }
         }
+        if (result.type === 'success') this.noteSpawnPlan(result.sessionId, result.plan)
 
         return result
+    }
+
+    /**
+     * A session that was just started says which gateway of the catalog its
+     * process runs on — the same field a model switch writes. Without it the
+     * row keeps only the agent's own model string once the first keepalive
+     * came in, and a reopen would look for that name on the machine's own
+     * gateway first.
+     */
+    private noteSpawnPlan(sessionId: string, plan: SpawnPlanOutcome | undefined): void {
+        if (plan?.sourceId) this.sessionCache.setModelSourceId(sessionId, plan.sourceId)
     }
 
     /**
@@ -7793,6 +7808,7 @@ export class SyncEngine {
                 }
             }
 
+            this.noteSpawnPlan(spawnResult.sessionId, spawnResult.plan)
             const becameActive = await this.waitForSessionActive(spawnResult.sessionId)
             if (!becameActive) {
                 if (resumedStartingMode === 'pty') {
