@@ -76,5 +76,7 @@ enum LocalizedNoticeMapper {
         "That machine is offline",
         "That machine's hapi needs an update",
         "no longer listed",
+        "This session was started before the model list existed. Reopen it once to switch to a model of another gateway.",
+        "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway.",
     ]
 }

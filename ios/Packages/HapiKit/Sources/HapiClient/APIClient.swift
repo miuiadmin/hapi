@@ -15,41 +15,87 @@ public enum HTTPMethod: String, Sendable {
 
 /// A non-2xx hub response.
 ///
-/// Error bodies are JSON `{error, code?}` (`docs/api/client-contract/errors.md`).
-/// `code` carries the stable machine discriminator when present; per the web
-/// reference (`parseErrorCode`), a string `error` is used as a pseudo-code
-/// fallback — acceptable for logging, not for logic. `body` keeps the raw
-/// text for detail views.
+/// Error bodies are JSON `{error, code?, reasonCode?}`
+/// (`docs/api/client-contract/errors.md`). `code` carries the stable machine
+/// discriminator when present; per the web reference (`parseErrorCode`), a
+/// string `error` is used as a pseudo-code fallback — acceptable for
+/// logging, not for logic. `body` keeps the raw text for detail views.
 public struct APIError: Error, Equatable, Sendable {
     public let status: Int
     public let code: String?
     public let body: String?
+    /// `reasonCode` of the body: set when the hub refuses a model (`code`
+    /// `model_unavailable`), naming why — a catalog row's reason code, or
+    /// `session-started-before-catalog` / `session-started-locally` for a
+    /// session whose agent process cannot be moved to another gateway.
+    public let reasonCode: String?
+    /// The body's `error` sentence, when it has one.
+    public let message: String?
 
-    public init(status: Int, code: String? = nil, body: String? = nil) {
+    public init(
+        status: Int,
+        code: String? = nil,
+        body: String? = nil,
+        reasonCode: String? = nil,
+        message: String? = nil
+    ) {
+        // A JSON body supplied by hand reads like one from the wire.
+        let parsed = body.map { Self.parse(Data($0.utf8)) }
         self.status = status
         self.code = code
         self.body = body
+        self.reasonCode = reasonCode ?? parsed?.reasonCode
+        self.message = message ?? parsed?.message
     }
 
-    /// Parses a `{error, code?}` body. Non-JSON bodies yield `code == nil`.
+    /// Parses a `{error, code?, reasonCode?}` body. Non-JSON bodies yield
+    /// `code == nil`.
     public init(status: Int, responseBody: Data) {
         self.status = status
         self.body = responseBody.isEmpty ? nil : String(data: responseBody, encoding: .utf8)
-        var parsedCode: String?
-        if let value = try? HapiJSON.decoder.decode(JSONValue.self, from: responseBody),
-           case .object(let object) = value {
-            if case .string(let code)? = object["code"] {
-                parsedCode = code
-            } else if case .string(let error)? = object["error"] {
-                parsedCode = error
-            }
+        let parsed = Self.parse(responseBody)
+        self.code = parsed.code
+        self.reasonCode = parsed.reasonCode
+        self.message = parsed.message
+    }
+
+    private static func parse(_ responseBody: Data) -> (code: String?, reasonCode: String?, message: String?) {
+        guard let value = try? HapiJSON.decoder.decode(JSONValue.self, from: responseBody),
+              case .object(let object) = value else {
+            return (nil, nil, nil)
         }
-        self.code = parsedCode
+        let error = object["error"].flatMap {
+            if case .string(let value) = $0 { return value }
+            return nil
+        }
+        var code: String?
+        if case .string(let value)? = object["code"] {
+            code = value
+        } else if let error {
+            code = error
+        }
+        var reasonCode: String?
+        if case .string(let value)? = object["reasonCode"] {
+            reasonCode = value
+        }
+        return (code, reasonCode, error)
     }
 }
 
 extension APIError: LocalizedError {
+    /// What the user reads. The hub's refusal of a model (`code`
+    /// `model_unavailable`) is said in words by its `reasonCode`
+    /// (``ModelCatalogText/modelSwitchRefusal(reasonCode:)``) — the package's
+    /// English, which the app localizes — rather than by the hub's sentence.
+    /// Any other body with an `error` sentence uses that sentence (as the
+    /// web and Android do); the rest keep the `HTTP <status> (<code>)` line.
     public var errorDescription: String? {
+        if code == "model_unavailable" {
+            return ModelCatalogText.modelSwitchRefusal(reasonCode: reasonCode)
+        }
+        if let message, !message.isEmpty {
+            return message
+        }
         var description = "HTTP \(status)"
         if let code {
             description += " (\(code))"

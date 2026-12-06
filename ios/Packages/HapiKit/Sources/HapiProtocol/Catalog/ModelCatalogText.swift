@@ -21,6 +21,26 @@ public enum ModelCatalogText {
     /// The create form's mark on a selected model the catalog no longer
     /// offers (web `newSession.claudeModel.notListed`).
     public static let noLongerListed = "no longer listed"
+    /// `session-started-before-catalog`: the session's agent process was
+    /// started by a build that cannot be given a gateway whose key is on
+    /// another machine.
+    public static let startedBeforeCatalog =
+        "This session was started before the model list existed. Reopen it once to switch to a model of another gateway."
+    /// `session-started-locally`: the session was resumed from a terminal
+    /// (`hapi resume`), which gives its process no such gateway either.
+    public static let startedLocally =
+        "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway."
+
+    /// The words for a refused model switch, and for a refused new session
+    /// on such a model: the hub answers 409 `model_unavailable` with a
+    /// `reasonCode` (web `modelSwitchRefusalMessage`).
+    public static func modelSwitchRefusal(reasonCode: String?) -> String {
+        switch reasonCode {
+        case "session-started-before-catalog": return startedBeforeCatalog
+        case "session-started-locally": return startedLocally
+        default: return unavailableReason(reasonCode)
+        }
+    }
 
     /// The words for a catalog row's `unavailableReason` code. A code this
     /// build does not know falls back to the plain "cannot use it".

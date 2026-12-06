@@ -588,7 +588,7 @@ struct ChatInteractorTests {
             json: #"{"error":"Machine is offline"}"#)
         harness.interactor.attachments.add(preparedShot())
         #expect(await eventually { harness.interactor.attachments.items.first?.status == .failed })
-        #expect(harness.interactor.attachments.items.first?.errorMessage == "HTTP 503 (Machine is offline)")
+        #expect(harness.interactor.attachments.items.first?.errorMessage == "Machine is offline")
         harness.interactor.attachments.retry("att-1")
         #expect(await eventually { harness.interactor.attachments.allReady })
         #expect(harness.interactor.attachments.items.first?.errorMessage == nil)
@@ -1660,6 +1660,34 @@ struct ChatInteractorTests {
         try? await Task.sleep(for: .milliseconds(50))
         #expect(await inactive.performer.count("GET", pathSuffix: "/claude-models") == 0)
         #expect(inactive.interactor.claudeModels == .idle)
+    }
+
+    // MARK: Refused model switches
+
+    @Test func aRefusedModelSwitchIsNotifiedInWordsAndOtherFailuresReadAsBefore() async throws {
+        let refused = try await ChatInteractionHarness(detail: chatDetail(flavor: "claude", model: "sonnet"))
+        await refused.performer.serve(
+            "POST", "/api/sessions/sess-1/model", status: 409,
+            json: #"{"error":"This model cannot be used on this machine (machine-offline)","code":"model_unavailable","reasonCode":"machine-offline"}"#
+        )
+
+        refused.interactor.setModel("opus")
+
+        // The package's words for the reason code (the screen localizes
+        // them) — not the hub's English sentence, not `HTTP 409 (…)`.
+        #expect(await eventually { refused.events.contains { $0 == .notice("That machine is offline") } })
+        #expect(await eventually { !refused.interactor.configOpPending })
+
+        // Any other failure of the same call reads as it did.
+        let coded = try await ChatInteractionHarness(detail: chatDetail(flavor: "claude", model: "sonnet"))
+        await coded.performer.serve("POST", "/api/sessions/sess-1/model", status: 409, json: #"{"code":"session_inactive"}"#)
+        coded.interactor.setModel("opus")
+        #expect(await eventually { coded.events.contains { $0 == .notice("HTTP 409 (session_inactive)") } })
+
+        let sentence = try await ChatInteractionHarness(detail: chatDetail(flavor: "claude", model: "sonnet"))
+        await sentence.performer.serve("POST", "/api/sessions/sess-1/model", status: 503, json: #"{"error":"Machine is offline"}"#)
+        sentence.interactor.setModel("opus")
+        #expect(await eventually { sentence.events.contains { $0 == .notice("Machine is offline") } })
     }
 
     // MARK: Session lifecycle

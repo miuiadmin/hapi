@@ -24,7 +24,10 @@ extension APIClient {
 
     /// `POST /api/machines/:id/spawn`. The response is discriminated on
     /// `type`, not HTTP status — a failed spawn is still HTTP 200 with
-    /// `.error`.
+    /// `.error`. The one exception is a picked model the machine cannot use
+    /// (a catalog model of a gateway that is out of reach): the hub answers
+    /// 409 `{error, code: 'model_unavailable', reasonCode}`, which arrives
+    /// as an ``APIError`` carrying the `reasonCode`.
     public func spawnSession(machineId: String, _ spawn: SpawnRequest) async throws -> SpawnResponse {
         try await request(
             .post,

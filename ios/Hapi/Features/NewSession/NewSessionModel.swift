@@ -793,18 +793,35 @@ final class NewSessionModel {
                     self.persistOnSuccess(machineId: machineId, directory: directory)
                     self.onCreated(sessionId)
                 case .error(let message, let code, _):
-                    self.spawnError = Self.spawnErrorMessage(code: code, fallback: message)
+                    self.spawnError = Self.spawnErrorMessage(code: code, reasonCode: nil, fallback: message)
+                    if code == "model_unavailable" {
+                        self.refreshModelLists()
+                    }
                 }
             } catch let error as APIError {
                 self.spawnError = Self.spawnErrorMessage(
                     code: error.code,
+                    reasonCode: error.reasonCode,
                     fallback: error.errorDescription
                 )
+                if error.code == "model_unavailable" {
+                    // The hub refused the picked model — most likely its
+                    // gateway's machine went away after the list was drawn.
+                    // Say why, stay in the form, and read the list again.
+                    self.refreshModelLists()
+                }
             } catch {
                 self.spawnError = (error as? LocalizedError)?.errorDescription
                     ?? String(localized: "Failed to create session")
             }
         }
+    }
+
+    /// Reads the Claude and discovered-agent catalogs again, for a form
+    /// whose model list the hub just contradicted.
+    private func refreshModelLists() {
+        refreshClaudeModelsIfNeeded(force: true)
+        refreshAgentModelsIfNeeded(force: true)
     }
 
     // MARK: - Internals
@@ -998,9 +1015,9 @@ final class NewSessionModel {
     }
 
     /// Fetches the machine's Claude models once per machine (web
-    /// `useClaudeModels`). A failed fetch is not shown as an error: the
-    /// built-in presets stand in.
-    private func refreshClaudeModelsIfNeeded() {
+    /// `useClaudeModels`); `force` reads it again. A failed fetch is not
+    /// shown as an error: the built-in presets stand in.
+    private func refreshClaudeModelsIfNeeded(force: Bool = false) {
         guard form.agent == .claude else {
             claudeTask?.cancel()
             claudeFetchedForMachine = nil
@@ -1011,7 +1028,7 @@ final class NewSessionModel {
             claudeModels = .idle
             return
         }
-        if claudeFetchedForMachine == machineId, claudeModels != .idle {
+        if !force, claudeFetchedForMachine == machineId, claudeModels != .idle {
             return
         }
         claudeFetchedForMachine = machineId
@@ -1146,7 +1163,11 @@ final class NewSessionModel {
         prefsStore.clearDraft()
     }
 
-    private static func spawnErrorMessage(code: String?, fallback: String?) -> String {
+    /// The inline error for a refused create. The hub's refusal of a picked
+    /// model (`model_unavailable`, with a reason code) reads like the same
+    /// refusal in the session sheet; a hub sentence the catalog has a
+    /// translation for reads in the user's language.
+    private static func spawnErrorMessage(code: String?, reasonCode: String?, fallback: String?) -> String {
         switch code {
         case "runner_upgrade_required":
             return msgRunnerUpgradeRequired
@@ -1154,9 +1175,11 @@ final class NewSessionModel {
             return msgSelectedAgentUnavailable
         case "outside_workspace_roots":
             return msgDirectoryOutsideWorkspaceRoots
+        case "model_unavailable":
+            return LocalizedNoticeMapper.map(ModelCatalogText.modelSwitchRefusal(reasonCode: reasonCode))
         default:
             let trimmed = fallback?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return trimmed.isEmpty ? String(localized: "Failed to create session") : trimmed
+            return trimmed.isEmpty ? String(localized: "Failed to create session") : LocalizedNoticeMapper.map(trimmed)
         }
     }
 

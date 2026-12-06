@@ -490,6 +490,76 @@ struct ClaudeCatalogPickerTests {
     }
 }
 
+/// What the user reads when the hub refuses a model (a switch in the
+/// session sheet, a new session from the create form) or any other call
+/// fails (web `modelSwitchRefusalMessage`, `apiErrorMessage`).
+@Suite("Refused models and failed calls in words")
+struct ModelRefusalTextTests {
+    /// The hub's refusal: 409 `{error, code: 'model_unavailable', reasonCode}`.
+    private func refusal(_ reasonCode: String?) -> APIError {
+        let body = reasonCode.map {
+            #"{"error":"This model cannot be used on this machine (\#($0))","code":"model_unavailable","reasonCode":"\#($0)"}"#
+        } ?? #"{"error":"This model cannot be used on this machine","code":"model_unavailable"}"#
+        return APIError(status: 409, responseBody: Data(body.utf8))
+    }
+
+    private func error(_ status: Int, _ body: String) -> APIError {
+        APIError(status: status, responseBody: Data(body.utf8))
+    }
+
+    @Test func aRefusedModelIsSaidInWordsByItsReasonCode() {
+        // Not the hub's English sentence, and not `HTTP 409 (model_unavailable)`.
+        #expect(refusal("machine-offline").errorDescription == "That machine is offline")
+        #expect(refusal("machine-old-runner").errorDescription == "That machine's hapi needs an update")
+        #expect(refusal("http-401").errorDescription == "Wrong key")
+        #expect(refusal("no-key").errorDescription == "This machine can't use it")
+        #expect(refusal("session-started-before-catalog").errorDescription
+            == "This session was started before the model list existed. Reopen it once to switch to a model of another gateway.")
+        #expect(refusal("session-started-locally").errorDescription
+            == "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway.")
+        // A newer hub's code, or none: still words.
+        #expect(refusal("made-up-code").errorDescription == "This machine can't use it")
+        #expect(refusal(nil).errorDescription == "This machine can't use it")
+    }
+
+    @Test func theReasonCodeStaysReadableOnTheError() {
+        #expect(refusal("machine-offline").reasonCode == "machine-offline")
+        #expect(refusal(nil).reasonCode == nil)
+        #expect(refusal("machine-offline").code == "model_unavailable")
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-before-catalog")
+            == ModelCatalogText.startedBeforeCatalog)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-locally")
+            == ModelCatalogText.startedLocally)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "machine-offline") == ModelCatalogText.machineOffline)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: nil) == ModelCatalogText.unavailable)
+    }
+
+    @Test func otherFailuresUseTheHubSentenceWhenItHasOne() {
+        // `{error, code?}` is the hub's error shape; its sentence is what
+        // the user gets — in any language the hub speaks, as before.
+        #expect(error(503, #"{"error":"Machine is offline"}"#).errorDescription == "Machine is offline")
+        #expect(error(400, #"{"error":"Name is taken","code":"bad_name"}"#).errorDescription == "Name is taken")
+        #expect(error(500, #"{"error":"disk full","debug":"private detail"}"#).errorDescription == "disk full")
+        #expect(APIError(status: 503, body: #"{"error":"No machine online"}"#).errorDescription == "No machine online")
+        // The same parts, built by hand.
+        #expect(APIError(status: 409, code: "model_unavailable", reasonCode: "machine-offline").errorDescription
+            == "That machine is offline")
+    }
+
+    @Test func failuresWithoutASentenceKeepTheStatusAndCodeLine() {
+        #expect(error(409, #"{"code":"session_inactive"}"#).errorDescription == "HTTP 409 (session_inactive)")
+        // An empty sentence is no sentence: the status line stands.
+        #expect(error(500, #"{"error":""}"#).errorDescription?.hasPrefix("HTTP 500") == true)
+        #expect(error(502, "Bad Gateway").errorDescription == "HTTP 502")
+        #expect(error(502, "<html>Bad Gateway</html>").errorDescription == "HTTP 502")
+        #expect(APIError(status: 404).errorDescription == "HTTP 404")
+        // A body with only an error keeps its sentence as the pseudo-code.
+        #expect(error(418, #"{"error":"short and stout"}"#).code == "short and stout")
+        #expect(APIError(status: 409, code: "Cannot delete active session. Archive it first.").errorDescription
+            == "HTTP 409 (Cannot delete active session. Archive it first.)")
+    }
+}
+
 private func claudeSession(model: String?, modelSourceId: String? = nil) -> Session {
     Session(
         id: "s1", namespace: "default", seq: 1, createdAt: 1, updatedAt: 1,
