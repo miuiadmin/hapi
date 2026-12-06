@@ -549,7 +549,8 @@ export class SyncEngine {
                     this.modelListCache.release(machineId)
                 }
             },
-            catalogActive: () => this.modelCatalog.present,
+            // The hub's start waits for the catalog; this is the belt to that braces: never answered before it is read.
+            catalogActive: () => this.modelCatalog.ensureLoaded().then(() => this.modelCatalog.present),
         })
         return this.agentModelConfigCoordinator
     }
