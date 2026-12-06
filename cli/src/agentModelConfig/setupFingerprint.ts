@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { stat } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { getClaudeSettingsPath } from '@/claude/utils/claudeSettings'
 import { envWithoutSecrets, resolveDshHome, resolveDshLaunch } from './dshConfig'
@@ -9,8 +9,17 @@ import { envWithoutSecrets, resolveDshHome, resolveDshLaunch } from './dshConfig
  * are: a fingerprint the runner sends with what it reports about itself and
  * then with every heartbeat. When it changes (another tool such as cc-switch
  * rewrote the dsh profile, or the owner edited Claude Code's settings), the hub
- * reads the machine again. Only sizes and modification times are read here,
- * never a file's contents.
+ * reads the machine again.
+ *
+ * It is taken from each file's contents. Not from size and modification time:
+ * dsh saves the model a session picked as the profile's default and rewrites
+ * the profile's patch file whole — contents as they were — on every pick, so
+ * hapi starting a dsh session with a model moved such a fingerprint, and the
+ * hub read the machine again for every dsh session opened. A file written
+ * again as it was, touched, or copied over by a backup tool leaves the
+ * fingerprint as it is; only a real change moves it. A file's contents are
+ * read here (every thirty seconds, these files are small), hashed at once and
+ * kept nowhere: only the hash leaves the machine.
  */
 
 export type SetupFingerprintDeps = {
@@ -51,18 +60,31 @@ export function setupFiles(deps: SetupFingerprintDeps = {}): string[] {
     return files
 }
 
-/** sha256 over each file's size and modification time (or its absence). */
+/** The most of a file that is read to fingerprint it: these are configuration files; one larger than this is not read whole every thirty seconds. */
+const MAX_READ_BYTES = 16 * 1024 * 1024
+
+function sha256(data: Uint8Array | string): string {
+    return createHash('sha256').update(data).digest('hex')
+}
+
+/**
+ * sha256 over each file's contents, or its absence. A file that cannot be
+ * read (not there, no file at all, not allowed) counts as absent; one too
+ * large to read whole counts by its size and modification time, as before.
+ */
 export async function computeSetupFingerprint(files: readonly string[]): Promise<string> {
     const parts: string[] = []
     for (const file of files) {
         try {
             const info = await stat(file)
-            parts.push(`${file}|${info.size}|${Math.floor(info.mtimeMs)}`)
+            parts.push(info.size > MAX_READ_BYTES
+                ? `${file}|${sha256(`${file}|${info.size}|${Math.floor(info.mtimeMs)}`)}`
+                : `${file}|${sha256(await readFile(file))}`)
         } catch {
             parts.push(`${file}|absent`)
         }
     }
-    return createHash('sha256').update(parts.join('\n')).digest('hex')
+    return sha256(parts.join('\n'))
 }
 
 let current: string | undefined
