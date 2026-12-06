@@ -1662,9 +1662,7 @@
     <string name="settings_section_agents">智能体</string>
     <string name="settings_agents_description">新建会话与对等 spawn（MCP spawn_peer / hapi spawn-peer）共用的中心级默认值。</string>
     <string name="settings_spawn_agent">默认智能体</string>
-    <string name="settings_spawn_agent_desc">新建会话与对等 spawn 未指定 agent 时的默认风味。</string>
     <string name="settings_spawn_permission_mode">默认权限模式</string>
-    <string name="settings_spawn_permission_mode_desc">新建会话与对等 spawn 的默认权限模式（yolo 会映射到各风味的自动批准等价项）。</string>
     <string name="settings_spawn_model">默认模型</string>
     <string name="settings_spawn_model_desc">所选智能体的默认模型 id（按风味；失焦后保存）。新建会话与对等 spawn 未指定 model 时使用。</string>
 </resources>
