@@ -438,8 +438,8 @@ machine that connects to a hub.
 | `CLI_API_TOKEN` | `cliApiToken` | Prompted on first interactive run | Access token, optionally with `:<namespace>`. Saved by `hapi auth login`. Non-interactive runs fail if it is missing. |
 | `HAPI_EXTRA_HEADERS_JSON` | `extraHeaders` | – | JSON object of extra headers for CLI → hub HTTP and WebSocket requests, for example an access-proxy cookie. |
 | `HAPI_HOME` | – | `~/.hapi` | Data directory. Use one per namespace when a machine serves several. |
-| `HAPI_API_FALLBACK_URLS` | – | – | Comma-separated alternative URLs for the **same** hub (for example LAN and tunnel addresses). The machine connection rotates to the next URL after repeated connect failures and retries the primary after 30 minutes. |
-| `HAPI_API_FAILOVER_AFTER` | – | `5` | Consecutive connect failures before rotating to the next URL. |
+| `HAPI_API_FALLBACK_URLS` | – | – | Comma-separated alternative URLs for the **same** hub (for example LAN and tunnel addresses). The machine connection moves to the next URL after repeated connect failures — three in a row, or three connections that dropped within a minute of connecting inside five minutes — and, while on a fallback, probes the primary's `/health` every three minutes and returns to it after two healthy answers in a row. The runner publishes the URL it is on in `~/.hapi/active-hub-entry.json`; the sessions it started follow it. |
+| `HAPI_API_FAILOVER_AFTER` | – | `3` | Consecutive connect failures before rotating to the next URL. |
 | `HAPI_HOSTNAME` | – | OS host name | Host name reported for the machine and its sessions. |
 | `HAPI_HTTP_MCP_URL` | – | – | Target for `hapi mcp` when `--url` is not given. |
 | `HAPI_WAIT_ACTIVE_SECS` | – | `60` | Default `--wait` for `hapi spawn-peer`. |
