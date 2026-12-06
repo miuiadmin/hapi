@@ -85,6 +85,10 @@ function harness() {
                 { touchUpdatedAt: false, allowTitleUpdate: true }
             )
         },
+        // What the hub writes of the model catalog as a session starts; of no interest here.
+        setModelSourceId: () => undefined,
+        setModelFallback: () => undefined,
+        setModelPlanStale: () => undefined,
         getQueuedThinkingGraceDeadline: () => null
     }
     internals.machineCache = { getMachine: () => machine, getMachineByNamespace: () => machine }
@@ -311,7 +315,10 @@ describe('SyncEngine: the real spawn path for a home chat', () => {
             getOrCreateSession: cache.getOrCreateSession.bind(cache),
             renameSession: cache.renameSession.bind(cache),
             getSession: cache.getSession.bind(cache),
-            refreshSession: cache.refreshSession.bind(cache)
+            refreshSession: cache.refreshSession.bind(cache),
+            setModelSourceId: cache.setModelSourceId.bind(cache),
+            setModelFallback: cache.setModelFallback.bind(cache),
+            setModelPlanStale: cache.setModelPlanStale.bind(cache)
         }
         const sessionId = 'home-named'
         // The machine's side of the launch.
