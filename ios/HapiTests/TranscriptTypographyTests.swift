@@ -221,8 +221,7 @@ final class TranscriptTypographyTests: XCTestCase {
 
     func testGrowingTextDoesNotClampADeepOffsetToAnUnmeasuredEstimate() async throws {
         let driver = Driver()
-        driver.size = .accessibility3
-        let (window, view) = try host(driver)
+        let (window, view) = try host(driver, size: .accessibility3)
         defer { window.isHidden = true }
         await settle { driver.layouts.contains(0) }
         let cell = try await browse(view, index: 25)
@@ -244,7 +243,7 @@ final class TranscriptTypographyTests: XCTestCase {
 
         let previousSize = try XCTUnwrap(driver.typography).bodySize
         let elapsedStart = ProcessInfo.processInfo.systemUptime
-        driver.size = .accessibility5
+        setDynamicTypeSize(.accessibility5, in: window)
         var observedTypographyChange = false
         for _ in 0..<100 {
             try? await Task.sleep(for: .milliseconds(20))
