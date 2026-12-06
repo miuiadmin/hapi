@@ -750,6 +750,19 @@ export const ModelCallAuditRowSchema = z.object({
     end: z.enum(['ok', 'cancelled', 'error', 'refused']),
     /** Why it did not end well, in a few words that name no secret. */
     reason: z.string().max(256).nullable(),
+    /**
+     * The same as a code, for the settings page to put in its own words: one of
+     * `MODEL_CALL_REASON_CODES`, or `gateway-<the status>` when the gateway answered 4xx or 5xx
+     * (the hub's sentence is `the gateway answered <the status>`). `null` when the call went well.
+     * Absent in rows the hub kept before it had codes.
+     */
+    reasonCode: z.string().max(64).regex(/^[a-z0-9-]+$/).nullable().optional(),
+    /**
+     * What the gateway answered, as the holder's head frame said; `null` when nothing was heard
+     * from it (the call was refused, or failed on the way). Absent in rows the hub kept before it
+     * kept this.
+     */
+    status: z.number().int().min(100).max(599).nullable().optional(),
     bytesIn: z.number().int(),
     bytesOut: z.number().int(),
     ms: z.number().int(),
@@ -757,13 +770,115 @@ export const ModelCallAuditRowSchema = z.object({
 
 export type ModelCallAuditRow = z.infer<typeof ModelCallAuditRowSchema>
 
+/**
+ * Why a call through the hub's entry ended as it did, for the settings page to put in its own
+ * words (`ModelCallAuditRow.reasonCode`; `reason` stays the hub's English sentence). A gateway
+ * that answered 4xx or 5xx has a code of its own, `gateway-<the status>`, which is not listed
+ * here: a page matches it by its prefix. A refused call was refused before anything was sent to
+ * a runner; the others are calls that began.
+ */
+export const MODEL_CALL_REASON_CODES = [
+    // Refused.
+    /** No session token came with the call. */
+    'no-token',
+    /** The token is none any live session was given. */
+    'token-unknown',
+    /** The session's token was idle for longer than it stays good. */
+    'token-expired',
+    /** The session was not given that gateway. */
+    'gateway-not-given',
+    /** The catalog has no such gateway. */
+    'gateway-unknown',
+    /** The request is larger than `MODEL_RELAY_MAX_BODY_BYTES`. */
+    'body-too-large',
+    /** No machine holding the gateway's key is online. */
+    'holder-offline',
+    /** A machine holding the key is online, but its runner's relay socket to the hub is not connected. */
+    'holder-relay-disconnected',
+    /** No holder is connected, and the hub cannot say whether the machine is online. */
+    'holder-not-connected',
+    /** More calls from one session than `MODEL_CALL_SESSION_RATE` allows. */
+    'rate-limited-session',
+    /** More calls from one address than `MODEL_CALL_ADDRESS_RATE` allows. */
+    'rate-limited-address',
+    // Begun, and ended as an error.
+    /** The runner does not know the session's token: its registration never reached it. */
+    'runner-not-admitted',
+    /** The runner holds no key for the gateway. */
+    'runner-no-key',
+    /** The runner could not reach the gateway: nothing answered. */
+    'gateway-unreachable',
+    /** The runner could not reach the gateway: it timed out. */
+    'gateway-unreachable-timeout',
+    /** The runner could not reach the gateway: its certificate was not taken. */
+    'gateway-unreachable-tls',
+    /** The runner's relay socket closed while the call was under way. */
+    'holder-went-away',
+    /** A frame to the runner was dropped: too much was waiting on its socket. */
+    'holder-frame-dropped',
+    /** The call ran past `MODEL_RELAY_MAX_CALL_MS`. */
+    'hub-time-limit',
+    /** The catalog was switched off while the call was under way. */
+    'catalog-switched-off',
+    /** The runner reported an error of a kind the hub does not name. */
+    'runner-error',
+    // Cancelled.
+    /** The session gave the call up. */
+    'cancelled',
+] as const
+
+export type ModelCallReasonCode = (typeof MODEL_CALL_REASON_CODES)[number] | `gateway-${number}`
+
+/** Calls the entry did not keep one by one, only counted: in all since the hub started, and in the last hour. */
+export const ModelCallCountersSchema = z.object({
+    total: z.number().int(),
+    lastHour: z.number().int(),
+}).strict()
+
+/** Calls refused for want of a valid session token (no token, or none any live session was given), by reason. */
+export const ModelCallRefusedWithoutTokenSchema = ModelCallCountersSchema.extend({
+    byReason: z.record(z.string(), z.number().int()),
+}).strict()
+
+export type ModelCallRefusedWithoutToken = z.infer<typeof ModelCallRefusedWithoutTokenSchema>
+
+/** Calls answered 429: by whether it was the session's doing or its address's. */
+export const ModelCallRateLimitedSchema = ModelCallCountersSchema.extend({
+    byScope: z.object({ session: z.number().int(), address: z.number().int() }).strict(),
+}).strict()
+
+export type ModelCallRateLimited = z.infer<typeof ModelCallRateLimitedSchema>
+
+/**
+ * What the entry takes from one session: 30 calls a second, 60 at once. A session's agent makes a
+ * handful of calls a second at the very most; a loop that is stuck makes hundreds, and each one is
+ * a request body read in full and handed to a runner.
+ */
+export const MODEL_CALL_SESSION_RATE = { perSecond: 30, burst: 60 } as const
+/**
+ * What the entry takes from one address: 100 calls a second, 200 at once. Behind the hub's reverse
+ * proxy every caller shares that one address, so there it is the ceiling on the hub as a whole —
+ * far above any honest load, and low enough that a flood costs the hub seconds, not minutes. The
+ * proxy's own limit, per source, stays the first line.
+ */
+export const MODEL_CALL_ADDRESS_RATE = { perSecond: 100, burst: 200 } as const
+
 export const ModelCallAuditResponseSchema = z.object({
     /** How long the hub keeps these records. */
     retainedDays: z.number().int(),
     calls: z.array(ModelCallAuditRowSchema).max(500),
+    /**
+     * Calls refused for want of a valid session token: counted since the hub started, not kept
+     * one by one (they name no session, and whoever sends them need not be one of the hub's own).
+     * Absent in answers of a hub that does not count them yet.
+     */
+    refusedWithoutToken: ModelCallRefusedWithoutTokenSchema.optional(),
+    /** Calls answered 429 by the entry's own rate limit: counted the same way. */
+    rateLimited: ModelCallRateLimitedSchema.optional(),
 }).strict()
 
 export type ModelCallAuditResponse = z.infer<typeof ModelCallAuditResponseSchema>
+
 
 export const UpdateModelCatalogSourceRequestSchema = z.object({
     name: optionalTrimmedString(64),

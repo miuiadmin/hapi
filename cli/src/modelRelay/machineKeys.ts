@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DSH_DEFAULT_PROTOCOL, DshProtocolSchema, type DshProtocol } from '@hapi/protocol/modelCatalog'
+import { DSH_DEFAULT_PROTOCOL, DshProtocolSchema, normalizeGatewayUrl, type DshProtocol } from '@hapi/protocol/modelCatalog'
 import { readMachineSetup, type CollectModelSetupDeps, type MachineSetup } from '@/agentModelConfig/collect'
 import { envWithoutSecrets, resolveDshHome, resolveDshLaunch } from '@/agentModelConfig/dshConfig'
 import { managedDshOverlayPath } from '@/agentModelConfig/dshEnv'
@@ -17,21 +17,25 @@ import { getClaudeSettingsPath } from '@/claude/utils/claudeSettings'
  * the only thing said about them to anyone else is whether there is one.
  *
  * A key is matched to a gateway by the agent it is for, the protocol that
- * agent speaks to the gateway, and the gateway's address.
+ * agent speaks to the gateway, and the gateway's address — compared in the
+ * same normalized form the hub merges gateways by (`normalizeGatewayUrl`), so
+ * that a gateway the hub knows under one spelling is this machine's under
+ * another.
  */
 
 export type HeldAgent = 'claude' | 'dsh'
+
+/** The catalog's way of writing a gateway's address, for whoever matches keys to gateways; it lives in the shared contract now. */
+export { normalizeGatewayUrl } from '@hapi/protocol/modelCatalog'
 
 /** A key this machine holds for a gateway: for one agent, with the protocol that agent speaks to it. */
 export interface HeldKey {
     agent: HeldAgent
     protocol: DshProtocol
-    /** The gateway's address, as the catalog normalizes it (no trailing slash). */
+    /** The gateway's address in the catalog's normalized form (see `normalizeGatewayUrl`). */
     baseUrl: string
     value: string
 }
-
-export const normalizeGatewayUrl = (baseUrl: string): string => baseUrl.trim().replace(/\/+$/, '')
 
 /** The keys this machine holds, from what was read of it. A gateway keeps the first key read for it. */
 export function heldKeysOf(setup: MachineSetup): HeldKey[] {

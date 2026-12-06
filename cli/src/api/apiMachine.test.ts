@@ -51,7 +51,7 @@ vi.mock('../modules/common/opencodeSessions', () => ({
 }))
 
 // The relay socket to the hub: every client starts one, which in a test would open a real socket and look at this machine's key files.
-const startRunnerRelayMock = vi.hoisted(() => vi.fn((_deps: unknown) => ({ connected: () => false, stop: async () => {} })))
+const startRunnerRelayMock = vi.hoisted(() => vi.fn((_deps: unknown) => ({ connected: () => false, stop: async () => {}, hubSocket: () => {} })))
 vi.mock('@/modelRelay/runnerRelay', () => ({
     startRunnerRelay: startRunnerRelayMock
 }))

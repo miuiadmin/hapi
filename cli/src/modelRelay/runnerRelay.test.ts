@@ -155,13 +155,24 @@ describe('startRunnerRelay', () => {
         return { baseUrl: `http://127.0.0.1:${address.port}`, seen, closed }
     }
 
-    function startRelay(keys: MachineKeyStore, machineId = 'machine-1') {
+    /** What the hub's `/health` says, for the tests that have the runner look at it; a test changes the reply. By default: nothing usable (an old hub, or no such page). */
+    const health = {
+        reply: (): Promise<Response> => Promise.resolve(new Response('not found', { status: 404 })),
+        asks: 0,
+        fetch: (input: string | URL): Promise<Response> => {
+            expect(String(input)).toBe('https://hub.example.com/health')
+            health.asks += 1
+            return health.reply()
+        },
+    }
+
+    function startRelay(keys: MachineKeyStore, machineId = 'machine-1', more: Partial<RunnerRelayDeps> = {}) {
         const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
             const socket = new FakeSocket(url, headers)
             sockets.push(socket)
             return socket as unknown as WebSocket
         }
-        const relay = startRunnerRelay({ machineId, keys, hubEntry: () => hubEntry, socketFactory })
+        const relay = startRunnerRelay({ machineId, keys, hubEntry: () => hubEntry, socketFactory, ...more })
         relays.push(relay)
         return { relay, socket: sockets[sockets.length - 1]! }
     }
@@ -194,8 +205,11 @@ describe('startRunnerRelay', () => {
 
     beforeEach(() => {
         log.info.mockClear()
+        log.warn.mockClear()
         sockets.length = 0
         hubEntry = 'https://hub.example.com'
+        health.reply = () => Promise.resolve(new Response('not found', { status: 404 }))
+        health.asks = 0
         previousToken = configuration.cliApiToken
         configuration._setCliApiToken(HUB_TOKEN)
     })
@@ -298,6 +312,179 @@ describe('startRunnerRelay', () => {
             expect(sockets[1]!.headers).toEqual({ authorization: `Bearer ${HUB_TOKEN}` })
         })
 
+        it('follows the runner\'s own socket: when that connects again, or the runner is on another hub entry, the relay socket is opened again — there, and at once', async () => {
+            const keys = keyStore([])
+            const { relay, socket } = startRelay(keys)
+            socket.open()
+            // The runner's own socket connected for the first time: the relay socket is already open on that entry; nothing to do.
+            relay.hubSocket('connected', 'https://hub.example.com')
+            expect(sockets).toHaveLength(1)
+            expect(relay.connected()).toBe(true)
+            // The runner's own socket was gone and is back (the machine woke, the network changed): the relay socket, open all along, may only look it; a new one is opened now, not after a backoff.
+            relay.hubSocket('disconnected', 'https://hub.example.com')
+            relay.hubSocket('connected', 'https://hub.example.com')
+            expect(sockets).toHaveLength(2)
+            expect(socket.closeCalls).toBe(1)
+            expect(relay.connected()).toBe(false)
+            sockets[1]!.open()
+            expect(relay.connected()).toBe(true)
+            expect(await waitForAudit('connected', 1)).toEqual({ event: 'connected' })
+            expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: "the runner's own socket to the hub is back" })
+            // The relay socket that came back by itself after the runner's own socket did is left alone.
+            relay.hubSocket('disconnected', 'https://hub.example.com')
+            sockets[1]!.closeFromServer(1006, '')
+            await vi.waitFor(() => expect(sockets).toHaveLength(3), { timeout: 4000, interval: 20 })
+            sockets[2]!.open()
+            relay.hubSocket('connected', 'https://hub.example.com')
+            expect(sockets).toHaveLength(3)
+            expect(sockets[2]!.closeCalls).toBe(0)
+            // The runner moved to a fallback entry: again, on that entry.
+            hubEntry = 'https://fallback.example.com/'
+            relay.hubSocket('connected', 'https://fallback.example.com/')
+            expect(sockets).toHaveLength(4)
+            expect(sockets[3]!.url).toBe('wss://fallback.example.com/api/runner-relay?machineId=machine-1')
+            expect(sockets[3]!.headers).toEqual({ authorization: `Bearer ${HUB_TOKEN}` })
+            // A socket let go of is no longer listened to: its closing — late, or never — reconnects nothing.
+            socket.closeFromServer(1006, '')
+            sockets[2]!.closeFromServer(1006, '')
+            await new Promise((resolve) => setTimeout(resolve, 700))
+            expect(sockets).toHaveLength(4)
+            expect(relay.connected()).toBe(false)
+            sockets[3]!.open()
+            expect(relay.connected()).toBe(true)
+            // The same entry, connected for the first time again after a shutdown: not before the relay was started afresh.
+            expect(log.warn).not.toHaveBeenCalled()
+        })
+
+        it('when the hub goes silent — no frame for three of its ping intervals, once it has shown that it sends them — the relay socket is opened again', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                const { relay, socket } = startRelay(keys, 'machine-1', { silenceMs: 45_000 })
+                await vi.advanceTimersByTimeAsync(0)
+                socket.open()
+                // A hub that never said "ping" is not held silent: an earlier hub sends only WebSocket pings, which no client sees.
+                await vi.advanceTimersByTimeAsync(10 * 60_000)
+                expect(sockets).toHaveLength(1)
+                expect(socket.closeCalls).toBe(0)
+                // This hub does; from now on, silence is its doing.
+                socket.receiveText('{"t":"ping"}')
+                await vi.advanceTimersByTimeAsync(30_000)
+                socket.receiveText('{"t":"ping"}')
+                await vi.advanceTimersByTimeAsync(44_000)
+                expect(sockets).toHaveLength(1)
+                // Past 45 s without a word (the watch looks every 5 s): opened again, and said so.
+                await vi.advanceTimersByTimeAsync(6_000)
+                expect(sockets).toHaveLength(2)
+                expect(socket.closeCalls).toBe(1)
+                expect(await waitForAudit('reopened')).toMatchObject({ event: 'reopened', reason: expect.stringMatching(/^no frame from the hub for \d+ ms$/) })
+                // The new one is answered as long as the hub keeps talking.
+                sockets[1]!.open()
+                for (let tick = 0; tick < 24; tick += 1) {
+                    await vi.advanceTimersByTimeAsync(15_000)
+                    sockets[1]!.receiveText('{"t":"ping"}')
+                }
+                expect(sockets).toHaveLength(2)
+                expect(relay.connected()).toBe(true)
+                // Anything the hub sends counts as a word, not only the ping.
+                sockets[1]!.receiveText('not json')
+                await vi.advanceTimersByTimeAsync(20_000)
+                expect(sockets).toHaveLength(2)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('a hub that will not take the relay socket (it answers something else than an upgrade): after three tries the retries are minutes apart, and one line says why', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                startRelay(keys, 'machine-1', { healthFetch: health.fetch })
+                await vi.advanceTimersByTimeAsync(0)
+                expect(sockets).toHaveLength(1)
+                // Nothing usable from /health (an old hub has no such answer): the socket is tried as always.
+                expect(health.asks).toBe(1)
+                const refused = (socket: FakeSocket): void => socket.closeFromServer(1002, 'Expected 101 status code')
+                refused(sockets[0]!)
+                await vi.advanceTimersByTimeAsync(600)
+                expect(sockets).toHaveLength(2)
+                refused(sockets[1]!)
+                await vi.advanceTimersByTimeAsync(1_100)
+                expect(sockets).toHaveLength(3)
+                refused(sockets[2]!)
+                // Three in a row: said in plain words, and the next try is a minute away, then two, four...
+                await vi.advanceTimersByTimeAsync(59_000)
+                expect(sockets).toHaveLength(3)
+                const said = log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')
+                expect(said).toMatch(/did not take the relay socket/)
+                expect(said).toMatch(/before calls between runners/)
+                expect(said).not.toContain(HUB_TOKEN)
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(sockets).toHaveLength(4)
+                refused(sockets[3]!)
+                await vi.advanceTimersByTimeAsync(119_000)
+                expect(sockets).toHaveLength(4)
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(sockets).toHaveLength(5)
+                expect(log.warn).toHaveBeenCalledTimes(1)
+                // A hub that takes it at last ends the streak: the ladder starts over.
+                sockets[4]!.open()
+                sockets[4]!.closeFromServer(1006, '')
+                await vi.advanceTimersByTimeAsync(600)
+                expect(sockets).toHaveLength(6)
+                refused(sockets[5]!)
+                await vi.advanceTimersByTimeAsync(1_100)
+                expect(sockets).toHaveLength(7)
+                refused(sockets[6]!)
+                await vi.advanceTimersByTimeAsync(2_100)
+                expect(sockets).toHaveLength(8)
+                refused(sockets[7]!)
+                await vi.advanceTimersByTimeAsync(59_000)
+                expect(sockets).toHaveLength(8)
+                expect(log.warn).toHaveBeenCalledTimes(2)
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(sockets).toHaveLength(9)
+                // `/health` was looked at at the start, and before the first slow retry of each streak: four times.
+                expect(health.asks).toBe(4)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('looks at the hub\'s /health before it tries: a hub that says it has no relay socket is not tried until a later look; one that answers nothing usable is tried as always', async () => {
+            vi.useFakeTimers()
+            try {
+                const keys = keyStore([])
+                health.reply = () => Promise.resolve(Response.json({ status: 'ok', protocolVersion: 1, capabilities: { workGraph: true, modelRelay: false } }))
+                startRelay(keys, 'machine-1', { healthFetch: health.fetch })
+                await vi.advanceTimersByTimeAsync(0)
+                expect(health.asks).toBe(1)
+                // No socket at all; said in plain words.
+                expect(sockets).toHaveLength(0)
+                expect(log.warn.mock.calls.map((call) => call.map(String).join(' ')).join('\n')).toMatch(/does not know calls between runners/)
+                // Looked at again minutes later, not tried in between.
+                await vi.advanceTimersByTimeAsync(2 * 60_000 - 1_000)
+                expect(health.asks).toBe(1)
+                expect(sockets).toHaveLength(0)
+                health.reply = () => Promise.resolve(Response.json({ status: 'ok', protocolVersion: 1, capabilities: { workGraph: true, modelRelay: true } }))
+                await vi.advanceTimersByTimeAsync(2_000)
+                expect(health.asks).toBe(2)
+                expect(sockets).toHaveLength(1)
+                expect(log.warn).toHaveBeenCalledTimes(1)
+                // A hub whose /health cannot be had (nothing there, no answer at all): tried as always, no word said.
+                log.warn.mockClear()
+                health.asks = 0
+                health.reply = () => Promise.reject(new Error('connect failed'))
+                startRelay(keys, 'machine-2', { healthFetch: health.fetch })
+                await vi.advanceTimersByTimeAsync(0)
+                expect(health.asks).toBe(1)
+                expect(sockets).toHaveLength(2)
+                expect(log.warn).not.toHaveBeenCalled()
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
         it('stop() closes the socket, ends the reconnects, forgets every admitted token, and cuts calls under way', async () => {
             let hang!: () => void
             const gw = await startGateway((_req, res) => {
@@ -377,7 +564,7 @@ describe('startRunnerRelay', () => {
             expect(await waitForAudit('session-admitted')).toEqual({ event: 'session-admitted', session: 'sess-1', gateways: [], refused: ['src_aaaaaaaa'] })
 
             socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
-            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'error', id: 1, message: 'this machine holds no key for that gateway (src_aaaaaaaa)' })
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'error', id: 1, message: 'this machine holds no key for that gateway (src_aaaaaaaa)', code: 'runner-no-key' })
             expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_aaaaaaaa', end: 'error', reasonCode: 'no-key', status: 0 })
         })
 
@@ -411,6 +598,23 @@ describe('startRunnerRelay', () => {
             expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-rotated')
         })
 
+        it('a registration during which the keys cannot be read is written down — a code and the error\'s name, no content — and the calls of that token are refused as not admitted', async () => {
+            const keys = keyStore([dshKey('https://gw.example.com', 'sk-dsh-real')])
+            keys.state.fail = true
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', 'https://gw.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            expect(await waitForAudit('register-failed')).toEqual({ event: 'register-failed', session: 'sess-1', sources: 1, error: 'Error' })
+            // Before, every call of that token was refused with nothing that said why the registration did not happen.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' })
+            // No content: not what the reading failed on, not the key.
+            const said = log.info.mock.calls.map(String).join('\n')
+            expect(said).not.toContain('Could not read DSH configuration')
+            expect(said).not.toContain('sk-dsh-real')
+        })
+
         it('a call that arrives while its token is still being registered waits for that, and is then served', async () => {
             const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
             const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
@@ -435,6 +639,47 @@ describe('startRunnerRelay', () => {
             expect(gw.seen[0]?.body).toBe('{}')
         })
     })
+
+        it('a cancel that arrives while the token is still being registered is not lost: the gateway is not asked, and the record says the call was cancelled', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            let letGo!: () => void
+            const gate = new Promise<void>((resolve) => { letGo = resolve })
+            const held = keys.held.getMockImplementation()!
+            keys.held.mockImplementation(async () => { await gate; return held() })
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            const open = (id: number, bodyBytes: number) => socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes, authStyle: 'x-api-key' }))
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            open(1, 2)
+            socket.receiveBinary(bodyFrame(1, '{}'))
+            // The session gives the call up while the registration is still under way.
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 1, reason: 'cancelled by the session' }))
+            letGo()
+            await waitForAudit('session-admitted')
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            // The gateway never heard of it, and the hub was told nothing more for that call.
+            expect(gw.seen).toEqual([])
+            expect(socket.textFrames().filter((frame) => frame.id === 1)).toEqual([])
+            expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', model: null, status: 0, end: 'cancelled', reason: 'cancelled by the session', bytesIn: 2, bytesOut: 0 })
+            // A cancel for a call that never came is forgotten with it; the next call is served.
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 77, reason: 'cancelled by the session' }))
+            open(2, 0)
+            expect(await waitForEndOf(socket, 2)).toEqual({ t: 'end', id: 2 })
+            expect(gw.seen).toHaveLength(1)
+            // The same when the token was admitted already and the body was still coming.
+            const body = new TextEncoder().encode('{"model":"made-up-model"}')
+            open(3, body.byteLength)
+            socket.receiveBinary(bodyFrame(3, body.slice(0, 5)))
+            socket.receiveText(JSON.stringify({ t: 'abort', id: 3, reason: 'cancelled by the session' }))
+            socket.receiveBinary(bodyFrame(3, body.slice(5)))
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            expect(gw.seen).toHaveLength(1)
+            expect(socket.textFrames().filter((frame) => frame.id === 3)).toEqual([])
+            const cancelled = audits().filter((audit) => audit.event === 'call' && audit.end === 'cancelled')
+            expect(cancelled.map((audit) => [audit.gateway, audit.bytesIn, audit.reasonCode])).toEqual([['src_bbbbbbbb', 2, 'cancelled'], ['src_bbbbbbbb', body.byteLength, 'cancelled']])
+        })
 
     describe('open', () => {
         it('makes the call to the gateway itself with the machine\'s key in the place the caller\'s protocol keeps it, and streams the gateway\'s answer back as head, data, end', async () => {
@@ -561,11 +806,12 @@ describe('startRunnerRelay', () => {
             socket.receiveBinary(bodyFrame(4, '0123456789'))
 
             await vi.waitFor(() => expect(audits().filter((audit) => audit.event === 'call')).toHaveLength(4))
+            // Each says, in a code the hub keeps in its record, which of the two it was.
             expect(socket.textFrames()).toEqual([
-                { t: 'error', id: 1, message: 'not a token this machine admitted for that session' },
-                { t: 'error', id: 2, message: 'not a token this machine admitted for that session' },
-                { t: 'error', id: 3, message: 'this machine holds no key for that gateway (src_cccccccc)' },
-                { t: 'error', id: 4, message: 'this machine holds no key for that gateway (src_cccccccc)' },
+                { t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' },
+                { t: 'error', id: 2, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' },
+                { t: 'error', id: 3, message: 'this machine holds no key for that gateway (src_cccccccc)', code: 'runner-no-key' },
+                { t: 'error', id: 4, message: 'this machine holds no key for that gateway (src_cccccccc)', code: 'runner-no-key' },
             ])
             expect(gw.seen).toEqual([])
             expect(socket.sent.filter((frame) => typeof frame !== 'string')).toEqual([])
@@ -594,9 +840,37 @@ describe('startRunnerRelay', () => {
             const last = await waitForEndOf(socket, 9)
             expect(last.t).toBe('error')
             expect(String(last.message)).toMatch(/^the machine holding this gateway's key could not reach it: /)
+            expect(last.code).toBe('gateway-unreachable')
             expect(String(last.message)).not.toContain('sk-dsh-real')
             expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', status: 0, end: 'error' })
             expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-dsh-real')
+        })
+
+        it('says how the gateway could not be reached — it timed out, its certificate was not taken, or nothing answered — in a code, never in what was sent', async () => {
+            const failures: Array<unknown> = []
+            const keys = keyStore([dshKey('https://gw.example.com', 'sk-dsh-real')])
+            const { socket } = startRelay(keys, 'machine-1', { fetch: (async (_url: string, init?: RequestInit) => { failures.push(init?.headers); throw failuresToThrow.shift() }) as unknown as typeof fetch })
+            const failuresToThrow: unknown[] = []
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', 'https://gw.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            const open = (id: number) => socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            failuresToThrow.push(Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' }))
+            open(1)
+            failuresToThrow.push(Object.assign(new Error('self signed certificate in certificate chain'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }))
+            open(2)
+            failuresToThrow.push(Object.assign(new Error('write EPROTO ... SSL routines'), { code: 'EPROTO' }))
+            open(3)
+            failuresToThrow.push(new TypeError('Unable to connect. Is the computer able to access the net?'))
+            open(4)
+            const codes = await Promise.all([1, 2, 3, 4].map(async (id) => (await waitForEndOf(socket, id)).code))
+            expect(codes).toEqual(['gateway-unreachable-timeout', 'gateway-unreachable-tls', 'gateway-unreachable-tls', 'gateway-unreachable'])
+            // What went to the hub names no key: only the code, and the failure as the fetch put it.
+            const said = JSON.stringify(socket.textFrames())
+            expect(said).not.toContain('sk-dsh-real')
+            expect(said).not.toContain('x-api-key')
+            expect(failures.length).toBe(4)
         })
 
         it('a gateway\'s failure status is the caller\'s to see: the head says what the gateway said', async () => {
@@ -675,7 +949,7 @@ describe('startRunnerRelay', () => {
             expect(await waitForAudit('session-revoked')).toEqual({ event: 'session-revoked', session: 'sess-1', withdrawn: 1 })
             open(1, 'hash-1', 'sess-1')
             await waitForEndOf(socket, 1)
-            expect(socket.textFrames().find((frame) => frame.id === 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session' })
+            expect(socket.textFrames().find((frame) => frame.id === 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' })
             // The session's other token still works.
             open(2, 'hash-2', 'sess-1')
             expect(await waitForEndOf(socket, 2)).toEqual({ t: 'end', id: 2 })

@@ -103,7 +103,7 @@ import { AgentModelConfigService } from '@/agentModelConfig/service'
 import { collectModelSetup } from '@/agentModelConfig/collect'
 import { probeModelSources } from '@/agentModelConfig/probe'
 import { currentSetupFingerprint, setupFiles, startSetupFingerprintWatcher } from '@/agentModelConfig/setupFingerprint'
-import { startRunnerRelay } from '@/modelRelay/runnerRelay'
+import { startRunnerRelay, type RunnerRelay } from '@/modelRelay/runnerRelay'
 import { MachineKeyStore } from '@/modelRelay/machineKeys'
 import { isLaunchPlan } from '@/agentModelConfig/launchResolution'
 import type { InspectAgentModelConfigResponse, MachineAgentModelConfigReport } from '@hapi/protocol/agentModelConfig'
@@ -216,7 +216,7 @@ export class ApiMachineClient {
     /** This machine's keys, in memory: to try gateways from here, and to answer other machines' sessions. */
     private readonly keyStore = new MachineKeyStore()
     /** The socket to the hub over which this runner answers, for sessions elsewhere, calls to gateways this machine holds keys for. */
-    private relay: { stop: () => Promise<void> } | null = null
+    private relay: RunnerRelay | null = null
 
     /** The hub entry this runner's own socket is on just now: the primary, or a fallback it rotated to. */
     currentHubEntry(): string {
@@ -311,7 +311,13 @@ export class ApiMachineClient {
         startSetupFingerprintWatcher(setupFiles())
         // Calls between runners: this runner answers, for sessions elsewhere, calls to the gateways its
         // own machine holds keys for. The keys stay in this process.
-        this.relay = startRunnerRelay({ machineId: this.machine.id, keys: this.keyStore, hubEntry: () => this.currentHubEntry() })
+        this.relay = startRunnerRelay({
+            machineId: this.machine.id,
+            keys: this.keyStore,
+            hubEntry: () => this.currentHubEntry(),
+            // The hub's /health, asked plainly: a hub from before calls between runners is left alone until it says otherwise.
+            healthFetch: (url, signal) => fetch(url, { signal }),
+        })
 
         this.rpcHandlerManager.registerHandler(
             RPC_METHODS.UsageQueryGetSettings,
@@ -942,6 +948,8 @@ export class ApiMachineClient {
 
         this.socket.on('connect', () => {
             logger.debug('[API MACHINE] Connected to bot')
+            // The relay socket follows this one (see `RunnerRelay.hubSocket`).
+            this.relay?.hubSocket('connected', this.currentHubEntry())
             // A completed handshake proves the active entry works: reset the
             // failure streak and, while dwelling on a fallback entry, arm the
             // periodic retry of the primary entry.
@@ -991,6 +999,7 @@ export class ApiMachineClient {
 
         this.socket.on('disconnect', () => {
             logger.debug('[API MACHINE] Disconnected from bot')
+            this.relay?.hubSocket('disconnected', this.currentHubEntry())
             this.rpcHandlerManager.onSocketDisconnect()
             this.stopKeepAlive()
         })

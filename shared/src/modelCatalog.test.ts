@@ -15,6 +15,7 @@ import {
     MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_MAX_CALL_MS,
     MODEL_RELAY_TOKEN_IDLE_MS,
+    MODEL_CALL_REASON_CODES,
     ModelCallAuditResponseSchema,
     ModelCallAuditRowSchema,
     ModelCatalogMachineStatusSchema,
@@ -292,6 +293,17 @@ describe('model catalog contract', () => {
         const refused = { ...call, sessionId: null, caller: null, provider: null, model: null, end: 'refused', reason: 'no session token', bytesIn: 0, bytesOut: 0, ms: 0 }
         expect(ModelCallAuditResponseSchema.parse({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [call, refused] })).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [call, refused] })
         expect(ModelCallAuditResponseSchema.safeParse({ retainedDays: 7, calls: Array.from({ length: 501 }, () => call) }).success).toBe(false)
+        // Why a call ended as it did, as a code for the page to word itself; and what the gateway answered. Rows kept before these were kept have neither.
+        const coded = { ...refused, reasonCode: 'holder-offline', status: null }
+        expect(ModelCallAuditRowSchema.parse(coded)).toEqual(coded)
+        expect(ModelCallAuditRowSchema.parse({ ...call, reasonCode: null, status: 401 })).toEqual({ ...call, reasonCode: null, status: 401 })
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, reasonCode: 'a key, by mistake', status: 401 }).success).toBe(false)
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, status: 42 }).success).toBe(false)
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, status: '200' }).success).toBe(false)
+        expect(new Set(MODEL_CALL_REASON_CODES).size).toBe(MODEL_CALL_REASON_CODES.length)
+        expect(MODEL_CALL_REASON_CODES).toContain('holder-offline')
+        expect(MODEL_CALL_REASON_CODES.every((code) => /^[a-z0-9-]+$/.test(code))).toBe(true)
+        expect(ModelCallAuditResponseSchema.safeParse({ retainedDays: 7, calls: [call, refused, coded] }).success).toBe(true)
     })
 
     it('names the entry a session calls, the frames of its answer, and the limits of a call', () => {

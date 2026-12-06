@@ -12,6 +12,13 @@ vi.mock('socket.io-client', () => ({
     io: ioMock
 }))
 
+// The relay socket to the hub (calls between runners): every client starts one, which in a test would
+// look at the hub's /health and open a real socket. What it does with the runner's own socket is
+// apiMachine.relay-follow.test.ts' to say.
+vi.mock('@/modelRelay/runnerRelay', () => ({
+    startRunnerRelay: vi.fn(() => ({ connected: () => false, stop: async () => {}, hubSocket: () => {} }))
+}))
+
 vi.mock('../modules/common/opencodeModels', () => ({
     listOpencodeModelsForCwd: listOpencodeModelsForCwdMock
 }))
