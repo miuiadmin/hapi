@@ -491,6 +491,8 @@ export class ModelCatalogService {
             const name = machineName(machine)
             await this.commit((current) => ({ catalog: mergeCollectedSetup(current, machineId, name, report, this.now(), { ...(fingerprint ? { setupFingerprint: fingerprint } : {}), readWith: MODEL_CATALOG_READ_VERSION }), result: null, ...(switchedOn ? { switchedOnByOwner: true } : {}) }))
             read = true
+            // Read: an earlier failure is no longer "the last read".
+            this.lastReadErrors.delete(machineId)
         } catch (error) {
             const code = readErrorCode(error)
             this.warn(`could not read the gateways and models of machine ${machineId}: ${describe(error)}`)

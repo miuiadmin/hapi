@@ -50,6 +50,8 @@ interface Harness {
     listed: Record<string, { claude?: string[]; dsh?: string[] }>
     tokens: number[]
     changed: number
+    /** How many times a runner was asked about its machine. */
+    reads: number
     clock: { now: number }
     deps: ModelCatalogServiceDeps
 }
@@ -78,12 +80,14 @@ async function setup(): Promise<Harness> {
         listed: {},
         tokens: [],
         changed: 0,
+        reads: 0,
         clock: { now: 1_000 },
         deps: null as unknown as ModelCatalogServiceDeps,
     }
     h.deps = {
         dataDir: () => dir,
         collect: async (machineId: string, _request: CollectModelSetupRequest) => {
+            h.reads += 1
             const report = h.reports[machineId] ?? claudeOn(HOME_URL)
             if (report instanceof Error) throw report
             return structuredClone(report)
@@ -120,6 +124,19 @@ async function setup(): Promise<Harness> {
 }
 
 const stored = (h: Harness): ModelCatalog => JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')).modelCatalog as ModelCatalog
+const storedSettings = (h: Harness): Record<string, unknown> => JSON.parse(readFileSync(getSettingsFile(h.dir), 'utf8')) as Record<string, unknown>
+/** The settings file replaced behind the read cache's back, as a hub that ran before left it. */
+const writeSettings = (h: Harness, settings: Record<string, unknown>): void => {
+    writeFileSync(getSettingsFile(h.dir), JSON.stringify(settings))
+    __resetSettingsReadCacheForTests()
+}
+/** The hub starts again on the same files: a new service over the same directory. */
+const restart = async (h: Harness): Promise<ModelCatalogService> => {
+    __resetSettingsReadCacheForTests()
+    const again = new ModelCatalogService(h.deps)
+    await again.ensureLoaded()
+    return again
+}
 const sourceAt = async (h: Harness, baseUrl: string) => (await h.service.status()).catalog!.sources.find((source) => source.baseUrl === baseUrl)!
 const rowOf = async (h: Harness, model: string, sourceId?: string) =>
     (await h.service.status()).catalog!.models.find((row) => row.model === model && (sourceId === undefined || row.sourceId === sourceId))!
@@ -364,7 +381,6 @@ describe('what the hub hands out', () => {
         // Everything fits: the order is kept.
         expect(pickPlanModels(['a', 'b', 'c'], () => false, () => true, 500)).toEqual(['a', 'b', 'c'])
     })
-
     it('offers another machine\'s loopback gateway through the hub while the machine holding its key is connected, and probes it only from that machine', async () => {
         const h = await setup()
         h.reports['m-home'] = claudeOn('http://127.0.0.1:4000', ['home-local-1'])
@@ -438,18 +454,38 @@ describe('what the page can see', () => {
         expect(failed.collectedAt).toBe(first.collectedAt)
         // Said with what the machine was read from last, so the hub restart keeps it.
         expect(stored(h).machines['m-home']?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
-        h.service = new ModelCatalogService(h.deps)
-        await h.service.ensureLoaded()
-        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
 
-        // A read that succeeds clears it.
+        // A read that succeeds clears it — in the same hub process, not only by way of a restart.
         delete h.reports['m-home']
+        h.clock.now += 1000
         await h.service.collectMachine('m-home')
         const good = (await h.service.status()).machines.find((row) => row.machineId === 'm-home')!
         expect(good.lastReadError).toBeNull()
         expect(stored(h).machines['m-home']?.lastReadError).toBeUndefined()
+
+        // Said with what the machine was read from last, so the hub's restart keeps it.
+        h.reports['m-home'] = timeout
+        h.clock.now += 1000
+        await refusal(h.service.collectMachine('m-home', { byOwner: true }))
+        h.service = await restart(h)
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toEqual({ at: h.clock.now, code: 'timeout' })
+        delete h.reports['m-home']
+        await h.service.collectMachine('m-home')
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.lastReadError).toBeNull()
         // A machine that cannot be read, and one whose read is under way, are said too.
         expect(await refusal(h.service.collectMachine('m-old', { byOwner: true }))).toMatchObject({ code: 'not-capable' })
+    })
+
+    it('clears the failure of a machine whose very first read failed once its second read succeeds', async () => {
+        const h = await setup()
+        const timeout = Object.assign(new Error('the runner did not answer within 20000 ms'), { name: 'RpcTimeoutError' })
+        h.reports['m-work'] = timeout
+        await refusal(h.service.collectMachine('m-work', { byOwner: true }))
+        const rowOf = async () => (await h.service.status()).machines.find((row) => row.machineId === 'm-work')!
+        expect((await rowOf()).lastReadError).toMatchObject({ code: 'timeout' })
+        delete h.reports['m-work']
+        await h.service.collectMachine('m-work')
+        expect((await rowOf()).lastReadError).toBeNull()
     })
 
     it('answers an error, not a success, when there is no machine to discover a gateway\'s models from', async () => {
