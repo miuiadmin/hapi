@@ -190,6 +190,57 @@ describe('SessionChat model picker fed by the hub model catalog', () => {
         expect(screen.queryByTestId('model-fallback-notice')).toBeNull()
     })
 
+    it('says when the list changed under the session and its process could not be given the change, and that a reopen picks it up', async () => {
+        // Its gateway moved after the session started; the new setup could not be handed to the session's process.
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'gateway-changed', at: 1000 } })
+
+        const notice = await screen.findByTestId('model-plan-stale-notice')
+        expect(notice).toHaveTextContent(en['modelCatalog.planStale.title'])
+        expect(notice).toHaveTextContent(en['modelCatalog.planStale.reason.gateway-changed'])
+        expect(notice).toHaveTextContent('Reopen it once')
+        expect(screen.queryByTestId('model-fallback-notice')).toBeNull()
+
+        fireEvent.click(within(notice).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-plan-stale-notice')).toBeNull())
+    })
+
+    it('says the other reason a plan went stale in the page\'s words, and one it has no words for as the code', async () => {
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'push-failed', at: 1000 } })
+        const refused = await screen.findByTestId('model-plan-stale-notice')
+        expect(refused).toHaveTextContent(en['modelCatalog.planStale.reason.push-failed'])
+        expect(refused).not.toHaveTextContent('push-failed')
+        cleanup()
+
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'something-new', at: 1000 } })
+        expect(await screen.findByTestId('model-plan-stale-notice')).toHaveTextContent('something-new')
+    })
+
+    it('says a stale plan and a fallback each on its own, and closes them separately', async () => {
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            modelFallback: { from: 'src_work0001:qwen4-max', fromSourceId: 'src_work0001', to: 'glm-5.4', toSourceId: 'src_home0001', at: 1000, reasonCode: 'machine-offline' },
+            modelPlanStale: { reasonCode: 'gateway-changed', at: 2000 },
+        })
+
+        const fallback = await screen.findByTestId('model-fallback-notice')
+        const stale = screen.getByTestId('model-plan-stale-notice')
+        expect(fallback).toHaveTextContent(en['modelCatalog.fallback.title'])
+        expect(stale).toHaveTextContent(en['modelCatalog.planStale.title'])
+
+        fireEvent.click(within(fallback).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-fallback-notice')).toBeNull())
+        expect(screen.getByTestId('model-plan-stale-notice')).toBeInTheDocument()
+
+        fireEvent.click(within(stale).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-plan-stale-notice')).toBeNull())
+    })
+
+    it('ignores a stale-plan record that is not whole', async () => {
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'gateway-changed' } })
+
+        await waitFor(() => expect(state.captured?.onShowMoreModels).toBeTypeOf('function'))
+        expect(screen.queryByTestId('model-plan-stale-notice')).toBeNull()
+    })
+
     it('opens the catalog dialog from the picker\'s show-more row', async () => {
         renderChat(tokenOf('default'))
         await waitFor(() => expect(state.captured?.onShowMoreModels).toBeTypeOf('function'))
