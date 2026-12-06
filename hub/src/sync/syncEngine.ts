@@ -579,6 +579,17 @@ export class SyncEngine {
         return `${source.baseUrl}|${holders.join(',')}`
     }
 
+    /**
+     * The sessions whose running process the hub started from a plan of the
+     * catalog. Such a process says of itself — in a second write, a moment
+     * after its first metadata — whether it can use a plan (`modelCatalogLaunch`,
+     * `modelRelay`); a pick that comes before that is waited for. A process the
+     * hub gave no plan (a terminal's, one from before a restart of the hub, one
+     * of an old build) is taken at its word whenever it spoke. Forgotten when
+     * the process ends; not kept across a restart of the hub.
+     */
+    private readonly plannedProcesses = new Set<string>()
+
     /** Resolves once every look at running sessions owed to a change of the catalog has been done (the hub's tests wait on it). */
     whenCatalogChangesSettled(): Promise<void> {
         return this.catalogChangeTail
@@ -1655,6 +1666,7 @@ export class SyncEngine {
         // with it (a later start gets a new one). Not on a handoff to a local terminal: the process taking
         // over may be on the same token.
         if (payload.reason !== 'handoff') this.modelRelay?.revokeSession(payload.sid)
+        this.plannedProcesses.delete(payload.sid)
         // ACP flavors (dsh, kimi, cursor, copilot, agy) emit no claude-style
         // ready event, so a turn whose thinking transition was never observed
         // stays open forever — production traces show a quarter of short-lived
@@ -6509,12 +6521,18 @@ export class SyncEngine {
      * there is at the end is returned.
      */
     private async sessionCapabilities(session: Session | undefined): Promise<Session['metadata'] | undefined> {
-        if (!session?.active || session.metadata?.capabilities !== undefined) return session?.metadata
+        if (!session?.active) return session?.metadata
+        const settled = (metadata: Session['metadata'] | undefined): boolean => this.plannedProcesses.has(session.id)
+            // Started from a plan: what is waited for is the two flags of the catalog, which come in a second write — not "some capabilities".
+            ? metadata?.capabilities?.modelCatalogLaunch !== undefined
+            // Started without one: its process speaks once; whatever it said is the answer.
+            : metadata?.capabilities !== undefined
+        if (settled(session.metadata)) return session.metadata
         const startedAt = Date.now()
         while (Date.now() - startedAt < SyncEngine.CAPABILITY_WAIT_MS) {
             await new Promise<void>((resolve) => setTimeout(resolve, 100))
             const current = this.sessionCache.getSession(session.id)
-            if (!current?.active || current.metadata?.capabilities !== undefined) return current?.metadata
+            if (!current?.active || settled(current.metadata)) return current?.metadata
         }
         return this.sessionCache.getSession(session.id)?.metadata
     }
@@ -6537,26 +6555,25 @@ export class SyncEngine {
         const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId, purpose: 'switch' })
         if (!plan) return null
         if (plan.unavailable) throw new ModelUnavailableError(plan.unavailable)
-        // The session's agent process was started by a CLI from before the
-        // catalog could hand it gateways whose key is on another machine: it
-        // cannot be given such a plan. A model of the machine's own gateway
-        // still works; one of another gateway is refused.
-        // A process that has not said yet what it can do (it does so a moment after the session is active) is
-        // waited for briefly: a pick that comes right after the session opened is not to be refused for that.
         // A session that is not running has no process whose build could matter — nothing is sent to one, and the
         // next process is started from the plan. Only a running one is asked what it can do.
         const running = session?.active === true
-        const capabilities = running ? (await this.sessionCapabilities(session))?.capabilities : undefined
-        if (running && capabilities?.modelRelay !== true) {
-            if (!plan.ownGateway) {
-                // Why the process cannot: one the runner started is from before the catalog could give it such a
-                // plan; one opened from a local terminal was started without a plan at all.
-                throw new ModelUnavailableError(
-                    { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: session?.metadata?.startedBy === 'terminal' ? 'session-started-locally' : 'session-started-before-catalog' },
-                    'in this session'
-                )
-            }
-            return { model: plan.model, launch: undefined, sourceId: plan.sourceId }
+        // A model of the machine's own gateway needs no plan and no relay: never waited for, never refused —
+        // switched as before the catalog when the process has not said it takes a plan, or said it does not.
+        if (!running || plan.ownGateway) {
+            return { model: plan.model, launch: session.metadata?.capabilities?.modelRelay === true ? plan.launch : undefined, sourceId: plan.sourceId }
+        }
+        const capabilities = (await this.sessionCapabilities(session))?.capabilities
+        if (capabilities?.modelRelay !== true) {
+            // Why the process cannot. One the hub started from a plan and that did not say, within the wait, that
+            // it can use one: the runner that started it is of a build that hands no plan over (the machine's hapi
+            // needs an update) — the hub gave it one, so it is not "from before the catalog". One the hub gave no
+            // plan: a runner's from before the catalog could give it such a plan, or a terminal's, started without one.
+            const planned = this.plannedProcesses.has(sessionId)
+            const reasonCode = planned
+                ? 'machine-old-runner'
+                : session?.metadata?.startedBy === 'terminal' ? 'session-started-locally' : 'session-started-before-catalog'
+            throw new ModelUnavailableError({ model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode }, 'in this session')
         }
         return { model: plan.model, launch: plan.launch, sourceId: plan.sourceId }
     }
@@ -6772,6 +6789,9 @@ export class SyncEngine {
         if (!session) return
         // However this start went, the process runs on the catalog's answer of now.
         this.sessionCache.setModelPlanStale(sessionId, null)
+        // A process started from a plan of the catalog says so itself a moment later; one started without is taken at its word.
+        if (plan && plan.sourceId !== null) this.plannedProcesses.add(sessionId)
+        else this.plannedProcesses.delete(sessionId)
         if (!plan?.fallback && session.metadata?.modelFallback?.from && session.metadata.modelFallback.from !== session.model) {
             // Started on its own model again: the row says that model again, and not the replacement the last process
             // reported — also before this process has said a word.
