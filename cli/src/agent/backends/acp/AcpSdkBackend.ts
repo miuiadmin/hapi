@@ -505,6 +505,21 @@ export class AcpSdkBackend implements AgentBackend {
         return isObject(sessionCapabilities) && 'resume' in sessionCapabilities;
     }
 
+    supportsSessionClose(): boolean {
+        const sessionCapabilities = this.initializeResult?.agentCapabilities?.sessionCapabilities;
+        return isObject(sessionCapabilities) && 'close' in sessionCapabilities;
+    }
+
+    /** Close an idle session durably without treating it as a user Stop.
+     * DSH flushes the transcript and releases its write lease before replying. */
+    async closeSessionForHandoff(sessionId: string): Promise<void> {
+        if (!this.transport || !this.supportsSessionClose()) {
+            throw new Error('DSH did not advertise durable session/close');
+        }
+        await this.waitForResponseComplete();
+        await this.transport.sendRequest('session/close', { sessionId }, { timeoutMs: 15_000 });
+    }
+
     /**
      * Whether the initialize result advertises inline image prompt content
      * (`agentCapabilities.promptCapabilities.image`, e.g. DSH 0.2.2+).

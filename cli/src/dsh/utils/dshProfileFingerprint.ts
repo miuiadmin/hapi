@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { resolveExecutable } from '@/agent/agentLaunchCommand'
+import { resolveDshAcpCommand } from './dshBackend'
 
 /**
  * Files inside the DSH profile directory whose CONTENT decides what a dsh
@@ -25,7 +27,30 @@ import { join } from 'node:path'
  * front of it: that would miss a same-size edit made within the
  * filesystem's timestamp resolution.
  */
-export const DSH_PROFILE_TRACKED_FILES = ['package.json', 'cordis.patch.yml', 'pnpm-lock.yaml'] as const
+export const DSH_PROFILE_TRACKED_FILES = [
+    // cordis.yml is a generated empty root rewritten on every official boot.
+    'package.json', 'cordis.patch.yml', 'pnpm-lock.yaml', '.hapi-reload',
+    // The desired graph and the installed graph may change at different times.
+    join('node_modules', '.pnpm', 'lock.yaml'),
+] as const
+
+function resolveDshHomePath(env: NodeJS.ProcessEnv, home: string): string {
+    const configured = env.DSH_HOME
+    if (!configured?.trim()) return join(home, '.dsh')
+    if (configured === '~') return home
+    if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(home, configured.slice(2))
+    return resolve(configured.trim())
+}
+
+function argumentPaths(args: readonly string[], name: string): string[] {
+    const paths: string[] = []
+    for (let i = 0; i < args.length && args[i] !== '--'; i++) {
+        const arg = args[i]!
+        if (arg === name && args[i + 1]) paths.push(args[++i]!)
+        else if (arg.startsWith(`${name}=`)) paths.push(arg.slice(name.length + 1))
+    }
+    return paths.filter(Boolean)
+}
 
 /**
  * The home-level user patch layer dsh composes after the profile's own
@@ -36,7 +61,7 @@ export function resolveDshHomePatchPath(
     env: NodeJS.ProcessEnv = process.env,
     home: string = homedir()
 ): string {
-    return join(env.DSH_HOME?.trim() || join(home, '.dsh'), 'cordis.patch.yml')
+    return join(resolveDshHomePath(env, home), 'cordis.patch.yml')
 }
 
 /**
@@ -51,7 +76,9 @@ export function resolveDshProfileDir(
 ): string {
     const override = env.HAPI_DSH_PROFILE_DIR?.trim()
     if (override) return override
-    return join(home, '.dsh', 'profiles', 'acp')
+    const { args } = resolveDshAcpCommand(env)
+    const profile = argumentPaths(args, '--profile')[0] ?? (args[0] && !args[0].startsWith('-') ? args[0] : 'acp')
+    return join(resolveDshHomePath(env, home), 'profiles', profile)
 }
 
 /** sha256 of the file's bytes; null when it is missing or cannot be read. */
@@ -77,4 +104,69 @@ export async function readDshProfileFingerprint(
     }
     parts.push(`home/${(await read(homePatchPath)) ?? '<missing>'}`)
     return createHash('sha256').update(parts.join('\n')).digest('hex')
+}
+
+/** Detect launcher replacement/retargeting plus in-place upgrades of the npm CLI
+ * (where bin.js is usually byte-for-byte identical across versions). */
+async function runtimeFingerprint(command: string, env: NodeJS.ProcessEnv): Promise<unknown> {
+    const executable = resolveExecutable(command, { pathValue: env.PATH, pathExt: env.PATHEXT })
+    if (!executable) return [command, 'missing']
+    let target: string
+    let identity: unknown
+    try {
+        target = await realpath(executable)
+        const s = await stat(target)
+        identity = [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs]
+    } catch {
+        return [executable, 'missing']
+    }
+    // Standard npm global symlink, npm/Windows shim, pnpm .bin and Homebrew.
+    const bin = dirname(executable)
+    const candidates = [join(bin, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'),
+        join(bin, '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')]
+    if (basename(bin) === '.bin') candidates.push(join(bin, '..', '@deepseek-ai', 'dsh', 'package.json'))
+    for (let dir = dirname(target), depth = 0; depth < 4; depth++) {
+        candidates.unshift(join(dir, 'package.json'))
+        if (dir === dirname(dir)) break
+        dir = dirname(dir)
+    }
+    for (const path of candidates) {
+        try {
+            const manifest = await readFile(path, 'utf8')
+            if (JSON.parse(manifest)?.name === '@deepseek-ai/dsh') {
+                return [executable, target, identity, path, createHash('sha256').update(manifest).digest('hex')]
+            }
+        } catch { /* Not the DSH CLI package. */ }
+    }
+    return [executable, target, identity]
+}
+
+async function profileIsLocked(dir: string): Promise<boolean> {
+    try {
+        // DSH's plugin CLI and plugin_manager coordinate with this lock.
+        await lstat(join(dir, 'package.json.lock'))
+        return true
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+        return true
+    }
+}
+
+/** null means DSH's package manager still owns the profile; do not replace a
+ * live child from a half-installed graph. Read using the actual spawn inputs. */
+export async function readDshLaunchFingerprint(
+    env: NodeJS.ProcessEnv,
+    options: { profileDir?: string; homePatchPath?: string } = {}
+): Promise<string | null> {
+    const { command, args } = resolveDshAcpCommand(env)
+    const dir = options.profileDir ?? resolveDshProfileDir(env)
+    if (await profileIsLocked(dir)) return null
+    const patchPaths = [...argumentPaths(args, '--patch'), ...argumentPaths(args, '--config')].map(path => resolve(path))
+    const parts = await Promise.all([
+        readDshProfileFingerprint(dir, options.homePatchPath ?? resolveDshHomePatchPath(env)),
+        runtimeFingerprint(command, env),
+        Promise.all(patchPaths.map(async path => [path, await fileFingerprint(path)])),
+    ])
+    if (await profileIsLocked(dir)) return null
+    return createHash('sha256').update(JSON.stringify([dir, command, args, parts])).digest('hex')
 }

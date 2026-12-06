@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readDshProfileFingerprint, resolveDshHomePatchPath, resolveDshProfileDir } from './dshProfileFingerprint'
+import { readDshLaunchFingerprint, readDshProfileFingerprint, resolveDshHomePatchPath, resolveDshProfileDir } from './dshProfileFingerprint'
 
 describe('resolveDshProfileDir', () => {
     it('defaults to the acp profile under the dsh home', () => {
@@ -11,6 +11,11 @@ describe('resolveDshProfileDir', () => {
 
     it('prefers an explicit HAPI_DSH_PROFILE_DIR', () => {
         expect(resolveDshProfileDir({ HAPI_DSH_PROFILE_DIR: ' /custom/profile ' }, '/home/tester')).toBe('/custom/profile')
+    })
+
+    it('uses DSH_HOME and the actual CLI profile rather than the inherited DSH_PROFILE', () => {
+        expect(resolveDshProfileDir({ DSH_HOME: '~/isolated', DSH_PROFILE: 'wrong', HAPI_DSH_ACP_ARGS_JSON: '["--profile=canary"]' }, '/home/tester'))
+            .toBe('/home/tester/isolated/profiles/canary')
     })
 
     it('finds the home-level overlay under the default dsh home, or under $DSH_HOME', () => {
@@ -53,8 +58,8 @@ describe('DshProfileFingerprint', () => {
 
     it('ignores files it does not track', async () => {
         const before = await readDshProfileFingerprint(dir, homePatch)
-        writeFileSync(join(dir, 'cordis.yml'), 'patches: []')
-        writeFileSync(join(dir, 'pnpm-workspace.yaml'), 'packages: []')
+        writeFileSync(join(dir, 'README.md'), 'notes')
+        writeFileSync(join(dir, 'cordis.yml'), 'regenerated empty root')
         expect(await readDshProfileFingerprint(dir, homePatch)).toBe(before)
     })
 
@@ -62,6 +67,50 @@ describe('DshProfileFingerprint', () => {
         const before = await readDshProfileFingerprint(dir, homePatch)
         writeFileSync(homePatch, 'id: session-log-deepseek\ndisabled: true\n')
         expect(await readDshProfileFingerprint(dir, homePatch)).not.toBe(before)
+    })
+
+    it.skipIf(process.platform === 'win32')('detects an npm upgrade even when the executable and its symlink are unchanged', async () => {
+        const root = join(dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh')
+        mkdirSync(join(root, 'lib'), { recursive: true })
+        mkdirSync(join(dir, 'bin'))
+        const executable = join(root, 'lib', 'bin.js')
+        writeFileSync(executable, '#!/usr/bin/env node\n')
+        chmodSync(executable, 0o755)
+        symlinkSync(executable, join(dir, 'bin', 'dsh'))
+        const read = () => readDshLaunchFingerprint({ PATH: join(dir, 'bin'), DSH_HOME: dir })
+        const manifest = join(root, 'package.json')
+        writeFileSync(manifest, '{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.5"}')
+        const before = await read()
+        expect(await read()).toBe(before)
+        writeFileSync(manifest, '{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.6"}')
+        const after = await read()
+        expect(after).not.toBe(before)
+        const replacement = join(root, 'lib', 'bin-next.js')
+        writeFileSync(replacement, '#!/usr/bin/env node\n', { mode: 0o755 })
+        renameSync(replacement, executable)
+        expect(await read()).not.toBe(after)
+    })
+
+    it('detects actual CLI overlays and locks out a half-installed graph', async () => {
+        const extra = join(dir, 'my.patch.yml')
+        const profile = join(dir, 'profiles', 'canary')
+        const read = () => readDshLaunchFingerprint({
+            DSH_HOME: dir, PATH: '', HAPI_DSH_ACP_ARGS_JSON: JSON.stringify(['--profile=canary', '--patch', extra]),
+        })
+        mkdirSync(profile, { recursive: true })
+        const before = await read()
+        writeFileSync(extra, 'v2')
+        expect(await read()).not.toBe(before)
+        writeFileSync(join(profile, 'package.json.lock'), '1\n')
+        expect(await read()).toBeNull()
+        rmSync(join(profile, 'package.json.lock'))
+        const expected = await read()
+        mkdirSync(join(profile, 'node_modules', '.pnpm'), { recursive: true })
+        writeFileSync(join(profile, 'node_modules', '.pnpm', 'lock.yaml'), 'new graph')
+        const installed = await read()
+        expect(installed).not.toBe(expected)
+        writeFileSync(join(profile, '.hapi-reload'), 'local build 2\n')
+        expect(await read()).not.toBe(installed)
     })
 
     it('reads a missing file as a value of its own, not as a failure', async () => {

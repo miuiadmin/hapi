@@ -4,9 +4,9 @@ import { DshReloadGate, PROFILE_SETTLE_MS, PROFILE_SETTLE_ROUNDS } from './dshRe
 
 /** A gate over a scripted profile: `reads[i]` answers the i-th read, the last
  * value repeating; the settle wait is a no-op that only counts. */
-function gateOver(...reads: string[]) {
+function gateOver(...reads: Array<string | null>) {
     let call = 0
-    const read = vi.fn(async (): Promise<string> => {
+    const read = vi.fn(async (): Promise<string | null> => {
         const value = reads[Math.min(call, reads.length - 1)]
         call += 1
         return value
@@ -102,19 +102,20 @@ describe('DshReloadGate', () => {
         expect(wait).toHaveBeenCalledTimes(2)
     })
 
-    it('reloads anyway when the profile never holds still', async () => {
+    it('defers when the profile never holds still', async () => {
         const { wait, gate } = gateOver('profile-v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8')
         await gate.armBeforeSpawn()
-        expect(await gate.needsReload()).toBe(true)
+        expect(await gate.needsReload()).toBe(false)
         expect(wait).toHaveBeenCalledTimes(PROFILE_SETTLE_ROUNDS)
     })
 
-    it("takes dsh's word without waiting for the files", async () => {
-        const { read, wait, gate } = gateOver('profile-v1')
+    it('defers while the installer owns the profile even after a restart-required result', async () => {
+        const { wait, gate } = gateOver('profile-v1', null, 'profile-v2')
         await gate.armBeforeSpawn()
         for (const message of pluginChange('call-1', restartRequired)) gate.observeAgentMessage(message)
-        expect(await gate.needsReload()).toBe(true)
+        expect(await gate.needsReload()).toBe(false)
         expect(wait).not.toHaveBeenCalled()
+        expect(await gate.needsReload()).toBe(true)
     })
 
     it('does not ask when dsh reports the change as applied to the running process', async () => {

@@ -167,6 +167,9 @@ vi.mock('./utils/dshBackend', async (importOriginal) => {
                     }
                     harness.sessionClosedHandler?.()
                 }),
+                supportsSessionClose: vi.fn(() => true),
+                closeSessionForHandoff: vi.fn(async () => {}),
+                supportsLoadSession: vi.fn(() => false),
                 supportsSessionResume: vi.fn(() => harness.supportsResume),
                 resumeSession: vi.fn(async (config: unknown) => {
                     harness.resumeCalls.push(config)
@@ -1886,8 +1889,15 @@ describe('DshRemoteLauncher', () => {
 
         // The message after the reloaded one finds the child up to date.
         expect(harness.backends).toHaveLength(2)
-        expect(harness.backends[0].disconnect).toHaveBeenCalled()
-        expect(harness.backends[1].prompt).toHaveBeenCalledTimes(2)
+        const old = harness.backends[0]!
+        const replacement = harness.backends[1]!
+        expect(old.closeSessionForHandoff).toHaveBeenCalledWith('dsh-stored-1')
+        expect(replacement.initialize.mock.invocationCallOrder[0]).toBeLessThan(old.closeSessionForHandoff.mock.invocationCallOrder[0]!)
+        expect(old.closeSessionForHandoff.mock.invocationCallOrder[0]).toBeLessThan(replacement.resumeSession.mock.invocationCallOrder[0]!)
+        expect(old.disconnect).toHaveBeenCalled()
+        expect(replacement.prompt).toHaveBeenCalledTimes(2)
+        expect(harness.promptSessionIds).toEqual(['dsh-stored-1', 'dsh-stored-1'])
+        expect(harness.newSessionCalls).toHaveLength(0)
         expect(harness.prompts).toEqual([
             [{ type: 'text', text: 'held while reloading' }],
             [{ type: 'text', text: 'and the next one' }]
@@ -1993,24 +2003,42 @@ describe('DshRemoteLauncher', () => {
         expect(harness.backends[1].prompt).toHaveBeenCalledTimes(1)
     })
 
-    it('still runs the message through a plain reconnect when the reload after a profile change fails once', async () => {
-        // First establishment is fine; the reload's initialize fails; the
-        // top-of-loop reconnect then gets its one fresh attempt, and says so
-        // (that one is not a planned replacement).
+    it('keeps the old child when the candidate fails to initialize', async () => {
         harness.initializeErrorQueue = [null, new Error('Failed to spawn dsh: busy')]
         const { profileDir, queue, session, done } = await launchWithProfile()
 
         writeFileSync(join(profileDir, 'cordis.patch.yml'), 'id: llm-pi-ai\n')
         queue.push('hello', {})
         await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
+        expect(harness.backends).toHaveLength(2)
+        expect(harness.backends[0].closeSessionForHandoff).not.toHaveBeenCalled()
+        expect(harness.backends[0].disconnect).not.toHaveBeenCalled()
+        expect(harness.backends[0].prompt).toHaveBeenCalledTimes(1)
+        expect(harness.backends[1].disconnect).toHaveBeenCalledTimes(1)
+        const events = sessionEventMessages(session)
+        expect(events).toContain('DSH reload after a profile change failed: Failed to spawn dsh: busy. Continuing on the previous DSH process.')
+        expect(events).not.toContain('DSH connection lost; reconnecting…')
         queue.close()
         await done
+    })
 
-        expect(harness.backends).toHaveLength(3)
-        expect(harness.backends[2].prompt).toHaveBeenCalledTimes(1)
-        const events = sessionEventMessages(session)
-        expect(events).toContain('DSH reload after a profile change failed: Failed to spawn dsh: busy')
-        expect(events).toContain('DSH connection lost; reconnecting…')
+    it('never starts an empty session when migration fails, even on the retry', async () => {
+        const { profileDir, queue, session, done } = await launchWithProfile()
+        harness.resumeError = new Error('Unsupported session log version')
+        writeFileSync(join(profileDir, 'cordis.patch.yml'), 'id: llm-pi-ai\n')
+        queue.push('must not run without previous context', {})
+        await vi.waitFor(() => expect(sessionEventMessages(session)).toContain('DSH reconnect failed: Unsupported session log version'))
+        expect(harness.newSessionCalls).toHaveLength(0)
+        expect(harness.prompts).toEqual([])
+        expect(harness.resumeCalls).toHaveLength(3) // initial attach and both recovery attempts
+        expect(harness.resumeCalls).toEqual(harness.resumeCalls.map(() => expect.objectContaining({ sessionId: 'dsh-stored-1' })))
+
+        harness.resumeError = null
+        queue.push('run after repair', {})
+        await vi.waitFor(() => expect(harness.promptSessionIds).toEqual(['dsh-stored-1']))
+        expect(harness.newSessionCalls).toHaveLength(0)
+        queue.close()
+        await done
     })
 
     it('does not run a message that was held through a reload when a stop lands', async () => {
