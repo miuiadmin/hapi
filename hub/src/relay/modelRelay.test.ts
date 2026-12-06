@@ -204,14 +204,14 @@ function request(token: string | undefined, agent: RelayAgent, sourceId: string,
     })
 }
 
-const call = (h: Harness, req: Request, agent: RelayAgent, sourceId: string, rest: string): Promise<Response> => h.relay.call(req, agent, sourceId, rest)
+const call = (h: Harness, req: Request, agent: RelayAgent, sourceId: string, rest: string, client: { address: string | null } = { address: null }): Promise<Response> => h.relay.call(req, agent, sourceId, rest, client)
 /** The status of an answer, which is then dropped (an open stream is not left lying around). */
 const statusOf = async (response: Response): Promise<number> => {
     const status = response.status
     if (response.body) await response.body.cancel()
     return status
 }
-const refusal = async (response: Response): Promise<{ status: number; body: { type: string; error: { type: string; message: string } } }> => ({ status: response.status, body: await response.json() as { type: string; error: { type: string; message: string } } })
+const refusal = async (response: Response): Promise<{ status: number; body: { type: string; error: { type: string; message: string; reasonCode?: string } } }> => ({ status: response.status, body: await response.json() as { type: string; error: { type: string; message: string; reasonCode?: string } } })
 const rows = (h: Harness): ModelCallAuditRow[] => h.relay.recentCalls()
 const brief = (row: ModelCallAuditRow) => ({ sessionId: row.sessionId, caller: row.caller, provider: row.provider, gateway: row.gateway, model: row.model, end: row.end, reason: row.reason, bytesIn: row.bytesIn, bytesOut: row.bytesOut })
 /** What a row says of why: the hub's sentence and, for the settings page to put in its own words, a code; and what the gateway answered. */
@@ -326,8 +326,9 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         expect(h.relay.revokeSession('s1')).toBe(true)
         expect(said(home).filter((frame) => frame.t === 'revoke')).toEqual([{ t: 'revoke', session: 's1' }])
         expect(await refusal(await call(h, request(token, 'claude', HOME, MESSAGES), 'claude', HOME, MESSAGES))).toEqual({ status: 401, body: { type: 'error', error: { type: 'authentication_error', message: 'not a token of any live session' } } })
-        // The refusal is written down without a session: the token named none any more.
-        expect(brief(rows(h)[0]!)).toEqual({ sessionId: null, caller: null, provider: null, gateway: HOME, model: null, end: 'refused', reason: 'not a token of any live session', bytesIn: 0, bytesOut: 0 })
+        // The refusal names no session: it is counted, not kept.
+        expect(rows(h).map((row) => row.reason)).not.toContain('not a token of any live session')
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 1, lastHour: 1, byReason: { 'token-unknown': 1 } })
         // The other session's token is untouched; an unknown session is no session.
         expect(h.relay.revokeSession('s-unknown')).toBe(false)
         expect(h.relay.revokeSession('s2')).toBe(true)
@@ -446,7 +447,7 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
 })
 
 describe('the entry a session calls', () => {
-    it('refuses, and writes each refusal down: no token, an unknown one, an idle one, a gateway not given, a gateway unknown, no holder online, a body too large', async () => {
+    it('refuses — no token, an unknown one, an idle one, a gateway not given, a gateway unknown, no holder online, a body too large — and writes each refusal down that names a session; the others are counted', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')
         const token = h.token('s1', 'm-home', [[WORK, 'claude']])
@@ -491,11 +492,10 @@ describe('the entry a session calls', () => {
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's2', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the session token expired', bytesIn: 0, bytesOut: 0 },
-            { sessionId: null, caller: null, provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'no session token', bytesIn: 0, bytesOut: 0 },
-            { sessionId: null, caller: null, provider: null, gateway: WORK, model: null, end: 'refused', reason: 'not a token of any live session', bytesIn: 0, bytesOut: 0 },
-            { sessionId: null, caller: null, provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no session token', bytesIn: 0, bytesOut: 0 },
         ])
         expect(rows(h).every((row) => row.end === 'refused' && row.ms === 0 && row.at === h.clock.now)).toBe(true)
+        // The three that named no session (no token twice, an unknown one once) are counted instead.
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 3, lastHour: 3, byReason: { 'no-token': 2, 'token-unknown': 1 } })
         expect(JSON.stringify(rows(h))).not.toContain(token)
         expect(JSON.stringify(rows(h))).not.toContain(unknown)
     }, 30_000)
@@ -595,7 +595,6 @@ describe('the entry a session calls', () => {
         expect(h.relay.revokeAll()).toBe(0)
         // Newest first.
         expect(rows(h).map((row) => [row.end, row.reason, row.provider])).toEqual([
-            ['refused', 'not a token of any live session', null],
             ['error', 'the catalog was switched off', 'm-work'],
             ['refused', "no machine holding this gateway's key is connected to the hub right now", 'm-work'],
             ['error', 'runner went away', 'm-work'],
@@ -908,6 +907,8 @@ describe('the record of calls says why, in a code, and what the gateway answered
         // The hub cannot say whether it is online.
         h.relay.setMachineOnlineLookup(undefined)
         expect(await ask(token, 'claude', WORK)).toBe(503)
+        // A refusal that names no session is counted, not kept: the two tokenless ones are here.
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 2, lastHour: 2, byReason: { 'no-token': 1, 'token-unknown': 1 } })
         expect(rows(h).map((row) => [row.reasonCode, row.provider])).toEqual([
             ['holder-not-connected', 'm-work'],
             ['holder-relay-disconnected', 'm-work'],
@@ -915,8 +916,6 @@ describe('the record of calls says why, in a code, and what the gateway answered
             ['body-too-large', null],
             ['gateway-not-given', null],
             ['gateway-not-given', null],
-            ['token-unknown', null],
-            ['no-token', null],
         ])
         expect(rows(h).every((row) => row.end === 'refused' && row.status === null)).toBe(true)
         // The idle one.
@@ -973,5 +972,62 @@ describe('the record of calls says why, in a code, and what the gateway answered
             ['error', 'holder-frame-dropped'],
         ])
     })
+})
+
+describe('calls the entry does not keep one by one', () => {
+    const file = (dir: string): string => join(dir, 'model-call-audit.jsonl')
+    const lines = (path: string): number => existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean).length : 0
+
+    it('a call without a valid session token is counted — in all, in the last hour, by reason — and fills neither the page\'s rows nor the file', async () => {
+        const dir = dataDir()
+        const h = make({ dataDir: dir, tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))
+        const before = lines(file(dir))
+        // As many as an honest minute holds (and fewer than the address's burst, so that the limit stays out of this), and none of them names a session.
+        for (let index = 0; index < 90; index += 1) expect((await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
+        for (let index = 0; index < 90; index += 1) expect((await statusOf(await call(h, request('not-a-token-anyone-was-given', 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
+        expect(lines(file(dir))).toBe(before)
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 180, lastHour: 180, byReason: { 'no-token': 90, 'token-unknown': 90 } })
+        expect(h.relay.rateLimited()).toEqual({ total: 0, lastHour: 0, byScope: { session: 0, address: 0 } })
+        // An hour later they are last hour's.
+        h.clock.now += 61 * 60_000
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 180, lastHour: 0, byReason: { 'no-token': 90, 'token-unknown': 90 } })
+        // A token that was one once is kept as a row: it says which session.
+        h.relay.revokeSession('s1')
+        expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES))).status).toBe(401)
+        expect(h.relay.refusedWithoutToken().total).toBe(181)
+    })
+
+    it('more calls than the entry takes from one session, or from one address, are answered 429 with a code — counted, not kept — and an honest pace never meets it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const other = h.token('s2', 'm-home', [[WORK, 'claude']])
+        const ask = (t: string | undefined, address: string, rest: string = MESSAGES) => call(h, request(t, 'claude', WORK, rest, { body: BODY }), 'claude', WORK, rest, { address })
+        // A session: its whole burst at once goes through.
+        for (let index = 0; index < 60; index += 1) expect((await ask(token, '203.0.113.7')).status).toBe(200)
+        expect(await refusal(await ask(token, '203.0.113.7'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this session', reasonCode: 'rate-limited-session' } } })
+        // Not held against another session.
+        expect((await ask(other, '203.0.113.7')).status).toBe(200)
+        // A second later it may go on: thirty to the second.
+        h.clock.now += 1_000
+        for (let index = 0; index < 30; index += 1) expect((await ask(token, '203.0.113.7')).status).toBe(200)
+        expect((await refusal(await ask(token, '203.0.113.7'))).status).toBe(429)
+        // An address: what all its callers do together, sessions or not; two hundred in a burst, then 429 even before the token is looked at.
+        for (let index = 0; index < 200; index += 1) expect((await statusOf(await ask(undefined, '198.51.100.5')))).toBe(401)
+        expect(await refusal(await ask(token, '198.51.100.5'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this address', reasonCode: 'rate-limited-address' } } })
+        expect(h.relay.refusedWithoutToken().total).toBe(200)
+        // A second later that address may go on: a hundred to the second.
+        h.clock.now += 1_000
+        for (let index = 0; index < 100; index += 1) expect((await statusOf(await ask(undefined, '198.51.100.5')))).toBe(401)
+        expect((await statusOf(await ask(undefined, '198.51.100.5')))).toBe(429)
+        // Counted, not kept: no row for any of it, and nothing in the body a page needs a sentence for.
+        expect(h.relay.rateLimited()).toEqual({ total: 4, lastHour: 4, byScope: { session: 2, address: 2 } })
+        expect(rows(h).filter((row) => row.end === 'refused' && (row.reasonCode === 'rate-limited-session' || row.reasonCode === 'rate-limited-address'))).toEqual([])
+        // A caller whose address the hub does not know is a bucket of its own, and no stricter.
+        expect((await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES, { address: null })))).toBe(401)
+    }, 30_000)
 })
 

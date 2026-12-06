@@ -47,7 +47,7 @@ import { createVoiceRoutes } from './routes/voice'
 import { createHubSettingsRoutes } from './routes/hubSettings'
 import { createAgentModelConfigRoutes } from './routes/agentModelConfig'
 import { createModelCatalogRoutes } from './routes/modelCatalog'
-import { createModelCallRoutes } from './routes/modelRelay'
+import { createModelCallRoutes, type ClientOf } from './routes/modelRelay'
 import { MODEL_RELAY_MAX_BODY_BYTES, MODEL_RELAY_RUNNER_PATH } from '@hapi/protocol/modelCatalog'
 import type { ModelRelayService } from '../relay/modelRelay'
 import { createWorkGraphRoutes } from './routes/workGraph'
@@ -332,6 +332,8 @@ export function createWebApp(options: {
     officialWebUrl?: string
     /** Calls between runners: the entry sessions' proxies call, and each runner's relay socket. */
     modelRelay?: ModelRelayService | null
+    /** Where a call to the entry came from, for the entry's own rate limit. */
+    entryClientOf?: ClientOf
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
@@ -411,7 +413,7 @@ export function createWebApp(options: {
     // Calls between runners: the entry a session's proxy calls. Before the other `/cli` routes:
     // those ask for the hub's own token in `Authorization`, while the entry takes a session's token
     // wherever the caller's protocol keeps its key, and checks it itself.
-    if (options.modelRelay) app.route('/cli', createModelCallRoutes(options.modelRelay))
+    if (options.modelRelay) app.route('/cli', createModelCallRoutes(options.modelRelay, options.entryClientOf))
     app.route('/cli', createCliRoutes(options.getSyncEngine))
 
     app.route('/api', createAuthRoutes(options.jwtSecret, options.store))
@@ -633,6 +635,12 @@ export async function startWebServer(options: {
 }): Promise<BunServer<WebSocketData>> {
     const isCompiled = isBunCompiled()
     const embeddedAssetMap = isCompiled ? await loadEmbeddedAssetMap() : null
+    // Where a call to the entry came from, as this server sees the connection — which behind the hub's
+    // reverse proxy is the proxy's address (see MODEL_CALL_ADDRESS_RATE). Read when a call comes, not now.
+    // eslint-disable-next-line prefer-const
+    let entryClientOf: ClientOf = (req) => {
+        try { return server.requestIP(req)?.address ?? null } catch { return null }
+    }
     const app = createWebApp({
         getSyncEngine: options.getSyncEngine,
         getSseManager: options.getSseManager,
@@ -644,7 +652,8 @@ export async function startWebServer(options: {
         embeddedAssetMap,
         relayMode: options.relayMode,
         officialWebUrl: options.officialWebUrl,
-        modelRelay: options.modelRelay
+        modelRelay: options.modelRelay,
+        entryClientOf
     })
 
     // Whether a machine is online by its heartbeat is the engine's to say; the relay's answer when no

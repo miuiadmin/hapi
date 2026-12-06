@@ -730,6 +730,10 @@ export const MODEL_CALL_REASON_CODES = [
     'holder-relay-disconnected',
     /** No holder is connected, and the hub cannot say whether the machine is online. */
     'holder-not-connected',
+    /** More calls from one session than `MODEL_CALL_SESSION_RATE` allows. */
+    'rate-limited-session',
+    /** More calls from one address than `MODEL_CALL_ADDRESS_RATE` allows. */
+    'rate-limited-address',
     // Begun, and ended as an error.
     /** The runner does not know the session's token: its registration never reached it. */
     'runner-not-admitted',
@@ -758,13 +762,56 @@ export const MODEL_CALL_REASON_CODES = [
 
 export type ModelCallReasonCode = (typeof MODEL_CALL_REASON_CODES)[number] | `gateway-${number}`
 
+/** Calls the entry did not keep one by one, only counted: in all since the hub started, and in the last hour. */
+export const ModelCallCountersSchema = z.object({
+    total: z.number().int(),
+    lastHour: z.number().int(),
+}).strict()
+
+/** Calls refused for want of a valid session token (no token, or none any live session was given), by reason. */
+export const ModelCallRefusedWithoutTokenSchema = ModelCallCountersSchema.extend({
+    byReason: z.record(z.string(), z.number().int()),
+}).strict()
+
+export type ModelCallRefusedWithoutToken = z.infer<typeof ModelCallRefusedWithoutTokenSchema>
+
+/** Calls answered 429: by whether it was the session's doing or its address's. */
+export const ModelCallRateLimitedSchema = ModelCallCountersSchema.extend({
+    byScope: z.object({ session: z.number().int(), address: z.number().int() }).strict(),
+}).strict()
+
+export type ModelCallRateLimited = z.infer<typeof ModelCallRateLimitedSchema>
+
+/**
+ * What the entry takes from one session: 30 calls a second, 60 at once. A session's agent makes a
+ * handful of calls a second at the very most; a loop that is stuck makes hundreds, and each one is
+ * a request body read in full and handed to a runner.
+ */
+export const MODEL_CALL_SESSION_RATE = { perSecond: 30, burst: 60 } as const
+/**
+ * What the entry takes from one address: 100 calls a second, 200 at once. Behind the hub's reverse
+ * proxy every caller shares that one address, so there it is the ceiling on the hub as a whole —
+ * far above any honest load, and low enough that a flood costs the hub seconds, not minutes. The
+ * proxy's own limit, per source, stays the first line.
+ */
+export const MODEL_CALL_ADDRESS_RATE = { perSecond: 100, burst: 200 } as const
+
 export const ModelCallAuditResponseSchema = z.object({
     /** How long the hub keeps these records. */
     retainedDays: z.number().int(),
     calls: z.array(ModelCallAuditRowSchema).max(500),
+    /**
+     * Calls refused for want of a valid session token: counted since the hub started, not kept
+     * one by one (they name no session, and whoever sends them need not be one of the hub's own).
+     * Absent in answers of a hub that does not count them yet.
+     */
+    refusedWithoutToken: ModelCallRefusedWithoutTokenSchema.optional(),
+    /** Calls answered 429 by the entry's own rate limit: counted the same way. */
+    rateLimited: ModelCallRateLimitedSchema.optional(),
 }).strict()
 
 export type ModelCallAuditResponse = z.infer<typeof ModelCallAuditResponseSchema>
+
 
 export const UpdateModelCatalogSourceRequestSchema = z.object({
     name: optionalTrimmedString(64),

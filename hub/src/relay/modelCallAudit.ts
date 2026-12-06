@@ -5,6 +5,8 @@ import { MODEL_RELAY_AUDIT_DAYS, ModelCallAuditRowSchema, type ModelCallAuditRow
 /** How many rows are kept in memory for the settings page. */
 const KEPT_IN_MEMORY = 500
 const DAY_MS = 24 * 60 * 60_000
+/** When a row cannot be written, it is said again no sooner than this: once and never more hid a disk that stayed full. */
+const WARN_EVERY_MS = 10 * 60_000
 
 /**
  * The hub's record of the calls that went through its entry: one line of JSON
@@ -15,7 +17,9 @@ const DAY_MS = 24 * 60 * 60_000
  */
 export class ModelCallAudit {
     private rows: ModelCallAuditRow[] = []
-    private warned = false
+    private warnedAt: number | null = null
+    /** Rows and rewrites that could not be written, since the hub started. */
+    failures = 0
 
     constructor(
         private readonly file: string | undefined,
@@ -78,8 +82,10 @@ export class ModelCallAudit {
     }
 
     private warn(error: unknown): void {
-        if (this.warned) return
-        this.warned = true
-        console.warn(`[MODEL RELAY] could not keep the record of calls: ${error instanceof Error ? error.message : String(error)}`)
+        this.failures += 1
+        const now = this.now()
+        if (this.warnedAt !== null && now - this.warnedAt < WARN_EVERY_MS) return
+        this.warnedAt = now
+        console.warn(`[MODEL RELAY] could not keep the record of calls (${this.failures} time(s) since the hub started): ${error instanceof Error ? error.message : String(error)}`)
     }
 }

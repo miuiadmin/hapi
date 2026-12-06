@@ -2,6 +2,8 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
+    MODEL_CALL_ADDRESS_RATE,
+    MODEL_CALL_SESSION_RATE,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
     MODEL_RELAY_MAX_BODY_BYTES,
@@ -11,7 +13,9 @@ import {
     MODEL_RELAY_TOKEN_IDLE_MS,
     type DshProtocol,
     type ModelCallAuditRow,
+    type ModelCallRateLimited,
     type ModelCallReasonCode,
+    type ModelCallRefusedWithoutToken,
     type ModelCatalog,
 } from '@hapi/protocol/modelCatalog'
 import { dshProtocolOf, keyHoldersOf } from '../config/modelCatalog'
@@ -97,6 +101,45 @@ const runnerCode = (code: unknown): ModelCallReasonCode => (typeof code === 'str
 
 /** A session keeps at most this many tokens; an older one beyond that is withdrawn (a dsh process keeps the one it was started with, so it is the oldest that go last). */
 const TOKENS_PER_SESSION = 8
+/** Tokens refill at `perSecond` up to `burst`; each call takes one. */
+class Allowance {
+    private tokens: number
+    private at: number
+    constructor(private readonly perSecond: number, private readonly burst: number, private readonly now: () => number) {
+        this.tokens = burst
+        this.at = now()
+    }
+    take(): boolean {
+        const now = this.now()
+        this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.at) / 1000) * this.perSecond)
+        this.at = now
+        if (this.tokens < 1) return false
+        this.tokens -= 1
+        return true
+    }
+}
+/** Beyond this many sessions or addresses under a limit, the table starts over: a flood from countless sources must not grow it without end. */
+const MAX_LIMITED_KEYS = 10_000
+const HOUR_MS = 60 * 60_000
+
+/** Calls the entry counted and did not keep one by one: in all, and with when, for the last hour. */
+class Counters {
+    total = 0
+    private times: number[] = []
+    constructor(private readonly now: () => number) {}
+    note(): void {
+        this.total += 1
+        this.times.push(this.now())
+        if (this.times.length > 150_000) this.times = this.times.filter((at) => at >= this.now() - HOUR_MS)
+    }
+    lastHour(): number {
+        const cutoff = this.now() - HOUR_MS
+        let count = 0
+        for (let index = this.times.length - 1; index >= 0 && this.times[index]! >= cutoff; index -= 1) count += 1
+        return count
+    }
+}
+
 /** Over a relay socket from which nothing has come for this long — no pong, no frame — the hub stops talking too: the runner only thinks it is connected. */
 const RELAY_SILENT_MS = 60_000
 const MACHINE_ID = /^[A-Za-z0-9_-]{1,128}$/
@@ -136,6 +179,13 @@ export class ModelRelayService {
     private readonly byHash = new Map<string, { sessionId: string; token: SessionToken }>()
     private readonly streams = new Map<number, Stream>()
     private readonly audit: ModelCallAudit
+    /** Calls refused for want of a valid session token: counted, not kept (they name no session, and their senders need not be the hub's own). */
+    private readonly noToken = new Counters(() => this.now())
+    private readonly noTokenByReason = new Map<ModelCallReasonCode, number>()
+    private readonly limited = new Counters(() => this.now())
+    private readonly limitedByScope = { session: 0, address: 0 }
+    private readonly sessionAllowances = new Map<string, Allowance>()
+    private readonly addressAllowances = new Map<string, Allowance>()
     private readonly tokenFile: string | undefined
     private readonly known: ((machineId: string) => boolean) | undefined
     private machineOnline: ((machineId: string) => boolean) | undefined
@@ -206,6 +256,16 @@ export class ModelRelayService {
         if (this.sockets.size > 0) {
             for (const [sessionId, record] of this.sessions) for (const token of record.tokens) this.register(sessionId, record, token)
         }
+    }
+
+    /** Calls refused for want of a valid session token since the hub started, in all and in the last hour, by reason — counted, never kept one by one. */
+    refusedWithoutToken(): ModelCallRefusedWithoutToken {
+        return { total: this.noToken.total, lastHour: this.noToken.lastHour(), byReason: Object.fromEntries(this.noTokenByReason) }
+    }
+
+    /** Calls the entry answered 429, counted the same way. */
+    rateLimited(): ModelCallRateLimited {
+        return { total: this.limited.total, lastHour: this.limited.lastHour(), byScope: { ...this.limitedByScope } }
     }
 
     /** The newest rows of the record of calls, for the settings page. */
@@ -388,8 +448,10 @@ export class ModelRelayService {
      * `MODEL_CALL_PREFIX<agent>/<gateway>/<rest>`: the gateway's answer, framed;
      * or an ordinary HTTP error said before anything began.
      */
-    async call(req: Request, agent: RelayAgent, sourceId: string, rest: string): Promise<Response> {
+    async call(req: Request, agent: RelayAgent, sourceId: string, rest: string, client: { address: string | null } = { address: null }): Promise<Response> {
         const key = gatewayKey(sourceId, agent)
+        // The entry's own limit, before anything is read or looked up: what a flood costs is bounded by this, not by the hub.
+        if (!this.allowance(this.addressAllowances, client.address ?? '', MODEL_CALL_ADDRESS_RATE).take()) return this.tooMany('address')
         const authorization = req.headers.get('authorization')
         const bearer = Boolean(authorization?.startsWith('Bearer '))
         const token = bearer ? authorization!.slice(7) : req.headers.get('x-goog-api-key') ?? req.headers.get('x-api-key') ?? undefined
@@ -401,8 +463,9 @@ export class ModelRelayService {
             this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider, gateway: sourceId, model: null, end: 'refused', reason, reasonCode, status: null, bytesIn: 0, bytesOut: 0, ms: 0 })
             return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
         }
-        if (token === undefined) return refuse(401, 'no session token', 'no-token')
-        if (!found || !record) return refuse(401, 'not a token of any live session', 'token-unknown')
+        // Without a valid token a call names no session: counted, not kept — the page's rows are for calls.
+        if (token === undefined) return this.refuseNoToken(401, 'no session token', 'no-token')
+        if (!found || !record) return this.refuseNoToken(401, 'not a token of any live session', 'token-unknown')
         if (this.now() - record.lastUsedAt >= this.tokenIdleMs) {
             this.revokeSession(found.sessionId)
             return refuse(401, 'the session token expired', 'token-expired')
@@ -410,6 +473,7 @@ export class ModelRelayService {
         if (!found.token.gateways.includes(key)) return refuse(403, 'this session was not given this gateway', 'gateway-not-given')
         const gateway = this.gateways.get(key)
         if (!gateway) return refuse(404, 'no such gateway', 'gateway-unknown')
+        if (!this.allowance(this.sessionAllowances, found.sessionId, MODEL_CALL_SESSION_RATE).take()) return this.tooMany('session')
         const noHolder = (): Response => {
             const [reason, reasonCode, provider] = this.noHolderConnected(key)
             return refuse(503, reason, reasonCode, provider)
@@ -474,6 +538,29 @@ export class ModelRelayService {
     }
 
     // ------------------------------------------------------------------ inside
+    /** A call without a valid session token: said so, and counted — never a row. */
+    private refuseNoToken(status: number, reason: string, reasonCode: ModelCallReasonCode): Response {
+        this.noToken.note()
+        this.noTokenByReason.set(reasonCode, (this.noTokenByReason.get(reasonCode) ?? 0) + 1)
+        return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
+    }
+
+    private tooMany(scope: 'session' | 'address'): Response {
+        this.limited.note()
+        this.limitedByScope[scope] += 1
+        return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: `too many calls from this ${scope}`, reasonCode: scope === 'session' ? 'rate-limited-session' : 'rate-limited-address' } }, { status: 429 })
+    }
+
+    private allowance(table: Map<string, Allowance>, key: string, rate: { perSecond: number; burst: number }): Allowance {
+        let allowance = table.get(key)
+        if (allowance === undefined) {
+            if (table.size >= MAX_LIMITED_KEYS) table.clear()
+            allowance = new Allowance(rate.perSecond, rate.burst, () => this.now())
+            table.set(key, allowance)
+        }
+        return allowance
+    }
+
     /**
      * The answer when no holder of the gateway's key is connected, as the refusal takes it: what is
      * wrong, in so far as the hub can tell — the machine is not online, or it is and its runner's relay

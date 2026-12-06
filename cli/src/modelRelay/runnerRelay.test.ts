@@ -598,6 +598,23 @@ describe('startRunnerRelay', () => {
             expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-rotated')
         })
 
+        it('a registration during which the keys cannot be read is written down — a code and the error\'s name, no content — and the calls of that token are refused as not admitted', async () => {
+            const keys = keyStore([dshKey('https://gw.example.com', 'sk-dsh-real')])
+            keys.state.fail = true
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', 'https://gw.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            expect(await waitForAudit('register-failed')).toEqual({ event: 'register-failed', session: 'sess-1', sources: 1, error: 'Error' })
+            // Before, every call of that token was refused with nothing that said why the registration did not happen.
+            socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' })
+            // No content: not what the reading failed on, not the key.
+            const said = log.info.mock.calls.map(String).join('\n')
+            expect(said).not.toContain('Could not read DSH configuration')
+            expect(said).not.toContain('sk-dsh-real')
+        })
+
         it('a call that arrives while its token is still being registered waits for that, and is then served', async () => {
             const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('{}') })
             const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])

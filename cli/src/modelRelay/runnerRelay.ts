@@ -270,7 +270,13 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             return Promise.resolve()
         }
         if (frame.t === 'register') {
-            const pending = admit(frame).finally(() => { if (admitting.get(frame.tokenHash) === pending) admitting.delete(frame.tokenHash) })
+            // A registration that fails is written down — a code and the error's name, never what was being read —
+            // or every call of that token would be refused ("not admitted") with nothing that says why.
+            const pending = admit(frame)
+                .catch((error: unknown) => {
+                    audit({ event: 'register-failed', session: frame.session, sources: Array.isArray(frame.sources) ? frame.sources.length : 0, error: error instanceof Error ? error.name : typeof error })
+                })
+                .finally(() => { if (admitting.get(frame.tokenHash) === pending) admitting.delete(frame.tokenHash) })
             admitting.set(frame.tokenHash, pending)
             return pending
         }
