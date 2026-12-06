@@ -471,7 +471,7 @@ describeWhereTheOsShowsIt('a real wrapper process started the way the runner sta
         const stdin = makeFakeStdin()
         const warn = vi.fn()
         // Nothing the hub sends looks like this, but what cannot be written must not hang the session.
-        handLaunchPlanToWrapper({ stdin: stdin as unknown as ChildProcess['stdin'] }, { not: 1n }, { warn })
+        handLaunchPlanToWrapper({ stdin } as unknown as ChildProcess, { not: 1n }, { warn })
         expect(stdin.ended).toBe(true)
         expect(stdin.written).toEqual([])
         expect(warn).toHaveBeenCalledOnce()
@@ -480,7 +480,7 @@ describeWhereTheOsShowsIt('a real wrapper process started the way the runner sta
 
     it('a child without a pipe (started without a plan) is left alone', () => {
         const warn = vi.fn()
-        handLaunchPlanToWrapper({ stdin: null }, PLAN, { warn })
+        handLaunchPlanToWrapper({ stdin: null } as unknown as ChildProcess, PLAN, { warn })
         expect(warn).not.toHaveBeenCalled()
     })
 

@@ -111,6 +111,39 @@ describe('sessionLaunch', () => {
         expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in env).toBe(false)
     })
 
+    it('tells the runner, on its standard error, that the plan is read and how many bytes came: the one who can know whether it arrived is this process', async () => {
+        // (The runner cannot tell from its side: on Bun a write into a pipe whose reader went away may be reported as finished.)
+        const said: Array<number | null> = []
+        const defaultWrite = process.stderr.write.bind(process.stderr)
+        const written: string[] = []
+        vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => { written.push(String(chunk)); return true }) as never)
+        try {
+            const text = planText(samplePlan)
+            const plan = await readSessionLaunch({ input: runnerInput([text]), env: marked(), planRead: (bytes) => { said.push(bytes) } })
+            expect(plan).toEqual(samplePlan)
+            expect(said).toEqual([Buffer.byteLength(text)])
+
+            // Over a keyboard nothing is read, so nothing is said; without the mark nothing is read either.
+            await readSessionLaunch({ input: Object.assign(new PassThrough(), { isTTY: true }), env: marked(), planRead: (bytes) => { said.push(bytes) } })
+            await readSessionLaunch({ input: runnerInput([text]), env: { OTHER: 'keep' }, planRead: (bytes) => { said.push(bytes) } })
+            expect(said).toEqual([Buffer.byteLength(text)])
+
+            // Nothing came: said too, as nought bytes. Could not be read: said as that.
+            await readSessionLaunch({ input: runnerInput([]), env: marked(), planRead: (bytes) => { said.push(bytes) } })
+            const broken = new Readable({ read() { this.destroy(Object.assign(new Error('gone'), { code: 'EIO' })) } })
+            await readSessionLaunch({ input: broken, env: marked(), planRead: (bytes) => { said.push(bytes) } })
+            expect(said).toEqual([Buffer.byteLength(text), 0, null])
+
+            // Said with no one listening in: one line on standard error, naming the bytes and nothing of the plan.
+            expect(written).toEqual([])
+            await readSessionLaunch({ input: runnerInput([text]), env: marked() })
+            expect(written).toEqual([`[model-launch] launch plan read from standard input: ${Buffer.byteLength(text)} bytes\n`])
+        } finally {
+            vi.restoreAllMocks()
+            void defaultWrite
+        }
+    })
+
     it('the mark is dropped from the environment once read, on every path: with a plan, with nothing coming, over a keyboard', async () => {
         const withPlan: NodeJS.ProcessEnv = { OTHER: 'keep' }
         await fromRunner(samplePlan, withPlan)

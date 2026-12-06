@@ -57,6 +57,15 @@ const harness = vi.hoisted(() => {
     }
 })
 
+// The wrapper tells the runner on its standard error once it has read its plan; in these tests nobody listens.
+vi.mock('@/agentModelConfig/sessionLaunch', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/agentModelConfig/sessionLaunch')>()
+    return {
+        ...actual,
+        readSessionLaunch: (source: Parameters<typeof actual.readSessionLaunch>[0] = {}) => actual.readSessionLaunch({ ...source, planRead: () => undefined }),
+    }
+})
+
 vi.mock('@/agent/sessionFactory', () => ({
     bootstrapExistingSession: (...args: unknown[]) => {
         harness.bootstrapOptions.push(args[0] as Record<string, unknown>)
