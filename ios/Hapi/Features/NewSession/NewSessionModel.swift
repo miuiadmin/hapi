@@ -392,9 +392,12 @@ final class NewSessionModel {
         case .loaded(let response):
             return AgentModelCatalog.newSessionModelOptions(flavor: form.agent, response: response)
         case .loading, .failed:
+            // The list is not read (yet): Default stands in for it, and a
+            // model the form remembers stays visible as its own row.
             return AgentModelCatalog.newSessionModelOptions(
                 flavor: form.agent,
-                response: AgentModelsResponse(success: true)
+                catalog: nil,
+                selectedModel: form.model
             )
         case .hidden, .unsupported:
             return nil
@@ -420,6 +423,24 @@ final class NewSessionModel {
             // The suffix is baked into the row's label, so it is localized here.
             notListedSuffix: LocalizedNoticeMapper.map(ModelCatalogText.noLongerListed)
         )
+    }
+
+    /// Why the chosen model cannot be created on now — its row is greyed
+    /// out, the hub would refuse the spawn — in the pickers' words; nil
+    /// when it can. Create waits while it is said (web
+    /// `chosenModelOutOfReach`).
+    var chosenModelOutOfReach: String? {
+        NewSessionLogic.chosenModelOutOfReach(options: modelOptions, selectedModel: form.model)
+    }
+
+    /// The same for under the picker, in the user's language.
+    var modelOutOfReachError: String? {
+        chosenModelOutOfReach.map {
+            String(
+                format: String(localized: String.LocalizationValue(NewSessionCatalogs.modelOutOfReach)),
+                LocalizedNoticeMapper.map($0)
+            )
+        }
     }
 
     var modelsLoading: Bool {
@@ -546,6 +567,7 @@ final class NewSessionModel {
             && worktreeNameError == nil
             && !codexValidationPending
             && !agentModelsValidationPending
+            && chosenModelOutOfReach == nil
     }
 
     private var selectedMachine: Machine? {
