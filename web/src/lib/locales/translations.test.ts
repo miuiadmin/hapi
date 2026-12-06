@@ -429,6 +429,24 @@ describe('waiting messages copy', () => {
     })
 })
 
+describe('the model list\'s key families', () => {
+    // Everything the model settings page, the conversation's model menu, the new-session form's
+    // model field and the model catalog dialogs say. A key one locale lacks falls back to English
+    // silently; a key only one locale has is a typo in a key name.
+    const prefixes = ['modelCatalog.', 'composer.modelPicker.', 'settings.models.', 'newSession.claudeModel.']
+    const familyKeys = (dict: Record<string, string>) => (
+        Object.keys(dict).filter((key) => prefixes.some((prefix) => key.startsWith(prefix))).sort()
+    )
+
+    it('carry the same keys in all four locales', () => {
+        const english = familyKeys(en)
+        expect(english.length).toBeGreaterThanOrEqual(120)
+        for (const [locale, dict] of locales) {
+            expect(familyKeys(dict), `${locale} has the same keys as en`).toEqual(english)
+        }
+    })
+})
+
 describe('model settings copy', () => {
     const english: Record<string, string> = en
     const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
@@ -485,6 +503,38 @@ describe('model settings copy', () => {
         expect(zhCN['modelCatalog.calls.end.error']).toBe('出错')
         expect(zhCN['modelCatalog.calls.end.refused']).toBe('被拒')
         expect(zhCN['settings.models.disable.button']).toBe('停用')
+    })
+
+    it('says of turning the list off what happens to sessions on another machine\'s gateway, and where the keys are, in every locale', () => {
+        // Turning the list off revokes every session token: a session that is on another machine's gateway is cut off mid-turn and fails after that.
+        // The confirmation used to say running sessions are not touched, and the docs that the hub keeps the keys.
+        const marks: Record<string, { cut: string; stops: string; untouched: string; keys: string }> = {
+            en: { cut: 'interrupted', stops: 'stop working', untouched: 'not touched', keys: 'keys never leave' },
+            'zh-CN': { cut: '打断', stops: '报错', untouched: '不受影响', keys: '钥匙一直在' },
+            ja: { cut: '中断', stops: '動きません', untouched: '影響しません', keys: '鍵は常に' },
+            ru: { cut: 'прерываются', stops: 'перестанут работать', untouched: 'не затрагиваются', keys: 'ключи всегда остаются' },
+        }
+        for (const [locale, dict] of locales) {
+            const mark = marks[locale]
+            const body = dict['settings.models.disable.confirmBody']
+            const hint = dict['settings.models.disable.hint']
+            expect(body, `${locale} confirmBody says the sessions are cut off`).toContain(mark.cut)
+            expect(body, `${locale} confirmBody no longer says running sessions are not touched`).not.toContain(mark.untouched)
+            expect(body, `${locale} confirmBody says where the keys are`).toContain(mark.keys)
+            expect(hint, `${locale} hint says those sessions stop working`).toContain(mark.stops)
+            expect(hint, `${locale} hint no longer says running sessions are not touched`).not.toContain(mark.untouched)
+        }
+    })
+
+    it('says of a session resumed from a terminal why it cannot switch gateways, in every locale, apart from the older-session sentence', () => {
+        const key = 'modelCatalog.reason.startedLocally'
+        expect(en[key]).toContain('terminal')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Not the sentence of a session started before the list existed.
+            expect(dict[key], `${locale} has its own sentence`).not.toBe(dict['modelCatalog.reason.startedBeforeCatalog'])
+        }
     })
 
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {

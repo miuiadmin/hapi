@@ -2091,6 +2091,52 @@ export class ApiClient {
         )
     }
 
+    /**
+     * Changes a gateway's address. The hub refuses (409, `gateway-exists`) while another gateway
+     * already has that address.
+     */
+    async setModelCatalogSourceAddress(sourceId: string, baseUrl: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}`,
+            {
+                method: 'PATCH',
+                body: JSON.stringify({ baseUrl }),
+            }
+        )
+    }
+
+    /** Deletes a gateway and its models; the hub refuses (409, `gateway-in-use`) while a machine holds its key. */
+    async deleteModelCatalogSource(sourceId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
+    /** Forgets a machine's record in the list (one the hub no longer knows). */
+    async deleteModelCatalogMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/machines/${encodeURIComponent(machineId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
+    /** The owner confirmed that the list could not be read; only then does the hub write into a new list. */
+    async acknowledgeModelCatalogUnreadable(): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog/unreadable/acknowledge', {
+            method: 'POST',
+            body: '{}',
+        })
+    }
+
+    /** Deletes a model of the list. */
+    async deleteModelCatalogModel(modelId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/models/${encodeURIComponent(modelId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
     async deleteModelCatalog(): Promise<ModelCatalogStatusResponse> {
         return await this.request<ModelCatalogStatusResponse>('/api/model-catalog', {
             method: 'DELETE',

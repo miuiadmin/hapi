@@ -1,4 +1,4 @@
-import { getAgyModelLabel, getClaudeModelLabel } from '@hapi/protocol'
+import { getAgyModelLabel, getClaudeModelLabel, parseClaudeCatalogValue, parseDshModelValue } from '@hapi/protocol'
 
 type SessionModelSource = {
     model?: string | null
@@ -9,8 +9,18 @@ export type SessionModelLabel = {
     value: string
 }
 
-function getModelLabel(model: string): string | null {
-    return getAgyModelLabel(model) ?? getClaudeModelLabel(model)
+/**
+ * The model a stored session value names, without what only says where it
+ * runs: dsh stores its model as its own (route, model) pair, and a Claude
+ * session sits on a catalog value (`src_…:model`) until its process claims it.
+ */
+export function sessionModelName(model: string): string {
+    return parseDshModelValue(model)?.modelId ?? parseClaudeCatalogValue(model)?.model ?? model
+}
+
+function getModelLabel(model: string): string {
+    const name = sessionModelName(model)
+    return getAgyModelLabel(name) ?? getClaudeModelLabel(name) ?? name
 }
 
 export function getSessionModelLabel(session: SessionModelSource): SessionModelLabel | null {
@@ -18,7 +28,7 @@ export function getSessionModelLabel(session: SessionModelSource): SessionModelL
     if (explicitModel) {
         return {
             key: 'session.item.model',
-            value: getModelLabel(explicitModel) ?? explicitModel
+            value: getModelLabel(explicitModel)
         }
     }
 

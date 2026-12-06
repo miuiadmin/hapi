@@ -8,9 +8,11 @@ import type {
     ModelCatalogSourceView,
     ModelCatalogStatusResponse,
 } from '@hapi/protocol/modelCatalog'
+import { ApiError } from '@/api/client'
 import { formatCallTime } from '@/components/settings/ModelCatalogCalls'
 import { MODEL_CALLS_POLL_MS } from '@/hooks/queries/useModelCatalog'
 import { I18nProvider } from '@/lib/i18n-context'
+import { en } from '@/lib/locales'
 import { queryKeys } from '@/lib/query-keys'
 import SettingsModelsPage from './models'
 
@@ -24,6 +26,11 @@ const discoverModelCatalogSource = vi.fn()
 const recollectModelCatalogMachine = vi.fn()
 const probeModelCatalogMachine = vi.fn()
 const deleteModelCatalog = vi.fn()
+const setModelCatalogSourceAddress = vi.fn()
+const deleteModelCatalogSource = vi.fn()
+const deleteModelCatalogModel = vi.fn()
+const deleteModelCatalogMachine = vi.fn()
+const acknowledgeModelCatalogUnreadable = vi.fn()
 const navigateMock = vi.fn()
 
 vi.mock('@/lib/app-context', () => ({
@@ -39,6 +46,11 @@ vi.mock('@/lib/app-context', () => ({
             recollectModelCatalogMachine,
             probeModelCatalogMachine,
             deleteModelCatalog,
+            setModelCatalogSourceAddress,
+            deleteModelCatalogSource,
+            deleteModelCatalogModel,
+            deleteModelCatalogMachine,
+            acknowledgeModelCatalogUnreadable,
         },
     }),
 }))
@@ -98,6 +110,8 @@ const HOME_MAC: ModelCatalogMachineStatus = {
     },
     // The home machine owns the home gateway's keys, for both agents.
     holds: { claude: 'src_home001', dsh: ['src_home001'] },
+    lastReadError: null,
+    relayConnected: true,
 }
 
 const WORK_MAC: ModelCatalogMachineStatus = {
@@ -114,6 +128,8 @@ const WORK_MAC: ModelCatalogMachineStatus = {
         src_work001: { claude: ok, dsh: noKey, checkedAt: 1000 },
     },
     holds: { claude: 'src_work001', dsh: [] },
+    lastReadError: null,
+    relayConnected: true,
 }
 
 /** The hub's record of the home machine: a call it asked for, one that failed, and one the hub refused to pass on. */
@@ -133,6 +149,8 @@ const WORK_CALLS: ModelCallAuditResponse = { retainedDays: 7, calls: [] }
 function status(overrides: Partial<ModelCatalogStatusResponse> = {}): ModelCatalogStatusResponse {
     return {
         disabled: false,
+        broken: null,
+        unreadable: false,
         catalog: { revision: 3, updatedAt: 1000, sources: [HOME, WORK], models: MODELS },
         machines: [HOME_MAC, WORK_MAC],
         ...overrides,
@@ -185,7 +203,11 @@ describe('SettingsModelsPage (the tick list)', () => {
         discoverModelCatalogSource.mockResolvedValue(status())
         recollectModelCatalogMachine.mockResolvedValue(status())
         probeModelCatalogMachine.mockResolvedValue(status())
-        deleteModelCatalog.mockResolvedValue({ disabled: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        deleteModelCatalog.mockResolvedValue({ disabled: true, broken: null, unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        setModelCatalogSourceAddress.mockResolvedValue(status())
+        deleteModelCatalogMachine.mockImplementation(async (machineId: string) => status({ machines: [HOME_MAC, WORK_MAC].filter((machine) => machine.machineId !== machineId) }))
+        deleteModelCatalogSource.mockImplementation(async (sourceId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: status().catalog!.sources.filter((source) => source.id !== sourceId), models: MODELS.filter((model) => model.sourceId !== sourceId) } }))
+        deleteModelCatalogModel.mockImplementation(async (modelId: string) => status({ catalog: { revision: 4, updatedAt: 2000, sources: [HOME, WORK], models: MODELS.filter((model) => model.id !== modelId) } }))
     })
 
     afterEach(cleanup)
@@ -193,6 +215,8 @@ describe('SettingsModelsPage (the tick list)', () => {
     it('says the list is turned off and stays off, and no longer promises that machines are read by themselves', async () => {
         getModelCatalog.mockResolvedValue({
             disabled: true,
+            broken: null,
+            unreadable: false,
             catalog: null,
             machines: [
                 { ...HOME_MAC, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
@@ -210,6 +234,8 @@ describe('SettingsModelsPage (the tick list)', () => {
     it('says the machines are read by themselves while nothing has come from them yet', async () => {
         getModelCatalog.mockResolvedValue({
             disabled: false,
+            broken: null,
+            unreadable: false,
             catalog: null,
             machines: [
                 { ...HOME_MAC, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} },
@@ -398,6 +424,19 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(screen.getByRole('checkbox', { name: 'glm-5.3-flash' })).toBeInTheDocument()
     })
 
+    it('says of a ticked model the gateway did not list last time, which is why it is still here', async () => {
+        getModelCatalog.mockResolvedValue(status({ catalog: { revision: 3, updatedAt: 1000, sources: [HOME, WORK], models: MODELS.map((entry) => (entry.id === 'm_glm54001' ? { ...entry, missing: true } : entry)) } }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('GLM-5.4').closest('div.flex.items-start') as HTMLElement
+        expect(within(glmRow).getByText('Not listed by the gateway last time')).toBeInTheDocument()
+        // Still ticked, still in the pickers: the owner chose it.
+        expect(checkbox('GLM-5.4')).toBeChecked()
+        const otherRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        expect(within(otherRow).queryByText('Not listed by the gateway last time')).toBeNull()
+    })
+
     it('says next to each model which machines can use it', async () => {
         renderPage()
         await screen.findByRole('region', { name: 'Home gateway' })
@@ -539,6 +578,107 @@ describe('SettingsModelsPage (the tick list)', () => {
         await waitFor(() => expect(updateModelCatalogSource).toHaveBeenCalledWith('src_home001', { name: 'My gateway' }))
     })
 
+    it('changes the address of a gateway', async () => {
+        setModelCatalogSourceAddress.mockResolvedValue(status({ catalog: { revision: 4, updatedAt: 2000, sources: [{ ...WORK, baseUrl: 'https://work2.example.com' }], models: MODELS } }))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Change address' }))
+        const addressField = screen.getByLabelText('Gateway address')
+        expect(addressField).toHaveValue('https://work.example.com')
+        fireEvent.change(addressField, { target: { value: 'https://work2.example.com' } })
+        fireEvent.click(saveButtonOf(addressField))
+
+        await waitFor(() => expect(setModelCatalogSourceAddress).toHaveBeenCalledWith('src_work001', 'https://work2.example.com'))
+        expect(updateModelCatalogSource).not.toHaveBeenCalled()
+        await screen.findByText('https://work2.example.com')
+    })
+
+    it('says the hub\'s reason when another gateway already has that address', async () => {
+        const body = JSON.stringify({ error: 'The gateway Home gateway already has this address', code: 'gateway-exists' })
+        setModelCatalogSourceAddress.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'gateway-exists', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Change address' }))
+        const addressField = screen.getByLabelText('Gateway address')
+        fireEvent.change(addressField, { target: { value: 'https://home.example.com' } })
+        fireEvent.click(saveButtonOf(addressField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The gateway Home gateway already has this address')
+        expect(alert).not.toHaveTextContent('HTTP')
+    })
+
+    it('deletes a gateway after asking, and its group is gone', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Delete gateway' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Delete this gateway?' })
+        expect(dialog).toHaveTextContent('Work gateway and its models are removed from the list.')
+        expect(deleteModelCatalogSource).not.toHaveBeenCalled()
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(deleteModelCatalogSource).toHaveBeenCalledTimes(1))
+        expect(deleteModelCatalogSource).toHaveBeenCalledWith('src_work001')
+        await waitFor(() => expect(screen.queryByRole('region', { name: 'Work gateway' })).toBeNull())
+        expect(screen.getByRole('region', { name: 'Home gateway' })).toBeInTheDocument()
+    })
+
+    it('keeps the list as it is when the hub refuses to delete a gateway, and says why', async () => {
+        // The hub names the machines that still hold a key of the gateway.
+        const body = JSON.stringify({ error: 'Home Mac and Company Mac still hold a key of this gateway', code: 'gateway-in-use' })
+        deleteModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'gateway-in-use', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getByRole('button', { name: 'Delete gateway' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Delete this gateway?' })
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(dialog).toHaveTextContent('Home Mac and Company Mac still hold a key of this gateway'))
+        expect(dialog).not.toHaveTextContent('HTTP')
+        // While the dialog is open the page behind it is hidden from the accessibility tree; the list is still all there.
+        expect(screen.getByRole('region', { name: 'Work gateway', hidden: true })).toBeInTheDocument()
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(screen.getByRole('region', { name: 'Work gateway' })).toBeInTheDocument()
+    })
+
+    it('deletes a model after asking', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Delete model' }))
+        const dialog = await screen.findByRole('dialog', { name: 'Delete this model?' })
+        expect(dialog).toHaveTextContent('glm-5.3 is removed from the list on every machine.')
+        expect(deleteModelCatalogModel).not.toHaveBeenCalled()
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(deleteModelCatalogModel).toHaveBeenCalledWith('m_glm53001'))
+        await waitFor(() => expect(screen.queryByRole('checkbox', { name: 'glm-5.3' })).toBeNull())
+        expect(checkbox('GLM-5.4')).toBeInTheDocument()
+    })
+
+    it('says in the page\'s words when a gateway is given a name another gateway has', async () => {
+        const body = JSON.stringify({ error: 'Another gateway is already named Home gateway', code: 'name-taken' })
+        updateModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'name-taken', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Work gateway' })
+
+        fireEvent.click(within(screen.getByRole('region', { name: 'Work gateway' })).getAllByRole('button', { name: 'Rename' })[0]!)
+        const nameField = screen.getByLabelText('Gateway name')
+        fireEvent.change(nameField, { target: { value: 'Home gateway' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('Another gateway already has this name.')
+        expect(alert).not.toHaveTextContent('Another gateway is already named')
+        expect(alert).not.toHaveTextContent('HTTP')
+    })
+
     it('gives a model a name of its own', async () => {
         renderPage()
         await screen.findByRole('region', { name: 'Home gateway' })
@@ -550,6 +690,43 @@ describe('SettingsModelsPage (the tick list)', () => {
         fireEvent.click(saveButtonOf(nameField))
 
         await waitFor(() => expect(updateModelCatalogModel).toHaveBeenCalledWith('m_glm53001', { name: 'GLM cheap' }))
+    })
+
+    it('says the hub\'s reason when a model cannot be renamed, not the HTTP status line', async () => {
+        // The model was removed elsewhere while its row was still on the page.
+        const body = JSON.stringify({ error: 'Model not found' })
+        updateModelCatalogModel.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'Model not found', body))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Rename' }))
+        const nameField = screen.getByLabelText('Display name')
+        fireEvent.change(nameField, { target: { value: 'GLM cheap' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('Model not found')
+        expect(alert).not.toHaveTextContent('HTTP')
+        expect(alert).not.toHaveTextContent('{')
+    })
+
+    it('says a sentence of its own when the hub gave no reason at all', async () => {
+        // What a proxy in front of the hub answers is not the hub's JSON.
+        updateModelCatalogModel.mockRejectedValue(new ApiError('HTTP 502 Bad Gateway: <html>Bad Gateway</html>', 502, undefined, '<html>Bad Gateway</html>'))
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+
+        const glmRow = checkbox('glm-5.3').closest('div.flex.items-start') as HTMLElement
+        fireEvent.click(within(glmRow).getByRole('button', { name: 'Rename' }))
+        const nameField = screen.getByLabelText('Display name')
+        fireEvent.change(nameField, { target: { value: 'GLM cheap' } })
+        fireEvent.click(saveButtonOf(nameField))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent(en['modelCatalog.saveError'])
+        expect(alert).not.toHaveTextContent('HTTP')
+        expect(alert).not.toHaveTextContent('<html>')
     })
 
     it('adds a model the gateway did not list, by hand', async () => {
@@ -596,6 +773,109 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(await screen.findByRole('alert')).toHaveTextContent('Machine went away')
     })
 
+    it('says of each machine whether it can relay, apart from whether it is online', async () => {
+        // Online, but its runner's relay line to the hub is not up: the list can be read from it, its sessions cannot call through the hub.
+        getModelCatalog.mockResolvedValue(status({ machines: [HOME_MAC, { ...WORK_MAC, relayConnected: false }] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        expect(within(machineRow('Home Mac')).getByText('Can relay')).toBeInTheDocument()
+        expect(within(machineRow('Company Mac')).getByText('Cannot relay')).toBeInTheDocument()
+        expect(within(machineRow('Company Mac')).getByText('online')).toBeInTheDocument()
+    })
+
+    it('says when a machine\'s last read failed, when, and why', async () => {
+        getModelCatalog.mockResolvedValue(status({ machines: [{ ...HOME_MAC, lastReadError: { at: Date.UTC(2026, 11, 6, 1, 2, 3), code: 'timeout' } }, WORK_MAC] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        expect(within(machineRow('Home Mac')).getByText(`The last read (${formatCallTime(Date.UTC(2026, 11, 6, 1, 2, 3))}) failed: the machine did not answer in time.`)).toBeInTheDocument()
+        expect(within(machineRow('Company Mac')).queryByText(/failed/)).toBeNull()
+    })
+
+    it('says a reason it has no words for as the hub\'s code', async () => {
+        getModelCatalog.mockResolvedValue(status({ machines: [{ ...HOME_MAC, lastReadError: { at: 0, code: 'something-new' } }, WORK_MAC] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        expect(within(machineRow('Home Mac')).getByText(`The last read (${formatCallTime(0)}) failed: something-new.`)).toBeInTheDocument()
+    })
+
+    it('sets a machine the hub no longer knows apart, and forgets it when asked', async () => {
+        // Re-registered under another id, or deleted: it is not waiting for anything, and it cannot be asked.
+        getModelCatalog.mockResolvedValue(status({ machines: [HOME_MAC, { ...WORK_MAC, gone: true, online: false }] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        const row = machineRow('Company Mac')
+        expect(within(row).getByText('No longer known to the hub')).toBeInTheDocument()
+        expect(within(row).getByRole('button', { name: 'Read again' })).toBeDisabled()
+        expect(within(row).getByRole('button', { name: 'Test connection' })).toBeDisabled()
+        expect(screen.getByRole('status')).not.toHaveTextContent('Company Mac')
+        fireEvent.click(within(row).getByRole('button', { name: 'Forget this machine' }))
+
+        await waitFor(() => expect(deleteModelCatalogMachine).toHaveBeenCalledWith('work-mac'))
+        await waitFor(() => expect(within(machinesSection()).queryByText('Company Mac')).toBeNull())
+        expect(within(machinesSection()).getByText('Home Mac')).toBeInTheDocument()
+    })
+
+    it('keeps a machine and says why when the hub refuses to forget it', async () => {
+        const body = JSON.stringify({ error: 'The list cannot be read', code: 'catalog-unreadable' })
+        deleteModelCatalogMachine.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'catalog-unreadable', body))
+        getModelCatalog.mockResolvedValue(status({ machines: [HOME_MAC, { ...WORK_MAC, gone: true }] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+
+        fireEvent.click(within(machineRow('Company Mac')).getByRole('button', { name: 'Forget this machine' }))
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('The list cannot be read')
+        expect(within(machinesSection()).getByText('Company Mac')).toBeInTheDocument()
+    })
+
+    it('says the list is broken when the hub could not clear the keys an older version kept in it, not that nothing was read yet', async () => {
+        getModelCatalog.mockResolvedValue({ disabled: false, broken: 'migration-failed', unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model list is broken')
+        expect(alert).toHaveTextContent('it is not read, not changed and not used')
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+        expect(screen.queryByRole('button', { name: 'Turn off' })).toBeNull()
+        // Nothing can be done to the list from here; the machines can still be looked at.
+        expect(screen.getByRole('heading', { name: 'Machines' })).toBeInTheDocument()
+    })
+
+    it('says the list could not be read, and confirms it when the owner says so', async () => {
+        acknowledgeModelCatalogUnreadable.mockResolvedValue(status())
+        getModelCatalog.mockResolvedValue({ disabled: false, broken: null, unreadable: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model list could not be read')
+        expect(alert).toHaveTextContent('Nothing is written into a new list until you confirm')
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+        expect(acknowledgeModelCatalogUnreadable).not.toHaveBeenCalled()
+
+        fireEvent.click(within(alert).getByRole('button', { name: 'Got it' }))
+
+        await waitFor(() => expect(acknowledgeModelCatalogUnreadable).toHaveBeenCalledTimes(1))
+        // The hub's answer to the confirmation is the list as it is now: shown.
+        await screen.findByRole('region', { name: 'Home gateway' })
+        expect(screen.queryByRole('alert')).toBeNull()
+    })
+
+    it('says why when the confirmation did not reach the hub', async () => {
+        acknowledgeModelCatalogUnreadable.mockRejectedValue(new Error('Failed to fetch'))
+        getModelCatalog.mockResolvedValue({ disabled: false, broken: null, unreadable: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+        const alert = await screen.findByRole('alert')
+
+        fireEvent.click(within(alert).getByRole('button', { name: 'Got it' }))
+
+        await waitFor(() => expect(alert).toHaveTextContent('Failed to fetch'))
+        expect(within(alert).getByRole('button', { name: 'Got it' })).toBeEnabled()
+    })
+
     it('turns the shared list off after asking, and the page is back to the start', async () => {
         renderPage()
         await screen.findByRole('region', { name: 'Home gateway' })
@@ -606,6 +886,10 @@ describe('SettingsModelsPage (the tick list)', () => {
 
         // The confirmation says it stays off.
         expect(dialog).toHaveTextContent('It stays off')
+        // And what happens to a session that is on another machine's gateway right now: cut off, failing after that, switch back or reopen.
+        expect(dialog).toHaveTextContent('interrupted')
+        expect(dialog).toHaveTextContent('switched back to a model of its own machine or reopened')
+        expect(dialog).not.toHaveTextContent('not touched')
         fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }))
         await waitFor(() => expect(deleteModelCatalog).toHaveBeenCalledTimes(1))
         expect(await screen.findByText('The model list is turned off')).toBeInTheDocument()

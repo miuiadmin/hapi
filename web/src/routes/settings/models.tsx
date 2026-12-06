@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import type { ModelCatalogMachineStatus, ModelCatalogStatusResponse } from '@hapi/protocol/modelCatalog'
+import type { ModelCatalogMachineStatus, ModelCatalogModel, ModelCatalogSourceView, ModelCatalogStatusResponse } from '@hapi/protocol/modelCatalog'
 import { useAppContext } from '@/lib/app-context'
 import { useTranslation } from '@/lib/use-translation'
 import { apiErrorMessage } from '@/api/client'
@@ -12,6 +12,12 @@ import { SettingsPageContent, SettingsSection } from '@/components/settings/Sett
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
 
 const HINT_CLASS = 'text-[var(--app-hint)]'
+const ERROR_CLASS = 'text-red-600 dark:text-red-400'
+
+/** What the page is about to delete, once the owner says so. */
+type DeleteTarget =
+    | { kind: 'source'; source: ModelCatalogSourceView }
+    | { kind: 'model'; model: ModelCatalogModel }
 
 /** The one line at the top: how many gateways, how many models are ticked, whether the machines follow. */
 function statusLine(
@@ -44,6 +50,11 @@ export default function SettingsModelsPage() {
     const query = useModelCatalog(api)
     const mutations = useModelCatalogMutations(api)
     const [disableOpen, setDisableOpen] = useState(false)
+    const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
+    // Why the hub refused a deletion, when it did: said under the list, where the thing still is.
+    const [deleteError, setDeleteError] = useState<string | null>(null)
+    // Why confirming an unreadable list did not reach the hub, when it did not.
+    const [acknowledgeError, setAcknowledgeError] = useState<string | null>(null)
     const [machineAction, setMachineAction] = useState<MachineAction | null>(null)
     const [machineError, setMachineError] = useState<{ machineId: string; message: string } | null>(null)
     // Machine names in the sentence of the page's own language ("Home and Company" / "家里和公司").
@@ -80,6 +91,12 @@ export default function SettingsModelsPage() {
             error={machineError}
             onRecollect={(machineId) => runMachineAction({ machineId, kind: 'recollect' })}
             onProbe={(machineId) => runMachineAction({ machineId, kind: 'probe' })}
+            onForget={(machineId) => {
+                setMachineError(null)
+                mutations.removeMachine.mutateAsync(machineId).catch((error: unknown) => {
+                    setMachineError({ machineId, message: apiErrorMessage(error, t('modelCatalog.machine.actionFailed')) })
+                })
+            }}
         />
     )
 
@@ -111,7 +128,42 @@ export default function SettingsModelsPage() {
                 </SettingsSection>
             ) : null}
 
-            {status && !catalog ? (
+            {/* The hub's list is broken, or is not the shape this version reads: said first, and not as "nothing was read yet". */}
+            {status?.broken ? (
+                <SettingsSection>
+                    <div role="alert" className="px-3 py-3">
+                        <div className="text-sm font-medium text-red-600 dark:text-red-400">{t('settings.models.broken.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.broken.body')}</div>
+                    </div>
+                </SettingsSection>
+            ) : status?.unreadable ? (
+                <SettingsSection>
+                    <div role="alert" className="px-3 py-3">
+                        <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.unreadable.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.unreadable.body')}</div>
+                        {acknowledgeError ? (
+                            <div className={`mt-1 text-sm ${ERROR_CLASS}`}>{acknowledgeError}</div>
+                        ) : null}
+                        <div className="mt-2 flex justify-end">
+                            <button
+                                type="button"
+                                disabled={mutations.acknowledgeUnreadable.isPending}
+                                onClick={() => {
+                                    setAcknowledgeError(null)
+                                    mutations.acknowledgeUnreadable.mutateAsync().catch((error: unknown) => {
+                                        setAcknowledgeError(apiErrorMessage(error, t('modelCatalog.saveError')))
+                                    })
+                                }}
+                                className="rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                            >
+                                {t(mutations.acknowledgeUnreadable.isPending ? 'settings.models.unreadable.acknowledging' : 'settings.models.unreadable.acknowledge')}
+                            </button>
+                        </div>
+                    </div>
+                </SettingsSection>
+            ) : null}
+
+            {status && !catalog && !status.broken && !status.unreadable ? (
                 status.disabled ? (
                     // Switched off by the owner, and it stays off: say so, and where it is switched on again.
                     <SettingsSection>
@@ -141,6 +193,7 @@ export default function SettingsModelsPage() {
                         onToggleModel={(modelId, shownInPicker) => mutations.setShown.mutate({ ids: [modelId], shown: shownInPicker })}
                         onToggleMany={(ids, shownInPicker) => mutations.setShown.mutate({ ids, shown: shownInPicker })}
                         onRenameModel={(modelId, name) => mutations.updateModel.mutateAsync({ modelId, patch: { name } })}
+                        onDeleteModel={(model) => setDeleteTarget({ kind: 'model', model })}
                         renderSourceHeaderExtra={(source) => (
                             <ModelCatalogGatewayCard
                                 source={source}
@@ -149,6 +202,8 @@ export default function SettingsModelsPage() {
                                 discovering={mutations.discover.isPending && mutations.discover.variables === source.id}
                                 onChange={(patch) => mutations.updateSource.mutateAsync({ sourceId: source.id, patch })}
                                 onDiscover={() => mutations.discover.mutateAsync(source.id)}
+                                onSetAddress={(baseUrl) => mutations.setSourceAddress.mutateAsync({ sourceId: source.id, baseUrl })}
+                                onDelete={() => setDeleteTarget({ kind: 'source', source })}
                             />
                         )}
                         renderSourceFooter={(source) => (
@@ -163,6 +218,9 @@ export default function SettingsModelsPage() {
                         <div role="alert" className="text-sm text-red-600 dark:text-red-400">
                             {apiErrorMessage(mutations.setShown.error, t('modelCatalog.saveError'))}
                         </div>
+                    ) : null}
+                    {deleteError ? (
+                        <div role="alert" className="text-sm text-red-600 dark:text-red-400">{deleteError}</div>
                     ) : null}
 
                     {machinesSection}
@@ -190,6 +248,28 @@ export default function SettingsModelsPage() {
             ) : status ? (
                 machinesSection
             ) : null}
+
+            {/* One dialog asks before either deletion; the hub's refusal of it is said in the dialog. */}
+            <ConfirmDialog
+                isOpen={deleteTarget !== null}
+                onClose={() => setDeleteTarget(null)}
+                title={t(deleteTarget?.kind === 'model' ? 'modelCatalog.deleteModelTitle' : 'modelCatalog.gateway.deleteTitle')}
+                description={deleteTarget?.kind === 'model'
+                    ? t('modelCatalog.deleteModelBody', { name: deleteTarget.model.name ?? deleteTarget.model.model })
+                    : deleteTarget?.kind === 'source'
+                        ? t('modelCatalog.gateway.deleteBody', { name: deleteTarget.source.name })
+                        : ''}
+                confirmLabel={t('modelCatalog.deleteConfirm')}
+                confirmingLabel={t('modelCatalog.gateway.deleting')}
+                isPending={mutations.deleteSource.isPending || mutations.deleteModel.isPending}
+                onConfirm={async () => {
+                    setDeleteError(null)
+                    if (deleteTarget?.kind === 'source') await mutations.deleteSource.mutateAsync(deleteTarget.source.id)
+                    else if (deleteTarget?.kind === 'model') await mutations.deleteModel.mutateAsync(deleteTarget.model.id)
+                }}
+                onBackgroundError={setDeleteError}
+                destructive
+            />
 
             <ConfirmDialog
                 isOpen={disableOpen}

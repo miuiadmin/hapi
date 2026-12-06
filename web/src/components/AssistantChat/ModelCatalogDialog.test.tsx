@@ -56,11 +56,15 @@ const HOME_MAC: ModelCatalogMachineStatus = {
         src_home001: { claude: { state: 'reachable', reasonCode: 'ok' }, dsh: { state: 'skipped', reasonCode: 'no-key' }, checkedAt: 1000 },
     },
     holds: { claude: 'src_home001', dsh: [] },
+    lastReadError: null,
+    relayConnected: true,
 }
 
 function status(shownInPicker: Record<string, boolean> = {}): ModelCatalogStatusResponse {
     return {
         disabled: false,
+        broken: null,
+        unreadable: false,
         catalog: {
             revision: 3,
             updatedAt: 1000,

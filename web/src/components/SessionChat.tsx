@@ -85,6 +85,7 @@ import { hasActiveSteeringTurn, usesModelReasoningEffort } from '@hapi/protocol'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
 import { buildClaudeCatalogPickerOptions, buildDshCatalogPickerOptions } from '@/components/AssistantChat/modelOptions'
 import { ModelCatalogDialog } from '@/components/AssistantChat/ModelCatalogDialog'
+import { ModelFallbackNotice } from '@/components/ModelFallbackNotice'
 import { formatModelUnavailableReason, modelSwitchRefusalMessage } from '@/lib/modelCatalogLabels'
 import { AppContext } from '@/lib/app-context'
 import { getNamespaceFromToken } from '@/components/settings/SettingsNav'
@@ -2649,6 +2650,9 @@ const SessionChatInner = memo(function SessionChatInner(props: SessionChatProps)
             />
 
             <CursorMigrationBanner metadata={props.session.metadata} />
+
+            {/* When the hub could not start the session on its planned model: which one it runs on, and why. */}
+            <ModelFallbackNotice metadata={props.session.metadata} />
 
             {homeBot ? (
                 <>
