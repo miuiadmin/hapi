@@ -1467,7 +1467,7 @@ export default {
   'modelCatalog.machine.agentStatus.legacy': '保留机器上原有的配置',
   'modelCatalog.machine.agentStatus.unconfigured': '这台机器上还没配置',
   'modelCatalog.machine.agentStatus.unsupported': '这台机器上用不了',
-  'modelCatalog.machine.agentStatus.old-runner': '需要更新 hapi',
+  'modelCatalog.machine.agentStatus.old-runner': 'hapi 要升级',
   'modelCatalog.machine.agentStatus.not-collected': '还没读取',
   'modelCatalog.gateway.nameLabel': '网关名字',
   'modelCatalog.gateway.keyOn': '{agent} 的钥匙在',

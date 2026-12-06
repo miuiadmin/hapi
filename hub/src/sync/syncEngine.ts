@@ -6337,6 +6337,27 @@ export class SyncEngine {
         this.releaseSessionModelCatalog(sessionId, config)
     }
 
+    /** How long a model pick waits for a session's process to say what it can do, when the session is active and it has not said yet. */
+    private static readonly CAPABILITY_WAIT_MS = 4000
+
+    /**
+     * The metadata of the session by the time its process has said what it
+     * can do. A session that is not active, or whose process has said it
+     * already (also when what it said is that it cannot), is answered at
+     * once; otherwise the record is read again for a few seconds, and what
+     * there is at the end is returned.
+     */
+    private async sessionCapabilities(session: Session | undefined): Promise<Session['metadata'] | undefined> {
+        if (!session?.active || session.metadata?.capabilities !== undefined) return session?.metadata
+        const startedAt = Date.now()
+        while (Date.now() - startedAt < SyncEngine.CAPABILITY_WAIT_MS) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 100))
+            const current = this.sessionCache.getSession(session.id)
+            if (!current?.active || current.metadata?.capabilities !== undefined) return current?.metadata
+        }
+        return this.sessionCache.getSession(session.id)?.metadata
+    }
+
     /**
      * What the hub's model catalog says about moving this session to
      * `config.model`: the agent's own model string for it, what its process
@@ -6359,7 +6380,10 @@ export class SyncEngine {
         // catalog could hand it gateways whose key is on another machine: it
         // cannot be given such a plan. A model of the machine's own gateway
         // still works; one of another gateway is refused.
-        if (session.metadata?.capabilities?.modelRelay !== true) {
+        // A process that has not said yet what it can do (it does so a moment after the session is active) is
+        // waited for briefly: a pick that comes right after the session opened is not to be refused for that.
+        const capabilities = (await this.sessionCapabilities(session))?.capabilities
+        if (capabilities?.modelRelay !== true) {
             if (!plan.ownGateway) {
                 throw new ModelUnavailableError(
                     { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: 'session-started-before-catalog' },
