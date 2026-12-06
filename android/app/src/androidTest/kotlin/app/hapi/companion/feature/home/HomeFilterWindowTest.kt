@@ -200,19 +200,20 @@ class HomeFilterWindowTest {
             await("machine filter") { viewModel.uiState.value.activeMachineFilter == "laptop" }
             await("menu remains open") { visible(laptop) }
 
-            // ---- the picker, and where it floats. The row is measured while its
-            // window is still the active one: the picker's own is after that. What is measured is the row's
-            // button, the clickable around its label: its box is its touch target, 48dp tall, centered on the
-            // 36dp row — steadier than the label's own box, which moves by a pixel or two with the text.
-            //
-            // Both come up with a short scale, and are measured where they come to rest (see [boxAtRest]).
-            val rowBox = boxAtRest("the menu") { node(dateRow)?.parent?.let(::boxNow) }
+            // Read the fitted anchor and the independently available app window
+            // before the nested popup takes over the accessibility tree.
+            val rowBox = boxAtRest("the tagged date row") {
+                descendants().firstOrNull { it.viewIdResourceName == "session-date-filter" && it.isVisibleToUser }?.let(::boxNow)
+            }
             val viewport = Rect()
+            val visibleViewport = Rect()
             scenario.onActivity { activity ->
                 val decor = activity.window.decorView
                 val location = IntArray(2)
                 decor.getLocationOnScreen(location)
                 viewport.set(location[0], location[1], location[0] + decor.width, location[1] + decor.height)
+                decor.getWindowVisibleDisplayFrame(visibleViewport)
+                check(visibleViewport.intersect(viewport)) { "No visible app viewport: $visibleViewport / $viewport" }
             }
             click(dateRow)
             await("the picker's footer asks for a start") { visible(pickStart) }
@@ -228,7 +229,19 @@ class HomeFilterWindowTest {
             val firstWeekday = today.withDayOfMonth(1).dayOfWeek.value % 7
             val weeks = (firstWeekday + today.lengthOfMonth() + 6) / 7
             assertEquals("as tall as its month", (298 + 34 * (weeks - 5)).toFloat(), dp(frame.height()), 1.5f)
-            assertEquals("8dp under the date row", dp(rowBox.centerY()) + 18f + 8f, dp(frame.top), 1.5f)
+            // Accessibility exposes the minimum 48dp touch target; the actual
+            // menu row is 36dp and centered in it. On a short window the menu
+            // must flip above the row or, if neither side fits, hug the bottom.
+            val margin = px(8f)
+            val below = rowBox.centerY() + px(18f) + margin
+            val above = rowBox.centerY() - px(18f) - margin - frame.height()
+            val bottomFit = visibleViewport.bottom - margin - frame.height()
+            val top = when {
+                below <= bottomFit -> below
+                above >= viewport.top + margin -> above
+                else -> maxOf(viewport.top + margin, bottomFit)
+            }.coerceAtLeast(visibleViewport.top)
+            assertEquals("8dp gap or viewport fit: row=$rowBox panel=$frame decor=$viewport visible=$visibleViewport", dp(top), dp(frame.top), 1.5f)
             assertEquals("its text 13dp in", 13f, dp(footer.left - frame.left), 1.5f)
 
             // ---- its arrows: a month back by the "previous" one, forward again by the "next" (tapped on
