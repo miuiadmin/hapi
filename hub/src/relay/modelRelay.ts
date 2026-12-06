@@ -349,6 +349,7 @@ export class ModelRelayService {
     private readonly streamHighWaterMarkBytes: number
     private readonly maxWsBufferedBytes: number
     private readonly bodyBatchChunks: number
+    private readonly explicitBodyBatchChunks: boolean
     private readonly saveDebounceMs: number
     private nextId = 1
     private timers: Array<ReturnType<typeof setInterval>> = []
@@ -377,6 +378,7 @@ export class ModelRelayService {
         this.dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? parsePositiveMsEnv('HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS') ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
         this.streamHighWaterMarkBytes = deps.streamHighWaterMarkBytes ?? DEFAULT_STREAM_HIGH_WATER_MARK_BYTES
         this.maxWsBufferedBytes = deps.maxWsBufferedBytes ?? DEFAULT_MAX_WS_BUFFERED_BYTES
+        this.explicitBodyBatchChunks = deps.bodyBatchChunks !== undefined
         this.bodyBatchChunks = Math.max(1, Math.floor(deps.bodyBatchChunks ?? DEFAULT_BODY_BATCH_CHUNKS))
         this.saveDebounceMs = deps.saveDebounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS
         const dir = deps.dataDir
@@ -878,8 +880,10 @@ export class ModelRelayService {
         }
         const ws = this.holderOf(key)
         if (!ws) return noHolder()
-        // Too much is already waiting on that socket — a body still on its way to a runner that reads slowly: the frames of another call would be dropped behind it.
-        const buffered = typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0
+        // Too much is already waiting on that socket (kernel send buffer + queued
+        // round-robin body chunks): refuse new calls so frames of another call are
+        // not dropped behind an overloaded socket.
+        const buffered = (typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0) + this.getPendingBodyBytes(ws)
         if (buffered > this.maxWsBufferedBytes) return refuse(503, "the machine holding this gateway's key is overloaded", 'holder-frame-dropped', ws.data.machineId)
         const declared = Number(req.headers.get('content-length') ?? '0')
         if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes', 'body-too-large')
@@ -890,6 +894,10 @@ export class ModelRelayService {
         if (this.byHash.get(found.token.hash)?.token !== found.token) return refuse(401, 'not a token of any live session', 'token-unknown')
         const holder = this.holderOf(key)
         if (!holder) return noHolder()
+        // Re-check holder socket backpressure after reading the request body in case
+        // another concurrent call filled the socket queue while awaiting arrayBuffer().
+        const bufferedAfterRead = (typeof holder.getBufferedAmount === 'function' ? holder.getBufferedAmount() : 0) + this.getPendingBodyBytes(holder)
+        if (bufferedAfterRead > this.maxWsBufferedBytes) return refuse(503, "the machine holding this gateway's key is overloaded", 'holder-frame-dropped', holder.data.machineId)
         record.lastUsedAt = this.now()
         this.tokensUsedSinceWrite = true
 
@@ -1092,6 +1100,18 @@ export class ModelRelayService {
         return queue
     }
 
+    private getPendingBodyBytes(ws: RelaySocket): number {
+        const queue = this.sendQueues.get(ws)
+        if (!queue || queue.bodyStreams.length === 0) return 0
+        let total = 0
+        for (const entry of queue.bodyStreams) {
+            if (!entry.stream.done && entry.offset < entry.body.byteLength) {
+                total += entry.body.byteLength - entry.offset
+            }
+        }
+        return total
+    }
+
     private clearSocketQueue(ws: RelaySocket): void {
         const queue = this.sendQueues.get(ws)
         if (!queue) return
@@ -1163,7 +1183,12 @@ export class ModelRelayService {
         try {
             this.flushControl(ws, queue)
             let sentChunks = 0
-            while (sentChunks < this.bodyBatchChunks && queue.bodyStreams.length > 0) {
+            while (queue.bodyStreams.length > 0) {
+                const wsBuffered = typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0
+                const shouldYield = this.explicitBodyBatchChunks
+                    ? sentChunks >= this.bodyBatchChunks
+                    : sentChunks >= this.bodyBatchChunks && (queue.bodyStreams.length > 1 || (wsBuffered > 0 && wsBuffered < this.maxWsBufferedBytes && !queue.bodyStreams[0]?.stream.sendingInitialBody))
+                if (shouldYield) break
                 // Control frames always preempt every body chunk.
                 this.flushControl(ws, queue)
                 if (ws.readyState !== 1) break

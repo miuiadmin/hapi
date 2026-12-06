@@ -586,6 +586,13 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                     pendingZeroBody.delete(frame.id)
                     return
                 }
+                // Cancelled while it waited: the gateway is not asked, and the record says so.
+                if (cancelledEarly.delete(frame.id)) {
+                    bodies.delete(frame.id)
+                    pendingZeroBody.delete(frame.id)
+                    noteCancelledEarly(frame, gatewayId)
+                    return
+                }
                 if (frame.bodyBytes > 0 ? !bodies.has(frame.id) : !pendingZeroBody.has(frame.id)) {
                     return
                 }
@@ -597,13 +604,6 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 }
                 if (!source) {
                     refuse(`this machine holds no key for that gateway (${gatewayId})`, 'no-key')
-                    return
-                }
-                // Cancelled while it waited: the gateway is not asked, and the record says so.
-                if (cancelledEarly.delete(frame.id)) {
-                    bodies.delete(frame.id)
-                    pendingZeroBody.delete(frame.id)
-                    noteCancelledEarly(frame, gatewayId)
                     return
                 }
                 const key = keyFor(await keys.held(), source.agent, source.protocol, source.gatewayBase)
