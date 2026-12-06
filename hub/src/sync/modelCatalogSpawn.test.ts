@@ -709,6 +709,22 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(staleNote(h, row.id)).toBeUndefined()
         })
 
+        it('a session of another namespace that runs on the machine is looked after the same way', async () => {
+            const h = make()
+            const { row } = await running(h, 'live-tenant')
+            // The same session, in a namespace of its own (the catalog is the default namespace's runners', but a session anywhere can run on their machines).
+            const tenantId = 'a0000000-0000-4000-8000-00000000000c'
+            h.engine.getOrCreateSession('tenant-session', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'tenant', `${workId}:shared-model`, undefined, undefined, tenantId)
+            ;(h.engine.getSession(tenantId) as { active: boolean }).active = true
+            await h.engine.applySessionConfig(tenantId, { model: `${workId}:shared-model` })
+            expect(h.engine.getSession(tenantId)?.namespace).toBe('tenant')
+            const pushes = h.configured.length
+
+            await readWorkAgain(h, WORK2)
+            expect(h.configured.slice(pushes).map((call) => call.sessionId).sort()).toEqual([row.id, tenantId].sort())
+            expect(staleNote(h, tenantId)).toBeUndefined()
+        })
+
         it('a read that changes nothing touches no session', async () => {
             const h = make()
             await running(h, 'live-reread')

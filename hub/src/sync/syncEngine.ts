@@ -586,7 +586,8 @@ export class SyncEngine {
 
     /** The catalog changed on disk: the pickers are answered from it from now on, and running sessions are looked at. */
     private noteCatalogChanged(catalog: ModelCatalog | null): void {
-        for (const machine of this.machineCache.getMachinesByNamespace('default')) {
+        // The lists are answered from the catalog for a machine whoever's session asks: dropped for every machine.
+        for (const machine of this.machineCache.getMachines()) {
             this.modelListCache.release(machine.id)
         }
         this.catalogChangeTail = this.catalogChangeTail.then(() => this.refreshRunningPlans(catalog)).catch(() => undefined)
@@ -614,7 +615,8 @@ export class SyncEngine {
         if (!before) return
         const changed = new Set([...before].filter(([id, key]) => keys.get(id) !== key).map(([id]) => id))
         if (changed.size === 0) return
-        for (const session of this.sessionCache.getSessionsByNamespace('default')) {
+        // A session of any namespace can run on one of the catalog's machines (the runners are the default namespace's; the sessions are not all its).
+        for (const session of this.sessionCache.getSessions()) {
             if (!session.active || session.metadata?.capabilities?.modelRelay !== true) continue
             const flavor = session.metadata.flavor
             if ((flavor !== 'claude' && flavor !== 'dsh') || !session.metadata.machineId) continue
