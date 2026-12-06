@@ -410,6 +410,56 @@
     <string name="sessions_group_unpin">Unpin group</string>
     <string name="sessions_group_rename">Rename group</string>
     <string name="sessions_group_copy_path">Copy path</string>
+    <!-- web `bots.*` -->
+    <string name="bots_section_title">Bots</string>
+    <string name="bots_section_load_failed">Could not load bots.</string>
+    <string name="bots_new">New bot</string>
+    <string name="bots_needs_you_badge">Needs you: %1$d</string>
+    <string name="bots_status_creating">Creating</string>
+    <string name="bots_status_running">Running</string>
+    <string name="bots_status_paused">Paused</string>
+    <string name="bots_status_failed">Error</string>
+    <string name="bots_status_machine_offline">Machine offline</string>
+    <string name="bots_row_archive">Archive</string>
+    <string name="bots_row_confirm_archive">Confirm?</string>
+    <string name="bots_row_archive_title">Archive %1$s?</string>
+    <string name="bots_ledger_archive">Archive bot</string>
+    <string name="bots_ledger_archive_desc">Archiving a bot archives its home chat and removes it from your active list. Workers running on your machines keep going; you can open them from your sessions anytime.</string>
+    <string name="bots_ledger_archive_confirm">Archive</string>
+    <string name="bots_ledger_archive_failed">The bot could not be archived.</string>
+    <string name="bots_ledger_retry">Retry</string>
+    <string name="bots_create_title">New bot</string>
+    <string name="bots_create_name">Name</string>
+    <string name="bots_create_name_placeholder">e.g. Release manager</string>
+    <string name="bots_create_purpose">What is it for (optional)</string>
+    <string name="bots_create_purpose_placeholder">One or two sentences. This is what the bot is told when it starts.</string>
+    <string name="bots_create_machine">Machine</string>
+    <string name="bots_create_machine_offline_opt">%1$s (offline)</string>
+    <string name="bots_create_machine_offline">This machine went offline. Wait for it to come back or pick another machine.</string>
+    <string name="bots_create_no_machine">No machine is online. Bring a runner online to create a bot.</string>
+    <string name="bots_create_agent">Agent</string>
+    <string name="bots_create_agent_loading">Checking agents…</string>
+    <string name="bots_create_agent_fixed">%1$s (only supported agent)</string>
+    <string name="bots_create_agent_unavailable">This machine cannot run a bot: none of the supported agents (%1$s) is available on it.</string>
+    <string name="bots_create_permission">Permission mode</string>
+    <string name="bots_create_permission_hub_default">Hub default</string>
+    <string name="bots_create_permission_desc">The hub default is fully automatic (Yolo): nothing this bot does waits for approval, and its working rules say when it must ask you instead. Pick another mode only to hold this bot back more.</string>
+    <string name="bots_create_advanced">Advanced</string>
+    <string name="bots_create_home_dir">Home folder</string>
+    <string name="bots_create_home_dir_hint">Default: %1$s. A leading ~ is resolved on the machine.</string>
+    <string name="bots_create_home_dir_pending">Type a name to see the default folder (~/.hapi/bots/&lt;name&gt;).</string>
+    <string name="bots_create_home_dir_no_slug">This name has no letters or digits to name a folder; enter a home folder above.</string>
+    <string name="bots_create_submit">Create bot</string>
+    <string name="bots_create_creating">Creating…</string>
+    <string name="bots_create_failed">The bot could not be created.</string>
+    <string name="bots_create_error_name_required">Enter a name.</string>
+    <plurals name="bots_create_error_name_too_long"><item quantity="one">The name is at most %1$d character.</item><item quantity="other">The name is at most %1$d characters.</item></plurals>
+    <string name="bots_create_error_name_chars">The name must not contain control characters or slashes.</string>
+    <string name="bots_create_error_name_slug">The name has no letters or digits to name its folder by. Change the name or set a home folder under Advanced.</string>
+    <plurals name="bots_create_error_purpose_too_long"><item quantity="one">The purpose is at most %1$d character.</item><item quantity="other">The purpose is at most %1$d characters.</item></plurals>
+    <string name="bots_create_error_machine">Choose a machine.</string>
+    <string name="bots_create_error_home_dir">The home folder cannot be your whole home directory.</string>
+    <string name="bots_create_error_agent">Choose an agent.</string>
     <!-- web `dialog.renameGroup.title` / `placeholder` / `save` / `hint` -->
     <string name="sessions_group_rename_title">Rename Group</string>
     <string name="sessions_group_rename_placeholder">Group name</string>

@@ -59,6 +59,22 @@ sealed interface SyncEvent {
         val sessionId: String,
     ) : SyncEvent
 
+    /** A bot was created, changed, paused, or archived (`bots-changed`). */
+    @Serializable
+    data class BotsChanged(
+        override val namespace: String? = null,
+        val botId: String? = null,
+    ) : SyncEvent
+
+    /** A bot's ledger changed (`bot-items-changed`). */
+    @Serializable
+    data class BotItemsChanged(
+        override val namespace: String? = null,
+        val sessionId: String,
+        val botId: String,
+        val itemId: String? = null,
+    ) : SyncEvent
+
     /** History changed structurally (rewind/fork/import/clear): drop the window, tail-sync. */
     @Serializable
     data class MessagesInvalidated(
@@ -225,6 +241,8 @@ object SyncEvents {
             "machine-updated" -> return parseMachineUpdated(obj)
             "machine-agy-models-updated" -> SyncEvent.AgyModelsUpdated.serializer()
             "session-tasks-changed" -> SyncEvent.SessionTasksChanged.serializer()
+            "bots-changed" -> SyncEvent.BotsChanged.serializer()
+            "bot-items-changed" -> SyncEvent.BotItemsChanged.serializer()
             "toast" -> SyncEvent.Toast.serializer()
             "messages-consumed" -> SyncEvent.MessagesConsumed.serializer()
             "messages-indeterminate" -> SyncEvent.MessagesIndeterminate.serializer()

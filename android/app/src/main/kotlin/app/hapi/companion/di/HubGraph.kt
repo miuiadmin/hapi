@@ -24,6 +24,7 @@ import app.hapi.data.sse.SseTokenProvider
 import app.hapi.data.sse.SyncEventRouter
 import app.hapi.data.sse.SyncTargets
 import app.hapi.data.sse.VisibilityReporter
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineStore
 import app.hapi.data.send.AbortedSendStore
@@ -291,6 +292,9 @@ class HubGraph(
      */
     val sessionTasks: SessionTaskStore = SessionTaskStore(api = session.api, scope = scope)
 
+    /** Hub-lifetime bot summary & ledger-tick store (`GET /api/bots`, SSE `bots-changed`). */
+    val botStore: BotStore = BotStore(api = session.api, scope = scope)
+
     private val mutableFeatures = MutableStateFlow<FeaturesResponse?>(null)
     /** Cached `GET /api/features` (`githubPrAwareness`, `prChipDisplay`, `inputTranslation`). */
     val features: StateFlow<FeaturesResponse?> = mutableFeatures.asStateFlow()
@@ -317,6 +321,7 @@ class HubGraph(
         onHandshakeEvent = visibilityReporter::onHandshake,
         onResyncEvent = connectionChrome::onResyncEvent,
         tasks = sessionTasks,
+        bots = botStore,
     )
 
     val syncEventRouter: SyncEventRouter = SyncEventRouter(syncTargets)

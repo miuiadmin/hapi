@@ -1,5 +1,18 @@
 package app.hapi.data.api
 
+import app.hapi.data.store.BotApi
+import app.hapi.protocol.wire.BotDeletedResponse
+import app.hapi.protocol.wire.BotItemCommentRequest
+import app.hapi.protocol.wire.BotItemEventsResponse
+import app.hapi.protocol.wire.BotItemListResponse
+import app.hapi.protocol.wire.BotListResponse
+import app.hapi.protocol.wire.BotResponse
+import app.hapi.protocol.wire.BotWorkersResponse
+import app.hapi.protocol.wire.CreateBotItemRequest
+import app.hapi.protocol.wire.CreateBotRequest
+import app.hapi.protocol.wire.NeedsYouResponse
+import app.hapi.protocol.wire.UpdateBotItemRequest
+import app.hapi.protocol.wire.UpdateBotRequest
 import app.hapi.protocol.wire.SessionReadStateRequest
 import app.hapi.protocol.wire.SessionReadStateResponse
 import app.hapi.data.auth.HubUrls
@@ -197,7 +210,7 @@ class HapiApi internal constructor(
     private val imageClient: OkHttpClient = client,
     private val authClient: OkHttpClient = client,
     internal val callTimeouts: HapiCallTimeouts = HapiCallTimeouts.DEFAULT,
-) : ChatSessionApi, SessionTasksApi {
+) : ChatSessionApi, SessionTasksApi, BotApi {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
         hubUrl: String,
@@ -1051,6 +1064,47 @@ class HapiApi internal constructor(
     /** Installed/static-configured Agents reported by the selected runner. */
     suspend fun getMachineAgentAvailability(machineId: String): AgentAvailabilityResponse =
         request("GET", url("api", "machines", machineId, "agent-availability").build())
+
+    // ------------------------------------------------------------------ bots --
+
+    override suspend fun listBots(): BotListResponse =
+        request("GET", url("api", "bots").build())
+
+    override suspend fun createBot(request: CreateBotRequest): BotResponse =
+        request("POST", url("api", "bots").build(), request.toJsonBody())
+
+    override suspend fun getBot(botId: String): BotResponse =
+        request("GET", url("api", "bots", botId).build())
+
+    override suspend fun updateBot(botId: String, request: UpdateBotRequest): BotResponse =
+        request("PATCH", url("api", "bots", botId).build(), request.toJsonBody())
+
+    override suspend fun archiveBot(botId: String): BotDeletedResponse =
+        request("DELETE", url("api", "bots", botId).build())
+
+    override suspend fun listBotItems(botId: String): BotItemListResponse =
+        request("GET", url("api", "bots", botId, "items").build())
+
+    override suspend fun createBotItem(botId: String, request: CreateBotItemRequest) {
+        request<Unit>("POST", url("api", "bots", botId, "items").build(), request.toJsonBody())
+    }
+
+    override suspend fun updateBotItem(botId: String, itemId: String, request: UpdateBotItemRequest) {
+        request<Unit>("PATCH", url("api", "bots", botId, "items", itemId).build(), request.toJsonBody())
+    }
+
+    override suspend fun commentBotItem(botId: String, itemId: String, request: BotItemCommentRequest) {
+        request<Unit>("POST", url("api", "bots", botId, "items", itemId, "comments").build(), request.toJsonBody())
+    }
+
+    override suspend fun listBotItemEvents(botId: String, itemId: String): BotItemEventsResponse =
+        request("GET", url("api", "bots", botId, "items", itemId, "events").build())
+
+    override suspend fun getBotNeedsYou(botId: String): NeedsYouResponse =
+        request("GET", url("api", "bots", botId, "needs-you").build())
+
+    override suspend fun listBotWorkers(botId: String): BotWorkersResponse =
+        request("GET", url("api", "bots", botId, "workers").build())
 
     /** `POST /api/machines/:id/list-directory` (RPC-wrapped: check `success`). */
     suspend fun listMachineDirectory(

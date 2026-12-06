@@ -62,6 +62,12 @@ interface SyncTargets {
      * above: only a store that holds tasks does something.
      */
     fun onSessionTasksChanged(scope: SseSubscriptionKey, event: SyncEvent.SessionTasksChanged) {}
+
+    /** `bots-changed`: bot list or counts changed (`GET /api/bots`). */
+    fun onBotsChanged(scope: SseSubscriptionKey, event: SyncEvent.BotsChanged) {}
+
+    /** `bot-items-changed`: bot ledger changed (`GET /api/bots/:botId/items`). */
+    fun onBotItemsChanged(scope: SseSubscriptionKey, event: SyncEvent.BotItemsChanged) {}
 }
 
 /**
@@ -108,6 +114,10 @@ class SyncEventRouter(private val targets: SyncTargets) {
             is SyncEvent.AgyModelsUpdated -> targets.onAgyModelsUpdated(event.machineId)
 
             is SyncEvent.SessionTasksChanged -> targets.onSessionTasksChanged(scope, event)
+
+            is SyncEvent.BotsChanged -> targets.onBotsChanged(scope, event)
+
+            is SyncEvent.BotItemsChanged -> targets.onBotItemsChanged(scope, event)
 
             is SyncEvent.Toast -> targets.onToast(event)
 
