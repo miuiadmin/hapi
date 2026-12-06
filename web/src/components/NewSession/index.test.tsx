@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
     agyModels: [{ modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' }],
     dshModels: [] as Array<{ modelId: string; name?: string }>,
     dshModelsLoading: false,
+    dshModelsError: null as string | null,
     directoryExists: undefined as boolean | undefined,
     copilotModels: [] as Array<{ modelId: string; name?: string }>,
     copilotModelsLoading: false,
@@ -139,7 +140,7 @@ vi.mock('@/hooks/queries/useDshModels', () => ({
         availableModels: mocks.dshModels,
         currentModelId: null,
         isLoading: mocks.dshModelsLoading,
-        error: null
+        error: mocks.dshModelsError
     }),
     useDshModelsForSession: () => ({
         availableModels: mocks.dshModels,
@@ -426,6 +427,7 @@ describe('NewSession launch preferences', () => {
         mocks.piModelsError = null
         mocks.claudeModels = []
         mocks.claudeCatalogRevision = undefined
+        mocks.dshModelsError = null
         mocks.nextModelValue = 'gpt-5.6-terra'
         mocks.refetchSessions.mockReset()
         mocks.refetchSessions.mockResolvedValue(undefined)
@@ -897,6 +899,36 @@ describe('NewSession launch preferences', () => {
         expect(await screen.findByText('modelCatalog.reason.catalogUnavailable')).toBeInTheDocument()
         expect(screen.queryByText('modelCatalog.reason.unavailable')).toBeNull()
         expect(screen.queryByText(/catalog-unavailable\)/)).toBeNull()
+    })
+
+    it('shows a remembered dsh model of the list as a row of its own while the list cannot be read, so the field does not read Default for a create that goes out with it', async () => {
+        // The dsh half of the case above: the machine's dsh models could not be listed (its runner away), and the
+        // launch default remembers a model of the list. A select shows its first row's label for a selection no row
+        // has: the field read "Default" while Create sent the remembered pair.
+        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'dsh-session' })
+        mocks.dshModelsError = 'Not connected'
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        // The row says the model, taken out of the pair, right after Default.
+        await waitFor(() => expect(screen.getByTestId('model-options')).toHaveTextContent('Default,made-up-small'))
+        expect(screen.getByTestId('model-options')).not.toHaveTextContent('hapi-bbbbbbbb')
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        // The create goes out with what the field shows: the remembered pair.
+        await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('dsh-session'))
+        expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({ agent: 'dsh', model: '["hapi-bbbbbbbb","made-up-small"]' }))
     })
 
     it('keeps the hub\'s sentence for any other refusal of a new session', async () => {
