@@ -1623,6 +1623,29 @@ struct ChatInteractorTests {
         })
     }
 
+    @Test func theSheetStandsOnTheSessionsGatewayWhenTwoGatewaysShareAModelName() async throws {
+        // The hub keeps `session.model` as the agent's own string, which two
+        // gateways can share; which row is the session's is said by
+        // `metadata.modelSourceId`, and the sheet has to pass it through —
+        // with the gateway dropped, the first gateway's row would be picked.
+        var detail = chatDetail(flavor: "claude", model: "shared")
+        detail.metadata?.machineId = "mach-1"
+        detail.metadata?.modelSourceId = "src_bbbbbbbb"
+        let harness = try await ChatInteractionHarness(detail: detail)
+        await harness.performer.serve(
+            "GET", "/api/machines/mach-1/claude-models",
+            json: #"{"success":true,"catalogRevision":3,"availableModels":[{"value":"default","displayName":"a-small"},{"value":"src_aaaaaaaa:shared","displayName":"Shared","sourceId":"src_aaaaaaaa","sourceName":"Gateway A","available":true},{"value":"src_bbbbbbbb:shared","displayName":"Shared","sourceId":"src_bbbbbbbb","sourceName":"Gateway B","available":true}]}"#
+        )
+
+        harness.interactor.loadModelOptions()
+
+        #expect(await eventually { harness.interactor.config.modelOptions?.count == 3 })
+        // Both rows are listed, each under its gateway, and the menu stands
+        // on the session's — the second gateway's.
+        #expect(harness.interactor.config.modelOptions?.map(\.group) == [nil, "Gateway A", "Gateway B"])
+        #expect(harness.interactor.config.model == "src_bbbbbbbb:shared")
+    }
+
     @Test func claudeFallsBackToThePresetsWhenTheCatalogCannotBeRead() async throws {
         var detail = chatDetail(flavor: "claude", model: "sonnet")
         detail.metadata?.machineId = "mach-1"

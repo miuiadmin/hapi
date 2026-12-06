@@ -214,8 +214,81 @@ struct ModelCatalogPickerTests {
         #expect(ModelCatalogText.unavailableReason("machine-old-runner") == "That machine's hapi needs an update")
         #expect(ModelCatalogText.unavailableReason("no-key") == "This machine can't use it")
         #expect(ModelCatalogText.unavailableReason("not-mounted") == "This machine can't use it")
+        // A ticked model the gateway did not offer on its last read is not this machine's fault.
+        #expect(ModelCatalogText.unavailableReason("model-missing") == "The gateway did not list this model last time")
+        // A new session the catalog could not give a launch plan for is not the machine's fault either.
+        #expect(ModelCatalogText.unavailableReason("catalog-unavailable")
+            == "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now.")
         #expect(ModelCatalogText.unavailableReason("made-up-code") == "This machine can't use it")
         #expect(ModelCatalogText.unavailableReason(nil) == "This machine can't use it")
+    }
+
+    @Test func everyCodeTheHubPutsOnARowOrARefusalReadsAsOnTheWeb() {
+        // The hub's table of picker-row codes (handbook §3.12; the refusal
+        // of a switch or a new session draws on the same codes plus two of
+        // its own): which ones have a sentence of their own and which read
+        // as the plain "cannot use it" is decided there, the same for every
+        // client. A code the hub adds has to be added here and there.
+        let ownWords = [
+            "machine-offline": ModelCatalogText.machineOffline,
+            "machine-old-runner": ModelCatalogText.machineOldRunner,
+            "model-missing": ModelCatalogText.modelMissing,
+            "http-401": ModelCatalogText.badKey,
+            "http-403": ModelCatalogText.badKey,
+            "network": ModelCatalogText.unreachable,
+            "timeout": ModelCatalogText.unreachable,
+        ]
+        for (code, words) in ownWords {
+            #expect(ModelCatalogText.unavailableReason(code) == words)
+            #expect(words != ModelCatalogText.unavailable)
+        }
+        // No machine holds the key / not on the fixed route / the rest:
+        // the plain sentence, as on the web. So the two fallbacks the hub
+        // itself can write (`unreachable`, `unavailable`).
+        for code in ["no-key", "not-mounted", "http-404", "bad-response", "unreachable", "unavailable"] {
+            #expect(ModelCatalogText.unavailableReason(code) == ModelCatalogText.unavailable)
+        }
+        // A refused switch or new session: the row codes, or why this
+        // session cannot be moved.
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "model-missing") == ModelCatalogText.modelMissing)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "not-mounted") == ModelCatalogText.unavailable)
+        // Only a new session gets this one: the hub could not hand its
+        // runner the launch plan.
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "catalog-unavailable")
+            == ModelCatalogText.catalogUnavailable)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-before-catalog")
+            == ModelCatalogText.startedBeforeCatalog)
+        #expect(ModelCatalogText.modelSwitchRefusal(reasonCode: "session-started-locally")
+            == ModelCatalogText.startedLocally)
+    }
+
+    @Test func aModelTheGatewayStoppedListingIsGreyedWithItsOwnReason() {
+        // The hub lists a ticked model the gateway did not offer on its last
+        // read — greyed, `unavailableReason: 'model-missing'`. The row must
+        // not blame this machine.
+        let response = ClaudeModelsResponse(
+            success: true,
+            catalogRevision: 5,
+            availableModels: [
+                ClaudeModelSummary(value: "default", displayName: "a-small"),
+                ClaudeModelSummary(value: "src_aaaaaaaa:a-big", displayName: "A Big",
+                                  sourceId: "src_aaaaaaaa", sourceName: "Gateway A", available: true),
+                ClaudeModelSummary(value: "src_aaaaaaaa:a-gone", displayName: "A Gone",
+                                  sourceId: "src_aaaaaaaa", sourceName: "Gateway A",
+                                  available: false, unavailableReason: "model-missing"),
+            ]
+        )
+        let row = ClaudeModelCatalog.sessionOptions(
+            response: response, currentModel: nil, currentSourceId: nil
+        ).options.last
+        #expect(row?.disabled == true)
+        #expect(row?.disabledReason == ModelCatalogText.modelMissing)
+        // The create form's row says the same.
+        let form = ClaudeModelCatalog.newSessionOptions(
+            response: response, selectedModel: "auto", notListedSuffix: "x"
+        ).last
+        #expect(form?.disabled == true)
+        #expect(form?.disabledReason == row?.disabledReason)
     }
 }
 
@@ -476,6 +549,59 @@ struct ClaudeCatalogPickerTests {
         )
         #expect(plain.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
         #expect(plain.model == "sonnet")
+        // So does a revision that came with no rows: not a Default-only menu.
+        let bare = buildSessionConfigState(
+            detail: claudeSession(model: "sonnet"), summary: nil,
+            codexModels: .idle,
+            claudeModels: .loaded(ClaudeModelsResponse(success: true, catalogRevision: 9, availableModels: []))
+        )
+        #expect(bare.modelOptions == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(bare.model == "sonnet")
+        #expect(!bare.modelOptionsLoading && !bare.modelLoadFailed)
+    }
+
+    @Test func theSheetPassesTheSessionsGatewayToTheRows() {
+        // Two gateways list a model of the same name. The sheet hands the
+        // session's gateway (`metadata.modelSourceId`) to the row builder,
+        // so the menu stands on the session's row, not the first gateway's.
+        let response = ClaudeModelsResponse(
+            success: true,
+            catalogRevision: 3,
+            availableModels: [
+                ClaudeModelSummary(value: "default", displayName: "a-small"),
+                ClaudeModelSummary(value: Self.aShared, displayName: "Shared",
+                                  sourceId: "src_aaaaaaaa", sourceName: "Gateway A", available: true),
+                ClaudeModelSummary(value: Self.bShared, displayName: "Shared",
+                                  sourceId: "src_bbbbbbbb", sourceName: "Gateway B", available: true),
+            ]
+        )
+        let onB = buildSessionConfigState(
+            detail: claudeSession(model: "shared", modelSourceId: "src_bbbbbbbb"), summary: nil,
+            codexModels: .idle, claudeModels: .loaded(response)
+        )
+        #expect(onB.model == Self.bShared)
+        let onA = buildSessionConfigState(
+            detail: claudeSession(model: "shared", modelSourceId: "src_aaaaaaaa"), summary: nil,
+            codexModels: .idle, claudeModels: .loaded(response)
+        )
+        #expect(onA.model == Self.aShared)
+    }
+
+    @Test func aRevisionWithoutRowsKeepsTheBuiltInRows() {
+        // A revision with no rows reads as "not answering": the built-in
+        // rows stand in — in the sheet and in the create form alike.
+        let empty = ClaudeModelsResponse(success: true, catalogRevision: 9, availableModels: [])
+        #expect(!ClaudeModelCatalog.isAnswering(empty))
+        #expect(!ClaudeModelCatalog.isAnswering(ClaudeModelsResponse(success: true, catalogRevision: 9)))
+        let rows = ClaudeModelCatalog.sessionOptions(
+            response: empty, currentModel: "sonnet", currentSourceId: "src_aaaaaaaa"
+        )
+        #expect(rows.options == ModelCatalog.claudeModelOptions(currentModel: "sonnet"))
+        #expect(rows.currentValue == "sonnet")
+        let form = ClaudeModelCatalog.newSessionOptions(
+            response: empty, selectedModel: "haiku", notListedSuffix: Self.notListed
+        )
+        #expect(form == NewSessionCatalogs.claudeModels)
     }
 
     @Test func machineClaudeModelsHitsTheMachineRoute() async throws {
@@ -516,10 +642,14 @@ struct ModelRefusalTextTests {
         #expect(refusal("session-started-before-catalog").errorDescription
             == "This session was started before the model list existed. Reopen it once to switch to a model of another gateway.")
         #expect(refusal("session-started-locally").errorDescription
-            == "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway.")
+            == "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.")
         // A newer hub's code, or none: still words.
         #expect(refusal("made-up-code").errorDescription == "This machine can't use it")
         #expect(refusal(nil).errorDescription == "This machine can't use it")
+        // A new session on a catalog model the hub could not hand a launch
+        // plan for: said by its own code, not as "this machine can't use it".
+        #expect(refusal("catalog-unavailable").errorDescription
+            == "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now.")
     }
 
     @Test func theReasonCodeStaysReadableOnTheError() {
@@ -557,6 +687,22 @@ struct ModelRefusalTextTests {
         #expect(error(418, #"{"error":"short and stout"}"#).code == "short and stout")
         #expect(APIError(status: 409, code: "Cannot delete active session. Archive it first.").errorDescription
             == "HTTP 409 (Cannot delete active session. Archive it first.)")
+    }
+
+    @Test func theAppTestFixturesReadAsTheHubSentence() {
+        // The app-target tests (`ios/HapiTests`) feed exactly these bodies
+        // to the same tray and sheet paths and expect the hub's sentence.
+        // They run only on a simulator, so the package pins their fixtures
+        // here: a change to `errorDescription` fails this first.
+        func described(_ status: Int, _ body: String) -> String? {
+            APIError(status: status, responseBody: Data(body.utf8)).errorDescription
+        }
+        // AttachmentUploadPresentationTests: a failed upload, a refused resume.
+        #expect(described(500, #"{"success":false,"error":"Fixture upload failure — retry should succeed"}"#)
+            == "Fixture upload failure — retry should succeed")
+        #expect(described(503, #"{"error":"Machine offline"}"#) == "Machine offline")
+        // SessionConfigTests / SessionConfigPresentationTests: a rejected change.
+        #expect(described(409, #"{"error":"Config rejected"}"#) == "Config rejected")
     }
 }
 

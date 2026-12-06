@@ -18,6 +18,15 @@ public enum ModelCatalogText {
     /// `machine-old-runner`: a machine holding the key is connected, but its
     /// hapi is of a build that cannot make the call.
     public static let machineOldRunner = "That machine's hapi needs an update"
+    /// `model-missing`: the model was ticked, so it is listed, but the
+    /// gateway did not offer it the last time it was read.
+    public static let modelMissing = "The gateway did not list this model last time"
+    /// `catalog-unavailable`: a new session named a model of the catalog
+    /// and the hub could not hand its runner the plan that puts the session
+    /// on that model's gateway (the catalog did not answer, or answered
+    /// with nothing to start with). Only ever a refusal of a new session.
+    public static let catalogUnavailable =
+        "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now."
     /// The create form's mark on a selected model the catalog no longer
     /// offers (web `newSession.claudeModel.notListed`).
     public static let noLongerListed = "no longer listed"
@@ -29,7 +38,7 @@ public enum ModelCatalogText {
     /// `session-started-locally`: the session was resumed from a terminal
     /// (`hapi resume`), which gives its process no such gateway either.
     public static let startedLocally =
-        "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway."
+        "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway."
 
     /// The words for a refused model switch, and for a refused new session
     /// on such a model: the hub answers 409 `model_unavailable` with a
@@ -50,6 +59,8 @@ public enum ModelCatalogText {
         case "network", "timeout": return unreachable
         case "machine-offline": return machineOffline
         case "machine-old-runner": return machineOldRunner
+        case "model-missing": return modelMissing
+        case "catalog-unavailable": return catalogUnavailable
         default: return unavailable
         }
     }
