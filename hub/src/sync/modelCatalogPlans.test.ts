@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { claudeCatalogValue, dshModelValue, type ModelCatalog, type ModelCatalogModel, type ModelCatalogSource } from '@hapi/protocol/modelCatalog'
+import { ModelLaunchPlanSchema, claudeCatalogValue, dshModelValue, type ModelCatalog, type ModelCatalogModel, type ModelCatalogSource } from '@hapi/protocol/modelCatalog'
 import {
     accessTo,
     buildModelLaunchPlan,
@@ -483,6 +483,33 @@ describe('model catalog plans', () => {
         expect(companyPlan(c, null, 'spawn', online('m-company', 'm-gpt'))).toMatchObject({ model: dshModelValue('deepseek-official', 'gpt-x'), sourceId: GPT })
         // With nobody that holds a key connected, the first ticked model all the same: the route lists it, and the machine may come back.
         expect(companyPlan(c, null, 'spawn', nobodyOnline)).toMatchObject({ model: dshModelValue('deepseek-official', 'glm-5.4'), sourceId: HOME })
+    })
+
+    it('keeps what goes under the fixed route within what a plan may carry: the session\'s model first, then the ticked ones, then the rest as far as the plan has room', () => {
+        const c = withCompany(catalog())
+        // A gateway that lists hundreds of models once "discover" is pressed: 600 more, discovered and unticked but for two.
+        for (let i = 0; i < 600; i++) c.models.push(row(`m_0001${String(i).padStart(4, '0')}`, HOME, `found-${String(i).padStart(3, '0')}`, ['dsh'], i === 7 || i === 599))
+        // The session sits on one that was never ticked, far down the list.
+        const on = dshModelValue('deepseek-official', 'found-400')
+        const result = companyPlan(c, on, 'spawn', allOnline, {})
+        const fixed = result.launch?.dsh?.fixed
+        expect(fixed).toBeDefined()
+        // Within the contract's limit, so the runner takes the plan whole instead of refusing it.
+        expect(fixed!.models.length).toBeLessThanOrEqual(500)
+        expect(ModelLaunchPlanSchema.safeParse(result.launch).success).toBe(true)
+        // The session's own model is there, and first; the ticked ones are all there; the rest is what fitted.
+        expect(fixed!.models[0]).toEqual({ sourceId: HOME, model: { id: 'found-400' } })
+        for (const id of ['glm-5.4', 'glm-5.3-flash', 'glm-5.3', 'deepseek-v4-pro', 'found-007', 'found-599']) {
+            expect(fixed!.models.some((entry) => entry.model.id === id)).toBe(true)
+        }
+        expect(result.sourceId).toBe(HOME)
+        // A model the session already has is kept as it is: the plan names no other.
+        expect(result.model).toBeUndefined()
+        // With no model of the session's to put first, the ticked ones lead (each group still in the gateways' order), then the rest.
+        const noCurrent = companyPlan(c, null, 'spawn', allOnline, {}).launch?.dsh?.fixed?.models ?? []
+        expect(noCurrent.slice(0, 5)).toEqual([...HOME_FIXED.slice(0, 3), { sourceId: HOME, model: { id: 'found-007' } }, { sourceId: HOME, model: { id: 'found-599' } }])
+        expect(noCurrent[5]).toEqual(HOME_FIXED[3])
+        expect(noCurrent).toHaveLength(500)
     })
 
     it('on a machine whose dsh routes another tool wrote: runs a model of its own routes as it is, and answers for a model of the pointed fixed route by the gateway behind it', () => {

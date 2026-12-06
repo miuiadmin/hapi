@@ -442,7 +442,20 @@ function fixedRouteModel(catalog: ModelCatalog, row: ModelCatalogModel): DshMode
  * machine's own fixed route is not known (it is what the route is built from
  * and put back to): the route then stays the machine's own.
  */
-function fixedRoute(catalog: ModelCatalog, machineId: string): CatalogFixedRoute | undefined {
+/** What the contract lets one plan put under the fixed route (`fixed.models`); the catalog itself holds more. */
+const FIXED_ROUTE_MODEL_LIMIT = 500
+
+/**
+ * A gateway as a route of the catalog: spoken to with its protocol, with what
+ * the route that filed it said besides, and each model as that route defined
+ * it. No key: `keyHere` says whether this machine holds one.
+ *
+ * `current` is the model the session is on, when that is one of the route's.
+ * Over the plan's limit the list keeps that model first, then the ticked
+ * ones, then the rest as far as the plan has room: a plan past the limit is
+ * refused whole by the runner, and then no session of the machine starts.
+ */
+function fixedRoute(catalog: ModelCatalog, machineId: string, current?: { sourceId: string | null; modelId: string | null }): CatalogFixedRoute | undefined {
     const machine = catalog.machines[machineId]?.dsh
     if (machine?.status !== 'routes' || !machine.ownLlmConfig) return undefined
     const own = heldHere(catalog, machineId, 'dsh')
@@ -456,7 +469,17 @@ function fixedRoute(catalog: ModelCatalog, machineId: string): CatalogFixedRoute
             models.push({ sourceId: source.id, model: fixedRouteModel(catalog, row) })
         }
     }
-    return models.length > 0 ? { models, original: machine.ownLlmConfig } : undefined
+    if (models.length === 0) return undefined
+    if (models.length <= FIXED_ROUTE_MODEL_LIMIT) return { models, original: machine.ownLlmConfig }
+    const rank = (entry: CatalogFixedRoute['models'][number]): number => {
+        if (current?.modelId === entry.model.id && (current.sourceId === null || current.sourceId === entry.sourceId)) return 0
+        return catalogRowOf(catalog, entry)?.shownInPicker ? 1 : 2
+    }
+    // A stable sort keeps the gateways' order within each group.
+    const kept = models.map((entry, index) => ({ entry, index })).sort((a, b) => rank(a.entry) - rank(b.entry) || a.index - b.index)
+        .slice(0, FIXED_ROUTE_MODEL_LIMIT)
+        .map((item) => item.entry)
+    return { models: kept, original: machine.ownLlmConfig }
 }
 
 /** The catalog row of a model the fixed route lists. */
@@ -565,7 +588,9 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             routes.push(catalogRoute(catalog, source, machineId))
         }
     }
-    const fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId)
+    const parsed = typeof input.model === 'string' ? parseDshModelValue(input.model) : null
+    const fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId,
+        parsed?.route === DSH_OWN_ROUTE ? { sourceId: input.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
     const dshLaunch: CatalogDshLaunch | undefined = own || routes.length > 0 || fixed
         ? { ...(own ? { own } : {}), ...(fixed ? { fixed } : {}), routes }
         : undefined
@@ -578,7 +603,6 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     if (elsewhere.length > 0) plan.relay = { sources: [...new Set(elsewhere)] }
     const ownRoutes = machineDsh?.status === 'routes' ? (machineDsh.ownRoutes ?? []) : []
 
-    const parsed = typeof input.model === 'string' ? parseDshModelValue(input.model) : null
     // (a) A route of the catalog.
     if (parsed && sourceIdOfCatalogRoute(parsed.route)) {
         const sourceId = sourceIdOfCatalogRoute(parsed.route) as string
