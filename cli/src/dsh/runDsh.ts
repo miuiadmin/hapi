@@ -56,9 +56,9 @@ export async function runDsh(opts: {
     const startingMode = 'remote' as const
 
     // Read the hub's plan (which carries no key). The runner put it on this process's standard input — never in
-    // its environment, which the OS keeps readable for as long as the process lives — and ended it; started any
-    // other way, nothing is read.
-    const initialLaunch = await readSessionLaunch({ startedBy })
+    // its environment, which the OS keeps readable for as long as the process lives — ended it, and said so in
+    // the environment; started any other way, nothing is read.
+    const initialLaunch = await readSessionLaunch()
     if (startedBy === 'runner') {
         // Housekeeping: what wrappers that were killed left under the runner state dir (never throws, never waits).
         void sweepStaleSessionFiles()

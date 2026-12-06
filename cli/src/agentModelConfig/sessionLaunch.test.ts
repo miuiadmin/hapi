@@ -10,6 +10,7 @@ import { withCatalogDshOverlayEnv } from './dshEnv'
 import {
     HAPI_HUB_ENTRY_ENV,
     HAPI_MODEL_LAUNCH_ENV,
+    HAPI_MODEL_LAUNCH_VIA_STDIN_ENV,
     CATALOG_FIXED_ROUTE_KEY_ENV,
     SESSION_LAUNCH_MAX_BYTES,
     applyCatalogRouteKeysToEnv,
@@ -87,11 +88,15 @@ describe('sessionLaunch', () => {
     /** What the runner hands a wrapper it started: its standard input, with the plan written into it and then ended. */
     const runnerInput = (chunks: string[]): Readable => Readable.from(chunks)
     const planText = (plan: unknown): string => JSON.stringify(plan)
-    /** A runner-started wrapper reading its standard input; the environment holds only what is said. */
-    const fromRunner = (plan: unknown, env: NodeJS.ProcessEnv = {}, chunks?: string[]) =>
-        readSessionLaunch({ startedBy: 'runner', input: runnerInput(chunks ?? [planText(plan)]), env })
-    /** A wrapper an old runner started: nothing on its standard input. */
-    const fromOldRunner = (env: NodeJS.ProcessEnv) => readSessionLaunch({ startedBy: 'runner', input: runnerInput([]), env })
+    /** The runner's mark: the plan is on standard input. */
+    const marked = (): Record<string, string> => ({ [HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]: '1' })
+    /** A wrapper the runner marked reading its standard input; the environment holds only what is said. */
+    const fromRunner = (plan: unknown, env: NodeJS.ProcessEnv = {}, chunks?: string[]) => {
+        env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] = '1'
+        return readSessionLaunch({ input: runnerInput(chunks ?? [planText(plan)]), env })
+    }
+    /** A wrapper an old runner started: no mark, nothing on its standard input. */
+    const fromOldRunner = (env: NodeJS.ProcessEnv) => readSessionLaunch({ input: runnerInput([]), env })
 
     it('reads the plan the runner wrote into the wrapper\'s standard input, to its end; nothing of it is in the environment', async () => {
         const env: NodeJS.ProcessEnv = { OTHER: 'keep' }
@@ -122,17 +127,47 @@ describe('sessionLaunch', () => {
         expect(log.warn).not.toHaveBeenCalled()
     })
 
+    it('the mark is taken only as the runner writes it; anything else is no mark', async () => {
+        for (const value of ['true', '0', '', ' 1']) {
+            const neverEnding = new PassThrough()
+            const env: NodeJS.ProcessEnv = { [HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]: value }
+            const outcome = await Promise.race([
+                readSessionLaunch({ input: neverEnding, env }).then(() => 'returned', () => 'threw'),
+                new Promise<string>((resolve) => setTimeout(() => resolve('still waiting'), 500)),
+            ])
+            expect(outcome, JSON.stringify(value)).toBe('returned')
+            expect(neverEnding.listenerCount('data')).toBe(0)
+        }
+    })
+
     it('no plan: an empty pipe (a runner with none to give, or one of the previous build) means no plan, and nothing is said', async () => {
         expect(await fromRunner(undefined, {}, [])).toBeNull()
         expect(await fromOldRunner({})).toBeNull()
         expect(log.warn).not.toHaveBeenCalled()
     })
 
-    it('a terminal\'s standard input is the user\'s keyboard: not one byte of it is read, whoever says they started the process', async () => {
+    it('without the runner\'s mark, standard input is not read: a pipe that never ends does not hold the wrapper up', async () => {
+        const neverEnding = new PassThrough()
+        neverEnding.write('{"catalogRevision": 3,')
+        const outcome = await Promise.race([
+            readSessionLaunch({ input: neverEnding, env: {} }).then(() => 'returned', () => 'threw'),
+            new Promise<string>((resolve) => setTimeout(() => resolve('still waiting on standard input'), 1_000)),
+        ])
+        expect(outcome).toBe('returned')
+        // Nothing was attached to the pipe and nothing consumed.
+        expect(neverEnding.listenerCount('data')).toBe(0)
+        expect(neverEnding.listenerCount('readable')).toBe(0)
+        expect(neverEnding.destroyed).toBe(false)
+        expect(neverEnding.read()?.toString()).toBe('{"catalogRevision": 3,')
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('a terminal\'s standard input is the user\'s keyboard: not one byte of it is read, whatever the environment says', async () => {
         const keyboard = new PassThrough()
         keyboard.write('ls\n')
-        expect(await readSessionLaunch({ startedBy: 'terminal', input: keyboard, env: {} })).toBeNull()
-        expect(await readSessionLaunch({ startedBy: 'runner', input: Object.assign(keyboard, { isTTY: true }), env: {} })).toBeNull()
+        // No mark: not read. The mark but a keyboard: not read either.
+        expect(await readSessionLaunch({ input: keyboard, env: {} })).toBeNull()
+        expect(await readSessionLaunch({ input: Object.assign(keyboard, { isTTY: true }), env: marked() })).toBeNull()
         // Nothing was attached and nothing consumed: the keystroke is still there.
         expect(keyboard.listenerCount('data')).toBe(0)
         expect(keyboard.listenerCount('readable')).toBe(0)

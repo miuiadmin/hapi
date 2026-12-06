@@ -54,7 +54,7 @@ import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
 import { HAPI_HUB_ENTRY_ENV } from '@/agentModelConfig/sessionLaunch';
-import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanStdio } from '@/agentModelConfig/launchHandover';
+import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanMark, launchPlanStdio } from '@/agentModelConfig/launchHandover';
 import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution';
 
 /**
@@ -938,7 +938,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
             // the child's standard input instead (handLaunchPlanToWrapper below).
             ...(options.hubEntry ? { [HAPI_HUB_ENTRY_ENV]: options.hubEntry } : {}),
             // Hub addresses, no secret: the session's proxy tries them in this order.
-            ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {})
+            ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {}),
+            // No secret either: it says the plan is on the child's standard input, and only then does the child read it.
+            ...launchPlanMark(options.launch)
           };
         }
 

@@ -1,6 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import { buildHubEntryRotation } from '@/api/apiMachine'
 import { logger } from '@/ui/logger'
+import { HAPI_MODEL_LAUNCH_VIA_STDIN_ENV } from './sessionLaunch'
 
 /**
  * How the runner hands a session's wrapper the hub's launch plan.
@@ -11,12 +12,25 @@ import { logger } from '@/ui/logger'
  * initial environment for as long as the process lives, and any process of
  * the same user can read it (`ps -E`, `/proc/<pid>/environ`). A wrapper
  * deletes such a variable from its own view of its environment as soon as it
- * reads it, which keeps it from its children and from nobody else.
+ * reads it, which keeps it from its children and from nobody else. That the
+ * plan is on standard input is said in the environment (`launchPlanMark`),
+ * which is no secret: the wrapper reads standard input only when told so.
  */
 
 /** The standard input a session's wrapper is started with: the pipe the plan is written into, or — with no plan — nothing, as it always was. */
 export function launchPlanStdio(launch: unknown): 'pipe' | 'ignore' {
     return launch === undefined ? 'ignore' : 'pipe'
+}
+
+/**
+ * What the wrapper's environment says about the plan: that it is on its
+ * standard input (`HAPI_MODEL_LAUNCH_VIA_STDIN=1`, no secret) — only when
+ * there is one. The wrapper reads its standard input only when this is set,
+ * so that nothing else that pipes into a wrapper, and no wrapper without a
+ * plan, ever waits on it.
+ */
+export function launchPlanMark(launch: unknown): Record<string, string> {
+    return launch === undefined ? {} : { [HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]: '1' }
 }
 
 /**

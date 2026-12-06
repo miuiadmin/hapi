@@ -587,8 +587,9 @@ export type ModelLaunchPlan = z.infer<typeof ModelLaunchPlanSchema>
 // handed over on the wrapper's standard input, which the runner ends — not in
 // its environment, which stays readable for as long as the process lives and
 // so is no place for the session's token the plan carries. The environment
-// holds only what is no secret: the hub's entry, and, where the runner has
-// more than one, the table of its entries. The one place outside the
+// holds only what is no secret: the mark that says the plan is on standard
+// input (without it the wrapper reads none), the hub's entry, and, where the
+// runner has more than one, the table of its entries. The one place outside the
 // machine's own configuration files where a key value can be is the wrapper's
 // memory (this machine's own Claude Code key when the plan asks for it, or
 // the keys of a plan from a hub of the previous build), and it is written

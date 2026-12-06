@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -9,7 +10,7 @@ import { parse as parseYaml } from 'yaml'
 import { RPC_METHODS } from '@hapi/protocol'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
 import { configuration } from '@/configuration'
-import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
+import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV, HAPI_MODEL_LAUNCH_VIA_STDIN_ENV, fixedRouteRecordPath } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
 import { HAPI_HUB_ENTRIES_ENV, resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution'
 
@@ -100,13 +101,13 @@ import { runDsh } from './runDsh'
 
 describe('runDsh', () => {
     const originalStdin = Object.getOwnPropertyDescriptor(process, 'stdin')
-    /** What the runner starts a wrapper with on its standard input: the plan, then the end of it. An old runner, or none to give: nothing. */
+    /** What the runner starts a wrapper with: the mark in the environment, and the plan on its standard input, then the end of it. */
     const stubStdin = (chunks: string[]) => {
+        process.env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] = '1'
         Object.defineProperty(process, 'stdin', { value: Readable.from(chunks), writable: true, configurable: true })
     }
 
     beforeEach(() => {
-        stubStdin([])
         harness.session.rpcHandlerManager.registerHandler.mockClear()
         harness.lifecycleOptions.stopKeepAlive = undefined
         harness.lifecycleOptions.onBeforeClose = undefined
@@ -218,6 +219,7 @@ describe('runDsh', () => {
 
     afterEach(() => {
         Object.defineProperty(process, 'stdin', originalStdin!)
+        delete process.env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]
         delete process.env[HAPI_HUB_ENTRY_ENV]
         delete process.env.HAPI_DSH_KEY_bbbbbbbb
         delete process.env.HAPI_DSH_KEY_cccccccc
@@ -331,6 +333,12 @@ describe('runDsh', () => {
     })
 
     it('a wrapper the runner started sweeps what killed wrappers left behind; one started from a terminal leaves them', async () => {
+        // The runner state dir is the suite's own temporary home, shared by every test file of the run — and
+        // every wrapper another file starts sweeps it. So this test keeps its own: what it leaves there is
+        // removed by the wrapper it starts and by nobody else.
+        const home = mkdtempSync(join(tmpdir(), 'hapi-dsh-sweep-home-'))
+        const originalHome = Object.getOwnPropertyDescriptor(configuration, 'happyHomeDir')
+        Object.defineProperty(configuration, 'happyHomeDir', { value: home, writable: true, configurable: true })
         // What a wrapper that was killed leaves: its hook settings file and its dsh route table, named with its pid.
         const gone = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid!
         const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks')
@@ -360,8 +368,8 @@ describe('runDsh', () => {
                 expect(existsSync(overlayFile)).toBe(false)
             }, { timeout: 5_000 })
         } finally {
-            rmSync(hookFile, { force: true })
-            rmSync(overlayFile, { force: true })
+            Object.defineProperty(configuration, 'happyHomeDir', originalHome!)
+            rmSync(home, { recursive: true, force: true })
         }
     })
 
