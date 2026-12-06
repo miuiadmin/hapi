@@ -120,6 +120,8 @@ interface Stream {
     wireBytesIn?: number
     acceptDownZstd: boolean
     downCompressed: boolean
+    /** For an interface the gateway may simply not have (Claude Code's `count_tokens`): a 404 to it is no failure of anyone's. */
+    optional: boolean
     startedAt: number
     done: boolean
     /** What the gateway answered, from the holder's head frame; null until it did. */
@@ -168,6 +170,11 @@ type End = 'ok' | 'cancelled' | 'error'
 const RUNNER_ERROR_CODES = new Set<string>(['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-timeout', 'gateway-unreachable-tls', 'gateway-first-byte-timeout', 'gateway-stream-idle-timeout'])
 const runnerCode = (code: unknown): ModelCallReasonCode => (typeof code === 'string' && RUNNER_ERROR_CODES.has(code) ? code as ModelCallReasonCode : 'runner-error')
 
+/**
+ * What Claude Code asks of a gateway before each turn, to size its context. A gateway that has no such interface answers 404,
+ * and Claude Code counts by itself: a call to it that ends so is written down as it happened and counted apart from failures.
+ */
+const OPTIONAL_INTERFACE_PATH = /\/count_tokens(?:\?.*)?$/
 /** A session keeps at most this many tokens; an older one beyond that is withdrawn (a dsh process keeps the one it was started with, so it is the oldest that go last). */
 const TOKENS_PER_SESSION = 8
 /** Tokens refill at `perSecond` up to `burst`; each call takes one. */
@@ -350,7 +357,7 @@ export class ModelRelayService {
     /** Per address, for calls that carry none: apart from the other, so that a flood cannot crowd out the sessions behind the same address. */
     private readonly anonymousAllowances = new Map<string, Allowance>()
     /** What went through the entry since the last line on the console. */
-    private readonly window = { calls: 0, ok: 0, error: 0, refused: 0, byReason: new Map<string, number>(), opened: 0, closed: 0, dropped: 0 }
+    private readonly window = { calls: 0, ok: 0, error: 0, refused: 0, byReason: new Map<string, number>(), opened: 0, closed: 0, dropped: 0, optionalMisses: 0 }
     /** When calls failed or were refused, with why: the last ten minutes are read off this for an alert. */
     private failures: Array<{ at: number; code: string }> = []
     /** Machines that hold a key and whose relay socket closed, with when: one online for long without it is news. */
@@ -454,7 +461,7 @@ export class ModelRelayService {
         const w = this.window
         const refused = [...w.byReason].sort((a, b) => b[1] - a[1]).map(([code, count]) => `${code} ${count}`).join(', ')
         const connected = [...this.sockets.values()].filter((ws) => ws.readyState === 1).length
-        this.log(`last ${Math.round(this.summaryEveryMs / 60_000)} min: ${w.calls} call(s) through the entry (ok ${w.ok}, error ${w.error}, refused ${w.refused}${refused ? `: ${refused}` : ''}); ` +
+        this.log(`last ${Math.round(this.summaryEveryMs / 60_000)} min: ${w.calls} call(s) through the entry (ok ${w.ok}, error ${w.error}${w.optionalMisses ? ` — ${w.optionalMisses} of them a 404 from a gateway with no count_tokens interface` : ''}, refused ${w.refused}${refused ? `: ${refused}` : ''}); ` +
             `refused without a token ${this.noToken.total} (rate-limited ${this.limited.total}) since the hub started; ` +
             `relay sockets: ${w.opened} opened, ${w.closed} closed, ${connected} connected now; frames dropped ${w.dropped}; ` +
             `audit write failures ${this.audit.failures}; token file write failures ${this.tokenFileFailures}`)
@@ -463,6 +470,7 @@ export class ModelRelayService {
         w.error = 0
         w.refused = 0
         w.byReason.clear()
+        w.optionalMisses = 0
         w.opened = 0
         w.closed = 0
         w.dropped = 0
@@ -1066,6 +1074,7 @@ export class ModelRelayService {
                     wireBytesIn,
                     acceptDownZstd,
                     downCompressed: false,
+                    optional: OPTIONAL_INTERFACE_PATH.test(rest),
                     startedAt: this.now(),
                     done: false,
                     status: null,
@@ -1629,7 +1638,10 @@ export class ModelRelayService {
             this.window.error += 1
             const code = reasonCode ?? 'runner-error'
             this.window.byReason.set(code, (this.window.byReason.get(code) ?? 0) + 1)
-            this.failures.push({ at: this.now(), code })
+            // Counted where it is seen — the row says error, 404, as it happened — but not among the failures an alert is made of:
+            // Claude Code asks `count_tokens` many times a turn, a gateway that has no such interface answers 404, and Claude Code counts by itself.
+            if (stream.optional && stream.status === 404) this.window.optionalMisses += 1
+            else this.failures.push({ at: this.now(), code })
         } else if (end === 'ok') this.window.ok += 1
         // A replaced socket that has answered everything on it is let go of now.
         this.closeIfDrained(stream.ws)

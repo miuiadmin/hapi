@@ -1882,6 +1882,51 @@ describe('what the hub says of the relay when nobody asks', () => {
         await Promise.resolve()
     }
 
+    it('a 404 to count_tokens — an interface a gateway may not have — is written down as it happened and counted apart: no failure to alert on, while any other 404 still is', async () => {
+        const notes: string[] = []
+        const lines: string[] = []
+        const spy = spyOn(console, 'info').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
+        try {
+            const h = make({ tokenIdleMs: 60_000, notify: (message) => { notes.push(message) } })
+            const work = h.connect('m-work')
+            const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+            let id = 0
+            /** A call the gateway answers with `status` and nothing else. */
+            const answered = async (path: string, status: number): Promise<void> => {
+                id += 1
+                const response = await call(h, request(token, 'claude', WORK, path, { body: BODY }), 'claude', WORK, path)
+                h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id, status, headers: {} }))
+                h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id }))
+                await readAnswer(response.body!)
+            }
+            for (let index = 0; index < 30; index += 1) await answered('/v1/messages/count_tokens', 404)
+            await answered('/v1/messages/count_tokens?beta=true', 404)
+            // Written down as it happened: an error, the gateway's 404 — the row as it was before this was told apart.
+            expect(rows(h).map((row) => why(row))).toEqual(Array.from({ length: 31 }, () => ({ end: 'error', reason: 'the gateway answered 404', reasonCode: 'gateway-404', status: 404 })))
+            // More than enough to alarm — and nothing is said.
+            await look()
+            expect(notes).toEqual([])
+            h.relay.logSummary()
+            expect(lines.filter((line) => line.includes('through the entry'))[0]).toContain('31 call(s) through the entry (ok 0, error 31 — 31 of them a 404 from a gateway with no count_tokens interface, refused 0: gateway-404 31); ')
+            // The line counts since the line before.
+            lines.length = 0
+            h.relay.logSummary()
+            expect(lines.filter((line) => line.includes('through the entry'))[0]).toContain('(ok 0, error 0, refused 0)')
+            // A count_tokens call that is answered went well; one the gateway's key refuses is a failure like any other.
+            await answered('/v1/messages/count_tokens', 200)
+            await answered('/v1/messages/count_tokens', 401)
+            // (The newest rows come first.)
+            expect(rows(h).slice(0, 2).map((row) => why(row))).toEqual([{ end: 'error', reason: 'the gateway answered 401', reasonCode: 'gateway-401', status: 401 }, { end: 'ok', reason: null, reasonCode: null, status: 200 }])
+            // Twenty-five other 404s: an alert, as before — with that 401.
+            for (let index = 0; index < 25; index += 1) await answered('/v1/messages', 404)
+            await look()
+            expect(notes).toHaveLength(1)
+            expect(notes[0]).toMatch(/26 call\(s\) through the entry failed or were refused in the last 10 minutes \(gateway-404 25, gateway-401 1\)/)
+        } finally {
+            spy.mockRestore()
+        }
+    })
+
     it('every fifteen minutes one line says what went through the entry and what became of it — and says it when nothing did', () => {
         const lines: string[] = []
         const spy = spyOn(console, 'info').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
