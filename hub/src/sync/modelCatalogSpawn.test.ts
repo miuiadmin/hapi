@@ -98,11 +98,27 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         }
         const workOnline = (): void => { engine.handleMachineAlive({ machineId: 'm-work', time: Date.now() }) }
         const spawns = (): Sent[] => sent.filter((call) => call.method.endsWith(':spawn-happy-session'))
+        /** The hub restarting: a new engine over the same store, settings and relay, the runner answering as before (both machines up). */
+        const restart = (): { engine: SyncEngine; gateway: RpcGateway } => {
+            const next = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
+            next.stop()
+            next.setSettingsDataDirForTests(dir)
+            next.setModelRelay(engine.getModelRelay()!)
+            const nextGateway = (next as unknown as { rpcGateway: RpcGateway }).rpcGateway
+            const from = gateway as unknown as Record<string, unknown>
+            const to = nextGateway as unknown as Record<string, unknown>
+            for (const name of ['collectModelSetup', 'probeModelSources', 'requestSessionConfig', 'rpcCall']) {
+                if (typeof from[name] === 'function') to[name] = from[name]
+            }
+            ;(next as unknown as { waitForSessionActive: (sessionId: string) => Promise<boolean> }).waitForSessionActive = async () => true
+            for (const id of ['m-home', 'm-work']) next.handleMachineAlive({ machineId: id, time: Date.now() })
+            return { engine: next, gateway: nextGateway }
+        }
         /** Make the runner answer every spawn some other way (or not at all). */
         const setRunner = (answer: (method: string, params: unknown) => Promise<unknown>): void => {
             ;(gateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = answer as never
         }
-        return { dir, store, engine, gateway, sent, configured, sourceAt, session, workOffline, workOnline, spawns, clock, setRunner }
+        return { dir, store, engine, gateway, sent, configured, sourceAt, session, workOffline, workOnline, spawns, clock, setRunner, restart }
     }
 
     const lastSpawn = (spawns: Sent[]) => spawns.at(-1)!.params as { model?: string; launch?: ModelLaunchPlan; sessionId?: string }
@@ -695,6 +711,74 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(staleNote(h, row.id)).toBeUndefined()
         })
 
+        it('after the catalog was switched off and read again and the hub restarted, a session that recorded the gateway of before is renewed on the gateway that has its model', async () => {
+            const h = make()
+            const { row, token } = await relayed(h, 'renewed-after-restart')
+            await token()
+            const workBefore = h.engine.getSession(row.id)?.metadata?.modelSourceId
+            // The catalog is switched off (every token withdrawn) and read again from the page: every gateway has a new id.
+            await h.engine.getModelCatalog().disable()
+            await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
+            for (let i = 0; i < 100 && !(await readModelCatalog(h.dir))?.machines['m-home']; i += 1) await new Promise((resolve) => setTimeout(resolve, 20))
+            await h.engine.whenCatalogChangesSettled()
+            // The hub remembers which gateway each one became, and says so on the rows — so it survives a restart.
+            const workAfter = (await readModelCatalog(h.dir))!.sources.find((source) => source.baseUrl === WORK)!.id
+            expect(workAfter).not.toBe(workBefore)
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workAfter)
+
+            // The hub restarts, and the first prompt of the day comes: the plan is pushed and the hub holds the token the process was given.
+            const restarted = h.restart()
+            ;(restarted.engine.getSession(row.id) as { active: boolean }).active = true
+            expect(restarted.engine.getModelRelay()!.touch(row.id)).toBe(false)
+            const pushes = h.configured.length
+            await restarted.engine.sendMessage(row.id, { text: 'good morning' })
+            const pushed = h.configured.slice(pushes)
+            expect(pushed).toHaveLength(1)
+            const launch = (pushed[0]!.extra as { launch: ModelLaunchPlan }).launch
+            expect(launch.claude).toMatchObject({ sourceId: workAfter, keyHere: false })
+            expect(launch.relay?.sources).toEqual([workAfter])
+            expect(restarted.engine.getModelRelay()!.touch(row.id)).toBe(true)
+        })
+
+        it('a session that records a gateway the catalog does not know is renewed on the gateway that has its model, not left without a token', async () => {
+            const h = make()
+            const { row, token, nightPasses } = await relayed(h, 'recorded-gateway-unknown')
+            await token()
+            nightPasses()
+            // The row names a gateway the catalog has no memory of (one of before the catalog was read again, in a hub that has since restarted).
+            ;(h.engine as unknown as { sessionCache: { setModelSourceId: (sessionId: string, sourceId: string) => void } }).sessionCache.setModelSourceId(row.id, 'src_0ddba110')
+            h.engine.getSession(row.id)!.model = 'work-only'
+            const workId = (await readModelCatalog(h.dir))!.sources.find((source) => source.baseUrl === WORK)!.id
+            const pushes = h.configured.length
+            await h.engine.sendMessage(row.id, { text: 'good morning' })
+            // What the plan names is the only gateway that has the model: pushed, and the row says so.
+            const pushed = h.configured.slice(pushes)
+            expect(pushed).toHaveLength(1)
+            expect((pushed[0]!.extra as { launch: ModelLaunchPlan }).launch.claude).toMatchObject({ sourceId: workId, keyHere: false })
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+            expect(h.engine.getModelRelay()!.touch(row.id)).toBe(true)
+        })
+
+        it('a renewal whose plan is for another model says so, and the session keeps what it has', async () => {
+            const h = make()
+            const { row, token, nightPasses } = await relayed(h, 'renewal-moved')
+            await token()
+            nightPasses()
+            // The other machine is away: the plan of now would put the session on the home gateway's default — not pushed.
+            h.workOffline()
+            const warn = spyOn(console, 'warn').mockImplementation(() => {})
+            let said = ''
+            try {
+                await h.engine.sendMessage(row.id, { text: 'good morning' })
+                said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+            } finally {
+                warn.mockRestore()
+            }
+            expect(h.configured.slice(1)).toHaveLength(0)
+            expect(said).toContain(`session ${row.id}`)
+            expect(said).toContain('another')
+        })
+
         it('and while the hub still holds the token the process has, a prompt pushes nothing', async () => {
             const h = make()
             const { row, token } = await relayed(h, 'token-kept')
@@ -905,7 +989,10 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             // A plan for the home gateway's model of that name is not pushed: the session is the one on the other machine's model.
             expect(h.configured.slice(pushes)).toHaveLength(0)
             expect(staleNote(h, row.id)).toMatchObject({ reasonCode: 'gateway-changed' })
-            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+            // The row says which gateway the session's own one became (the one its machine holds now), and the model is the session's own.
+            const movedId = await h.sourceAt(WORK2)
+            expect(movedId).not.toBe(workId)
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(movedId)
             expect(h.engine.getSession(row.id)?.model).toBe('shared-model')
         })
 
@@ -978,7 +1065,8 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
 
             await readWorkAgain(h, WORK2)
             expect(staleNote(h, row.id)).toEqual({ reasonCode: 'push-failed', at: expect.any(Number) })
-            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+            // The row says which gateway the session's one became; the note says the plan its process runs on is from before.
+            expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(await h.sourceAt(WORK2))
 
             // Opened again: started on the catalog's answer of now, and nothing is from before any more.
             h.gateway.requestSessionConfig = (async (sessionId: string, config: unknown, extra: unknown) => {
