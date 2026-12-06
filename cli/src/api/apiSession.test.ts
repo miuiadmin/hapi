@@ -149,9 +149,26 @@ vi.mock('axios', () => ({
     }
 }))
 
-import { ApiSessionClient, isExternalUserMessage, IncomingMessageFilter } from './apiSession'
+import {
+    ApiSessionClient,
+    BACKFILL_MAX_RETRIES,
+    BACKFILL_RETRY_DELAYS_MS,
+    REBUILD_SOCKET_WAKE_COOLDOWN_MS,
+    computeReconnectSyncJitterMs,
+    isExternalUserMessage,
+    IncomingMessageFilter,
+    parseRetryAfterMs,
+} from './apiSession'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc'
+
+beforeEach(() => {
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+})
+
+afterEach(() => {
+    vi.restoreAllMocks()
+})
 
 function createSession(overrides: Partial<Session> = {}): Session {
     return {
@@ -3472,5 +3489,255 @@ describe('ApiSessionClient hub entry switch while a REST call is in flight on th
 
         client.close()
         manager.dispose()
+    })
+})
+
+describe('ApiSessionClient R3-06 reconnect jitter, sequential sync, backfill retry, and wake double-connect guard', () => {
+    it('computes reconnect jitter in [0, 2500ms] normally and [500, 5000ms] in wake grace window', () => {
+        expect(computeReconnectSyncJitterMs(false, () => 0)).toBe(0)
+        expect(computeReconnectSyncJitterMs(false, () => 0.5)).toBe(1_250)
+        expect(computeReconnectSyncJitterMs(false, () => 1)).toBe(2_500)
+
+        expect(computeReconnectSyncJitterMs(true, () => 0)).toBe(500)
+        expect(computeReconnectSyncJitterMs(true, () => 0.5)).toBe(2_750)
+        expect(computeReconnectSyncJitterMs(true, () => 1)).toBe(5_000)
+
+        expect(parseRetryAfterMs({ response: { status: 429, headers: { 'retry-after': '7' } } })).toBe(7_000)
+        expect(parseRetryAfterMs({ response: { status: 429, headers: { 'Retry-After': '3.5' } } })).toBe(3_500)
+        expect(parseRetryAfterMs({ response: { status: 500, headers: { 'retry-after': '7' } } })).toBeNull()
+        const futureDate = new Date(1_700_000_010_000).toUTCString()
+        expect(parseRetryAfterMs({ response: { status: 429, headers: { 'retry-after': futureDate } } }, 1_700_000_000_000)).toBe(10_000)
+    })
+
+    it('applies reconnect jitter ([500, 5000ms] in wake grace) and completes refreshMetadata strictly before backfillMessages', async () => {
+        vi.useFakeTimers()
+        try {
+            socketHarness.sockets.length = 0
+            axiosHarness.get.mockReset()
+            const observedWakeFlags: boolean[] = []
+            const metaDeferred = deferred<{ data: { session: { metadataVersion: number; metadata: Record<string, unknown> } } }>()
+            const callOrder: string[] = []
+
+            axiosHarness.get.mockImplementation((url: string) => {
+                if (String(url).includes('/messages')) {
+                    callOrder.push('backfillMessages')
+                    return Promise.resolve({ data: { messages: [] } })
+                }
+                callOrder.push('refreshMetadata')
+                return metaDeferred.promise
+            })
+
+            const { HubEntryManager } = await import('./hubEntryManager')
+            const manager = new HubEntryManager({
+                primaryUrl: 'https://primary.example',
+                enablePrimaryProbe: false,
+            })
+
+            const client = new ApiSessionClient('token', createSession(), {
+                hubEntryManager: manager,
+                reconnectJitterMs: (inWakeGrace) => {
+                    observedWakeFlags.push(inWakeGrace)
+                    return inWakeGrace ? 1_500 : 800
+                },
+            })
+            const socket = socketHarness.sockets.at(-1)!
+            // Seed incoming cursor so backfillMessages actually runs on reconnect
+            socket.trigger('update', {
+                id: 'u-seed',
+                seq: 1,
+                createdAt: Date.now(),
+                body: {
+                    t: 'new-message',
+                    sid: client.sessionId,
+                    message: {
+                        id: 'msg-1',
+                        seq: 1,
+                        createdAt: Date.now(),
+                        content: { role: 'user', content: { type: 'text', text: 'seed' } },
+                    },
+                },
+            })
+
+            // Enter wake grace window and reconnect
+            manager.enterWakeGraceWindow(12_000)
+            socket.connected = false
+            socket.trigger('disconnect', 'transport close')
+            socket.triggerConnect()
+
+            // Before 1500ms wake jitter elapses, neither refreshMetadata nor backfillMessages has fired
+            await vi.advanceTimersByTimeAsync(1_499)
+            expect(observedWakeFlags).toEqual([true])
+            expect(callOrder).toEqual([])
+
+            // At 1500ms, ONLY refreshMetadata fires; backfillMessages waits until refreshMetadata resolves!
+            await vi.advanceTimersByTimeAsync(1)
+            expect(callOrder).toEqual(['refreshMetadata'])
+
+            metaDeferred.resolve({
+                data: {
+                    session: {
+                        metadataVersion: 2,
+                        metadata: { path: '/tmp', host: 'h', flavor: 'claude' },
+                    },
+                },
+            })
+            await Promise.resolve()
+            await Promise.resolve()
+            await Promise.resolve()
+
+            expect(callOrder).toEqual(['refreshMetadata', 'backfillMessages'])
+            client.close()
+            manager.dispose()
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('retries failed backfillIfNeeded with exponential backoff (2s->4s->8s->16s->30s, max 6), honors 429 Retry-After, and clears on success or disconnect', async () => {
+        vi.useFakeTimers()
+        try {
+            expect(BACKFILL_RETRY_DELAYS_MS).toEqual([2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
+            expect(BACKFILL_MAX_RETRIES).toBe(6)
+
+            socketHarness.sockets.length = 0
+            axiosHarness.get.mockReset()
+            let backfillCalls = 0
+            axiosHarness.get.mockImplementation(async (url: string) => {
+                if (!String(url).includes('/messages')) {
+                    return { data: { session: { metadataVersion: 1, metadata: { path: '/tmp', host: 'h' } } } }
+                }
+                backfillCalls += 1
+                if (backfillCalls === 1) {
+                    // First attempt fails with HTTP 429 Retry-After: 5
+                    throw Object.assign(new Error('Too Many Requests'), {
+                        isAxiosError: true,
+                        response: { status: 429, headers: { 'retry-after': '5' } },
+                    })
+                }
+                if (backfillCalls === 2) {
+                    // Second attempt fails with generic 500 -> exponential backoff slot #2 (4s)
+                    throw Object.assign(new Error('Server Error'), {
+                        isAxiosError: true,
+                        response: { status: 500, headers: {} },
+                    })
+                }
+                // Third attempt succeeds!
+                return { data: { messages: [] } }
+            })
+
+            const client = new ApiSessionClient('token', createSession(), {
+                reconnectJitterMs: () => 0,
+            })
+            const socket = socketHarness.sockets.at(-1)!
+            socket.trigger('update', {
+                id: 'u-1',
+                seq: 1,
+                createdAt: Date.now(),
+                body: {
+                    t: 'new-message',
+                    sid: client.sessionId,
+                    message: {
+                        id: 'msg-1',
+                        seq: 1,
+                        createdAt: Date.now(),
+                        content: { role: 'user', content: { type: 'text', text: 'hi' } },
+                    },
+                },
+            })
+
+            socket.connected = false
+            socket.trigger('disconnect', 'transport close')
+            socket.triggerConnect()
+            await vi.advanceTimersByTimeAsync(0)
+            expect(backfillCalls).toBe(1)
+
+            // Retry-After: 5s -> must NOT fire at 2s (normal backoff slot #1) or 4.9s
+            await vi.advanceTimersByTimeAsync(4_900)
+            expect(backfillCalls).toBe(1)
+
+            // Fires at 5s -> fails with 500 -> schedules backoff slot #2 (4s)
+            await vi.advanceTimersByTimeAsync(100)
+            expect(backfillCalls).toBe(2)
+
+            await vi.advanceTimersByTimeAsync(3_900)
+            expect(backfillCalls).toBe(2)
+
+            // Fires at +4s -> succeeds and clears retry timer!
+            await vi.advanceTimersByTimeAsync(100)
+            expect(backfillCalls).toBe(3)
+
+            // No further retries scheduled after success
+            await vi.advanceTimersByTimeAsync(60_000)
+            expect(backfillCalls).toBe(3)
+
+            // Now fail again and disconnect before retry timer fires -> timer is cancelled cleanly
+            axiosHarness.get.mockImplementation(async (url: string) => {
+                if (!String(url).includes('/messages')) {
+                    return { data: { session: { metadataVersion: 1, metadata: { path: '/tmp', host: 'h' } } } }
+                }
+                backfillCalls += 1
+                throw new Error('offline')
+            })
+            socket.connected = false
+            socket.trigger('disconnect', 'transport close')
+            socket.triggerConnect()
+            await vi.advanceTimersByTimeAsync(0)
+            expect(backfillCalls).toBe(4)
+
+            // Disconnect cancels the pending 2s retry timer
+            socket.connected = false
+            socket.trigger('disconnect', 'transport close')
+            await vi.advanceTimersByTimeAsync(60_000)
+            expect(backfillCalls).toBe(4)
+
+            client.close()
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('suppresses wake() within 3s of rebuildSocket() while handshake is still in flight (eliminating SIGUSR2 x fs.watch double-connect)', async () => {
+        vi.useFakeTimers()
+        try {
+            expect(REBUILD_SOCKET_WAKE_COOLDOWN_MS).toBe(3_000)
+            socketHarness.sockets.length = 0
+            const { HubEntryManager } = await import('./hubEntryManager')
+            const manager = new HubEntryManager({
+                primaryUrl: 'https://primary.example',
+                fallbackUrlsEnv: 'https://fallback-a.example',
+                enablePrimaryProbe: false,
+            })
+
+            const client = new ApiSessionClient('token', createSession(), {
+                hubEntryManager: manager,
+                reconnectJitterMs: () => 0,
+            })
+
+            // Simulate fs.watch switching entry -> rebuildSocket() initiates handshake (connected stays false!)
+            manager.selectEntry('https://fallback-a.example', 'external-sync')
+            const rebuiltSocket = socketHarness.sockets.at(-1)!
+            rebuiltSocket.connected = false
+            expect(rebuiltSocket.connectCalls).toBe(1)
+
+            // SIGUSR2 arrives 100ms later while TLS handshake is in flight -> MUST be suppressed!
+            vi.advanceTimersByTime(100)
+            client.wake()
+            expect(rebuiltSocket.connectCalls).toBe(1)
+
+            // Still suppressed at 2.9s
+            vi.advanceTimersByTime(2_800)
+            client.wake()
+            expect(rebuiltSocket.connectCalls).toBe(1)
+
+            // Once 3s cooldown has passed and socket is still disconnected, wake() triggers reconnect
+            vi.advanceTimersByTime(200)
+            client.wake()
+            expect(rebuiltSocket.connectCalls).toBe(2)
+
+            client.close()
+            manager.dispose()
+        } finally {
+            vi.useRealTimers()
+        }
     })
 })

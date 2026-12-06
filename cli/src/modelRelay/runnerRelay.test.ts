@@ -1304,13 +1304,16 @@ describe('startRunnerRelay', () => {
             const [secondA, secondB] = cut(second, 600)
             socket.receiveBinary(bodyFrame(5, first))
             socket.receiveBinary(bodyFrame(5, secondA))
-            // Not all of it yet: the gateway is not asked.
+            // Not all of it yet: ACK was sent immediately on `open`, while the gateway is not asked until the full body arrives.
+            await vi.waitFor(() => expect(socket.textFrames()).toEqual([{ t: 'ack', id: 5 }]))
             await new Promise((resolve) => setTimeout(resolve, 30))
             expect(gw.seen).toEqual([])
-            expect(socket.textFrames()).toEqual([])
+            expect(socket.textFrames()).toEqual([{ t: 'ack', id: 5 }])
 
             socket.receiveBinary(bodyFrame(5, secondB))
             expect(await waitForEndOf(socket, 5)).toEqual({ t: 'end', id: 5 })
+            // Exactly one ACK was emitted for stream 5 (not duplicated when serve() started).
+            expect(socket.textFrames().filter((frame) => frame.t === 'ack' && frame.id === 5)).toHaveLength(1)
             expect(gw.seen).toHaveLength(1)
             expect(gw.seen[0]?.body).toBe(new TextDecoder().decode(body))
             expect(gw.seen[0]?.authorization).toBe('Bearer sk-dsh-real')
@@ -1917,6 +1920,187 @@ describe('startRunnerRelay', () => {
             } finally {
                 vi.useRealTimers()
             }
+        })
+    })
+
+    describe('R3-01 immediate ACK on open & idle timeout contract', () => {
+        it('sends ack immediately after open validation before any body chunks arrive', async () => {
+            const gw = await startGateway((_req, res) => { res.writeHead(200); res.end('ok') })
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-dsh-real')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', gw.baseUrl)
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            const largeBody = JSON.stringify({ model: 'glm-5.4', payload: 'a'.repeat(128 * 1024) })
+            const encoded = new TextEncoder().encode(largeBody)
+            socket.receiveText(JSON.stringify({
+                t: 'open',
+                id: 30,
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                source,
+                method: 'POST',
+                path: '/v1/messages',
+                headers: {},
+                bodyBytes: encoded.byteLength,
+                authStyle: 'x-api-key',
+            }))
+
+            // ACK arrives immediately with zero body chunks received yet.
+            await vi.waitFor(() => {
+                expect(socket.textFrames()).toContainEqual({ t: 'ack', id: 30 })
+            })
+            expect(gw.seen).toHaveLength(0)
+
+            // Deliver body in two chunks and confirm single ACK + normal completion.
+            const [headPart, tailPart] = cut(encoded, 64 * 1024)
+            socket.receiveBinary(bodyFrame(30, headPart))
+            socket.receiveBinary(bodyFrame(30, tailPart))
+            expect(await waitForEndOf(socket, 30)).toEqual({ t: 'end', id: 30 })
+            expect(socket.textFrames().filter((frame) => frame.t === 'ack' && frame.id === 30)).toHaveLength(1)
+            expect(gw.seen).toHaveLength(1)
+        })
+
+        it('refuses oversize declared bodyBytes and concurrency overflow without sending ack', async () => {
+            const keys = keyStore([dshKey('https://gw-cap.example.com', 'sk-dsh-real')])
+            const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                const socket = new FakeSocket(url, headers)
+                sockets.push(socket)
+                return socket as unknown as WebSocket
+            }
+            const relay = startRunnerRelay({
+                machineId: 'machine-1',
+                keys,
+                hubEntry: () => hubEntry,
+                socketFactory,
+                maxBodyBytes: 1024,
+                maxConcurrentCalls: 1,
+            })
+            relays.push(relay)
+
+            const socket = sockets[0]!
+            socket.open()
+            const source = gateway('src_cap', 'dsh', 'anthropic-messages', 'https://gw-cap.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            // 1) Oversize bodyBytes refused immediately without ACK.
+            socket.receiveText(JSON.stringify({
+                t: 'open',
+                id: 40,
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                source,
+                method: 'POST',
+                path: '/v1/messages',
+                headers: {},
+                bodyBytes: 2048,
+                authStyle: 'bearer',
+            }))
+            expect(await waitForEndOf(socket, 40)).toMatchObject({ t: 'error', id: 40 })
+            expect(socket.textFrames().some((f) => f.t === 'ack' && f.id === 40)).toBe(false)
+
+            // 2) Negative bodyBytes refused immediately without ACK.
+            socket.receiveText(JSON.stringify({
+                t: 'open',
+                id: 41,
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                source,
+                method: 'POST',
+                path: '/v1/messages',
+                headers: {},
+                bodyBytes: -1,
+                authStyle: 'bearer',
+            }))
+            expect(await waitForEndOf(socket, 41)).toMatchObject({ t: 'error', id: 41 })
+            expect(socket.textFrames().some((f) => f.t === 'ack' && f.id === 41)).toBe(false)
+
+            // 3) First valid call occupies concurrency slot (waiting on body chunks).
+            socket.receiveText(JSON.stringify({
+                t: 'open',
+                id: 42,
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                source,
+                method: 'POST',
+                path: '/v1/messages',
+                headers: {},
+                bodyBytes: 10,
+                authStyle: 'bearer',
+            }))
+            await vi.waitFor(() => expect(socket.textFrames()).toContainEqual({ t: 'ack', id: 42 }))
+
+            // 4) Second concurrent call exceeds maxConcurrentCalls=1 -> refused without ACK.
+            socket.receiveText(JSON.stringify({
+                t: 'open',
+                id: 43,
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                source,
+                method: 'POST',
+                path: '/v1/messages',
+                headers: {},
+                bodyBytes: 0,
+                authStyle: 'bearer',
+            }))
+            expect(await waitForEndOf(socket, 43)).toMatchObject({ t: 'error', id: 43 })
+            expect(socket.textFrames().some((f) => f.t === 'ack' && f.id === 43)).toBe(false)
+        })
+
+        it('uses MODEL_RELAY_DATA_IDLE_TIMEOUT_MS as the default upstream stream idle timeout', async () => {
+            const { MODEL_RELAY_DATA_IDLE_TIMEOUT_MS } = await import('@hapi/protocol/modelCatalog')
+            const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+            const keys = keyStore([dshKey('https://idle-default.example.com', 'sk-dsh-real')])
+            const socketFactory: NonNullable<RunnerRelayDeps['socketFactory']> = (url, headers) => {
+                const socket = new FakeSocket(url, headers)
+                sockets.push(socket)
+                return socket as unknown as WebSocket
+            }
+            let releaseStream!: () => void
+            const fetchImpl = vi.fn(async () => {
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        releaseStream = () => controller.close()
+                    },
+                })
+                return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+            }) as unknown as typeof globalThis.fetch
+
+            const relay = startRunnerRelay({
+                machineId: 'machine-1',
+                keys,
+                hubEntry: () => hubEntry,
+                socketFactory,
+                fetch: fetchImpl,
+            })
+            relays.push(relay)
+
+            const socket = sockets[0]!
+            socket.open()
+            const source = gateway('src_idle', 'dsh', 'anthropic-messages', 'https://idle-default.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+
+            socket.receiveText(JSON.stringify({
+                t: 'open',
+                id: 50,
+                session: 'sess-1',
+                tokenHash: 'hash-1',
+                source,
+                method: 'POST',
+                path: '/v1/messages',
+                headers: {},
+                bodyBytes: 0,
+                authStyle: 'bearer',
+            }))
+            await vi.waitFor(() => {
+                expect(setTimeoutSpy.mock.calls.some((call) => call[1] === MODEL_RELAY_DATA_IDLE_TIMEOUT_MS)).toBe(true)
+            })
+            releaseStream()
+            expect(await waitForEndOf(socket, 50)).toEqual({ t: 'end', id: 50 })
         })
     })
 })

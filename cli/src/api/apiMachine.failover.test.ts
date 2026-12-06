@@ -451,4 +451,39 @@ describe('ApiMachineClient hub entry failover', () => {
             client.shutdown()
         }
     })
+
+    it('pauses failover streak accumulation during the 12s sleep/wake grace window and resumes afterwards (R3-06)', () => {
+        process.env.HAPI_API_FALLBACK_URLS = 'https://fallback-a.example'
+        const created = trackSockets()
+        const client = new ApiMachineClient('cli-token', makeMachine('failover-wake-grace'))
+
+        try {
+            client.connect()
+            // Simulate host sleep: advance wall clock by 30s without firing intermediate ticks, then trigger the 2s wake detector tick.
+            const jumpedNow = Date.now() + 30_000
+            vi.setSystemTime(jumpedNow)
+            vi.advanceTimersByTime(2_000)
+            expect(client.getHubEntryManager()?.isInWakeGraceWindow()).toBe(true)
+
+            // Connect errors inside the 12s grace window must NOT accumulate failover streak or rotate.
+            for (let i = 0; i < 4; i += 1) {
+                vi.advanceTimersByTime(1_000)
+                fireConnectError(created[0])
+            }
+            expect(ioMock).toHaveBeenCalledTimes(1)
+            expect(client.getHubEntryManager()?.getConnectFailureStreak()).toBe(0)
+
+            // Advance past the 12s grace window; 3 spaced failures now trigger failover normally.
+            vi.advanceTimersByTime(10_000)
+            expect(client.getHubEntryManager()?.isInWakeGraceWindow()).toBe(false)
+            for (let i = 0; i < 3; i += 1) {
+                vi.advanceTimersByTime(1_000)
+                fireConnectError(created[0])
+            }
+            expect(ioMock).toHaveBeenCalledTimes(2)
+            expect(created[1].url).toBe('https://fallback-a.example/cli')
+        } finally {
+            client.shutdown()
+        }
+    })
 })

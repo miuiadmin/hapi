@@ -1,5 +1,6 @@
 import {
     MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
+    MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_PING_MS,
     MODEL_RELAY_RUNNER_PATH,
     MODEL_RELAY_TTFB_TIMEOUT_MS,
@@ -14,12 +15,13 @@ import { getActiveHubBaseUrl } from '@/api/hubEntryManager'
 import { configuration } from '@/configuration'
 import { logger } from '@/ui/logger'
 import { upstreamAuth, type IncomingAuthStyle } from '@/agentModelConfig/sessionProxy'
-import { MachineKeyStore, keyFor, type HeldAgent } from './machineKeys'
+import { MachineKeyStore, keyFor, type HeldAgent, type HeldKey } from './machineKeys'
 
 export const RELAY_REPLACED_CLOSE_CODE = 4001
 export const RELAY_REPLACED_MIN_DELAY_MS = 10_000
 export const RELAY_STABLE_CONNECTION_MS = 5_000
 export const RELAY_WS_HIGH_WATER_MARK_BYTES = 2 * 1024 * 1024
+export const RELAY_MAX_CONCURRENT_CALLS = 64
 
 /**
  * Calls between runners — the side that holds the keys.
@@ -205,8 +207,12 @@ export interface RunnerRelayDeps {
     pongTimeoutMs?: number
     /** Upstream TTFB timeout in ms (default 180s). */
     ttfbTimeoutMs?: number
-    /** Upstream stream idle timeout between chunks in ms (default 120s). */
+    /** Upstream stream idle timeout between chunks in ms (default MODEL_RELAY_DATA_IDLE_TIMEOUT_MS). */
     dataIdleTimeoutMs?: number
+    /** Maximum accepted request body size in bytes (default MODEL_RELAY_MAX_BODY_BYTES). */
+    maxBodyBytes?: number
+    /** Maximum concurrent in-flight + buffering relay calls on this runner (default RELAY_MAX_CONCURRENT_CALLS). */
+    maxConcurrentCalls?: number
     /** Pause reading from upstream while ws.bufferedAmount exceeds this threshold (default 2 MiB). */
     wsHighWaterMarkBytes?: number
     /** Clock in ms for what the relay times on the hub's side (injectable for watchdog tests; `Date.now` absent). */
@@ -258,11 +264,22 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     const silenceMs = deps.silenceMs ?? deps.pongTimeoutMs ?? SILENCE_MS
     const ttfbTimeoutMs = deps.ttfbTimeoutMs ?? MODEL_RELAY_TTFB_TIMEOUT_MS
     const dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+    const maxBodyBytes = deps.maxBodyBytes ?? MODEL_RELAY_MAX_BODY_BYTES
+    const maxConcurrentCalls = deps.maxConcurrentCalls ?? RELAY_MAX_CONCURRENT_CALLS
     const wsHighWaterMarkBytes = deps.wsHighWaterMarkBytes ?? RELAY_WS_HIGH_WATER_MARK_BYTES
     /** The watch for the hub's silence looks this often: no rarer than twice a ping interval or once in five seconds, no oftener than every fifty milliseconds. */
     const watchEveryMs = Math.min(5_000, Math.max(50, Math.floor(silenceMs / 3)), Math.max(50, Math.floor(pingMs / 2)))
     const admitted = new Map<string, Admitted>()
-    const bodies = new Map<number, { frame: OpenFrame; parts: Uint8Array[]; got: number }>()
+    const bodies = new Map<number, {
+        frame: OpenFrame
+        parts: Uint8Array[]
+        got: number
+        ready: boolean
+        entry?: Admitted
+        source?: RelayGateway
+        key?: HeldKey
+    }>()
+    const pendingZeroBody = new Set<number>()
     const inFlight = new Map<number, AbortController & { why?: string }>()
     /** Tokens whose registration is under way; a call that arrives meanwhile waits for it. */
     const admitting = new Map<string, Promise<void>>()
@@ -372,7 +389,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         }
     }
 
-    async function serve(frame: OpenFrame, entry: Admitted, source: RelayGateway, body: Uint8Array): Promise<void> {
+    async function serve(frame: OpenFrame, entry: Admitted, source: RelayGateway, key: HeldKey, body: Uint8Array): Promise<void> {
         const startedAt = Date.now()
         entry.busy += 1
         // `why` says who cut the call, so that the record tells the same story as the hub's.
@@ -393,10 +410,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             } catch { /* a body that is not JSON names no model */ }
             if (!model && source.protocol === 'google-generative-ai') model = /\/models\/([^:]+):/.exec(frame.path)?.[1] ?? null
             // The key goes where the caller's protocol keeps it, in place of the token the caller sent.
-            const key = keyFor(await keys.held(), source.agent, source.protocol, source.gatewayBase)
-            if (!key) throw new Error(`this machine holds no key for that gateway (${source.id})`)
-            // Tell the hub this runner took the call and has the whole body: from here the wait for the gateway is not the hub's to doubt.
-            send(JSON.stringify({ t: 'ack', id: frame.id }))
+            // Key was already resolved and ACK was sent on `open` receipt before reading the body.
             const auth = upstreamAuth(frame.authStyle, key.value)
             ttfbTimer = setTimeout(() => {
                 ac.why = `upstream ttfb timeout (${ttfbTimeoutMs} ms)`
@@ -512,6 +526,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             return Promise.resolve()
         }
         if (frame.t === 'abort') {
+            pendingZeroBody.delete(frame.id)
             const target = inFlight.get(frame.id)
             if (target) {
                 target.why = frame.reason ?? 'cut by the hub'
@@ -530,26 +545,50 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         }
         if (frame.t !== 'open') return Promise.resolve()
         const gatewayId = frame.source?.id
-        const refuse = (message: string, reasonCode: 'not-admitted' | 'no-key'): void => {
+        const refuse = (message: string, reasonCode: 'not-admitted' | 'no-key' | 'body-too-large' | 'too-many-calls'): void => {
             if (typeof frame.id === 'number') {
                 cancelledEarly.delete(frame.id)
                 bodies.delete(frame.id)
+                pendingZeroBody.delete(frame.id)
                 send(JSON.stringify({ t: 'error', id: frame.id, message, code: reasonCode === 'not-admitted' ? 'runner-not-admitted' : 'runner-no-key' }))
             }
-            if (typeof gatewayId === 'string') audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'error', reason: message, reasonCode, bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
+            if (typeof gatewayId === 'string') audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'error', reason: message, reasonCode, bytesIn: typeof frame.bodyBytes === 'number' ? frame.bodyBytes : 0, bytesOut: 0, ms: 0 })
         }
         if (typeof frame.id !== 'number' || typeof gatewayId !== 'string' || typeof frame.session !== 'string') {
             refuse('a call the hub did not say enough about', 'not-admitted')
             return Promise.resolve()
         }
+        if (
+            typeof frame.bodyBytes !== 'number'
+            || !Number.isInteger(frame.bodyBytes)
+            || frame.bodyBytes < 0
+            || frame.bodyBytes > maxBodyBytes
+        ) {
+            refuse(`request body length (${String(frame.bodyBytes)}) exceeds runner limit (${maxBodyBytes} bytes)`, 'body-too-large')
+            return Promise.resolve()
+        }
+        if (inFlight.size + bodies.size + pendingZeroBody.size >= maxConcurrentCalls) {
+            refuse(`this machine is already serving ${maxConcurrentCalls} concurrent relay calls`, 'too-many-calls')
+            return Promise.resolve()
+        }
         // The hub sends the body right behind this frame, before anything asynchronous has run: it is looked for from now.
-        if (frame.bodyBytes > 0) bodies.set(frame.id, { frame, parts: [], got: 0 })
+        if (frame.bodyBytes > 0) bodies.set(frame.id, { frame, parts: [], got: 0, ready: false })
+        else pendingZeroBody.add(frame.id)
+        const openSocket = ws
         // A registration for this token may still be under way: wait for it rather than refuse the call.
         waiting.add(frame.id)
         return (admitting.get(frame.tokenHash) ?? Promise.resolve())
             .catch(() => undefined)
             .then(async () => {
                 waiting.delete(frame.id)
+                if (stopped || ws !== openSocket) {
+                    bodies.delete(frame.id)
+                    pendingZeroBody.delete(frame.id)
+                    return
+                }
+                if (frame.bodyBytes > 0 ? !bodies.has(frame.id) : !pendingZeroBody.has(frame.id)) {
+                    return
+                }
                 const entry = admitted.get(frame.tokenHash)
                 const source = entry?.gateways.get(gatewayId)
                 if (!entry || entry.sessionId !== frame.session) {
@@ -563,23 +602,57 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 // Cancelled while it waited: the gateway is not asked, and the record says so.
                 if (cancelledEarly.delete(frame.id)) {
                     bodies.delete(frame.id)
+                    pendingZeroBody.delete(frame.id)
                     noteCancelledEarly(frame, gatewayId)
                     return
                 }
-                if (frame.bodyBytes === 0) {
-                    await serve(frame, entry, source, new Uint8Array(0))
+                const key = keyFor(await keys.held(), source.agent, source.protocol, source.gatewayBase)
+                if (stopped || ws !== openSocket) {
+                    bodies.delete(frame.id)
+                    pendingZeroBody.delete(frame.id)
                     return
                 }
-                // The body may have arrived whole while the registration was under way.
-                const pending = bodies.get(frame.id)
-                if (pending && pending.got === frame.bodyBytes) {
+                if (cancelledEarly.delete(frame.id)) {
                     bodies.delete(frame.id)
-                    await serve(frame, entry, source, concat(pending.parts))
+                    pendingZeroBody.delete(frame.id)
+                    noteCancelledEarly(frame, gatewayId)
+                    return
+                }
+                if (frame.bodyBytes > 0 ? !bodies.has(frame.id) : !pendingZeroBody.has(frame.id)) {
+                    return
+                }
+                if (!key) {
+                    refuse(`this machine holds no key for that gateway (${gatewayId})`, 'no-key')
+                    return
+                }
+                // Validation passed (concurrency, admission, gateway key, body limit):
+                // ACK immediately before multi-MiB body chunks finish arriving or JSON.parse runs.
+                send(JSON.stringify({ t: 'ack', id: frame.id }))
+                if (frame.bodyBytes === 0) {
+                    pendingZeroBody.delete(frame.id)
+                    await serve(frame, entry, source, key, new Uint8Array(0))
+                    return
+                }
+                // The body may have arrived whole while admission / key lookup was under way.
+                const pending = bodies.get(frame.id)
+                if (!pending) return
+                if (pending.got === frame.bodyBytes) {
+                    bodies.delete(frame.id)
+                    await serve(frame, entry, source, key, concat(pending.parts))
+                } else {
+                    pending.ready = true
+                    pending.entry = entry
+                    pending.source = source
+                    pending.key = key
                 }
             })
             .then(
                 () => undefined,
-                (error: unknown) => audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'error', reason: `the call could not be served: ${String((error as Error)?.message ?? error)}`.slice(0, 200), reasonCode: 'error', bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 }),
+                (error: unknown) => {
+                    bodies.delete(frame.id)
+                    pendingZeroBody.delete(frame.id)
+                    audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'error', reason: `the call could not be served: ${String((error as Error)?.message ?? error)}`.slice(0, 200), reasonCode: 'error', bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
+                },
             )
     }
     function onBinary(data: ArrayBuffer | Uint8Array): void {
@@ -598,12 +671,10 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             return
         }
         if (pending.got !== pending.frame.bodyBytes) return
-        // Not admitted yet (its registration is under way): the registration's own continuation serves the call.
-        const entry = admitted.get(pending.frame.tokenHash)
-        const source = entry?.gateways.get(pending.frame.source.id)
-        if (!entry || !source) return
+        // Not validated/acked yet: the open frame's own continuation serves the call.
+        if (!pending.ready || !pending.entry || !pending.source || !pending.key) return
         bodies.delete(id)
-        void serve(pending.frame, entry, source, concat(pending.parts))
+        void serve(pending.frame, pending.entry, pending.source, pending.key, concat(pending.parts))
     }
 
     const clearStableTimer = (): void => {
@@ -631,6 +702,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             ac.abort()
         }
         bodies.clear()
+        pendingZeroBody.clear()
         admitted.clear()
         cancelledEarly.clear()
         waiting.clear()
@@ -730,6 +802,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             bodies.clear()
             cancelledEarly.clear()
             waiting.clear()
+            pendingZeroBody.clear()
             if (stopped) return
             // Closed because a newer connection of this same runner took its place — by another runner process on this host (one of this process's own never gets here): this runner stops for good when that process is the newer one.
             const replaced = event.code === RELAY_REPLACED_CLOSE_CODE
@@ -809,6 +882,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             waiting.clear()
             audit({ event: 'reopened', reason })
         }
+        pendingZeroBody.clear()
         connect()
     }
 

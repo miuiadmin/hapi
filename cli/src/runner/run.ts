@@ -2069,6 +2069,18 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       capabilities: { ...RUNNER_CAPABILITIES }
     };
 
+    const isRunnerSuperseded = (): boolean => {
+      try {
+        if (!existsSync(configuration.runnerStateFile)) {
+          return false;
+        }
+        const raw = JSON.parse(readFileSync(configuration.runnerStateFile, 'utf-8')) as { pid?: unknown };
+        return typeof raw.pid === 'number' && raw.pid !== process.pid;
+      } catch {
+        return false;
+      }
+    };
+
     // Shared HubEntryManager for runner REST registration, machine socket,
     // model relay, and active-entry broadcast to live/newly-spawned sessions.
     runnerHubEntryManager = new HubEntryManager({
@@ -2078,6 +2090,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       enablePrimaryProbe: true,
       stateFilePath: activeHubEntryFilePath(),
       persistState: true,
+      isSuperseded: isRunnerSuperseded,
     });
     setSharedHubEntryManager(runnerHubEntryManager);
 
@@ -2122,27 +2135,33 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     // so live sessions and new spawns immediately converge on the working entry.
     runnerHubEntryManager.persistCurrentEntry();
 
-    // Notify all confirmed session children (via SIGUSR2 in addition to the atomic
-    // active-hub-entry.json file) whenever the runner switches active hub entry so
-    // live sessions smoothly migrate their sockets without split-brain.
+    // Notify all confirmed session children (via staggered SIGUSR2 in addition to
+    // the atomic active-hub-entry.json file) whenever the runner switches active
+    // hub entry so live sessions smoothly migrate their sockets without a
+    // simultaneous reconnect storm.
+    let cancelPendingHubEntrySignals: (() => void) | null = null;
     const notifySessionsOfHubEntryChange = (nextEntry: string, reason: string, previousEntry: string): void => {
       logger.debug(`[RUNNER RUN] Hub entry changed ${previousEntry} -> ${nextEntry} (reason=${reason}); notifying active sessions`);
       if (isWindows()) return;
+      cancelPendingHubEntrySignals?.();
       const pids = new Set<number>();
       for (const pid of pidToTrackedSession.keys()) pids.add(pid);
       for (const pid of pidToConfirmedSessionId.keys()) pids.add(pid);
       for (const pid of existingSessionIdByChildPid.keys()) pids.add(pid);
-      for (const pid of pids) {
-        if (pidToAwaiter.has(pid)) {
-          logger.debug(`[RUNNER RUN] Skipping hub-entry SIGUSR2 for pid ${pid}: still in bootstrap window`);
-          continue;
-        }
-        try {
-          process.kill(pid, 'SIGUSR2');
-        } catch (error) {
+      cancelPendingHubEntrySignals = dispatchStaggeredHubEntrySignals(pids, {
+        batchSize: HUB_ENTRY_SIGNAL_BATCH_SIZE,
+        batchIntervalMs: HUB_ENTRY_SIGNAL_BATCH_INTERVAL_MS,
+        shouldSkip: (pid) => {
+          if (pidToAwaiter.has(pid)) {
+            logger.debug(`[RUNNER RUN] Skipping hub-entry SIGUSR2 for pid ${pid}: still in bootstrap window`);
+            return true;
+          }
+          return false;
+        },
+        onError: (pid, error) => {
           logger.debug(`[RUNNER RUN] Hub-entry SIGUSR2 to pid ${pid} failed:`, error);
-        }
-      }
+        },
+      });
     };
     const unsubscribeHubEntryChange = runnerHubEntryManager.onChange(notifySessionsOfHubEntryChange);
 
@@ -2191,18 +2210,6 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         }
     };
 
-    const isRelaySuperseded = (): boolean => {
-      try {
-        if (!existsSync(configuration.runnerStateFile)) {
-          return false;
-        }
-        const raw = JSON.parse(readFileSync(configuration.runnerStateFile, 'utf-8')) as { pid?: unknown };
-        return typeof raw.pid === 'number' && raw.pid !== process.pid;
-      } catch {
-        return false;
-      }
-    };
-
     // Create realtime machine session
     const apiMachine = api.machineSyncClient(machine, {
       workspaceRoots,
@@ -2213,7 +2220,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         isChildStopping: (sessionId) => spawnSession.isChildStopping(sessionId)
       }),
       onSessionWake: wakeSessionSocket,
-      isRelaySuperseded
+      isRelaySuperseded: isRunnerSuperseded
     });
 
     // Set RPC handlers
@@ -2524,6 +2531,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       await new Promise(resolve => setTimeout(resolve, 100));
 
       unsubscribeHubEntryChange();
+      cancelPendingHubEntrySignals?.();
+      cancelPendingHubEntrySignals = null;
       apiMachine.shutdown();
       runnerHubEntryManager.dispose();
       setSharedHubEntryManager(null);
@@ -2557,6 +2566,73 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     logger.debug('[RUNNER RUN][FATAL] Failed somewhere unexpectedly - exiting with code 1', error);
     process.exit(1);
   }
+}
+
+export const HUB_ENTRY_SIGNAL_BATCH_SIZE = 4;
+export const HUB_ENTRY_SIGNAL_BATCH_INTERVAL_MS = 250;
+
+/**
+ * Dispatches hub-entry change SIGUSR2 notifications in staggered batches
+ * (default 4 PIDs per batch, 250ms between batches) so dozens of session
+ * children do not simultaneously tear down and thundering-herd the new hub entry.
+ * Returns a cancel function that clears any pending future batch timers.
+ */
+export function dispatchStaggeredHubEntrySignals(
+  pids: Iterable<number>,
+  options: {
+    batchSize?: number;
+    batchIntervalMs?: number;
+    shouldSkip?: (pid: number) => boolean;
+    sendSignal?: (pid: number, signal: NodeJS.Signals) => void;
+    onError?: (pid: number, error: unknown) => void;
+  } = {}
+): () => void {
+  const batchSize = Math.max(1, options.batchSize ?? HUB_ENTRY_SIGNAL_BATCH_SIZE);
+  const batchIntervalMs = Math.max(0, options.batchIntervalMs ?? HUB_ENTRY_SIGNAL_BATCH_INTERVAL_MS);
+  const sendSignal = options.sendSignal ?? ((pid, signal) => { process.kill(pid, signal); });
+  const uniquePids = Array.from(new Set(pids));
+  if (uniquePids.length === 0) {
+    return () => {};
+  }
+
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  let cancelled = false;
+
+  const fireBatch = (batch: number[]): void => {
+    if (cancelled) return;
+    for (const pid of batch) {
+      if (options.shouldSkip?.(pid)) {
+        continue;
+      }
+      try {
+        sendSignal(pid, 'SIGUSR2');
+      } catch (error) {
+        options.onError?.(pid, error);
+      }
+    }
+  };
+
+  for (let offset = 0, batchIndex = 0; offset < uniquePids.length; offset += batchSize, batchIndex += 1) {
+    const batch = uniquePids.slice(offset, offset + batchSize);
+    const delayMs = batchIndex * batchIntervalMs;
+    if (delayMs === 0) {
+      fireBatch(batch);
+    } else {
+      const timer = setTimeout(() => {
+        fireBatch(batch);
+      }, delayMs);
+      timer.unref?.();
+      timers.push(timer);
+    }
+  }
+
+  return () => {
+    cancelled = true;
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    timers.length = 0;
+  };
 }
 
 export function buildCliArgs(
