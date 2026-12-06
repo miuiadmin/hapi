@@ -230,6 +230,49 @@ describe('the model catalog and the hub starting', () => {
             }
         })
 
+        it('reads a machine again only when the fingerprint its heartbeats carry changes: a session starting on it does not make the hub read it again', async () => {
+            const dir = tmpDir()
+            writeFileSync(getSettingsFile(dir), JSON.stringify({}))
+            __resetSettingsReadCacheForTests()
+            const { engine, connect } = startHub(dir)
+            try {
+                await engine.getModelCatalog().ensureLoaded()
+                let reads = 0
+                const gateway = (engine as unknown as { rpcGateway: RpcGateway }).rpcGateway as RpcGateway & {
+                    collectModelSetup: (machineId: string) => Promise<CollectModelSetupV2Response>
+                }
+                gateway.collectModelSetup = async () => { reads += 1; return structuredClone(unconfigured) }
+                const settle = async (expected: number, label: string): Promise<void> => {
+                    const started = Date.now()
+                    while (reads !== expected) {
+                        if (Date.now() - started > 3000) throw new Error(`timed out waiting for ${label} (reads: ${reads})`)
+                        await delay(5)
+                    }
+                }
+                // What the socket does when a runner connects (a metadata row the hub can read whole), then its registration.
+                const cache = (engine as unknown as { machineCache: { getOrCreateMachine: (id: string, metadata: unknown, runnerState: unknown, namespace: string) => unknown } }).machineCache
+                cache.getOrCreateMachine('m-first', { host: 'm-first.local', platform: 'darwin', happyCliVersion: '0.36.7', displayName: 'm-first', workspaceRoots: ['/tmp'], capabilities: [...CATALOG_CAPS] }, { status: 'running' }, 'default')
+                register(engine, 'm-first', 'collect-model-setup')
+                await settle(1, 'the first read')
+                // The runner's heartbeats carry the fingerprint of the machine's setup files.
+                const fingerprint = 'a'.repeat(64)
+                const beat = (value: string): void => engine.handleMachineAlive({ machineId: 'm-first', time: Date.now(), health: undefined, modelSetup: { fingerprint: value } })
+                beat(fingerprint)
+                // Sessions start on the machine and report themselves, as they do whenever one is opened: the hub does not read it for that.
+                engine.handleSessionReady({ sid: 's-1', time: Date.now() })
+                engine.handleSessionAlive({ sid: 's-1', time: Date.now() })
+                engine.handleSessionReady({ sid: 's-2', time: Date.now() })
+                for (let i = 0; i < 3; i += 1) beat(fingerprint)
+                await delay(150)
+                expect(reads).toBe(1)
+                // The machine's files change, and the next heartbeat says so: read again (which is how a read that seems to follow a session start happens: something on the machine wrote one of those files).
+                beat('b'.repeat(64))
+                await settle(2, 'the read after a changed fingerprint')
+            } finally {
+                engine.stop()
+            }
+        })
+
         it('leaves the older configuration in charge on a hub that never had a catalog', async () => {
             const dir = tmpDir()
             __resetSettingsReadCacheForTests()
