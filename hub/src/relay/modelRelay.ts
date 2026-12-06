@@ -440,6 +440,21 @@ export class ModelRelayService {
     }
 
     /**
+     * The gateways the session's tokens are for, as the tokens name them
+     * (`agent:gateway`), newest token last. None when the hub holds no token for
+     * the session. Read-only, for the hub to find a session's gateway when its
+     * row has none: a token is always for the gateway the session was calling.
+     */
+    gatewaysOf(sessionId: string): string[] {
+        return (this.sessions.get(sessionId)?.tokens ?? []).flatMap((token) => token.gateways)
+    }
+
+    /** The sessions the hub holds tokens for. */
+    sessionsWithTokens(): string[] {
+        return [...this.sessions.keys()]
+    }
+
+    /**
      * The session was used just now (a prompt reached it), so its token is
      * not idle. Whether the hub still has a token for the session: false when
      * it was swept for lying unused, withdrawn, or never given.
