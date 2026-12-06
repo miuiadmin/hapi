@@ -291,7 +291,7 @@ describe('session tasks in the chat', () => {
 
         fireEvent.click(toggle)
         const history = await screen.findByRole('list', { name: 'History' })
-        expect(api.listSessionTaskRuns).toHaveBeenCalledWith('ses-1', 50)
+        expect(api.listSessionTaskRuns).toHaveBeenCalledWith('ses-1', 50, { signal: expect.any(AbortSignal) })
         expect(history.textContent).toContain('check progress')
         expect(history.textContent).toContain('Taken by the agent')
         expect(screen.queryByText('Tasks')).toBeNull()

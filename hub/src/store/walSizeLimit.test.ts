@@ -22,6 +22,8 @@ describe('WAL journal size limit', () => {
 
             try {
                 expect(db.prepare('PRAGMA journal_size_limit').get()).toEqual({ journal_size_limit: 0 })
+                expect(db.prepare('PRAGMA cache_size').get()).toEqual({ cache_size: -32000 })
+                expect(db.prepare('PRAGMA temp_store').get()).toEqual({ temp_store: 2 })
 
                 // Grow the WAL past 1 MiB but stay under the autocheckpoint
                 // threshold (1000 pages ≈ 4 MiB) so the truncation below is

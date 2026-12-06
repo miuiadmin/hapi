@@ -43,6 +43,16 @@ import { cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/han
 import { TerminalManager } from '@/terminal/TerminalManager'
 import { applyVersionedAck } from './versionedUpdate'
 import { buildHubRequestHeaders, buildSocketIoExtraHeaderOptions } from './hubExtraHeaders'
+import {
+    HubEntryManager,
+    DEFAULT_SOCKET_CONNECT_TIMEOUT_MS,
+    HUB_ENTRY_ENV_VAR,
+    activeHubEntryFilePath,
+    buildHubEntryRotation,
+    getSharedHubEntryManager,
+    resolveFailoverThreshold,
+    type HubEntryChangeReason,
+} from './hubEntryManager'
 import { extractRawUserTextContent, isExternalUserMessage } from '@/claude/utils/transcriptEntry'
 
 // Transcript entry classification moved to @/claude/utils/transcriptEntry;
@@ -52,6 +62,9 @@ export { isExternalUserMessage } from '@/claude/utils/transcriptEntry'
 // Cap for the runner-side in-memory agent-terminal screen buffer (matches the
 // hub's scrollback ring). The tail always holds the latest full-screen redraw.
 const AGENT_TERMINAL_LOCAL_BUFFER_BYTES = 256 * 1024
+const AGENT_TERMINAL_COALESCE_MS = 20
+const AGENT_TERMINAL_MAX_FRAME_BYTES = 32 * 1024
+const AGENT_TERMINAL_MAX_PENDING_BYTES = 512 * 1024
 
 /**
  * Dedup filter for messages arriving on the realtime socket and via reconnect
@@ -135,6 +148,9 @@ export type PendingSessionSnapshot = {
 export type ApiSessionClientOptions = {
     materialize?: (snapshot: PendingSessionSnapshot, signal: AbortSignal) => Promise<Session>
     onMaterialized?: (session: Session, snapshot: PendingSessionSnapshot) => void
+    hubEntryManager?: HubEntryManager
+    activeHubEntryFilePath?: string | null
+    watchActiveHubEntryFile?: boolean
 }
 
 type PendingOutboundEvent = {
@@ -238,7 +254,10 @@ export class ApiSessionClient extends EventEmitter {
     private metadataVersion: number
     private agentState: AgentState | null
     private agentStateVersion: number
-    private readonly socket: Socket<ServerToClientEvents, ClientToServerEvents>
+    private socket: Socket<ServerToClientEvents, ClientToServerEvents>
+    private readonly hubEntryManager: HubEntryManager
+    private readonly ownsHubEntryManager: boolean
+    private hubEntryUnsubscribe: (() => void) | null = null
     private pendingMessages: { message: UserMessage; localId?: string }[] = []
     private pendingHubPromptEchoes: { text: string; localIds: string[] }[] = []
     private pendingMessageCallback: ((message: UserMessage, localId?: string) => void) | null = null
@@ -253,6 +272,7 @@ export class ApiSessionClient extends EventEmitter {
      */
     private static readonly REUSE_GATE_DEADLINE_MS = 4500
     private static readonly CONSUMED_LOCAL_ID_CAPACITY = 1024
+    private static readonly MESSAGES_CONSUMED_ACK_TIMEOUT_MS = 5_000
     /** localIds whose forced-retry reuse gate is currently awaiting flavor preparation, with overlap counts. */
     private readonly inFlightForcedRetries = new Map<string, number>()
     /** localIds cancelled while their forced-retry gate was in flight; the retry must not dispatch. */
@@ -263,6 +283,11 @@ export class ApiSessionClient extends EventEmitter {
      * hub's later replay matches here: never re-enqueue, and re-emit the ACK.
      */
     private readonly consumedLocalIds = new Map<string, { clearQueuedThinkingGrace?: boolean; steered?: boolean }>()
+    /**
+     * Unacknowledged `messages-consumed` localIds awaiting hub receipt. Retained
+     * on disconnect, ack timeout, or `{ ok: false }` and flushed automatically on reconnect.
+     */
+    private readonly pendingConsumedAcks = new Map<string, { clearQueuedThinkingGrace?: boolean; steered?: boolean }>()
     private readonly incomingFilter = new IncomingMessageFilter()
     private reconciledRewindOperationId: string | undefined
     // truncateFromLocalId of the Claude rewind intent last seen in metadata.
@@ -289,9 +314,17 @@ export class ApiSessionClient extends EventEmitter {
     // viewer leaves. Default false: chat-only users never open the raw terminal,
     // so nothing is streamed for them.
     private agentTerminalActive = false
-    // In-memory copy of the recent agent-PTY screen, captured regardless of the
-    // network gate so a subscribing viewer can be replayed the current screen.
-    private agentTerminalLocalBuffer = ''
+    // In-memory chunk ring copy of the recent agent-PTY screen (bounded to
+    // 256 KiB), captured regardless of the network gate so a subscribing viewer
+    // can be replayed the current screen without O(256 KiB) per-chunk copies.
+    private agentTerminalLocalChunks: string[] = []
+    private agentTerminalLocalHead = 0
+    private agentTerminalLocalLength = 0
+    // Coalescing & high-watermark queue for live agent-terminal:output frames.
+    private agentTerminalPendingChunks: string[] = []
+    private agentTerminalPendingHead = 0
+    private agentTerminalPendingBytes = 0
+    private agentTerminalFlushTimer: ReturnType<typeof setTimeout> | null = null
     private agentStateLock = new AsyncLock()
     private metadataLock = new AsyncLock()
     private state: ApiSessionClientState
@@ -336,7 +369,68 @@ export class ApiSessionClient extends EventEmitter {
             registerCommonHandlers(this.rpcHandlerManager, this.metadata.path)
         }
 
-        this.socket = io(`${configuration.apiUrl}/cli`, {
+        if (options.hubEntryManager) {
+            this.hubEntryManager = options.hubEntryManager
+            this.ownsHubEntryManager = false
+        } else {
+            const ring = buildHubEntryRotation(configuration.apiUrl, process.env.HAPI_API_FALLBACK_URLS)
+            const hasFallbacks = ring.length > 1
+            const shared = getSharedHubEntryManager()
+            const sharedInitial = ring.length > 0 && shared.getPrimaryBaseUrl() === ring[0]
+                ? shared.getActiveBaseUrl()
+                : undefined
+            const initialActiveUrl = process.env[HUB_ENTRY_ENV_VAR] || sharedInitial
+            const stateFilePath = options.activeHubEntryFilePath !== undefined
+                ? options.activeHubEntryFilePath
+                : (hasFallbacks ? activeHubEntryFilePath() : null)
+            const watchStateFile = options.watchActiveHubEntryFile ?? (hasFallbacks && stateFilePath !== null)
+            const enablePrimaryProbe = hasFallbacks && !watchStateFile && !process.env[HUB_ENTRY_ENV_VAR]
+            this.hubEntryManager = new HubEntryManager({
+                primaryUrl: configuration.apiUrl,
+                fallbackUrlsEnv: process.env.HAPI_API_FALLBACK_URLS,
+                initialActiveUrl,
+                failoverAfter: resolveFailoverThreshold(process.env.HAPI_API_FAILOVER_AFTER),
+                enablePrimaryProbe,
+                stateFilePath,
+                persistState: false,
+                watchStateFile,
+            })
+            this.ownsHubEntryManager = true
+        }
+
+        this.terminalManager = new TerminalManager({
+            sessionId: this.sessionId,
+            getSessionPath: () => this.metadata?.path ?? null,
+            isSocketConnected: () => this.socket.connected,
+            onReady: (payload) => this.socket.emit('terminal:ready', payload),
+            onOutput: (payload) => this.socket.emit('terminal:output', payload),
+            onExit: (payload) => this.socket.emit('terminal:exit', payload),
+            onError: (payload) => this.socket.emit('terminal:error', payload)
+        })
+
+        this.hubEntryUnsubscribe = this.hubEntryManager.onChange((nextEntry, reason, previousEntry) => {
+            logger.debug(`[API] Session ${this.sessionId} switching hub entry ${previousEntry} -> ${nextEntry} (reason=${reason})`)
+            const shared = getSharedHubEntryManager()
+            if (shared !== this.hubEntryManager && shared.getPrimaryBaseUrl() === this.hubEntryManager.getPrimaryBaseUrl()) {
+                shared.selectEntry(nextEntry, reason)
+            }
+            this.rebuildSocket(reason)
+        })
+
+        this.socket = this.createSocket()
+
+        if (this.state === 'active') {
+            this.socket.connect()
+        }
+    }
+
+    /** The hub entry this session's socket and REST backfill currently target. */
+    currentHubEntry(): string {
+        return this.hubEntryManager.getActiveBaseUrl()
+    }
+
+    private createSocket(): Socket<ServerToClientEvents, ClientToServerEvents> {
+        const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io(`${this.hubEntryManager.getActiveBaseUrl()}/cli`, {
             auth: {
                 token: this.token,
                 clientType: 'session-scoped' as const,
@@ -345,24 +439,25 @@ export class ApiSessionClient extends EventEmitter {
             path: '/socket.io/',
             transports: ['websocket'],
             autoConnect: false,
+            timeout: DEFAULT_SOCKET_CONNECT_TIMEOUT_MS,
             ...sessionSocketReconnectOptions(),
             ...buildSocketIoExtraHeaderOptions()
         })
 
-        this.terminalManager = new TerminalManager({
-            sessionId: this.sessionId,
-            getSessionPath: () => this.metadata?.path ?? null,
-            onReady: (payload) => this.socket.emit('terminal:ready', payload),
-            onOutput: (payload) => this.socket.emit('terminal:output', payload),
-            onExit: (payload) => this.socket.emit('terminal:exit', payload),
-            onError: (payload) => this.socket.emit('terminal:error', payload)
-        })
-
-        this.socket.on('connect', () => {
+        socket.on('connect', () => {
+            if (this.socket !== socket) return
             logger.debug('Socket connected successfully')
+            this.hubEntryManager.recordConnect()
             this.emit('connection-start')
             this.awaitingMaterializedConnection = false
             this.rpcHandlerManager.onSocketConnect(this.socket)
+            const aliveTerminalIds = this.terminalManager.onReconnect()
+            if (aliveTerminalIds.length > 0) {
+                this.socket.emit('terminal:reattach', {
+                    sessionId: this.sessionId,
+                    terminalIds: aliveTerminalIds
+                })
+            }
             const isReconnect = this.hasConnectedOnce
             if (isReconnect) {
                 this.needsBackfill = true
@@ -379,12 +474,13 @@ export class ApiSessionClient extends EventEmitter {
                     this.armRewindBackfill(`claude:${this.observedClaudeRewindId}`)
                 }
                 void this.backfillIfNeeded()
-if (isReconnect) {
+                if (isReconnect) {
                     this.reconnectHandler?.(metadataRefreshed)
                 }
                 if (this.state === 'active' && this.allowReconnect) this.emit('connected')
             })
             this.hasConnectedOnce = true
+            this.flushPendingConsumedAcks()
             this.socket.emit('session-alive', {
                 sid: this.sessionId,
                 time: Date.now(),
@@ -393,32 +489,50 @@ if (isReconnect) {
             })
         })
 
-        this.socket.on('rpc-request', async (data: { method: string; params: string }, callback: (response: string) => void) => {
+        socket.on('rpc-request', async (data: { method: string; params: string; callId?: string }, callback: (response: string) => void) => {
+            if (this.socket !== socket) return
             callback(await this.rpcHandlerManager.handleRequest(data))
         })
 
-        this.socket.on('disconnect', (reason) => {
+        socket.on('rpc-cancel', (data: { callId?: string }) => {
+            if (this.socket !== socket) return
+            if (typeof data?.callId === 'string') {
+                this.rpcHandlerManager.cancelRequest(data.callId)
+            }
+        })
+
+        socket.on('disconnect', (reason) => {
+            if (this.socket !== socket) return
             logger.debug('[API] Socket disconnected:', reason)
             this.rpcHandlerManager.onSocketDisconnect()
-            this.terminalManager.closeAll()
             if (!this.allowReconnect) {
+                this.terminalManager.closeAll()
                 try {
                     this.socket.io.opts.reconnection = false
                     this.socket.disconnect()
                 } catch { /* already tearing down */ }
                 return
             }
+            // Keep running user Shell PTYs alive across transient disconnects
+            // during the grace window so reconnects can reattach without losing state.
+            this.terminalManager.onDisconnect()
             if (this.hasConnectedOnce) {
                 this.needsBackfill = true
             }
+            this.hubEntryManager.recordDisconnect(reason)
         })
 
-        this.socket.on('connect_error', (error) => {
+        socket.on('connect_error', (error) => {
+            if (this.socket !== socket) return
             logger.debug('[API] Socket connection error:', error)
             this.rpcHandlerManager.onSocketDisconnect()
+            if (this.allowReconnect && this.state === 'active') {
+                this.hubEntryManager.recordConnectError()
+            }
         })
 
-        this.socket.on('error', (payload) => {
+        socket.on('error', (payload) => {
+            if (this.socket !== socket) return
             logger.debug('[API] Socket error:', payload)
         })
 
@@ -426,6 +540,7 @@ if (isReconnect) {
             schema: ZodType<T>,
             handler: (payload: T) => void
         ) => (data: unknown) => {
+            if (this.socket !== socket) return
             const parsed = schema.safeParse(data)
             if (!parsed.success) {
                 return
@@ -436,52 +551,54 @@ if (isReconnect) {
             handler(parsed.data)
         }
 
-        this.socket.on('terminal:open', handleTerminalEvent(TerminalOpenPayloadSchema, (payload) => {
+        socket.on('terminal:open', handleTerminalEvent(TerminalOpenPayloadSchema, (payload) => {
             this.terminalManager.create(payload.terminalId, payload.cols, payload.rows)
         }))
 
-        this.socket.on('terminal:write', handleTerminalEvent(TerminalWritePayloadSchema, (payload) => {
+        socket.on('terminal:write', handleTerminalEvent(TerminalWritePayloadSchema, (payload) => {
             this.terminalManager.write(payload.terminalId, payload.data)
         }))
 
-        this.socket.on('terminal:resize', handleTerminalEvent(TerminalResizePayloadSchema, (payload) => {
+        socket.on('terminal:resize', handleTerminalEvent(TerminalResizePayloadSchema, (payload) => {
             this.terminalManager.resize(payload.terminalId, payload.cols, payload.rows)
         }))
 
-        this.socket.on('terminal:close', handleTerminalEvent(TerminalClosePayloadSchema, (payload) => {
+        socket.on('terminal:close', handleTerminalEvent(TerminalClosePayloadSchema, (payload) => {
             this.terminalManager.close(payload.terminalId)
         }))
 
         // Agent-terminal viewer: resize the agent PTY to the viewer's size, and
         // force a repaint when a viewer (re)subscribes so it sees the live screen
         // instead of a stale/black buffer replay.
-        this.socket.on('agent-terminal:resize', handleTerminalEvent(AgentTerminalResizePayloadSchema, (payload) => {
+        socket.on('agent-terminal:resize', handleTerminalEvent(AgentTerminalResizePayloadSchema, (payload) => {
             this.lastAgentTerminalSize = { cols: payload.cols, rows: payload.rows }
             this.agentTerminalResize?.(payload.cols, payload.rows)
         }))
 
         // Raw keystroke(s) typed by a viewer → write into the agent PTY. No-op
         // (controls null) before the agent is spawned or after it exits.
-        this.socket.on('agent-terminal:input', handleTerminalEvent(AgentTerminalInputPayloadSchema, (payload) => {
+        socket.on('agent-terminal:input', handleTerminalEvent(AgentTerminalInputPayloadSchema, (payload) => {
             this.agentTerminalSendKeys?.(payload.data)
         }))
 
-        this.socket.on('agent-terminal:refresh', handleTerminalEvent(AgentTerminalRefreshPayloadSchema, () => {
+        socket.on('agent-terminal:refresh', handleTerminalEvent(AgentTerminalRefreshPayloadSchema, (payload) => {
             // A viewer is subscribed → start streaming (enable BEFORE replay so
             // the bytes flow), replay the locally-captured current screen (works
             // even for resumed sessions that don't repaint), then nudge a repaint
             // as a belt-and-suspenders for any truncated head sequence.
             this.agentTerminalActive = true
-            this.emitAgentTerminalLocalReplay()
+            this.emitAgentTerminalLocalReplay(payload.targetSocketId)
             this.forceAgentTerminalRepaint()
         }))
 
-        this.socket.on('agent-terminal:idle', handleTerminalEvent(AgentTerminalRefreshPayloadSchema, () => {
+        socket.on('agent-terminal:idle', handleTerminalEvent(AgentTerminalRefreshPayloadSchema, () => {
             // Last viewer left — stop streaming the PTY to the hub.
             this.agentTerminalActive = false
+            this.clearAgentTerminalPendingOutput()
         }))
 
-        this.socket.on('update', async (data: Update, ack?: (response: { removed: boolean; inFlight?: boolean; indeterminate?: boolean; accepted?: boolean; consumed?: boolean }) => void) => {
+        socket.on('update', async (data: Update, ack?: (response: { removed: boolean; inFlight?: boolean; indeterminate?: boolean; accepted?: boolean; consumed?: boolean }) => void) => {
+            if (this.socket !== socket) return
             try {
                 if (!data.body) return
 
@@ -506,21 +623,6 @@ if (isReconnect) {
                             return
                         }
                         if (accepted && this.beforeReuseLocalIdCallback) {
-                            // The forced acceptance reuses this localId. Retire
-                            // any earlier asynchronous preparation first: flavors
-                            // like Pi/OpenCode release their preparing/cancelled
-                            // bookkeeping only when the preparation chain link
-                            // settles, and a re-admission racing that cleanup
-                            // loses its markers — a later cancel could then no
-                            // longer find the copy and the cancelled prompt
-                            // would still execute. While the gate awaits, a
-                            // cancel-queued-message for the same localId must
-                            // still win: record the in-flight gate so the cancel
-                            // handler can invalidate it instead of racing it.
-                            // Overlapping retries for one localId share the
-                            // bookkeeping; entries are only removed when the
-                            // LAST gate settles, so an invalidation recorded
-                            // against one retry still suppresses the others.
                             const pending = this.inFlightForcedRetries.get(data.body.localId) ?? 0
                             this.inFlightForcedRetries.set(data.body.localId, pending + 1)
                             try {
@@ -531,10 +633,6 @@ if (isReconnect) {
                                     timer.unref?.()
                                 })
                                 const withinBudget = await Promise.race([settled, deadline])
-                                // Past the ack budget the hub has (or is about
-                                // to) treat the emit as refused; admitting the
-                                // copy afterwards would desynchronize the two
-                                // sides, so the retry is dropped instead.
                                 accepted = withinBudget
                                     && await gate === true
                                     && !this.invalidatedForcedRetries.has(data.body.localId)
@@ -561,17 +659,9 @@ if (isReconnect) {
                         ? this.cancelQueuedMessage(data.body.localId)
                         : false
                     if (data.body.localId && this.inFlightForcedRetries.has(data.body.localId)) {
-                        // A forced retry is waiting on its preparation gate for
-                        // this localId; cancelling the row must also stop that
-                        // retry from dispatching once the gate resolves.
                         this.invalidatedForcedRetries.add(data.body.localId)
                     }
                     const result = cancellation instanceof Promise ? await cancellation : cancellation
-                    // 'in-flight' = the row is inside an async steer: not
-                    // removed, but also NOT consumed — the hub must neither
-                    // delete it nor stamp invoked_at. Targeting is entirely
-                    // hub-side: the probe is emitted per socket, so the hub
-                    // knows who answered without any client-reported id.
                     ack?.({
                         removed: result === true,
                         inFlight: result === 'in-flight',
@@ -605,15 +695,52 @@ if (isReconnect) {
                 this.emit('message', data.body)
             } catch (error) {
                 logger.debug('[SOCKET] [UPDATE] [ERROR] Error handling update', { error })
-                // A failed asynchronous native cancellation is not permission
-                // for the hub's best-effort path to delete a possibly live row.
                 if (data.body?.t === 'cancel-queued-message' || data.body?.t === 'retry-queued-message') {
                     ack?.({ removed: false, accepted: false, indeterminate: true })
                 }
             }
         })
 
-        if (this.state === 'active') {
+        return socket
+    }
+
+    /**
+     * Smoothly rebuilds the underlying Socket.IO connection against the newly
+     * active hub entry while preserving all in-memory session state
+     * (`incomingFilter`, `consumedLocalIds`, `pendingConsumedAcks`,
+     * `pendingMessages`, PTYs, and metadata/agentState).
+     */
+    private rebuildSocket(_reason: HubEntryChangeReason): void {
+        if (this.state === 'closed' || !this.allowReconnect) {
+            return
+        }
+        const previousSocket = this.socket
+        const shouldConnect = this.state === 'active'
+        if (shouldConnect) {
+            if (this.hasConnectedOnce) {
+                this.needsBackfill = true
+            }
+            this.rpcHandlerManager.onSocketDisconnect()
+            this.terminalManager.onDisconnect()
+        }
+        try {
+            if (previousSocket.io?.opts) {
+                previousSocket.io.opts.reconnection = false
+            }
+        } catch { /* minimal mock or mid-teardown */ }
+        try {
+            previousSocket.removeAllListeners?.()
+        } catch { /* minimal mock */ }
+        try {
+            if (typeof previousSocket.close === 'function') {
+                previousSocket.close()
+            } else {
+                previousSocket.disconnect()
+            }
+        } catch { /* already closed */ }
+
+        this.socket = this.createSocket()
+        if (shouldConnect) {
             this.socket.connect()
         }
     }
@@ -630,7 +757,15 @@ if (isReconnect) {
      * the automatic ladder had reached.
      */
     wake(): void {
-        if (this.state !== 'active' || this.socket.connected) {
+        if (this.state !== 'active') {
+            return
+        }
+        // Sync runner-published active hub entry first so SIGUSR2 immediately
+        // migrates even a connected session (e.g. primary recovery failback).
+        if (this.hubEntryManager.syncFromStateFile()) {
+            return
+        }
+        if (this.socket.connected) {
             return
         }
         const now = Date.now()
@@ -746,6 +881,7 @@ if (isReconnect) {
 
                 const pendingEvents = this.pendingOutboundEvents.splice(0)
                 this.awaitingMaterializedConnection = pendingEvents.length > 0
+                    || this.pendingConsumedAcks.size > 0
                     || shouldSyncMetadata
                     || shouldSyncAgentState
                 for (const pendingEvent of pendingEvents) {
@@ -1136,8 +1272,10 @@ if (isReconnect) {
     async reportOpenCodeRewind(report: import('@hapi/protocol/apiTypes').OpenCodeRewindReport): Promise<import('@hapi/protocol/schemas').OpenCodeRewindOperation> {
         const before = await this.readRewindMetadata()
         if (!before) throw new Error('Cannot reconcile Hub rewind reservation')
-        const response = await axios.post(`${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}/opencode-rewind`,
-            { report, expectedVersion: before.version }, { headers: buildHubRequestHeaders({ Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' }), timeout: 15_000 })
+        const response = await this.hubEntryManager.executeRestWithFailover((baseUrl) =>
+            axios.post(`${baseUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}/opencode-rewind`,
+                { report, expectedVersion: before.version }, { headers: buildHubRequestHeaders({ Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' }), timeout: 15_000 })
+        )
         const { OpenCodeRewindSchema } = await import('@hapi/protocol/schemas')
         const operation = OpenCodeRewindSchema.parse(response.data?.operation)
         if (!await this.readRewindMetadata()) throw new Error('Cannot confirm authoritative rewind state')
@@ -1146,15 +1284,17 @@ if (isReconnect) {
 
     async refreshMetadata(): Promise<boolean> {
         try {
-            const response = await axios.get(
-                `${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}`,
-                {
-                    headers: buildHubRequestHeaders({
-                        Authorization: `Bearer ${this.token}`,
-                        'Content-Type': 'application/json'
-                    }),
-                    timeout: 15_000
-                }
+            const response = await this.hubEntryManager.executeRestWithFailover((baseUrl) =>
+                axios.get(
+                    `${baseUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}`,
+                    {
+                        headers: buildHubRequestHeaders({
+                            Authorization: `Bearer ${this.token}`,
+                            'Content-Type': 'application/json'
+                        }),
+                        timeout: 15_000
+                    }
+                )
             )
             const session = response.data?.session
             if (!session || typeof session.metadataVersion !== 'number') return false
@@ -1174,10 +1314,12 @@ if (isReconnect) {
     async readRewindMetadata(): Promise<{ metadata: Metadata; version: number } | null> {
         if (this.state !== 'active') return null
         try {
-            const response = await axios.get(`${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}`, {
-                headers: buildHubRequestHeaders({ Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' }),
-                timeout: 15_000
-            })
+            const response = await this.hubEntryManager.executeRestWithFailover((baseUrl) =>
+                axios.get(`${baseUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}`, {
+                    headers: buildHubRequestHeaders({ Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' }),
+                    timeout: 15_000
+                })
+            )
             const session = response.data?.session
             if (this.state !== 'active' || !session || !Number.isSafeInteger(session.metadataVersion) || session.metadataVersion < this.metadataVersion
                 || session.metadata === null) return null
@@ -1211,16 +1353,18 @@ if (isReconnect) {
             while (true) {
                 if (this.pendingRewindBackfill && this.rewindBackfillPaused()) return
                 attemptedEpoch = cursorEpoch
-                const response = await axios.get(
-                    `${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}/messages`,
-                    {
-                        params: { afterSeq: cursor, limit },
-                        headers: buildHubRequestHeaders({
-                            Authorization: `Bearer ${this.token}`,
-                            'Content-Type': 'application/json'
-                        }),
-                        timeout: 15_000
-                    }
+                const response = await this.hubEntryManager.executeRestWithFailover((baseUrl) =>
+                    axios.get(
+                        `${baseUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                        {
+                            params: { afterSeq: cursor, limit },
+                            headers: buildHubRequestHeaders({
+                                Authorization: `Bearer ${this.token}`,
+                                'Content-Type': 'application/json'
+                            }),
+                            timeout: 15_000
+                        }
+                    )
                 )
 
                 if (this.pendingRewindBackfill && this.rewindBackfillPaused()) return
@@ -1387,15 +1531,14 @@ if (isReconnect) {
             }
         }
 
-        if (localId) this.recordConsumedLocalIds([localId])
         this.emitOrQueue(() => {
             this.socket.emit('message', {
                 sid: this.sessionId,
                 message: content,
                 localId
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
         })
+        if (localId) this.emitMessagesConsumed([localId])
         this.notifyUserActivity()
     }
 
@@ -1418,15 +1561,14 @@ if (isReconnect) {
                 sentFrom: 'cli'
             }
         }
-        if (localId) this.recordConsumedLocalIds([localId])
         this.emitOrQueue(() => {
             this.socket.emit('message', {
                 sid: this.sessionId,
                 message: content,
                 localId
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
         })
+        if (localId) this.emitMessagesConsumed([localId])
     }
 
     sendSessionEvent(event: {
@@ -1486,32 +1628,181 @@ if (isReconnect) {
         }, event.type === 'message' || event.type === 'error' || event.type === 'compact-summary' ? 'lossless' : 'droppable')
     }
 
+    private get agentTerminalLocalBuffer(): string {
+        if (this.agentTerminalLocalLength === 0) return ''
+        return this.agentTerminalLocalHead === 0
+            ? this.agentTerminalLocalChunks.join('')
+            : this.agentTerminalLocalChunks.slice(this.agentTerminalLocalHead).join('')
+    }
+
+    private appendAgentTerminalLocalBuffer(data: string): void {
+        if (!data) return
+        if (data.length >= AGENT_TERMINAL_LOCAL_BUFFER_BYTES) {
+            this.agentTerminalLocalChunks = [data.slice(data.length - AGENT_TERMINAL_LOCAL_BUFFER_BYTES)]
+            this.agentTerminalLocalHead = 0
+            this.agentTerminalLocalLength = AGENT_TERMINAL_LOCAL_BUFFER_BYTES
+            return
+        }
+        this.agentTerminalLocalChunks.push(data)
+        this.agentTerminalLocalLength += data.length
+        while (
+            this.agentTerminalLocalLength > AGENT_TERMINAL_LOCAL_BUFFER_BYTES
+            && this.agentTerminalLocalHead < this.agentTerminalLocalChunks.length
+        ) {
+            const first = this.agentTerminalLocalChunks[this.agentTerminalLocalHead]!
+            const excess = this.agentTerminalLocalLength - AGENT_TERMINAL_LOCAL_BUFFER_BYTES
+            if (first.length <= excess) {
+                this.agentTerminalLocalLength -= first.length
+                this.agentTerminalLocalChunks[this.agentTerminalLocalHead] = ''
+                this.agentTerminalLocalHead += 1
+            } else {
+                this.agentTerminalLocalChunks[this.agentTerminalLocalHead] = first.slice(excess)
+                this.agentTerminalLocalLength -= excess
+                break
+            }
+        }
+        if (
+            this.agentTerminalLocalHead > 64
+            && this.agentTerminalLocalHead * 2 >= this.agentTerminalLocalChunks.length
+        ) {
+            this.agentTerminalLocalChunks = this.agentTerminalLocalChunks.slice(this.agentTerminalLocalHead)
+            this.agentTerminalLocalHead = 0
+        }
+    }
+
+    private clearAgentTerminalLocalBuffer(): void {
+        this.agentTerminalLocalChunks.length = 0
+        this.agentTerminalLocalHead = 0
+        this.agentTerminalLocalLength = 0
+    }
+
+    private clearAgentTerminalPendingOutput(): void {
+        if (this.agentTerminalFlushTimer) {
+            clearTimeout(this.agentTerminalFlushTimer)
+            this.agentTerminalFlushTimer = null
+        }
+        this.agentTerminalPendingChunks.length = 0
+        this.agentTerminalPendingHead = 0
+        this.agentTerminalPendingBytes = 0
+    }
+
+    private flushAgentTerminalOutput(): void {
+        if (!this.agentTerminalActive || this.agentTerminalPendingBytes === 0) {
+            this.clearAgentTerminalPendingOutput()
+            return
+        }
+        if (!this.socket.connected) {
+            return
+        }
+        const parts: string[] = []
+        let collected = 0
+        while (
+            this.agentTerminalPendingHead < this.agentTerminalPendingChunks.length
+            && collected < AGENT_TERMINAL_MAX_FRAME_BYTES
+        ) {
+            const chunk = this.agentTerminalPendingChunks[this.agentTerminalPendingHead]!
+            if (!chunk) {
+                this.agentTerminalPendingHead += 1
+                continue
+            }
+            const remaining = AGENT_TERMINAL_MAX_FRAME_BYTES - collected
+            if (chunk.length <= remaining) {
+                parts.push(chunk)
+                collected += chunk.length
+                this.agentTerminalPendingBytes -= chunk.length
+                this.agentTerminalPendingChunks[this.agentTerminalPendingHead] = ''
+                this.agentTerminalPendingHead += 1
+            } else {
+                parts.push(chunk.slice(0, remaining))
+                this.agentTerminalPendingChunks[this.agentTerminalPendingHead] = chunk.slice(remaining)
+                collected += remaining
+                this.agentTerminalPendingBytes -= remaining
+                break
+            }
+        }
+        if (this.agentTerminalPendingHead >= this.agentTerminalPendingChunks.length) {
+            this.agentTerminalPendingChunks.length = 0
+            this.agentTerminalPendingHead = 0
+            this.agentTerminalPendingBytes = 0
+        } else if (
+            this.agentTerminalPendingHead > 64
+            && this.agentTerminalPendingHead * 2 >= this.agentTerminalPendingChunks.length
+        ) {
+            this.agentTerminalPendingChunks = this.agentTerminalPendingChunks.slice(this.agentTerminalPendingHead)
+            this.agentTerminalPendingHead = 0
+        }
+        if (parts.length > 0) {
+            const payload: TerminalOutputPayload = {
+                sessionId: this.sessionId,
+                terminalId: 'agent',
+                data: parts.length === 1 ? parts[0]! : parts.join('')
+            }
+            this.socket.emit('agent-terminal:output', payload)
+        }
+        if (this.agentTerminalPendingBytes > 0) {
+            this.scheduleAgentTerminalFlush()
+        }
+    }
+
+    private scheduleAgentTerminalFlush(): void {
+        if (this.agentTerminalFlushTimer) return
+        this.agentTerminalFlushTimer = setTimeout(() => {
+            this.agentTerminalFlushTimer = null
+            this.flushAgentTerminalOutput()
+        }, AGENT_TERMINAL_COALESCE_MS)
+        this.agentTerminalFlushTimer.unref?.()
+    }
+
     emitAgentTerminalOutput(data: string): void {
+        if (!data) return
         // Always capture the screen locally (in-memory, no network) so a late
         // subscriber can be replayed the CURRENT screen without depending on a
         // TUI repaint — resumed (`--resume`) sessions don't reliably redraw on
         // SIGWINCH, which is what caused the reopen black screen.
-        this.agentTerminalLocalBuffer =
-            (this.agentTerminalLocalBuffer + data).slice(-AGENT_TERMINAL_LOCAL_BUFFER_BYTES)
+        this.appendAgentTerminalLocalBuffer(data)
         // Gate only the NETWORK forward: with no viewer the hub would relay this
         // high-frequency byte stream (spinners ~10Hz) to an empty room. On
         // subscribe, 'agent-terminal:refresh' flips this on and replays the local
         // buffer (see the handler), so nothing is lost.
         if (!this.agentTerminalActive) return
-        const payload: TerminalOutputPayload = {
-            sessionId: this.sessionId,
-            terminalId: 'agent',
-            data
+        this.agentTerminalPendingChunks.push(data)
+        this.agentTerminalPendingBytes += data.length
+        // High-watermark flow control: drop oldest queued output above 512 KiB
+        // so flooding PTY output cannot starve `/cli` heartbeats or RPCs.
+        while (
+            this.agentTerminalPendingBytes > AGENT_TERMINAL_MAX_PENDING_BYTES
+            && this.agentTerminalPendingHead < this.agentTerminalPendingChunks.length
+        ) {
+            const first = this.agentTerminalPendingChunks[this.agentTerminalPendingHead]!
+            const excess = this.agentTerminalPendingBytes - AGENT_TERMINAL_MAX_PENDING_BYTES
+            if (first.length <= excess) {
+                this.agentTerminalPendingBytes -= first.length
+                this.agentTerminalPendingChunks[this.agentTerminalPendingHead] = ''
+                this.agentTerminalPendingHead += 1
+            } else {
+                this.agentTerminalPendingChunks[this.agentTerminalPendingHead] = first.slice(excess)
+                this.agentTerminalPendingBytes -= excess
+                break
+            }
         }
-        this.socket.emit('agent-terminal:output', payload)
+        if (
+            this.agentTerminalPendingHead > 64
+            && this.agentTerminalPendingHead * 2 >= this.agentTerminalPendingChunks.length
+        ) {
+            this.agentTerminalPendingChunks = this.agentTerminalPendingChunks.slice(this.agentTerminalPendingHead)
+            this.agentTerminalPendingHead = 0
+        }
+        this.scheduleAgentTerminalFlush()
     }
 
-    private emitAgentTerminalLocalReplay(): void {
-        if (!this.agentTerminalLocalBuffer) return
+    private emitAgentTerminalLocalReplay(targetSocketId?: string): void {
+        const snapshot = this.agentTerminalLocalBuffer
+        if (!snapshot) return
         this.socket.emit('agent-terminal:output', {
             sessionId: this.sessionId,
             terminalId: 'agent',
-            data: this.agentTerminalLocalBuffer
+            data: snapshot,
+            ...(targetSocketId ? { targetSocketId } : {})
         })
     }
 
@@ -1524,7 +1815,8 @@ if (isReconnect) {
     resetAgentTerminal(): void {
         // New PTY → drop the previous screen from both the hub buffer and our
         // local copy so neither replays stale output.
-        this.agentTerminalLocalBuffer = ''
+        this.clearAgentTerminalLocalBuffer()
+        this.clearAgentTerminalPendingOutput()
         this.socket.emit('agent-terminal:reset', { sessionId: this.sessionId })
     }
 
@@ -1592,9 +1884,37 @@ if (isReconnect) {
         }, 'droppable')
     }
 
-    emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
-        if (localIds.length === 0) return
-        this.recordConsumedLocalIds(localIds, options)
+    private enqueuePendingConsumedAcks(
+        localIds: readonly string[],
+        options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }
+    ): void {
+        for (const id of localIds) {
+            if (!id) continue
+            const existing = this.pendingConsumedAcks.get(id)
+            const merged: { clearQueuedThinkingGrace?: boolean; steered?: boolean } = {}
+            if (existing?.clearQueuedThinkingGrace || options?.clearQueuedThinkingGrace) {
+                merged.clearQueuedThinkingGrace = true
+            }
+            if (existing?.steered || options?.steered) {
+                merged.steered = true
+            }
+            this.pendingConsumedAcks.delete(id)
+            this.pendingConsumedAcks.set(id, merged)
+            while (this.pendingConsumedAcks.size > ApiSessionClient.CONSUMED_LOCAL_ID_CAPACITY) {
+                const oldest = this.pendingConsumedAcks.keys().next().value
+                if (oldest === undefined) break
+                this.pendingConsumedAcks.delete(oldest)
+            }
+        }
+    }
+
+    private async sendMessagesConsumedWithAck(
+        localIds: string[],
+        options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }
+    ): Promise<void> {
+        if (localIds.length === 0 || this.state !== 'active' || !this.socket.connected) {
+            return
+        }
         // `clearQueuedThinkingGrace` is an opt-in signal for the hub to drop
         // the 15s queued-thinking grace immediately. Only synchronous handlers
         // that will never call `onThinkingChange(true)` (slash commands handled
@@ -1616,7 +1936,56 @@ if (isReconnect) {
         if (options?.steered) {
             payload.steered = true
         }
-        this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
+        try {
+            const response = await this.socket
+                .timeout(ApiSessionClient.MESSAGES_CONSUMED_ACK_TIMEOUT_MS)
+                .emitWithAck('messages-consumed', payload) as { ok?: boolean } | undefined
+            if (response && response.ok === false) {
+                logger.debug('[API] Hub rejected messages-consumed ack; keeping pending for retry', {
+                    sid: this.sessionId,
+                    count: localIds.length
+                })
+                return
+            }
+            for (const id of localIds) {
+                this.pendingConsumedAcks.delete(id)
+            }
+        } catch (error) {
+            // Timeout, disconnect, or legacy hub without ack support: never crash;
+            // keep localIds pending so reconnect flushes them cleanly.
+            logger.debug('[API] Failed to confirm messages-consumed ack; keeping pending for retry', error)
+        }
+    }
+
+    private flushPendingConsumedAcks(): void {
+        if (this.pendingConsumedAcks.size === 0 || this.state !== 'active' || !this.socket.connected) {
+            return
+        }
+        const groups = new Map<string, { localIds: string[]; options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean } }>()
+        for (const [localId, opts] of this.pendingConsumedAcks) {
+            const key = `${opts.clearQueuedThinkingGrace ? 1 : 0}:${opts.steered ? 1 : 0}`
+            let group = groups.get(key)
+            if (!group) {
+                const options = (opts.clearQueuedThinkingGrace || opts.steered) ? { ...opts } : undefined
+                group = { localIds: [], options }
+                groups.set(key, group)
+            }
+            group.localIds.push(localId)
+        }
+        for (const group of groups.values()) {
+            void this.sendMessagesConsumedWithAck(group.localIds, group.options)
+        }
+    }
+
+    emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
+        const normalized = Array.from(new Set(localIds.filter((id) => Boolean(id))))
+        if (normalized.length === 0) return
+        this.recordConsumedLocalIds(normalized, options)
+        if (this.state === 'closed') return
+        this.enqueuePendingConsumedAcks(normalized, options)
+        if (this.state === 'active' && this.socket.connected) {
+            void this.sendMessagesConsumedWithAck(normalized, options)
+        }
     }
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */
@@ -1897,7 +2266,7 @@ if (isReconnect) {
             let settled = false
             const cleanup = () => {
                 clearTimeout(timeout)
-                this.socket.off('connect', onConnect)
+                this.off('connection-start', onConnect)
             }
             const finish = (value: boolean) => {
                 if (settled) return
@@ -1908,7 +2277,7 @@ if (isReconnect) {
             const onConnect = () => finish(true)
             const timeout = setTimeout(() => finish(false), timeoutMs)
 
-            this.socket.on('connect', onConnect)
+            this.on('connection-start', onConnect)
 
             if (!this.awaitingMaterializedConnection) {
                 this.socket.connect()
@@ -2000,11 +2369,18 @@ if (isReconnect) {
         this.pendingOutboundEvents.length = 0
         this.pendingMessages.length = 0
         this.pendingHubPromptEchoes.length = 0
-        this.agentTerminalLocalBuffer = ''
+        this.pendingConsumedAcks.clear()
+        this.clearAgentTerminalLocalBuffer()
+        this.clearAgentTerminalPendingOutput()
         this.agentTerminalActive = false
         this.latestKeepAlive = null
         this.rpcHandlerManager.onSocketDisconnect()
         this.terminalManager.closeAll()
+        this.hubEntryUnsubscribe?.()
+        this.hubEntryUnsubscribe = null
+        if (this.ownsHubEntryManager) {
+            this.hubEntryManager.dispose()
+        }
         this.socket.disconnect()
     }
 }

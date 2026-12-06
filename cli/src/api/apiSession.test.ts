@@ -14,15 +14,19 @@ import { getProcessStartMarker } from '../utils/process'
 
 const socketHarness = vi.hoisted(() => ({
     sockets: [] as Array<{
+        url: string
+        options: Record<string, unknown>
         connected: boolean
         connectCalls: number
         connectImmediately: boolean
+        closed: boolean
         emitted: Array<{ event: string; args: unknown[] }>
         listeners: Map<string, Array<(...args: any[]) => void>>
         trigger: (event: string, ...args: any[]) => void
         triggerConnect: () => void
         triggerConnectError: () => void
         timeoutEmits: Array<{ event: string; ms: number }>
+        ackEmits: Array<{ event: string; ms: number; args: unknown[] }>
         emitWithAckImpl: (event: string, ...args: unknown[]) => Promise<unknown>
     }>
 }))
@@ -33,17 +37,21 @@ const axiosHarness = vi.hoisted(() => ({
 }))
 
 vi.mock('socket.io-client', () => ({
-    io: () => {
+    io: (url: string, options: Record<string, unknown> = {}) => {
         const state: (typeof socketHarness.sockets)[number] = {
+            url,
+            options,
             connected: false,
             connectCalls: 0,
             connectImmediately: true,
+            closed: false,
             emitted: [] as Array<{ event: string; args: unknown[] }>,
             listeners: new Map<string, Array<(...args: any[]) => void>>(),
             trigger: () => {},
             triggerConnect: () => {},
             triggerConnectError: () => {},
             timeoutEmits: [] as Array<{ event: string; ms: number }>,
+            ackEmits: [] as Array<{ event: string; ms: number; args: unknown[] }>,
             emitWithAckImpl: async () => ({})
         }
         state.trigger = (event: string, ...args: any[]) => {
@@ -82,6 +90,7 @@ vi.mock('socket.io-client', () => ({
             timeout: (ms: number) => ({
                 emitWithAck: async (event: string, ...args: unknown[]) => {
                     state.timeoutEmits.push({ event, ms })
+                    state.ackEmits.push({ event, ms, args })
                     let timer: ReturnType<typeof setTimeout> | undefined
                     try {
                         return await Promise.race([
@@ -106,6 +115,15 @@ vi.mock('socket.io-client', () => ({
             },
             disconnect: () => {
                 state.connected = false
+                return socket
+            },
+            close: () => {
+                state.connected = false
+                state.closed = true
+                return socket
+            },
+            removeAllListeners: () => {
+                state.listeners.clear()
                 return socket
             }
         }
@@ -487,6 +505,7 @@ describe('ApiSessionClient lazy materialization', () => {
         expect(socketHarness.sockets[0]?.emitted.map((entry) => entry.event)).toEqual([
             'message',
             'message',
+            'rpc-register',
             'session-alive'
         ])
         client.close()
@@ -607,6 +626,7 @@ describe('ApiSessionClient lazy materialization', () => {
             'message',
             'message',
             'session-end',
+            'rpc-register',
             'session-alive'
         ])
         client.close()
@@ -1129,7 +1149,7 @@ describe('ApiSessionClient incoming user messages', () => {
             const first = await queue.waitForMessagesAndGetAsString()
             expect(first?.items.map(item => item.localId)).toEqual(['invoked-X'])
             issued.push(...first!.items.map(item => item.localId!))
-            const ack = socket.emitted.find(event => event.event === 'messages-consumed')?.args[0]
+            const ack = socket.ackEmits.find(event => event.event === 'messages-consumed')?.args[0]
             expect(ack).toMatchObject({ sid: initial.sessionId, localIds: ['invoked-X'] })
             const persisted = runHub(`
                 const store = new Store(database);
@@ -2712,12 +2732,12 @@ describe('ApiSessionClient ACK closed loop and LRU isolation (#15)', () => {
 
             // Agent consumes M1 and emits messages-consumed (imagine this emit was lost on a half-open socket).
             client.emitMessagesConsumed(['lid-1'], { steered: true })
-            socket.emitted.length = 0
+            socket.ackEmits.length = 0
 
             // Hub replays M1 on reconnect because it never received the ACK.
             socket.trigger('update', { body: { t: 'new-message', message: msg } })
             expect(received).toHaveBeenCalledTimes(1)
-            expect(socket.emitted.filter((e) => e.event === 'messages-consumed').map((e) => e.args[0])).toEqual([
+            expect(socket.ackEmits.filter((e) => e.event === 'messages-consumed').map((e) => e.args[0])).toEqual([
                 { sid: '11111111-1111-4111-8111-111111111111', localIds: ['lid-1'], steered: true }
             ])
         } finally {
@@ -2735,12 +2755,12 @@ describe('ApiSessionClient ACK closed loop and LRU isolation (#15)', () => {
             const msg = remoteUser('hub-2', 1, 'lid-2')
             socket.trigger('update', { body: { t: 'new-message', message: msg } })
             expect(received).toHaveBeenCalledTimes(1)
-            socket.emitted.length = 0
+            socket.ackEmits.length = 0
 
             // Replayed before the agent has dequeued/consumed it: drop duplicate, do NOT falsely ACK.
             socket.trigger('update', { body: { t: 'new-message', message: msg } })
             expect(received).toHaveBeenCalledTimes(1)
-            expect(socket.emitted.filter((e) => e.event === 'messages-consumed')).toHaveLength(0)
+            expect(socket.ackEmits.filter((e) => e.event === 'messages-consumed')).toHaveLength(0)
         } finally {
             client.close()
         }
@@ -2767,9 +2787,12 @@ describe('ApiSessionClient ACK closed loop and LRU isolation (#15)', () => {
             socket.trigger('update', { body: { t: 'new-message', message: m1 } })
             expect(received).toHaveBeenCalledTimes(1)
             client.emitMessagesConsumed(['lid-m1'])
+            await vi.waitFor(() => {
+                expect((client as unknown as { pendingConsumedAcks: Map<string, unknown> }).pendingConsumedAcks.size).toBe(0)
+            })
 
             // Reconnect against an older hub that still returns 270 agent rows on backfill.
-            socket.emitted.length = 0
+            socket.ackEmits.length = 0
             socket.connected = false
             socket.trigger('disconnect', 'transport close')
             socket.triggerConnect()
@@ -2785,7 +2808,7 @@ describe('ApiSessionClient ACK closed loop and LRU isolation (#15)', () => {
             // Hub's session-alive replay arrives for M1: still deduped (runs=1) and re-ACKed.
             socket.trigger('update', { body: { t: 'new-message', message: m1 } })
             expect(received).toHaveBeenCalledTimes(1)
-            expect(socket.emitted.filter((e) => e.event === 'messages-consumed').map((e) => e.args[0])).toEqual([
+            expect(socket.ackEmits.filter((e) => e.event === 'messages-consumed').map((e) => e.args[0])).toEqual([
                 { sid: '11111111-1111-4111-8111-111111111111', localIds: ['lid-m1'] }
             ])
         } finally {
@@ -2812,10 +2835,10 @@ describe('ApiSessionClient ACK closed loop and LRU isolation (#15)', () => {
             expect(filter.seenIds.has('hub-old')).toBe(false)
             expect(received).toHaveBeenCalledTimes(261)
 
-            socket.emitted.length = 0
+            socket.ackEmits.length = 0
             socket.trigger('update', { body: { t: 'new-message', message: m1 } })
             expect(received).toHaveBeenCalledTimes(261)
-            expect(socket.emitted.filter((e) => e.event === 'messages-consumed').map((e) => e.args[0])).toEqual([
+            expect(socket.ackEmits.filter((e) => e.event === 'messages-consumed').map((e) => e.args[0])).toEqual([
                 { sid: '11111111-1111-4111-8111-111111111111', localIds: ['lid-old'] }
             ])
         } finally {
@@ -3044,6 +3067,285 @@ describe('ApiSessionClient updateAgentState ack timeout and reconnect', () => {
             client.close()
         } finally {
             vi.useRealTimers()
+        }
+    })
+})
+
+describe('ApiSessionClient messages-consumed ACK retry & pendingConsumedAcks flush (OPT-13)', () => {
+    it('routes sendUserMessage and sendAgentMessage localIds through emitMessagesConsumed with 5s ack timeout', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        socket.emitWithAckImpl = async () => ({ ok: true })
+        try {
+            client.sendUserMessage('hello from cli', undefined, 'user-lid-1')
+            client.sendAgentMessage({ type: 'text', text: 'hi' }, 'agent-lid-2')
+            await Promise.resolve()
+
+            // Neither call should bypass emitMessagesConsumed with a bare socket.emit.
+            expect(socket.emitted.filter((e) => e.event === 'messages-consumed')).toHaveLength(0)
+            const consumedEmits = socket.ackEmits.filter((e) => e.event === 'messages-consumed')
+            expect(consumedEmits).toEqual([
+                { event: 'messages-consumed', ms: 5_000, args: [{ sid: '11111111-1111-4111-8111-111111111111', localIds: ['user-lid-1'] }] },
+                { event: 'messages-consumed', ms: 5_000, args: [{ sid: '11111111-1111-4111-8111-111111111111', localIds: ['agent-lid-2'] }] }
+            ])
+        } finally {
+            client.close()
+        }
+    })
+
+    it('retains pendingConsumedAcks on { ok: false } or timeout (including legacy hub no-ack) and flushes on reconnect', async () => {
+        vi.useFakeTimers()
+        try {
+            socketHarness.sockets.length = 0
+            axiosHarness.get.mockResolvedValue({ data: { session: { metadataVersion: 0, metadata: null }, messages: [] } })
+            const client = new ApiSessionClient('token', createSession())
+            const socket = socketHarness.sockets[0]!
+
+            let phase: 'timeout' | 'reject' | 'ok' = 'timeout'
+            socket.emitWithAckImpl = async (event) => {
+                if (event !== 'messages-consumed') return {}
+                if (phase === 'timeout') return await new Promise(() => {})
+                if (phase === 'reject') return { ok: false }
+                return { ok: true }
+            }
+
+            // 1. Half-open / legacy hub timeout does not crash and retains lid-timeout.
+            client.emitMessagesConsumed(['lid-timeout'], { steered: true })
+            await vi.advanceTimersByTimeAsync(5_100)
+
+            // 2. Hub explicitly returns { ok: false } -> retains lid-rejected.
+            phase = 'reject'
+            client.emitMessagesConsumed(['lid-rejected'])
+            await vi.advanceTimersByTimeAsync(0)
+
+            // 3. Reconnect with healthy hub -> both pending acks flush and clear.
+            phase = 'ok'
+            socket.ackEmits.length = 0
+            socket.connected = false
+            socket.trigger('disconnect', 'transport close')
+            socket.triggerConnect()
+            await vi.advanceTimersByTimeAsync(0)
+
+            const flushed = socket.ackEmits.filter((e) => e.event === 'messages-consumed').map((e) => e.args[0])
+            expect(flushed).toContainEqual({ sid: '11111111-1111-4111-8111-111111111111', localIds: ['lid-timeout'], steered: true })
+            expect(flushed).toContainEqual({ sid: '11111111-1111-4111-8111-111111111111', localIds: ['lid-rejected'] })
+
+            // 4. Subsequent reconnect emits nothing because both were confirmed { ok: true }.
+            socket.ackEmits.length = 0
+            socket.connected = false
+            socket.trigger('disconnect', 'transport close')
+            socket.triggerConnect()
+            await vi.advanceTimersByTimeAsync(0)
+            expect(socket.ackEmits.filter((e) => e.event === 'messages-consumed')).toHaveLength(0)
+
+            client.close()
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('keeps terminals alive on transient disconnect, emits terminal:reattach on reconnect, and coalesces agent-terminal output (OPT-16)', async () => {
+        vi.useFakeTimers()
+        try {
+            socketHarness.sockets.length = 0
+            const client = new ApiSessionClient('token', createSession())
+            const socket = socketHarness.sockets.at(-1)!
+            socket.triggerConnect()
+
+            // Spy on terminalManager lifecycle hooks without spawning a real shell PTY.
+            const internals = client as unknown as {
+                terminalManager: {
+                    onDisconnect: () => void
+                    onReconnect: () => string[]
+                    closeAll: () => void
+                }
+            }
+            const onDisconnectSpy = vi.spyOn(internals.terminalManager, 'onDisconnect')
+            const closeAllSpy = vi.spyOn(internals.terminalManager, 'closeAll')
+            const onReconnectSpy = vi.spyOn(internals.terminalManager, 'onReconnect').mockReturnValue(['term-1', 'term-2'])
+
+            // Transient disconnect calls onDisconnect (NOT closeAll).
+            socket.connected = false
+            socket.trigger('disconnect', 'transport close')
+            expect(onDisconnectSpy).toHaveBeenCalledTimes(1)
+            expect(closeAllSpy).not.toHaveBeenCalled()
+
+            // Reconnect emits terminal:reattach with surviving terminal ids.
+            socket.emitted.length = 0
+            socket.triggerConnect()
+            expect(onReconnectSpy).toHaveBeenCalled()
+            expect(socket.emitted).toContainEqual({
+                event: 'terminal:reattach',
+                args: [{ sessionId: client.sessionId, terminalIds: ['term-1', 'term-2'] }]
+            })
+
+            // agent-terminal:refresh echoes targetSocketId on local replay for Hub unicast.
+            client.emitAgentTerminalOutput('screen-line-1\r\n')
+            socket.emitted.length = 0
+            socket.trigger('agent-terminal:refresh', { sessionId: client.sessionId, targetSocketId: 'viewer-99' })
+            expect(socket.emitted).toContainEqual({
+                event: 'agent-terminal:output',
+                args: [{
+                    sessionId: client.sessionId,
+                    terminalId: 'agent',
+                    data: 'screen-line-1\r\n',
+                    targetSocketId: 'viewer-99'
+                }]
+            })
+
+            // Live agent-terminal:output coalesces rapid chunks over 20ms window.
+            socket.emitted.length = 0
+            client.emitAgentTerminalOutput('part-1 ')
+            client.emitAgentTerminalOutput('part-2 ')
+            client.emitAgentTerminalOutput('part-3')
+            expect(socket.emitted.filter((e) => e.event === 'agent-terminal:output')).toHaveLength(0)
+            await vi.advanceTimersByTimeAsync(25)
+            const coalesced = socket.emitted.filter((e) => e.event === 'agent-terminal:output')
+            expect(coalesced).toHaveLength(1)
+            expect(coalesced[0]?.args[0]).toEqual({
+                sessionId: client.sessionId,
+                terminalId: 'agent',
+                data: 'part-1 part-2 part-3'
+            })
+
+            client.close()
+            expect(closeAllSpy).toHaveBeenCalledTimes(1)
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('rebuilds session socket on hub entry switch while preserving incomingFilter, consumedLocalIds, pendingConsumedAcks, pendingMessages, and routing REST backfill to the new entry (OPT-10)', async () => {
+        const { HubEntryManager, writeActiveHubEntryFile } = await import('./hubEntryManager')
+        const tmpDir = mkdtempSync(join(tmpdir(), 'hapi-session-failover-'))
+        const stateFile = join(tmpDir, 'active-hub-entry.json')
+        try {
+            socketHarness.sockets.length = 0
+            axiosHarness.get.mockReset()
+            axiosHarness.post.mockReset()
+
+            const manager = new HubEntryManager({
+                primaryUrl: 'https://primary.example/',
+                fallbackUrlsEnv: 'https://fallback-a.example/,https://fallback-b.example/',
+                enablePrimaryProbe: false,
+                stateFilePath: stateFile,
+                watchStateFile: false,
+            })
+
+            const client = new ApiSessionClient('token', createSession(), { hubEntryManager: manager })
+            const primarySocket = socketHarness.sockets.at(-1)!
+            expect(primarySocket.url).toBe('https://primary.example/cli')
+            expect(primarySocket.options.timeout).toBe(8_000)
+
+            // Receive a user prompt (seq=10, localId='loc-pending') while no callback is attached -> stays in pendingMessages
+            // and advance incomingFilter cursor to seq=10.
+            primarySocket.trigger('update', {
+                id: 'u-1',
+                seq: 1,
+                createdAt: Date.now(),
+                body: {
+                    t: 'new-message',
+                    sid: client.sessionId,
+                    message: {
+                        id: 'msg-10',
+                        seq: 10,
+                        localId: 'loc-pending',
+                        createdAt: Date.now(),
+                        content: { role: 'user', content: { type: 'text', text: 'queued before switch' } }
+                    }
+                }
+            })
+
+            // Mark another prompt as consumed while ACK fails/drops so it remains in consumedLocalIds & pendingConsumedAcks.
+            primarySocket.emitWithAckImpl = async () => ({ ok: false })
+            client.emitMessagesConsumed(['loc-consumed'], { clearQueuedThinkingGrace: true })
+            await Promise.resolve()
+
+            // Runner persists active-hub-entry.json switching to fallback-a, then signals wake() (SIGUSR2).
+            writeActiveHubEntryFile({
+                url: 'https://fallback-a.example',
+                primaryUrl: 'https://primary.example',
+                fallbackUrls: ['https://fallback-a.example', 'https://fallback-b.example'],
+                updatedAt: Date.now() + 1_000,
+                runnerPid: process.pid,
+            }, stateFile)
+
+            // Mock REST refreshMetadata + backfillMessages on the NEW entry!
+            axiosHarness.get.mockImplementation(async (url: string) => {
+                if (url.endsWith(`/cli/sessions/${encodeURIComponent(client.sessionId)}`)) {
+                    return { data: { session: { metadataVersion: 1, metadata: { path: '/tmp', host: 'test-host' } } } }
+                }
+                return {
+                    data: {
+                        messages: [
+                            // Duplicate of already-seen msg-10 (must be deduped by preserved incomingFilter!)
+                            {
+                                id: 'msg-10',
+                                seq: 10,
+                                localId: 'loc-pending',
+                                createdAt: Date.now(),
+                                content: { role: 'user', content: { type: 'text', text: 'queued before switch' } }
+                            },
+                            // Replay of already-consumed localId (must NOT re-enqueue, preserved consumedLocalIds!)
+                            {
+                                id: 'msg-11',
+                                seq: 11,
+                                localId: 'loc-consumed',
+                                createdAt: Date.now(),
+                                content: { role: 'user', content: { type: 'text', text: 'already consumed' } }
+                            },
+                            // Genuine new message arrived on fallback-a
+                            {
+                                id: 'msg-12',
+                                seq: 12,
+                                localId: 'loc-new',
+                                createdAt: Date.now(),
+                                content: { role: 'user', content: { type: 'text', text: 'arrived on fallback' } }
+                            }
+                        ]
+                    }
+                }
+            })
+
+            // Trigger SIGUSR2 wake() while connected -> syncs active-hub-entry.json and rebuilds socket!
+            client.wake()
+
+            expect(primarySocket.closed).toBe(true)
+            expect(socketHarness.sockets).toHaveLength(2)
+            const fallbackSocket = socketHarness.sockets[1]!
+            expect(fallbackSocket.url).toBe('https://fallback-a.example/cli')
+            expect(client.currentHubEntry()).toBe('https://fallback-a.example')
+
+            // Wait for async refreshMetadata + backfillMessages triggered by fallbackSocket connect
+            await vi.waitFor(() => {
+                const calledUrls = axiosHarness.get.mock.calls.map((call) => String(call[0]))
+                expect(calledUrls).toContain(`https://fallback-a.example/cli/sessions/${encodeURIComponent(client.sessionId)}`)
+                expect(calledUrls).toContain(`https://fallback-a.example/cli/sessions/${encodeURIComponent(client.sessionId)}/messages`)
+            })
+
+            // Pending consumed ACK was flushed onto the new fallback socket!
+            expect(fallbackSocket.ackEmits.some((e) =>
+                e.event === 'messages-consumed'
+                && (e.args[0] as { localIds?: string[] })?.localIds?.includes('loc-consumed')
+            )).toBe(true)
+
+            // Attach message consumer and verify preserved pendingMessages:
+            // msg-10 (original) + msg-12 (new), NO duplicate msg-10 and NO re-enqueued loc-consumed!
+            const delivered: Array<{ text: string; localId?: string }> = []
+            client.onUserMessage((msg, localId) => {
+                delivered.push({ text: msg.content.text, localId })
+            })
+            expect(delivered).toEqual([
+                { text: 'queued before switch', localId: 'loc-pending' },
+                { text: 'arrived on fallback', localId: 'loc-new' },
+            ])
+
+            client.close()
+            manager.dispose()
+        } finally {
+            const { rmSync } = await import('node:fs')
+            rmSync(tmpDir, { recursive: true, force: true })
         }
     })
 })

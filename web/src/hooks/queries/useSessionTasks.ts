@@ -106,11 +106,11 @@ export function useSessionTasks(api: ApiClient | null, sessionId: string): {
 } {
     const query = useQuery({
         queryKey: queryKeys.sessionTasks(sessionId),
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) {
                 throw new Error('API unavailable')
             }
-            return await api.listSessionTasks(sessionId)
+            return await api.listSessionTasks(sessionId, { signal })
         },
         enabled: Boolean(api),
         // `session-tasks-changed` on the SSE stream invalidates this; unprompted
@@ -147,11 +147,11 @@ export function useSessionTaskHistory(api: ApiClient | null, sessionId: string, 
 } {
     const query = useQuery({
         queryKey: queryKeys.sessionTaskHistory(sessionId),
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) {
                 throw new Error('API unavailable')
             }
-            return await api.listSessionTaskRuns(sessionId, SESSION_TASK_HISTORY_LIMIT)
+            return await api.listSessionTaskRuns(sessionId, SESSION_TASK_HISTORY_LIMIT, { signal })
         },
         enabled: Boolean(api) && enabled,
         staleTime: 15_000,

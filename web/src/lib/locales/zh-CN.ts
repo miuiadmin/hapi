@@ -47,6 +47,9 @@ export default {
   'message.loadFailed': '消息没能加载出来',
   'message.loadFailedHint': '网络可能不稳定，检查后重试。',
   'message.loadFailedLatest': '没能加载最新消息',
+  'message.loadOlderFailed': '加载更早消息失败',
+  'message.loadNewerFailed': '加载更新消息失败',
+  'message.loadContextFailed': '定位目标消息失败',
   'message.retrying': '正在重试…',
   'shareTurn.title': '将本轮对话分享为图片',
   'shareTurn.badge': '分享会话',
@@ -902,6 +905,12 @@ export default {
   'media.displayed.file': '展示文件',
   'media.displayed.header': '{label}：{fileName}',
   'media.displayed.unavailable': '{label}不可用：{error}',
+  'media.displayed.retry': '重试',
+  'media.displayed.error.timeout': '请求超时',
+  'media.displayed.error.gatewayTimeout': '等待会话响应超时（504）',
+  'media.displayed.error.offline': '会话暂时不可用（503）',
+  'media.displayed.error.network': '网络错误',
+  'media.displayed.error.generic': '媒体加载失败',
 
   // Tool card
   'tool.askQuestion': '其他',

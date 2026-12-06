@@ -22,9 +22,9 @@ export function useModelCatalogCalls(
 ) {
     return useQuery({
         queryKey: queryKeys.modelCatalogCalls(machineId),
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) throw new Error('API unavailable')
-            return await api.getModelCatalogCalls(machineId)
+            return await api.getModelCatalogCalls(machineId, { signal })
         },
         enabled: Boolean(api) && (options?.enabled ?? true),
         retry: false,
@@ -47,9 +47,9 @@ export function useModelCatalog(
     const enabled = Boolean(api) && (options?.enabled ?? true)
     return useQuery({
         queryKey: queryKeys.modelCatalog,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) throw new Error('API unavailable')
-            return await api.getModelCatalog()
+            return await api.getModelCatalog({ signal })
         },
         enabled,
         retry: false,

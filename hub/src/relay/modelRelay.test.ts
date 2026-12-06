@@ -154,13 +154,37 @@ const dirs: string[] = []
 const relays: ModelRelayService[] = []
 const live = new Set<FakeSocket>()
 
-function make(options: { dataDir?: string; maxCallMs?: number; tokenIdleMs?: number; isKnownMachine?: (machineId: string) => boolean; isMachineOnline?: (machineId: string) => boolean; machineName?: (machineId: string) => string | null; notify?: (message: string) => void | Promise<void> } = {}): Harness {
+function make(options: {
+    dataDir?: string
+    maxCallMs?: number
+    tokenIdleMs?: number
+    drainTimeoutMs?: number
+    pingMs?: number
+    pongTimeoutMs?: number
+    ackTimeoutMs?: number
+    ttfbTimeoutMs?: number
+    dataIdleTimeoutMs?: number
+    streamHighWaterMarkBytes?: number
+    maxWsBufferedBytes?: number
+    isKnownMachine?: (machineId: string) => boolean
+    isMachineOnline?: (machineId: string) => boolean
+    machineName?: (machineId: string) => string | null
+    notify?: (message: string) => void | Promise<void>
+} = {}): Harness {
     const clock = { now: 1_000_000 }
     const relay = new ModelRelayService({
         now: () => clock.now,
         ...(options.dataDir === undefined ? {} : { dataDir: options.dataDir }),
         ...(options.maxCallMs === undefined ? {} : { maxCallMs: options.maxCallMs }),
         ...(options.tokenIdleMs === undefined ? {} : { tokenIdleMs: options.tokenIdleMs }),
+        ...(options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: options.drainTimeoutMs }),
+        ...(options.pingMs === undefined ? {} : { pingMs: options.pingMs }),
+        ...(options.pongTimeoutMs === undefined ? {} : { pongTimeoutMs: options.pongTimeoutMs }),
+        ...(options.ackTimeoutMs === undefined ? {} : { ackTimeoutMs: options.ackTimeoutMs }),
+        ...(options.ttfbTimeoutMs === undefined ? {} : { ttfbTimeoutMs: options.ttfbTimeoutMs }),
+        ...(options.dataIdleTimeoutMs === undefined ? {} : { dataIdleTimeoutMs: options.dataIdleTimeoutMs }),
+        ...(options.streamHighWaterMarkBytes === undefined ? {} : { streamHighWaterMarkBytes: options.streamHighWaterMarkBytes }),
+        ...(options.maxWsBufferedBytes === undefined ? {} : { maxWsBufferedBytes: options.maxWsBufferedBytes }),
         ...(options.isKnownMachine === undefined ? {} : { isKnownMachine: options.isKnownMachine }),
         ...(options.isMachineOnline === undefined ? {} : { isMachineOnline: options.isMachineOnline }),
         ...(options.machineName === undefined ? {} : { machineName: options.machineName }),
@@ -222,12 +246,12 @@ const why = (row: ModelCallAuditRow) => ({ end: row.end, reason: row.reason, rea
 const MESSAGES = '/v1/messages'
 const BODY = '{"model":"qwen4-max"}'
 
-afterEach(() => {
+afterEach(async () => {
     for (const socket of live) {
         for (const relay of relays) relay.onClose(asSocket(socket), 1000, 'test over')
     }
     live.clear()
-    for (const relay of relays.splice(0)) relay.stopTimers()
+    for (const relay of relays.splice(0)) await relay.close()
     while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
 })
 
@@ -420,6 +444,7 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         const first = make({ dataDir: dir, tokenIdleMs: 60_000 })
         first.connect('m-work')
         const token = first.token('s1', 'm-home', [[WORK, 'claude'], [DS, 'dsh']])
+        await first.relay.flush()
         expect(existsSync(file)).toBe(true)
         expect(statSync(file).mode & 0o777).toBe(0o600)
         expect(existsSync(`${file}.tmp`)).toBe(false)
@@ -438,8 +463,34 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         expect((await refusal(await call(restarted, request(token, 'claude', HOME, MESSAGES), 'claude', HOME, MESSAGES))).status).toBe(403)
         // And it is still the session's to end.
         expect(restarted.relay.revokeSession('s1')).toBe(true)
+        await restarted.relay.flush()
         expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, sessions: [] })
         expect(restarted.relay.revokeSession('s1')).toBe(false)
+    })
+
+    it('skips rewriting the token file when sweep drops zero sessions (OPT-24d)', async () => {
+        const dir = dataDir()
+        const file = join(dir, 'model-relay-tokens.json')
+        const h = make({ dataDir: dir, tokenIdleMs: 60_000 })
+        h.token('active', 'm-home', [[HOME, 'claude']])
+        await h.relay.flush()
+        expect(existsSync(file)).toBe(true)
+
+        // Remove the file so any unexpected rewrite during a 0-drop sweep becomes observable.
+        rmSync(file)
+        expect(existsSync(file)).toBe(false)
+
+        h.clock.now += 10_000
+        h.relay.sweep()
+        await h.relay.flush()
+        expect(existsSync(file)).toBe(false)
+
+        // Once the session actually expires, sweep revokes it and schedules a write.
+        h.clock.now += 60_000
+        h.relay.sweep()
+        await h.relay.flush()
+        expect(existsSync(file)).toBe(true)
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, sessions: [] })
     })
 
     it('answers a runner that wants to open its relay socket: only with the hub\'s own token, and only for a machine of this hub', async () => {
@@ -728,6 +779,170 @@ describe('the entry a session calls', () => {
         h.relay.onMessage(asSocket(work), binaryFrame(1, 'late'))
         expect(rows(h).map((row) => [row.end, row.bytesOut])).toEqual([['ok', 0]])
     })
+
+    it('drains a replaced runner socket while in-flight streams finish, routes new calls to the new socket, and sends X-Accel-Buffering: no', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 5_000 })
+        const first = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+
+        // Start stream 1 on the first socket.
+        const res1 = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(res1.status).toBe(200)
+        expect(res1.headers.get('x-accel-buffering')).toBe('no')
+
+        // A newer connection for the same runner arrives while stream 1 is still in flight.
+        const second = h.connect('m-work')
+        // Previous socket must NOT be killed immediately while draining stream 1.
+        expect(first.closed).toBeNull()
+
+        // New calls route to the newer socket.
+        const res2 = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(res2.status).toBe(200)
+        expect(said(second).some((frame) => frame.t === 'open' && frame.id === 2)).toBe(true)
+
+        // Stream 1 finishes normally on the draining socket -> previous socket closes immediately with 4001.
+        h.relay.onMessage(asSocket(first), JSON.stringify({ t: 'head', id: 1, status: 200, headers: {} }))
+        h.relay.onMessage(asSocket(first), binaryFrame(1, 'hello'))
+        h.relay.onMessage(asSocket(first), JSON.stringify({ t: 'end', id: 1 }))
+        expect(first.closed).toEqual({ code: 4001, reason: 'replaced by a newer connection of the same runner' })
+        expect(await readAnswer(res1.body!)).toEqual({
+            frames: [
+                { type: MODEL_RELAY_FRAME.HEAD, payload: { status: 200, headers: {} } },
+                { type: MODEL_RELAY_FRAME.DATA, payload: 'hello' },
+                { type: MODEL_RELAY_FRAME.END, payload: {} },
+            ],
+            ended: true,
+        })
+
+        // Stream 2 finishes independently on the new socket.
+        h.relay.onMessage(asSocket(second), JSON.stringify({ t: 'head', id: 2, status: 200, headers: {} }))
+        h.relay.onMessage(asSocket(second), JSON.stringify({ t: 'end', id: 2 }))
+        expect((await readAnswer(res2.body!)).ended).toBe(true)
+        expect(second.closed).toBeNull()
+    })
+
+    it('force-closes a draining replaced socket with 4001 once drainTimeoutMs expires', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 40 })
+        const first = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const res1 = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(res1.status).toBe(200)
+
+        h.connect('m-work')
+        expect(first.closed).toBeNull()
+
+        await new Promise((resolve) => setTimeout(resolve, 80))
+        expect(first.closed).toEqual({ code: 4001, reason: 'replaced by a newer connection of the same runner' })
+        await res1.body!.cancel()
+    })
+
+    it('chunks request bodies larger than 64 KiB into 64 KiB binary frames (OPT-14)', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const largeBody = 'x'.repeat(200 * 1024)
+        const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: largeBody }), 'claude', WORK, MESSAGES)
+        expect(res.status).toBe(200)
+        const chunks = sent(work)
+        expect(chunks).toHaveLength(4)
+        expect(chunks.map((c) => c.byteLength - 4)).toEqual([65536, 65536, 65536, 8192])
+        const reassembled = chunks.map((c) => new TextDecoder().decode(c.subarray(4))).join('')
+        expect(reassembled).toBe(largeBody)
+        await res.body!.cancel()
+    })
+
+    it('a holder whose socket has too much waiting on it already is not handed a call — 503 before anything is sent; a frame Bun could not queue, or a socket that is gone, ends the call with an error frame and a row and closes the socket (OPT-14)', async () => {
+        const h = make({ tokenIdleMs: 60_000, maxWsBufferedBytes: 1024 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+
+        // getBufferedAmount > cap -> 503: refused as what would otherwise be dropped is, and nothing reaches the runner.
+        ;(work as unknown as { getBufferedAmount?: () => number }).getBufferedAmount = () => 2048
+        const crowded = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(await refusal(crowded)).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is overloaded" } } })
+        expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
+        expect(sent(work)).toEqual([])
+        expect(rows(h).map((row) => [row.end, row.reasonCode, row.provider])).toEqual([['refused', 'holder-frame-dropped', 'm-work']])
+        ;(work as unknown as { getBufferedAmount?: () => number }).getBufferedAmount = () => 0
+
+        // ws.send returns 0 (Bun dropped the frame): the session's answer has begun, so the call ends with an error frame, is written down, and the socket is closed for the runner to come back.
+        work.drop = 'all'
+        const resZero = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(resZero.status).toBe(200)
+        expect((await readAnswer(resZero.body!)).frames.map((frame) => frame.type)).toEqual([MODEL_RELAY_FRAME.ERROR])
+        expect(sent(work)).toEqual([])
+        expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+        expect(rows(h)[0]).toMatchObject({ end: 'error', reason: 'a frame to the holder was dropped', reasonCode: 'holder-frame-dropped', provider: 'm-work' })
+
+        // ws.send throws (the socket is gone): the same.
+        const again = h.connect('m-work')
+        again.send = (() => { throw new Error('broken pipe') }) as unknown as FakeSocket['send']
+        const resThrow = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(resThrow.status).toBe(200)
+        expect((await readAnswer(resThrow.body!)).frames.map((frame) => frame.type)).toEqual([MODEL_RELAY_FRAME.ERROR])
+        expect(again.closed?.code).toBe(4002)
+    })
+
+    it('enforces app-level ping/pong watchdog and replies pong to runner ping (OPT-14)', async () => {
+        const h = make({ tokenIdleMs: 60_000, pingMs: 25, pongTimeoutMs: 60 })
+        const work = h.connect('m-work')
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'ping', ts: 42 }))
+        expect(said(work)).toContainEqual({ t: 'pong', ts: 42 })
+
+        // Advance logical clock past pongTimeoutMs without receiving any pong -> watchdog closes with 4008.
+        h.clock.now += 100
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        expect(work.closed).toEqual({ code: 4008, reason: 'relay ping timeout' })
+    })
+
+    it('enforces tiered ack, ttfb, and dataIdle timeouts independently of keep-alive (OPT-14)', async () => {
+        // 1) ACK timeout
+        const h1 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 40, ttfbTimeoutMs: 500, dataIdleTimeoutMs: 500 })
+        const w1 = h1.connect('m-work')
+        const t1 = h1.token('s1', 'm-home', [[WORK, 'claude']])
+        const r1 = await call(h1, request(t1, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        const ans1 = await readAnswer(r1.body!, { timeoutMs: 1000 })
+        expect(ans1.ended).toBe(true)
+        expect(ans1.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
+        expect(said(w1).some((f) => f.t === 'abort' && f.reason === 'runner ack timeout')).toBe(true)
+
+        // 2) ACK received cancels ackTimer; TTFB timeout still catches missing HEAD
+        const h2 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 500 })
+        const w2 = h2.connect('m-work')
+        const t2 = h2.token('s1', 'm-home', [[WORK, 'claude']])
+        const r2 = await call(h2, request(t2, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        h2.relay.onMessage(asSocket(w2), JSON.stringify({ t: 'ack', id: 1 }))
+        const ans2 = await readAnswer(r2.body!, { timeoutMs: 1000 })
+        expect(ans2.ended).toBe(true)
+        expect(ans2.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
+        expect(said(w2).some((f) => f.t === 'abort' && String(f.reason).startsWith('ttfb timeout'))).toBe(true)
+
+        // 3) HEAD received cancels ttfbTimer; DATA idle timeout catches stalled stream
+        const h3 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 60 })
+        const w3 = h3.connect('m-work')
+        const t3 = h3.token('s1', 'm-home', [[WORK, 'claude']])
+        const r3 = await call(h3, request(t3, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        h3.relay.onMessage(asSocket(w3), JSON.stringify({ t: 'head', id: 1, status: 200, headers: {} }))
+        const ans3 = await readAnswer(r3.body!, { timeoutMs: 1000 })
+        expect(ans3.ended).toBe(true)
+        expect(ans3.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
+        expect(said(w3).some((f) => f.t === 'abort' && String(f.reason).startsWith('stream idle timeout'))).toBe(true)
+    })
+
+    it('aborts slow downstream stream when queued bytes breach streamHighWaterMarkBytes (OPT-14)', async () => {
+        const h = make({ tokenIdleMs: 60_000, streamHighWaterMarkBytes: 128 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200, headers: {} }))
+        // Push chunks without reading response.body so desiredSize goes below -128.
+        h.relay.onMessage(asSocket(work), binaryFrame(1, 'a'.repeat(300)))
+        h.relay.onMessage(asSocket(work), binaryFrame(1, 'b'.repeat(300)))
+        // The runner is told the session's call is off; the row says it was the hub's doing on the session's account — a cancel, not a failure of the runner's or the gateway's.
+        expect(said(work).some((f) => f.t === 'abort' && f.id === 1 && f.reason === 'cancelled by the session')).toBe(true)
+        expect(rows(h).map((row) => [row.end, row.reasonCode, row.reason])).toEqual([['cancelled', 'cancelled', 'caller too slow (backpressure limit exceeded)']])
+        await res.body!.cancel().catch(() => {})
+    })
 })
 
 describe('what the hub sends a runner', () => {
@@ -834,9 +1049,9 @@ describe('a relay socket that only looks open', () => {
         const work = h.connect('m-work')
         expect(h.relay.isConnected('m-work')).toBe(true)
         expect(h.relay.isConnected('m-none')).toBe(false)
-        // Beside its WebSocket ping — which no client shows to the runner — the hub says "still there?" as a frame the runner can see.
+        // Beside its WebSocket ping — which no client shows to the runner — the hub says "still there?" as a frame the runner can see, stamped with the hub's clock for the runner to send back.
         h.relay.pingSockets()
-        expect(said(work).at(-1)).toEqual({ t: 'ping' })
+        expect(said(work).at(-1)).toEqual({ t: 'ping', ts: h.clock.now })
         // Half a minute of silence is nothing.
         h.clock.now += 30_000
         h.relay.pingSockets()

@@ -11,8 +11,8 @@
  */
 
 import axios, { type AxiosInstance } from 'axios'
-import { configuration } from '@/configuration'
 import { getAuthToken } from '@/api/auth'
+import { getActiveHubBaseUrl } from '@/api/hubEntryManager'
 import { buildHubRequestHeaders } from '@/api/hubExtraHeaders'
 
 export type BotClientErrorCode =
@@ -42,7 +42,7 @@ export const BOT_AUTH_RECOVERY_HINT =
     'the session CLI credentials.'
 
 export function resolveBotApiUrl(apiUrl?: string): string {
-    const raw = (apiUrl ?? configuration.apiUrl).trim().replace(/\/+$/, '')
+    const raw = getActiveHubBaseUrl(apiUrl)
     if (!raw) {
         throw new BotClientError('bad_args', `HAPI API URL is empty. ${BOT_AUTH_RECOVERY_HINT}`)
     }

@@ -247,4 +247,44 @@ describe('deframingFetch: an answer that ends before any head', () => {
         expect(response).not.toBeNull()
         expect(response!.status).toBe(502)
     })
+
+    it('rejects with AbortError instead of returning HTTP 502 when init.signal aborts while awaiting HEAD (OPT-14)', async () => {
+        const hub = heldOpenHub()
+        const ac = new AbortController()
+        const pending = deframingFetch(hub.realFetch)('https://hub.example.com/x', { signal: ac.signal })
+        ac.abort(new DOMException('user cancelled', 'AbortError'))
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+        await vi.waitFor(() => expect(hub.state.cancelled).toBe(1))
+    })
+
+    it('rejects with AbortError when the underlying reader rejects with AbortError before HEAD (OPT-14)', async () => {
+        const abortErr = new DOMException('The operation was aborted.', 'AbortError')
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.error(abortErr)
+            },
+        })
+        const realFetch = (async () => new Response(stream, { status: 200, headers: RELAY_HEADERS })) as unknown as typeof fetch
+        await expect(deframingFetch(realFetch)('https://hub.example.com/x')).rejects.toMatchObject({ name: 'AbortError' })
+    })
+
+    it('decodes large multi-frame payloads efficiently with cursor buffer (OPT-14)', async () => {
+        const parts: Uint8Array[] = [head(200, { 'content-type': 'text/plain' })]
+        let expected = ''
+        for (let i = 0; i < 200; i++) {
+            const chunk = `chunk-${i}-${'a'.repeat(50)};`
+            expected += chunk
+            parts.push(data(chunk))
+        }
+        parts.push(end())
+        const combined = concat(parts)
+        // Deliver in uneven 137-byte slices to exercise compaction and growth.
+        const slices: Uint8Array[] = []
+        for (let off = 0; off < combined.byteLength; off += 137) {
+            slices.push(combined.subarray(off, Math.min(off + 137, combined.byteLength)))
+        }
+        const response = await deframingFetch(framedHub(slices).realFetch)('https://hub.example.com/x')
+        expect(response.status).toBe(200)
+        expect(await bodyText(response)).toBe(expected)
+    })
 })

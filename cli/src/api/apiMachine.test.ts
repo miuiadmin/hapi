@@ -51,7 +51,8 @@ vi.mock('../modules/common/opencodeSessions', () => ({
 }))
 
 // The relay socket to the hub: every client starts one, which in a test would open a real socket and look at this machine's key files.
-const startRunnerRelayMock = vi.hoisted(() => vi.fn((_deps: unknown) => ({ connected: () => false, stop: async () => {}, hubSocket: () => {} })))
+// Both hooks the client has for it are there: `hubSocket` (what the runner's own socket did) and `reconnect` (the hub entry changed).
+const startRunnerRelayMock = vi.hoisted(() => vi.fn((_deps: unknown) => ({ connected: () => false, stop: async () => {}, hubSocket: () => {}, reconnect: () => {} })))
 vi.mock('@/modelRelay/runnerRelay', () => ({
     startRunnerRelay: startRunnerRelayMock
 }))
@@ -1179,11 +1180,13 @@ describe('ApiMachineClient connect runner-state advertisement', () => {
             runnerState: { status: 'running', capabilities: { piExistingSessionResume: true } }
         })
         const socket = {
+            connected: false,
             on: vi.fn((event: string, handler: () => void) => {
                 if (event === 'connect') connectHandler = handler
             }),
             emit: vi.fn(),
             emitWithAck,
+            timeout: vi.fn(() => ({ emitWithAck })),
             close: vi.fn()
         }
         ioMock.mockReturnValue(socket)
@@ -1191,10 +1194,12 @@ describe('ApiMachineClient connect runner-state advertisement', () => {
         const client = new ApiMachineClient('cli-token', machine)
         try {
             client.connect()
+            socket.connected = true
             connectHandler()
             await vi.waitFor(() => {
                 expect(emitWithAck).toHaveBeenCalled()
             })
+            expect(socket.timeout).toHaveBeenCalledWith(5_000)
             expect(emitWithAck).toHaveBeenCalledWith('machine-update-state', expect.objectContaining({
                 runnerState: expect.objectContaining({
                     status: 'running',
@@ -1402,7 +1407,8 @@ describe('ApiMachineClient model catalog RPCs', () => {
             expect(startRunnerRelayMock).toHaveBeenCalledWith(expect.objectContaining({ machineId: machine.id }))
 
             // No plan: the entry all the same — a session started without a plan may be switched to a gateway of another
-            // machine later, and the plan the hub then sends is built on the entry this runner is on.
+            // machine later, and the plan the hub then sends is built on the entry this runner is on; and a session started
+            // while the runner is on a fallback entry starts on that working entry at once (OPT-10).
             await manager.handleRequest({
                 method: `${machine.id}:spawn-happy-session`,
                 params: JSON.stringify({ directory: workspaceRoot, agent: 'claude' }),
@@ -1466,6 +1472,97 @@ describe('ApiMachineClient model catalog RPCs', () => {
         } finally {
             client.shutdown()
             rmSync(workspaceRoot, { recursive: true, force: true })
+        }
+    })
+})
+
+describe('ApiMachineClient updateMachineMetadata & updateRunnerState timeout and shutdown guards (OPT-13)', () => {
+    beforeEach(() => {
+        ioMock.mockReset()
+    })
+
+    it('checks socket.connected and applies 5s ack timeout to machine-update-metadata and machine-update-state', async () => {
+        const machine = makeMachine('machine-ack-timeout')
+        const timeoutCalls: number[] = []
+        const emitWithAck = vi.fn(async (event: string) => {
+            if (event === 'machine-update-metadata') {
+                return { result: 'success', version: 2, metadata: { host: 'h', platform: 'darwin', happyCliVersion: '1.0.0' } }
+            }
+            return { result: 'success', version: 2, runnerState: { status: 'running' } }
+        })
+        const socket = {
+            connected: false,
+            on: vi.fn(),
+            emit: vi.fn(),
+            emitWithAck,
+            timeout: vi.fn((ms: number) => {
+                timeoutCalls.push(ms)
+                return { emitWithAck }
+            }),
+            close: vi.fn()
+        }
+        ioMock.mockReturnValue(socket)
+
+        const client = new ApiMachineClient('cli-token', machine)
+        try {
+            client.connect()
+
+            // While disconnected, updateMachineMetadata waits without calling emitWithAck,
+            // then sends with 5_000ms timeout once connected.
+            const metaPromise = client.updateMachineMetadata(() => ({
+                host: 'h',
+                platform: 'darwin',
+                happyCliVersion: '1.0.0'
+            }))
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            expect(emitWithAck).not.toHaveBeenCalled()
+
+            socket.connected = true
+            await metaPromise
+            expect(timeoutCalls).toContain(5_000)
+
+            await client.updateRunnerState(() => ({ status: 'running' }))
+            expect(emitWithAck).toHaveBeenCalledWith('machine-update-state', expect.anything())
+            expect(timeoutCalls.filter((ms) => ms === 5_000).length).toBeGreaterThanOrEqual(2)
+        } finally {
+            client.shutdown()
+        }
+    })
+
+    it('settles updateRunnerState within timeoutMs deadline and on shutdown when socket is half-open', async () => {
+        const machine = makeMachine('machine-shutdown-deadline')
+        const emitWithAck = vi.fn(() => new Promise(() => {})) // simulates a half-open socket that never acks
+        const socket = {
+            connected: true,
+            on: vi.fn(),
+            emit: vi.fn(),
+            emitWithAck,
+            timeout: vi.fn((_ms: number) => ({ emitWithAck })),
+            close: vi.fn()
+        }
+        ioMock.mockReturnValue(socket)
+
+        const client = new ApiMachineClient('cli-token', machine)
+        try {
+            client.connect()
+            const started = Date.now()
+            await client.updateRunnerState(() => ({ status: 'shutting-down' }), { timeoutMs: 80 })
+            expect(Date.now() - started).toBeLessThan(1_000)
+            expect(socket.timeout).toHaveBeenCalled()
+            expect(socket.timeout.mock.calls[0]![0]).toBeLessThanOrEqual(80)
+
+            // Also verify shutdown() aborts any in-flight updateMachineMetadata immediately.
+            const metaPromise = client.updateMachineMetadata(() => ({
+                host: 'h',
+                platform: 'darwin',
+                happyCliVersion: '1.0.0'
+            }))
+            const beforeShutdown = Date.now()
+            client.shutdown()
+            await metaPromise
+            expect(Date.now() - beforeShutdown).toBeLessThan(500)
+        } finally {
+            client.shutdown()
         }
     })
 })

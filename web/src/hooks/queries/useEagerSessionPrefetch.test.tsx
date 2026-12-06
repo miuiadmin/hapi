@@ -34,14 +34,22 @@ async function flush(ms = 0): Promise<void> {
     await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 }
 
-function setup(sessions: SessionSummary[], options: { eager?: boolean; baseline?: boolean } = {}) {
+function setup(sessions: SessionSummary[], options: { eager?: boolean; baseline?: boolean; sseConnected?: boolean } = {}) {
     const wrapper = ({ children }: PropsWithChildren) => (
         <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     )
     return renderHook(
-        ({ list, eager, baseline }: { list: SessionSummary[]; eager: boolean; baseline: boolean }) =>
-            useEagerSessionPrefetch(api, list, eager, baseline),
-        { wrapper, initialProps: { list: sessions, eager: options.eager ?? true, baseline: options.baseline ?? false } }
+        ({ list, eager, baseline, sseConnected }: { list: SessionSummary[]; eager: boolean; baseline: boolean; sseConnected: boolean }) =>
+            useEagerSessionPrefetch(api, list, eager, baseline, sseConnected),
+        {
+            wrapper,
+            initialProps: {
+                list: sessions,
+                eager: options.eager ?? true,
+                baseline: options.baseline ?? false,
+                sseConnected: options.sseConnected ?? false
+            }
+        }
     )
 }
 
@@ -78,9 +86,19 @@ describe('useEagerSessionPrefetch', () => {
 
         // The list refreshes (new array identity): fresh entries are not re-fetched.
         getSession.mockClear()
-        rerender({ list: [...list], eager: true, baseline: false })
+        rerender({ list: [...list], eager: true, baseline: false, sseConnected: false })
         await flush(1000)
         expect(getSession).not.toHaveBeenCalled()
+    })
+
+    it('skips re-fetching cached active sessions while SSE is healthy', async () => {
+        queryClient.setQueryData(queryKeys.session('busy-cached'), detail)
+        // Mark cache entry stale (>30s old) to prove SSE health skips the 30s re-fetch.
+        const list = [row('busy-cached', true), row('busy-uncached', true)]
+        setup(list, { eager: true, sseConnected: true })
+        await flush(1000)
+
+        expect(getSession.mock.calls.map(([id]) => id)).toEqual(['busy-uncached'])
     })
 
     it('is a no-op unless eager or baseline mode is on; baseline covers every row', async () => {
@@ -115,17 +133,35 @@ describe('useEagerSessionPrefetch', () => {
         expect(getSession).toHaveBeenCalledTimes(MAX_PREFETCH_IN_FLIGHT + 1)
     })
 
-    it('hands a slot back when a prefetch never settles, so the batch is not wedged', async () => {
-        const hanging = deferred<typeof detail>()
-        getSession.mockImplementation(() => hanging.promise)
-        setup([row('s1', true), row('s2', true), row('s3', true)])
+    it('aborts hung prefetches on watchdog timeout and enters backoff instead of tight-looping', async () => {
+        const signals: AbortSignal[] = []
+        getSession.mockImplementation((_id: string, opts?: { signal?: AbortSignal }) => {
+            if (opts?.signal) signals.push(opts.signal)
+            return new Promise((_resolve, reject) => {
+                opts?.signal?.addEventListener('abort', () => reject(opts.signal?.reason), { once: true })
+            })
+        })
+        const { rerender } = setup([row('s1', true), row('s2', true), row('s3', true)])
         await flush(200)
         expect(getSession).toHaveBeenCalledTimes(2)
+        expect(signals).toHaveLength(2)
+        expect(signals.every((s) => !s.aborted)).toBe(true)
 
-        // Both hang past the slot timeout; the batch then resumes one at a time.
+        // Watchdog expires at 20s: both hung requests are genuinely aborted and backoff prevents immediate s3.
         await flush(20_000)
+        expect(signals.every((s) => s.aborted)).toBe(true)
+        expect(getSession.mock.calls.map(([id]) => id)).toEqual(['s1', 's2'])
+
+        // Inside the 2nd-failure 5s backoff window, list refresh does not fire s3.
+        rerender({ list: [row('s3', true)], eager: true, baseline: false, sseConnected: false })
+        await flush(1_000)
+        expect(getSession).toHaveBeenCalledTimes(2)
+
+        // Once backoff clears, prefetch resumes cleanly.
+        await flush(4_500)
+        rerender({ list: [row('s3', true)], eager: true, baseline: false, sseConnected: false })
+        await flush(0)
         expect(getSession.mock.calls.map(([id]) => id)).toEqual(['s1', 's2', 's3'])
-        hanging.resolve(detail)
     })
 
     it('backs off after a failure instead of stacking requests on a dead connection', async () => {
@@ -139,25 +175,25 @@ describe('useEagerSessionPrefetch', () => {
         expect(getSession).toHaveBeenCalledTimes(1)
 
         // The list keeps refreshing (SSE replay, polling); none of it restarts prefetching.
-        rerender({ list: [row('s0', true), row('s1', true), row('s2', true)], eager: true, baseline: false })
+        rerender({ list: [row('s0', true), row('s1', true), row('s2', true)], eager: true, baseline: false, sseConnected: false })
         await flush(1000)
-        rerender({ list: [row('s1', true), row('s2', true)], eager: true, baseline: false })
+        rerender({ list: [row('s1', true), row('s2', true)], eager: true, baseline: false, sseConnected: false })
         await flush(500)
         expect(getSession).toHaveBeenCalledTimes(1)
 
         // Back-off over (2s for the first failure): the next refresh tries again…
         await flush(600)
-        rerender({ list: [row('s9', true), row('s1', true)], eager: true, baseline: false })
+        rerender({ list: [row('s9', true), row('s1', true)], eager: true, baseline: false, sseConnected: false })
         await flush(0)
         expect(getSession).toHaveBeenCalledTimes(2)
         // …and a second consecutive failure waits longer (5s) this time.
-        rerender({ list: [row('s8', true)], eager: true, baseline: false })
+        rerender({ list: [row('s8', true)], eager: true, baseline: false, sseConnected: false })
         await flush(3000)
-        rerender({ list: [row('s7', true)], eager: true, baseline: false })
+        rerender({ list: [row('s7', true)], eager: true, baseline: false, sseConnected: false })
         await flush(0)
         expect(getSession).toHaveBeenCalledTimes(2)
         await flush(2100)
-        rerender({ list: [row('s6', true)], eager: true, baseline: false })
+        rerender({ list: [row('s6', true)], eager: true, baseline: false, sseConnected: false })
         await flush(0)
         expect(getSession).toHaveBeenCalledTimes(3)
     })
@@ -170,18 +206,18 @@ describe('useEagerSessionPrefetch', () => {
 
         await flush(2100)
         getSession.mockResolvedValueOnce(detail)
-        rerender({ list: [row('s2', true)], eager: true, baseline: false })
+        rerender({ list: [row('s2', true)], eager: true, baseline: false, sseConnected: false })
         await flush(0)
         expect(getSession).toHaveBeenCalledTimes(2)
 
         // Next failure is a "first" failure again: 2s, not the third step (15s).
         getSession.mockRejectedValueOnce(new TypeError('Failed to fetch'))
         await flush(2100)
-        rerender({ list: [row('s3', true)], eager: true, baseline: false })
+        rerender({ list: [row('s3', true)], eager: true, baseline: false, sseConnected: false })
         await flush(0)
         expect(getSession).toHaveBeenCalledTimes(3)
         await flush(7000)
-        rerender({ list: [row('s4', true)], eager: true, baseline: false })
+        rerender({ list: [row('s4', true)], eager: true, baseline: false, sseConnected: false })
         await flush(0)
         expect(getSession).toHaveBeenCalledTimes(4)
     })
@@ -193,7 +229,7 @@ describe('useEagerSessionPrefetch', () => {
         expect(getSession).not.toHaveBeenCalled()
 
         onLine.mockReturnValue(true)
-        rerender({ list: [row('s1', true), row('s2', true)], eager: true, baseline: false })
+        rerender({ list: [row('s1', true), row('s2', true)], eager: true, baseline: false, sseConnected: false })
         await flush(1000)
         expect(getSession.mock.calls.map(([id]) => id).sort()).toEqual(['s1', 's2'])
     })

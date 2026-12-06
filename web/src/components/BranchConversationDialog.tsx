@@ -60,8 +60,9 @@ export function BranchConversationDialog(props: {
     ).filter((option) => branchRequestModel(option.value) !== undefined), [claudeModels.availableModels, claudeModels.catalogRevision, t])
     const codexModels = useQuery({
         queryKey: ['branch-models', props.machineId, 'codex'],
-        queryFn: async () => {
-            const result = await props.api.getMachineCodexModels(props.machineId)
+        queryFn: async ({ signal }) => {
+            // The request is dropped with the query (a switch of harness, the dialog closing).
+            const result = await props.api.getMachineCodexModels(props.machineId, { signal })
             if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
             return (result.models ?? []).map(item => ({ value: item.id, label: item.displayName }))
         },

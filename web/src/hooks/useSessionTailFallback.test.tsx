@@ -78,10 +78,10 @@ describe('useSessionTailFallback', () => {
         vi.useRealTimers()
     })
 
-    function render(sessionId: string | null) {
+    function render(sessionId: string | null, sseConnected = false) {
         return renderHook(
-            ({ id }) => useSessionTailFallback({ api, sessionId: id, queryClient }),
-            { initialProps: { id: sessionId } }
+            ({ id, connected }) => useSessionTailFallback({ api, sessionId: id, queryClient, sseConnected: connected }),
+            { initialProps: { id: sessionId, connected: sseConnected } }
         )
     }
 
@@ -165,15 +165,50 @@ describe('useSessionTailFallback', () => {
             return { sessions: [{ id: 'sess-1', active, thinking }] }
         }
 
-        it('syncs every tick while the session is busy', () => {
-            vi.mocked(queryClient.getQueryData).mockReturnValue(sessionRow(true, false))
-            render('sess-1')
+        it('syncs every 10s tick while SSE is down and the session is actively thinking', () => {
+            vi.mocked(queryClient.getQueryData).mockReturnValue(sessionRow(true, true))
+            render('sess-1', false)
 
             act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS) })
             act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS) })
 
             expect(syncTailMessages).toHaveBeenCalledTimes(2)
             expect(syncTailMessages).toHaveBeenCalledWith(api, 'sess-1', { ensureAfterCurrent: true })
+        })
+
+        it('throttles online-but-not-thinking (active && !thinking) sessions to 30s', () => {
+            vi.mocked(queryClient.getQueryData).mockReturnValue(sessionRow(true, false))
+            render('sess-1', false)
+
+            act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS) })
+            expect(syncTailMessages).toHaveBeenCalledTimes(1)
+
+            act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS) })
+            act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS) })
+            expect(syncTailMessages).toHaveBeenCalledTimes(1)
+
+            act(() => { vi.advanceTimersByTime(SESSION_TAIL_IDLE_MIN_GAP_MS) })
+            expect(syncTailMessages).toHaveBeenCalledTimes(2)
+        })
+
+        it('skips 10s fallback polling when SSE is healthy outside the wake grace window', () => {
+            vi.mocked(queryClient.getQueryData).mockReturnValue(sessionRow(true, true))
+            render('sess-1', true)
+
+            act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS * 4) })
+            expect(syncTailMessages).not.toHaveBeenCalled()
+
+            // Returning to foreground triggers immediate resync + opens wake grace window.
+            act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+            expect(syncTailMessages).toHaveBeenCalledTimes(1)
+
+            // 10s inside wake grace window allows one safety-net sync.
+            act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS) })
+            expect(syncTailMessages).toHaveBeenCalledTimes(2)
+
+            // Once wake grace window (15s) expires while SSE is healthy, polling stops again.
+            act(() => { vi.advanceTimersByTime(SESSION_TAIL_BUSY_TICK_MS * 3) })
+            expect(syncTailMessages).toHaveBeenCalledTimes(2)
         })
 
         it('throttles idle sessions to the idle gap', () => {

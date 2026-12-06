@@ -40,6 +40,10 @@ class ChatSettingsViewModel(
         write { it.copy(userMessageBackground = color) }
     }
 
+    fun setConciseView(enabled: Boolean) {
+        write { it.copy(conciseView = enabled) }
+    }
+
     private fun write(transform: (ChatSettings) -> ChatSettings) {
         scope.launch { prefs.update(transform) }
     }

@@ -6,24 +6,21 @@ import type { SendMessageInput } from '@/hooks/mutations/useSendMessage'
  * A message is accepted the moment it is sent: its row goes up and the composer is free for the
  * next one. Until the hub has answered its request, this device is the only one holding it, and a
  * second message typed behind a slow first one has not even left. A reload — or a phone discarding
- * the tab — used to lose such a message: its text was in neither the composer nor the hub, and the
- * row the page restored was dropped as one the hub did not know.
+ * the PWA process — used to lose such a message: its text was in neither the composer nor the hub,
+ * and the row the page restored was dropped as one the hub did not know.
  *
- * So a send is written here when it leaves the composer, and stays until its fate is this page's
+ * So a send is written here when it leaves the composer, and stays until its fate is this device's
  * no longer:
  *
  *  - the hub answered: the entry goes, the message is the hub's;
  *  - the request failed and the row stayed in the thread as a failed bubble: the entry stays,
- *    marked with the reason, and the bubble is brought back by a reload;
+ *    marked with the reason, and the bubble is brought back by a reload or PWA restart;
  *  - the text went back into the composer, the user cancelled the send, or dropped the failed
  *    row: the entry goes.
  *
- * A page mounted for the session finds what is still here and deals with it (see
- * `recoverSends` in useSendMessage): what was on its way goes out again under its own local id,
- * which the hub takes as the same message — unless its request had left this page before, when the
- * hub is asked first what became of it; what had failed comes back as a failed row.
- *
- * Kept for the tab, as the message window is: a reload finds it, another tab does not. At most
+ * Persisted to `localStorage` (with one-time migration from legacy `sessionStorage`, large inline
+ * image `previewUrl`s stripped before serialization, 500ms write debouncing with immediate flush
+ * on `pagehide` / `visibilitychange:hidden`, and cross-tab sync via the `storage` event). At most
  * SEND_OUTBOX_CAPACITY are kept. One more is not carried by dropping the oldest — that may be a
  * message the user has no other copy of: a send is refused before it leaves the composer instead
  * (see useSendMessage), which keeps it.
@@ -31,6 +28,10 @@ import type { SendMessageInput } from '@/hooks/mutations/useSendMessage'
 const STORAGE_KEY = 'hapi:send-outbox:v1'
 /** How many sends one page keeps here at most. */
 export const SEND_OUTBOX_CAPACITY = 50
+/** Write debounce interval (flushed immediately on `pagehide` / `visibilitychange:hidden`). */
+export const OUTBOX_PERSIST_DEBOUNCE_MS = 500
+/** Maximum inline `previewUrl` length kept when serializing to `localStorage`. */
+export const MAX_PERSISTED_PREVIEW_URL_CHARS = 32 * 1024
 
 export type OutboxedSend = {
     input: SendMessageInput
@@ -52,8 +53,20 @@ export type OutboxedSend = {
 let cache: OutboxedSend[] | null = null
 /** Counts the writes, for what is derived from the entries (see `sendOrderRank`): an entry can change in place. */
 let version = 0
+let pendingTimer: ReturnType<typeof setTimeout> | null = null
+let dirty = false
+let isPageHiding = false
+let lifecycleListenersInstalled = false
 
-function storage(): Storage | null {
+function localStore(): Storage | null {
+    try {
+        return typeof localStorage === 'undefined' ? null : localStorage
+    } catch {
+        return null
+    }
+}
+
+function legacySessionStore(): Storage | null {
     try {
         return typeof sessionStorage === 'undefined' ? null : sessionStorage
     } catch {
@@ -61,41 +74,219 @@ function storage(): Storage | null {
     }
 }
 
-function load(): OutboxedSend[] {
-    if (cache) return cache
+function parseEntriesRaw(raw: string | null): OutboxedSend[] {
+    if (!raw) return []
     let stored: unknown = null
     try {
-        stored = JSON.parse(storage()?.getItem(STORAGE_KEY) ?? '[]')
+        stored = JSON.parse(raw)
     } catch {
         stored = null
     }
-    cache = Array.isArray(stored)
-        ? stored.filter((entry): entry is OutboxedSend => Boolean(
-            entry && typeof entry === 'object'
-            && typeof (entry as OutboxedSend).input?.localId === 'string'
-            && typeof (entry as OutboxedSend).input?.sessionId === 'string'
-            && typeof (entry as OutboxedSend).input?.text === 'string'
-            && ((entry as OutboxedSend).failed === null || typeof (entry as OutboxedSend).failed === 'string')
-        ))
-        : []
-    return cache
+    if (!Array.isArray(stored)) return []
+    return stored.filter((entry): entry is OutboxedSend => Boolean(
+        entry && typeof entry === 'object'
+        && typeof (entry as OutboxedSend).input?.localId === 'string'
+        && typeof (entry as OutboxedSend).input?.sessionId === 'string'
+        && typeof (entry as OutboxedSend).input?.text === 'string'
+        && ((entry as OutboxedSend).failed === null || typeof (entry as OutboxedSend).failed === 'string')
+    ))
+}
+
+function sanitizeEntriesForPersistence(
+    entries: readonly OutboxedSend[],
+    maxPreviewChars: number
+): OutboxedSend[] {
+    return entries.map((entry) => {
+        const attachments = entry.input.attachments
+        if (!Array.isArray(attachments) || attachments.length === 0) {
+            return entry
+        }
+        let changed = false
+        const sanitizedAttachments = attachments.map((att) => {
+            if (typeof att.previewUrl === 'string' && att.previewUrl.length > maxPreviewChars) {
+                changed = true
+                const { previewUrl: _dropped, ...rest } = att
+                return rest
+            }
+            return att
+        })
+        if (!changed) return entry
+        return {
+            ...entry,
+            input: {
+                ...entry.input,
+                attachments: sanitizedAttachments
+            }
+        }
+    })
+}
+
+function persistEntriesToStorage(entries: readonly OutboxedSend[]): void {
+    const store = localStore()
+    if (!store) return
+    const strippedLarge = sanitizeEntriesForPersistence(entries, MAX_PERSISTED_PREVIEW_URL_CHARS)
+    try {
+        store.setItem(STORAGE_KEY, JSON.stringify(strippedLarge))
+        return
+    } catch {
+        // Quota exceeded: strip all inline previewUrl payloads and retry once.
+    }
+    try {
+        const strippedAll = sanitizeEntriesForPersistence(entries, 0)
+        store.setItem(STORAGE_KEY, JSON.stringify(strippedAll))
+    } catch {
+        // Full or blocked storage: the entry works for this page only, never throw.
+    }
 }
 
 const listeners = new Set<() => void>()
 
-function write(entries: OutboxedSend[]): void {
+function notifyListeners(): void {
+    for (const listener of [...listeners]) {
+        try {
+            listener()
+        } catch {
+            // Isolate listener errors
+        }
+    }
+}
+
+const OUTBOX_LIFECYCLE_TEARDOWN_SYMBOL = Symbol.for('__sendOutboxLifecycleTeardown')
+
+function ensureLifecycleListeners(): void {
+    if (lifecycleListenersInstalled || typeof window === 'undefined') return
+    lifecycleListenersInstalled = true
+
+    const g = globalThis as Record<symbol, (() => void) | undefined>
+    g[OUTBOX_LIFECYCLE_TEARDOWN_SYMBOL]?.()
+
+    const handlePageHide = () => {
+        isPageHiding = true
+        flushSendOutbox()
+    }
+    const handlePageShow = () => {
+        isPageHiding = false
+    }
+    const handleVisibilityChange = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            flushSendOutbox()
+        }
+    }
+    const handleStorage = (event: StorageEvent) => {
+        if (event.key !== null && event.key !== STORAGE_KEY) return
+        if (event.storageArea && event.storageArea !== localStore()) return
+        cache = parseEntriesRaw(event.newValue ?? localStore()?.getItem(STORAGE_KEY) ?? null)
+        version += 1
+        notifyListeners()
+    }
+
+    window.addEventListener('pagehide', handlePageHide)
+    window.addEventListener('pageshow', handlePageShow)
+    window.addEventListener('storage', handleStorage)
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange)
+    }
+
+    g[OUTBOX_LIFECYCLE_TEARDOWN_SYMBOL] = () => {
+        if (pendingTimer !== null) {
+            clearTimeout(pendingTimer)
+            pendingTimer = null
+        }
+        dirty = false
+        window.removeEventListener('pagehide', handlePageHide)
+        window.removeEventListener('pageshow', handlePageShow)
+        window.removeEventListener('storage', handleStorage)
+        if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', handleVisibilityChange)
+        }
+        lifecycleListenersInstalled = false
+    }
+}
+
+function load(): OutboxedSend[] {
+    ensureLifecycleListeners()
+    if (cache) return cache
+
+    let entries: OutboxedSend[] = []
+    try {
+        entries = parseEntriesRaw(localStore()?.getItem(STORAGE_KEY) ?? null)
+    } catch {
+        entries = []
+    }
+
+    // One-time backward-compatible migration of legacy sessionStorage outbox entries.
+    try {
+        const legacyStore = legacySessionStore()
+        const legacyRaw = legacyStore?.getItem(STORAGE_KEY) ?? null
+        if (legacyRaw !== null) {
+            const legacyEntries = parseEntriesRaw(legacyRaw)
+            const seen = new Set(entries.map((entry) => `${entry.input.sessionId}\u0000${entry.input.localId}`))
+            let migratedAny = false
+            for (const entry of legacyEntries) {
+                const key = `${entry.input.sessionId}\u0000${entry.input.localId}`
+                if (!seen.has(key)) {
+                    seen.add(key)
+                    entries.push(entry)
+                    migratedAny = true
+                }
+            }
+            if (migratedAny) {
+                persistEntriesToStorage(entries)
+            }
+            legacyStore?.removeItem(STORAGE_KEY)
+        }
+    } catch {
+        // Ignore legacy migration errors
+    }
+
+    cache = entries
+    return cache
+}
+
+function shouldFlushImmediately(): boolean {
+    if (isPageHiding) return true
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return true
+    }
+    return false
+}
+
+/**
+ * Immediately flushes any pending debounced outbox write to `localStorage`.
+ * Called automatically on `pagehide` and `visibilitychange:hidden`.
+ */
+export function flushSendOutbox(): void {
+    if (pendingTimer !== null) {
+        clearTimeout(pendingTimer)
+        pendingTimer = null
+    }
+    if (!dirty || !cache) return
+    dirty = false
+    persistEntriesToStorage(cache)
+}
+
+function write(entries: OutboxedSend[], immediate = false): void {
+    ensureLifecycleListeners()
     cache = entries
     version += 1
-    try {
-        storage()?.setItem(STORAGE_KEY, JSON.stringify(entries))
-    } catch {
-        // Full or blocked storage: the entry works for this page only.
+    dirty = true
+    if (immediate || shouldFlushImmediately()) {
+        flushSendOutbox()
+    } else {
+        if (pendingTimer !== null) {
+            clearTimeout(pendingTimer)
+        }
+        pendingTimer = setTimeout(() => {
+            pendingTimer = null
+            flushSendOutbox()
+        }, OUTBOX_PERSIST_DEBOUNCE_MS)
     }
-    for (const listener of [...listeners]) listener()
+    notifyListeners()
 }
 
 /** Told whenever an entry is added or goes: whether the page is full may have changed. */
 export function subscribeSendOutbox(listener: () => void): () => void {
+    ensureLifecycleListeners()
     listeners.add(listener)
     return () => {
         listeners.delete(listener)
@@ -235,13 +426,19 @@ export function failedSends(sessionId: string): ReadonlySet<string> {
     return sendLine(sessionId).failed
 }
 
-/** Test seam: the page is reloaded, so the next read comes back from storage. */
+/** Test seam: the page is reloaded (flushing pending debounced writes as `pagehide` does), so the next read comes back from storage. */
 export function reloadSendOutboxForTests(): void {
+    flushSendOutbox()
     cache = null
     version += 1
 }
 
 /** Test seam: nothing is waiting. */
 export function resetSendOutbox(): void {
-    write([])
+    try {
+        legacySessionStore()?.removeItem(STORAGE_KEY)
+    } catch {
+        // Ignore storage errors
+    }
+    write([], true)
 }

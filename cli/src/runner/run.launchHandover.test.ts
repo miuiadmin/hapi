@@ -292,14 +292,17 @@ describe('the runner hands a session its launch plan on standard input', () => {
         expect(options.env[HAPI_HUB_ENTRY_ENV]).toBe(configuration.apiUrl)
         expect(HAPI_HUB_ENTRIES_ENV in options.env).toBe(false)
 
-        // Nothing to name (no entry given, no ring): nothing named.
+        // No entry given — a session the runner's control server starts: the runner's own is named all the
+        // same, the one its entry manager is on (OPT-10), so that it starts on the entry that works; and with
+        // the primary entry alone there is no table.
         const bare = makeFakeChild(7102)
         mocks.spawnHappyCLI.mockImplementation(() => bare)
         const bareSpawn = handlers.spawnSession({ directory: home, agent: 'claude', existingSessionId: 'sess-bare' })
         await confirmSpawn(bareSpawn, 'sess-bare', 7102)
         const bareOptions = mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions
-        expect(HAPI_HUB_ENTRY_ENV in bareOptions.env).toBe(false)
+        expect(bareOptions.env[HAPI_HUB_ENTRY_ENV]).toBe(configuration.apiUrl)
         expect(HAPI_HUB_ENTRIES_ENV in bareOptions.env).toBe(false)
+        expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in bareOptions.env).toBe(false)
         expect(bareOptions.stdio).toEqual(['ignore', 'pipe', 'pipe'])
     })
 

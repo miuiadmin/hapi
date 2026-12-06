@@ -3,6 +3,7 @@ import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 import { Store, type StoredSession } from '../../../store'
 import type { SyncEvent } from '../../../sync/syncEngine'
 import type { CliSocketWithData } from '../../socketTypes'
+import { appendAgentTerminalOutput, getAgentTerminalReplay } from '../../agentTerminalBuffer'
 import { registerSessionHandlers } from './sessionHandlers'
 
 class FakeSocket {
@@ -1004,5 +1005,22 @@ describe('messages-consumed optional receipt callback', () => {
             store.recordMessagesConsumed = original
             store.close()
         }
+    })
+
+    it('clears agentTerminalBuffer on session-end to prevent memory leaks (OPT-16)', () => {
+        const store = new Store(':memory:')
+        const session = store.sessions.getOrCreateSession('agent-buf-cleanup', { path: '/tmp' }, null, 'default')
+        const socket = new FakeSocket()
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {
+            store,
+            resolveSessionAccess: () => ({ ok: true, value: session }),
+            emitAccessError: () => {}
+        })
+        appendAgentTerminalOutput(session.id, 'agent-screen-output')
+        expect(getAgentTerminalReplay(session.id)).toBe('agent-screen-output')
+
+        socket.trigger('session-end', { sid: session.id, time: Date.now() })
+        expect(getAgentTerminalReplay(session.id)).toBe('')
+        store.close()
     })
 })

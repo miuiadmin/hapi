@@ -43,7 +43,7 @@ it('does not let a delayed REST snapshot undo newer user input from SSE', async 
     expect(data.sessions[0]!.lastUserMessageAt).toBe(300)
     // The list query always asks for the compact projection — every list
     // consumer tolerates omitted default fields (audited slim contract).
-    expect(getSessions).toHaveBeenCalledWith({ view: 'slim' })
+    expect(getSessions).toHaveBeenCalledWith(expect.objectContaining({ view: 'slim', signal: expect.any(AbortSignal) }))
 })
 
 it('tolerates slim rows: absent default fields sort and merge like their defaults', async () => {
@@ -64,7 +64,7 @@ it('tolerates slim rows: absent default fields sort and merge like their default
     const data = client.getQueryData<SessionsResponse>(queryKeys.sessions)!
     expect(data.sessions.map(s => s.id)).toEqual(['slim'])
     expect(data.sessions[0]!.contentRevision).toBe(0)
-    expect(getSessions).toHaveBeenCalledWith({ view: 'slim' })
+    expect(getSessions).toHaveBeenCalledWith(expect.objectContaining({ view: 'slim', signal: expect.any(AbortSignal) }))
 })
 
 // Adaptive eager interval: fast when any session is active/thinking, slow when idle.

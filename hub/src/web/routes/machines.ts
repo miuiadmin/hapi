@@ -20,6 +20,7 @@ import { readAgentQuotaAutoRefreshEnabled } from '../../config/agentQuotaAutoRef
 import type { Machine, SyncEngine } from '../../sync/syncEngine'
 import { RpcTargetMissingError, RpcTimeoutError } from '../../sync/rpcGateway'
 import type { WebAppEnv } from '../middleware/auth'
+import { jsonWithWeakEtag } from '../weakEtag'
 import { requireMachine } from './guards'
 import {
     QueryUsageRequestSchema,
@@ -85,7 +86,7 @@ export function createMachinesRoutes(
 
         const namespace = c.get('namespace')
         const machines = engine.getOnlineMachinesByNamespace(namespace)
-        return c.json({ machines })
+        return jsonWithWeakEtag(c, { machines })
     })
 
     app.get('/machines/:id/usage-query/settings', async (c) => {
@@ -516,7 +517,8 @@ export function createMachinesRoutes(
         }
 
         try {
-            return c.json(await engine.listDshModelsForMachine(machineId))
+            const result = await engine.listDshModelsForMachine(machineId)
+            return result.success === false ? c.json(result) : jsonWithWeakEtag(c, result)
         } catch (error) {
             if (error instanceof RpcTargetMissingError) {
                 return c.json({

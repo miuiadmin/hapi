@@ -1,5 +1,6 @@
 import React from 'react'
 import { sanitizeTelemetryText, telemetryFingerprint } from '@hapi/protocol/telemetry'
+import { activateWaitingServiceWorkerAndReload } from '@/lib/lazyWithRetry'
 import { captureEvent } from './queue'
 
 /**
@@ -85,9 +86,13 @@ export class TelemetryErrorBoundary extends React.Component<Props, State> {
                     type="button"
                     onClick={() => {
                         try {
-                            window.location.reload()
+                            void activateWaitingServiceWorkerAndReload()
                         } catch {
-                            // fail-silent
+                            try {
+                                window.location.reload()
+                            } catch {
+                                // fail-silent
+                            }
                         }
                     }}
                     style={{

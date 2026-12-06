@@ -13,6 +13,7 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import app.hapi.companion.ui.components.HapiIcons
 import androidx.compose.material3.RadioButton
 import app.hapi.companion.ui.components.Text
@@ -36,6 +37,7 @@ import app.hapi.protocol.wire.TranscriptionProviderInfo
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.theme.hapi
 
 
@@ -70,6 +72,8 @@ fun SettingsGeneralScreen(
     val githubPrAwarenessPending by viewModel.githubPrAwarenessPending.collectAsState()
     val githubPrAwarenessError by viewModel.githubPrAwarenessError.collectAsState()
     val dictationState by dictation.state.collectAsState()
+    val fallbackUrls by viewModel.fallbackUrls.collectAsState()
+    val activeBaseUrl by viewModel.activeBaseUrl.collectAsState()
 
     LaunchedEffect(dictation) { dictation.start() }
     val cursorRetry by viewModel.cursorRetry.collectAsState()
@@ -78,6 +82,10 @@ fun SettingsGeneralScreen(
         theme = theme,
         language = language,
         hubUrl = viewModel.hubUrl,
+        activeBaseUrl = activeBaseUrl,
+        fallbackUrls = fallbackUrls,
+        canEditFallbackUrls = viewModel.canEditFallbackUrls,
+        onSaveFallbackUrls = viewModel::updateFallbackUrlsInput,
         hubInfo = hubInfo,
         isOwner = isOwner,
         hubSettings = hubSettings,
@@ -110,6 +118,10 @@ internal fun SettingsGeneralContent(
     theme: ThemeSettings,
     language: AppLanguage,
     hubUrl: String,
+    activeBaseUrl: String = hubUrl,
+    fallbackUrls: List<String> = emptyList(),
+    canEditFallbackUrls: Boolean = false,
+    onSaveFallbackUrls: (String) -> Unit = {},
     hubInfo: HubInfoState,
     isOwner: Boolean,
     hubSettings: HubSettingsState?,
@@ -135,6 +147,7 @@ internal fun SettingsGeneralContent(
 ) {
     var showDictationProviderDialog by rememberSaveable { mutableStateOf(false) }
     var showDictationLanguageDialog by rememberSaveable { mutableStateOf(false) }
+    var showFallbackUrlsDialog by rememberSaveable { mutableStateOf(false) }
 
     SettingsPage(
         title = stringResource(R.string.settings_category_general),
@@ -449,9 +462,46 @@ internal fun SettingsGeneralContent(
                     null
                 },
             )
+            if (canEditFallbackUrls) {
+                SettingsDivider()
+                val activeNote = if (activeBaseUrl != hubUrl) {
+                    stringResource(R.string.settings_hub_fallback_active_note, activeBaseUrl)
+                } else {
+                    stringResource(R.string.settings_hub_fallback_urls_description)
+                }
+                SettingsRow(
+                    label = stringResource(R.string.settings_hub_fallback_urls),
+                    value = if (fallbackUrls.isEmpty()) {
+                        stringResource(R.string.settings_hub_fallback_urls_none)
+                    } else {
+                        fallbackUrls.joinToString(", ")
+                    },
+                    description = activeNote,
+                    onClick = { showFallbackUrlsDialog = true },
+                    trailing = {
+                        Icon(
+                            imageVector = HapiIcons.Chevron,
+                            contentDescription = null,
+                            tint = MaterialTheme.hapi.hint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+            }
             SettingsDivider()
             app.hapi.companion.ui.components.PrivacyPolicyLink()
         }
+    }
+
+    if (showFallbackUrlsDialog) {
+        FallbackUrlsDialog(
+            initialValue = fallbackUrls.joinToString(", "),
+            onSave = { input ->
+                showFallbackUrlsDialog = false
+                onSaveFallbackUrls(input)
+            },
+            onDismiss = { showFallbackUrlsDialog = false },
+        )
     }
 
     if (showDictationProviderDialog) {
@@ -479,6 +529,44 @@ internal fun SettingsGeneralContent(
 }
 
 // ---------------------------------------------------------------- dialogs --
+
+/** Dialog to configure comma-separated fallback origins for multi-URL failover (OPT-20). */
+@Composable
+private fun FallbackUrlsDialog(
+    initialValue: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draft by rememberSaveable(initialValue) { mutableStateOf(initialValue) }
+    HapiAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_hub_fallback_urls)) },
+        text = {
+            Column {
+                Text(
+                    text = stringResource(R.string.settings_hub_fallback_urls_dialog_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = { Text(stringResource(R.string.settings_hub_fallback_urls_placeholder)) },
+                    singleLine = false,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            HapiDialogConfirmButton(stringResource(R.string.settings_save), onClick = { onSave(draft) })
+        },
+        dismissButton = {
+            HapiDialogDismissButton(stringResource(R.string.settings_cancel), onClick = onDismiss)
+        },
+    )
+}
 
 /** Transcription provider picker — the hub's standard-capable entries only. */
 @Composable

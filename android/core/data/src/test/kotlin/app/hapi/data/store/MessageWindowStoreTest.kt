@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -781,5 +782,248 @@ class MessageWindowStoreTest {
         assertEquals(merged.content, state.messages.first { it.id == "call-row" }.wire.content)
         assertEquals(false, state.pendingGapRecovery)
         assertNull(state.warning)
+    }
+
+    // --------------------------------------------------- OPT-19 tests --
+
+    @Test
+    fun `OPT-19 cold open sends minConversation=1 and skips empty after on immediate gap recovery`() = runTest {
+        val api = GatedMessagesApi()
+        val store = MessageWindowStore("cold-opt19", api, backgroundScope)
+
+        val coldSync = launch { store.syncTail() }
+        runCurrent()
+        assertEquals(
+            listOf<MessagesQuery>(MessagesQuery.Latest(limit = INITIAL_PAGE_SIZE, minConversation = 1)),
+            api.requests,
+        )
+        val row1 = agentRow("m-1", 1, 1000).copy(rowHash = "h-1")
+        api.release(latestPage(listOf(row1), epoch = 2, hasMore = true))
+        coldSync.join()
+
+        // Immediate gap recovery right after cold open skips the 0-row After request
+        // and proceeds directly to manifest reconciliation (saving 1 RTT).
+        val gap = launch { store.recoverAfterGapResume() }
+        runCurrent()
+        assertEquals(2, api.requests.size)
+        assertEquals(
+            MessagesQuery.Manifest(limit = PAGE_SIZE, knownEpoch = 2, manifestAnyEpoch = true),
+            api.requests[1],
+        )
+        api.release(
+            MessagesResponse(
+                messages = emptyList(),
+                page = MessagesPage(
+                    direction = "latest",
+                    limit = 200,
+                    epoch = 2,
+                    reset = false,
+                    nextBeforeSeq = 1,
+                    nextBeforeAt = 1000,
+                    snapshotHeadSeq = 1,
+                    snapshotHeadAt = 1000,
+                    hasMore = false,
+                    rowHashes = listOf(app.hapi.protocol.wire.RowHashEntry("m-1", "h-1")),
+                ),
+            ),
+        )
+        gap.join()
+
+        // Zero ByIds request needed when all hashes matched!
+        assertEquals(2, api.requests.size)
+        assertEquals(listOf("m-1"), store.state.value.messages.map { it.id })
+        assertNull(store.state.value.warning)
+    }
+
+    @Test
+    fun `OPT-19 cached re-entry manifest fetches only changed and new rows by ids and drops deleted rows`() = runTest {
+        val cached1 = agentRow("m-1", 1, 1000).copy(rowHash = "h-1")
+        val cached2 = agentRow("m-2", 2, 2000).copy(rowHash = "h-2-old")
+        val cachedDeleted = agentRow("m-deleted", 3, 3000).copy(rowHash = "h-del")
+        val initial = MessageWindowState(
+            sessionId = "reentry",
+            epoch = 5,
+            hasMore = false,
+            oldestPosition = MessagePosition(1000, 1),
+            newestPosition = MessagePosition(3000, 3),
+            messages = listOf(cached1, cached2, cachedDeleted).map { it.asWindowMessage() },
+        )
+        val api = GatedMessagesApi()
+        val store = MessageWindowStore("reentry", api, backgroundScope, initialState = initial)
+
+        // Cached re-entry sets preferLatestOnActivation = true.
+        store.activate()
+        assertTrue(store.state.value.preferLatestOnActivation)
+
+        val sync = launch { store.syncTail() }
+        runCurrent()
+        assertEquals(
+            listOf<MessagesQuery>(
+                MessagesQuery.Manifest(limit = PAGE_SIZE, knownEpoch = 5, manifestAnyEpoch = true),
+            ),
+            api.requests,
+        )
+
+        // Manifest under moved epoch 6: m-1 unchanged, m-2 modified, m-deleted removed, m-4 added.
+        api.release(
+            MessagesResponse(
+                messages = emptyList(),
+                page = MessagesPage(
+                    direction = "latest",
+                    limit = 200,
+                    epoch = 6,
+                    reset = false,
+                    nextBeforeSeq = 1,
+                    nextBeforeAt = 1000,
+                    snapshotHeadSeq = 4,
+                    snapshotHeadAt = 4000,
+                    hasMore = false,
+                    rowHashes = listOf(
+                        app.hapi.protocol.wire.RowHashEntry("m-1", "h-1"),
+                        app.hapi.protocol.wire.RowHashEntry("m-2", "h-2-new"),
+                        app.hapi.protocol.wire.RowHashEntry("m-4", "h-4"),
+                    ),
+                ),
+            ),
+        )
+        runCurrent()
+
+        // Store requests ONLY the 2 changed/new ids, NOT m-1!
+        assertEquals(2, api.requests.size)
+        assertEquals(
+            MessagesQuery.ByIds(limit = PAGE_SIZE, knownEpoch = 6, ids = listOf("m-2", "m-4")),
+            api.requests[1],
+        )
+
+        val updated2 = agentRow("m-2", 2, 2000).copy(
+            rowHash = "h-2-new",
+            content = buildJsonObject {
+                put("role", "agent")
+                put("content", buildJsonObject {
+                    put("type", "codex")
+                    put("data", buildJsonObject {
+                        put("type", "message")
+                        put("message", "m-2-updated")
+                    })
+                })
+            },
+        )
+        val added4 = agentRow("m-4", 4, 4000).copy(rowHash = "h-4")
+        api.release(latestPage(listOf(updated2, added4), epoch = 6))
+        sync.join()
+
+        val state = store.state.value
+        assertEquals(listOf("m-1", "m-2", "m-4"), state.messages.map { it.id })
+        assertEquals(updated2.content, state.messages.first { it.id == "m-2" }.wire.content)
+        assertEquals("h-2-new", state.messages.first { it.id == "m-2" }.wire.rowHash)
+        assertEquals(6L, state.epoch)
+        assertNull(state.warning)
+    }
+
+    @Test
+    fun `OPT-19 superseded syncTail cancels the previous in-flight coroutine immediately`() = runTest {
+        var firstCancelled = false
+        val firstGate = kotlinx.coroutines.CompletableDeferred<MessagesResponse>()
+        val secondGate = kotlinx.coroutines.CompletableDeferred<MessagesResponse>()
+        var callCount = 0
+        val api = object : MessagesApi {
+            override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
+                callCount += 1
+                return if (callCount == 1) {
+                    try {
+                        firstGate.await()
+                    } catch (c: kotlinx.coroutines.CancellationException) {
+                        firstCancelled = true
+                        throw c
+                    }
+                } else {
+                    secondGate.await()
+                }
+            }
+
+            override suspend fun getQueuedState(sessionId: String, localIds: List<String>) =
+                QueuedStateResponse(emptyList(), emptyList())
+
+            override suspend fun getMessageContext(sessionId: String, messageId: String) = null
+        }
+
+        val initial = MessageWindowState(
+            sessionId = "cancel-test",
+            epoch = 1,
+            oldestPosition = MessagePosition(1000, 1),
+            newestPosition = MessagePosition(1000, 1),
+            messages = listOf(agentRow("a-1", 1, 1000).asWindowMessage()),
+        )
+        val store = MessageWindowStore("cancel-test", api, backgroundScope, initialState = initial)
+
+        // Start a normal incremental sync (in flight on firstGate).
+        val firstSync = launch { store.syncTail() }
+        runCurrent()
+        assertEquals(1, callCount)
+        assertEquals(false, firstCancelled)
+
+        // Trigger cached re-entry activation -> supersedes the running sync and cancels it!
+        store.activate()
+        val secondSync = launch { store.syncTail() }
+        runCurrent()
+
+        assertTrue(firstCancelled, "superseded syncTail coroutine must be cancelled immediately")
+        assertEquals(2, callCount)
+
+        secondGate.complete(latestPage(listOf(agentRow("a-2", 2, 2000)), epoch = 1))
+        firstSync.join()
+        secondSync.join()
+        assertEquals(listOf("a-2"), store.state.value.messages.map { it.id })
+    }
+
+    @Test
+    fun `OPT-19 WindowSnapshots debounces rapid saves by 500ms and flushes immediately on demand`() = runTest {
+        val dir = temp.newFolder()
+        val snapshots = WindowSnapshots(
+            dir = dir,
+            io = Dispatchers.Unconfined,
+            scope = backgroundScope,
+            debounceMs = 500L,
+        )
+
+        // 50 rapid streaming frame saves within 200ms -> 0 disk writes so far!
+        repeat(50) { idx ->
+            snapshots.save(
+                "stream-session",
+                PersistedMessageWindow(
+                    messages = listOf(agentRow("a-$idx", idx.toLong() + 1, (idx + 1) * 1000L).asWindowMessage()),
+                    epoch = 1,
+                ),
+            )
+        }
+        assertEquals(0, snapshots.diskWriteCount)
+        // In-memory pending snapshot is still readable by load() before disk flush.
+        assertEquals("a-49", snapshots.load("stream-session")?.messages?.single()?.id)
+
+        // Advance 499ms -> still debounced (0 disk writes).
+        advanceTimeBy(499L)
+        runCurrent()
+        assertEquals(0, snapshots.diskWriteCount)
+
+        // Advance 1ms to 500ms -> exactly 1 coalesced disk write!
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(1, snapshots.diskWriteCount)
+
+        // Another save followed by explicit flush() writes immediately without waiting 500ms.
+        snapshots.save(
+            "stream-session",
+            PersistedMessageWindow(
+                messages = listOf(agentRow("a-final", 99, 99_000L).asWindowMessage()),
+                epoch = 2,
+            ),
+        )
+        assertEquals(1, snapshots.diskWriteCount)
+        snapshots.flush("stream-session")
+        assertEquals(2, snapshots.diskWriteCount)
+
+        // Verify persisted on disk with a fresh reader instance.
+        val reader = WindowSnapshots(dir = dir, io = Dispatchers.Unconfined)
+        assertEquals("a-final", reader.load("stream-session")?.messages?.single()?.id)
     }
 }

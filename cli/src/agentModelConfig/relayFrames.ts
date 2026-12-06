@@ -4,7 +4,26 @@ import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
 export const MODEL_RELAY_CONTENT_TYPE = 'application/vnd.hapi.model-relay'
 
 const HEADER = 'content-type'
+const INITIAL_BUFFER_BYTES = 4096
+const STREAM_HIGH_WATER_MARK = 16
 const u32At = (bytes: Uint8Array, at: number): number => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(at)
+
+function isAbortError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    return (error as { name?: unknown }).name === 'AbortError'
+}
+
+function toAbortError(reason: unknown): Error {
+    if (reason instanceof Error) {
+        if (reason.name === 'AbortError') return reason
+        const err = new Error(reason.message)
+        err.name = 'AbortError'
+        return err
+    }
+    const err = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted.')
+    err.name = 'AbortError'
+    return err
+}
 
 /**
  * A fetch that understands the hub's framed answer, for the session's proxy.
@@ -26,41 +45,120 @@ export function deframingFetch(real: typeof fetch = fetch): typeof fetch {
         if (response.status !== 200 || (response.headers.get(HEADER) ?? '').toLowerCase() !== MODEL_RELAY_CONTENT_TYPE || !response.body) return response
         const reader = response.body.getReader()
         const decoder = new TextDecoder()
-        let pending = new Uint8Array(0)
+        // Cursor-based growable buffer avoids O(N²) full-buffer copies when
+        // multiple frames arrive in one chunk or across many small chunks.
+        let buf = new Uint8Array(INITIAL_BUFFER_BYTES)
+        let readOffset = 0
+        let writeOffset = 0
         let ended = false
+        let cancelled = false
+        let headResolved = false
         let failure: string | null = null
         let controller!: ReadableStreamDefaultController<Uint8Array>
+        let resumePull: (() => void) | null = null
         const head = Promise.withResolvers<{ status: number; headers: Record<string, string> }>()
         const failed = Promise.withResolvers<never>()
+        const aborted = Promise.withResolvers<never>()
+        const wakePull = (): void => {
+            const wake = resumePull
+            resumePull = null
+            wake?.()
+        }
         const body = new ReadableStream<Uint8Array>({
             start(c) { controller = c },
+            pull() { wakePull() },
             // The agent gave up: stop asking the hub.
-            cancel: () => reader.cancel().catch(() => undefined),
-        })
+            cancel: () => {
+                cancelled = true
+                wakePull()
+                return reader.cancel().catch(() => undefined)
+            },
+        }, { highWaterMark: STREAM_HIGH_WATER_MARK })
+
+        const signal = init?.signal
+        const onSignalAbort = (): void => {
+            const err = toAbortError(signal?.reason)
+            cancelled = true
+            wakePull()
+            aborted.reject(err)
+            reader.cancel(err).catch(() => undefined)
+        }
+        if (signal) {
+            if (signal.aborted) {
+                onSignalAbort()
+            } else {
+                signal.addEventListener('abort', onSignalAbort, { once: true })
+            }
+        }
+
+        const appendChunk = (chunk: Uint8Array): void => {
+            const len = chunk.byteLength
+            if (len === 0) return
+            const available = writeOffset - readOffset
+            if (writeOffset + len <= buf.byteLength) {
+                buf.set(chunk, writeOffset)
+                writeOffset += len
+                return
+            }
+            if (available + len <= buf.byteLength) {
+                if (available > 0 && readOffset > 0) {
+                    buf.copyWithin(0, readOffset, writeOffset)
+                }
+                readOffset = 0
+                writeOffset = available
+                buf.set(chunk, writeOffset)
+                writeOffset += len
+                return
+            }
+            let nextCap = Math.max(buf.byteLength * 2, INITIAL_BUFFER_BYTES)
+            while (nextCap < available + len) nextCap *= 2
+            const next = new Uint8Array(nextCap)
+            if (available > 0) next.set(buf.subarray(readOffset, writeOffset), 0)
+            next.set(chunk, available)
+            buf = next
+            readOffset = 0
+            writeOffset = available + len
+        }
+
         void (async () => {
             try {
                 for (;;) {
+                    if (cancelled) break
+                    if (headResolved && controller.desiredSize !== null && controller.desiredSize <= 0) {
+                        await new Promise<void>((resolve) => { resumePull = resolve })
+                        if (cancelled) break
+                    }
                     const { done, value } = await reader.read()
                     if (done) break
-                    const merged = new Uint8Array(pending.byteLength + value.byteLength)
-                    merged.set(pending, 0)
-                    merged.set(value, pending.byteLength)
-                    pending = merged
+                    appendChunk(value)
                     for (;;) {
-                        if (pending.byteLength < 5) break
-                        const length = u32At(pending, 1)
-                        if (pending.byteLength < 5 + length) break
-                        const type = pending[0]
-                        const payload = pending.slice(5, 5 + length)
-                        pending = pending.slice(5 + length)
-                        if (type === MODEL_RELAY_FRAME.HEAD) head.resolve(JSON.parse(decoder.decode(payload)) as { status: number; headers: Record<string, string> })
-                        else if (type === MODEL_RELAY_FRAME.DATA) controller.enqueue(payload)
-                        else if (type === MODEL_RELAY_FRAME.END) ended = true
-                        else if (type === MODEL_RELAY_FRAME.ERROR) {
+                        const available = writeOffset - readOffset
+                        if (available < 5) break
+                        const length = u32At(buf, readOffset + 1)
+                        if (available < 5 + length) break
+                        const type = buf[readOffset]
+                        const payload = buf.slice(readOffset + 5, readOffset + 5 + length)
+                        readOffset += 5 + length
+                        if (type === MODEL_RELAY_FRAME.HEAD) {
+                            headResolved = true
+                            head.resolve(JSON.parse(decoder.decode(payload)) as { status: number; headers: Record<string, string> })
+                        } else if (type === MODEL_RELAY_FRAME.DATA) {
+                            controller.enqueue(payload)
+                        } else if (type === MODEL_RELAY_FRAME.END) {
+                            ended = true
+                        } else if (type === MODEL_RELAY_FRAME.ERROR) {
                             failure = String((JSON.parse(decoder.decode(payload)) as { message?: unknown }).message ?? 'the hub said the call failed')
                             failed.reject(failure)
                         }
                     }
+                    if (readOffset === writeOffset) {
+                        readOffset = 0
+                        writeOffset = 0
+                    }
+                }
+                if (cancelled) {
+                    try { controller.close() } catch { /* already closed */ }
+                    return
                 }
                 // An answer that ends before the gateway's head came to nothing: said as a failure, so that nobody waits for a head that will not come.
                 if (!ended && !failure) failed.reject('the call through the hub ended before the gateway answered')
@@ -68,15 +166,31 @@ export function deframingFetch(real: typeof fetch = fetch): typeof fetch {
                 else if (!ended) controller.error(new Error('the call through the hub was cut before the gateway said it was done'))
                 else controller.close()
             } catch (error) {
+                if (signal?.aborted || isAbortError(error)) {
+                    const abortErr = isAbortError(error) ? error : toAbortError(signal?.reason)
+                    aborted.reject(abortErr)
+                    head.reject(abortErr)
+                    try { controller.error(abortErr) } catch { /* already closed */ }
+                    return
+                }
                 const message = String((error as Error)?.message ?? error)
                 head.reject(error)
                 failed.reject(message)
                 try { controller.error(error) } catch { /* already closed */ }
+            } finally {
+                signal?.removeEventListener('abort', onSignalAbort)
             }
         })()
-        // Whichever comes first: the answer's head, or the hub saying the call is over before it began.
-        const first = await new Promise<{ status: number; headers: Record<string, string> } | { failed: string }>((resolve) => {
-            head.promise.then(resolve, () => undefined)
+        // Prevent unhandled rejection warnings on whichever race losers reject later.
+        head.promise.catch(() => undefined)
+        failed.promise.catch(() => undefined)
+        aborted.promise.catch(() => undefined)
+        // Whichever comes first: the answer's head, caller abort, or the hub saying the call is over before it began.
+        const first = await new Promise<{ status: number; headers: Record<string, string> } | { failed: string }>((resolve, reject) => {
+            aborted.promise.then(() => undefined, reject)
+            head.promise.then(resolve, (error: unknown) => {
+                if (signal?.aborted || isAbortError(error)) reject(isAbortError(error) ? error : toAbortError(signal?.reason))
+            })
             failed.promise.then(() => undefined, (message: unknown) => resolve({ failed: String(message) }))
         })
         if ('failed' in first) {

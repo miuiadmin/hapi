@@ -38,7 +38,7 @@ describe('useCodexModels query scoping', () => {
         }), { wrapper: wrapper(createQueryClient()) })
 
         await waitFor(() => expect(result.result.current.models[0]?.id).toBe('session-model'))
-        expect(getSessionCodexModels).toHaveBeenCalledWith('session-1')
+        expect(getSessionCodexModels).toHaveBeenCalledWith('session-1', { signal: expect.any(AbortSignal) })
         expect(getMachineCodexModels).not.toHaveBeenCalled()
     })
 

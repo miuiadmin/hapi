@@ -1,4 +1,5 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type LazyExoticComponent, type ComponentType } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type LazyExoticComponent, type ComponentType } from 'react'
+import { lazyWithRetry } from '@/lib/lazyWithRetry'
 import { NativeAppPromoButton, NativeAppPromoSheet } from '@/components/NativeAppPromo'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -86,27 +87,27 @@ import { deleteShareTransfer, parseShareSearch } from '@/lib/shareTransfer'
 // most likely next navigation, so it is warmed during idle time right after
 // the list renders (see SessionsPage's prefetch effect).
 // ---------------------------------------------------------------------------
-const SessionChat = lazy(() => import('@/components/SessionChat').then((m) => ({ default: m.SessionChat })))
-const NewSession = lazy(() => import('@/components/NewSession').then((m) => ({ default: m.NewSession })))
-const WorkspaceBrowser = lazy(() => import('@/components/WorkspaceBrowser').then((m) => ({ default: m.WorkspaceBrowser })))
-const FilesPage = lazy(() => import('@/routes/sessions/files'))
-const FilePage = lazy(() => import('@/routes/sessions/file'))
-const TerminalPage = lazy(() => import('@/routes/sessions/terminal'))
-const SettingsLayout = lazy(() => import('@/routes/settings/layout'))
-const SettingsHubPage = lazy(() => import('@/routes/settings'))
-const SettingsGeneralPage = lazy(() => import('@/routes/settings/general'))
-const SettingsDisplayPage = lazy(() => import('@/routes/settings/display'))
-const SettingsChatPage = lazy(() => import('@/routes/settings/chat'))
-const SettingsShortcutsPage = lazy(() => import('@/routes/settings/shortcuts'))
-const SettingsVoicePage = lazy(() => import('@/routes/settings/voice'))
-const SettingsVoiceVoicesPage = lazy(() => import('@/routes/settings/voice-voices'))
-const SettingsVoiceAdvancedPage = lazy(() => import('@/routes/settings/voice-advanced'))
-const SettingsMachinesPage = lazy(() => import('@/routes/settings/machines'))
-const SettingsModelsPage = lazy(() => import('@/routes/settings/models'))
-const SettingsAboutPage = lazy(() => import('@/routes/settings/about'))
-const SettingsStoragePage = lazy(() => import('@/routes/settings/storage'))
-const SettingsUsagePage = lazy(() => import('@/routes/settings/usage'))
-const SharePage = lazy(() => import('@/routes/share'))
+const SessionChat = lazyWithRetry(() => import('@/components/SessionChat').then((m) => ({ default: m.SessionChat })))
+const NewSession = lazyWithRetry(() => import('@/components/NewSession').then((m) => ({ default: m.NewSession })))
+const WorkspaceBrowser = lazyWithRetry(() => import('@/components/WorkspaceBrowser').then((m) => ({ default: m.WorkspaceBrowser })))
+const FilesPage = lazyWithRetry(() => import('@/routes/sessions/files'))
+const FilePage = lazyWithRetry(() => import('@/routes/sessions/file'))
+const TerminalPage = lazyWithRetry(() => import('@/routes/sessions/terminal'))
+const SettingsLayout = lazyWithRetry(() => import('@/routes/settings/layout'))
+const SettingsHubPage = lazyWithRetry(() => import('@/routes/settings'))
+const SettingsGeneralPage = lazyWithRetry(() => import('@/routes/settings/general'))
+const SettingsDisplayPage = lazyWithRetry(() => import('@/routes/settings/display'))
+const SettingsChatPage = lazyWithRetry(() => import('@/routes/settings/chat'))
+const SettingsShortcutsPage = lazyWithRetry(() => import('@/routes/settings/shortcuts'))
+const SettingsVoicePage = lazyWithRetry(() => import('@/routes/settings/voice'))
+const SettingsVoiceVoicesPage = lazyWithRetry(() => import('@/routes/settings/voice-voices'))
+const SettingsVoiceAdvancedPage = lazyWithRetry(() => import('@/routes/settings/voice-advanced'))
+const SettingsMachinesPage = lazyWithRetry(() => import('@/routes/settings/machines'))
+const SettingsModelsPage = lazyWithRetry(() => import('@/routes/settings/models'))
+const SettingsAboutPage = lazyWithRetry(() => import('@/routes/settings/about'))
+const SettingsStoragePage = lazyWithRetry(() => import('@/routes/settings/storage'))
+const SettingsUsagePage = lazyWithRetry(() => import('@/routes/settings/usage'))
+const SharePage = lazyWithRetry(() => import('@/routes/share'))
 
 function RouteFallback() {
     return (
@@ -203,7 +204,7 @@ function SessionsPage() {
     // While SSE is live the poll is only a fallback floor: patches land
     // sub-second, so the active-session fast cadence never kicks in.
     const { sessions, isLoading, error, refetch } = useSessions(api, { eagerInterval: eagerLoading, sseConnected })
-    useEagerSessionPrefetch(api, sessions, eagerLoading, sessionListView.baselineMode)
+    useEagerSessionPrefetch(api, sessions, eagerLoading, sessionListView.baselineMode, sseConnected)
     const [initializedHub, setInitializedHub] = useState<string | null>(null)
     const { machines } = useMachines(api, true)
     const handleRefresh = useCallback(() => {
@@ -248,8 +249,8 @@ function SessionsPage() {
     // the entry bundle; this idle prefetch keeps them instant to open.
     useEffect(() => {
         const warm = () => {
-            void import('@/components/SessionChat')
-            void import('@/components/NewSession')
+            void import('@/components/SessionChat').catch(() => {})
+            void import('@/components/NewSession').catch(() => {})
         }
         if (typeof window.requestIdleCallback === 'function') {
             const handle = window.requestIdleCallback(warm, { timeout: 3000 })
@@ -561,6 +562,7 @@ function SessionPage() {
     const {
         messages,
         warning: messagesWarning,
+        pageLoadError: messagesPageLoadError,
         isSyncingTail: messagesSyncingTail,
         isCatchingUpFromCache: messagesCatchingUpFromCache,
         cachedTailFirstFrame: messagesCachedTailFirstFrame,
@@ -1147,6 +1149,7 @@ function SessionPage() {
             reopenHint={cursorReopenUnverifiedHint}
             messages={messages}
             messagesWarning={messagesWarning}
+            messagesPageLoadError={messagesPageLoadError}
             messagesLoadStatus={messagesLoadStatus}
             onRetryLoad={retryLoadMessages}
             hasMoreMessages={messagesHasMore}

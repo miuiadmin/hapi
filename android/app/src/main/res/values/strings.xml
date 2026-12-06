@@ -173,6 +173,8 @@
     <string name="settings_chat_enter_behavior">Enter key</string>
     <string name="settings_chat_enter_send">Send message</string>
     <string name="settings_chat_enter_newline">Insert newline</string>
+    <string name="settings_chat_concise_view">Concise view</string>
+    <string name="settings_chat_concise_view_description">Show only your messages and the final replies from the agent. Tool calls, reasoning, and progress updates are hidden; permission requests, questions, plans, and errors stay visible.</string>
     <string name="settings_section_chat_tools">Tool cards</string>
     <string name="settings_chat_reasoning_collapsed">Collapse reasoning by default</string>
     <string name="settings_chat_reasoning_collapsed_description">Keep AI reasoning messages collapsed, including while streaming</string>
@@ -638,6 +640,8 @@
     <string name="chat_notice_send_cancel_not_reached">Could not reach the server to cancel — it is tried again</string>
     <string name="chat_notice_send_cancel_too_late">The agent had already taken this message, so it could not be cancelled.</string>
     <string name="chat_notice_send_cancel_failed">Could not cancel — the message is still there</string>
+    <string name="chat_notice_send_cancel_busy">Could not confirm the cancel — the message is still there; try again in a moment</string>
+    <string name="chat_notice_send_cancelled_unconfirmed">Removed from the queue, but the agent could not be reached. If it already has the message, it may still run.</string>
     <string name="chat_notice_send_cancel_unconfirmed">Could not confirm the message was cancelled — check the conversation</string>
     <string name="chat_notice_send_edit_draft_kept">The composer holds a draft, so this message was left in place.</string>
     <string name="chat_notice_send_edit_already_invoked">Message already sent — it can\'t be edited</string>
@@ -676,6 +680,7 @@
     <string name="stop_notice_detached">Marked as stopped here</string>
     <string name="stop_notice_detached_body">The agent\'s machine cannot be reached right now. It will be stopped again once it is back.</string>
     <string name="stop_notice_failed">Could not stop</string>
+    <string name="stop_notice_failed_line_body">The server could not be reached. The stop will be tried again once the line is back.</string>
     <string name="stop_notice_retry">Retry</string>
     <string name="pending_action_edit">Edit message</string>
     <string name="pending_action_cancel">Cancel message</string>
@@ -1066,6 +1071,13 @@
     <string name="tool_answer_note">Note</string>
     <string name="chat_view_full_message">View full message</string>
     <string name="chat_translate_input_on">Translate my messages to English</string>
+    <string name="chat_goal_banner_entered">Goal mode</string>
+    <string name="chat_goal_banner_exited">Goal mode exited</string>
+    <string name="chat_goal_banner_cleared">Goal mode ended</string>
+    <string name="chat_async_questions_title">Awaiting your reply</string>
+    <string name="chat_async_questions_hint">Optional questions. The agent can keep working. Reply here, or dismiss questions you no longer need.</string>
+    <string name="chat_concise_view_enable">Concise view: show only your messages and final replies</string>
+    <string name="chat_concise_view_disable">Show full conversation</string>
     <string name="chat_translate_input_off">Stop translating my messages</string>
     <string name="chat_translated_label">Translated</string>
     <string name="chat_translated_show_sent">Show English sent to agent</string>
@@ -1692,4 +1704,23 @@
     <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
     <string name="new_session_model_out_of_reach">The chosen model cannot be used right now (%1$s). Pick another model.</string>
     <string name="new_session_model_not_listed">no longer listed</string>
+
+    <!-- Multi-URL failover & weak-network UX (OPT-20 + OPT-27). -->
+    <string name="settings_save">Save</string>
+    <string name="settings_hub_fallback_urls">Fallback URLs</string>
+    <string name="settings_hub_fallback_urls_none">None</string>
+    <string name="settings_hub_fallback_urls_description">Comma-separated backup HTTPS endpoints for automatic failover</string>
+    <string name="settings_hub_fallback_urls_dialog_hint">Enter backup hub URLs separated by commas. The app switches automatically if the primary endpoint fails.</string>
+    <string name="settings_hub_fallback_urls_placeholder">backup1.example.com:8443, https://backup2.example.com</string>
+    <string name="settings_hub_fallback_active_note">Active fallback: %1$s</string>
+    <string name="connection_offline">Offline — waiting for network</string>
+    <string name="chat_header_offline">Offline</string>
+    <string name="chat_reconnecting_with_reason">Reconnecting (%1$s)… Tap to retry</string>
+    <string name="chat_syncing_latest_messages">Syncing latest messages…</string>
+    <string name="chat_warning_sync_timeout">Message sync timed out. Check your connection and retry.</string>
+    <string name="chat_warning_network_error">Network error while syncing messages. Tap to retry.</string>
+    <string name="chat_warning_refresh_tool_failed">Some tool updates could not be refreshed. Tap to retry.</string>
+    <string name="chat_warning_older_load_failed">Failed to load older messages. Tap to retry.</string>
+    <string name="chat_warning_sync_failed">Failed to synchronize messages. Tap to retry.</string>
+    <string name="chat_attachment_uploading_percent">Uploading %1$d%%</string>
 </resources>

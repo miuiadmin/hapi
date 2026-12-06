@@ -1221,7 +1221,7 @@ export class SessionCache {
     }
 
     expireInactive(now: number = Date.now()): string[] {
-        const sessionTimeoutMs = 30_000
+        const sessionTimeoutMs = 45_000
         // Thinking sessions get a longer offline grace: turns routinely outlive brief
         // transport blackouts on the runner host (outbound messages are buffered and
         // flushed on reconnect), so expiring them on the plain keepalive timeout flips
@@ -1235,7 +1235,7 @@ export class SessionCache {
             // A queued prompt's 15s thinking grace is synthetic until the CLI
             // confirms thinking=true. If the CLI died or blacked out before
             // confirming, clear it when the grace elapses so the session drops
-            // back to idle (and uses the 30s offline timeout rather than 5m).
+            // back to idle (and uses the 45s offline timeout rather than 5m).
             let clearedGraceThinkingAt: number | null = null
             const pendingUntil = this.pendingThinkingUntilBySessionId.get(session.id)
             if (pendingUntil !== undefined && pendingUntil <= now) {

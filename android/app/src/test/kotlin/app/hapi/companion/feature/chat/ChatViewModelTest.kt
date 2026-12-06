@@ -1,6 +1,9 @@
 package app.hapi.companion.feature.chat
 
 import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.feature.settings.ChatPrefs
+import app.hapi.companion.feature.settings.ChatSettings
+import app.hapi.companion.feature.settings.InMemoryChatPrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.api.MessagesQuery
@@ -17,7 +20,10 @@ import app.hapi.data.store.SessionDetailStore
 import app.hapi.data.store.StoreSyncTargets
 import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.ToolCallBlock
+import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.wire.ApprovePermissionRequest
+import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.AgentStateRequest
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.DecryptedMessage
@@ -49,6 +55,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +81,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.CompletableDeferred
@@ -180,7 +188,9 @@ internal open class FakeMessagesApi : ChatSessionApi {
             // answered with direction "latest" would (correctly!) reset the
             // window and wipe rows — real hubs answer after-queries "after".
             is MessagesQuery.After -> tailResponses.removeFirstOrNull() ?: emptyLatest(direction = "after")
-            is MessagesQuery.Latest -> tailResponses.removeFirstOrNull() ?: emptyLatest(direction = "latest")
+            is MessagesQuery.Latest,
+            is MessagesQuery.Manifest,
+            is MessagesQuery.ByIds -> tailResponses.removeFirstOrNull() ?: emptyLatest(direction = "latest")
         }
     }
 
@@ -385,6 +395,8 @@ internal class Harness(
     uiDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     pipelineDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     headerMetadata: Flow<SessionHeaderMetadata> = flowOf(SessionHeaderMetadata()),
+    chatPrefs: ChatPrefs? = null,
+    val lifecycleForeground: MutableStateFlow<Boolean> = MutableStateFlow(true),
 ) {
     val sessionStore = FakeSessionStore().apply { detailToLoad = detailSession() }
     val machineStore = FakeMachineStore()
@@ -409,6 +421,8 @@ internal class Harness(
         pipelineDispatcher = pipelineDispatcher,
         uiDispatcher = uiDispatcher,
         headerMetadata = headerMetadata,
+        lifecycleForeground = lifecycleForeground,
+        chatPrefs = chatPrefs,
     )
 }
 
@@ -778,8 +792,10 @@ class ChatViewModelTest {
             """{"type":"connection-changed","data":{"status":"connected","subscriptionId":"s","resume":"gap"}}"""
         )
 
-        // Full resync (list + detail) plus the window catch-up sync.
-        harness.sessionStore.calls.first { calls -> calls.contains("fullResync") }
+        // Gap resync refreshes the open session's detail + session list + window catch-up.
+        harness.sessionStore.calls.first { calls ->
+            calls.contains("loadDetail:$SESSION_ID") && calls.contains("refresh")
+        }
         harness.api.queries.first { it.size > callsBefore }
         harness.viewModel.stop()
     }
@@ -887,5 +903,253 @@ class ChatViewModelTest {
             }
             harness.viewModel.stop()
         }
+    }
+
+    /**
+     * The concise view in the pipeline (web `filterConciseChatBlocks` before
+     * `buildVisibleChatBlocks`): a round keeps the user's message and the
+     * reply; the narration before the tool call, the tool call and its result
+     * go. Turned off, the work is back — the stored blocks were not touched.
+     */
+    @Test
+    fun `concise view keeps a round's message and reply, and turns off again`() = runTest {
+        val fixturesDir = File(
+            System.getProperty("hapi.fixtures.dir")
+                ?: error("hapi.fixtures.dir not set (app/build.gradle.kts testOptions)"),
+        )
+        val document = HapiJson.parseToJsonElement(File(fixturesDir, "chat/claude-tool-use-result-pair.json").readText()).jsonObject
+        val rawMessages = document.getValue("input").jsonObject.getValue("messages") as JsonArray
+        var seq = 0L
+        val messages = rawMessages.map { raw ->
+            seq += 1
+            HapiJson.decodeFromJsonElement(DecryptedMessage.serializer(), raw).copy(seq = seq)
+        }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), chatPrefs = InMemoryChatPrefs(ChatSettings(conciseView = true)))
+        harness.api.tailResponses += MessagesResponse(
+            messages = messages,
+            page = page("latest", hasMore = false, nextBeforeAt = messages.first().positionAt, nextBeforeSeq = 1),
+        )
+
+        harness.viewModel.start()
+        harness.viewModel.uiState.first { it.blocks.size == 2 && !it.isInitialLoading }
+        fun said() = harness.viewModel.uiState.value.blocks.map { block -> when (block) {
+            is UserTextBlock -> block.text
+            is AgentTextBlock -> block.text
+            else -> block.javaClass.simpleName
+        } }
+        assertEquals(listOf("Run the unit tests.", "All 420 tests pass."), said())
+        assertTrue(harness.viewModel.uiState.value.blocks.none { it is ToolCallBlock })
+
+        harness.viewModel.setConciseView(false)
+        val full = harness.viewModel.uiState.first { it.blocks.any { it is ToolCallBlock } }
+        // The tool call is back, and with it the narration that preceded it.
+        assertTrue(full.blocks.size > 2)
+        assertEquals("Run the unit tests.", (full.blocks.first() as UserTextBlock).text)
+        assertEquals("All 420 tests pass.", (full.blocks.last() as AgentTextBlock).text)
+        harness.viewModel.stop()
+    }
+    /**
+     * The goal-mode banner in the pipeline (web `useGoalModeTransitionBanner`): opening a conversation that has no
+     * goal says nothing; the goal set under it → entered; cleared under it → exited; gone by itself five seconds
+     * after. The goals are the two fixtures', the later syncs are the gap handshake's.
+     */
+    @Test
+    fun `the goal-mode banner comes and goes as the session's goal changes under the open conversation`() = runTest {
+        val fixturesDir = File(
+            System.getProperty("hapi.fixtures.dir")
+                ?: error("hapi.fixtures.dir not set (app/build.gradle.kts testOptions)"),
+        )
+        fun wire(name: String): List<DecryptedMessage> {
+            val document = HapiJson.parseToJsonElement(File(fixturesDir, "chat/$name.json").readText()).jsonObject
+            val rawMessages = document.getValue("input").jsonObject.getValue("messages") as JsonArray
+            return rawMessages.map { HapiJson.decodeFromJsonElement(DecryptedMessage.serializer(), it.jsonObject) }
+        }
+        val (ask, goalSet) = wire("codex-thread-goal-updated")
+        // The cleared event is the other fixture's, made a moment older than nothing: it comes after the goal was set.
+        val goalCleared = wire("codex-thread-goal-cleared").last().copy(createdAt = goalSet.createdAt + 1000)
+        val first = listOf(ask.copy(seq = 1))
+        val withGoal = listOf(ask.copy(seq = 1), goalSet.copy(seq = 2))
+        val cleared = withGoal + goalCleared.copy(seq = 3)
+        fun response(messages: List<DecryptedMessage>, seq: Long) = MessagesResponse(
+            messages = messages,
+            page = page(
+                "latest", hasMore = false,
+                nextBeforeAt = messages.first().positionAt, nextBeforeSeq = 1,
+                snapshotHeadAt = messages.last().positionAt, snapshotHeadSeq = seq,
+            ),
+        )
+        val transport = GatedTransport()
+        val harness = Harness(this, transport)
+        harness.api.tailResponses += response(first, 1)
+        harness.viewModel.start()
+        harness.viewModel.uiState.first { it.blocks.isNotEmpty() }
+        runCurrent()
+        assertNull(harness.viewModel.goalBanner.value, "opening a conversation without a goal says nothing")
+
+        fun syncAgain() = transport.frames.trySend(
+            """{"type":"connection-changed","data":{"status":"connected","subscriptionId":"s","resume":"gap"}}"""
+        )
+        harness.api.tailResponses += response(withGoal, 2)
+        val queriesSeen = harness.api.queries.value.size + 1
+        syncAgain()
+        assertEquals(GoalBanner(GoalBannerKind.ENTERED, "Ship the pagination fix"), harness.viewModel.goalBanner.first { it != null })
+        harness.viewModel.uiState.first { it.sessionStatus?.goal != null }
+
+        // The goal event falls out of the tail window (it trims its oldest messages): not a goal that was cleared — no banner.
+        harness.viewModel.dismissGoalBanner()
+        harness.api.tailResponses += response(first, 3)
+        syncAgain()
+        val queriesSeen2 = harness.api.queries.value.size + 1
+        harness.api.queries.first { it.size > queriesSeen2 }
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(listOf("msg-user-541"), harness.messageWindows.open(SESSION_ID).state.value.messages.map { it.id }, "the goal event did leave the window")
+        assertNull(harness.viewModel.goalBanner.value, "a goal that merely left the window says nothing")
+
+        harness.api.tailResponses += response(cleared, 4)
+        syncAgain()
+        assertEquals(GoalBanner(GoalBannerKind.EXITED, "Ship the pagination fix"), harness.viewModel.goalBanner.first { it?.kind == GoalBannerKind.EXITED })
+        advanceTimeBy(GOAL_BANNER_AUTO_DISMISS_MS + 1)
+        runCurrent()
+        assertNull(harness.viewModel.goalBanner.value, "the banner goes by itself")
+        harness.viewModel.stop()
+    }
+
+    /**
+     * The questions the agent asked without waiting for them (web the `AsyncQuestionsPanel`'s list) come to the page from the
+     * detail's live requests — those and only those, oldest first — and go as they are answered. A session whose detail
+     * is not in yet lists none, whatever its list summary counts.
+     */
+    @Test
+    fun `the header carries the agent's non-blocking questions from the live requests, and only those`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.api.tailResponses += MessagesResponse(
+            listOf(agentMessage("latest", 10, 10_000, "latest")),
+            page("latest", true, nextBeforeAt = 10_000, nextBeforeSeq = 10),
+        )
+        fun request(arguments: String, createdAt: Long) =
+            AgentStateRequest(tool = "request_user_input", arguments = HapiJson.parseToJsonElement(arguments), createdAt = createdAt)
+        val async = """{"isBlocking":false,"questions":[{"id":"q","question":"Which?"}]}"""
+        val blocking = """{"questions":[{"id":"q","question":"Which?"}]}"""
+
+        harness.viewModel.start()
+        val before = harness.viewModel.uiState.first { it.blocks.isNotEmpty() && !it.isInitialLoading }
+        assertTrue(before.header.asyncQuestions.isEmpty(), "no request, no question listed")
+
+        harness.sessionStore.setDetail(
+            detailSession().copy(
+                agentState = AgentState(
+                    requests = linkedMapOf(
+                        "req-name" to request(async, 20),
+                        "req-blocking" to request(blocking, 5),
+                        "req-theme" to request(async, 10),
+                    ),
+                ),
+            ),
+        )
+        val listed = harness.viewModel.uiState.first { it.header.asyncQuestions.size == 2 }
+        assertEquals(listOf("req-theme", "req-name"), listed.header.asyncQuestions.map { it.id })
+        assertEquals(3, listed.header.pendingRequestsCount, "the line over the composer counts all three, as before")
+        assertEquals("Which?", asyncQuestions(linkedMapOf("x" to request(async, 1))).single().let { question ->
+            app.hapi.companion.feature.chat.permissions.parseRequestUserInputQuestions(question.request.arguments).single().question
+        })
+
+        // Answered on another screen: the agent state no longer carries it.
+        harness.sessionStore.setDetail(
+            detailSession().copy(agentState = AgentState(requests = linkedMapOf("req-blocking" to request(blocking, 5)))),
+        )
+        val after = harness.viewModel.uiState.first { it.header.asyncQuestions.isEmpty() }
+        assertEquals(1, after.header.pendingRequestsCount)
+        harness.viewModel.stop()
+    }
+
+    @Test
+    fun `OPT-27 cold-open failure auto-retries with 2s 4s 8s backoff, pauses in background, and resets on manual retry`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.api.tailFailure = true
+
+        harness.viewModel.start()
+        runCurrent()
+        // Initial cold open attempt failed.
+        val initialQueries = harness.api.queries.value.size
+        assertTrue(initialQueries >= 1)
+
+        // Before 2s: no auto-retry yet.
+        advanceTimeBy(1_999L)
+        runCurrent()
+        assertEquals(initialQueries, harness.api.queries.value.size)
+
+        // At 2s: auto-retry #1 fires.
+        advanceTimeBy(1L)
+        runCurrent()
+        val afterRetry1 = harness.api.queries.value.size
+        assertEquals(initialQueries + 1, afterRetry1)
+
+        // At +3.999s: still waiting for 4s backoff.
+        advanceTimeBy(3_999L)
+        runCurrent()
+        assertEquals(afterRetry1, harness.api.queries.value.size)
+
+        // At +4s: auto-retry #2 fires.
+        advanceTimeBy(1L)
+        runCurrent()
+        val afterRetry2 = harness.api.queries.value.size
+        assertEquals(afterRetry1 + 1, afterRetry2)
+
+        // Backgrounding pauses the 8s auto-retry even after 60s elapsed.
+        harness.lifecycleForeground.value = false
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals(afterRetry2, harness.api.queries.value.size)
+
+        // Returning to foreground fires the deferred retry, then manual retry resets backoff to 2s!
+        harness.lifecycleForeground.value = true
+        runCurrent()
+        val afterForeground = harness.api.queries.value.size
+        assertTrue(afterForeground > afterRetry2)
+
+        // Manual retry executes immediately and resets backoff ladder back to 2s.
+        harness.viewModel.retry()
+        runCurrent()
+        val afterManual = harness.api.queries.value.size
+        assertEquals(afterForeground + 1, afterManual)
+
+        // Because backoff reset to 2s, next auto-retry fires at +2s (not 16s).
+        harness.api.tailFailure = false
+        harness.api.tailResponses += MessagesResponse(
+            messages = listOf(agentMessage("a-recovered", seq = 1, at = 1000, text = "Back online")),
+            page = page("latest", hasMore = false, nextBeforeAt = 1000, nextBeforeSeq = 1),
+        )
+        advanceTimeBy(2_000L)
+        runCurrent()
+        val recovered = harness.viewModel.uiState.first { it.blocks.isNotEmpty() }
+        assertTrue(recovered.blocks.isNotEmpty())
+        assertEquals(false, recovered.loadFailed)
+
+        harness.viewModel.stop()
+    }
+
+    @Test
+    fun `OPT-27 localizedWindowWarningRes maps raw English errors to localized string resources`() {
+        assertEquals(
+            app.hapi.companion.R.string.chat_warning_sync_timeout,
+            localizedWindowWarningRes("Request timed out"),
+        )
+        assertEquals(
+            app.hapi.companion.R.string.chat_warning_network_error,
+            localizedWindowWarningRes("Software caused connection abort"),
+        )
+        assertEquals(
+            app.hapi.companion.R.string.chat_warning_refresh_tool_failed,
+            localizedWindowWarningRes("Failed to refresh a merged tool call"),
+        )
+        assertEquals(
+            app.hapi.companion.R.string.chat_warning_older_load_failed,
+            localizedWindowWarningRes("Failed to load older messages"),
+        )
+        assertEquals(
+            app.hapi.companion.R.string.chat_warning_sync_failed,
+            localizedWindowWarningRes("Failed to synchronize messages"),
+        )
     }
 }

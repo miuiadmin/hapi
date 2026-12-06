@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { logger } from '@/ui/logger'
+import { getSharedHubEntryManager, resolveDynamicModelRelayUrl } from '@/api/hubEntryManager'
 import type { CatalogDshRoute } from './sessionLaunch'
 import { deframingFetch } from './relayFrames'
 
@@ -26,11 +27,17 @@ export type SessionModelProxyOptions = {
      * the one its relayed addresses are built on first, then the runner's
      * fallbacks. A request to an entry that cannot be connected to goes on to
      * the next. With one entry (or none named) nothing changes.
+     *
+     * Which entry a request starts on is not only this table's first: it is
+     * the entry the runner is on now (`resolveHubEntry`), and the rest of the
+     * table follows it.
      */
     hubEntries?: readonly string[]
     /** How long an entry that could not be connected to is left alone. */
     entryHoldDownMs?: number
     now?: () => number
+    /** Optional dynamic hub entry resolver for `/cli/model-call/` relay URLs (defaults to shared HubEntryManager + active-hub-entry.json). */
+    resolveHubEntry?: () => string | null
 }
 
 const DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024 // 64 MiB (covers base64 image turns)
@@ -46,6 +53,11 @@ function normalizeHubEntries(entries: readonly string[] | undefined): string[] {
         if (entry && !out.includes(entry)) out.push(entry)
     }
     return out
+}
+
+/** Whether an address is one of the entries given — the entry itself, or the entry and a path (never the entry and a port or a longer name). */
+function onAnEntryOf(entries: readonly string[], url: string): boolean {
+    return entries.some((entry) => url === entry || url.startsWith(`${entry}/`))
 }
 
 const HOP_BY_HOP_REQUEST_HEADERS: ReadonlySet<string> = new Set([
@@ -263,6 +275,7 @@ export class SessionModelProxy {
     private readonly entryDownUntil = new Map<string, number>()
     private readonly entryHoldDownMs: number
     private readonly now: () => number
+    private readonly resolveHubEntry?: () => string | null
     private readonly activeAborts = new Set<AbortController>()
     private claudeUpstream: ClaudeProxyUpstream | null
     private dshUpstreams = new Map<string, DshProxyUpstream>()
@@ -285,6 +298,7 @@ export class SessionModelProxy {
         this.hubEntries = normalizeHubEntries(options.hubEntries)
         this.entryHoldDownMs = options.entryHoldDownMs ?? DEFAULT_ENTRY_HOLD_DOWN_MS
         this.now = options.now ?? Date.now
+        this.resolveHubEntry = options.resolveHubEntry
         this.claudeUpstream = options.claude ? { ...options.claude } : null
         if (options.dshRoutes) {
             this.setDshRoutes(options.dshRoutes)
@@ -437,6 +451,32 @@ export class SessionModelProxy {
             return false
         }
         return true
+    }
+
+    /**
+     * The address a request goes to, on the hub entry the runner is on now.
+     * The runner publishes that entry (`active-hub-entry.json`), and a session
+     * that outlives one of the runner's switches goes on to the entry that
+     * works now rather than the one its plan was built on. An address that is
+     * not one of the hub's — a gateway this machine holds the key for — is
+     * returned as it is.
+     *
+     * The switch is followed only among the entries this session may use: the
+     * table says which they are, and the entry the runner is on says which of
+     * them goes first. With a table, that is the entry the rewrite names being
+     * one of the table's — whoever names it. Without one, the session has the
+     * single entry its addresses are built on: a resolver given outright is
+     * followed as it is, and the runner's file only when that one entry is
+     * among the entries this process's own manager knows (the runner moved
+     * within a ring this process knows too). An address built on an entry
+     * nothing here knows is sent as it is, and the table is tried from it.
+     */
+    private onTheEntryTheRunnerIsOn(upstreamUrl: string): string {
+        const rewritten = resolveDynamicModelRelayUrl(upstreamUrl, this.resolveHubEntry)
+        if (rewritten === upstreamUrl) return rewritten
+        if (this.hubEntries.length > 1) return this.hubEntryOf(rewritten) === null ? upstreamUrl : rewritten
+        if (this.resolveHubEntry !== undefined) return rewritten
+        return onAnEntryOf(getSharedHubEntryManager().getEntries(), upstreamUrl) ? rewritten : upstreamUrl
     }
 
     /**
@@ -633,13 +673,21 @@ export class SessionModelProxy {
         }
 
         try {
-            // Where the request goes, in order. An entry that could not be connected
-            // to lately is left out — unless nothing else is left, when every entry is
-            // tried rather than none. Only a connection that comes to nothing (refused,
-            // a name that does not resolve, a timeout, a connection that breaks before
-            // any answer) moves the request on: an entry that answers, with whatever
-            // status, has answered.
-            const candidates = this.entryCandidatesFor(resolved.upstreamUrl)
+            // The entry the runner is on now comes first (OPT-10): the runner publishes it (`active-hub-entry.json`),
+            // and a session that outlives one of the runner's switches goes on to the entry that works now rather
+            // than the one its plan was built on (onTheEntryTheRunnerIsOn).
+            const dynamicUpstreamUrl = this.onTheEntryTheRunnerIsOn(resolved.upstreamUrl)
+            if (isSelfUpstream(dynamicUpstreamUrl, this.port)) {
+                writeJsonError(res, 502, 'api_error', 'Refusing to forward session proxy back to itself')
+                return
+            }
+            // Where the request goes, in order: its address on the entry it is on now, then the same path on each
+            // of the hub's other entries. An entry that could not be connected to lately is left out — unless
+            // nothing else is left, when every entry is tried rather than none. Only a connection that comes to
+            // nothing (refused, a name that does not resolve, a timeout, a connection that breaks before any
+            // answer) moves the request on: an entry that answers, with whatever status, has answered. An entry
+            // that would be this proxy itself is not tried: it could only answer with a loop.
+            const candidates = this.entryCandidatesFor(dynamicUpstreamUrl).filter((url) => !isSelfUpstream(url, this.port))
             const notSetAside = candidates.filter((url) => !this.entryHeldDown(url))
             const attempts = notSetAside.length > 0 ? notSetAside : candidates
             let upstreamRes: Awaited<ReturnType<typeof fetch>> | undefined

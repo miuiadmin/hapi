@@ -45,6 +45,7 @@ import app.hapi.companion.feature.chat.composer.HapiDictationApi
 import app.hapi.companion.feature.settings.DictationSettingsViewModel
 import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.ChatSettingsViewModel
+import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.MachinesScreen
 import app.hapi.companion.feature.settings.DisplayViewModel
 import app.hapi.companion.feature.settings.SessionListStatusMode
@@ -106,6 +107,10 @@ import app.hapi.companion.feature.settings.StorageScreen
 import app.hapi.companion.feature.settings.StorageViewModel
 import app.hapi.companion.feature.settings.UsageScreen
 import app.hapi.companion.feature.settings.UsageViewModel
+import app.hapi.companion.feature.terminal.SharedPrefsTerminalFontPrefs
+import app.hapi.companion.feature.terminal.SocketIoTerminalGateway
+import app.hapi.companion.feature.terminal.TerminalScreen
+import app.hapi.companion.feature.terminal.TerminalViewModel
 import app.hapi.data.auth.AuthTerminalReason
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.wire.PasskeySummary
@@ -113,6 +118,7 @@ import app.hapi.protocol.wire.SessionListOrder
 import kotlinx.serialization.json.JsonObject
 import java.util.Base64
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -139,6 +145,9 @@ object Routes {
 
     /** Session files browser (B-M4c): Changes / Browse / Search tabs. */
     const val FILES = "chat/{sessionId}/files"
+
+    /** Interactive session shell terminal over `/terminal` Socket.IO namespace. */
+    const val TERMINAL = "chat/{sessionId}/terminal"
 
     fun terminal(sessionId: String) = "chat/$sessionId/terminal"
     fun files(sessionId: String) = "chat/$sessionId/files"
@@ -618,6 +627,23 @@ fun HapiNavigation() {
         }
 
         composable(
+            route = Routes.TERMINAL,
+            arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+        ) { entry ->
+            val sessionId = entry.arguments?.getString("sessionId") ?: return@composable
+            val hubGraph = activeHubGraph?.takeIf { it.hubUrl == registryState.activeHubUrl } ?: return@composable
+            val appContext = LocalContext.current.applicationContext
+            val holder = viewModel<TerminalViewModelHolder>(
+                key = "terminal:${hubGraph.hubUrl}:$sessionId",
+                factory = viewModelFactory { TerminalViewModelHolder(hubGraph, sessionId, appContext) },
+            )
+            TerminalScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(
             route = Routes.FILES,
             arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
         ) { entry ->
@@ -1025,6 +1051,9 @@ private class ChatViewModelHolder(
         scratchlist = hubGraph.scratchlistStore,
         abortedSends = hubGraph.abortedSends,
         sessionTasks = hubGraph.sessionTasks,
+        lifecycleForeground = hubGraph.lifecycleForeground,
+        globalConnectionNotice = hubGraph.connectionChrome.notice,
+        chatPrefs = DataStoreChatPrefs(appContext.hapiDataStore),
     )
 
     /**
@@ -1044,6 +1073,67 @@ private class ChatViewModelHolder(
         // attachments are not part of drafts v1).
         viewModel.discardAttachments()
         viewModel.stop()
+        scope.cancel()
+    }
+}
+
+/** Shell for the per-session interactive [TerminalViewModel]; keyed per hub+session. */
+private class TerminalViewModelHolder(
+    hubGraph: HubGraph,
+    sessionId: String,
+    appContext: Context,
+) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private var gateway: SocketIoTerminalGateway? = null
+
+    val viewModel = TerminalViewModel(
+        sessionId = sessionId,
+        sessionStore = hubGraph.sessionStore,
+        gatewayFactory = { listener ->
+            SocketIoTerminalGateway(
+                baseUrlProvider = { hubGraph.endpointRouter.currentBaseUrl },
+                sessionId = sessionId,
+                tokenProvider = { hubGraph.session.ensureFreshToken() },
+                listener = listener,
+                scope = scope,
+                httpClient = hubGraph.terminalHttpClient,
+            ).also { created ->
+                gateway = created
+                created.setLifecycleForeground(hubGraph.lifecycleForeground.value)
+                hubGraph.networkRoute.value?.let { route ->
+                    created.onNetworkChanged(available = route.networkId != null, routeChanged = false)
+                }
+            }
+        },
+        fontPrefs = SharedPrefsTerminalFontPrefs(appContext),
+        scope = scope,
+    )
+
+    init {
+        scope.launch {
+            hubGraph.lifecycleForeground.collect { foreground ->
+                gateway?.setLifecycleForeground(foreground)
+            }
+        }
+        scope.launch {
+            var previousRoute = hubGraph.networkRoute.value
+            hubGraph.networkRoute.collect { route ->
+                if (route == null) return@collect
+                val routeChanged = previousRoute != null && previousRoute != route
+                previousRoute = route
+                gateway?.onNetworkChanged(available = route.networkId != null, routeChanged = routeChanged)
+            }
+        }
+        scope.launch {
+            hubGraph.endpointRouter.activeBaseUrl.drop(1).collect {
+                gateway?.onEndpointChanged()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        viewModel.close()
         scope.cancel()
     }
 }
@@ -1177,6 +1267,9 @@ private class SettingsViewModelHolder(
         probeHealth = probeHealth,
         fetchCursorRetry = { hubGraph.session.api.getPublicHubSettings().autoBridgeTransientModelErrors },
         updateCursorRetry = { hubGraph.session.api.setCursorAutoRetry(it).autoBridgeTransientModelErrors },
+        fallbackUrlsFlow = graph.hubRegistry.state.map { it.fallbackUrlsFor(hubGraph.hubUrl) }.distinctUntilChanged(),
+        activeBaseUrlFlow = hubGraph.endpointRouter.activeBaseUrl,
+        saveFallbackUrls = { urls -> graph.hubRegistry.setFallbackUrls(hubGraph.hubUrl, urls) },
     )
     /** Dictation provider/language rows: app-wide prefs + this hub's providers. */
     val dictation = DictationSettingsViewModel(
@@ -1322,7 +1415,13 @@ private fun NavigateHomeOnSuccess(navController: NavHostController, state: Pairi
     }
 }
 
-private val hubScopedSessionRoutes = setOf(Routes.CHAT, Routes.FILES, Routes.FILE_VIEWER, Routes.SCRATCHLIST)
+internal val hubScopedSessionRoutes = setOf(
+    Routes.CHAT,
+    Routes.TERMINAL,
+    Routes.FILES,
+    Routes.FILE_VIEWER,
+    Routes.SCRATCHLIST,
+)
 
 @Composable
 internal fun HandleActiveHubNavigation(navController: NavHostController, activeHubUrl: String?) {

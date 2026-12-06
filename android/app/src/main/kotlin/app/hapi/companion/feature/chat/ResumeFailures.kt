@@ -124,7 +124,7 @@ fun ResumeFailure.message(context: Context): String = context.getString(message)
 
 /**
  * The request went out and the page stopped waiting for its answer (web
- * `ApiTimeoutError`): thrown by the caller that waited, with how long.
+ * `ApiTimeoutError`): defined in `:core:data` so [app.hapi.data.api.HapiApi]
+ * can throw it directly when graded `callTimeout` expires.
  */
-class RequestTimedOutException(val seconds: Long) :
-    IOException("No answer from the hub within ${seconds}s")
+typealias RequestTimedOutException = app.hapi.data.api.RequestTimedOutException

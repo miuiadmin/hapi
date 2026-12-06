@@ -261,7 +261,9 @@ private class RecordingChatApi : ChatSessionApi {
                 direction = when (query) {
                     is MessagesQuery.After -> "after"
                     is MessagesQuery.Before -> "before"
-                    is MessagesQuery.Latest -> "latest"
+                    is MessagesQuery.Latest,
+                    is MessagesQuery.Manifest,
+                    is MessagesQuery.ByIds -> "latest"
                 },
                 limit = 200,
                 epoch = 1,
@@ -725,6 +727,7 @@ private class InteractionHarness(
     /** The two dispatchers a test may tell apart: the one the screen's work runs on and the one the wire's requests are read on. */
     screenDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     wireDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
+    sseTransport: SseTransport = okTransport(),
 ) {
     val api = RecordingChatApi()
     val scope = ownScope ?: testScope.backgroundScope
@@ -736,7 +739,7 @@ private class InteractionHarness(
     val messageWindows = MessageWindowStores(api = api, scope = scope)
     val engine = SseEngine(
         baseUrl = "http://hub.test",
-        transport = okTransport(),
+        transport = sseTransport,
         tokenProvider = { "jwt" },
         scope = scope,
     )
@@ -1260,14 +1263,11 @@ class ChatViewModelInteractionTest {
         settle()
         pass(10_001)
         assertEquals(MessageStatus.Failed, rowsOf(harness).first { it.localId == "local-1" }.status, "the watchdog spoke")
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value, "the watchdog cancelled the wedged request")
 
-        harness.api.sendFailures += ApiError(500, body = """{"error":"Not now"}""")
-        harness.api.sendGate!!.complete(Unit)
-        settle()
-
-        // Its row has said "Not sent" a while: the text is not put behind that (web `stalledSends`); the row now says why.
+        // Its row has said "Not sent" with no error suffix and stays in the thread (never pushed back to composer).
         assertEquals(MessageStatus.Failed, rowsOf(harness).first { it.localId == "local-1" }.status)
-        assertEquals("Not now", harness.viewModel.sendFailures.value["local-1"])
+        assertEquals(null, harness.viewModel.sendFailures.value["local-1"])
         assertEquals(null, harness.viewModel.composerSendError.value)
         assertEquals("", harness.viewModel.composer.value.text)
     }
@@ -1839,6 +1839,8 @@ class ChatViewModelInteractionTest {
         harness.viewModel.start()
         harness.window().ingestSseMessages(listOf(waitingRow("p-1", "lp-1", "left behind")))
         harness.viewModel.waiting.first { it.inThread?.row?.let { r -> r.id == "p-1" && r.canAct } == true }
+        // Let the t=0 SSE handshake reach Connected before advancing the wall clock.
+        testScheduler.runCurrent()
         assertFalse(harness.viewModel.waiting.value.inThread?.row?.parked == true)
 
         // The wait is up: the scheduler's time for the wait, the clock for the row.
@@ -5888,7 +5890,7 @@ class ChatViewModelInteractionTest {
         harness.viewModel.waiting.value.let { listOfNotNull(it.inThread?.row) + it.inPanel }
 
     @Test
-    fun `with no answer for ten seconds a send says it was not sent - and nothing after those words - and a late answer overwrites it`() = runTest {
+    fun `with no answer for ten seconds a send cancels its request, says not sent, and a late SSE echo heals it`() = runTest {
         val harness = wireHarness()
         val first = sendOnItsWire(harness, "wedged send")
         assertEquals("local-1", first.localId)
@@ -5896,79 +5898,82 @@ class ChatViewModelInteractionTest {
         pass(9_999)
         assertEquals(MessageStatus.Sending, messageRow(harness, "local-1").status, "a moment sooner it is still on its way")
         assertEquals(listOf("wedged send"), waitingRows(harness).map { it.text })
+        assertTrue(harness.api.sendsStopped.value.isEmpty(), "not cancelled before 10s")
 
         pass(2)
         assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status, "ten seconds, to the tick")
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value, "watchdog truly cancels the wedged HTTP call")
         assertTrue(waitingRows(harness).isEmpty(), "a failed row is a message in the thread, not one on its way")
-        assertTrue(harness.viewModel.sendFailures.value.isEmpty(), "nothing is said of why: the request is still out")
-        assertEquals(listOf("wedged send"), posted(harness), "and it is not sent again")
+        assertTrue(harness.viewModel.sendFailures.value.isEmpty(), "no spurious CancellationException reason shown")
+        assertEquals(listOf("wedged send"), posted(harness), "and it is not auto-sent again")
 
-        // Said once; the row keeps waiting for the answer as long as there is one to wait for.
+        // Said once; stays Failed without auto-retrying.
         pass(60_000)
         assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
         assertEquals(listOf("wedged send"), posted(harness))
 
-        // The answer comes late: it overwrites.
-        harness.api.sendGate!!.complete(Unit)
+        // If the hub had received the bytes after all, a late SSE echo overwrites the failed badge.
+        harness.window().ingestSseMessages(listOf(waitingRow("srv-late", "local-1", "wedged send")))
         settle()
+        assertEquals("srv-late", messageRow(harness, "local-1").id)
         assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
     }
 
     @Test
-    fun `a failure after the watchdog spoke says why`() = runTest {
+    fun `retry once the watchdog cancelled the wedged request leaves immediately without 60s deadlock`() = runTest {
         val harness = wireHarness()
         sendOnItsWire(harness, "wedged send")
         pass(10_001)
-        assertTrue(harness.viewModel.sendFailures.value.isEmpty())
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value, "first call was cancelled")
 
-        harness.api.sendFailures.addLast(RuntimeException("the line went down"))
-        harness.api.sendGate!!.complete(Unit)
-        settle()
-
-        assertEquals("the line went down", harness.viewModel.sendFailures.value["local-1"])
-        assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
-    }
-
-    @Test
-    fun `retry once the watchdog has spoken - the row is on its way again at once, and waits for the request still out`() = runTest {
-        val harness = wireHarness()
-        sendOnItsWire(harness, "wedged send")
-        pass(10_001)
-
+        // Unblock subsequent requests (the dead first call's sendGate is STILL uncompleted!).
+        harness.api.sendGate = null
         harness.viewModel.retryFailedMessage("local-1")
         settle()
 
-        assertEquals(MessageStatus.Sending, messageRow(harness, "local-1").status, "on its way again")
-        assertEquals(listOf("wedged send"), waitingRows(harness).map { it.text })
-        assertEquals(listOf("wedged send"), posted(harness), "the retry waits for the wire")
-
-        // The first request is answered at last: the row says the hub has it…
-        harness.api.sendGate!!.complete(Unit)
-        settle()
-        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
-        assertEquals(listOf("wedged send"), posted(harness), "…and the one said again waits for the agent to take it")
-        // …then goes out behind it (the hub knows a message by its local id: there is the one row).
-        pass(2_000)
+        // The retry must go out IMMEDIATELY instead of deadlocking behind the dead first call.
         assertEquals(listOf("wedged send", "wedged send"), posted(harness))
         assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
     }
 
     @Test
-    fun `retry once the watchdog has spoken, and then the first request fails - the row says why for a moment, and the retry's answer stands`() = runTest {
+    fun `double retry while another send is on the wire deduplicates typedBehind by localId`() = runTest {
         val harness = wireHarness()
-        sendOnItsWire(harness, "wedged send")
-        pass(10_001)
+        // First, create a failed row "local-1".
+        harness.api.sendGate = null
+        harness.api.sendFailures.addLast(RuntimeException("transient"))
+        harness.viewModel.setComposerText("retry me")
+        harness.viewModel.sendMessage()
+        settle()
+        assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
+
+        // Now put a DIFFERENT send ("local-2") on the wire so subsequent retries wait in typedBehind.
+        harness.api.sendGate = CompletableDeferred()
+        harness.viewModel.setComposerText("blocker")
+        harness.viewModel.sendMessage()
+        settle()
+        assertEquals(listOf("retry me", "blocker"), posted(harness))
+
+        // First retry queues "local-1" behind "local-2".
+        harness.viewModel.retryFailedMessage("local-1")
+        settle()
+        // Force row back to Failed (simulating rapid double-tap / stale UI state) and retry again.
+        harness.window().updateStatus("local-1", MessageStatus.Failed)
         harness.viewModel.retryFailedMessage("local-1")
         settle()
 
-        harness.api.sendFailures.addLast(RuntimeException("the line went down"))
-        harness.api.sendGate!!.complete(Unit)
+        // Complete "local-2" -> "local-1" must be posted ONLY ONCE (deduplicated in typedBehind).
+        val gate = harness.api.sendGate!!
+        harness.api.sendGate = null
+        gate.complete(Unit)
         settle()
+        pass(2_000)
 
-        // The first request failed after all; nothing is on the wire, and a failed send holds nobody back.
-        assertEquals("the line went down", harness.viewModel.sendFailures.value["local-1"])
-        assertEquals(listOf("wedged send", "wedged send"), posted(harness), "the retry went out at once")
-        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status, "and was answered")
+        assertEquals(
+            listOf("retry me", "blocker", "retry me"),
+            posted(harness),
+            "duplicate retry in typedBehind must be deduplicated by localId",
+        )
     }
 
     @Test
@@ -6019,47 +6024,46 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
-    fun `the hub's row of it turns up while its request is out, and the answer is then lost - the row is the hub's, not a send that was not sent`() = runTest {
+    fun `the hub's row of it turns up while its request is out, and the watchdog fires - the echoed row stays sent`() = runTest {
         val harness = wireHarness()
         val row = sendOnItsWire(harness, "landed after all")
-        // The request reached the hub before its answer was lost on the way back: its row arrives by the events.
+        // The request reached the hub before its answer was lost on the way back: its row arrives by SSE.
         harness.window().ingestSseMessages(listOf(waitingRow("srv-9", row.localId!!, "landed after all")))
         settle()
         assertEquals("srv-9", messageRow(harness, row.localId!!).id)
 
-        // The request is out ten seconds all the same: the watchdog speaks of the row as it finds it…
+        // At 10s the watchdog cancels the wedged HTTP response, but preserves the echoed server row as Sent.
         pass(10_001)
-        assertEquals(MessageStatus.Failed, messageRow(harness, row.localId!!).status)
-
-        // …until the request is over with. It failed, but the hub has the message.
-        harness.api.sendFailures.addLast(RuntimeException("answer lost"))
-        harness.api.sendGate!!.complete(Unit)
-        settle()
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value)
 
         val after = messageRow(harness, row.localId!!)
         assertEquals("srv-9", after.id)
-        assertEquals(MessageStatus.Sent, after.status, "marked failed, the row would offer a retry while the agent answered")
+        assertEquals(MessageStatus.Sent, after.status, "echoed row must never be downgraded to Failed")
         assertTrue(harness.viewModel.sendFailures.value.isEmpty())
     }
 
     @Test
-    fun `a message typed behind one that gets no answer waits as ever, and goes out when that one is answered`() = runTest {
+    fun `a message typed behind one that stalls for 10s is unblocked immediately when the watchdog cancels the first`() = runTest {
         val harness = wireHarness()
         sendOnItsWire(harness, "wedged send")
         typeBehind(harness, "typed behind")
+
+        // First call hangs; once cancelled at 10s, the second call should succeed immediately!
+        val firstGate = harness.api.sendGate!!
+        harness.api.sendGate = null
+        // Re-install firstGate only for the already-running call (which already captured firstGate).
+        assertTrue(!firstGate.isCompleted)
+
         pass(10_001)
 
+        assertEquals(listOf("local-1"), harness.api.sendsStopped.value, "first call cancelled at 10s")
         assertEquals(MessageStatus.Failed, messageRow(harness, "local-1").status)
-        assertEquals(listOf("typed behind"), waitingRows(harness).map { it.text })
-        assertTrue(waitingRows(harness).single().canStopSend, "still this device's to stop")
-        assertEquals(listOf("wedged send"), posted(harness))
-
-        harness.api.sendGate!!.complete(Unit)
-        settle()
-        pass(2_000)
-
-        assertEquals(listOf("wedged send", "typed behind"), posted(harness))
-        assertEquals(MessageStatus.Sent, messageRow(harness, "local-1").status)
+        assertEquals(
+            listOf("wedged send", "typed behind"),
+            posted(harness),
+            "typed-behind message goes out immediately at 10s instead of waiting 60s",
+        )
+        assertEquals(MessageStatus.Sent, messageRow(harness, "local-2").status)
     }
 
     @Test
@@ -6107,10 +6111,112 @@ class ChatViewModelInteractionTest {
         assertEquals(MessageStatus.Sending, rowsOf(offline).first { it.localId == "local-1" }.status)
         pass(2)
         assertEquals(MessageStatus.Failed, rowsOf(offline).first { it.localId == "local-1" }.status)
+        assertEquals(listOf("local-1"), offline.api.sendsStopped.value)
+    }
 
-        offline.api.sendGate!!.complete(Unit)
+    // --------------------------------------------------- OPT-18 alignment --
+
+    @Test
+    fun `cancel queued message busy emits SendCancelBusy toast and holds queuedOperationPending while in flight`() = runTest {
+        val harness = InteractionHarness(this, detail(thinking = true))
+        val heard = noticesOf(harness)
+        harness.viewModel.start()
+        harness.window().ingestSseMessages(listOf(waitingRow("srv-1", "loc-1", "busy prompt")))
         settle()
-        assertEquals(MessageStatus.Sent, rowsOf(offline).first { it.localId == "local-1" }.status)
+
+        val cancelGate = CompletableDeferred<Unit>()
+        harness.api.cancelGate = cancelGate
+        harness.api.cancelResult = CancelMessageResponse(status = "busy", localId = "loc-1")
+
+        harness.viewModel.cancelQueuedMessage("srv-1")
+        settle()
+        assertTrue(
+            harness.viewModel.queuedOperationPending.value,
+            "queuedOperationPending must stay true during DELETE so PendingPanel does not silently close",
+        )
+
+        cancelGate.complete(Unit)
+        settle()
+
+        assertFalse(harness.viewModel.queuedOperationPending.value)
+        assertEquals(listOf(ChatNotice.SendCancelBusy), heard)
+        assertEquals(MessageStatus.Indeterminate, messageRow(harness, "loc-1").status)
+    }
+
+    @Test
+    fun `cancel queued message with unconfirmed true emits SendCancelledUnconfirmed toast`() = runTest {
+        val harness = InteractionHarness(this, detail(thinking = true))
+        val heard = noticesOf(harness)
+        harness.viewModel.start()
+        harness.window().ingestSseMessages(listOf(waitingRow("srv-2", "loc-2", "offline agent prompt")))
+        settle()
+
+        harness.api.cancelResult = CancelMessageResponse(status = "cancelled", localId = "loc-2", unconfirmed = true)
+        harness.viewModel.cancelQueuedMessage("srv-2")
+        settle()
+
+        assertEquals(listOf(ChatNotice.SendCancelledUnconfirmed), heard)
+    }
+
+    @Test
+    fun `resolvePermission failure reloads session detail so stale permission cards clear when SSE is down`() = runTest {
+        val harness = InteractionHarness(this, detail(active = true))
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        val beforeCount = harness.sessionStore.calls.value.count { it == "loadDetail:$IX_SESSION" }
+
+        harness.api.approveFailure = java.io.IOException("network dropped")
+        harness.viewModel.resolvePermission("req-1", PermissionAction.Allow)
+        settle()
+
+        val afterCount = harness.sessionStore.calls.value.count { it == "loadDetail:$IX_SESSION" }
+        assertTrue(
+            afterCount > beforeCount,
+            "resolvePermission failure must trigger sessionStore.loadSessionDetail so stale cards clear without SSE",
+        )
+    }
+
+    @Test
+    fun `waiting row is NOT falsely marked parked while SSE is disconnected and parks once SSE connects`() = runTest {
+        var clock = 1_000L
+        val connectGate = CompletableDeferred<Unit>()
+        val gatedTransport = object : SseTransport {
+            override fun open(url: String, lastEventId: String?) = flow<TransportEvent> {
+                connectGate.await()
+                emit(TransportEvent.Connected)
+                emit(
+                    TransportEvent.Event(
+                        SseRawEvent(
+                            id = null,
+                            data = """{"type":"connection-changed","data":{"status":"connected","subscriptionId":"sub-1","resume":"ok"}}""",
+                        ),
+                    ),
+                )
+                awaitCancellation()
+            }
+        }
+        val harness = InteractionHarness(this, detail(active = true, thinking = false), clock = { clock }, sseTransport = gatedTransport)
+        harness.viewModel.start()
+        harness.window().ingestSseMessages(listOf(waitingRow("p-gate", "lp-gate", "in flight during reconnect")))
+        harness.viewModel.waiting.first { it.inThread?.row?.id == "p-gate" }
+
+        // Even 5 seconds after REST brought the row, SSE is NOT Connected -> must NOT be falsely parked!
+        clock += 5_000L
+        testScheduler.advanceTimeBy(5_000L)
+        testScheduler.runCurrent()
+        assertFalse(
+            harness.viewModel.waiting.value.inThread?.row?.parked == true,
+            "must not park while SSE is not Connected",
+        )
+
+        // Now SSE connects -> 1.5s later the row is legitimately parked!
+        connectGate.complete(Unit)
+        testScheduler.runCurrent()
+        clock += 1_600L
+        testScheduler.advanceTimeBy(1_600L)
+        testScheduler.runCurrent()
+        val parked = harness.viewModel.waiting.first { it.inThread?.row?.parked == true }
+        assertEquals("p-gate", parked.inThread?.row?.id)
     }
 
     @Test

@@ -85,7 +85,7 @@ interface AgentTerminalGateway {
  * JWT self-heals.
  */
 class SocketIoAgentTerminalGateway(
-    baseUrl: String,
+    baseUrlProvider: () -> String,
     private val sessionId: String,
     tokenProvider: suspend () -> String?,
     private val listener: AgentTerminalEventListener,
@@ -93,13 +93,29 @@ class SocketIoAgentTerminalGateway(
     httpClient: OkHttpClient? = null,
 ) : AgentTerminalGateway, SocketIoListener {
 
+    constructor(
+        baseUrl: String,
+        sessionId: String,
+        tokenProvider: suspend () -> String?,
+        listener: AgentTerminalEventListener,
+        scope: CoroutineScope,
+        httpClient: OkHttpClient? = null,
+    ) : this(
+        baseUrlProvider = { baseUrl },
+        sessionId = sessionId,
+        tokenProvider = tokenProvider,
+        listener = listener,
+        scope = scope,
+        httpClient = httpClient,
+    )
+
     private val client = SocketIoClient(
-        baseUrl = baseUrl,
+        baseUrlProvider = baseUrlProvider,
         namespace = NAMESPACE,
         tokenProvider = tokenProvider,
         listener = this,
         scope = scope,
-        httpClient = httpClient ?: defaultAgentGatewayClient(),
+        httpClient = httpClient ?: SocketIoClient.sharedHttpClient,
     )
 
     override val isConnected: Boolean
@@ -108,6 +124,13 @@ class SocketIoAgentTerminalGateway(
     override fun connect() = client.connect()
 
     override fun disconnect() = client.disconnect()
+
+    fun setLifecycleForeground(foreground: Boolean) = client.setLifecycleForeground(foreground)
+
+    fun onNetworkChanged(available: Boolean, routeChanged: Boolean = false) =
+        client.onNetworkChanged(available = available, routeChanged = routeChanged)
+
+    fun onEndpointChanged() = client.onEndpointChanged()
 
     override fun subscribe() {
         client.emit(
@@ -177,10 +200,3 @@ class SocketIoAgentTerminalGateway(
         const val AGENT_TERMINAL_ID = "agent"
     }
 }
-
-/** Same transport policy as [SocketIoClient]'s default: connect-phase timeout only. */
-private fun defaultAgentGatewayClient(): OkHttpClient =
-    OkHttpClient.Builder()
-        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .pingInterval(0, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .build()

@@ -52,9 +52,9 @@ export default function SettingsGeneralPage() {
 
     const hubSettingsQuery = useQuery({
         queryKey: queryKeys.hubSettings,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) throw new Error('API unavailable')
-            return await api.getHubSettings()
+            return await api.getHubSettings({ signal })
         },
         enabled: Boolean(api) && isOwner,
         staleTime: 30_000,

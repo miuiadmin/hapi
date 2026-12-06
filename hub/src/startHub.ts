@@ -473,6 +473,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
             syncEngine?.stop()
             sseManager?.stop()
             webServer?.stop()
+            await modelRelay.close()
         }
     }
 }

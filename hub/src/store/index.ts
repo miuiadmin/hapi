@@ -164,6 +164,10 @@ export class Store {
         this.db.exec('PRAGMA synchronous = NORMAL')
         this.db.exec('PRAGMA foreign_keys = ON')
         this.db.exec('PRAGMA busy_timeout = 5000')
+        // 32 MiB SQLite page cache + in-memory temp B-trees to speed up cold
+        // reads and content search on large (~600 MB) production databases (OPT-24d).
+        this.db.exec('PRAGMA cache_size = -32000')
+        this.db.exec('PRAGMA temp_store = MEMORY')
         // Pin the -wal sidecar truncation floor at 0. Bun's bundled SQLite
         // (1.3.x) defaults journal_size_limit to 32768 rather than SQLite's
         // native -1, but do not rely on that implicit default: pin it

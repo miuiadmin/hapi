@@ -135,7 +135,7 @@ describe('ScheduleTimePicker history', () => {
         expect(screen.getByRole('button', { name: 'Repeat' })).toBeTruthy()
 
         fireEvent.click(toggle)
-        await waitFor(() => expect(hub.api.listSessionTaskRuns).toHaveBeenCalledWith('session-1', 50))
+        await waitFor(() => expect(hub.api.listSessionTaskRuns).toHaveBeenCalledWith('session-1', 50, { signal: expect.any(AbortSignal) }))
         const history = await screen.findByRole('list', { name: 'History' })
         expect(within(history).getAllByRole('listitem')).toHaveLength(2)
         expect(history.textContent).toContain('second')
@@ -256,7 +256,7 @@ describe('ScheduleTimePicker history', () => {
         expect(hub.historyCalls()).toBe(0)
 
         fireEvent.click(toggle)
-        await waitFor(() => expect(hub.api.listSessionTaskRuns).toHaveBeenCalledWith('session-1', 50))
+        await waitFor(() => expect(hub.api.listSessionTaskRuns).toHaveBeenCalledWith('session-1', 50, { signal: expect.any(AbortSignal) }))
         // Nothing behind the toggle could work on this hub: it is gone, the forms are back, and no error claims a failed load.
         await waitFor(() => expect(screen.queryByRole('button', { name: 'History' })).toBeNull())
         expect(screen.getByRole('button', { name: 'Repeat' })).toBeTruthy()

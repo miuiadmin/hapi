@@ -1,8 +1,11 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SendMessageInput } from '@/hooks/mutations/useSendMessage'
 import {
+    MAX_PERSISTED_PREVIEW_URL_CHARS,
+    OUTBOX_PERSIST_DEBOUNCE_MS,
     SEND_OUTBOX_CAPACITY,
     failedSends,
+    flushSendOutbox,
     forgetSend,
     listSends,
     markSendAttempted,
@@ -13,6 +16,7 @@ import {
     rememberSend,
     resetSendOutbox,
     sendOrderRank,
+    subscribeSendOutbox,
 } from './sendOutbox'
 
 const input = (localId: string, sessionId = 'session-1'): SendMessageInput => ({
@@ -155,5 +159,103 @@ describe('send outbox', () => {
         expect(sendOrderRank('session-1').get('local-a')).toBe(0)
         resetSendOutbox()
         expect(sendOrderRank('session-1').size).toBe(0)
+    })
+
+    afterEach(() => {
+        vi.useRealTimers()
+        vi.restoreAllMocks()
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+    })
+
+    it('debounces localStorage writes by 500ms and flushes immediately on pagehide / visibilitychange:hidden', () => {
+        vi.useFakeTimers()
+        const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+        setItemSpy.mockClear()
+
+        rememberSend(input('local-1'))
+        rememberSend(input('local-2'))
+        expect(setItemSpy).not.toHaveBeenCalled()
+
+        vi.advanceTimersByTime(OUTBOX_PERSIST_DEBOUNCE_MS)
+        expect(setItemSpy).toHaveBeenCalledTimes(1)
+        const saved = JSON.parse(localStorage.getItem('hapi:send-outbox:v1') ?? '[]')
+        expect(saved).toHaveLength(2)
+
+        rememberSend(input('local-3'))
+        expect(setItemSpy).toHaveBeenCalledTimes(1)
+        Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+        document.dispatchEvent(new Event('visibilitychange'))
+        expect(setItemSpy).toHaveBeenCalledTimes(2)
+
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+        rememberSend(input('local-4'))
+        expect(setItemSpy).toHaveBeenCalledTimes(2)
+        window.dispatchEvent(new Event('pagehide'))
+        expect(setItemSpy).toHaveBeenCalledTimes(3)
+    })
+
+    it('migrates legacy sessionStorage outbox entries once into localStorage', () => {
+        resetSendOutbox()
+        localStorage.removeItem('hapi:send-outbox:v1')
+        sessionStorage.setItem('hapi:send-outbox:v1', JSON.stringify([
+            { input: input('legacy-1', 'session-legacy'), failed: 'offline' }
+        ]))
+        reloadSendOutboxForTests()
+
+        expect(listSends('session-legacy').map((entry) => entry.input.localId)).toEqual(['legacy-1'])
+        expect(sessionStorage.getItem('hapi:send-outbox:v1')).toBeNull()
+        const stored = JSON.parse(localStorage.getItem('hapi:send-outbox:v1') ?? '[]')
+        expect(stored).toHaveLength(1)
+        expect(stored[0].input.localId).toBe('legacy-1')
+    })
+
+    it('strips large inline image previewUrl payloads before persisting to localStorage and survives quota errors', () => {
+        const hugePreview = `data:image/png;base64,${'A'.repeat(MAX_PERSISTED_PREVIEW_URL_CHARS + 1024)}`
+        rememberSend({
+            ...input('img-send'),
+            attachments: [{
+                id: 'img-1',
+                filename: 'photo.png',
+                mimeType: 'image/png',
+                size: 500_000,
+                path: '/tmp/photo.png',
+                previewUrl: hugePreview,
+            }]
+        })
+        flushSendOutbox()
+
+        // In-memory entry retains original previewUrl, while localStorage strips the oversized previewUrl.
+        expect(listSends('session-1')[0]?.input.attachments?.[0]?.previewUrl).toBe(hugePreview)
+        const stored = JSON.parse(localStorage.getItem('hapi:send-outbox:v1') ?? '[]')
+        expect(stored[0].input.attachments[0].path).toBe('/tmp/photo.png')
+        expect(stored[0].input.attachments[0].previewUrl).toBeUndefined()
+
+        // QuotaExceededError must degrade safely without throwing.
+        const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+            throw new DOMException('Quota exceeded', 'QuotaExceededError')
+        })
+        expect(() => {
+            rememberSend(input('quota-send'))
+            flushSendOutbox()
+        }).not.toThrow()
+        expect(listSends('session-1').some((s) => s.input.localId === 'quota-send')).toBe(true)
+        setItemSpy.mockRestore()
+    })
+
+    it('syncs cross-tab outbox updates via storage events', () => {
+        const listener = vi.fn()
+        const unsubscribe = subscribeSendOutbox(listener)
+        const remotePayload = JSON.stringify([
+            { input: input('from-other-tab', 'session-x'), failed: 'network' }
+        ])
+        localStorage.setItem('hapi:send-outbox:v1', remotePayload)
+        window.dispatchEvent(new StorageEvent('storage', {
+            key: 'hapi:send-outbox:v1',
+            newValue: remotePayload,
+        }))
+
+        expect(listSends('session-x').map((entry) => entry.input.localId)).toEqual(['from-other-tab'])
+        expect(listener).toHaveBeenCalled()
+        unsubscribe()
     })
 })

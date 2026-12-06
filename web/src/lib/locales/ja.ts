@@ -47,6 +47,9 @@ export default {
   'message.loadFailed': 'メッセージを読み込めませんでした',
   'message.loadFailedHint': '接続が不安定な可能性があります。ネットワークを確認して再試行してください。',
   'message.loadFailedLatest': '最新のメッセージを読み込めませんでした',
+  'message.loadOlderFailed': '過去のメッセージを読み込めませんでした',
+  'message.loadNewerFailed': '新しいメッセージを読み込めませんでした',
+  'message.loadContextFailed': '対象のメッセージを表示できませんでした',
   'message.retrying': '再試行中…',
   'shareTurn.title': 'ターンを画像として共有',
   'shareTurn.badge': '共有されたターン',
@@ -844,6 +847,12 @@ export default {
   'media.displayed.file': '表示されたファイル',
   'media.displayed.header': '{label}：{fileName}',
   'media.displayed.unavailable': '{label}を利用できません。{error}',
+  'media.displayed.retry': '再試行',
+  'media.displayed.error.timeout': 'リクエストがタイムアウトしました',
+  'media.displayed.error.gatewayTimeout': 'エージェントの応答がタイムアウトしました（504）',
+  'media.displayed.error.offline': 'セッションが一時的に利用できません（503）',
+  'media.displayed.error.network': 'ネットワークエラー',
+  'media.displayed.error.generic': 'メディアの読み込みに失敗しました',
 
   // ツールカード
   'tool.askQuestion': 'その他',

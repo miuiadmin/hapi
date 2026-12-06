@@ -2,11 +2,17 @@ package app.hapi.companion.feature.chat
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import app.hapi.data.api.ApiError
 import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolState
 import app.hapi.protocol.wire.ForceStopOutcome
+import app.hapi.protocol.wire.ForceStopResponse
+import java.io.IOException
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -195,5 +201,118 @@ class StopFlowTest {
         // Also inside another tool call's children.
         assertTrue(hasAbortableAgentRun(listOf(tool("Task", ToolState.RUNNING, listOf(tool("CodexAgent", ToolState.PENDING))))))
         assertFalse(hasAbortableAgentRun(listOf(tool("Task", ToolState.RUNNING, listOf(tool("CodexAgent", ToolState.COMPLETED))))))
+    }
+
+    @Test
+    fun `owed failed stop shows line-recovery notice body`() {
+        val owedView = stopNoticeFor(
+            StopNoticeFacts(StopPhase.FAILED, parkedCount = 0, pausedTasks = 0, owed = true),
+            actions,
+            context,
+        )
+        assertEquals("Could not stop", owedView.title)
+        assertEquals(
+            "The server could not be reached. The stop will be tried again once the line is back.",
+            owedView.body,
+        )
+        assertEquals("Retry", owedView.action?.label)
+    }
+
+    @Test
+    fun `RST failure marks stop owed and auto-resends abort on SSE recovery`() = runTest {
+        var aborts = 0
+        var forceStops = 0
+        var failNetwork = true
+        var onAbortedCount = 0
+        val flow = StopFlow(
+            scope = backgroundScope,
+            sessionId = "s1",
+            abort = {
+                aborts++
+                if (failNetwork) throw IOException("Connection reset by peer")
+            },
+            forceStop = { _, _ ->
+                forceStops++
+                if (failNetwork) throw IOException("Connection reset by peer")
+                ForceStopResponse(outcome = ForceStopOutcome.ABORTED)
+            },
+            canKill = { true },
+            onAborted = { onAbortedCount++ },
+        )
+        flow.running.value = true
+        runCurrent()
+
+        flow.stop()
+        runCurrent()
+
+        assertEquals(1, aborts)
+        assertEquals(1, forceStops)
+        assertEquals(StopPhase.FAILED, flow.progress.value.phase)
+        assertTrue(flow.progress.value.owed, "line failure must set owed=true")
+
+        // Network/SSE recovers -> auto-resends abort after 500ms breath!
+        failNetwork = false
+        flow.onConnectionRecovered(afterStream = true)
+        advanceTimeBy(499)
+        runCurrent()
+        assertEquals(1, aborts, "must wait the 500ms stream breath before resending")
+
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(2, aborts)
+        assertEquals(1, onAbortedCount)
+        assertEquals(StopPhase.STOPPING, flow.progress.value.phase)
+        assertFalse(flow.progress.value.owed)
+
+        // Session stops -> transitions cleanly to STOPPED.
+        flow.running.value = false
+        runCurrent()
+        assertEquals(StopPhase.STOPPED, flow.progress.value.phase)
+    }
+
+    @Test
+    fun `owed stop stops auto-resending after bounded retries, on session stop, or on dismiss`() = runTest {
+        var aborts = 0
+        val flow = StopFlow(
+            scope = backgroundScope,
+            sessionId = "s1",
+            abort = {
+                aborts++
+                throw IOException("RST")
+            },
+            forceStop = { _, _ -> throw IOException("RST") },
+            canKill = { true },
+            onAborted = {},
+        )
+        flow.running.value = true
+        runCurrent()
+
+        flow.stop()
+        runCurrent()
+        assertEquals(1, aborts)
+        assertTrue(flow.progress.value.owed)
+
+        // Dismiss cancels owed & stops all further automatic resends.
+        flow.dismiss()
+        assertFalse(flow.progress.value.owed)
+        advanceTimeBy(120_000)
+        runCurrent()
+        assertEquals(1, aborts, "dismissed stop must not auto-resend")
+
+        // Second scenario: hub business error (ApiError with code) must NOT mark owed.
+        val refusedFlow = StopFlow(
+            scope = backgroundScope,
+            sessionId = "s2",
+            abort = { throw ApiError(status = 500, code = "internal_error") },
+            forceStop = { _, _ -> throw ApiError(status = 409, code = "cannot_kill") },
+            canKill = { true },
+            onAborted = {},
+        )
+        refusedFlow.running.value = true
+        runCurrent()
+        refusedFlow.stop()
+        runCurrent()
+        assertEquals(StopPhase.FAILED, refusedFlow.progress.value.phase)
+        assertFalse(refusedFlow.progress.value.owed, "hub business refusal must not be treated as owed")
     }
 }

@@ -53,11 +53,11 @@ describe('SyncEngine.handleMachineAlive aliveSessions fan-out', () => {
             engine.handleSessionAlive({ sid: sessionId, time: now(), thinking: false })
             engine.handleMachineAlive({ machineId: 'machine-x', time: now(), health: undefined })
 
-            // Heartbeat declaring the session keeps it online past the 30s
+            // Heartbeat declaring the session keeps it online past the 45s
             // keepalive timeout.
             advance(10_000)
             engine.handleMachineAlive({ machineId: 'machine-x', time: now(), aliveSessions: [sessionId] })
-            advance(25_000)
+            advance(40_000)
             tickExpiry(engine)
             expect(engine.getSession(sessionId)?.active).toBe(true)
 
@@ -92,8 +92,8 @@ describe('SyncEngine.handleMachineAlive aliveSessions fan-out', () => {
             })
 
             // The bogus declaration must not vouch for the session: it expires
-            // on the plain keepalive timeout as if nothing was declared.
-            advance(25_000)
+            // on the plain keepalive timeout (45s) as if nothing was declared.
+            advance(40_000)
             tickExpiry(engine)
             expect(engine.getSession(sessionId)?.active).toBe(false)
         })

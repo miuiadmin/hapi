@@ -43,9 +43,9 @@ export function useHermesModelsForSession(args: {
         queryKey: args.sessionId
             ? queryKeys.sessionHermesModels(args.sessionId)
             : ['session-hermes-models', 'unknown'] as const,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!args.api || !args.sessionId) throw new Error('Hermes session unavailable')
-            return await args.api.getSessionHermesModels(args.sessionId)
+            return await args.api.getSessionHermesModels(args.sessionId, { signal })
         },
         enabled,
         staleTime: 30_000,
@@ -69,9 +69,9 @@ export function useZcodeModelsForSession(args: {
         queryKey: args.sessionId
             ? queryKeys.sessionZcodeModels(args.sessionId)
             : ['session-zcode-models', 'unknown'] as const,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!args.api || !args.sessionId) throw new Error('ZCode session unavailable')
-            return await args.api.getSessionZcodeModels(args.sessionId)
+            return await args.api.getSessionZcodeModels(args.sessionId, { signal })
         },
         enabled,
         staleTime: 30_000,

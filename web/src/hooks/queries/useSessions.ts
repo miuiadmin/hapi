@@ -55,7 +55,7 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
     const queryClient = useQueryClient()
     const query = useQuery({
         queryKey: queryKeys.sessions,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) {
                 throw new Error('API unavailable')
             }
@@ -63,7 +63,7 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
             // field the list does read survives the slim projection (audited
             // against SessionRowSummary/SessionList/sessionAttention/
             // sessionLastSeen + the SSE patch gates in useSSE).
-            const response = await api.getSessions({ view: 'slim' })
+            const response = await api.getSessions({ view: 'slim', signal })
             // SSE may have delivered newer input while this GET was in flight.
             // Retain its monotonic ordering clock, not deleted rows or stale data.
             const current = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)

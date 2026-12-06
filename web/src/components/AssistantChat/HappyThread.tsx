@@ -31,7 +31,7 @@ import { ShareTurnDialog } from '@/components/AssistantChat/ShareTurnDialog'
 import { getSessionModelLabel } from '@/lib/sessionModelLabel'
 import { getSessionTitle } from '@/lib/sessionTitle'
 import { isFastServiceTier } from '@/components/AssistantChat/codexFastMode'
-import type { MessageWindowLoadStatus, OlderLoadOutcome } from '@/lib/message-window-store'
+import type { MessageWindowLoadStatus, OlderLoadOutcome, PageLoadError } from '@/lib/message-window-store'
 import { useSessionHeaderMetadata } from '@/hooks/useSessionHeaderMetadata'
 import { useMachines } from '@/hooks/queries/useMachines'
 import { useMachineLabels } from '@/hooks/useMachineLabels'
@@ -809,6 +809,8 @@ export const HappyThread = memo(function HappyThread(props: {
      */
     cachedTailFirstFrame?: boolean
     messagesWarning: string | null
+    /** Structured failure from older/newer/context paging for localized retry affordance. */
+    pageLoadError?: PageLoadError | null
     /**
      * What the load of the messages looks like to the reader (see
      * `getMessageWindowLoadStatus`): which of a conversation still loading,
@@ -907,7 +909,7 @@ export const HappyThread = memo(function HappyThread(props: {
     const { terminalToolDisplayMode } = getToolCardDisplayPresentation(toolCardDisplayMode)
     const hubSettingsQuery = useQuery({
         queryKey: queryKeys.hubSettings,
-        queryFn: async () => props.api.getHubSettings(),
+        queryFn: async ({ signal }) => props.api.getHubSettings({ signal }),
         enabled: Boolean(props.api),
         staleTime: 30_000,
         refetchInterval: 30_000,
@@ -3176,6 +3178,43 @@ export const HappyThread = memo(function HappyThread(props: {
         // context value (and with it every row) unchanged when `session` is patched.
     }, [])
 
+    const handleRetryPageLoad = useMemo<(() => void) | undefined>(() => {
+        const pageError = props.pageLoadError
+        if (!pageError) return undefined
+        if (pageError.kind === 'older') {
+            return () => {
+                void loadOlderFromConsumer()
+            }
+        }
+        if (pageError.kind === 'newer') {
+            return props.onLoadNewer
+                ? () => {
+                    void props.onLoadNewer?.()
+                }
+                : undefined
+        }
+        if (pageError.targetMessageId && props.onLoadMessageContext) {
+            const targetId = pageError.targetMessageId
+            return () => {
+                void props.onLoadMessageContext?.(targetId)
+            }
+        }
+        return props.onRetryLoad
+    }, [loadOlderFromConsumer, props.onLoadMessageContext, props.onLoadNewer, props.onRetryLoad, props.pageLoadError])
+
+    const pageLoadErrorLabel = props.pageLoadError?.kind === 'older'
+        ? t('message.loadOlderFailed')
+        : props.pageLoadError?.kind === 'newer'
+            ? t('message.loadNewerFailed')
+            : props.pageLoadError?.kind === 'context'
+                ? t('message.loadContextFailed')
+                : null
+
+    const showEmptyContextFailure = !showSkeleton
+        && !loadFailed
+        && props.pageLoadError?.kind === 'context'
+        && props.rawMessagesCount === 0
+
     return (
         <HappyChatProvider value={{
             api: props.api,
@@ -3276,6 +3315,15 @@ export const HappyThread = memo(function HappyThread(props: {
                     <FloatingStatusPill testId="search-target-status" top={statusPillTop}>
                         {t('misc.locatingMessage')}
                     </FloatingStatusPill>
+                ) : props.pageLoadError && pageLoadErrorLabel && !loadFailed && !props.isLoadingMoreMessages && !showEmptyContextFailure ? (
+                    <FloatingStatusPill
+                        testId="messages-page-load-failed"
+                        top={statusPillTop}
+                        spinner={false}
+                        action={handleRetryPageLoad ? { label: t('button.retry'), onClick: handleRetryPageLoad } : undefined}
+                    >
+                        {pageLoadErrorLabel}
+                    </FloatingStatusPill>
                 ) : props.isCatchingUpFromCache && props.rawMessagesCount > 0 ? (
                     <FloatingStatusPill testId="tail-sync-status" top={statusPillTop}>
                         {t('misc.syncingLatest')}
@@ -3317,9 +3365,11 @@ export const HappyThread = memo(function HappyThread(props: {
                                 <MessageSkeleton />
                             ) : loadFailed && props.rawMessagesCount === 0 ? (
                                 <MessageLoadFailure retrying={loadStatus === 'retrying'} onRetry={props.onRetryLoad} />
+                            ) : showEmptyContextFailure ? (
+                                <MessageLoadFailure retrying={props.isLoadingMoreMessages} onRetry={handleRetryPageLoad} />
                             ) : (
                                 <>
-                                    {props.messagesWarning && !loadFailed ? (
+                                    {props.messagesWarning && !loadFailed && !props.pageLoadError ? (
                                         <div className="mb-3 rounded-md bg-amber-500/10 p-2 text-xs">
                                             {props.messagesWarning}
                                         </div>

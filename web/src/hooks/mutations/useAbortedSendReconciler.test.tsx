@@ -209,7 +209,7 @@ describe('useAbortedSendReconciler', () => {
     it('but not while the original is still unsettlled: a copy kept for an edit stays until the hub has said the message was taken', async () => {
         markSendAborted(sid, localId)
         keptForAnEdit(sid)
-        mount()
+        mount(sid, 1_000)
         await settle()
         // Nothing is said of the cancel, and the copy is where it was.
         expect(told()).toEqual([])
@@ -426,7 +426,7 @@ describe('useAbortedSendReconciler', () => {
     it('waits while the window only holds the device’s own copy', async () => {
         markSendAborted(sid, localId)
         ingestIncomingMessages(sid, [hubRow({ id: localId })])
-        mount()
+        mount(sid, 1_000)
         await settle()
         expect(mocks.cancelMessage).not.toHaveBeenCalled()
         expect(isSendAborted(sid, localId)).toBe(true)

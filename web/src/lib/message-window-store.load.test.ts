@@ -463,4 +463,95 @@ describe('a tail sync that failed', () => {
     function activate(id: string): void {
         activateMessageWindow(id, { reconcileAfterFirstPage: true })
     }
+
+    it('times out hung fetchOlderMessages, loadMessageContext, and fetchNewerMessages after 20s and records pageLoadError', async () => {
+        vi.useFakeTimers()
+        const { fetchOlderMessages, loadMessageContext, fetchNewerMessages } = await import('./message-window-store')
+
+        const id = sessionId('paging-timeout')
+        const signals: AbortSignal[] = []
+        let allowSeed = true
+        const api = {
+            getMessages: vi.fn((_sid: string, _query: Query, signal?: AbortSignal) => {
+                if (allowSeed) {
+                    allowSeed = false
+                    return Promise.resolve(pageOf('latest', rows(11, 20), 1, {
+                        hasMore: true,
+                        nextBeforeAt: 110,
+                        nextBeforeSeq: 11,
+                        snapshotHeadAt: 200,
+                        snapshotHeadSeq: 20,
+                    }))
+                }
+                if (signal) signals.push(signal)
+                return new Promise<MessagesResponse>((_resolve, reject) => {
+                    signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+                })
+            }),
+            getMessageContext: vi.fn((_sid: string, _messageId: string, opts?: { signal?: AbortSignal }) => {
+                if (opts?.signal) signals.push(opts.signal)
+                return new Promise((_resolve, reject) => {
+                    opts?.signal?.addEventListener('abort', () => reject(opts.signal?.reason), { once: true })
+                })
+            }),
+        } as unknown as ApiClient
+
+        subscribeMessageWindow(id, () => {})
+        await syncTailMessages(api, id)
+        expect(getMessageWindowState(id).hasMore).toBe(true)
+
+        // 1. fetchOlderMessages hangs -> aborts at 20s and sets pageLoadError { kind: 'older' }
+        const olderPromise = fetchOlderMessages(api, id)
+        await advance(TAIL_SYNC_PAGE_TIMEOUT_MS)
+        const olderOutcome = await olderPromise
+        expect(olderOutcome.kind).toBe('failed')
+        expect(signals[0]?.aborted).toBe(true)
+        expect(getMessageWindowState(id).pageLoadError).toEqual({ kind: 'older' })
+
+        // 2. loadMessageContext hangs -> aborts at 20s and sets pageLoadError { kind: 'context', targetMessageId }
+        const contextPromise = loadMessageContext(api, id, 'msg-target-42')
+        await advance(0) // flush initial setTimeout(0) yield inside loadMessageContext
+        await advance(TAIL_SYNC_PAGE_TIMEOUT_MS)
+        const contextOk = await contextPromise
+        expect(contextOk).toBe(false)
+        expect(signals[1]?.aborted).toBe(true)
+        expect(getMessageWindowState(id).pageLoadError).toEqual({ kind: 'context', targetMessageId: 'msg-target-42' })
+
+        // 3. Seed a history context window with hasMoreNewer=true, then hang fetchNewerMessages
+        const idNewer = sessionId('paging-timeout-newer')
+        const newerSignals: AbortSignal[] = []
+        const contextRows = rows(1, 5)
+        const targetId = contextRows.at(-1)!.id
+        const apiNewer = {
+            getMessageContext: vi.fn().mockResolvedValue({
+                targetMessageId: targetId,
+                messages: contextRows,
+                page: {
+                    hasMore: false,
+                    epoch: 1,
+                    nextBeforeAt: null,
+                    nextBeforeSeq: null,
+                    snapshotHeadAt: 200,
+                    snapshotHeadSeq: 20,
+                }
+            }),
+            getMessages: vi.fn((_sid: string, _query: Query, signal?: AbortSignal) => {
+                if (signal) newerSignals.push(signal)
+                return new Promise<MessagesResponse>((_resolve, reject) => {
+                    signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+                })
+            }),
+        } as unknown as ApiClient
+        subscribeMessageWindow(idNewer, () => {})
+        const loadedCtx = loadMessageContext(apiNewer, idNewer, targetId)
+        await advance(0)
+        expect(await loadedCtx).toBe(true)
+        expect(getMessageWindowState(idNewer).hasMoreNewer).toBe(true)
+
+        const newerPromise = fetchNewerMessages(apiNewer, idNewer)
+        await advance(TAIL_SYNC_PAGE_TIMEOUT_MS)
+        expect(await newerPromise).toEqual({ kind: 'stopped', reason: 'failed' })
+        expect(newerSignals[0]?.aborted).toBe(true)
+        expect(getMessageWindowState(idNewer).pageLoadError).toEqual({ kind: 'newer' })
+    })
 })

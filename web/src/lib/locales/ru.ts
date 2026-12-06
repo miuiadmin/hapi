@@ -27,6 +27,9 @@ export default {
   'message.loadFailed': 'Не удалось загрузить сообщения',
   'message.loadFailedHint': 'Возможно, соединение нестабильно. Проверьте сеть и повторите попытку.',
   'message.loadFailedLatest': 'Не удалось загрузить последние сообщения',
+  'message.loadOlderFailed': 'Не удалось загрузить более ранние сообщения',
+  'message.loadNewerFailed': 'Не удалось загрузить более новые сообщения',
+  'message.loadContextFailed': 'Не удалось найти целевое сообщение',
   'message.retrying': 'Повторная попытка…',
   'shareTurn.title': 'Поделиться ходом как изображением',
   'shareTurn.badge': 'Общий ход',
@@ -763,6 +766,12 @@ export default {
   'media.displayed.file': 'Показан файл',
   'media.displayed.header': '{label}: {fileName}',
   'media.displayed.unavailable': '{label} недоступно. {error}',
+  'media.displayed.retry': 'Повторить',
+  'media.displayed.error.timeout': 'Превышено время ожидания запроса',
+  'media.displayed.error.gatewayTimeout': 'Истекло время ожидания ответа агента (504)',
+  'media.displayed.error.offline': 'Сессия временно недоступна (503)',
+  'media.displayed.error.network': 'Ошибка сети',
+  'media.displayed.error.generic': 'Не удалось загрузить медиа',
 
   // Карточка инструмента
   'tool.askQuestion': 'Другое',

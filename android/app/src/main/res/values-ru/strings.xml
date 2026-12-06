@@ -172,6 +172,8 @@
     <string name="settings_chat_enter_behavior">Клавиша Enter</string>
     <string name="settings_chat_enter_send">Отправить сообщение</string>
     <string name="settings_chat_enter_newline">Вставить перенос строки</string>
+    <string name="settings_chat_concise_view">Краткий вид</string>
+    <string name="settings_chat_concise_view_description">Показывать только ваши сообщения и итоговые ответы агента. Вызовы инструментов, рассуждения и промежуточные сообщения скрыты; запросы разрешений, вопросы, планы и ошибки остаются видимыми.</string>
     <string name="settings_section_chat_tools">Карточки инструментов</string>
     <string name="settings_chat_reasoning_collapsed">Сворачивать рассуждения по умолчанию</string>
     <string name="settings_chat_reasoning_collapsed_description">Держать сообщения с рассуждениями ИИ свёрнутыми, в том числе во время потокового вывода</string>
@@ -639,6 +641,8 @@
     <string name="chat_notice_send_cancel_not_reached">Не удалось связаться с сервером для отмены — попытка будет повторена</string>
     <string name="chat_notice_send_cancel_too_late">Агент уже принял это сообщение — отменить не удалось.</string>
     <string name="chat_notice_send_cancel_failed">Не удалось отменить — сообщение на месте</string>
+    <string name="chat_notice_send_cancel_busy">Не удалось подтвердить отмену — сообщение на месте. Попробуйте ещё раз чуть позже</string>
+    <string name="chat_notice_send_cancelled_unconfirmed">Удалено из очереди, но агент недоступен. Если сообщение уже дошло до него, оно может быть выполнено.</string>
     <string name="chat_notice_send_cancel_unconfirmed">Не удалось подтвердить отмену — проверите разговор</string>
     <string name="chat_notice_send_edit_draft_kept">В поле ввода есть черновик, поэтому сообщение оставлено на месте.</string>
     <string name="chat_notice_send_edit_already_invoked">Сообщение уже отправлено — его нельзя отредактировать</string>
@@ -676,6 +680,7 @@
     <string name="stop_notice_detached">Остановлено на стороне сервера</string>
     <string name="stop_notice_detached_body">Машина агента сейчас недоступна. Как только она подключится, остановка будет повторена.</string>
     <string name="stop_notice_failed">Не удалось остановить</string>
+    <string name="stop_notice_failed_line_body">Сервер недоступен. Как только связь вернётся, остановка будет повторена.</string>
     <string name="stop_notice_retry">Повторить</string>
     <string name="pending_action_edit">Изменить сообщение</string>
     <string name="pending_action_cancel">Отменить сообщение</string>
@@ -1079,6 +1084,13 @@
     <string name="tool_answer_note">Примечание</string>
     <string name="chat_view_full_message">Показать сообщение целиком</string>
     <string name="chat_translate_input_on">Переводить мои сообщения на английский</string>
+    <string name="chat_goal_banner_entered">Режим цели</string>
+    <string name="chat_goal_banner_exited">Режим цели выключен</string>
+    <string name="chat_goal_banner_cleared">Режим цели завершён</string>
+    <string name="chat_async_questions_title">Ожидают вашего ответа</string>
+    <string name="chat_async_questions_hint">Необязательные вопросы. Агент может продолжать работу. Ответьте здесь или отклоните ненужные вопросы.</string>
+    <string name="chat_concise_view_enable">Краткий вид: только ваши сообщения и итоговые ответы</string>
+    <string name="chat_concise_view_disable">Показать весь диалог</string>
     <string name="chat_translate_input_off">Не переводить мои сообщения</string>
     <string name="chat_translated_label">Переведено</string>
     <string name="chat_translated_show_sent">Показать английский текст для агента</string>
@@ -1678,4 +1690,23 @@
     <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
     <string name="new_session_model_out_of_reach">Выбранную модель сейчас нельзя использовать (%1$s). Выберите другую модель.</string>
     <string name="new_session_model_not_listed">больше не в списке</string>
+
+    <!-- Multi-URL failover & weak-network UX (OPT-20 + OPT-27). -->
+    <string name="settings_save">Сохранить</string>
+    <string name="settings_hub_fallback_urls">Резервные URL</string>
+    <string name="settings_hub_fallback_urls_none">Не заданы</string>
+    <string name="settings_hub_fallback_urls_description">Резервные HTTPS-адреса через запятую для автоматического переключения</string>
+    <string name="settings_hub_fallback_urls_dialog_hint">Введите резервные адреса Hub через запятую. При сбое основного адреса приложение переключится автоматически.</string>
+    <string name="settings_hub_fallback_urls_placeholder">backup1.example.com:8443, https://backup2.example.com</string>
+    <string name="settings_hub_fallback_active_note">Активный резерв: %1$s</string>
+    <string name="connection_offline">Нет сети — ожидание подключения</string>
+    <string name="chat_header_offline">Офлайн</string>
+    <string name="chat_reconnecting_with_reason">Переподключение (%1$s)… Нажмите для повтора</string>
+    <string name="chat_syncing_latest_messages">Синхронизация последних сообщений…</string>
+    <string name="chat_warning_sync_timeout">Превышено время синхронизации сообщений. Проверьте сеть и повторите.</string>
+    <string name="chat_warning_network_error">Ошибка сети при синхронизации сообщений. Нажмите для повтора.</string>
+    <string name="chat_warning_refresh_tool_failed">Не удалось обновить часть статусов инструментов. Нажмите для повтора.</string>
+    <string name="chat_warning_older_load_failed">Не удалось загрузить старые сообщения. Нажмите для повтора.</string>
+    <string name="chat_warning_sync_failed">Не удалось синхронизировать сообщения. Нажмите для повтора.</string>
+    <string name="chat_attachment_uploading_percent">Загрузка %1$d%%</string>
 </resources>

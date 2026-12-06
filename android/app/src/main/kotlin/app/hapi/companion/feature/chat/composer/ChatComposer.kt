@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -202,6 +203,8 @@ internal fun ChatComposer(
      * `StatusBar` and 8 above the card).
      */
     aboveCard: (@Composable () -> Unit)? = null,
+    /** Told the card's height in pixels whenever it changes (the conversation floats the goal-mode banner just above it). */
+    onCardHeightChanged: ((Int) -> Unit)? = null,
     /** Taps on the context meter; null leaves it inert. */
     onContextClick: (() -> Unit)? = null,
     /** Taps on the permission-mode label; null leaves it inert. */
@@ -344,6 +347,7 @@ internal fun ChatComposer(
                 shape = ComposerCardShape,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(if (onCardHeightChanged != null) Modifier.onSizeChanged { onCardHeightChanged(it.height) } else Modifier)
                     .then(
                         if (LocalComposerSendError.current) Modifier.sendErrorRing(ComposerCornerRadius)
                         else Modifier,
@@ -713,7 +717,17 @@ private fun ComposerAttachmentChip(
                 )
                 Text(
                     text = when (attachment.status) {
-                        ComposerAttachmentStatus.Uploading -> stringResource(R.string.chat_attachment_uploading)
+                        ComposerAttachmentStatus.Uploading -> {
+                            val progress = attachment.uploadProgress
+                            if (progress != null) {
+                                stringResource(
+                                    R.string.chat_attachment_uploading_percent,
+                                    (progress * 100f).toInt().coerceIn(0, 100),
+                                )
+                            } else {
+                                stringResource(R.string.chat_attachment_uploading)
+                            }
+                        }
                         ComposerAttachmentStatus.Failed -> stringResource(R.string.chat_attachment_failed_retry)
                         ComposerAttachmentStatus.Ready -> formatChipSize(attachment.sizeBytes)
                     },
@@ -767,7 +781,16 @@ private fun ChipThumb(attachment: ComposerAttachmentUi) {
             )
         }
         if (attachment.status == ComposerAttachmentStatus.Uploading) {
-            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            val progress = attachment.uploadProgress
+            if (progress != null && progress > 0f) {
+                CircularProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            }
         }
     }
 }

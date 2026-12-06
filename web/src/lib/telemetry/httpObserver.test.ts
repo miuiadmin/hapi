@@ -286,6 +286,40 @@ describe('Bearer harvesting helper', () => {
     })
 })
 
+describe('visibility tracking (wasHidden)', () => {
+    it('records wasHidden: true on perf http rows that span a hidden period', async () => {
+        const setVisibility = (v: DocumentVisibilityState) => {
+            Object.defineProperty(document, 'visibilityState', { configurable: true, value: v })
+            document.dispatchEvent(new Event('visibilitychange'))
+        }
+        try {
+            setVisibility('visible')
+            let resolveFetch!: (res: Response) => void
+            useCustomFetch(() => new Promise<Response>((resolve) => { resolveFetch = resolve }))
+
+            const pending = fetchThroughAuthProxy('/api/sessions')
+            setVisibility('hidden')
+            setVisibility('visible')
+            resolveFetch(new Response('{}', { status: 200 }))
+            const res = await pending
+            await res.json()
+            await settle()
+
+            expect(httpEvents()[0]?.wasHidden).toBe(true)
+        } finally {
+            setVisibility('visible')
+        }
+    })
+
+    it('omits wasHidden when the page stays visible for the full request', async () => {
+        useCustomFetch(() => new Response('{}', { status: 200 }))
+        const res = await fetchThroughAuthProxy('/api/sessions')
+        await res.json()
+        await settle()
+        expect(httpEvents()[0]?.wasHidden).toBeUndefined()
+    })
+})
+
 function telemetryTrigger(trigger: string): void {
     state.trigger = trigger
 }

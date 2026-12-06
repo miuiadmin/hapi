@@ -4,8 +4,12 @@ import type { ApiClient } from '@/api/client'
 type AppContextValue = {
     api: ApiClient
     token: string
+    /** Logical Hub origin (credentials, cache identity, companion pairing). */
     baseUrl: string
+    /** Active transport origin (REST / SSE / WS) when multi-origin failover is active; defaults to `baseUrl`. */
+    transportOrigin?: string
     titleSuggestionAvailable?: boolean
+    onAuthError?: () => Promise<string | null>
 }
 
 /** Exported for reading the context where it may be absent; `useAppContext` is for the components that need it. */

@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { getConfiguredEndpointPool, type EndpointPool } from '@/lib/endpointPool'
 
 const HUB_URL_KEY = 'hapi_hub_url'
 
@@ -72,7 +73,14 @@ function clearStoredServerUrl(): void {
 
 export function useServerUrl(): {
     serverUrl: string | null
+    /** Logical Hub origin bound to credentials, QueryCache, and ReadStateScope. */
     baseUrl: string
+    /** Alias of `baseUrl` making the logical-vs-transport split explicit (OPT-26). */
+    logicalHubOrigin: string
+    /** Active transport origin for REST / SSE / WS; equals `logicalHubOrigin` unless failover switched to a healthy backup. */
+    activeTransportOrigin: string
+    /** Active EndpointPool when fallback origins are configured, else null (zero overhead). */
+    endpointPool: EndpointPool | null
     setServerUrl: (input: string) => ServerUrlResult
     clearServerUrl: () => void
 } {
@@ -88,6 +96,21 @@ export function useServerUrl(): {
 
     const fallbackOrigin = typeof window !== 'undefined' ? window.location.origin : ''
     const baseUrl = useMemo(() => serverUrl ?? fallbackOrigin, [serverUrl, fallbackOrigin])
+    const endpointPool = useMemo(() => getConfiguredEndpointPool(baseUrl), [baseUrl])
+    const [activeTransportOrigin, setActiveTransportOrigin] = useState<string>(() => (
+        endpointPool?.getActiveOrigin() ?? baseUrl
+    ))
+
+    useEffect(() => {
+        if (!endpointPool) {
+            setActiveTransportOrigin(baseUrl)
+            return
+        }
+        setActiveTransportOrigin(endpointPool.getActiveOrigin())
+        return endpointPool.subscribe((nextOrigin) => {
+            setActiveTransportOrigin(nextOrigin)
+        })
+    }, [endpointPool, baseUrl])
 
     const setServerUrl = useCallback((input: string): ServerUrlResult => {
         const normalized = normalizeServerUrl(input)
@@ -107,6 +130,9 @@ export function useServerUrl(): {
     return {
         serverUrl,
         baseUrl,
+        logicalHubOrigin: baseUrl,
+        activeTransportOrigin: endpointPool ? activeTransportOrigin : baseUrl,
+        endpointPool,
         setServerUrl,
         clearServerUrl
     }

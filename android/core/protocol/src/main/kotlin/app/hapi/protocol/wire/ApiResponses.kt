@@ -3,6 +3,13 @@ package app.hapi.protocol.wire
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/** One entry of `MessagesPage.rowHashes` on a manifest response (`rowHashes=1`). */
+@Serializable
+data class RowHashEntry(
+    val id: String,
+    val hash: String,
+)
+
 /**
  * Paging envelope of `GET /api/sessions/:id/messages` (`MessagesResponse.page`
  * in `shared/src/apiTypes.ts`; semantics in
@@ -26,6 +33,8 @@ data class MessagesPage(
     val snapshotHeadAt: Long? = null,
     val hasMore: Boolean,
     val readThroughRevision: Long? = null,
+    /** Manifest entries returned when queried with `rowHashes=1`; absent on older hubs / full pages. */
+    val rowHashes: List<RowHashEntry>? = null,
 )
 /** `GET /api/sessions/:id/messages` — messages in ascending display order. */
 @Serializable
@@ -191,14 +200,21 @@ data class CursorChatStoreStatus(
 /**
  * `DELETE /api/sessions/:id/messages/:messageId`
  * (`CancelMessageResponseSchema` — discriminated on [status]):
- * `'cancelled'` carries [localId]; `'invoked'` (too late) carries [message].
+ * `'cancelled'` carries [localId] and optional [unconfirmed] (true when the
+ * hub dropped its row with no CLI socket in the session room to confirm it);
+ * `'invoked'` (too late) carries [message]; `'busy'` means delivery outcome
+ * could not be confirmed yet.
  */
 @Serializable
 data class CancelMessageResponse(
     val status: String,
     val localId: String? = null,
     val message: DecryptedMessage? = null,
-)
+    val unconfirmed: Boolean? = null,
+) {
+    /** True when the hub dropped its row without agent-side confirmation. */
+    val isUnconfirmedCancel: Boolean get() = status == "cancelled" && unconfirmed == true
+}
 
 /**
  * `GET /api/hub-settings` (`HubSettingsResponseSchema`) — hub-persisted,

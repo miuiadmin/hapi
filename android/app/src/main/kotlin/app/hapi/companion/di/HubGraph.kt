@@ -10,9 +10,13 @@ import app.hapi.companion.feature.home.RunnerSkewChrome
 import app.hapi.data.HubSession
 import app.hapi.data.auth.AuthEvents
 import app.hapi.data.auth.CredentialStore
+import app.hapi.data.auth.HubUrls
 import app.hapi.data.auth.JwtPeek
+import app.hapi.data.net.HubEndpointRouter
+import app.hapi.data.net.Ipv4PreferredDns
 import app.hapi.data.sse.GlobalSsePipe
 import app.hapi.data.sse.AndroidNetworkMonitor
+import app.hapi.data.sse.NetworkRoute
 import app.hapi.data.sse.OkHttpSseTransport
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseSubscriptionKey
@@ -35,15 +39,20 @@ import coil.ImageLoader
 import coil.decode.SvgDecoder
 import java.io.Closeable
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 
 /**
  * Everything scoped to the **active** hub. [AppGraph] creates one per
@@ -63,29 +72,114 @@ class HubGraph(
     authEvents: AuthEvents,
     /** Application context: Coil loader + cache/files roots derive from it. */
     context: Context,
+    fallbackUrls: List<String> = emptyList(),
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : Closeable {
 
     /** Child of nothing on purpose: cancelled explicitly in [close]. */
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    private val normalizedPrimaryUrl: String = HubUrls.normalize(hubUrl) ?: hubUrl.trimEnd('/')
+
+    /**
+     * Multi-URL failover router (OPT-20): transparently rotates between
+     * [normalizedPrimaryUrl] and [fallbackUrls] without recreating [HubGraph]
+     * or changing the logical persistence key (`hubUrl`).
+     */
+    val endpointRouter: HubEndpointRouter = HubEndpointRouter(
+        primaryUrl = normalizedPrimaryUrl,
+        fallbackUrls = fallbackUrls,
+        scope = scope,
+        onEndpointChanged = { onEndpointSwitched() },
+    )
+
     val session: HubSession = HubSession(
-        hubUrl = hubUrl,
+        hubUrl = normalizedPrimaryUrl,
         credentialStore = credentialStore,
         authEvents = authEvents,
-        imageCacheDir = File(File(context.cacheDir, "hub-images"), dirNameFor(hubUrl)),
+        imageCacheDir = File(File(context.cacheDir, "hub-images"), dirNameFor(normalizedPrimaryUrl)),
+        endpointRouter = endpointRouter,
     )
 
-    /** Normalized origin (via [HubSession]'s own normalization). */
+    /** Normalized primary origin (logical hub identity / persistence key). */
     val hubUrl: String get() = session.hubUrl
 
+    /**
+     * `POST /api/visibility` reporting, fed subscription ids by the handshake
+     * hook and cleared immediately on SSE close/unsubscribe so historical
+     * sessions never accumulate.
+     */
+    val visibilityReporter: VisibilityReporter =
+        VisibilityReporter(session.api::setVisibility, scope)
+
+    private val sseTransport: OkHttpSseTransport = OkHttpSseTransport()
+
+    /**
+     * Shared WebSocket client for `/terminal` & agent-terminal Socket.IO
+     * connections: avoids creating (and leaking) a fresh OkHttpClient + thread
+     * pool per terminal or reconnect, and is evicted/shut down with this hub.
+     */
+    val terminalHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(Ipv4PreferredDns.INSTANCE)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(0, TimeUnit.MILLISECONDS)
+        .build()
+
     val sseEngine: SseEngine = SseEngine(
-        baseUrl = session.hubUrl,
-        transport = OkHttpSseTransport(),
+        baseUrlProvider = { endpointRouter.currentBaseUrl },
+        transport = sseTransport,
         tokenProvider = SessionTokenProvider(session, credentialStore),
         scope = scope,
+        onConnectionClosed = { _, subscriptionId -> visibilityReporter.onClose(subscriptionId) },
+        onUnsubscribed = visibilityReporter::onUnsubscribe,
+        onTransportSuccess = { endpoint -> endpointRouter.recordSuccess(endpoint) },
+        onTransportFailure = { endpoint, code ->
+            if (code == null || code in 502..504) {
+                endpointRouter.recordNetworkFailure(endpoint)
+            } else {
+                endpointRouter.recordHttpResponse(code, endpoint)
+            }
+        },
     )
 
-    private val networkMonitor = AndroidNetworkMonitor(context, sseEngine::networkChanged)
+    private val mutableLifecycleForeground = MutableStateFlow(true)
+    val lifecycleForeground: StateFlow<Boolean> = mutableLifecycleForeground.asStateFlow()
+
+    private val mutableNetworkRoute = MutableStateFlow<NetworkRoute?>(null)
+    val networkRoute: StateFlow<NetworkRoute?> = mutableNetworkRoute.asStateFlow()
+
+    private val connectionLock = Any()
+    private var lastNetworkRoute: NetworkRoute? = null
+    private var backgroundedAtMs: Long? = null
+
+    internal fun onNetworkRouteChanged(route: NetworkRoute) {
+        val shouldEvict = synchronized(connectionLock) {
+            val previous = lastNetworkRoute
+            lastNetworkRoute = route
+            // Evict pooled zombie sockets on any real route switch or network
+            // loss (skip the initial baseline publication at construction).
+            previous != null && (previous != route || route.networkId == null)
+        }
+        mutableNetworkRoute.value = route
+        if (shouldEvict) {
+            endpointRouter.onNetworkRouteChanged()
+            evictAllConnectionPools()
+        }
+        sseEngine.networkChanged(route)
+    }
+
+    private fun onEndpointSwitched() {
+        evictAllConnectionPools()
+        sseEngine.reconnectAll()
+    }
+
+    private fun evictAllConnectionPools() {
+        session.evictConnections()
+        sseTransport.evictConnections()
+        terminalHttpClient.connectionPool.evictAll()
+    }
+
+    private val networkMonitor = AndroidNetworkMonitor(context, ::onNetworkRouteChanged)
 
     /** Per-hub snapshot root (filesDir — survives cache pressure). */
     private val snapshotDir: File = File(File(context.filesDir, "hubs"), dirNameFor(session.hubUrl))
@@ -123,7 +217,7 @@ class HubGraph(
     val messageWindows: MessageWindowStores = MessageWindowStores(
         api = session.api,
         scope = scope,
-        snapshots = WindowSnapshots(File(snapshotDir, "windows")),
+        snapshots = WindowSnapshots(File(snapshotDir, "windows"), scope = scope),
         historyRetentionLimit = app.hapi.protocol.window.OLDER_LOAD_WINDOW_SIZE,
     )
 
@@ -148,10 +242,6 @@ class HubGraph(
      */
     val toasts: SharedFlow<SyncEvent.Toast> = mutableToasts.asSharedFlow()
 
-    /** `POST /api/visibility` reporting, fed subscription ids by the handshake hook. */
-    val visibilityReporter: VisibilityReporter =
-        VisibilityReporter(session.api::setVisibility, scope)
-
     /**
      * Global connection banner state (slice C-①): reconnecting/syncing notice
      * from the global pipe + the resync lifecycle. Lives before
@@ -161,6 +251,7 @@ class HubGraph(
         ConnectionChrome(
             globalOutageNotice = sseEngine.connectionOutageNotice(SseSubscriptionKey.Global),
             scope = scope,
+            networkRoute = networkRoute,
         )
 
     /**
@@ -207,9 +298,28 @@ class HubGraph(
      * `ProcessLifecycleOwner`.
      */
     fun setLifecycleForeground(foreground: Boolean) {
+        val shouldEvict = synchronized(connectionLock) {
+            if (!foreground) {
+                if (backgroundedAtMs == null) backgroundedAtMs = nowMs()
+                false
+            } else {
+                val wentBackgroundAt = backgroundedAtMs
+                backgroundedAtMs = null
+                wentBackgroundAt != null && nowMs() - wentBackgroundAt > BACKGROUND_EVICT_THRESHOLD_MS
+            }
+        }
+        mutableLifecycleForeground.value = foreground
+        if (shouldEvict) {
+            // After >30s in background/Doze, mobile NATs may have silently
+            // dropped idle TCP mappings; evict before waking SSE/REST.
+            evictAllConnectionPools()
+        }
         sseEngine.setLifecycleForeground(foreground)
         visibilityReporter.setForeground(foreground)
         lastSeenStore.setForeground(foreground)
+        if (!foreground) {
+            scope.launch { messageWindows.flush() }
+        }
         if (foreground) configureReadState()
     }
 
@@ -257,14 +367,21 @@ class HubGraph(
 
     override fun close() {
         networkMonitor.close()
+        endpointRouter.close()
         lastSeenStore.shutdown()
         abortedSends.stop()
         scope.cancel()
+        sseTransport.close()
+        terminalHttpClient.dispatcher.cancelAll()
+        terminalHttpClient.dispatcher.executorService.shutdown()
+        terminalHttpClient.connectionPool.evictAll()
         imageLoader.shutdown()
         session.close()
     }
 
     private companion object {
+        const val BACKGROUND_EVICT_THRESHOLD_MS: Long = 30_000L
+
         /**
          * Filesystem-safe per-hub directory name. Distinct hubs must map to
          * distinct directories (OkHttp caches require exclusive dirs);

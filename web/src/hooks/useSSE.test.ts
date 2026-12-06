@@ -98,7 +98,10 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         const { unmount } = renderUseSSE({ onDisconnect })
 
         expect(FakeEventSource.instances).toHaveLength(1)
-        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+        act(() => {
+            FakeEventSource.instances[0]?.simulateOpen()
+            FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-1', resume: 'ok' } })
+        })
 
         // Silence for 50s: above the 45s visibility-resume threshold, below
         // the 60s watchdog threshold (HEARTBEAT_STALE_MS). A resume from
@@ -120,7 +123,10 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         const onDisconnect = vi.fn()
         const { unmount } = renderUseSSE({ onDisconnect })
 
-        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+        act(() => {
+            FakeEventSource.instances[0]?.simulateOpen()
+            FakeEventSource.instances[0]?.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-1', resume: 'ok' } })
+        })
         act(() => { vi.advanceTimersByTime(20_000) })
         act(() => { document.dispatchEvent(new Event('visibilitychange')) })
 
@@ -354,17 +360,62 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         unmount()
     })
 
-    it('does not time out a connection that opens promptly', () => {
+    it('does not time out a connection that completes the connection-changed handshake promptly', () => {
         const onDisconnect = vi.fn()
         const { unmount } = renderUseSSE({ onDisconnect })
 
-        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+        act(() => {
+            FakeEventSource.instances[0]?.simulateOpen()
+            FakeEventSource.instances[0]?.simulateMessage({
+                type: 'connection-changed',
+                data: { status: 'connected', subscriptionId: 'sub-1', resume: 'ok' }
+            })
+        })
         act(() => { vi.advanceTimersByTime(30_000) })
 
         expect(onDisconnect).not.toHaveBeenCalled()
         expect(FakeEventSource.instances).toHaveLength(1)
 
         unmount()
+    })
+
+    it('abandons a connection that reaches onopen but stalls before the first connection-changed handshake', () => {
+        const onDisconnect = vi.fn()
+        const { unmount } = renderUseSSE({ onDisconnect })
+
+        // HTTP 200 headers arrive (onopen fires), but the server/proxy stalls
+        // before delivering the initial connection-changed handshake frame.
+        act(() => { vi.advanceTimersByTime(1_000) })
+        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+
+        // Still before CONNECT_TIMEOUT_MS (10s): not abandoned yet.
+        act(() => { vi.advanceTimersByTime(8_999) })
+        expect(onDisconnect).not.toHaveBeenCalled()
+        expect(FakeEventSource.instances[0]?.readyState).toBe(FakeEventSource.OPEN)
+
+        // Crosses CONNECT_TIMEOUT_MS without handshake -> connect-timeout + reconnect.
+        act(() => { vi.advanceTimersByTime(1) })
+        expect(onDisconnect).toHaveBeenCalledWith('connect-timeout')
+        expect(FakeEventSource.instances[0]?.readyState).toBe(FakeEventSource.CLOSED)
+
+        act(() => { vi.advanceTimersByTime(2_600) })
+        expect(FakeEventSource.instances).toHaveLength(2)
+
+        unmount()
+    })
+
+    it('clears the connect deadline when the stream closes or unmounts after onopen before handshake', () => {
+        const onDisconnect = vi.fn()
+        const { unmount } = renderUseSSE({ onDisconnect })
+
+        act(() => { FakeEventSource.instances[0]?.simulateOpen() })
+        act(() => { vi.advanceTimersByTime(2_000) })
+        unmount()
+
+        // Advancing past CONNECT_TIMEOUT_MS after unmount must not fire connect-timeout.
+        act(() => { vi.advanceTimersByTime(15_000) })
+        expect(onDisconnect).not.toHaveBeenCalled()
+        expect(FakeEventSource.instances).toHaveLength(1)
     })
 
     it('abandons a hung reconnect attempt even after a prior reconnect request', () => {
@@ -1142,5 +1193,397 @@ describe('useSSE handshake info', () => {
             { resumed: false, initial: true, sessionId: 's-a' }
         ])
         hook.unmount()
+    })
+
+    it('keeps a live SSE connection open when token is renewed without disconnecting', () => {
+        const queryClient = new QueryClient()
+        const wrapper = ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client: queryClient }, children)
+
+        const hook = renderHook(({ token }: { token: string }) => useSSE({
+            enabled: true,
+            token,
+            baseUrl: 'http://hub.test',
+            subscription: { all: true },
+            onEvent: () => {},
+        }), { wrapper, initialProps: { token: 'token-v1' } })
+
+        expect(FakeEventSource.instances).toHaveLength(1)
+        const first = FakeEventSource.instances[0]!
+        handshake(first, 'sub-1', 'gap')
+
+        // Routine JWT renewal must not tear down or reconnect the healthy stream.
+        hook.rerender({ token: 'token-v2' })
+        expect(FakeEventSource.instances).toHaveLength(1)
+        expect(first.readyState).not.toBe(FakeEventSource.CLOSED)
+
+        hook.unmount()
+    })
+
+    it('awaits onAuthError refresh on closed error before scheduling reconnect with the fresh token', async () => {
+        const queryClient = new QueryClient()
+        const wrapper = ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client: queryClient }, children)
+
+        let resolveRefresh!: (token: string | null) => void
+        const onAuthError = vi.fn(() => new Promise<string | null>((resolve) => {
+            resolveRefresh = resolve
+        }))
+
+        const hook = renderHook(() => useSSE({
+            enabled: true,
+            token: 'expired-token',
+            baseUrl: 'http://hub.test',
+            subscription: { sessionId: 's-auth' },
+            onEvent: () => {},
+            onAuthError,
+        }), { wrapper })
+
+        expect(FakeEventSource.instances).toHaveLength(1)
+        const first = FakeEventSource.instances[0]!
+        // Simulate 401 -> EventSource CLOSED error.
+        act(() => {
+            first.readyState = FakeEventSource.CLOSED
+            first.onerror?.(new Event('error'))
+        })
+
+        expect(onAuthError).toHaveBeenCalledTimes(1)
+        // Must NOT reconnect yet while token refresh is still in flight.
+        await act(async () => {
+            vi.advanceTimersByTime(5_000)
+        })
+        expect(FakeEventSource.instances).toHaveLength(1)
+
+        // Once token refresh resolves, reconnect schedules and uses the refreshed token.
+        await act(async () => {
+            resolveRefresh('refreshed-token-2')
+            await Promise.resolve()
+        })
+        await act(async () => {
+            vi.advanceTimersByTime(1_000)
+        })
+        expect(FakeEventSource.instances).toHaveLength(2)
+        expect(FakeEventSource.instances[1]!.url).toContain('token=refreshed-token-2')
+
+        hook.unmount()
+    })
+
+    it('OPT-05: appends summaryOnly=1 when summaryOnly is true and omits it when false or unset', () => {
+        const queryClient = new QueryClient()
+        const wrapper = ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client: queryClient }, children)
+
+        const globalHook = renderHook(() => useSSE({
+            enabled: true,
+            token: 'test-token',
+            baseUrl: 'http://hub.test',
+            subscription: { all: true },
+            scope: 'global',
+            summaryOnly: true,
+            onEvent: () => {},
+        }), { wrapper })
+
+        const sessionHook = renderHook(() => useSSE({
+            enabled: true,
+            token: 'test-token',
+            baseUrl: 'http://hub.test',
+            subscription: { sessionId: 's-1' },
+            scope: 'full',
+            summaryOnly: false,
+            onEvent: () => {},
+        }), { wrapper })
+
+        expect(FakeEventSource.instances).toHaveLength(2)
+        const globalUrl = new URL(FakeEventSource.instances[0]!.url)
+        const sessionUrl = new URL(FakeEventSource.instances[1]!.url)
+        expect(globalUrl.searchParams.get('all')).toBe('true')
+        expect(globalUrl.searchParams.get('summaryOnly')).toBe('1')
+        expect(sessionUrl.searchParams.get('sessionId')).toBe('s-1')
+        expect(sessionUrl.searchParams.has('summaryOnly')).toBe(false)
+
+        globalHook.unmount()
+        sessionHook.unmount()
+    })
+
+    it('OPT-05: global summaryOnly stream keeps handling session-updated, session-removed, machine-updated, and scheduledAt events', () => {
+        const queryClient = new QueryClient()
+        queryClient.setQueryData(queryKeys.sessions, {
+            sessions: [{
+                id: 's-1',
+                seq: 1,
+                createdAt: 1,
+                updatedAt: 1,
+                active: true,
+                activeAt: 1,
+                thinking: false,
+                thinkingAt: 0,
+                metadata: { name: 'Alpha', path: '/a', host: 'h' },
+                metadataVersion: 1,
+                agentStateVersion: 1,
+                todosUpdatedAt: 0,
+                pendingRequestsCount: 0,
+                pendingRequestKinds: [],
+                pendingRequests: [],
+                backgroundTaskCount: 0,
+                derivedToolWork: false,
+                model: null,
+                modelReasoningEffort: null,
+                effort: null,
+            }]
+        })
+        queryClient.setQueryData(queryKeys.machines, {
+            machines: [{ id: 'm-1', active: true, activeAt: 1, updatedAt: 1, metadata: { host: 'h', platform: 'darwin', happyCliVersion: '1.0.0', homeDir: '/', happyHomeDir: '/.hapi' } }]
+        })
+        const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+        const receivedTypes: string[] = []
+        const wrapper = ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client: queryClient }, children)
+
+        const hook = renderHook(() => useSSE({
+            enabled: true,
+            token: 'test-token',
+            baseUrl: 'http://hub.test',
+            subscription: { all: true },
+            scope: 'global',
+            summaryOnly: true,
+            onEvent: (event) => receivedTypes.push(event.type),
+        }), { wrapper })
+
+        const es = FakeEventSource.instances[0]!
+        act(() => {
+            es.simulateOpen()
+            es.simulateMessage({ type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-g', resume: 'ok' } })
+            es.simulateMessage({ type: 'session-updated', sessionId: 's-1', data: { thinking: true, updatedAt: 2 } })
+            es.simulateMessage({
+                type: 'message-received',
+                sessionId: 's-1',
+                message: { id: 'msg-sched', seq: 2, createdAt: 2, content: {}, scheduledAt: 99_999 }
+            })
+            es.simulateMessage({ type: 'machine-updated', machineId: 'm-1', data: null })
+            es.simulateMessage({ type: 'session-removed', sessionId: 's-1' })
+            vi.advanceTimersByTime(50)
+        })
+
+        expect(receivedTypes).toContain('session-updated')
+        expect(receivedTypes).toContain('message-received')
+        expect(receivedTypes).toContain('machine-updated')
+        expect(receivedTypes).toContain('session-removed')
+        expect(queryClient.getQueryData<{ sessions: unknown[] }>(queryKeys.sessions)?.sessions).toEqual([])
+        expect(queryClient.getQueryData<{ machines: unknown[] }>(queryKeys.machines)?.machines).toEqual([])
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.sessions })
+
+        hook.unmount()
+    })
+
+    it('OPT-26: routes EventSource through active transportOrigin / EndpointPool and preserves cursor across failover', async () => {
+        const { EndpointPool } = await import('@/lib/endpointPool')
+        const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+            if (String(input) === 'https://backup.hub.test/health') {
+                return new Response('{}', { status: 200 })
+            }
+            return new Response('down', { status: 503 })
+        })
+        const pool = new EndpointPool({
+            logicalHubOrigin: 'https://primary.hub.test',
+            fallbackOrigins: ['https://backup.hub.test'],
+            failoverThreshold: 2,
+            fetchImpl: fetchMock as unknown as typeof fetch
+        })
+
+        const queryClient = new QueryClient()
+        const wrapper = ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client: queryClient }, children)
+
+        const hook = renderHook(() => useSSE({
+            enabled: true,
+            token: 'test-token',
+            baseUrl: 'https://primary.hub.test',
+            endpointPool: pool,
+            subscription: { all: true },
+            scope: 'global',
+            summaryOnly: true,
+            onEvent: () => {},
+        }), { wrapper })
+
+        expect(FakeEventSource.instances).toHaveLength(1)
+        expect(new URL(FakeEventSource.instances[0]!.url).origin).toBe('https://primary.hub.test')
+
+        // Receive an event with a cursor id on primary before primary starts failing.
+        act(() => {
+            FakeEventSource.instances[0]!.simulateOpen()
+            FakeEventSource.instances[0]!.simulateMessage(
+                { type: 'connection-changed', data: { status: 'connected', subscriptionId: 'sub-p1', resume: 'ok' } },
+                'evt-100'
+            )
+        })
+
+        // Trigger 2 transport failures -> pool fails over to backup.
+        await act(async () => {
+            FakeEventSource.instances[0]!.onerror?.(new Event('error'))
+            vi.advanceTimersByTime(600)
+        })
+        expect(FakeEventSource.instances).toHaveLength(2)
+
+        await act(async () => {
+            FakeEventSource.instances[1]!.onerror?.(new Event('error'))
+            for (let i = 0; i < 6; i++) await Promise.resolve()
+        })
+
+        expect(pool.getActiveOrigin()).toBe('https://backup.hub.test')
+        const latestEs = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
+        const latestUrl = new URL(latestEs.url)
+        expect(latestUrl.origin).toBe('https://backup.hub.test')
+        expect(latestUrl.searchParams.get('lastEventId')).toBe('evt-100')
+
+        hook.unmount()
+        pool.dispose()
+    })
+
+    it('OPT-25b: shares one global EventSource across tabs via Web Locks + BroadcastChannel and hands off on Leader unmount', async () => {
+        class TestBroadcastChannel {
+            static channels = new Map<string, Set<TestBroadcastChannel>>()
+            readonly name: string
+            onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+            closed = false
+            constructor(name: string) {
+                this.name = name
+                let peers = TestBroadcastChannel.channels.get(name)
+                if (!peers) {
+                    peers = new Set()
+                    TestBroadcastChannel.channels.set(name, peers)
+                }
+                peers.add(this)
+            }
+            postMessage(data: unknown): void {
+                if (this.closed) return
+                for (const peer of [...(TestBroadcastChannel.channels.get(this.name) ?? [])]) {
+                    if (peer === this || peer.closed) continue
+                    peer.onmessage?.({ data } as MessageEvent<unknown>)
+                }
+            }
+            close(): void {
+                this.closed = true
+                TestBroadcastChannel.channels.get(this.name)?.delete(this)
+            }
+        }
+
+        const holders = new Map<string, number>()
+        const queues = new Map<string, Array<{ cb: (lock: Lock | null) => unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void; aborted: boolean }>>()
+        let seq = 0
+        const grant = (name: string, cb: (lock: Lock | null) => unknown): Promise<unknown> => {
+            const id = ++seq
+            holders.set(name, id)
+            const p = Promise.resolve().then(() => cb({ name, mode: 'exclusive' }))
+            void p.finally(() => {
+                if (holders.get(name) === id) {
+                    holders.delete(name)
+                    const q = queues.get(name)
+                    while (q && q.length > 0) {
+                        const next = q.shift()!
+                        if (next.aborted) continue
+                        void grant(name, next.cb).then(next.resolve, next.reject)
+                        break
+                    }
+                }
+            })
+            return p
+        }
+        const fakeLocks = {
+            request(name: string, optsOrCb: LockOptions | ((lock: Lock | null) => unknown), maybeCb?: (lock: Lock | null) => unknown) {
+                const opts: LockOptions = typeof optsOrCb === 'function' ? {} : optsOrCb
+                const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb!
+                if (opts.ifAvailable) {
+                    if (holders.has(name)) return Promise.resolve().then(() => cb(null))
+                    return grant(name, cb)
+                }
+                if (!holders.has(name)) return grant(name, cb)
+                return new Promise((resolve, reject) => {
+                    const entry = { cb, resolve, reject, aborted: false }
+                    let q = queues.get(name)
+                    if (!q) { q = []; queues.set(name, q) }
+                    q.push(entry)
+                    opts.signal?.addEventListener('abort', () => {
+                        entry.aborted = true
+                        reject(new DOMException('aborted', 'AbortError'))
+                    }, { once: true })
+                })
+            }
+        }
+
+        vi.stubGlobal('BroadcastChannel', TestBroadcastChannel)
+        Object.defineProperty(navigator, 'locks', { value: fakeLocks, configurable: true })
+
+        try {
+            const qc1 = new QueryClient()
+            const qc2 = new QueryClient()
+            const wrap = (client: QueryClient) => ({ children }: { children: ReactNode }) =>
+                createElement(QueryClientProvider, { client }, children)
+
+            const events2: string[] = []
+            const tab1 = renderHook(() => useSSE({
+                enabled: true,
+                token: 'tok',
+                baseUrl: 'http://hub.test',
+                subscription: { all: true },
+                scope: 'global',
+                summaryOnly: true,
+                onEvent: () => {},
+            }), { wrapper: wrap(qc1) })
+
+            await act(async () => {
+                for (let i = 0; i < 6; i++) await Promise.resolve()
+            })
+            expect(FakeEventSource.instances).toHaveLength(1)
+            expect(tab1.result.current.isSharedFollower).toBe(false)
+
+            const tab2 = renderHook(() => useSSE({
+                enabled: true,
+                token: 'tok',
+                baseUrl: 'http://hub.test',
+                subscription: { all: true },
+                scope: 'global',
+                summaryOnly: true,
+                onEvent: (e) => events2.push(e.type),
+            }), { wrapper: wrap(qc2) })
+
+            await act(async () => {
+                for (let i = 0; i < 6; i++) await Promise.resolve()
+            })
+
+            // Still only ONE global EventSource across both tabs!
+            expect(FakeEventSource.instances).toHaveLength(1)
+            expect(tab2.result.current.isSharedFollower).toBe(true)
+
+            // Leader connects and receives an event -> Follower receives forwarded connect & event.
+            act(() => {
+                FakeEventSource.instances[0]!.simulateOpen()
+                FakeEventSource.instances[0]!.simulateMessage({
+                    type: 'connection-changed',
+                    data: { status: 'connected', subscriptionId: 'sub-leader', resume: 'ok' }
+                })
+                FakeEventSource.instances[0]!.simulateMessage({
+                    type: 'session-updated',
+                    sessionId: 's-shared',
+                    data: { thinking: true }
+                }, 'evt-shared-7')
+            })
+            expect(tab2.result.current.subscriptionId).toBe('sub-leader')
+            expect(events2).toContain('session-updated')
+
+            // Leader unmounts -> Follower seamlessly acquires Web Lock and opens EventSource with lastEventId!
+            await act(async () => {
+                tab1.unmount()
+                for (let i = 0; i < 8; i++) await Promise.resolve()
+            })
+
+            expect(tab2.result.current.isSharedFollower).toBe(false)
+            expect(FakeEventSource.instances).toHaveLength(2)
+            expect(new URL(FakeEventSource.instances[1]!.url).searchParams.get('lastEventId')).toBe('evt-shared-7')
+
+            tab2.unmount()
+        } finally {
+            TestBroadcastChannel.channels.clear()
+            delete (navigator as unknown as { locks?: unknown }).locks
+        }
     })
 })

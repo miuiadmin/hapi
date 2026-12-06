@@ -231,7 +231,10 @@ describe('useSSE telemetry wiring', () => {
         }), { wrapper })
 
         const source = FakeEventSource.instances[0]!
-        act(() => { source.simulateOpen() })
+        act(() => {
+            source.simulateOpen()
+            source.simulateMessage({ type: 'connection-changed', data: { subscriptionId: 'sub-stall', resume: 'ok' } })
+        })
 
         // turn starts (thinking=true): silence clock armed
         act(() => {
@@ -265,13 +268,57 @@ describe('useSSE telemetry wiring', () => {
         }), { wrapper })
 
         const source = FakeEventSource.instances[0]!
-        act(() => { source.simulateOpen() })
+        act(() => {
+            source.simulateOpen()
+            source.simulateMessage({ type: 'connection-changed', data: { subscriptionId: 'sub-global', resume: 'ok' } })
+        })
         act(() => {
             source.simulateMessage({ type: 'session-updated', sessionId: 's-any', data: { thinking: true } })
         })
         act(() => { vi.advanceTimersByTime(120_000) })
         expect(anomalies('stall')).toHaveLength(0)
 
+        unmount()
+    })
+
+    it('switching away from a session and returning later does not emit a false gap anomaly', () => {
+        const { rerender, unmount } = renderHook(
+            ({ sessionId }: { sessionId: string }) => useSSE({
+                enabled: true,
+                token: 't',
+                baseUrl: 'http://hub.test',
+                subscription: { sessionId },
+                scope: 'full',
+                onEvent: () => {},
+            }),
+            { wrapper, initialProps: { sessionId: 's-1' } }
+        )
+
+        const first = FakeEventSource.instances[0]!
+        act(() => {
+            first.simulateOpen()
+            first.simulateMessage({ type: 'connection-changed', data: { subscriptionId: 'sub-1' } })
+        })
+        act(() => { vi.advanceTimersByTime(5_000) })
+
+        // Switch to s-2 (s-1 cleanly unsubscribes)
+        rerender({ sessionId: 's-2' })
+        const second = FakeEventSource.instances[1]!
+        act(() => {
+            second.simulateOpen()
+            second.simulateMessage({ type: 'connection-changed', data: { subscriptionId: 'sub-2' } })
+        })
+        act(() => { vi.advanceTimersByTime(60_000) })
+
+        // Switch back to s-1 (fresh open without resume='ok' must not be reported as a gap)
+        rerender({ sessionId: 's-1' })
+        const third = FakeEventSource.instances[2]!
+        act(() => {
+            third.simulateOpen()
+            third.simulateMessage({ type: 'connection-changed', data: { subscriptionId: 'sub-3' } })
+        })
+
+        expect(anomalies('gap')).toHaveLength(0)
         unmount()
     })
 })

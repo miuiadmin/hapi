@@ -16,6 +16,31 @@ import { HTTP_BODY_READ_TIMEOUT_MS, state } from './state'
 
 export type FetchOne = (init: RequestInit | undefined) => Promise<Response>
 
+let hiddenTransitionSeq = 0
+let visibilityWatcherInstalled = false
+
+function isDocumentHidden(): boolean {
+    try {
+        return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    } catch {
+        return false
+    }
+}
+
+function ensureVisibilityWatcher(): void {
+    if (visibilityWatcherInstalled || typeof document === 'undefined') return
+    visibilityWatcherInstalled = true
+    try {
+        document.addEventListener('visibilitychange', () => {
+            if (isDocumentHidden()) {
+                hiddenTransitionSeq += 1
+            }
+        })
+    } catch {
+        // fail-silent
+    }
+}
+
 export async function observeFetchThrough(
     input: string,
     init: RequestInit | undefined,
@@ -66,6 +91,11 @@ export async function observeFetchThrough(
         attempts += 1
         return fetch(input, i)
     }
+    ensureVisibilityWatcher()
+    const startHiddenSeq = hiddenTransitionSeq
+    const startedHidden = isDocumentHidden()
+    const spannedHidden = () => startedHidden || isDocumentHidden() || hiddenTransitionSeq !== startHiddenSeq
+
     const t0 = performance.now()
     let res: Response
     try {
@@ -82,6 +112,7 @@ export async function observeFetchThrough(
         const superseded = cutWith?.superseded === true
         try {
             const failedAt = roundMs(performance.now() - t0)
+            const wasHidden = spannedHidden()
             captureEvent('perf', 'http', {
                 method,
                 pathTpl,
@@ -95,6 +126,7 @@ export async function observeFetchThrough(
                 ...(attempts > 1 ? { attempt: attempts } : {}),
                 phase: 'network',
                 ...(originKind ? { originKind } : {}),
+                ...(wasHidden ? { wasHidden: true } : {}),
             })
         } catch {
             // fail-silent
@@ -102,7 +134,7 @@ export async function observeFetchThrough(
         throw error
     }
     const ttfbMs = performance.now() - t0
-    observeResponseRead(res, { method, pathTpl, ttfbMs, t0, reqBytes, traceId, trigger, originKind, attempts, url })
+    observeResponseRead(res, { method, pathTpl, ttfbMs, t0, reqBytes, traceId, trigger, originKind, attempts, url, spannedHidden })
     return res
 }
 
@@ -117,6 +149,7 @@ interface HttpCtx {
     originKind?: string
     attempts: number
     url?: string
+    spannedHidden: () => boolean
 }
 
 type ReadOutcome = { phase?: 'http' | 'parse'; code?: string } | undefined
@@ -141,6 +174,7 @@ function observeResponseRead(res: Response, ctx: HttpCtx): void {
         }
         try {
             const cacheHit = lookupCacheHit(ctx.url, ctx.t0)
+            const wasHidden = ctx.spannedHidden()
             captureEvent('perf', 'http', {
                 method: ctx.method,
                 pathTpl: ctx.pathTpl,
@@ -156,6 +190,7 @@ function observeResponseRead(res: Response, ctx: HttpCtx): void {
                 ...(outcome?.phase !== undefined ? { phase: outcome.phase } : {}),
                 ...(outcome?.code !== undefined ? { code: outcome.code } : {}),
                 ...(ctx.originKind ? { originKind: ctx.originKind } : {}),
+                ...(wasHidden ? { wasHidden: true } : {}),
             })
         } catch {
             // fail-silent

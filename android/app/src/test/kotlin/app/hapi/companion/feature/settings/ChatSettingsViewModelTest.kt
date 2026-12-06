@@ -37,6 +37,9 @@ class ChatSettingsViewModelTest {
             viewModel.setUserMessageBackground(ChatSurfaceColor.SOFT_YELLOW)
             assertEquals(ChatSurfaceColor.SOFT_YELLOW, awaitItem().userMessageBackground)
 
+            viewModel.setConciseView(true)
+            assertTrue(awaitItem().conciseView)
+
             cancelAndIgnoreRemainingEvents()
         }
 
@@ -46,6 +49,7 @@ class ChatSettingsViewModelTest {
         assertTrue(prefs.settings.value.toolCardsCollapsed)
         assertEquals(ChatSurfaceColor.SOFT_BLUE, prefs.settings.value.toolGroupBackground)
         assertEquals(ChatSurfaceColor.SOFT_YELLOW, prefs.settings.value.userMessageBackground)
+        assertTrue(prefs.settings.value.conciseView)
     }
 
     @Test

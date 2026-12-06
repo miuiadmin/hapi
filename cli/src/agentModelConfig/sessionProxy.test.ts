@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import { hubEntriesFromEnv, HAPI_HUB_ENTRIES_ENV } from './launchResolution'
 import { MODEL_RELAY_FRAME } from '@hapi/protocol/modelCatalog'
+import { HubEntryManager, getSharedHubEntryManager, resetSharedHubEntryManagerForTests, setSharedHubEntryManager } from '@/api/hubEntryManager'
 import {
     SessionModelProxy,
     extractClaudeProxyUpstream,
@@ -509,6 +510,91 @@ describe('SessionModelProxy', () => {
         expect(proxy.abortInFlight()).toBe(0)
         expect(response.status).toBe(200)
     })
+
+    it('dynamically routes /cli/model-call/ requests to the active hub entry across failover and failback without touching direct gateways (OPT-10)', async () => {
+        const seenPrimary: string[] = []
+        const seenFallback: string[] = []
+        const seenDirect: string[] = []
+
+        const primaryHub = await startUpstream((req, res) => {
+            seenPrimary.push(req.url ?? '')
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ hub: 'primary' }))
+        })
+        const fallbackHub = await startUpstream((req, res) => {
+            seenFallback.push(req.url ?? '')
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ hub: 'fallback' }))
+        })
+        const directGateway = await startUpstream((req, res) => {
+            seenDirect.push(req.url ?? '')
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ hub: 'direct' }))
+        })
+
+        let activeEntry = primaryHub
+        const proxy = await SessionModelProxy.start({
+            claude: {
+                baseUrl: `${primaryHub}/cli/model-call/claude/src_aaaaaaaa`,
+                authEnvName: 'ANTHROPIC_AUTH_TOKEN',
+                apiKey: 'sess-token-1234',
+            },
+            dshRoutes: [
+                {
+                    route: 'direct-gw',
+                    displayName: 'Direct',
+                    api: 'openai-completions',
+                    baseUrl: directGateway,
+                    apiKeyEnv: 'HAPI_DSH_KEY_direct',
+                    apiKey: 'sk-direct',
+                    models: [],
+                },
+            ],
+            resolveHubEntry: () => activeEntry,
+        })
+        proxies.push(proxy)
+
+        // Initially hits primary hub
+        const res1 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await res1.json()).toEqual({ hub: 'primary' })
+
+        // Runner fails over to fallback hub -> next call immediately goes to fallback hub!
+        activeEntry = fallbackHub
+        const res2 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await res2.json()).toEqual({ hub: 'fallback' })
+
+        // Runner recovers back to primary hub -> next call immediately returns to primary!
+        activeEntry = primaryHub
+        const res3 = await fetch(`${proxy.claudeBaseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await res3.json()).toEqual({ hub: 'primary' })
+
+        // Direct (non-/cli/model-call/) gateway is never rewritten
+        const resDirect = await fetch(`${proxy.dshRouteBaseUrl('direct-gw')}/chat/completions`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${proxy.token}` },
+            body: '{}',
+        })
+        expect(await resDirect.json()).toEqual({ hub: 'direct' })
+
+        expect(seenPrimary).toEqual([
+            '/cli/model-call/claude/src_aaaaaaaa/v1/messages',
+            '/cli/model-call/claude/src_aaaaaaaa/v1/messages',
+        ])
+        expect(seenFallback).toEqual(['/cli/model-call/claude/src_aaaaaaaa/v1/messages'])
+        expect(seenDirect).toEqual(['/chat/completions'])
+    })
 })
 
 describe('the hub has more than one entry', () => {
@@ -781,5 +867,157 @@ describe('the hub has more than one entry', () => {
         expect(HAPI_HUB_ENTRIES_ENV in env).toBe(false)
         expect(env.HAPI_HUB_ENTRY).toBe('https://a.example.com')
         expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(Array.from({ length: 40 }, (_, i) => `https://h${i}.example.com`)) })).toBeUndefined()
+    })
+})
+
+describe('the hub has more than one entry, and the runner moves', () => {
+    // Where two sides of one merge meet. The runner publishes the entry it is on (the runner's own manager,
+    // `active-hub-entry.json`; `resolveHubEntry` stands in for it here), and the session holds the table of
+    // the entries it may use. The entry the runner is on goes first; the rest of the table follows it when
+    // that one cannot be connected to; an entry the session was not given is not followed.
+    const TOKEN = 'sess-token-0123456789abcdef'
+    const servers: Server[] = []
+    const proxies: SessionModelProxy[] = []
+
+    afterEach(async () => {
+        while (proxies.length > 0) {
+            await proxies.pop()!.close()
+        }
+        while (servers.length > 0) {
+            const srv = servers.pop()!
+            await new Promise<void>((resolve) => srv.close(() => resolve()))
+        }
+        resetSharedHubEntryManagerForTests()
+    })
+
+    /** A port nobody listens on: a connection to it is refused at once. */
+    async function refusedPort(): Promise<string> {
+        const srv = createServer()
+        await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()))
+        const { port } = srv.address() as AddressInfo
+        await new Promise<void>((resolve) => srv.close(() => resolve()))
+        return `http://127.0.0.1:${port}`
+    }
+
+    /** A stand-in for the hub's entry that answers with frames and remembers each call's path. */
+    async function startEntry(): Promise<{ url: string; seen: string[] }> {
+        const seen: string[] = []
+        const srv = createServer((req, res) => {
+            req.on('data', () => {})
+            req.on('end', () => {
+                seen.push(req.url ?? '')
+                res.writeHead(200, { 'content-type': FRAMED })
+                res.write(relayHead(200, { 'content-type': 'application/json' }))
+                res.write(relayData(req.url ?? ''))
+                res.write(relayEnd())
+                res.end()
+            })
+        })
+        await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()))
+        servers.push(srv)
+        return { url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, seen }
+    }
+
+    const PATH = '/cli/model-call/claude/src_aaaaaaaa/v1/messages?beta=true'
+    const claudeOn = (entry: string) => ({ baseUrl: `${entry}/cli/model-call/claude/src_aaaaaaaa`, authEnvName: 'ANTHROPIC_AUTH_TOKEN' as const, apiKey: TOKEN })
+    const call = (proxy: SessionModelProxy) => fetch(`${proxy.claudeBaseUrl}/v1/messages?beta=true`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+        body: '{}',
+    })
+
+    it('the entry the runner is on goes first — though the address was built on another one — and the rest of the table follows it', async () => {
+        const builtOn = await startEntry()
+        const runnerIsOn = await startEntry()
+        const proxy = await SessionModelProxy.start({
+            claude: claudeOn(builtOn.url),
+            hubEntries: [builtOn.url, runnerIsOn.url],
+            resolveHubEntry: () => runnerIsOn.url,
+        })
+        proxies.push(proxy)
+        expect((await call(proxy)).status).toBe(200)
+        expect(runnerIsOn.seen).toEqual([PATH])
+        expect(builtOn.seen).toEqual([])
+    })
+
+    it('when the entry the runner is on cannot be connected to, the call goes on to the rest of the table, and that entry is set aside', async () => {
+        const live = await startEntry()
+        const dead = await refusedPort()
+        const proxy = await SessionModelProxy.start({
+            claude: claudeOn(live.url),
+            hubEntries: [live.url, dead],
+            resolveHubEntry: () => dead,
+        })
+        proxies.push(proxy)
+        expect((await call(proxy)).status).toBe(200)
+        expect(live.seen).toEqual([PATH])
+        expect([...proxy.entriesSetAsideUntil().keys()]).toEqual([dead])
+    })
+
+    it('an entry the runner is on that the session was not given is not followed: the address as built stands, and the table is tried from it', async () => {
+        const live = await startEntry()
+        const dead = await refusedPort()
+        const proxy = await SessionModelProxy.start({
+            claude: claudeOn(live.url),
+            hubEntries: [live.url, dead],
+            resolveHubEntry: () => 'https://elsewhere.example.com',
+        })
+        proxies.push(proxy)
+        expect((await call(proxy)).status).toBe(200)
+        expect(live.seen).toEqual([PATH])
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+    })
+
+    it('without a table, the entry the runner is on is followed within the entries this process knows of the hub — and not out of them', async () => {
+        const first = await startEntry()
+        const second = await startEntry()
+        // What this process knows of the hub: these two entries; the runner is on the first, and moves to the second.
+        setSharedHubEntryManager(new HubEntryManager({ primaryUrl: first.url, fallbackUrlsEnv: second.url, enablePrimaryProbe: false, stateFilePath: null }))
+        const previous = process.env.HAPI_HUB_ENTRY
+        process.env.HAPI_HUB_ENTRY = first.url
+        try {
+            const proxy = await SessionModelProxy.start({ claude: claudeOn(first.url) })
+            proxies.push(proxy)
+            expect(getSharedHubEntryManager().selectEntry(second.url, 'external-sync')).toBe(true)
+            expect((await call(proxy)).status).toBe(200)
+            expect(second.seen).toEqual([PATH])
+            expect(first.seen).toEqual([])
+
+            // An address built on an entry nothing here knows (a gateway reached as if it were the hub's) is sent as it is: refused, not moved.
+            const strayEntry = await refusedPort()
+            process.env.HAPI_HUB_ENTRY = strayEntry
+            const stray = await SessionModelProxy.start({ claude: claudeOn(strayEntry) })
+            proxies.push(stray)
+            expect((await call(stray)).status).toBe(502)
+            expect(second.seen).toEqual([PATH])
+        } finally {
+            if (previous === undefined) delete process.env.HAPI_HUB_ENTRY
+            else process.env.HAPI_HUB_ENTRY = previous
+        }
+    })
+
+    it('a call the agent gives up on while an entry is being tried is not carried on to the next entry, and nothing is set aside', async () => {
+        const asked: string[] = []
+        const hanging = (async (_input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+            asked.push(String(_input))
+            await new Promise<void>((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError')), { once: true })
+            })
+            return new Response('{}')
+        }) as typeof globalThis.fetch
+        const proxy = await SessionModelProxy.start({
+            claude: claudeOn('https://hub.example.com'),
+            hubEntries: ['https://hub.example.com', 'https://hub2.example.com'],
+            fetch: hanging,
+        })
+        proxies.push(proxy)
+        const pending = call(proxy)
+        await vi.waitFor(() => { expect(asked).toHaveLength(1) })
+        expect(proxy.abortInFlight()).toBe(1)
+        await expect(pending).rejects.toThrow()
+        // One entry was asked; the agent's giving up is not that entry's doing.
+        expect(asked).toEqual([`https://hub.example.com${PATH}`])
+        expect(proxy.entriesSetAsideUntil()).toEqual(new Map())
+        expect(proxy.abortInFlight()).toBe(0)
     })
 })

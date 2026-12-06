@@ -1,5 +1,10 @@
 package app.hapi.protocol.chat
 
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+
 /**
  * Tool-name predicates ported from
  * `web/src/components/ToolCard/askUserQuestion.ts` and
@@ -17,3 +22,16 @@ fun isAskUserQuestionToolName(toolName: String): Boolean =
 
 fun isRequestUserInputToolName(toolName: String): Boolean =
     toolName == "request_user_input"
+
+/**
+ * Web `isAsyncRequestUserInput`: a `request_user_input` the agent does not
+ * wait on — its input says `isBlocking: false` (the boolean, as Codex sends
+ * it; the string `"false"` is not it). Such questions are also listed in the
+ * panel over the composer, where they stay reachable though the transcript
+ * is paged.
+ */
+fun isAsyncRequestUserInput(toolName: String, input: JsonElement?): Boolean {
+    if (!isRequestUserInputToolName(toolName) || input !is JsonObject) return false
+    val blocking = input["isBlocking"] as? JsonPrimitive ?: return false
+    return !blocking.isString && blocking.booleanOrNull == false
+}

@@ -661,3 +661,24 @@ describe('model settings copy', () => {
         }
     })
 })
+
+describe('generated media error and retry copy', () => {
+    const english: Record<string, string> = en
+    const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
+    const mediaKeys = [
+        'media.displayed.retry',
+        'media.displayed.error.timeout',
+        'media.displayed.error.gatewayTimeout',
+        'media.displayed.error.offline',
+        'media.displayed.error.network',
+        'media.displayed.error.generic',
+    ]
+
+    it.each(mediaKeys)('localizes %s in every shipped locale', (key) => {
+        expect(english[key], `en should define ${key}`).toBeTruthy()
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+        }
+    })
+})

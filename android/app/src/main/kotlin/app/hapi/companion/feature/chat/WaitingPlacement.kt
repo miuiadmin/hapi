@@ -148,6 +148,23 @@ internal class WaitingPlacement {
 internal const val PARKED_AFTER_MS = 1_500L
 
 /**
+ * Whether the agent's apparent idleness can be trusted to judge waiting rows
+ * as parked (web `useWaitingPlacement`'s `judgeTheAgent`):
+ * - while [agentBusy] is true, stamps are always cleared;
+ * - an offline session ([sessionOffline]) needs no SSE stream to know nothing
+ *   is taking messages;
+ * - a session whose last stop left rows waiting ([stopped]) is parked at once;
+ * - otherwise an SSE stream must be [sseConnected] so a REST snapshot arriving
+ *   ahead of SSE on reconnect never falsely parks an in-flight message.
+ */
+internal fun shouldJudgeParked(
+    agentBusy: Boolean,
+    sessionOffline: Boolean,
+    stopped: Boolean,
+    sseConnected: Boolean,
+): Boolean = agentBusy || sessionOffline || stopped || sseConnected
+
+/**
  * Which of the session's waiting rows are parked (web `lib/parked-messages.ts`):
  * the agent is free and has not taken them — a stop, or a session that is
  * not there — so they are not on their way, and go out only when they are sent.
@@ -178,7 +195,8 @@ internal class ParkedTracker(
      * with its key ([waitingKey]); a row still on this device, one whose delivery could not be
      * made out, or a failed one is not among them (web `canBeParked`).
      */
-    fun judge(waiting: List<String>, agentBusy: Boolean) {
+    fun judge(waiting: List<String>, agentBusy: Boolean, judgeAllowed: Boolean = true) {
+        if (!judgeAllowed) return
         if (agentBusy) {
             stamped.clear()
             stampedAt.clear()
@@ -203,8 +221,8 @@ internal class ParkedTracker(
     }
 
     /** When the oldest row whose wait is not up matures, by the wall clock; null when none is waiting its time. */
-    fun nextDueAt(): Long? {
-        if (stopped) return null
+    fun nextDueAt(judgeAllowed: Boolean = true): Long? {
+        if (stopped || !judgeAllowed) return null
         var first: Long? = null
         for ((key, at) in stampedAt) {
             val order = stamped[key] ?: continue

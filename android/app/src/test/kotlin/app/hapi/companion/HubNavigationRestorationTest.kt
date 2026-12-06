@@ -127,6 +127,21 @@ class HubNavigationRestorationTest {
         compose.runOnIdle { assertNull(navController.previousBackStackEntry) }
     }
 
+    @Test fun terminalRouteMatchesPatternAndPopsCleanlyOnHubSwitch() = withNavigation {
+        assertEquals("chat/{sessionId}/terminal", Routes.TERMINAL)
+        assertEquals("chat/$SESSION/terminal", Routes.terminal(SESSION))
+        org.junit.Assert.assertTrue(Routes.TERMINAL in hubScopedSessionRoutes)
+
+        openChat()
+        compose.runOnIdle { navController.navigate(Routes.terminal(SESSION)) }
+        assertDestination(Routes.TERMINAL, SESSION)
+
+        compose.runOnIdle { activeHubUrl.value = HUB_B }
+
+        assertDestination(Routes.HOME)
+        compose.runOnIdle { assertNull(navController.previousBackStackEntry) }
+    }
+
     private fun withNavigation(block: (ActivityScenario<ComponentActivity>) -> Unit) {
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.mountNavigation()
@@ -146,6 +161,7 @@ class HubNavigationRestorationTest {
                 NavHost(nav, startDestination = start) {
                     composable(Routes.HOME) { BasicText("Sessions") }
                     composable(Routes.CHAT) { BasicText("Chat") }
+                    composable(Routes.TERMINAL) { BasicText("Terminal") }
                     composable(Routes.FILES) { BasicText("Files") }
                     composable(Routes.SHARE) { BasicText("Share") }
                     navigation(startDestination = Routes.PAIRING_LANDING, route = Routes.PAIRING) {
