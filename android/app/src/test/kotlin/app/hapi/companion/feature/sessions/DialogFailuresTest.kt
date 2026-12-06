@@ -49,6 +49,44 @@ class DialogFailuresTest {
         assertEquals(DialogRefusal.Said(""), dialogRefusal(ApiError(500, body = "plain text")))
     }
 
+    /** A switch `POST /sessions/:id/model` refused with `model_unavailable`, as the hub's route writes it (`web/routes/sessions.ts`). */
+    private fun refusedSwitch(reasonCode: String?): DialogRefusal = configChangeRefusal(
+        ApiError(
+            status = 409,
+            code = "model_unavailable",
+            body = "{\"error\":\"This model cannot be used on this machine (${reasonCode ?: "unknown"})\",\"code\":\"model_unavailable\"" +
+                (reasonCode?.let { ",\"reasonCode\":\"$it\"" } ?: "") + "}",
+        ),
+    )
+
+    @Test
+    fun `a model switch the hub refused is known by the hub's reason code, to be said in the page's words`() {
+        for (reasonCode in listOf(
+            "machine-offline", "machine-old-runner", "session-started-before-catalog", "session-started-locally",
+            "no-key", "not-mounted", "made-up-reason",
+        )) {
+            assertEquals(DialogRefusal.ModelUnavailable(reasonCode), refusedSwitch(reasonCode), reasonCode)
+        }
+        // Without a reason code the page says its general sentence; as the hub's route builds it (`ApiError.from`).
+        assertEquals(DialogRefusal.ModelUnavailable(null), refusedSwitch(null))
+        assertEquals(
+            DialogRefusal.ModelUnavailable("machine-offline"),
+            configChangeRefusal(ApiError.from(409, """{"error":"This model cannot be used on this machine (machine-offline)","code":"model_unavailable","reasonCode":"machine-offline"}""")),
+        )
+    }
+
+    @Test
+    fun `any other refusal of a settings change is read as before`() {
+        assertEquals(
+            DialogRefusal.Said("Session is busy"),
+            configChangeRefusal(ApiError(409, code = "session_active", body = """{"error":"Session is busy"}""")),
+        )
+        assertEquals(DialogRefusal.Said(""), configChangeRefusal(ApiError(500, body = "not json")))
+        assertEquals(DialogRefusal.HubUnreachable, configChangeRefusal(IOException("reset")))
+        // Not the hub's to answer: whatever the line said of it.
+        assertEquals(DialogRefusal.Said("boom"), configChangeRefusal(IllegalStateException("boom")))
+    }
+
     @Test
     fun `deleteRefusal tells live attached jobs, generic job conflicts and active sessions apart`() {
         val liveJob = ApiError(

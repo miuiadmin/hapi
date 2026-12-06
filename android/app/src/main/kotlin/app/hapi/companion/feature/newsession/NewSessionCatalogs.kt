@@ -3,9 +3,19 @@ package app.hapi.companion.feature.newsession
 /**
  * A `(wire value, display label)` pair for the option pickers. [enabled]
  * covers per-option gating (grok's Auto mode when the machine reports the
- * capability as false); every static catalog keeps the default.
+ * capability as false, a model the hub's catalog says this machine cannot
+ * use); every static catalog keeps the default. [group] is the gateway a
+ * catalog model lives on (its rows sit under its name) and
+ * [unavailableReason] the hub's code of why a row is not [enabled] — the page
+ * puts it in words next to the label.
  */
-data class OptionItem(val value: String, val label: String, val enabled: Boolean = true)
+data class OptionItem(
+    val value: String,
+    val label: String,
+    val enabled: Boolean = true,
+    val group: String? = null,
+    val unavailableReason: String? = null,
+)
 
 /**
  * Static option catalogs for the create form — data ports of

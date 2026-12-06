@@ -46,6 +46,15 @@ sealed interface DialogRefusal {
     /** The request never got an answer (web `hubNeverAnswered`): there is nothing of the hub's to read. */
     data object HubUnreachable : DialogRefusal
 
+    /**
+     * The hub refused to move the session onto a model it cannot use where
+     * the session runs (`model_unavailable`): [reasonCode] is the hub's code
+     * of why (`machine-offline`, …), null when it gave none. The page says
+     * the reason in its own words (web `modelSwitchRefusalMessage`), not the
+     * hub's sentence.
+     */
+    data class ModelUnavailable(val reasonCode: String?) : DialogRefusal
+
     /** What is known of the refusal: the hub's sentence, or the line's; empty when neither has one. */
     data class Said(val message: String) : DialogRefusal
 }
@@ -53,6 +62,35 @@ sealed interface DialogRefusal {
 /** Of any request but a delete's (fork / rewind). */
 fun dialogRefusal(error: Exception): DialogRefusal =
     if (error is IOException) DialogRefusal.HubUnreachable else DialogRefusal.Said(apiErrorMessage(error, ""))
+
+/** The hub's code of a refused model switch: `POST /sessions/:id/model` answers 409 with it and a `reasonCode`. */
+private const val MODEL_UNAVAILABLE_CODE = "model_unavailable"
+
+/**
+ * Of a model switch the hub refused because the model cannot be used where
+ * the session runs — `model_unavailable` (web `modelSwitchRefusalMessage`'s
+ * first test): the hub's reason code, for the page to put in words. Null for
+ * any other failure, and for a request that never became the hub's to answer.
+ */
+fun modelUnavailableRefusal(error: Exception): DialogRefusal.ModelUnavailable? {
+    if (error !is ApiError || error.code != MODEL_UNAVAILABLE_CODE) return null
+    val reasonCode = error.body?.let { body ->
+        try {
+            Json.parseToJsonElement(body).objOrNull?.get("reasonCode").stringOrNull
+        } catch (_: Exception) {
+            null
+        }
+    }
+    return DialogRefusal.ModelUnavailable(reasonCode)
+}
+
+/**
+ * Of a change to the session's settings the hub refused: [dialogRefusal],
+ * except that a refused model switch is known by the hub's reason code, to be
+ * said in the page's words.
+ */
+fun configChangeRefusal(error: Exception): DialogRefusal =
+    modelUnavailableRefusal(error) ?: dialogRefusal(error)
 
 /**
  * Of a delete the hub refused (`DELETE /sessions/:id`): distinguishes the
@@ -96,5 +134,6 @@ fun DialogRefusal.words(context: Context, fallback: Int = R.string.dialog_error_
     is DialogRefusal.LiveJob -> context.getString(R.string.sessions_delete_live_meter, jobLabel)
     DialogRefusal.AttachedJobConflict -> context.getString(R.string.sessions_delete_conflict)
     DialogRefusal.HubUnreachable -> context.getString(R.string.request_unreachable)
+    is DialogRefusal.ModelUnavailable -> modelUnavailableReason(context, reasonCode)
     is DialogRefusal.Said -> message.ifEmpty { context.getString(fallback) }
 }

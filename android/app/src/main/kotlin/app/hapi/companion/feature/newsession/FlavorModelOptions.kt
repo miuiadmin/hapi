@@ -1,5 +1,8 @@
 package app.hapi.companion.feature.newsession
 
+import app.hapi.protocol.catalog.ClaudeModels
+import app.hapi.protocol.catalog.ModelCatalog
+import app.hapi.protocol.wire.ClaudeModelSummary
 import app.hapi.protocol.wire.CopilotModelSummary
 import app.hapi.protocol.wire.DshModelSummary
 import app.hapi.protocol.wire.GrokModelSummary
@@ -101,6 +104,52 @@ object FlavorModelOptions {
                 OptionItem(model.modelId, label)
             }
 
+    // --------------------------------------------------------------- claude --
+
+    /**
+     * Claude options (web NewSession `claudeModelOptions`, built by
+     * `getClaudeLaunchModelOptions`). Until the hub's catalog answers — no
+     * [catalogRevision] — the built-in list stands
+     * ([NewSessionCatalogs.CLAUDE_MODELS]). Then the catalog's rows replace
+     * the aliases: each under its gateway's name, a row this machine cannot
+     * use disabled with the hub's code. The selection stays even when the
+     * list no longer has it, [notListedSuffix] saying so under its label, so
+     * the form never silently moves it to another model.
+     */
+    fun claudeModelOptions(
+        catalog: List<ClaudeModelSummary>,
+        catalogRevision: Long?,
+        selectedModel: String,
+        notListedSuffix: String,
+    ): List<OptionItem> {
+        if (catalogRevision == null) return NewSessionCatalogs.CLAUDE_MODELS
+        val rows = mutableListOf<OptionItem>()
+        for (row in catalog) {
+            val value = row.value.trim()
+            if (value.isEmpty() || value == "auto" || value == "default" || rows.any { it.value == value }) continue
+            val disabled = row.available == false
+            rows += OptionItem(
+                value,
+                row.displayName ?: row.value,
+                enabled = !disabled,
+                group = row.sourceName,
+                unavailableReason = if (disabled) row.unavailableReason else null,
+            )
+        }
+        val selected = selectedModel.trim().takeIf { it.isNotEmpty() && it != "auto" && it != "default" }
+        val options = mutableListOf(OptionItem("auto", "Default"))
+        if (selected != null && rows.none { it.value == selected }) {
+            // A saved model the list no longer offers (web `withCurrentModelOption`), named by its model, not the raw value.
+            val parsed = ModelCatalog.parseClaudeCatalogValue(selected)
+            options += OptionItem(selected, ClaudeModels.label(parsed?.second ?: selected) ?: parsed?.second ?: selected)
+        }
+        options += rows
+        val isGone = selected != null && rows.none { it.value == selected }
+        return options.map { option ->
+            if (isGone && option.value == selected) option.copy(label = "${option.label} ($notListedSuffix)") else option
+        }
+    }
+
     // ------------------------------------------------------------------ dsh --
 
     /**
@@ -108,10 +157,24 @@ object FlavorModelOptions {
      * row plus one row per discovered model — ids are opaque ACP
      * config-option values (`["provider","model"]` tuples flattened
      * server-side) sent back verbatim; labels from `name`, else the raw id.
+     * A list the hub's catalog answered ([catalogRevision] present) also
+     * says which gateway each model lives on and which this machine cannot
+     * use: those rows sit under their gateway's name and are disabled, with
+     * the hub's code of why.
      */
-    fun dshModelOptions(models: List<DshModelSummary>): List<OptionItem> =
+    fun dshModelOptions(models: List<DshModelSummary>, catalogRevision: Long? = null): List<OptionItem> =
         listOf(OptionItem("auto", "Default")) +
-            models.map { OptionItem(it.modelId, it.name ?: it.modelId) }
+            models.map { row ->
+                val fromCatalog = catalogRevision != null
+                val disabled = fromCatalog && row.available == false
+                OptionItem(
+                    row.modelId,
+                    row.name ?: row.modelId,
+                    enabled = !disabled,
+                    group = if (fromCatalog) row.sourceName else null,
+                    unavailableReason = if (disabled) row.unavailableReason else null,
+                )
+            }
 
     // ------------------------------------------------------------------- pi --
 

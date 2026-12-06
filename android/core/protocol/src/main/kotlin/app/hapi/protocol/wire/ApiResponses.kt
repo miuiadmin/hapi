@@ -616,6 +616,43 @@ data class KimiModelSummary(
     val provider: String? = null,
 )
 
+/** `ClaudeModelSummary` (`shared/src/apiTypes.ts`) — one row of the `claude` CLI's own model picker. */
+@Serializable
+data class ClaudeModelSummary(
+    /**
+     * What `claude --model` accepts: an alias that follows the family
+     * (`opus`) or a full model id; from the hub's model catalog,
+     * `src_xxxxxxxx:` and the model string ([app.hapi.protocol.catalog.ModelCatalog.parseClaudeCatalogValue]).
+     */
+    val value: String,
+    val displayName: String? = null,
+    /** Set when the hub's model catalog answered: the gateway the model lives on. */
+    val sourceId: String? = null,
+    /** That gateway's name; rows of one gateway sit under it. */
+    val sourceName: String? = null,
+    /** `false` = shown but not pickable on this machine, with [unavailableReason] saying why. */
+    val available: Boolean? = null,
+    /** The hub's code of why not (`machine-offline`, `machine-old-runner`, …). */
+    val unavailableReason: String? = null,
+    /** The model the session is on right now (a list the hub could compare with a session only). */
+    val isCurrent: Boolean? = null,
+    /** Effort levels the model accepts: an empty list = no effort control; null = unknown. */
+    val effortLevels: List<String>? = null,
+)
+
+/**
+ * `GET /api/machines/:id/claude-models` — RPC-wrapped: check [success].
+ * Ported from `ClaudeModelsResponse` (`shared/src/apiTypes.ts`).
+ */
+@Serializable
+data class ClaudeModelsResponse(
+    val success: Boolean,
+    /** Present when this list came from the hub's model catalog; absent when the runner's own list answered. */
+    val catalogRevision: Long? = null,
+    val availableModels: List<ClaudeModelSummary>? = null,
+    val error: String? = null,
+)
+
 /**
  * `GET /api/machines/:id/pi-models` — RPC-wrapped. Ported from
  * `PiModelsResponse` (`shared/src/apiTypes.ts`).
@@ -653,16 +690,32 @@ data class PiModelSummary(
 @Serializable
 data class DshModelsResponse(
     val success: Boolean,
+    /** Present when this list came from the hub's model catalog; absent when the runner's own probe answered. */
+    val catalogRevision: Long? = null,
     val availableModels: List<DshModelSummary>? = null,
     val currentModelId: String? = null,
     val error: String? = null,
 )
 
-/** `DshModelSummary` (`shared/src/apiTypes.ts`). */
+/**
+ * `DshModelSummary` (`shared/src/apiTypes.ts`). The catalog's fields are
+ * nullable with defaults: a hub without the catalog, or a runner answering
+ * for itself, gives `modelId` and `name` only, and the rows are plain.
+ */
 @Serializable
 data class DshModelSummary(
     val modelId: String,
     val name: String? = null,
+    /** Set when the hub's model catalog answered: the gateway the model lives on. */
+    val sourceId: String? = null,
+    /** That gateway's name; rows of one gateway sit under it. */
+    val sourceName: String? = null,
+    /** `false` = shown but not pickable on this machine, with [unavailableReason] saying why. */
+    val available: Boolean? = null,
+    /** The hub's code of why not (`machine-offline`, `machine-old-runner`, `no-key`, `not-mounted`, …). */
+    val unavailableReason: String? = null,
+    /** The model the session is on right now (a session-scoped list only). */
+    val isCurrent: Boolean? = null,
 )
 
 /** `AcpCatalogModelSummary` (`shared/src/apiTypes.ts`) — Hermes/Berry model discovery rows. */

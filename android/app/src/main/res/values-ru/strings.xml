@@ -1656,4 +1656,13 @@
     <string name="settings_spawn_permission_mode">Default permission mode</string>
     <string name="settings_spawn_model">Default model</string>
     <string name="settings_spawn_model_desc">Default model id for the selected agent (per-flavor; blur to save). Used by New Session and peer spawn when model is omitted.</string>
+    <!-- Почему модель из списка hub'а нельзя использовать там, где идёт сеанс (web `modelCatalog.reason.*`), и строка выбора, которого в списке больше нет (web `newSession.claudeModel.notListed`). -->
+    <string name="model_catalog_reason_bad_key">Неверный ключ</string>
+    <string name="model_catalog_reason_unreachable">Эта машина не может подключиться</string>
+    <string name="model_catalog_reason_unavailable">Эта машина не может это использовать</string>
+    <string name="model_catalog_reason_machine_offline">Та машина не в сети</string>
+    <string name="model_catalog_reason_machine_old_runner">На той машине нужно обновить hapi</string>
+    <string name="model_catalog_reason_started_before_catalog">Этот сеанс был начат до того, как появился список моделей. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
+    <string name="model_catalog_reason_started_locally">Этот сеанс был возобновлён из терминала. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
+    <string name="new_session_model_not_listed">больше нет в списке</string>
 </resources>

@@ -32,6 +32,7 @@ import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.apiErrorMessage
+import app.hapi.companion.feature.sessions.configChangeRefusal
 import app.hapi.companion.feature.sessions.CursorReopenGate
 import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.companion.feature.sessions.dialogRefusal
@@ -101,6 +102,8 @@ import app.hapi.protocol.wire.AttachmentMetadata
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.AcpCatalogModelSummary
 import app.hapi.protocol.wire.CodexModelSummary
+import app.hapi.protocol.wire.ClaudeModelSummary
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.DshModelSummary
 import app.hapi.protocol.wire.GrokReasoningEffortOption
 import app.hapi.protocol.wire.HapiJson
@@ -1212,6 +1215,12 @@ class ChatViewModel(
         val piModels: List<PiModelSummary>? = null,
         /** DSH session catalog (`GET /api/sessions/:id/dsh-models`); ids are opaque config-option values. */
         val dshModels: List<DshModelSummary>? = null,
+        /** Present when the hub's model catalog answered the DSH list (its rows then name their gateway and reachability). */
+        val dshCatalogRevision: Long? = null,
+        /** The machine's Claude model list (`GET /api/machines/:id/claude-models`); null until it answered, and when it could not — the built-in list stands then. */
+        val claudeModels: List<ClaudeModelSummary>? = null,
+        /** Present when that list came from the hub's model catalog. */
+        val claudeCatalogRevision: Long? = null,
         /** Hermes session catalog (`GET /api/sessions/:id/hermes-models`); ids are opaque `provider:model` picker values. */
         val hermesModels: List<AcpCatalogModelSummary>? = null,
         /** ZCode session catalog (`GET /api/sessions/:id/zcode-models`); ids are opaque `providerId\modelId` config-option values. */
@@ -4548,22 +4557,26 @@ class ChatViewModel(
         )
     }
 
-    /** Flavors whose config sheet needs a dynamic catalog fetch. */
-    private val configCatalogFlavors = setOf("codex", "opencode", "grok", "pi", "cursor", "dsh", "hermes", "zcode")
+    /** Flavors whose config sheet asks for a dynamic catalog (claude's falling back to its built-in list). */
+    private val configCatalogFlavors = setOf("claude", "codex", "opencode", "grok", "pi", "cursor", "dsh", "hermes", "zcode")
 
     /**
      * Fetch the session flavor's dynamic config catalogs (codex models +
      * efforts, opencode/grok reasoning-effort options, pi models, cursor
-     * session+machine catalogs, dsh/hermes models). One load per flavor: a
-     * failure leaves `loadedFlavor` null so the next sheet open retries.
-     * Other flavors are a no-op (static/no catalog).
+     * session+machine catalogs, dsh/hermes models, claude models). One load
+     * per flavor: a failure leaves `loadedFlavor` null so the next sheet
+     * open retries. Other flavors are a no-op (static/no catalog). Claude is the one
+     * asked again on every open of the sheet — its list changes on the hub
+     * while the screen stays open — and what the sheet has stands meanwhile:
+     * the built-in list, or the last catalog's rows (never a spinner).
      */
     fun loadModelOptions() {
         val flavor = currentFlavor() ?: return
         if (flavor !in configCatalogFlavors) return
         val state = catalogs.value
-        if (state.loading || state.loadedFlavor == flavor) return
-        catalogs.value = ConfigCatalogs(loading = true)
+        val everyOpen = flavor == "claude"
+        if (state.loading || (!everyOpen && state.loadedFlavor == flavor)) return
+        catalogs.value = if (everyOpen) state.copy(loading = true) else ConfigCatalogs(loading = true)
         scope.launch {
             catalogs.value = when (flavor) {
                 "codex" -> loadCodexCatalogs(currentDetail())
@@ -4571,6 +4584,7 @@ class ChatViewModel(
                 "grok" -> loadGrokCatalogs()
                 "pi" -> loadPiCatalogs()
                 "cursor" -> loadCursorCatalogs()
+                "claude" -> loadClaudeCatalogs(currentDetail())
                 "dsh" -> loadDshCatalogs()
                 "hermes" -> loadHermesCatalogs()
                 "zcode" -> loadZcodeCatalogs()
@@ -4687,8 +4701,10 @@ class ChatViewModel(
      * rail with the value verbatim (web `useDshModelsForSession`).
      */
     private suspend fun loadDshCatalogs(): ConfigCatalogs {
+        // The catalog's list is a bigger answer than the runner's own (every gateway's models): read off the main
+        // thread, as a body that outlasts its headers cannot be read there.
         val response = try {
-            api.getSessionDshModels(sessionId)
+            withContext(wireDispatcher) { api.getSessionDshModels(sessionId) }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
@@ -4696,9 +4712,33 @@ class ChatViewModel(
         }
         val models = response.availableModels
         return if (response.success && models != null) {
-            ConfigCatalogs(loadedFlavor = "dsh", dshModels = models)
+            ConfigCatalogs(loadedFlavor = "dsh", dshModels = models, dshCatalogRevision = response.catalogRevision)
         } else {
             ConfigCatalogs()
+        }
+    }
+
+    /**
+     * The models of a Claude session, asked for as the web's `useClaudeModels`
+     * asks: the machine's list (`GET /api/machines/:id/claude-models`; there
+     * is no session-level one), while the session is active and on a machine.
+     * A failure is not spoken: the built-in list stands ([ConfigCatalogs.claudeModels] stays null).
+     */
+    private suspend fun loadClaudeCatalogs(session: Session?): ConfigCatalogs {
+        val machineId = session?.metadata?.machineId
+        if (machineId == null || session?.active != true) return ConfigCatalogs(loadedFlavor = "claude")
+        val response = try {
+            withContext(wireDispatcher) { api.getMachineClaudeModels(machineId) }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return ConfigCatalogs(loadedFlavor = "claude")
+        }
+        val models = response.availableModels
+        return if (response.success && models != null) {
+            ConfigCatalogs(loadedFlavor = "claude", claudeModels = models, claudeCatalogRevision = response.catalogRevision)
+        } else {
+            ConfigCatalogs(loadedFlavor = "claude")
         }
     }
 
@@ -4798,7 +4838,7 @@ class ChatViewModel(
                 // web asks for the session again too — and say it was not
                 // confirmed, with a way to ask again (web `reportChangeNotConfirmed`).
                 runCatching { sessionStore.loadSessionDetail(sessionId) }
-                notice(ChatNotice.ChangeNotConfirmed(dialogRefusal(error)) { runConfigChange(optimistic, call) })
+                notice(ChatNotice.ChangeNotConfirmed(configChangeRefusal(error)) { runConfigChange(optimistic, call) })
             } finally {
                 configOpPending.value = false
             }
@@ -4821,7 +4861,20 @@ class ChatViewModel(
 
         when (flavor) {
             "claude" -> {
-                modelOptions = ModelCatalog.claudeModelOptions(model)
+                // The hub's catalog's rows once it answered (each under its gateway, the unreachable ones greyed
+                // out, the session's row marked, no aliases); until then — and whenever it could not be asked —
+                // exactly the built-in list, as before. No spinner either: the list is never empty while it loads.
+                val claudeModels = catalogs.claudeModels
+                modelOptions = if (claudeModels.isNullOrEmpty() || catalogs.claudeCatalogRevision == null) {
+                    ModelCatalog.claudeModelOptions(model)
+                } else {
+                    ModelCatalog.claudeCatalogModelOptions(
+                        claudeModels,
+                        catalogs.claudeCatalogRevision,
+                        currentModel = model,
+                        currentSourceId = detail?.metadata?.modelSourceId,
+                    )
+                }
                 effort = detail?.effort
                 effortOptions = ModelCatalog.claudeEffortOptions(effort)
             }
@@ -4872,13 +4925,19 @@ class ChatViewModel(
             "dsh" -> {
                 // Opaque config-option values; labels come from the catalog's
                 // `name` (else the raw tuple). Hidden while loading/empty/failed
-                // — web builds `dshModelOptions` only for a non-empty list.
+                // — web builds `dshModelOptions` only for a non-empty list. A
+                // list the hub's model catalog answered also groups the rows by
+                // gateway and greys out the ones this machine cannot use.
                 val dshModels = catalogs.dshModels
                 modelOptions = if (dshModels.isNullOrEmpty()) {
                     null
                 } else {
-                    listOf(CatalogOption(null, "Default")) +
-                        dshModels.map { CatalogOption(it.modelId, it.name ?: it.modelId) }
+                    ModelCatalog.dshModelOptions(
+                        dshModels,
+                        catalogRevision = catalogs.dshCatalogRevision,
+                        currentModel = model,
+                        currentSourceId = detail?.metadata?.modelSourceId,
+                    )
                 }
                 // Fixed off/low/high/max presets ('' = Provider default maps
                 // onto the null Default row); no catalog dependency, so the

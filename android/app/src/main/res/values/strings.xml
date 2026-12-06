@@ -1670,4 +1670,13 @@
     <string name="settings_spawn_permission_mode">Default permission mode</string>
     <string name="settings_spawn_model">Default model</string>
     <string name="settings_spawn_model_desc">Default model id for the selected agent (per-flavor; blur to save). Used by New Session and peer spawn when model is omitted.</string>
+    <!-- Why a model of the hub's catalog cannot be used where the session runs (web `modelCatalog.reason.*`), and the row of a selection the list no longer has (web `newSession.claudeModel.notListed`). -->
+    <string name="model_catalog_reason_bad_key">Wrong key</string>
+    <string name="model_catalog_reason_unreachable">This machine can\'t connect</string>
+    <string name="model_catalog_reason_unavailable">This machine can\'t use it</string>
+    <string name="model_catalog_reason_machine_offline">That machine is offline</string>
+    <string name="model_catalog_reason_machine_old_runner">That machine\'s hapi needs an update</string>
+    <string name="model_catalog_reason_started_before_catalog">This session was started before the model list existed. Reopen it once to switch to a model of another gateway.</string>
+    <string name="model_catalog_reason_started_locally">This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.</string>
+    <string name="new_session_model_not_listed">no longer listed</string>
 </resources>

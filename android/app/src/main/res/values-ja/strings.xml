@@ -1316,4 +1316,13 @@
     <string name="settings_spawn_permission_mode">デフォルトの権限モード</string>
     <string name="settings_spawn_model">デフォルトのモデル</string>
     <string name="settings_spawn_model_desc">選択した Agent のデフォルトのモデル ID（フレーバーごと。フォーカスを外すと保存）。model が省略された場合に、新規セッションとピア起動で使用されます。</string>
+    <!-- hub の一覧のモデルをこのマシンで使えない理由(web `modelCatalog.reason.*`)と、一覧になくなった選択の行(web `newSession.claudeModel.notListed`)。 -->
+    <string name="model_catalog_reason_bad_key">キーが違います</string>
+    <string name="model_catalog_reason_unreachable">このマシンから接続できません</string>
+    <string name="model_catalog_reason_unavailable">このマシンでは使えません</string>
+    <string name="model_catalog_reason_machine_offline">そのマシンはオフラインです</string>
+    <string name="model_catalog_reason_machine_old_runner">そのマシンの hapi を更新してください</string>
+    <string name="model_catalog_reason_started_before_catalog">このセッションはモデル一覧ができる前に開始されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。</string>
+    <string name="model_catalog_reason_started_locally">このセッションはターミナルで再開されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。</string>
+    <string name="new_session_model_not_listed">一覧にありません</string>
 </resources>
