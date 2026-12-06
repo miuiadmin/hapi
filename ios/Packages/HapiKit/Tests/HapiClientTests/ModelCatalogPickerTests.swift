@@ -582,7 +582,7 @@ struct ModelRefusalTextTests {
         #expect(refusal("session-started-before-catalog").errorDescription
             == "This session was started before the model list existed. Reopen it once to switch to a model of another gateway.")
         #expect(refusal("session-started-locally").errorDescription
-            == "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway.")
+            == "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.")
         // A newer hub's code, or none: still words.
         #expect(refusal("made-up-code").errorDescription == "This machine can't use it")
         #expect(refusal(nil).errorDescription == "This machine can't use it")

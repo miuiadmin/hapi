@@ -32,7 +32,7 @@ public enum ModelCatalogText {
     /// `session-started-locally`: the session was resumed from a terminal
     /// (`hapi resume`), which gives its process no such gateway either.
     public static let startedLocally =
-        "This session was resumed from a terminal. Reopen it from HAPI once to switch to a model of another gateway."
+        "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway."
 
     /// The words for a refused model switch, and for a refused new session
     /// on such a model: the hub answers 409 `model_unavailable` with a
