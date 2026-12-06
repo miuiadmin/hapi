@@ -584,6 +584,31 @@ describe('model settings copy', () => {
         }
     })
 
+    it('has its own words for each way the hub\'s list can be broken, in every locale, apart from each other and from the ask to confirm', () => {
+        const ways = ['migration-failed', 'unreadable-not-set-aside'] as const
+        const english: Record<string, string> = en
+        for (const way of ways) {
+            for (const part of ['title', 'body']) {
+                const key = `settings.models.broken.${way}.${part}`
+                expect(english[key], `en should define ${key}`).toBeTruthy()
+                for (const [locale, dict] of dictionaries) {
+                    expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                    expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+                }
+            }
+        }
+        // The one that could not be set aside says nothing was changed and what to do; it is not the other way, nor the
+        // confirmation the page asks for once the list is set aside.
+        expect(en['settings.models.broken.unreadable-not-set-aside.body']).toContain('Nothing was changed')
+        expect(en['settings.models.broken.unreadable-not-set-aside.body']).toContain('restart the hub')
+        expect(en['settings.models.broken.unreadable-not-set-aside.title']).not.toBe(en['settings.models.broken.migration-failed.title'])
+        expect(en['settings.models.broken.unreadable-not-set-aside.body']).not.toBe(en['settings.models.unreadable.body'])
+        expect(en['settings.models.unknown.title']).toContain('not known')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict['settings.models.unknown.title'], locale).not.toBe(en['settings.models.unknown.title'])
+        }
+    })
+
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {
         const forbidden = ['环境变量', '默认值', '覆盖', '空跑', 'override', 'dry-run', 'environment variable', 'ANTHROPIC_', 'DEEPSEEK_']
         for (const [locale, dict] of [['en', english], ...dictionaries] as Array<[string, Record<string, string>]>) {

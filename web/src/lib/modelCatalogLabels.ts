@@ -129,6 +129,18 @@ export function modelSwitchRefusalMessage(t: Translate, error: unknown): string 
     return formatModelUnavailableReason(t, typeof reasonCode === 'string' ? reasonCode : undefined)
 }
 
+/** The hub's answer when it cannot say what state its model list is in: 503 on `GET /api/model-catalog` (the list is broken and the settings cannot be read). */
+export const CATALOG_STATUS_UNAVAILABLE_CODE = 'catalog-status-unavailable'
+
+/**
+ * Why the hub's model list could not be read for a page: the hub's own sentence
+ * when it answered with one (it could not say what state the list is in), the
+ * page's sentence when the answer never came. Never shown as "no list" or "on".
+ */
+export function catalogLoadErrorMessage(t: Translate, error: unknown): string {
+    return error instanceof ApiError ? apiErrorMessage(error, t('modelCatalog.loadError')) : t('modelCatalog.loadError')
+}
+
 /** The hub's code of a refused change of the list. */
 const NAME_TAKEN_CODE = 'name-taken'
 

@@ -10,9 +10,55 @@ import { ModelCatalogAddModelRow, ModelCatalogGatewayCard } from '@/components/s
 import { MachineAction, machinesNotReady, ModelCatalogMachines } from '@/components/settings/ModelCatalogMachines'
 import { SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
+import { catalogLoadErrorMessage } from '@/lib/modelCatalogLabels'
+import type { en } from '@/lib/locales'
 
 const HINT_CLASS = 'text-[var(--app-hint)]'
 const ERROR_CLASS = 'text-red-600 dark:text-red-400'
+
+/** Each way the hub's model list can be broken. */
+type BrokenValue = NonNullable<ModelCatalogStatusResponse['broken']>
+
+/**
+ * The page's words for each way: its own keys, one pair per value, which the
+ * English dictionary has. A value the hub adds stops the type check until it
+ * has its words.
+ */
+const BROKEN_WORDS: {
+    [K in BrokenValue]: {
+        title: `settings.models.broken.${K}.title` & keyof typeof en
+        body: `settings.models.broken.${K}.body` & keyof typeof en
+    }
+} = {
+    'migration-failed': { title: 'settings.models.broken.migration-failed.title', body: 'settings.models.broken.migration-failed.body' },
+    'unreadable-not-set-aside': { title: 'settings.models.broken.unreadable-not-set-aside.title', body: 'settings.models.broken.unreadable-not-set-aside.body' },
+}
+
+/** What the hub's status comes to for the page, in the order the page says it. */
+export type CatalogState =
+    | { kind: 'broken'; why: BrokenValue }
+    | { kind: 'unreadable' }
+    | { kind: 'list' }
+    | { kind: 'off' }
+    | { kind: 'empty' }
+    | { kind: 'unknown' }
+
+/**
+ * What the hub's status comes to. Broken is said first: until it is repaired
+ * the list is neither read nor changed. A list of the wrong shape comes next,
+ * with the way to confirm it was set aside. With no list, the list is off (the
+ * owner switched it off) or nothing was read yet — unless the hub could not
+ * read its settings to say which (`disabled` is null): then nothing is claimed.
+ */
+export function catalogState(status: ModelCatalogStatusResponse | null | undefined): CatalogState | null {
+    if (!status) return null
+    if (status.broken) return { kind: 'broken', why: status.broken }
+    if (status.unreadable) return { kind: 'unreadable' }
+    if (status.catalog) return { kind: 'list' }
+    if (status.disabled === true) return { kind: 'off' }
+    if (status.disabled === false) return { kind: 'empty' }
+    return { kind: 'unknown' }
+}
 
 /** What the page is about to delete, once the owner says so. */
 type DeleteTarget =
@@ -68,6 +114,7 @@ export default function SettingsModelsPage() {
     }, [locale])
 
     const status = query.data ?? null
+    const state = catalogState(status)
     const catalog = status?.catalog ?? null
     const machines: readonly ModelCatalogMachineStatus[] = status?.machines ?? []
     const tickPending = mutations.setShown.isPending
@@ -114,7 +161,7 @@ export default function SettingsModelsPage() {
 
             {query.error ? (
                 <SettingsSection>
-                    <div role="alert" className="px-3 py-3 text-sm text-red-600 dark:text-red-400">{t('modelCatalog.loadError')}</div>
+                    <div role="alert" className="px-3 py-3 text-sm text-red-600 dark:text-red-400">{catalogLoadErrorMessage(t, query.error)}</div>
                     <div className="flex justify-end px-3 pb-3">
                         <button
                             type="button"
@@ -129,14 +176,17 @@ export default function SettingsModelsPage() {
             ) : null}
 
             {/* The hub's list is broken, or is not the shape this version reads: said first, and not as "nothing was read yet". */}
-            {status?.broken ? (
+            {state?.kind === 'broken' ? (
                 <SettingsSection>
                     <div role="alert" className="px-3 py-3">
-                        <div className="text-sm font-medium text-red-600 dark:text-red-400">{t('settings.models.broken.title')}</div>
-                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.broken.body')}</div>
+                        <div className="text-sm font-medium text-red-600 dark:text-red-400">{t(BROKEN_WORDS[state.why].title)}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t(BROKEN_WORDS[state.why].body)}</div>
                     </div>
                 </SettingsSection>
-            ) : status?.unreadable ? (
+            ) : null}
+
+            {/* A list of the wrong shape that was set aside: nothing is written into a new list until the owner confirms. */}
+            {state?.kind === 'unreadable' ? (
                 <SettingsSection>
                     <div role="alert" className="px-3 py-3">
                         <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.unreadable.title')}</div>
@@ -163,24 +213,34 @@ export default function SettingsModelsPage() {
                 </SettingsSection>
             ) : null}
 
-            {status && !catalog && !status.broken && !status.unreadable ? (
-                status.disabled ? (
-                    // Switched off by the owner, and it stays off: say so, and where it is switched on again.
-                    <SettingsSection>
-                        <div className="px-3 py-3">
-                            <div role="status" className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.off.title')}</div>
-                            <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.off.body')}</div>
-                        </div>
-                    </SettingsSection>
-                ) : (
-                    // Nothing read from any machine yet: say that it happens by itself, and what to do if it does not.
-                    <SettingsSection>
-                        <div className="px-3 py-3">
-                            <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.empty.title')}</div>
-                            <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.empty.body')}</div>
-                        </div>
-                    </SettingsSection>
-                )
+            {/* The hub could not read its settings to say whether the list is off: claimed neither way. */}
+            {state?.kind === 'unknown' ? (
+                <SettingsSection>
+                    <div role="status" className="px-3 py-3">
+                        <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.unknown.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.unknown.body')}</div>
+                    </div>
+                </SettingsSection>
+            ) : null}
+
+            {state?.kind === 'off' ? (
+                // Switched off by the owner, and it stays off: say so, and where it is switched on again.
+                <SettingsSection>
+                    <div className="px-3 py-3">
+                        <div role="status" className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.off.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.off.body')}</div>
+                    </div>
+                </SettingsSection>
+            ) : null}
+
+            {state?.kind === 'empty' ? (
+                // Nothing read from any machine yet: say that it happens by itself, and what to do if it does not.
+                <SettingsSection>
+                    <div className="px-3 py-3">
+                        <div className="text-sm font-medium text-[var(--app-fg)]">{t('settings.models.empty.title')}</div>
+                        <div className={`mt-1 text-sm leading-snug ${HINT_CLASS}`}>{t('settings.models.empty.body')}</div>
+                    </div>
+                </SettingsSection>
             ) : null}
 
             {catalog ? (

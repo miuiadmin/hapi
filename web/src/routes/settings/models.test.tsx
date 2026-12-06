@@ -1001,6 +1001,73 @@ describe('SettingsModelsPage (the tick list)', () => {
         expect(screen.getByRole('heading', { name: 'Machines' })).toBeInTheDocument()
     })
 
+    it('says of a list that could not be read nor set aside that nothing was changed and what to do, and asks for no confirmation', async () => {
+        // The list in the settings is not the shape this version reads, and the hub could not move it aside (the disk
+        // was full): it is left whole where it was, and the page must not send the owner to confirm anything.
+        getModelCatalog.mockResolvedValue({ disabled: null, broken: 'unreadable-not-set-aside', unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model list could not be read, and could not be set aside')
+        expect(alert).toHaveTextContent('Nothing was changed')
+        expect(alert).toHaveTextContent('restart the hub')
+        expect(within(alert).queryByRole('button')).toBeNull()
+        expect(screen.queryByRole('button', { name: 'Got it' })).toBeNull()
+        // Nor is the list claimed to be off, or empty.
+        expect(screen.queryByText('The model list is turned off')).toBeNull()
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+        expect(screen.queryByRole('button', { name: 'Turn off' })).toBeNull()
+    })
+
+    it('claims neither on nor off when the hub cannot say whether the list is on', async () => {
+        // `disabled` is null when the hub could not read its settings: not "off", and not "nothing was read yet".
+        getModelCatalog.mockResolvedValue({ disabled: null, broken: null, unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
+        renderPage()
+
+        expect(await screen.findByText('It is not known whether the model list is on right now')).toBeInTheDocument()
+        expect(screen.queryByText('The model list is turned off')).toBeNull()
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+    })
+
+    it('says the hub\'s sentence, and nothing of on or off, when the hub could not answer what state the list is in', async () => {
+        // 503 catalog-status-unavailable: the hub's list is broken and its settings cannot be read.
+        const body = JSON.stringify({ error: 'The model list is broken and its settings cannot be read', code: 'catalog-status-unavailable' })
+        getModelCatalog.mockRejectedValue(new ApiError(`HTTP 503 Service Unavailable: ${body}`, 503, 'catalog-status-unavailable', body))
+        renderPage()
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model list is broken and its settings cannot be read')
+        expect(alert).not.toHaveTextContent('Could not read the model list')
+        expect(alert).not.toHaveTextContent('HTTP 503')
+        expect(screen.queryByText('Nothing has been read from your machines yet')).toBeNull()
+        expect(screen.queryByText('The model list is turned off')).toBeNull()
+        expect(screen.queryByRole('button', { name: 'Turn off' })).toBeNull()
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    })
+
+    it('stops saying that a machine\'s last read failed once a read of it succeeds', async () => {
+        getModelCatalog.mockResolvedValue(status({ machines: [{ ...HOME_MAC, lastReadError: { at: Date.UTC(2026, 11, 6, 1, 2, 3), code: 'timeout' } }, WORK_MAC] }))
+        recollectModelCatalogMachine.mockResolvedValue(status({ machines: [{ ...HOME_MAC, lastReadError: null }, WORK_MAC] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        expect(within(machineRow('Home Mac')).getByText(/failed: the machine did not answer in time/)).toBeInTheDocument()
+
+        fireEvent.click(within(machineRow('Home Mac')).getByRole('button', { name: 'Read again' }))
+
+        await waitFor(() => expect(within(machineRow('Home Mac')).queryByText(/failed:/)).toBeNull())
+    })
+
+    it('shows a gateway that other addresses were merged into like any other', async () => {
+        // Two spellings of one address were merged on read; the gateway keeps the ids that were merged into it.
+        getModelCatalog.mockResolvedValue(status({ catalog: { revision: 3, updatedAt: 1000, sources: [{ ...HOME, formerIds: ['src_old00001'] }, WORK], models: MODELS } }))
+        renderPage()
+
+        const home = await screen.findByRole('region', { name: 'Home gateway' })
+        expect(within(home).getByText('https://home.example.com')).toBeInTheDocument()
+        expect(checkbox('GLM-5.4')).toBeInTheDocument()
+        expect(home).not.toHaveTextContent('src_old00001')
+    })
+
     it('says the list could not be read, and confirms it when the owner says so', async () => {
         acknowledgeModelCatalogUnreadable.mockResolvedValue(status())
         getModelCatalog.mockResolvedValue({ disabled: false, broken: null, unreadable: true, catalog: null, machines: [HOME_MAC, WORK_MAC] })
