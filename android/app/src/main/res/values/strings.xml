@@ -398,6 +398,17 @@
     <string name="sessions_search_no_results_hint">Try another term, or clear the search.</string>
     <string name="sessions_group_expand">Expand group</string>
     <string name="sessions_group_collapse">Collapse group</string>
+    <!-- web `sessions.group.more` / `pin` / `unpin` / `rename` / `copyPath` -->
+    <string name="sessions_group_more">More actions</string>
+    <string name="sessions_group_pin">Pin group to top</string>
+    <string name="sessions_group_unpin">Unpin group</string>
+    <string name="sessions_group_rename">Rename group</string>
+    <string name="sessions_group_copy_path">Copy path</string>
+    <!-- web `dialog.renameGroup.title` / `placeholder` / `save` / `hint` -->
+    <string name="sessions_group_rename_title">Rename Group</string>
+    <string name="sessions_group_rename_placeholder">Group name</string>
+    <string name="sessions_group_rename_save">Save</string>
+    <string name="sessions_group_rename_hint">Only changes the display name; the directory (%1$s) is unchanged. Clear the field to reset.</string>
     <string name="sessions_unread_empty_title">No unread sessions</string>
     <string name="sessions_unread_empty_hint">You\'re all caught up. Sessions light up here when new activity arrives.</string>
     <string name="sessions_active_empty_title">No active sessions</string>

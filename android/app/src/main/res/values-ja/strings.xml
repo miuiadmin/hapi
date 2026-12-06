@@ -314,6 +314,15 @@
     <string name="sessions_bucket_jobs">ジョブ</string>
     <string name="sessions_group_show_more">%1$d 件を展開</string>
     <string name="sessions_group_show_fewer">%1$d 件を折りたたむ</string>
+    <string name="sessions_group_more">その他の操作</string>
+    <string name="sessions_group_pin">グループを上部に固定</string>
+    <string name="sessions_group_unpin">上部固定を解除</string>
+    <string name="sessions_group_rename">グループ名を変更</string>
+    <string name="sessions_group_copy_path">パスをコピー</string>
+    <string name="sessions_group_rename_title">グループ名を変更</string>
+    <string name="sessions_group_rename_placeholder">グループ名</string>
+    <string name="sessions_group_rename_save">保存</string>
+    <string name="sessions_group_rename_hint">表示名のみ変更されます。ディレクトリ（%1$s）は変わりません。空にすると既定の名前に戻ります。</string>
     <string name="sessions_time_just_now">たった今</string>
     <string name="sessions_time_minutes_ago">%1$d分前</string>
     <string name="sessions_time_hours_ago">%1$d時間前</string>

@@ -91,6 +91,8 @@ import app.hapi.companion.feature.scratchlist.ScratchlistScreen
 import app.hapi.companion.feature.scratchlist.ScratchlistViewModel
 import app.hapi.companion.feature.sessions.InMemorySessionListOrderStore
 import app.hapi.companion.feature.sessions.SessionListOrderStore
+import app.hapi.companion.feature.sessions.SessionGroupCollapsePrefs
+import app.hapi.companion.feature.sessions.SessionGroupDisplayPrefs
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.share.ShareScreen
 import app.hapi.companion.feature.share.ShareSessionGateway
@@ -411,7 +413,13 @@ fun HapiNavigation() {
                 factory = viewModelFactory { SessionListViewModelHolder() },
             )
             HomeScreen(
-                viewModel = holder.forHub(hubGraph, graph.sessionListOrderPrefs, graph.displayPrefs),
+                viewModel = holder.forHub(
+                    hubGraph,
+                    graph.sessionListOrderPrefs,
+                    graph.displayPrefs,
+                    graph.sessionGroupCollapsePrefs,
+                    graph.sessionGroupDisplayPrefs,
+                ),
                 activeHubUrl = activeHubUrl,
                 pairedHubs = registryState.hubs,
                 onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
@@ -996,7 +1004,13 @@ private class SessionListViewModelHolder : ViewModel() {
     private var scope: CoroutineScope? = null
     private var model: SessionListViewModel? = null
 
-    fun forHub(hubGraph: HubGraph, orderStore: SessionListOrderStore, displayPrefs: DisplayPrefs): SessionListViewModel {
+    fun forHub(
+        hubGraph: HubGraph,
+        orderStore: SessionListOrderStore,
+        displayPrefs: DisplayPrefs,
+        groupCollapsePrefs: SessionGroupCollapsePrefs,
+        groupDisplayPrefs: SessionGroupDisplayPrefs,
+    ): SessionListViewModel {
         model?.takeIf { graph === hubGraph }?.let { return it }
         model?.stop()
         scope?.cancel()
@@ -1019,6 +1033,10 @@ private class SessionListViewModelHolder : ViewModel() {
             detailedStatus = displayPrefs.settings
                 .map { it.sessionListStatusMode == SessionListStatusMode.DETAILED }
                 .distinctUntilChanged(),
+            // Per-group collapse and display settings (web `collapseOverrides`
+            // / `groupSettings`): persisted per hub, as the web's localStorage is.
+            groupCollapsePrefs = groupCollapsePrefs,
+            groupDisplayPrefs = groupDisplayPrefs,
         ).also { model = it }
     }
 

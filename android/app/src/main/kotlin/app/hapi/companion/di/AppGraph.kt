@@ -17,6 +17,7 @@ import app.hapi.companion.feature.newsession.DataStoreNewSessionPrefs
 import app.hapi.companion.feature.newsession.NewSessionPrefs
 import app.hapi.companion.feature.sessions.SessionDisplayPrefs
 import app.hapi.companion.feature.sessions.SessionGroupCollapsePrefs
+import app.hapi.companion.feature.sessions.SessionGroupDisplayPrefs
 import app.hapi.companion.feature.pairing.PairingClient
 import app.hapi.companion.feature.pairing.PairingClientFactory
 import app.hapi.companion.feature.sessions.DataStoreSessionExportFormatStore
@@ -219,6 +220,11 @@ class AppGraph(context: Context) {
      */
     val sessionGroupCollapsePrefs: SessionGroupCollapsePrefs =
         DataStoreSessionGroupCollapsePrefs(appContext.sessionGroupCollapseDataStore)
+
+    /** Per-group pin and renamed display name (web `lib/groupSettings.ts`); the same store, another key. */
+    val sessionGroupDisplayPrefs: SessionGroupDisplayPrefs =
+        DataStoreSessionGroupDisplayPrefs(appContext.sessionGroupCollapseDataStore)
+
 
     /** Export-dialog format choice (web localStorage twin; sessions feature reads it). */
     val sessionExportFormatStore: SessionExportFormatStore =
