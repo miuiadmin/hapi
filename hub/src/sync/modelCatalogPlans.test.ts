@@ -681,6 +681,16 @@ describe('model catalog plans', () => {
         expect(back.filter((row) => row.isCurrent)).toEqual([{ modelId: pick, name: 'deepseek-reasoner', sourceId: DS, sourceName: 'DeepSeek', available: true, isCurrent: true }])
     })
 
+    it('lists for dsh on a machine whose routes another tool wrote, past the fixed route\'s limit: the session\'s model is under the route and in the list, though unticked', () => {
+        const c = withCompany(catalog())
+        for (let i = 0; i < 600; i++) c.models.push(row(`m_0005${String(i).padStart(4, '0')}`, HOME, `found-${String(i).padStart(3, '0')}`, ['dsh'], false))
+        const on = dshModelValue('deepseek-official', 'found-599')
+        const rows = dshPickerRows(c, 'm-company', allOnline, { model: on, modelSourceId: HOME })
+        // The fixed route the list is built from keeps the session's model, so its row is there and says it is the current one.
+        expect(rows.filter((row) => row.isCurrent)).toHaveLength(1)
+        expect(rows.find((row) => row.isCurrent)).toMatchObject({ modelId: on, sourceId: HOME, available: true })
+    })
+
     it("lists for dsh on a machine whose routes another tool wrote: each of its own routes whole and usable, then the ticked models under the pointed fixed route, greyed when their gateway cannot be used", () => {
         const c = withCompany(catalog())
         c.models.push(row('m_00000013', HOME, 'deepseek-v4-flash', ['dsh'], true))

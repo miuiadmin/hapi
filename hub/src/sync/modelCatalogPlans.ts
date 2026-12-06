@@ -897,7 +897,8 @@ export function dshPickerRows(
         // The fixed route as the hub points it: the ticked models of the gateways reached through the
         // hub (and the one the session is on, even when it was unticked), whether the gateway can be
         // used just now or not — one that cannot is greyed, with the reason.
-        const fixed = fixedRoute(catalog, machineId)
+        // Built with the session's model kept, as the plan is: past the route's limit its row must still be there.
+        const fixed = fixedRoute(catalog, machineId, parsed?.route === DSH_OWN_ROUTE ? { sourceId: current?.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
         const currentFixed = parsed?.route === DSH_OWN_ROUTE ? fixed?.models.find((entry) => entry.model.id === parsed.modelId) : undefined
         for (const entry of fixed?.models ?? []) {
             if (entry !== currentFixed && !catalogRowOf(catalog, entry)?.shownInPicker) continue
