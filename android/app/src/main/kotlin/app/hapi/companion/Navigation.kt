@@ -1304,6 +1304,19 @@ private class SettingsViewModelHolder(
         fallbackUrlsFlow = graph.hubRegistry.state.map { it.fallbackUrlsFor(hubGraph.hubUrl) }.distinctUntilChanged(),
         activeBaseUrlFlow = hubGraph.endpointRouter.activeBaseUrl,
         saveFallbackUrls = { urls -> graph.hubRegistry.setFallbackUrls(hubGraph.hubUrl, urls) },
+        backupGateway = app.hapi.companion.feature.settings.SettingsBackupGateway(
+            hubUrl = hubGraph.hubUrl,
+            themePrefs = graph.themePrefs,
+            languagePrefs = graph.languagePrefs,
+            displayPrefs = graph.displayPrefs,
+            chatPrefs = graph.chatPrefs,
+            codeWrapPrefs = graph.codeWrapPrefs,
+            markdownPreviewPrefs = graph.markdownPreviewPrefs,
+            sessionListOrderPrefs = graph.sessionListOrderPrefs,
+            sessionExportFormatStore = graph.sessionExportFormatStore,
+            dictationPrefs = graph.dictationPrefs,
+            sessionGroupDisplayPrefs = graph.sessionGroupDisplayPrefs,
+        ),
     )
     /** Dictation provider/language rows: app-wide prefs + this hub's providers. */
     val dictation = DictationSettingsViewModel(

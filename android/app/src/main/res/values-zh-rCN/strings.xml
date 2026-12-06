@@ -253,6 +253,12 @@
     <string name="settings_storage_summary">Hub 数据库磁盘占用</string>
 
     <string name="settings_section_about">关于</string>
+    <string name="settings_about_backup_title">设置</string>
+    <string name="settings_about_backup_description">仅保存在当前设备。</string>
+    <string name="settings_about_backup_export">导出</string>
+    <string name="settings_about_backup_import">导入</string>
+    <string name="settings_about_backup_import_error">此文件不是 HAPI 设置导出文件。</string>
+    <string name="settings_about_backup_imported">已导入设置。</string>
     <string name="settings_app_version">应用版本</string>
     <string name="settings_protocol_version">协议版本</string>
     <string name="settings_hub">Hub</string>

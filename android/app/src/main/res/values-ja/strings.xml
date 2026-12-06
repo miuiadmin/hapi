@@ -188,6 +188,12 @@
     <string name="settings_storage_summary">Hub データベースのディスク上のサイズ</string>
 
     <string name="settings_section_about">アプリについて</string>
+    <string name="settings_about_backup_title">設定</string>
+    <string name="settings_about_backup_description">この端末にのみ保存されます。</string>
+    <string name="settings_about_backup_export">エクスポート</string>
+    <string name="settings_about_backup_import">インポート</string>
+    <string name="settings_about_backup_import_error">このファイルは HAPI の設定のエクスポートではありません。</string>
+    <string name="settings_about_backup_imported">設定をインポートしました。</string>
     <string name="settings_app_version">アプリのバージョン</string>
     <string name="settings_protocol_version">プロトコルのバージョン</string>
     <string name="settings_hub">Hub</string>

@@ -247,6 +247,12 @@
     <string name="settings_storage_summary">Размер базы данных хаба на диске</string>
 
     <string name="settings_section_about">О программе</string>
+    <string name="settings_about_backup_title">Настройки</string>
+    <string name="settings_about_backup_description">Хранятся только на этом устройстве.</string>
+    <string name="settings_about_backup_export">Экспорт</string>
+    <string name="settings_about_backup_import">Импорт</string>
+    <string name="settings_about_backup_import_error">Этот файл не является экспортом настроек HAPI.</string>
+    <string name="settings_about_backup_imported">Настройки импортированы.</string>
     <string name="settings_app_version">Версия приложения</string>
     <string name="settings_protocol_version">Версия протокола</string>
     <string name="settings_hub">Хаб</string>

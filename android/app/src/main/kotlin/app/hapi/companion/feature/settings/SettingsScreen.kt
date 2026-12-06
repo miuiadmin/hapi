@@ -1,7 +1,10 @@
 package app.hapi.companion.feature.settings
 
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,7 +17,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import app.hapi.companion.ui.components.HapiButton
+import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiToastWords
+import app.hapi.companion.ui.components.LocalHapiToasts
 import androidx.compose.material3.RadioButton
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
@@ -23,15 +30,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.os.LocaleListCompat
 import app.hapi.companion.BuildConfig
 import app.hapi.companion.R
 import app.hapi.companion.ui.theme.ColorThemePreset
+import app.hapi.companion.ui.theme.HapiPalette
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.SUPPORTED_PROTOCOL_VERSION
 import app.hapi.protocol.wire.TranscriptionProviderInfo
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
@@ -39,6 +53,10 @@ import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.theme.hapi
+import java.time.LocalDate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 
 /**
@@ -74,6 +92,55 @@ fun SettingsGeneralScreen(
     val dictationState by dictation.state.collectAsState()
     val fallbackUrls by viewModel.fallbackUrls.collectAsState()
     val activeBaseUrl by viewModel.activeBaseUrl.collectAsState()
+    val backupImportError by viewModel.backupImportError.collectAsState()
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val toasts = LocalHapiToasts.current
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val payload = pendingExportJson
+        pendingExportJson = null
+        if (uri == null || payload == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(payload.toByteArray(Charsets.UTF_8))
+                    }
+                }
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        input.readBytes().toString(Charsets.UTF_8)
+                    }
+                }.getOrNull()
+            }
+            val importedLang = if (raw != null) viewModel.importBackupJson(raw) else null
+            if (importedLang != null) {
+                AppCompatDelegate.setApplicationLocales(
+                    LocaleListCompat.forLanguageTags(importedLang.localeTags),
+                )
+                toasts.show(
+                    HapiToastWords(
+                        title = context.getString(R.string.settings_about_backup_imported),
+                    ),
+                )
+            }
+        }
+    }
 
     LaunchedEffect(dictation) { dictation.start() }
     val cursorRetry by viewModel.cursorRetry.collectAsState()
@@ -107,6 +174,19 @@ fun SettingsGeneralScreen(
         cursorRetry = cursorRetry,
         onSetCursorRetry = viewModel::setCursorRetry,
         onRefreshCursorRetry = viewModel::refreshCursorRetry,
+        backupSupported = viewModel.canTransferSettings,
+        backupImportError = backupImportError,
+        onExportBackup = {
+            scope.launch {
+                val payload = viewModel.exportBackupJson() ?: return@launch
+                pendingExportJson = payload
+                exportLauncher.launch("hapi-settings-${LocalDate.now()}.json")
+            }
+        },
+        onImportBackup = {
+            viewModel.clearBackupImportError()
+            importLauncher.launch(arrayOf("application/json", "*/*"))
+        },
         onBack = onBack,
     )
 }
@@ -143,6 +223,10 @@ internal fun SettingsGeneralContent(
     cursorRetry: CursorRetrySetting = CursorRetrySetting(),
     onSetCursorRetry: (Boolean) -> Unit = {},
     onRefreshCursorRetry: () -> Unit = {},
+    backupSupported: Boolean = false,
+    backupImportError: Boolean = false,
+    onExportBackup: () -> Unit = {},
+    onImportBackup: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     var showDictationProviderDialog by rememberSaveable { mutableStateOf(false) }
@@ -487,6 +571,42 @@ internal fun SettingsGeneralContent(
                         )
                     },
                 )
+            }
+            if (backupSupported) {
+                SettingsDivider()
+                SettingsRow(
+                    label = stringResource(R.string.settings_about_backup_title),
+                    description = stringResource(R.string.settings_about_backup_description),
+                    trailing = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HapiButton(
+                                label = stringResource(R.string.settings_about_backup_export),
+                                onClick = onExportBackup,
+                                size = HapiButtonSize.Small,
+                                modifier = Modifier.testTag("settings-backup-export"),
+                            )
+                            HapiButton(
+                                label = stringResource(R.string.settings_about_backup_import),
+                                onClick = onImportBackup,
+                                size = HapiButtonSize.Small,
+                                modifier = Modifier.testTag("settings-backup-import"),
+                            )
+                        }
+                    },
+                )
+                if (backupImportError) {
+                    val errorTint = if (MaterialTheme.hapiTokens.isDark) HapiPalette.red400 else HapiPalette.red600
+                    Text(
+                        text = stringResource(R.string.settings_about_backup_import_error),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = errorTint,
+                        modifier = Modifier
+                            .padding(horizontal = 14.dp)
+                            .padding(bottom = 12.dp)
+                            .testTag("settings-backup-import-error"),
+                    )
+                }
             }
             SettingsDivider()
             app.hapi.companion.ui.components.PrivacyPolicyLink()
