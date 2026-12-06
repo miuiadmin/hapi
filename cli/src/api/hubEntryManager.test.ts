@@ -16,8 +16,12 @@ import {
     isNetworkFailoverError,
     normalizeHubEntryUrl,
     readActiveHubEntryFile,
+    resolveDynamicModelRelayUrl,
     resolveFailoverThreshold,
+    setSharedHubEntryManager,
+    resetSharedHubEntryManagerForTests,
     writeActiveHubEntryFile,
+    HUB_ENTRY_ENV_VAR,
     type HubEntryChangeReason,
 } from './hubEntryManager'
 
@@ -343,6 +347,85 @@ describe('HubEntryManager', () => {
         manager.dispose()
     })
 
+    it('does not put the entry back when the entry a call started on answers after the entry was moved elsewhere meanwhile', async () => {
+        // The entry is moved while calls are in flight all the time: the runner's record arrives (SIGUSR2), the
+        // socket gives up on an entry, a connection flaps, the primary probe brings the primary back. A call sent
+        // on the old entry before that is still in flight, and it can still succeed.
+        const manager = new HubEntryManager({
+            primaryUrl: 'https://primary.example',
+            fallbackUrlsEnv: 'https://fallback-a.example',
+            enablePrimaryProbe: false,
+        })
+        const changes: Array<{ entry: string; reason: HubEntryChangeReason }> = []
+        manager.onChange((entry, reason) => changes.push({ entry, reason }))
+
+        let answerFromPrimary!: (value: unknown) => void
+        const primaryAnswer = new Promise((resolve) => { answerFromPrimary = resolve })
+        const asked: string[] = []
+        const callMadeOnThePrimary = manager.executeRestWithFailover(async (baseUrl) => {
+            asked.push(baseUrl)
+            return await primaryAnswer
+        })
+        expect(asked).toEqual(['https://primary.example'])
+
+        // The entry moves to the fallback while that call is in flight; a call made on the fallback is in flight too.
+        expect(manager.selectEntry('https://fallback-a.example', 'external-sync')).toBe(true)
+        let answerFromFallback!: (value: unknown) => void
+        const fallbackAnswer = new Promise((resolve) => { answerFromFallback = resolve })
+        const callMadeOnTheFallback = manager.executeRestWithFailover(async (baseUrl) => {
+            asked.push(baseUrl)
+            return await fallbackAnswer
+        })
+        expect(asked).toEqual(['https://primary.example', 'https://fallback-a.example'])
+
+        // The primary answers first and the fallback after it. Both answers are returned to their callers; neither
+        // is news about which entry to be on. Before, the primary's answer put the primary back and the
+        // fallback's put the fallback back, and a socket rebuilt on each switch asked again, so two entries
+        // answering took turns at moving the entry for good.
+        answerFromPrimary({ ok: true, from: 'https://primary.example' })
+        answerFromFallback({ ok: true, from: 'https://fallback-a.example' })
+        expect(await callMadeOnThePrimary).toEqual({ ok: true, from: 'https://primary.example' })
+        expect(await callMadeOnTheFallback).toEqual({ ok: true, from: 'https://fallback-a.example' })
+
+        expect(manager.getActiveBaseUrl()).toBe('https://fallback-a.example')
+        expect(changes).toEqual([{ entry: 'https://fallback-a.example', reason: 'external-sync' }])
+
+        manager.dispose()
+    })
+
+    it('promotes the entry a call failed over to only while the entry the call started on is still the active one', async () => {
+        const manager = new HubEntryManager({
+            primaryUrl: 'https://primary.example',
+            fallbackUrlsEnv: 'https://fallback-a.example,https://fallback-b.example',
+            enablePrimaryProbe: false,
+        })
+        const changes: Array<{ entry: string; reason: HubEntryChangeReason }> = []
+        manager.onChange((entry, reason) => changes.push({ entry, reason }))
+
+        // The primary fails with a network error, so the call goes on to fallback-a, which takes its time.
+        let answerFromA!: (value: unknown) => void
+        const answerA = new Promise((resolve) => { answerFromA = resolve })
+        const attempted: string[] = []
+        const call = manager.executeRestWithFailover(async (baseUrl) => {
+            attempted.push(baseUrl)
+            if (baseUrl === 'https://primary.example') {
+                throw Object.assign(new Error('connect ECONNREFUSED'), { isAxiosError: true, code: 'ECONNREFUSED' })
+            }
+            return await answerA
+        })
+        await vi.waitFor(() => expect(attempted).toEqual(['https://primary.example', 'https://fallback-a.example']))
+
+        // Meanwhile the entry is moved to fallback-b (the runner's record, say). fallback-a's answer then arrives:
+        // the call gets its answer, and the entry stays where that newer decision put it.
+        expect(manager.selectEntry('https://fallback-b.example', 'external-sync')).toBe(true)
+        answerFromA({ ok: true, from: 'https://fallback-a.example' })
+        expect(await call).toEqual({ ok: true, from: 'https://fallback-a.example' })
+        expect(manager.getActiveBaseUrl()).toBe('https://fallback-b.example')
+        expect(changes).toEqual([{ entry: 'https://fallback-b.example', reason: 'external-sync' }])
+
+        manager.dispose()
+    })
+
     it('atomically persists active-hub-entry.json and syncs newer runner updates without reverting local failover on stale files', () => {
         const tmpDir = mkdtempSync(join(tmpdir(), 'hapi-hub-entry-'))
         const stateFile = join(tmpDir, 'active-hub-entry.json')
@@ -411,5 +494,67 @@ describe('HubEntryManager', () => {
         } finally {
             rmSync(tmpDir, { recursive: true, force: true })
         }
+    })
+})
+
+describe('resolveDynamicModelRelayUrl', () => {
+    const primary = 'https://primary.example'
+    const fallback = 'https://fallback-a.example'
+    const CALL = '/cli/model-call/claude/src_aaaaaaaa/v1/messages'
+    let previousEntry: string | undefined
+
+    beforeEach(() => {
+        previousEntry = process.env[HUB_ENTRY_ENV_VAR]
+        resetSharedHubEntryManagerForTests()
+    })
+
+    afterEach(() => {
+        resetSharedHubEntryManagerForTests()
+        if (previousEntry === undefined) delete process.env[HUB_ENTRY_ENV_VAR]
+        else process.env[HUB_ENTRY_ENV_VAR] = previousEntry
+    })
+
+    /** This process's view of the hub: the primary and one fallback, with nothing on disk. */
+    function knowTheRing(): HubEntryManager {
+        const manager = new HubEntryManager({ primaryUrl: primary, fallbackUrlsEnv: fallback, enablePrimaryProbe: false, stateFilePath: null })
+        setSharedHubEntryManager(manager)
+        return manager
+    }
+
+    it('puts a relayed address on the entry the runner is on now, when the entry the address was built on is one of the ring\'s', () => {
+        const manager = knowTheRing()
+        process.env[HUB_ENTRY_ENV_VAR] = primary
+        // The runner is on the primary, as the address was built.
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}`)).toBe(`${primary}${CALL}`)
+        // The runner moves to the fallback: the next call goes on there, from whichever entry it was built, with the rest as it was.
+        manager.selectEntry(fallback, 'external-sync')
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}?beta=true`)).toBe(`${fallback}${CALL}?beta=true`)
+        expect(resolveDynamicModelRelayUrl(`${fallback}${CALL}`)).toBe(`${fallback}${CALL}`)
+        // The runner is back on the primary.
+        manager.selectEntry(primary, 'primary-recovered')
+        expect(resolveDynamicModelRelayUrl(`${fallback}${CALL}`)).toBe(`${primary}${CALL}`)
+    })
+
+    it('leaves alone an address that is not on one of the ring\'s entries: a gateway reached directly, or an entry only the environment names', () => {
+        const manager = knowTheRing()
+        manager.selectEntry(fallback, 'external-sync')
+        // A gateway this machine holds the key for: not the hub's address at all.
+        expect(resolveDynamicModelRelayUrl('https://gw.example.com/v1/messages')).toBe('https://gw.example.com/v1/messages')
+        expect(resolveDynamicModelRelayUrl('/cli/model-call/claude/src_aaaaaaaa/v1/messages')).toBe('/cli/model-call/claude/src_aaaaaaaa/v1/messages')
+
+        // The environment names the entry the session's addresses were built on, and it is not one of this process's ring.
+        // The hub entry manager does not adopt such an entry as its own; the address is not moved to another hub either.
+        process.env[HUB_ENTRY_ENV_VAR] = 'https://elsewhere.example'
+        expect(manager.getEntries()).not.toContain('https://elsewhere.example')
+        expect(resolveDynamicModelRelayUrl('https://elsewhere.example/cli/model-call/claude/src_aaaaaaaa/v1/messages'))
+            .toBe('https://elsewhere.example/cli/model-call/claude/src_aaaaaaaa/v1/messages')
+    })
+
+    it('follows a resolver given outright, and leaves the address alone when it has nothing to say', () => {
+        knowTheRing()
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}`, () => fallback)).toBe(`${fallback}${CALL}`)
+        expect(resolveDynamicModelRelayUrl(`${primary}${CALL}`, () => null)).toBe(`${primary}${CALL}`)
+        // Only a hub relay address is ever rewritten.
+        expect(resolveDynamicModelRelayUrl('https://gw.example.com/v1/messages', () => fallback)).toBe('https://gw.example.com/v1/messages')
     })
 })

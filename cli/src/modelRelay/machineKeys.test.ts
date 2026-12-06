@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { DSH_BASE_DUMP, fakeDsh, type FakeDsh } from '@/test/fakeDsh'
 import { DshUnavailableError } from '@/agentModelConfig/dshConfig'
 import type { ClaudeSetup, DshSetup, MachineSetup, OwnRoute } from '@/agentModelConfig/collect'
-import { MachineKeyStore, heldKeysOf, keyFor, normalizeGatewayUrl, setupFilesStamp } from './machineKeys'
+import { normalizeGatewayUrl } from '@hapi/protocol/modelCatalog'
+import { MachineKeyStore, heldKeysOf, keyFor, setupFilesStamp } from './machineKeys'
 
 const managedClaude = (over: Partial<ClaudeSetup> = {}): ClaudeSetup => ({
     status: 'managed',
@@ -139,6 +140,21 @@ describe('keyFor', () => {
         expect(keyFor(held, 'claude', 'anthropic-messages', 'https://gw-a.example.com///')?.value).toBe('sk-claude-for-gw-a')
         expect(keyFor(held, 'dsh', 'openai-responses', ' https://gw-a.example.com/v1/ ')?.value).toBe('key-a')
         expect(keyFor(held, 'dsh', 'anthropic-messages', 'https://api.deepseek.com/anthropic')?.value).toBe('sk-dsh-fixed-route')
+    })
+
+    it('finds the key whatever way the hub wrote the gateway\'s address — case, default port, localhost, trailing slashes — as the hub merges gateways by their normalized form', () => {
+        // The machine's own tools wrote the address one way; the hub, merging what machines reported, keeps another.
+        const machine = heldKeysOf({ claude: managedClaude({ baseUrl: 'https://GW-A.example.com:443/v1/' }), dsh: managedDsh({ baseUrl: 'http://localhost:8080/anthropic/' }) })
+        expect(machine.map((key) => key.baseUrl)).toEqual(['https://gw-a.example.com/v1', 'http://127.0.0.1:8080/anthropic'])
+        expect(keyFor(machine, 'claude', 'anthropic-messages', 'https://gw-a.example.com/v1')?.value).toBe('sk-claude-for-gw-a')
+        expect(keyFor(machine, 'claude', 'anthropic-messages', 'https://gw-a.example.com:443/v1///')?.value).toBe('sk-claude-for-gw-a')
+        expect(keyFor(machine, 'dsh', 'anthropic-messages', 'http://127.0.0.1:8080/anthropic')?.value).toBe('sk-dsh-fixed-route')
+        expect(keyFor(machine, 'dsh', 'anthropic-messages', 'http://LOCALHOST:8080/anthropic/')?.value).toBe('sk-dsh-fixed-route')
+        // http and https stay two gateways; so do two paths.
+        expect(keyFor(machine, 'claude', 'anthropic-messages', 'http://gw-a.example.com/v1')).toBeUndefined()
+        expect(keyFor(machine, 'claude', 'anthropic-messages', 'https://gw-a.example.com/v2')).toBeUndefined()
+        // What is not an http(s) address is only trimmed.
+        expect(normalizeGatewayUrl('  not a url///  ')).toBe('not a url')
     })
 
     it('finds nothing for another protocol, another agent or another gateway', () => {

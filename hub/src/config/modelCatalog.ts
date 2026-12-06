@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
 import {
     DSH_DEFAULT_PROTOCOL,
@@ -7,6 +7,8 @@ import {
     ModelCatalogSchema,
     findInlineSecret,
     gatewayUrl,
+    isLoopbackGatewayUrl,
+    normalizeGatewayUrl as normalizeAddress,
     stripClaude1mSuffix,
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
@@ -18,7 +20,7 @@ import {
     type ModelCatalogModel,
     type ModelCatalogSource,
 } from '@hapi/protocol/modelCatalog'
-import { getSettingsFile, readSettingsOrThrowCached, updateSettings, type Settings } from './settings'
+import { getSettingsFile, readSettingsOrThrow, readSettingsOrThrowCached, updateSettings, type Settings } from './settings'
 
 /**
  * The model catalog on disk: `modelCatalog` in the hub's settings file — the
@@ -37,9 +39,58 @@ export function newCatalogModelId(): string {
 }
 
 export function readModelCatalogFromSettings(settings: Settings): ModelCatalog | null {
-    if (settings.modelCatalog === undefined) return null
+    const state = readModelCatalogStateFromSettings(settings)
+    return state.kind === 'ok' ? state.catalog : null
+}
+
+/** What the settings file holds of the catalog: nothing, one this version can read, or one it cannot (with where it does not fit the contract). */
+export type StoredCatalogState =
+    | { kind: 'none' }
+    | { kind: 'ok'; catalog: ModelCatalog }
+    | { kind: 'unreadable'; raw: unknown; paths: string[] }
+
+export function readModelCatalogStateFromSettings(settings: Settings): StoredCatalogState {
+    if (settings.modelCatalog === undefined) return { kind: 'none' }
     const parsed = ModelCatalogSchema.safeParse(settings.modelCatalog)
-    return parsed.success ? parsed.data : null
+    // As this version reads it, whatever version wrote it: see `canonicalize`.
+    return parsed.success ? { kind: 'ok', catalog: canonicalize(parsed.data) } : { kind: 'unreadable', raw: settings.modelCatalog, paths: parsed.error.issues.map((issue) => issue.path.join('.')) }
+}
+
+export async function readModelCatalogState(dataDir: string): Promise<StoredCatalogState> {
+    const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
+    return readModelCatalogStateFromSettings(settings)
+}
+
+/** A catalog was set aside as unreadable and the owner has not acknowledged it yet: nothing is written in its place. */
+export function unreadableCatalogPending(settings: Settings): boolean {
+    return Array.isArray(settings.modelCatalogUnreadable) && settings.modelCatalogUnreadable.length > 0 && settings.modelCatalogUnreadableSeen !== true
+}
+
+export async function readModelCatalogUnreadable(dataDir: string): Promise<boolean> {
+    const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
+    return unreadableCatalogPending(settings)
+}
+
+/**
+ * Move a catalog this version cannot read out of the way, whole, under
+ * `modelCatalogUnreadable` (never over an earlier one), and mark that the
+ * owner has not yet acknowledged it.
+ */
+export async function setUnreadableCatalogAside(dataDir: string, raw: unknown, now: () => number = Date.now): Promise<void> {
+    await updateSettings<null>(getSettingsFile(dataDir), (current) => {
+        const settings: Settings = { ...current, modelCatalogUnreadable: [...(current.modelCatalogUnreadable ?? []), { at: now(), catalog: raw }] }
+        delete settings.modelCatalog
+        delete settings.modelCatalogUnreadableSeen
+        return { settings, result: null, write: true }
+    })
+}
+
+/** The owner saw that a catalog could not be read: the hub may write a new one. The set-aside copy stays. */
+export async function acknowledgeUnreadableCatalog(dataDir: string): Promise<void> {
+    await updateSettings<null>(getSettingsFile(dataDir), (current) => {
+        if (current.modelCatalogUnreadableSeen === true) return { settings: current, result: null, write: false }
+        return { settings: { ...current, modelCatalogUnreadableSeen: true }, result: null, write: true }
+    })
 }
 
 /**
@@ -88,6 +139,20 @@ function stripStoredKeys(value: unknown): number {
     return taken
 }
 
+/**
+ * Whether a model catalog was used on this hub: one is in the settings file
+ * (readable by this version or not), or one was and the owner switched it
+ * off (the marker, or the switch a version before this one left without
+ * it), or one was set aside as unreadable. Once true it stays true: the hub
+ * never clears it.
+ */
+export function catalogWasUsed(settings: Settings): boolean {
+    // A catalog is in the settings file whether this version can read it or not: one it cannot read, and could not
+    // even set aside, is a hub that had a catalog all the same — the older configuration stays off.
+    return settings.modelCatalogUsed === true || settings.modelCatalogDisabled === true || settings.modelCatalog !== undefined
+        || (settings.modelCatalogUnreadable?.length ?? 0) > 0
+}
+
 /** Cached read for hot paths (every spawn and every model list). The cache is refreshed on write. */
 export async function readModelCatalog(dataDir: string): Promise<ModelCatalog | null> {
     const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
@@ -109,10 +174,45 @@ export async function disableModelCatalog(dataDir: string): Promise<void> {
         if (current.modelCatalog === undefined && current.modelCatalogDisabled === true) {
             return { settings: current, result: null, write: false }
         }
-        const settings: Settings = { ...current, modelCatalogDisabled: true }
+        const settings: Settings = { ...current, modelCatalogDisabled: true, modelCatalogUsed: true }
         delete settings.modelCatalog
         return { settings, result: null, write: true }
     })
+}
+
+/** What the hub's start says of taking the stored keys out. */
+export interface CatalogMigrationLog {
+    taken(count: number): void
+    warn(message: string): void
+    error(message: string): void
+}
+
+const MIGRATION_ATTEMPTS = 2
+
+/**
+ * What the hub's start does with a catalog an earlier version stored: the keys
+ * are taken out before anything reads the catalog. A failure is tried once
+ * more; when it stays, it is said at error level — by the step that failed
+ * (`read`: the settings file could not be read; `rewrite`: it could not be
+ * written back), by the attempt, with the error's own message and nothing of
+ * the file — and `false` is answered, so the caller does not serve the catalog.
+ */
+export async function takeStoredKeysOutOfCatalogOnStart(dataDir: string, log: CatalogMigrationLog): Promise<boolean> {
+    for (let attempt = 1; attempt <= MIGRATION_ATTEMPTS; attempt += 1) {
+        let step: 'read' | 'rewrite' = 'read'
+        try {
+            await readSettingsOrThrow(getSettingsFile(dataDir))
+            step = 'rewrite'
+            const taken = await takeStoredKeysOutOfCatalog(dataDir)
+            if (taken > 0) log.taken(taken)
+            return true
+        } catch (error) {
+            const line = `[MODEL CATALOG] could not take the stored keys out of the catalog (step: ${step}, attempt ${attempt} of ${MIGRATION_ATTEMPTS}): ${error instanceof Error ? error.message : String(error)}`
+            if (attempt < MIGRATION_ATTEMPTS) log.warn(line)
+            else log.error(`${line}; the model catalog is not served until this is fixed and the hub is restarted`)
+        }
+    }
+    return false
 }
 
 function stableStringify(value: unknown): string {
@@ -131,7 +231,7 @@ function body(catalog: ModelCatalog | null): unknown {
     return {
         sources: catalog.sources,
         models: catalog.models,
-        machines: Object.fromEntries(Object.entries(catalog.machines).map(([machineId, machine]) => [machineId, { ...machine, collectedAt: 0, readWith: undefined, setupFingerprint: undefined }])),
+        machines: Object.fromEntries(Object.entries(catalog.machines).map(([machineId, machine]) => [machineId, { ...machine, collectedAt: 0, readWith: undefined, setupFingerprint: undefined, lastReadError: undefined }])),
     }
 }
 
@@ -158,9 +258,13 @@ export async function updateModelCatalog<T>(
     dataDir: string,
     mutate: (current: ModelCatalog | null) => ModelCatalogMutation<T> | null,
     now: () => number = Date.now
-): Promise<{ catalog: ModelCatalog | null; result: T | null; changed: boolean }> {
-    type Outcome = { catalog: ModelCatalog | null; result: T | null; changed: boolean }
+): Promise<{ catalog: ModelCatalog | null; result: T | null; changed: boolean; refused?: 'unreadable' }> {
+    type Outcome = { catalog: ModelCatalog | null; result: T | null; changed: boolean; refused?: 'unreadable' }
     return await updateSettings<Outcome>(getSettingsFile(dataDir), (currentSettings) => {
+        // A catalog that could not be read was set aside: nothing is written in its place before the owner acknowledges that.
+        if (unreadableCatalogPending(currentSettings)) {
+            return { settings: currentSettings, result: { catalog: null, result: null, changed: false, refused: 'unreadable' as const }, write: false }
+        }
         const current = readModelCatalogFromSettings(currentSettings)
         const mutation = mutate(current)
         // Switched off by the owner: nothing but the owner's own read (from the page) may bring the catalog back.
@@ -178,6 +282,8 @@ export async function updateModelCatalog<T>(
             settings.modelCatalog = same
                 ? { ...mutation.catalog, revision: current!.revision, updatedAt: current!.updatedAt }
                 : { ...mutation.catalog, revision: (current?.revision ?? 0) + 1, updatedAt: now() }
+            // A catalog exists from now on: the older per-machine configuration stepped aside for good.
+            settings.modelCatalogUsed = true
         } else {
             delete settings.modelCatalog
         }
@@ -203,19 +309,34 @@ const KNOWN_GATEWAY_NAMES: ReadonlyArray<[RegExp, string]> = [
 ]
 
 export function normalizeGatewayUrl(baseUrl: string): string {
+    return normalizeAddress(baseUrl)
+}
+
+/** A gateway's address as the machine wrote it, trimmed and without a trailing slash: what is stored, and what a launch plan names. Merging is by `normalizeGatewayUrl`. */
+function addressAsWritten(baseUrl: string): string {
     return baseUrl.trim().replace(/\/+$/, '')
+}
+
+/** A name no other gateway has: the one given, else with ` (2)`, ` (3)`… appended. */
+function uniqueName(catalog: ModelCatalog, base: string): string {
+    const taken = new Set(catalog.sources.map((source) => source.name))
+    const head = base.trim().slice(0, 64) || 'Gateway'
+    if (!taken.has(head)) return head
+    for (let n = 2; ; n += 1) {
+        const suffix = ` (${n})`
+        const candidate = `${head.slice(0, 64 - suffix.length)}${suffix}`
+        if (!taken.has(candidate)) return candidate
+    }
 }
 
 /** The name a machine gave one of its dsh routes, made unique among the gateways. */
 function routeName(catalog: ModelCatalog, displayName: string): string {
-    const base = displayName.trim().slice(0, 64) || 'Gateway'
-    const taken = new Set(catalog.sources.map((source) => source.name))
-    if (!taken.has(base)) return base
-    for (let n = 2; ; n += 1) {
-        const suffix = ` (${n})`
-        const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`
-        if (!taken.has(candidate)) return candidate
-    }
+    return uniqueName(catalog, displayName)
+}
+
+/** Whether another gateway already has this name. */
+export function gatewayNameTaken(catalog: ModelCatalog, name: string, exceptSourceId: string): boolean {
+    return catalog.sources.some((source) => source.id !== exceptSourceId && source.name === name)
 }
 
 /** How dsh talks to a gateway. A gateway without a protocol is one the fixed route reaches. */
@@ -236,7 +357,17 @@ function nameForNewGateway(catalog: ModelCatalog, baseUrl: string, machineName: 
     if (known && !catalog.sources.some((source) => source.name === known)) return known
     const byMachine = `${machineName}的网关`
     if (machineName && !catalog.sources.some((source) => source.name === byMachine)) return byMachine
-    return hostname
+    // Two machines with one name, or a renamed one: the host name then, made unique like any other.
+    return uniqueName(catalog, hostname)
+}
+
+/** Whether two gateways are one: the same address, and for dsh spoken to with the same protocol. */
+function sameGateway(a: ModelCatalogSource, b: ModelCatalogSource): boolean {
+    if (normalizeGatewayUrl(a.baseUrl) !== normalizeGatewayUrl(b.baseUrl)) return false
+    // A gateway on a loopback address is one per machine: two machines, the same address, two gateways.
+    if (isLoopbackGatewayUrl(a.baseUrl) && a.machineId !== b.machineId) return false
+    if (a.claude && b.claude) return true
+    return Boolean(a.dsh && b.dsh && dshProtocolOf(a) === dshProtocolOf(b))
 }
 
 export interface UpsertSourceOptions {
@@ -260,6 +391,8 @@ export interface UpsertSourceOptions {
     }
     /** dsh: the protocol of the route being filed; the fixed route's when absent. */
     protocol?: DshProtocol
+    /** The machine being read: a gateway on a loopback address is filed under its own identity (address + machine). */
+    machineId?: string
 }
 
 /**
@@ -277,7 +410,10 @@ export function upsertSource(
 ): ModelCatalogSource {
     const normalized = normalizeGatewayUrl(baseUrl)
     const protocol = options.protocol ?? DSH_DEFAULT_PROTOCOL
-    const sameAddress = catalog.sources.filter((candidate) => normalizeGatewayUrl(candidate.baseUrl) === normalized)
+    // A gateway on a loopback address is told apart by machine as well as by address: two machines, the same address, two gateways.
+    const ownMachine = isLoopbackGatewayUrl(normalized)
+    const sameAddress = catalog.sources.filter((candidate) =>
+        normalizeGatewayUrl(candidate.baseUrl) === normalized && (!ownMachine || candidate.machineId === options.machineId))
     let source: ModelCatalogSource | undefined
     if (options.knownSourceId) {
         const known = catalog.sources.find((candidate) => candidate.id === options.knownSourceId)
@@ -293,7 +429,9 @@ export function upsertSource(
         source = {
             id: newSourceId(),
             name: options.route?.displayName ? routeName(catalog, options.route.displayName) : nameForNewGateway(catalog, normalized, options.machineName),
-            baseUrl: normalized,
+            // As the machine wrote it (a runner of an earlier build matches its key by this string); merged by the normalized form.
+            baseUrl: addressAsWritten(baseUrl),
+            ...(ownMachine && options.machineId ? { machineId: options.machineId } : {}),
             discoveredAt: null,
         }
         catalog.sources.push(source)
@@ -414,7 +552,8 @@ function mergeOwnRoutes(
     catalog: ModelCatalog,
     machineName: string,
     routes: OwnRouteReport[] | undefined,
-    known: CatalogOwnRoute[] | undefined
+    known: CatalogOwnRoute[] | undefined,
+    machineId: string
 ): OwnRoutesOutcome {
     if (!routes) return { ownRoutes: [], held: 'cannot be repeated (the runner said nothing about them)' }
     if (JSON.stringify(routes).length > MAX_OWN_ROUTES_BYTES) return { ownRoutes: [], held: 'are too large to carry' }
@@ -442,6 +581,7 @@ function mergeOwnRoutes(
         if (gateway && (catalog.sources.length < MAX_CATALOG_SOURCES || catalog.sources.some((source) => source.id === previousId))) {
             const source = upsertSource(catalog, gateway.baseUrl, 'dsh', {
                 machineName,
+                machineId,
                 protocol: gateway.protocol,
                 ...(previousId ? { knownSourceId: previousId } : {}),
                 route: { displayName, extras: route.provider },
@@ -624,7 +764,7 @@ export function mergeCollectedSetup(
     // A gateway the catalog has no room for: said in the note, and the machine keeps using it as it does.
     const file = (baseUrl: string, agent: ModelCatalogAgent, options: UpsertSourceOptions): ModelCatalogSource | null => {
         try {
-            return upsertSource(catalog, baseUrl, agent, options)
+            return upsertSource(catalog, baseUrl, agent, { ...options, machineId })
         } catch (error) {
             notes.push(error instanceof Error ? error.message : String(error))
             return null
@@ -663,7 +803,7 @@ export function mergeCollectedSetup(
         let note = dsh.note
 
         // The machine's own dsh routes. When the hub cannot keep what the runner said of them, the machine is one whose dsh it leaves alone.
-        const ownRoutes = dsh.status === 'routes' ? mergeOwnRoutes(catalog, machine.name, dsh.routes, previous?.dsh?.ownRoutes) : undefined
+        const ownRoutes = dsh.status === 'routes' ? mergeOwnRoutes(catalog, machine.name, dsh.routes, previous?.dsh?.ownRoutes, machineId) : undefined
         if (ownRoutes?.held) {
             entry.status = 'legacy'
             // The note has a length the record can hold; the path in it is cut, never the words around it.
@@ -698,7 +838,16 @@ export function mergeCollectedSetup(
     machine.setupFingerprint = stamps.setupFingerprint ?? previous?.setupFingerprint
     machine.readWith = stamps.readWith ?? MODEL_CATALOG_READ_VERSION
     catalog.machines = { ...catalog.machines, [machineId]: machine as ModelCatalog['machines'][string] }
+    unshowModelsNobodyUses(catalog)
     return catalog
+}
+
+/** The models a launch plan may carry where the contract caps a list: the current one first, then the ticked ones, then the rest — each group in the order given, none twice, at most `limit`. */
+export function pickPlanModels<T>(candidates: readonly T[], isCurrent: (candidate: T) => boolean, isTicked: (candidate: T) => boolean, limit: number): T[] {
+    const current = candidates.filter(isCurrent)
+    const ticked = candidates.filter((candidate) => !isCurrent(candidate) && isTicked(candidate))
+    const rest = candidates.filter((candidate) => !isCurrent(candidate) && !isTicked(candidate))
+    return [...current, ...ticked, ...rest].slice(0, Math.max(0, limit))
 }
 
 /** The machines that hold a key for a gateway for an agent: those read with the gateway as their own. */
@@ -715,16 +864,111 @@ export function keyHoldersOf(catalog: ModelCatalog, sourceId: string, agent: Mod
 }
 
 /**
+ * Take a gateway out of the catalog with the models under it. Whoever asks
+ * made sure no machine holds its key (`machinesHoldingOf`). Says how many
+ * models went with it.
+ */
+export function removeSource(catalog: ModelCatalog, sourceId: string): number {
+    const before = catalog.models.length
+    catalog.sources = catalog.sources.filter((source) => source.id !== sourceId)
+    catalog.models = catalog.models.filter((model) => model.sourceId !== sourceId)
+    return before - catalog.models.length
+}
+
+/** Take one model out of the catalog. */
+export function removeModel(catalog: ModelCatalog, modelId: string): void {
+    catalog.models = catalog.models.filter((model) => model.id !== modelId)
+}
+
+/** Take a machine's record out of the catalog. What was shown only because that machine used it is not shown any more. */
+export function removeMachine(catalog: ModelCatalog, machineId: string): void {
+    const machines = { ...catalog.machines }
+    delete machines[machineId]
+    catalog.machines = machines
+    unshowModelsNobodyUses(catalog)
+}
+
+/** Move a gateway to another address: the gateway it would be one with, when there is one. */
+export function readdressSource(catalog: ModelCatalog, sourceId: string, baseUrl: string): { moved: true } | { moved: false; takenBy: string } {
+    const source = catalog.sources.find((candidate) => candidate.id === sourceId)
+    if (!source) return { moved: true }
+    const normalized = normalizeGatewayUrl(baseUrl)
+    const other = catalog.sources.find((candidate) => candidate.id !== sourceId && sameGateway(candidate, { ...source, baseUrl: normalized }))
+    if (other) return { moved: false, takenBy: other.id }
+    source.baseUrl = addressAsWritten(baseUrl)
+    // Which machine a gateway is the own one of follows its address, not the address it used to have: the first
+    // machine that holds its key (several holders on a loopback address are split into one gateway each when
+    // the catalog is read again).
+    if (!isLoopbackGatewayUrl(normalized)) delete source.machineId
+    else {
+        const holders = machinesHoldingOf(catalog, sourceId)
+        if (holders.length > 0) source.machineId = holders[0]
+        else delete source.machineId
+    }
+    return { moved: true }
+}
+
+/**
+ * The gateway an id stands for, as the catalog holds it now: an id that was
+ * merged into another gateway on read (a former id of it) is that gateway's;
+ * any other id is itself.
+ */
+export function canonicalGatewayId(catalog: ModelCatalog, id: string): string {
+    if (catalog.sources.some((source) => source.id === id)) return id
+    return catalog.sources.find((source) => source.formerIds?.includes(id))?.id ?? id
+}
+
+/** Every machine that holds a key for a gateway, for either agent, in the order of the catalog's records. */
+export function machinesHoldingOf(catalog: ModelCatalog, sourceId: string): string[] {
+    return [...new Set([...keyHoldersOf(catalog, sourceId, 'claude'), ...keyHoldersOf(catalog, sourceId, 'dsh')])]
+}
+
+/** The machines that still use a model, as their records say: it would come back at their next read. */
+export function machinesUsingModel(catalog: ModelCatalog, row: ModelCatalogModel): string[] {
+    const out: string[] = []
+    const id = stripClaude1mSuffix(row.model)
+    for (const [machineId, machine] of Object.entries(catalog.machines)) {
+        const claude = row.agents.includes('claude') && machine.claude?.ownSourceId === row.sourceId && claudeModelsInUse(machine.claude.seats).includes(id)
+        const dsh = row.agents.includes('dsh') && machine.dsh && (
+            (machine.dsh.ownSourceId === row.sourceId && (machine.dsh.ownModels ?? []).some((entry) => entry.id === row.model))
+            || (machine.dsh.ownRoutes ?? []).some((route) => route.sourceId === row.sourceId && route.models.some((entry) => entry.id === row.model))
+        )
+        if (claude || dsh) out.push(machineId)
+    }
+    return out
+}
+
+/**
+ * Models shown only because a machine used them stop being shown once no
+ * machine holds a key for their gateway any more (it moved away, or was
+ * forgotten). The owner's ticks are theirs and stay; what they added by hand
+ * and what they ticked stays shown.
+ */
+function unshowModelsNobodyUses(catalog: ModelCatalog): void {
+    const holders = new Map(catalog.sources.map((source) => [source.id, machinesHoldingOf(catalog, source.id)]))
+    for (const row of catalog.models) {
+        if (row.shownInPicker && !row.tickChosen && row.origin === 'machine' && (holders.get(row.sourceId)?.length ?? 0) === 0) row.shownInPicker = false
+    }
+}
+
+/**
  * Fold a gateway's model list into the catalog. Models nobody uses yet are
  * kept unticked; a model that was already there only gains the agent whose
  * key could see it.
+ *
+ * With `listedBy` — the latest list each machine holding a key for the
+ * gateway got — the models are also pruned: one the gateway was found to
+ * list before (`origin: 'discovered'`) that no holder's list has any more is
+ * dropped for that agent, unless the owner ticked or unticked it themselves:
+ * it stays, `missing`. Nothing is pruned while no holder has a list.
  */
 export function mergeProbedModels(
     current: ModelCatalog,
     sourceId: string,
     agent: ModelCatalogAgent,
     listedModelIds: readonly string[],
-    now: number
+    now: number,
+    listedBy?: (machineId: string) => readonly string[] | undefined
 ): { catalog: ModelCatalog; added: number } {
     let added = 0
     const catalog: ModelCatalog = { ...current, sources: current.sources.map((source) => ({ ...source })), models: current.models.map((model) => ({ ...model })) }
@@ -735,6 +979,182 @@ export function mergeProbedModels(
     }
     const source = catalog.sources.find((candidate) => candidate.id === sourceId)
     if (source) source.discoveredAt = now
+    if (listedBy) pruneUnlisted(catalog, sourceId, agent, listedBy)
     return { catalog, added }
 }
 
+function pruneUnlisted(catalog: ModelCatalog, sourceId: string, agent: ModelCatalogAgent, listedBy: (machineId: string) => readonly string[] | undefined): void {
+    const lists = keyHoldersOf(catalog, sourceId, agent).map(listedBy).filter((list): list is readonly string[] => list !== undefined)
+    if (lists.length === 0) return
+    const kept: ModelCatalogModel[] = []
+    for (const row of catalog.models) {
+        if (row.sourceId !== sourceId || !row.agents.includes(agent) || row.origin !== 'discovered') {
+            kept.push(row)
+            continue
+        }
+        if (lists.some((list) => list.includes(row.model))) {
+            if (row.missing) delete row.missing
+            kept.push(row)
+            continue
+        }
+        if (row.tickChosen) {
+            row.missing = true
+            kept.push(row)
+            continue
+        }
+        if (row.agents.length > 1) kept.push({ ...row, agents: row.agents.filter((other) => other !== agent) })
+    }
+    catalog.models = kept
+}
+
+// ---------------------------------------------------------------------------
+// A catalog as this version reads it, whatever version wrote it
+// ---------------------------------------------------------------------------
+
+/** An id derived from what it stands for, so that reading again finds the same. */
+function derivedId(prefix: 'src' | 'm', from: string, by: string): string {
+    return `${prefix}_${createHash('sha256').update(`${prefix}|${from}|${by}`).digest('hex').slice(0, 8)}`
+}
+
+/** A name the hub gave a gateway itself: a well-known one, "<machine>的网关", or its host name (with or without ` (n)`). */
+function isAutoName(source: ModelCatalogSource): boolean {
+    const name = source.name
+    if (!name || KNOWN_GATEWAY_NAMES.some(([, known]) => known === name) || name.endsWith('的网关')) return true
+    let hostname: string
+    try {
+        hostname = new URL(source.baseUrl).hostname.replace(/^www\./, '')
+    } catch {
+        return false
+    }
+    return name === hostname || name.startsWith(`${hostname} (`)
+}
+
+const machineNameOf = (catalog: ModelCatalog, machineId: string): string => catalog.machines[machineId]?.name || machineId
+
+/** Whether a machine's record uses a model of a gateway: it runs on it (its seats or its fixed route), or one of its own dsh routes lists it. */
+function machineUses(catalog: ModelCatalog, machineId: string, row: ModelCatalogModel): boolean {
+    return machinesUsingModel(catalog, row).includes(machineId)
+}
+
+function repoint(catalog: ModelCatalog, from: string, to: string): void {
+    for (const machine of Object.values(catalog.machines)) {
+        if (machine.claude?.ownSourceId === from) machine.claude = { ...machine.claude, ownSourceId: to }
+        if (machine.dsh?.ownSourceId === from) machine.dsh = { ...machine.dsh, ownSourceId: to }
+        if (machine.dsh?.ownRoutes?.some((route) => route.sourceId === from)) {
+            machine.dsh = { ...machine.dsh, ownRoutes: machine.dsh.ownRoutes.map((route) => (route.sourceId === from ? { ...route, sourceId: to } : route)) }
+        }
+    }
+    for (const row of catalog.models) {
+        if (row.sourceId === from) row.sourceId = to
+    }
+}
+
+/**
+ * A loopback gateway that an earlier version filed several machines under
+ * is split into one per machine. The first machine keeps the gateway and its
+ * models it runs on; each other machine gets one of its own, with the models
+ * it runs on. Ids are derived, so a catalog read again splits the same way.
+ */
+function splitLoopback(catalog: ModelCatalog): void {
+    for (const source of [...catalog.sources]) {
+        if (!isLoopbackGatewayUrl(source.baseUrl)) continue
+        const holders = machinesHoldingOf(catalog, source.id)
+        if (source.machineId !== undefined && (holders.length === 0 || holders.every((holder) => holder === source.machineId))) continue
+        const [first, ...others] = holders
+        if (!first) continue
+        const kept: ModelCatalogSource = { ...source, machineId: first }
+        Object.assign(source, kept)
+        const rows = catalog.models.filter((row) => row.sourceId === source.id)
+        for (const row of rows) {
+            if (row.shownInPicker && !row.tickChosen && row.origin === 'machine' && !machineUses(catalog, first, row)) row.shownInPicker = false
+        }
+        for (const other of others) {
+            const id = derivedId('src', source.id, other)
+            if (catalog.sources.some((candidate) => candidate.id === id)) continue
+            const split: ModelCatalogSource = {
+                ...structuredClone(kept),
+                id,
+                name: uniqueName(catalog, isAutoName(source) ? `${machineNameOf(catalog, other)}的网关` : `${source.name} (${machineNameOf(catalog, other)})`),
+                machineId: other,
+            }
+            catalog.sources.push(split)
+            for (const row of rows) {
+                // Shown on the other machine's gateway when it runs on it — unless the owner decided about the tick.
+                const copy: ModelCatalogModel = { ...structuredClone(row), id: derivedId('m', row.id, other), sourceId: id, shownInPicker: row.tickChosen === true ? row.shownInPicker : true }
+                if (!machineUses(catalog, other, row)) continue
+                catalog.models.push(copy)
+            }
+        }
+        // The other machines' records point at their own gateways now.
+        const perMachine = new Map(others.map((other) => [other, derivedId('src', source.id, other)] as const))
+        for (const machineId of others) {
+            const machine = catalog.machines[machineId]
+            const own = perMachine.get(machineId)!
+            if (machine?.claude?.ownSourceId === source.id) machine.claude = { ...machine.claude, ownSourceId: own }
+            if (machine?.dsh?.ownSourceId === source.id) machine.dsh = { ...machine.dsh, ownSourceId: own }
+            if (machine?.dsh?.ownRoutes?.some((route) => route.sourceId === source.id)) {
+                machine.dsh = { ...machine.dsh, ownRoutes: machine.dsh.ownRoutes.map((route) => (route.sourceId === source.id ? { ...route, sourceId: own } : route)) }
+            }
+        }
+    }
+}
+
+/**
+ * Gateways that are one by address (and, for dsh, protocol) are merged: the
+ * one more machines hold keeps its id; the ticks are the union; a name the
+ * owner gave wins over one the hub made up.
+ */
+function mergeByAddress(catalog: ModelCatalog): void {
+    for (const drop of [...catalog.sources]) {
+        if (!catalog.sources.includes(drop)) continue
+        const twin = catalog.sources.find((candidate) => candidate !== drop && sameGateway(candidate, drop))
+        if (!twin) continue
+        // The one more machines hold keeps its id; of two equally held, the one that came first.
+        const byHolders = [twin, drop].sort((a, b) => (machinesHoldingOf(catalog, b.id).length - machinesHoldingOf(catalog, a.id).length) || (catalog.sources.indexOf(a) - catalog.sources.indexOf(b)))
+        const [keep, gone] = byHolders
+        if (gone.claude) keep.claude = { ...gone.claude, ...keep.claude }
+        if (gone.dsh) keep.dsh = { ...gone.dsh, ...keep.dsh }
+        if (isAutoName(keep) && !isAutoName(gone)) keep.name = gone.name
+        else if (isAutoName(keep) && isAutoName(gone) && !keep.name.endsWith('的网关') && gone.name.endsWith('的网关')) keep.name = gone.name
+        if (keep.discoveredAt === null) keep.discoveredAt = gone.discoveredAt
+        // Sessions and tokens that name the gateway that was merged away mean the one that remains.
+        keep.formerIds = [...new Set([...(keep.formerIds ?? []), gone.id, ...(gone.formerIds ?? [])])]
+        if (keep.formerIds.length === 0) delete keep.formerIds
+        const goneRows = catalog.models.filter((row) => row.sourceId === gone.id)
+        for (const row of goneRows) {
+            const into = catalog.models.find((candidate) => candidate !== row && candidate.sourceId === keep.id && candidate.model === row.model)
+            if (!into) continue
+            const rank = { machine: 0, manual: 1, discovered: 2 }
+            Object.assign(into, {
+                ...into,
+                agents: [...new Set([...into.agents, ...row.agents])].sort(),
+                // The owner's tick is theirs: a side they decided about says what is shown (the kept gateway's side, if both did).
+                shownInPicker: row.tickChosen === true && into.tickChosen !== true
+                    ? row.shownInPicker
+                    : (into.tickChosen === true ? into.shownInPicker : (into.shownInPicker || row.shownInPicker)),
+                tickChosen: into.tickChosen === true || row.tickChosen === true ? true : (into.tickChosen ?? row.tickChosen),
+                origin: rank[into.origin] <= rank[row.origin] ? into.origin : row.origin,
+                name: into.name ?? row.name,
+                claudeModel: into.claudeModel ?? row.claudeModel,
+                dshModel: into.dshModel ?? row.dshModel,
+                ...(into.missing || row.missing ? { missing: true } : {}),
+            })
+            catalog.models.splice(catalog.models.indexOf(row), 1)
+        }
+        repoint(catalog, gone.id, keep.id)
+        catalog.sources.splice(catalog.sources.indexOf(gone), 1)
+    }
+}
+
+function canonicalize(catalog: ModelCatalog): ModelCatalog {
+    const next: ModelCatalog = {
+        ...catalog,
+        // The address stays as it was stored (a runner of an earlier build matches its key by it); gateways are merged by its normalized form.
+        sources: catalog.sources.map((source) => ({ ...source })),
+        models: catalog.models.map((row) => ({ ...row })),
+        machines: structuredClone(catalog.machines),
+    }
+    splitLoopback(next)
+    mergeByAddress(next)
+    return next
+}

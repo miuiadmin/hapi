@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ApiError } from '@/api/client'
-import { zhCN } from '@/lib/locales'
-import { formatChipUnavailableReason, formatModelUnavailableReason, modelSwitchRefusalMessage } from './modelCatalogLabels'
+import { en, zhCN } from '@/lib/locales'
+import { MODEL_UNAVAILABLE_REASON_CODES, MODEL_UNAVAILABLE_WORDS, formatChipUnavailableReason, formatModelUnavailableReason, machineActionOutcome, modelSwitchRefusalMessage } from './modelCatalogLabels'
 
 const t = (key: string) => key
 
@@ -22,6 +22,39 @@ describe('model catalog reason codes in words', () => {
         // Connected, but its hapi is too old to make the call: said so.
         expect(formatModelUnavailableReason(t, 'machine-old-runner')).toBe('modelCatalog.reason.machineOldRunner')
         expect(formatChipUnavailableReason(t, 'machine-old-runner')).toBe('modelCatalog.chip.machineOldRunner')
+    })
+
+    it('says so when the session was resumed from a terminal, which cannot call through the hub', () => {
+        // Its own reason, not "started before the model list existed": the list is there, this session's process just has no plan.
+        expect(formatModelUnavailableReason(t, 'session-started-locally')).toBe('modelCatalog.reason.startedLocally')
+        expect(formatModelUnavailableReason(t, 'session-started-locally')).not.toBe('modelCatalog.reason.startedBeforeCatalog')
+    })
+
+    it('says so when the gateway did not list a ticked model the last time it was read', () => {
+        // Not "this machine can't use it": the model is the owner's own tick, the gateway just stopped listing it.
+        expect(formatModelUnavailableReason(t, 'model-missing')).toBe('modelCatalog.reason.modelMissing')
+    })
+
+    it('says so when the hub\'s model list could not answer for a new session\'s model', () => {
+        // Not "this machine can't use it": nothing is the matter with the machine; the list could not be asked, or
+        // answered with nothing a session can be started with. The sentence says what to do instead.
+        expect(formatModelUnavailableReason(t, 'catalog-unavailable')).toBe('modelCatalog.reason.catalogUnavailable')
+    })
+
+    it('has one row for every code the hub writes for a pick, a new session and a switch, each with its own sentence or the one generic sentence', () => {
+        const english: Record<string, string> = en
+        const generic = 'modelCatalog.reason.unavailable'
+        for (const code of MODEL_UNAVAILABLE_REASON_CODES) {
+            const words = MODEL_UNAVAILABLE_WORDS[code]
+            if ('own' in words) {
+                // Its own sentence, in the page's words, and not the generic one.
+                expect(formatModelUnavailableReason(t, code), code).toBe(words.own)
+                expect(words.own, `${code} has its own sentence`).not.toBe(generic)
+                expect(english[words.own], `en has ${words.own}`).toBeTruthy()
+            } else {
+                expect(formatModelUnavailableReason(t, code), code).toBe(generic)
+            }
+        }
     })
 
     it('has shorter words for the chips, and names a missing key', () => {
@@ -66,5 +99,33 @@ describe('modelSwitchRefusalMessage', () => {
         // Not a hub answer at all: a line that failed, or a page that stopped waiting.
         expect(modelSwitchRefusalMessage(t, new TypeError('Failed to fetch'))).toBeNull()
         expect(modelSwitchRefusalMessage(t, new ApiError('HTTP 409', 409, 'model_unavailable', 'not json'))).toBe('modelCatalog.reason.unavailable')
+    })
+})
+
+describe('machineActionOutcome', () => {
+    const refusal = (code: string) => new ApiError('HTTP 409', 409, code, JSON.stringify({ error: `not done (${code})`, code }))
+
+    it('takes the one refusal that is not a failure as a note in the page\'s words', () => {
+        // The machine's runner is not back yet: the hub tries again by itself once it is.
+        expect(machineActionOutcome(t, refusal('handlers-not-registered'), 'fallback')).toEqual({
+            kind: 'note',
+            message: 'modelCatalog.machine.notice.handlers-not-registered',
+        })
+    })
+
+    it('says it of the gateway when a gateway\'s own list was asked for', () => {
+        // The gateway card's "Read the gateway model list" goes through the same probe: the same note, about that gateway.
+        expect(machineActionOutcome(t, refusal('handlers-not-registered'), 'fallback', 'gateway')).toEqual({
+            kind: 'note',
+            message: 'modelCatalog.gateway.notice.handlers-not-registered',
+        })
+    })
+
+    it('takes every other refusal, and a line that went down, as a failure: the hub\'s sentence, or the page\'s', () => {
+        expect(machineActionOutcome(t, refusal('probe-failed'), 'fallback')).toEqual({ kind: 'error', message: 'not done (probe-failed)' })
+        expect(machineActionOutcome(t, refusal('probe-failed'), 'fallback', 'gateway')).toEqual({ kind: 'error', message: 'not done (probe-failed)' })
+        expect(machineActionOutcome(t, refusal('busy'), 'fallback')).toEqual({ kind: 'error', message: 'not done (busy)' })
+        expect(machineActionOutcome(t, new Error('Failed to fetch'), 'fallback')).toEqual({ kind: 'error', message: 'Failed to fetch' })
+        expect(machineActionOutcome(t, new Error(''), 'fallback')).toEqual({ kind: 'error', message: 'fallback' })
     })
 })

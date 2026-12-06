@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { PassThrough } from 'node:stream'
 
 const {
     initializeTokenMock,
@@ -65,7 +66,7 @@ vi.mock('@/cursor/runCursor', () => ({ runCursor: runCursorMock }))
 vi.mock('@/codex/utils/codexVersion', () => ({ assertCodexLocalSupported: assertCodexLocalSupportedMock }))
 vi.mock('node:fs', () => ({ existsSync: existsSyncMock }))
 
-import { resumeCommand } from './resume'
+import { askToResumeAnyway, resumeCommand } from './resume'
 
 function createContext(commandArgs: string[]) {
     return {
@@ -629,5 +630,167 @@ describe('resumeCommand', () => {
             consoleErrorSpy.mockRestore()
             exitSpy.mockRestore()
         }
+    })
+
+    describe('a session on a model of the hub\'s catalog', () => {
+        const onCatalog = {
+            sessionId: 'hapi-session-catalog',
+            flavor: 'claude',
+            directory: '/tmp/project',
+            machineId: 'machine-1',
+            active: false,
+            thinking: false,
+            controlledByUser: false,
+            agentSessionId: 'claude-session-1',
+            model: 'src_bbbbbbbb:made-up-model',
+            permissionMode: 'default'
+        }
+        const originalStdin = Object.getOwnPropertyDescriptor(process, 'stdin')
+
+        function stubStdin(isTTY: boolean): InstanceType<typeof PassThrough> {
+            const stream = new PassThrough() as InstanceType<typeof PassThrough> & { isTTY?: boolean }
+            stream.isTTY = isTTY
+            Object.defineProperty(process, 'stdin', { value: stream, writable: true, configurable: true })
+            return stream
+        }
+
+        beforeEach(() => {
+            getLocalResumeTargetMock.mockResolvedValue(onCatalog)
+            vi.spyOn(console, 'log').mockImplementation(() => {})
+            vi.spyOn(console, 'error').mockImplementation(() => {})
+            vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+                throw new Error(`process.exit:${code ?? 'undefined'}`)
+            }) as never)
+        })
+
+        afterEach(() => {
+            vi.restoreAllMocks()
+            Object.defineProperty(process, 'stdin', originalStdin!)
+        })
+
+        function whatWasSaid(): { out: string; err: string } {
+            return {
+                out: vi.mocked(console.log).mock.calls.map((call) => call.join(' ')).join('\n'),
+                err: vi.mocked(console.error).mock.calls.map((call) => call.join(' ')).join('\n'),
+            }
+        }
+
+        it('is not resumed from a terminal without one saying so: it says what the session is on, why, and the way on', async () => {
+            stubStdin(false)
+            await expect(resumeCommand.run(createContext(['hapi-session-catalog']))).rejects.toThrow('process.exit:1')
+
+            expect(runClaudeMock).not.toHaveBeenCalled()
+            expect(prepareSessionForLocalResumeMock).not.toHaveBeenCalled()
+            expect(handoffSessionToLocalMock).not.toHaveBeenCalled()
+            const { out, err } = whatWasSaid()
+            // What it is on and why, then the way on.
+            expect(out).toContain('src_bbbbbbbb:made-up-model')
+            expect(out).toContain("a model of the hub's catalog")
+            expect(out).toContain("hapi's web or mobile app")
+            expect(err).toContain('Not resumed')
+            expect(err).toContain('hapi resume hapi-session-catalog --yolo')
+        })
+
+        it('is resumed with a flag that says not to ask (--yolo), as before otherwise', async () => {
+            stubStdin(false)
+            await resumeCommand.run(createContext(['hapi-session-catalog', '--yolo']))
+
+            expect(runClaudeMock).toHaveBeenCalledWith(expect.objectContaining({ existingSessionId: 'hapi-session-catalog', startedBy: 'terminal', model: 'src_bbbbbbbb:made-up-model' }))
+            expect(prepareSessionForLocalResumeMock).toHaveBeenCalledWith('hapi-session-catalog')
+            // Said all the same, so that what happens next is no surprise.
+            expect(whatWasSaid().out).toContain("a model of the hub's catalog")
+        })
+
+        it('is asked on a terminal: a no leaves it, a yes goes on', async () => {
+            const no = stubStdin(true)
+            no.end('n\n')
+            await resumeCommand.run(createContext(['hapi-session-catalog']))
+            expect(runClaudeMock).not.toHaveBeenCalled()
+            expect(whatWasSaid().out).toMatch(/Not resumed\./)
+
+            runClaudeMock.mockClear()
+            const yes = stubStdin(true)
+            yes.end('yes\n')
+            await resumeCommand.run(createContext(['hapi-session-catalog']))
+            expect(runClaudeMock).toHaveBeenCalledTimes(1)
+            expect(prepareSessionForLocalResumeMock).toHaveBeenCalledTimes(1)
+        })
+
+        it('the question alone: an input that ends without an answer (Ctrl+D at the prompt, an input that closes) is answered no, not left waiting', async () => {
+            const input = new PassThrough()
+            input.end()
+            const output = new PassThrough()
+            output.resume()
+            const outcome = await Promise.race([
+                askToResumeAnyway(input as unknown as NodeJS.ReadableStream, output as unknown as NodeJS.WritableStream).then(
+                    (answer) => `answered ${answer}`, (error) => `threw ${String(error)}`
+                ),
+                new Promise<string>((resolve) => setTimeout(() => resolve('still waiting for an answer that cannot come'), 1_500)),
+            ])
+            expect(outcome).toBe('answered false')
+        })
+
+        it('Ctrl+D at the question leaves the session not resumed and the command finished', async () => {
+            // What Ctrl+D is on a terminal: the input ends while the question stands.
+            stubStdin(true).end()
+            const outcome = await Promise.race([
+                resumeCommand.run(createContext(['hapi-session-catalog'])).then(() => 'finished', (error) => `finished with: ${String(error)}`),
+                new Promise<string>((resolve) => setTimeout(() => resolve('still running'), 1_500)),
+            ])
+            expect(outcome).toBe('finished')
+            expect(runClaudeMock).not.toHaveBeenCalled()
+            expect(prepareSessionForLocalResumeMock).not.toHaveBeenCalled()
+            expect(whatWasSaid().out).toMatch(/Not resumed\./)
+        })
+
+        it('is resumed without a word when its model is one of this machine\'s own', async () => {
+            stubStdin(false)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-own', model: 'made-up-model' })
+            await resumeCommand.run(createContext(['hapi-session-own']))
+            expect(runClaudeMock).toHaveBeenCalledTimes(1)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-own-dsh', flavor: 'dsh', model: '["deepseek-official","m1"]' })
+            await resumeCommand.run(createContext(['hapi-session-own-dsh']))
+            expect(runDshMock).toHaveBeenCalledTimes(1)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-legacy', model: null })
+            await resumeCommand.run(createContext(['hapi-session-legacy']))
+            expect(runClaudeMock).toHaveBeenCalledTimes(2)
+            expect(whatWasSaid()).toEqual({ out: '', err: '' })
+        })
+
+        it('a session that cannot be resumed here anyway (it belongs to another machine) is told that, not asked about its model first', async () => {
+            stubStdin(false)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-elsewhere', machineId: 'machine-2' })
+            await expect(resumeCommand.run(createContext(['hapi-session-elsewhere']))).rejects.toThrow('process.exit:1')
+            // The refusal that was always there, and no question about a model that cannot be used from here either way.
+            const { out, err } = whatWasSaid()
+            expect(err).toContain('Session belongs to another machine (machine-2)')
+            expect(out).not.toMatch(/a model of the hub's catalog/)
+            expect(err).not.toMatch(/Resume it here anyway|hapi resume hapi-session-elsewhere --yolo/)
+            expect(runClaudeMock).not.toHaveBeenCalled()
+        })
+
+        it('nor is one whose directory is gone, nor one already in the hands of a local terminal', async () => {
+            stubStdin(false)
+            existsSyncMock.mockReturnValue(false)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-gone-dir' })
+            await expect(resumeCommand.run(createContext(['hapi-session-gone-dir']))).rejects.toThrow('process.exit:1')
+            expect(whatWasSaid().err).toContain('Session directory does not exist')
+            expect(whatWasSaid().out).not.toMatch(/a model of the hub's catalog/)
+            existsSyncMock.mockReturnValue(true)
+
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-taken', active: true, controlledByUser: true })
+            await expect(resumeCommand.run(createContext(['hapi-session-taken']))).rejects.toThrow('process.exit:1')
+            expect(whatWasSaid().err).toContain('already controlled by a local terminal')
+            expect(whatWasSaid().out).not.toMatch(/a model of the hub's catalog/)
+            expect(runClaudeMock).not.toHaveBeenCalled()
+        })
+
+        it('a dsh session on a route of the catalog is said so too, and not resumed without one saying so', async () => {
+            stubStdin(false)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-dsh-catalog', flavor: 'dsh', model: '["hapi-bbbbbbbb","m1"]' })
+            await expect(resumeCommand.run(createContext(['hapi-session-dsh-catalog']))).rejects.toThrow('process.exit:1')
+            expect(runDshMock).not.toHaveBeenCalled()
+            expect(whatWasSaid().out).toContain('hapi-bbbbbbbb')
+        })
     })
 })

@@ -6,6 +6,8 @@ import { MODEL_RELAY_AUDIT_DAYS, ModelCallAuditRowSchema, type ModelCallAuditRow
 /** How many rows are kept in memory for the settings page. */
 const KEPT_IN_MEMORY = 500
 const DAY_MS = 24 * 60 * 60_000
+/** When a write fails, it is said again no sooner than this: once and never more hid a disk that stayed full. */
+const WARN_EVERY_MS = 10 * 60_000
 const DEFAULT_FLUSH_DEBOUNCE_MS = 250
 
 export interface ModelCallAuditOptions {
@@ -18,10 +20,16 @@ export interface ModelCallAuditOptions {
  * days. A row names a session, machines, a gateway, a model and sizes — never
  * a key, a token, or anything that was said. Without a file nothing is kept
  * beyond what fits in memory.
+ *
+ * Rows reach the file a moment after they are added (several in one append),
+ * and never on the hub's own thread of work: a slow disk does not hold up a
+ * call. What is in memory is there at once, for the page.
  */
 export class ModelCallAudit {
     private rows: ModelCallAuditRow[] = []
-    private warned = false
+    private warnedAt: number | null = null
+    /** Rows and rewrites that could not be written, since the hub started: an append of several rows that failed counts each of them. */
+    failures = 0
     private pendingLines: string[] = []
     private flushTimer: ReturnType<typeof setTimeout> | null = null
     private writeChain: Promise<void> = Promise.resolve()
@@ -175,20 +183,24 @@ export class ModelCallAudit {
         if (!this.file || this.pendingLines.length === 0) {
             return
         }
-        const chunk = this.pendingLines.splice(0).join('')
+        const lines = this.pendingLines.splice(0)
+        const chunk = lines.join('')
         if (!chunk) {
             return
         }
         try {
             await appendFile(this.file, chunk, { mode: 0o600 })
         } catch (error) {
-            this.warn(error)
+            // One append that could not be made lost every row it held: each is counted.
+            this.warn(error, lines.length)
         }
     }
 
-    private warn(error: unknown): void {
-        if (this.warned) return
-        this.warned = true
-        console.warn(`[MODEL RELAY] could not keep the record of calls: ${error instanceof Error ? error.message : String(error)}`)
+    private warn(error: unknown, lost = 1): void {
+        this.failures += lost
+        const now = this.now()
+        if (this.warnedAt !== null && now - this.warnedAt < WARN_EVERY_MS) return
+        this.warnedAt = now
+        console.warn(`[MODEL RELAY] could not keep the record of calls (${this.failures} time(s) since the hub started): ${error instanceof Error ? error.message : String(error)}`)
     }
 }

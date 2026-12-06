@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { MODEL_CALL_REASON_CODES } from '@hapi/protocol/modelCatalog'
+import { MODEL_UNAVAILABLE_WORDS } from '@/lib/modelCatalogLabels'
 import { en, ja, ru, zhCN } from '@/lib/locales'
 import { formatTaskInterval, formatTaskIntervalCount, intervalToMs } from '@/lib/sessionTasks'
 
@@ -429,6 +431,24 @@ describe('waiting messages copy', () => {
     })
 })
 
+describe('the model list\'s key families', () => {
+    // Everything the model settings page, the conversation's model menu, the new-session form's
+    // model field and the model catalog dialogs say. A key one locale lacks falls back to English
+    // silently; a key only one locale has is a typo in a key name.
+    const prefixes = ['modelCatalog.', 'composer.modelPicker.', 'settings.models.', 'newSession.claudeModel.']
+    const familyKeys = (dict: Record<string, string>) => (
+        Object.keys(dict).filter((key) => prefixes.some((prefix) => key.startsWith(prefix))).sort()
+    )
+
+    it('carry the same keys in all four locales', () => {
+        const english = familyKeys(en)
+        expect(english.length).toBeGreaterThanOrEqual(120)
+        for (const [locale, dict] of locales) {
+            expect(familyKeys(dict), `${locale} has the same keys as en`).toEqual(english)
+        }
+    })
+})
+
 describe('model settings copy', () => {
     const english: Record<string, string> = en
     const dictionaries: Array<[string, Record<string, string>]> = [['zh-CN', zhCN], ['ru', ru], ['ja', ja]]
@@ -485,6 +505,132 @@ describe('model settings copy', () => {
         expect(zhCN['modelCatalog.calls.end.error']).toBe('出错')
         expect(zhCN['modelCatalog.calls.end.refused']).toBe('被拒')
         expect(zhCN['settings.models.disable.button']).toBe('停用')
+    })
+
+    it('says of turning the list off what happens to sessions on another machine\'s gateway, and where the keys are, in every locale', () => {
+        // Turning the list off revokes every session token: a session that is on another machine's gateway is cut off mid-turn and fails after that.
+        // The confirmation used to say running sessions are not touched, and the docs that the hub keeps the keys.
+        const marks: Record<string, { cut: string; stops: string; untouched: string; keys: string }> = {
+            en: { cut: 'interrupted', stops: 'stop working', untouched: 'not touched', keys: 'keys never leave' },
+            'zh-CN': { cut: '打断', stops: '报错', untouched: '不受影响', keys: '钥匙一直在' },
+            ja: { cut: '中断', stops: '動きません', untouched: '影響しません', keys: '鍵は常に' },
+            ru: { cut: 'прерываются', stops: 'перестанут работать', untouched: 'не затрагиваются', keys: 'ключи всегда остаются' },
+        }
+        for (const [locale, dict] of locales) {
+            const mark = marks[locale]
+            const body = dict['settings.models.disable.confirmBody']
+            const hint = dict['settings.models.disable.hint']
+            expect(body, `${locale} confirmBody says the sessions are cut off`).toContain(mark.cut)
+            expect(body, `${locale} confirmBody no longer says running sessions are not touched`).not.toContain(mark.untouched)
+            expect(body, `${locale} confirmBody says where the keys are`).toContain(mark.keys)
+            expect(hint, `${locale} hint says those sessions stop working`).toContain(mark.stops)
+            expect(hint, `${locale} hint no longer says running sessions are not touched`).not.toContain(mark.untouched)
+        }
+    })
+
+    it('says of a session resumed from a terminal why it cannot switch gateways, in every locale, apart from the older-session sentence', () => {
+        const key = 'modelCatalog.reason.startedLocally'
+        expect(en[key]).toContain('terminal')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Not the sentence of a session started before the list existed.
+            expect(dict[key], `${locale} has its own sentence`).not.toBe(dict['modelCatalog.reason.startedBeforeCatalog'])
+        }
+    })
+
+    it('says of a ticked model the gateway stopped listing, in every locale, in its own words', () => {
+        const key = 'modelCatalog.reason.modelMissing'
+        expect(en[key]).toContain('list')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Not the generic "this machine can't use it", which is about the machine.
+            expect(dict[key], `${locale} has its own sentence`).not.toBe(dict['modelCatalog.reason.unavailable'])
+        }
+    })
+
+    it('has a sentence of its own for every reason the hub keeps a call row for, in every locale', () => {
+        // The three the hub only counts never have a row; `gateway-<status>` is said by the status itself.
+        const countedOnly = ['no-token', 'rate-limited-session', 'rate-limited-address']
+        const codes = MODEL_CALL_REASON_CODES.filter((code) => !countedOnly.includes(code))
+        expect(codes.length).toBeGreaterThanOrEqual(19)
+        for (const code of codes) {
+            const key = `modelCatalog.calls.reason.${code}`
+            expect(english[key], `en should define ${key}`).toBeTruthy()
+            for (const [locale, dict] of dictionaries) {
+                expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+            }
+        }
+    })
+
+    it('has every code\'s own sentence for a model that cannot be used, in every locale, apart from the generic one', () => {
+        const ownKeys = [...new Set(Object.values(MODEL_UNAVAILABLE_WORDS).flatMap((words) => ('own' in words ? [words.own] : [])))]
+        // machineOffline, machineOldRunner, modelMissing, catalogUnavailable, startedLocally, startedBeforeCatalog.
+        expect(ownKeys.length).toBeGreaterThanOrEqual(6)
+        for (const key of ownKeys) {
+            expect(en[key], `en should define ${key}`).toBeTruthy()
+            for (const [locale, dict] of dictionaries) {
+                expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+                expect(dict[key], `${locale} ${key} is its own sentence`).not.toBe(dict['modelCatalog.reason.unavailable'])
+            }
+        }
+        // The one for a list that could not answer says what to do: try again, or a model of this machine's own.
+        expect(en['modelCatalog.reason.catalogUnavailable']).toContain('Try again')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict['modelCatalog.reason.catalogUnavailable'], locale).not.toBe(dict['modelCatalog.reason.unavailable'])
+        }
+    })
+
+    it('has its own words for each way the hub\'s list can be broken, in every locale, apart from each other and from the ask to confirm', () => {
+        const ways = ['migration-failed', 'unreadable-not-set-aside'] as const
+        const english: Record<string, string> = en
+        for (const way of ways) {
+            for (const part of ['title', 'body']) {
+                const key = `settings.models.broken.${way}.${part}`
+                expect(english[key], `en should define ${key}`).toBeTruthy()
+                for (const [locale, dict] of dictionaries) {
+                    expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+                    expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+                }
+            }
+        }
+        // The one that could not be set aside says nothing was changed and what to do; it is not the other way, nor the
+        // confirmation the page asks for once the list is set aside.
+        expect(en['settings.models.broken.unreadable-not-set-aside.body']).toContain('Nothing was changed')
+        expect(en['settings.models.broken.unreadable-not-set-aside.body']).toContain('restart the hub')
+        expect(en['settings.models.broken.unreadable-not-set-aside.title']).not.toBe(en['settings.models.broken.migration-failed.title'])
+        expect(en['settings.models.broken.unreadable-not-set-aside.body']).not.toBe(en['settings.models.unreadable.body'])
+        expect(en['settings.models.unknown.title']).toContain('not known')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict['settings.models.unknown.title'], locale).not.toBe(en['settings.models.unknown.title'])
+        }
+    })
+
+    it('says of a machine whose runner is not back yet, when its gateways cannot be tried from the page, that they are tried again by themselves, in every locale', () => {
+        const key = 'modelCatalog.machine.notice.handlers-not-registered'
+        expect(en[key]).toContain('tried again')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Not a failure's words.
+            expect(dict[key], `${locale} ${key}`).not.toBe(dict['modelCatalog.machine.actionFailed'])
+        }
+    })
+
+    it('says of a gateway whose key-holding machine has no runner back yet, when its list is asked for from its card, that it is read again by itself, in every locale', () => {
+        const key = 'modelCatalog.gateway.notice.handlers-not-registered'
+        expect(en[key]).toContain('this gateway')
+        expect(en[key]).toContain('read again')
+        for (const [locale, dict] of dictionaries) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(en[key])
+            // Its own sentence: about this gateway, apart from the machine's and from a failure's.
+            expect(dict[key], `${locale} ${key}`).not.toBe(dict['modelCatalog.machine.notice.handlers-not-registered'])
+            expect(dict[key], `${locale} ${key}`).not.toBe(dict['modelCatalog.saveError'])
+        }
     })
 
     it('speaks of gateways, models, machines and keys, never of the mechanism', () => {

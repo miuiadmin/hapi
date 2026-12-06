@@ -51,7 +51,8 @@ vi.mock('../modules/common/opencodeSessions', () => ({
 }))
 
 // The relay socket to the hub: every client starts one, which in a test would open a real socket and look at this machine's key files.
-const startRunnerRelayMock = vi.hoisted(() => vi.fn((_deps: unknown) => ({ connected: () => false, stop: async () => {} })))
+// Both hooks the client has for it are there: `hubSocket` (what the runner's own socket did) and `reconnect` (the hub entry changed).
+const startRunnerRelayMock = vi.hoisted(() => vi.fn((_deps: unknown) => ({ connected: () => false, stop: async () => {}, hubSocket: () => {}, reconnect: () => {} })))
 vi.mock('@/modelRelay/runnerRelay', () => ({
     startRunnerRelay: startRunnerRelayMock
 }))
@@ -61,7 +62,7 @@ vi.mock('@/agentModelConfig/probe', () => ({
     probeModelSources: probeModelSourcesMock
 }))
 
-import { ApiMachineClient, normalizeWindowsDriveRoot } from './apiMachine'
+import { ApiMachineClient, MACHINE_UPDATE_DEADLINE_MS, normalizeWindowsDriveRoot } from './apiMachine'
 import { registerLocalSessionSource } from '../modules/common/localSessions/registry'
 import { codexLocalSessionSource } from '../modules/common/localSessions/sources/codex'
 import type { Machine } from './types'
@@ -1405,16 +1406,14 @@ describe('ApiMachineClient model catalog RPCs', () => {
             }))
             expect(startRunnerRelayMock).toHaveBeenCalledWith(expect.objectContaining({ machineId: machine.id }))
 
-            // Even without a model launch plan, the runner still hands its active hub entry so
-            // newly spawned sessions immediately connect to the working entry after failover (OPT-10).
+            // No plan: the entry all the same — a session started without a plan may be switched to a gateway of another
+            // machine later, and the plan the hub then sends is built on the entry this runner is on; and a session started
+            // while the runner is on a fallback entry starts on that working entry at once (OPT-10).
             await manager.handleRequest({
                 method: `${machine.id}:spawn-happy-session`,
                 params: JSON.stringify({ directory: workspaceRoot, agent: 'claude' }),
             })
-            expect(spawnSpy).toHaveBeenLastCalledWith(expect.objectContaining({
-                launch: undefined,
-                hubEntry: client.currentHubEntry(),
-            }))
+            expect(spawnSpy).toHaveBeenLastCalledWith(expect.objectContaining({ launch: undefined, hubEntry: client.currentHubEntry() }))
 
             // What is not a plan of either shape is refused before anything is spawned, in words that name nothing in it.
             for (const launch of [
@@ -1565,5 +1564,73 @@ describe('ApiMachineClient updateMachineMetadata & updateRunnerState timeout and
         } finally {
             client.shutdown()
         }
+    })
+
+    it('an update that no deadline is given for has one of its own: a hub that never acknowledges is given up after it, and not asked again until the runner stops', async () => {
+        // Without it a half-open hub would be asked every few seconds for as long as the runner runs, once per call made.
+        const machine = makeMachine('machine-own-deadline')
+        const emitWithAck = vi.fn(() => new Promise(() => {})) // a half-open socket that never acks
+        const timeoutCalls: number[] = []
+        const socket = {
+            connected: true,
+            on: vi.fn(),
+            emit: vi.fn(),
+            emitWithAck,
+            timeout: vi.fn((ms: number) => { timeoutCalls.push(ms); return { emitWithAck } }),
+            close: vi.fn()
+        }
+        ioMock.mockReturnValue(socket)
+
+        const client = new ApiMachineClient('cli-token', machine, undefined, undefined, undefined, { updateDeadlineMs: 400 })
+        try {
+            client.connect()
+            const started = Date.now()
+            await client.updateRunnerState(() => ({ status: 'running' }))
+            // Given up after its own deadline, and only then: one attempt alone may wait five seconds for an acknowledgement.
+            const waited = Date.now() - started
+            expect(waited).toBeGreaterThanOrEqual(350)
+            expect(waited).toBeLessThan(2_000)
+            // No attempt was allowed to outwait what was left of the deadline.
+            expect(timeoutCalls.length).toBeGreaterThan(0)
+            for (const ms of timeoutCalls) expect(ms).toBeLessThanOrEqual(400)
+            // It is over: nothing more is sent while the runner goes on.
+            const sent = emitWithAck.mock.calls.length
+            await new Promise((resolve) => setTimeout(resolve, 600))
+            expect(emitWithAck).toHaveBeenCalledTimes(sent)
+        } finally {
+            client.shutdown()
+        }
+    })
+
+    it('the deadline of its own is a last resort: a hub that is away for a moment is waited for, and the update goes through', async () => {
+        const machine = makeMachine('machine-own-deadline-waits')
+        const emitWithAck = vi.fn(async () => ({ result: 'success', version: 2, runnerState: { status: 'running' } }))
+        const socket = {
+            connected: false,
+            on: vi.fn(),
+            emit: vi.fn(),
+            emitWithAck,
+            timeout: vi.fn((_ms: number) => ({ emitWithAck })),
+            close: vi.fn()
+        }
+        ioMock.mockReturnValue(socket)
+
+        const client = new ApiMachineClient('cli-token', machine, undefined, undefined, undefined, { updateDeadlineMs: 5_000 })
+        try {
+            client.connect()
+            const updating = client.updateRunnerState(() => ({ status: 'running' }))
+            await new Promise((resolve) => setTimeout(resolve, 150))
+            expect(emitWithAck).not.toHaveBeenCalled()
+            socket.connected = true
+            await updating
+            expect(emitWithAck).toHaveBeenCalledTimes(1)
+            expect((client as unknown as { machine: Machine }).machine.runnerState).toEqual({ status: 'running' })
+        } finally {
+            client.shutdown()
+        }
+    })
+
+    it('the deadline of its own is half a minute: longer than a hub takes to come back, shorter than forever', () => {
+        expect(MACHINE_UPDATE_DEADLINE_MS).toBe(30_000)
     })
 })

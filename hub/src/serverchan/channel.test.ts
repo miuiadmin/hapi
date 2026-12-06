@@ -83,6 +83,30 @@ describe('ServerChanChannel', () => {
         }
     })
 
+    it('says something of the hub itself — not of a session — in one message, whether or not the page is open', async () => {
+        const fetchMock = mock(async () => new Response('ok', { status: 200 }))
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = fetchMock as unknown as typeof fetch
+
+        try {
+            // Background-only, with the page open: a session's news would be held back; the hub's own is not.
+            const visibilityTracker = new VisibilityTracker()
+            visibilityTracker.registerConnection('visible-1', 'default', 'visible')
+            const channel = new ServerChanChannel('SCT_TEST', 'https://hapi.example.com', visibilityTracker, true)
+            const message = 'machine Work laptop (m-work) has been online for 6 minutes without its relay socket connected'
+            await channel.sendHubAlert(message)
+
+            expect(fetchMock).toHaveBeenCalledTimes(1)
+            const call = fetchMock.mock.calls[0] as unknown[] | undefined
+            expect(String(call?.[0])).toContain('https://sctapi.ftqq.com/SCT_TEST.send')
+            const body = (call?.[1] as RequestInit | undefined)?.body as URLSearchParams
+            expect(body.get('title')).toBe('HAPI hub')
+            expect(body.get('desp')).toBe(message)
+        } finally {
+            globalThis.fetch = originalFetch
+        }
+    })
+
     it('keeps sending when background-only mode is disabled', async () => {
         const fetchMock = mock(async () => new Response('ok', { status: 200 }))
         const originalFetch = globalThis.fetch

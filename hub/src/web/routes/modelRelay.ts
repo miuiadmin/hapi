@@ -9,7 +9,10 @@ import type { ModelRelayService, RelayAgent } from '../../relay/modelRelay'
  * for the hub's own token. It sits under `/cli` like they do, where answers are not compressed
  * and may stream.
  */
-export function createModelCallRoutes(relay: ModelRelayService): Hono {
+/** The address a call came from, as the hub's server sees it (behind a reverse proxy: the proxy's). */
+export type ClientOf = (req: Request) => string | null
+
+export function createModelCallRoutes(relay: ModelRelayService, clientOf: ClientOf = () => null): Hono {
     const app = new Hono()
     app.all('/model-call/:agent/:gatewayId/*', (c) => {
         const agent = c.req.param('agent')
@@ -21,7 +24,7 @@ export function createModelCallRoutes(relay: ModelRelayService): Hono {
         const url = new URL(c.req.raw.url)
         const head = `/model-call/${agent}/${gatewayId}`
         const start = url.pathname.indexOf(head) + head.length
-        return relay.call(c.req.raw, agent as RelayAgent, gatewayId, url.pathname.slice(start) + url.search)
+        return relay.call(c.req.raw, agent as RelayAgent, gatewayId, url.pathname.slice(start) + url.search, { address: clientOf(c.req.raw) })
     })
     return app
 }

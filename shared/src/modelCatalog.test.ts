@@ -15,9 +15,11 @@ import {
     MODEL_RELAY_MAX_BODY_BYTES,
     MODEL_RELAY_MAX_CALL_MS,
     MODEL_RELAY_TOKEN_IDLE_MS,
+    MODEL_CALL_REASON_CODES,
     ModelCallAuditResponseSchema,
     ModelCallAuditRowSchema,
     ModelCatalogMachineStatusSchema,
+    ModelCatalogStatusResponseSchema,
     ModelCatalogSchema,
     ModelCatalogSourceSchema,
     ModelCatalogSourceViewSchema,
@@ -267,12 +269,19 @@ describe('model catalog contract', () => {
     })
 
     it('says on the page which gateways a machine holds a key for, takes no key in a change, and shows the record of calls', () => {
-        const row = { machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: 1, claude: { status: 'managed' }, dsh: { status: 'old-runner' }, reachability: {}, holds: { claude: SOURCE_ID, dsh: [SOURCE_ID, OTHER_ID] } }
+        const row = { machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: 1, lastReadError: null, relayConnected: false, claude: { status: 'managed' }, dsh: { status: 'old-runner' }, reachability: {}, holds: { claude: SOURCE_ID, dsh: [SOURCE_ID, OTHER_ID] } }
         expect(ModelCatalogMachineStatusSchema.parse(row)).toEqual(row)
+        // A machine the hub no longer lists is marked so, and a read that failed says when and why.
+        expect(ModelCatalogMachineStatusSchema.parse({ ...row, gone: true, lastReadError: { at: 1, code: 'timeout' } })).toMatchObject({ gone: true, lastReadError: { at: 1, code: 'timeout' } })
+        // The whole status says whether the catalog is served at all, and whether one was set aside as unreadable.
+        expect(ModelCatalogStatusResponseSchema.safeParse({ disabled: false, broken: null, unreadable: false, catalog: null, machines: [row] }).success).toBe(true)
+        expect(ModelCatalogStatusResponseSchema.safeParse({ disabled: false, catalog: null, machines: [row] }).success).toBe(false)
         expect(ModelCatalogMachineStatusSchema.safeParse({ ...row, holds: { claude: SOURCE_ID, dsh: ['nope'] } }).success).toBe(false)
         expect(ModelCatalogMachineStatusSchema.safeParse({ machineId: 'm1', name: 'Home', online: true, capable: true, collectedAt: null, claude: { status: 'not-collected' }, dsh: { status: 'not-collected' }, reachability: {} }).success).toBe(false)
 
         expect(UpdateModelCatalogSourceRequestSchema.parse({ name: 'Mine', fastModel: null, context1m: true })).toEqual({ name: 'Mine', fastModel: null, context1m: true })
+        // A gateway is moved to another address with `baseUrl`.
+        expect(UpdateModelCatalogSourceRequestSchema.parse({ baseUrl: 'https://moved.example.com/v1' })).toEqual({ baseUrl: 'https://moved.example.com/v1' })
         expect(UpdateModelCatalogSourceRequestSchema.safeParse({}).success).toBe(true)
         expect(UpdateModelCatalogSourceRequestSchema.safeParse({ claudeKey: OLD_KEY }).success).toBe(false)
         expect(UpdateModelCatalogSourceRequestSchema.safeParse({ dshKey: OLD_KEY }).success).toBe(false)
@@ -284,6 +293,17 @@ describe('model catalog contract', () => {
         const refused = { ...call, sessionId: null, caller: null, provider: null, model: null, end: 'refused', reason: 'no session token', bytesIn: 0, bytesOut: 0, ms: 0 }
         expect(ModelCallAuditResponseSchema.parse({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [call, refused] })).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [call, refused] })
         expect(ModelCallAuditResponseSchema.safeParse({ retainedDays: 7, calls: Array.from({ length: 501 }, () => call) }).success).toBe(false)
+        // Why a call ended as it did, as a code for the page to word itself; and what the gateway answered. Rows kept before these were kept have neither.
+        const coded = { ...refused, reasonCode: 'holder-offline', status: null }
+        expect(ModelCallAuditRowSchema.parse(coded)).toEqual(coded)
+        expect(ModelCallAuditRowSchema.parse({ ...call, reasonCode: null, status: 401 })).toEqual({ ...call, reasonCode: null, status: 401 })
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, reasonCode: 'a key, by mistake', status: 401 }).success).toBe(false)
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, status: 42 }).success).toBe(false)
+        expect(ModelCallAuditRowSchema.safeParse({ ...call, status: '200' }).success).toBe(false)
+        expect(new Set(MODEL_CALL_REASON_CODES).size).toBe(MODEL_CALL_REASON_CODES.length)
+        expect(MODEL_CALL_REASON_CODES).toContain('holder-offline')
+        expect(MODEL_CALL_REASON_CODES.every((code) => /^[a-z0-9-]+$/.test(code))).toBe(true)
+        expect(ModelCallAuditResponseSchema.safeParse({ retainedDays: 7, calls: [call, refused, coded] }).success).toBe(true)
     })
 
     it('names the entry a session calls, the frames of its answer, and the limits of a call', () => {

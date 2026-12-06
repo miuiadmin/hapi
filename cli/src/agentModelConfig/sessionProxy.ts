@@ -22,11 +22,38 @@ export type SessionModelProxyOptions = {
     dshRoutes?: readonly CatalogDshRoute[]
     fetch?: typeof globalThis.fetch
     maxRequestBodyBytes?: number
+    /**
+     * The hub's entries this session may use, in the order they are tried:
+     * the one its relayed addresses are built on first, then the runner's
+     * fallbacks. A request to an entry that cannot be connected to goes on to
+     * the next. With one entry (or none named) nothing changes.
+     *
+     * Which entry a request starts on is not only this table's first: it is
+     * the entry the runner is on now (`resolveHubEntry`), and the rest of the
+     * table follows it.
+     */
+    hubEntries?: readonly string[]
+    /** How long an entry that could not be connected to is left alone. */
+    entryHoldDownMs?: number
+    now?: () => number
     /** Optional dynamic hub entry resolver for `/cli/model-call/` relay URLs (defaults to shared HubEntryManager + active-hub-entry.json). */
     resolveHubEntry?: () => string | null
 }
 
 const DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024 // 64 MiB (covers base64 image turns)
+
+/** How long an entry of the hub that could not be connected to is left alone (a minute: the runner itself comes back to its primary entry after half an hour at the soonest). */
+export const DEFAULT_ENTRY_HOLD_DOWN_MS = 60_000
+
+/** The hub's entries as the proxy compares them: trimmed, no trailing slash, no repeats. */
+function normalizeHubEntries(entries: readonly string[] | undefined): string[] {
+    const out: string[] = []
+    for (const raw of entries ?? []) {
+        const entry = raw.trim().replace(/\/+$/, '')
+        if (entry && !out.includes(entry)) out.push(entry)
+    }
+    return out
+}
 
 const HOP_BY_HOP_REQUEST_HEADERS: ReadonlySet<string> = new Set([
     'host',
@@ -238,6 +265,11 @@ export class SessionModelProxy {
     private readonly server: Server
     private readonly fetchImpl: typeof globalThis.fetch
     private readonly maxRequestBodyBytes: number
+    private readonly hubEntries: readonly string[]
+    /** The hub's entries that could not be connected to, and until when they are left alone. */
+    private readonly entryDownUntil = new Map<string, number>()
+    private readonly entryHoldDownMs: number
+    private readonly now: () => number
     private readonly resolveHubEntry?: () => string | null
     private readonly activeAborts = new Set<AbortController>()
     private claudeUpstream: ClaudeProxyUpstream | null
@@ -258,6 +290,9 @@ export class SessionModelProxy {
         // Understands the hub's framed answer too; any other response passes as it is.
         this.fetchImpl = deframingFetch(options.fetch ?? globalThis.fetch)
         this.maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
+        this.hubEntries = normalizeHubEntries(options.hubEntries)
+        this.entryHoldDownMs = options.entryHoldDownMs ?? DEFAULT_ENTRY_HOLD_DOWN_MS
+        this.now = options.now ?? Date.now
         this.resolveHubEntry = options.resolveHubEntry
         this.claudeUpstream = options.claude ? { ...options.claude } : null
         if (options.dshRoutes) {
@@ -365,6 +400,94 @@ export class SessionModelProxy {
             baseUrl: this.dshRouteBaseUrl(route.route),
             apiKey: this.token,
         }))
+    }
+
+    /**
+     * The hub's entries that are left alone right now, and until when: each
+     * is one that could not be connected to within `entryHoldDownMs`.
+     */
+    entriesSetAsideUntil(): ReadonlyMap<string, number> {
+        const out = new Map<string, number>()
+        for (const [entry, until] of this.entryDownUntil) {
+            if (this.entryHeldDown(entry)) out.set(entry, until)
+        }
+        return out
+    }
+
+    /** The hub entry an address was built on, when it is one of the table's (the address is the entry, or the entry and a path). */
+    private hubEntryOf(url: string): string | null {
+        // One entry is no table: such a session is exactly as it was.
+        if (this.hubEntries.length <= 1) return null
+        for (const entry of this.hubEntries) {
+            if (url === entry || url.startsWith(`${entry}/`)) return entry
+        }
+        return null
+    }
+
+    /** Where one request may go, in order: its address on the entry it was built for, then the same path on each of the hub's other entries. */
+    private entryCandidatesFor(upstreamUrl: string): string[] {
+        const at = this.hubEntryOf(upstreamUrl)
+        if (at === null || this.hubEntries.length <= 1) return [upstreamUrl]
+        const rest = upstreamUrl.slice(at.length)
+        const out = [upstreamUrl]
+        for (const entry of this.hubEntries) {
+            if (entry !== at && !out.includes(`${entry}${rest}`)) out.push(`${entry}${rest}`)
+        }
+        return out
+    }
+
+    private entryHeldDown(url: string): boolean {
+        const entry = this.hubEntryOf(url)
+        if (entry === null) return false
+        const until = this.entryDownUntil.get(entry)
+        if (until === undefined) return false
+        if (until <= this.now()) {
+            this.entryDownUntil.delete(entry)
+            return false
+        }
+        return true
+    }
+
+    /**
+     * The address a request goes to, on the hub entry the runner is on now.
+     * The runner publishes that entry (`active-hub-entry.json`), and a session
+     * that outlives one of the runner's switches goes on to the entry that
+     * works now rather than the one its plan was built on. An address that is
+     * not one of the hub's — a gateway this machine holds the key for — is
+     * returned as it is.
+     *
+     * The switch is followed only among the entries this session may use: the
+     * table says which they are, and the entry the runner is on says which of
+     * them goes first. With a table, that is the entry the rewrite names being
+     * one of the table's — whoever names it; an address is then sent as it was
+     * built, and the table is tried from it. Without one, the session has the
+     * single entry its addresses are built on, and the runner's file is
+     * followed only from an entry this process's own ring holds (that is
+     * `resolveDynamicModelRelayUrl`'s own rule); a resolver given outright is
+     * followed as it is.
+     */
+    private onTheEntryTheRunnerIsOn(upstreamUrl: string): string {
+        const rewritten = resolveDynamicModelRelayUrl(upstreamUrl, this.resolveHubEntry)
+        if (rewritten === upstreamUrl || this.hubEntries.length <= 1) return rewritten
+        return this.hubEntryOf(rewritten) === null ? upstreamUrl : rewritten
+    }
+
+    /**
+     * An entry could not be connected to: it is left alone for a while, so
+     * that the calls of the session do not each wait for it to fail. One line
+     * says which entry by its place in the table and what went wrong by its
+     * code — never its address, and nothing of the request.
+     */
+    private setEntryAside(url: string, error: unknown, anotherFollows: boolean): void {
+        const entry = this.hubEntryOf(url)
+        if (entry === null) return
+        this.entryDownUntil.set(entry, this.now() + this.entryHoldDownMs)
+        const code = (error as { code?: unknown } | null)?.code
+        logger.info(
+            `[session-proxy] The hub's entry ${this.hubEntries.indexOf(entry) + 1} of ${this.hubEntries.length} could not be connected to`
+            + `${typeof code === 'string' ? ` (${code})` : ''}; it is left alone for ${Math.round(this.entryHoldDownMs / 1000)} s`
+            + (anotherFollows ? ' and the next one is tried' : '')
+        )
     }
 
     /**
@@ -543,19 +666,44 @@ export class SessionModelProxy {
         }
 
         try {
-            const dynamicUpstreamUrl = resolveDynamicModelRelayUrl(resolved.upstreamUrl, this.resolveHubEntry)
+            // The entry the runner is on now comes first (OPT-10): the runner publishes it (`active-hub-entry.json`),
+            // and a session that outlives one of the runner's switches goes on to the entry that works now rather
+            // than the one its plan was built on (onTheEntryTheRunnerIsOn).
+            const dynamicUpstreamUrl = this.onTheEntryTheRunnerIsOn(resolved.upstreamUrl)
             if (isSelfUpstream(dynamicUpstreamUrl, this.port)) {
                 writeJsonError(res, 502, 'api_error', 'Refusing to forward session proxy back to itself')
                 return
             }
-            const targetUrl = `${dynamicUpstreamUrl}${search}`
-            const upstreamRes = await this.fetchImpl(targetUrl, {
-                method: req.method ?? 'POST',
-                headers,
-                body: body === null ? undefined : new Uint8Array(body),
-                signal: abortController.signal,
-                redirect: 'manual',
-            })
+            // Where the request goes, in order: its address on the entry it is on now, then the same path on each
+            // of the hub's other entries. An entry that could not be connected to lately is left out — unless
+            // nothing else is left, when every entry is tried rather than none. Only a connection that comes to
+            // nothing (refused, a name that does not resolve, a timeout, a connection that breaks before any
+            // answer) moves the request on: an entry that answers, with whatever status, has answered. An entry
+            // that would be this proxy itself is not tried: it could only answer with a loop.
+            const candidates = this.entryCandidatesFor(dynamicUpstreamUrl).filter((url) => !isSelfUpstream(url, this.port))
+            const notSetAside = candidates.filter((url) => !this.entryHeldDown(url))
+            const attempts = notSetAside.length > 0 ? notSetAside : candidates
+            let upstreamRes: Awaited<ReturnType<typeof fetch>> | undefined
+            let failure: unknown
+            for (const [index, attemptUrl] of attempts.entries()) {
+                try {
+                    upstreamRes = await this.fetchImpl(`${attemptUrl}${search}`, {
+                        method: req.method ?? 'POST',
+                        headers,
+                        // The body was read whole (bounded) before this, so that it can be sent again as it was.
+                        body: body === null ? undefined : new Uint8Array(body),
+                        signal: abortController.signal,
+                        redirect: 'manual',
+                    })
+                    break
+                } catch (error) {
+                    // The agent gave up: not the entry's doing, and nothing is retried.
+                    if (abortController.signal.aborted) throw error
+                    failure = error
+                    this.setEntryAside(attemptUrl, error, index + 1 < attempts.length)
+                }
+            }
+            if (upstreamRes === undefined) throw failure
 
             const responseHeaders: Record<string, string | string[]> = {}
             upstreamRes.headers.forEach((value, key) => {

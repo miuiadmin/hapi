@@ -73,6 +73,10 @@ function fakeRelay() {
         recentCalls(_limit = 200, machine?: string): ModelCallAuditRow[] {
             return machine ? relay.rows.filter((row) => row.caller === machine || row.provider === machine) : relay.rows
         },
+        /** What the entry counted and did not keep one by one; a test sets it. */
+        counters: { refusedWithoutToken: { total: 0, lastHour: 0, byReason: {} }, rateLimited: { total: 0, lastHour: 0, byScope: { session: 0, address: 0 } } },
+        refusedWithoutToken() { return relay.counters.refusedWithoutToken },
+        rateLimited() { return relay.counters.rateLimited },
     }
     return relay
 }
@@ -528,8 +532,10 @@ describe('model catalog service', () => {
         // Only the owner reading a machine from the page switches it back on.
         await restarted.collectMachine('m-home', { byOwner: true })
         // The other machine that is up is read again as well, so the list is whole at once; a runner that cannot be read is not asked.
+        // The other machine is asked, and its read lands in the catalog: the second is what the assertions below are about, so it is
+        // what is waited for. (A fixed wait after the ask raced the write of the settings file on a loaded machine.)
         await until(() => h.collectCalls.includes('m-work'), 'the other machine to be read again too')
-        await delay(20)
+        await until(async () => (await restarted.status()).catalog?.sources.some((source) => source.baseUrl === WORK) ?? false, 'the other machine\'s gateway to be in the catalog')
         const back = await restarted.status()
         expect(back.disabled).toBe(false)
         expect(back.catalog?.sources.map((source) => source.baseUrl).sort()).toEqual([HOME, WORK].sort())
@@ -562,18 +568,28 @@ describe('model catalog service', () => {
         expect(h.relay.catalogs.at(-1)).toBeNull()
     })
 
-    it('shows the hub\'s record of the calls that went through its entry, of one machine when asked', async () => {
+    it('shows the hub\'s record of the calls that went through its entry, of one machine when asked — and what the entry only counted', async () => {
         const bare = await setup({ relay: null })
         expect(await bare.service.calls()).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [] })
 
         const h = await setup()
         const row = (at: number, caller: string | null, provider: string | null, end: ModelCallAuditRow['end']): ModelCallAuditRow => ({ at, sessionId: 's', caller, provider, gateway: 'src_aaaaaaaa', model: 'glm-5.4', end, reason: null, bytesIn: 1, bytesOut: 2, ms: 3 })
         h.relay.rows = [row(4, 'm-home', 'm-work', 'ok'), row(3, 'm-work', 'm-home', 'cancelled'), row(2, null, null, 'refused'), row(1, 'm-home', 'm-work', 'error')]
-        expect(await h.service.calls()).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: h.relay.rows })
-        // Of one machine: those it asked for and those it answered.
-        expect((await h.service.calls('m-home')).calls.map((call) => call.at)).toEqual([4, 3, 1])
+        // What the entry refused for want of a token, and what it rate-limited, is not in the rows: the page gets the counts with them.
+        h.relay.counters.refusedWithoutToken = { total: 300, lastHour: 12, byReason: { 'no-token': 200, 'token-unknown': 100 } }
+        h.relay.counters.rateLimited = { total: 4, lastHour: 1, byScope: { session: 3, address: 1 } }
+        const counted = { refusedWithoutToken: h.relay.counters.refusedWithoutToken, rateLimited: h.relay.counters.rateLimited }
+        expect(await h.service.calls()).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: h.relay.rows, ...counted })
+        // Of one machine: those it asked for and those it answered; the counts are the entry's, not a machine's.
+        expect(await h.service.calls('m-home')).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: h.relay.rows.filter((call) => call.at !== 2), ...counted })
         expect((await h.service.calls('m-work')).calls.map((call) => call.at)).toEqual([4, 3, 1])
         expect((await h.service.calls('m-other')).calls).toEqual([])
+        expect((await h.service.calls('m-other')).refusedWithoutToken).toEqual(counted.refusedWithoutToken)
+        // A relay that counts nothing (one of a build before it did) is answered as before, without the two fields.
+        const older = await setup()
+        delete (older.relay as Partial<ReturnType<typeof fakeRelay>>).refusedWithoutToken
+        delete (older.relay as Partial<ReturnType<typeof fakeRelay>>).rateLimited
+        expect(await older.service.calls()).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [] })
     })
 
     it('reads a machine again, once, when all it has is a record read by an earlier version of the hub', async () => {

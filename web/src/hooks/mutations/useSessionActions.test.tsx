@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { AttachedJob } from '@hapi/protocol'
 import { useSessionActions } from './useSessionActions'
-import { ApiError, type ApiClient } from '@/api/client'
+import { ApiError, ApiTimeoutError, type ApiClient } from '@/api/client'
 
 function createWrapper(queryClient = new QueryClient({
     defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
@@ -227,6 +227,52 @@ describe('useSessionActions - setModel', () => {
         expect(settled).toBe(true)
         await waitFor(() => expect(result.current.isPending).toBe(false))
         expect(invalidate).toHaveBeenCalledWith({ queryKey: ['session', 'session-A'] })
+    })
+
+    // A switch that failed may have landed on the hub all the same: the hub may apply a switch whose answer never reaches the page (the
+    // line dropped, or the page's wait ran out on a line that stalled), and says of it by event. Without asking again, dsh's session list
+    // — keyed by the session alone and fresh for 30 s — would go on showing the previous model's effort options. What the hub has is
+    // asked for again as it is on a success, while the caller keeps the error it was handed.
+    it.each([
+        ['dsh', [['session-dsh-models', 'session-A']]],
+        ['cursor', [['session-cursor-models', 'session-A'], ['machine-cursor-models']]],
+    ] as const)('asks for the session and its model lists again when the switch fails, for a %s session', async (flavor, lists) => {
+        const failure = new ApiTimeoutError('POST', 40_000)
+        const api = {
+            setModel: vi.fn(async () => {
+                throw failure
+            }),
+        } as unknown as ApiClient
+        const queryClient = new QueryClient({
+            defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
+        })
+        const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+        const wrapper = ({ children }: { children: ReactNode }) => (
+            <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+        )
+        const { result } = renderHook(
+            () => useSessionActions(api, 'session-A', flavor),
+            { wrapper },
+        )
+
+        let captured: unknown
+        await act(async () => {
+            try {
+                await result.current.setModel('model-x')
+            } catch (error) {
+                captured = error
+            }
+        })
+        // The caller is told of the failure as before; nothing of it is kept back.
+        expect(captured).toBe(failure)
+
+        await waitFor(() => {
+            expect(invalidate).toHaveBeenCalledWith({ queryKey: ['session', 'session-A'] })
+        })
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ['sessions'] })
+        for (const queryKey of lists) {
+            expect(invalidate).toHaveBeenCalledWith({ queryKey })
+        }
     })
 })
 

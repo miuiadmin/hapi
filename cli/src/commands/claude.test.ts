@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
@@ -272,6 +273,130 @@ describe('claudeCommand resume identity', () => {
             errorSpy.mockRestore()
             exitSpy.mockRestore()
         }
+    })
+
+    describe('a session on a model of the hub\'s catalog', () => {
+        const onCatalog = { model: 'src_bbbbbbbb:made-up-model' }
+        const originalStdin = Object.getOwnPropertyDescriptor(process, 'stdin')
+
+        function stubStdin(isTTY: boolean): InstanceType<typeof PassThrough> {
+            const stream = new PassThrough() as InstanceType<typeof PassThrough> & { isTTY?: boolean }
+            stream.isTTY = isTTY
+            Object.defineProperty(process, 'stdin', { value: stream, writable: true, configurable: true })
+            return stream
+        }
+
+        function refuse(): { error: ReturnType<typeof vi.spyOn>; exit: ReturnType<typeof vi.spyOn>; log: ReturnType<typeof vi.spyOn> } {
+            const spies = {
+                log: vi.spyOn(console, 'log').mockImplementation(() => {}),
+                error: vi.spyOn(console, 'error').mockImplementation(() => {}),
+                exit: vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+                    throw new Error(`process.exit:${code ?? 'undefined'}`)
+                }) as never),
+            }
+            return spies
+        }
+
+        function restore(spies: { error: ReturnType<typeof vi.spyOn>; exit: ReturnType<typeof vi.spyOn>; log: ReturnType<typeof vi.spyOn> }): void {
+            spies.log.mockRestore()
+            spies.error.mockRestore()
+            spies.exit.mockRestore()
+        }
+
+        afterEach(() => {
+            Object.defineProperty(process, 'stdin', originalStdin!)
+        })
+
+        it('is not reopened from a terminal without one saying so: the same notice as `hapi resume`, the way on, and nothing started', async () => {
+            getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner(onCatalog), historical: false })
+            const spies = refuse()
+            try {
+                await expect(claudeCommand.run(createCommandContext(['--resume', claudeId, '--verbose']))).rejects.toThrow('process.exit:1')
+                // Not handed over, not prepared, and no fresh conversation in its place.
+                expect(handoffSessionToLocalMock).not.toHaveBeenCalled()
+                expect(prepareSessionForLocalResumeMock).not.toHaveBeenCalled()
+                expect(runClaudeMock).not.toHaveBeenCalled()
+                const said = spies.log.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
+                expect(said).toContain("a model of the hub's catalog")
+                expect(said).toContain('src_bbbbbbbb:made-up-model')
+                const refused = spies.error.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
+                expect(refused).toContain('Not resumed')
+                expect(refused).toContain(`hapi claude --resume ${claudeId} --yolo`)
+            } finally {
+                restore(spies)
+            }
+        })
+
+        it('is reopened with a flag that says not to ask, on the model it is on', async () => {
+            getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner(onCatalog), historical: false })
+            const spies = refuse()
+            try {
+                await claudeCommand.run(createCommandContext(['--resume', claudeId, '--yolo']))
+            } finally {
+                restore(spies)
+            }
+            expect(prepareSessionForLocalResumeMock).toHaveBeenCalledWith('hapi-owner')
+            expect(runClaudeMock).toHaveBeenCalledWith(expect.objectContaining({ existingSessionId: 'hapi-owner', model: 'src_bbbbbbbb:made-up-model', permissionMode: 'bypassPermissions' }))
+        })
+
+        it('is asked on a terminal: a no leaves it (nothing started in its place), a yes goes on', async () => {
+            getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner(onCatalog), historical: false })
+            const spies = refuse()
+            try {
+                stubStdin(true).end('n\n')
+                await expect(claudeCommand.run(createCommandContext(['--resume', claudeId]))).rejects.toThrow('process.exit:1')
+                expect(runClaudeMock).not.toHaveBeenCalled()
+                expect(prepareSessionForLocalResumeMock).not.toHaveBeenCalled()
+                expect(spies.log.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')).toMatch(/Not resumed\./)
+
+                stubStdin(true).end('y\n')
+                await claudeCommand.run(createCommandContext(['--resume', claudeId]))
+            } finally {
+                restore(spies)
+            }
+            expect(runClaudeMock).toHaveBeenCalledTimes(1)
+            expect(prepareSessionForLocalResumeMock).toHaveBeenCalledTimes(1)
+        })
+
+        it('a session on one of this machine\'s own models is reopened without a word, as before', async () => {
+            getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner({ model: 'opus' }), historical: false })
+            const spies = refuse()
+            try {
+                await claudeCommand.run(createCommandContext(['--resume', claudeId]))
+            } finally {
+                restore(spies)
+            }
+            expect(runClaudeMock).toHaveBeenCalledTimes(1)
+            expect(spies.log.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')).not.toContain("a model of the hub's catalog")
+        })
+
+        it('a session that cannot be resumed here anyway (it belongs to another machine) is told that, not asked about its model first', async () => {
+            getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner({ ...onCatalog, machineId: 'machine-2' }), historical: false })
+            const spies = refuse()
+            try {
+                await expect(claudeCommand.run(createCommandContext(['--resume', claudeId]))).rejects.toThrow('process.exit:1')
+                const said = spies.log.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
+                const refused = spies.error.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
+                expect(refused).toContain('Session belongs to another machine (machine-2)')
+                expect(said).not.toContain("a model of the hub's catalog")
+                expect(refused).not.toContain('Resume it here anyway')
+                expect(runClaudeMock).not.toHaveBeenCalled()
+                expect(prepareSessionForLocalResumeMock).not.toHaveBeenCalled()
+            } finally {
+                restore(spies)
+            }
+        })
+
+        it('a flag that says not to ask given to Claude Code itself (after `--`) does not count', async () => {
+            getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner(onCatalog), historical: false })
+            const spies = refuse()
+            try {
+                await expect(claudeCommand.run(createCommandContext(['--resume', claudeId, '--', '--yolo']))).rejects.toThrow('process.exit:1')
+                expect(runClaudeMock).not.toHaveBeenCalled()
+            } finally {
+                restore(spies)
+            }
+        })
     })
 
     it('resolves --continue to the owner of the newest transcript and prepares it before reopening', async () => {

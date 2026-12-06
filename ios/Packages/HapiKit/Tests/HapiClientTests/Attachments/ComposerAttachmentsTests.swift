@@ -228,7 +228,7 @@ struct ComposerAttachmentsTests {
             harness.tray.items.count == 1 && harness.tray.items[0].status == .failed
         })
         #expect(harness.tray.hasUnsettled)
-        #expect(harness.tray.items[0].errorMessage == "HTTP 500 (boom)")
+        #expect(harness.tray.items[0].errorMessage == "boom")
 
         await harness.performer.gateUploads()
         harness.tray.retry("att-1")
@@ -257,12 +257,13 @@ struct ComposerAttachmentsTests {
     }
 
     @Test(arguments: [403, 409, 413, 500], [false, true])
-    func httpFailuresPreserveStatusAndCodeWithoutExposingTheRawBody(status: Int, toScratchlist: Bool) async throws {
+    func httpFailuresShowTheHubSentenceWithoutExposingTheRawBody(status: Int, toScratchlist: Bool) async throws {
         let harness = try TrayHarness()
         await harness.performer.scriptUpload(status: status, json: #"{"error":"Upload rejected","code":"upload_rejected","debug":"private detail"}"#)
         harness.tray.add(prepared(), toScratchlist: toScratchlist)
         #expect(await eventually { harness.tray.items.first?.status == .failed })
-        #expect(harness.tray.items.first?.errorMessage == "HTTP \(status) (upload_rejected)")
+        // The hub's `error` sentence, never the raw body (`APIError.errorDescription`).
+        #expect(harness.tray.items.first?.errorMessage == "Upload rejected")
     }
 
     @Test(arguments: ["photo.jpg", "camera.jpg", "document.txt"], [false, true])

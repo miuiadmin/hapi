@@ -242,6 +242,53 @@ class SessionOpsDialogsTest {
         compose.onNodeWithText("Operation failed. Please try again.").assertIsDisplayed()
     }
 
+    @Test
+    fun `rename group dialog trims custom name and shows directory hint`() {
+        val saved = mutableListOf<String?>()
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameGroupDialog(
+                    currentName = "repo/app",
+                    directory = "/workspace/repo/app",
+                    onConfirm = { saved += it },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Only changes the display name; the directory (/workspace/repo/app) is unchanged. Clear the field to reset.").assertIsDisplayed()
+        compose.onNodeWithTag("rename-group-field-input").performTextReplacement("  My Project  ")
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf<String?>("My Project"), saved)
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `rename group dialog submits null when cleared to reset`() {
+        val saved = mutableListOf<String?>()
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameGroupDialog(
+                    currentName = "My Project",
+                    directory = "/workspace/repo/app",
+                    onConfirm = { saved += it },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("rename-group-field-input").performTextReplacement("   ")
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf<String?>(null), saved)
+        assertEquals(1, dismissed)
+    }
+
     /** The dialog's window lays out again as the block's words change: looked at once the new words are on screen (and then they must be). */
     private fun androidx.compose.ui.test.junit4.ComposeContentTestRule.settled(text: String) {
         waitUntil(timeoutMillis = 3_000) {

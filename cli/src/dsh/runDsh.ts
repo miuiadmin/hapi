@@ -10,13 +10,15 @@ import {
     applyFixedRouteKeyToEnv,
     cleanupCatalogDshOverlay,
     perSessionCatalogDshOverlayPath,
-    readSessionLaunchFromEnv,
+    readSessionLaunch,
     recordFixedRoute,
     writeCatalogDshOverlay,
 } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig/sessionProxy'
 import { onTurnAborted } from '@/agentModelConfig/turnAbort'
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { hubEntriesFromEnv } from '@/agentModelConfig/launchResolution'
+import { sweepStaleSessionFiles } from '@/agentModelConfig/staleSessionFiles'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
 import type { AgentState, SessionPermissionMode } from '@/api/types'
@@ -53,8 +55,17 @@ export async function runDsh(opts: {
     const startedBy = opts.startedBy ?? 'terminal'
     const startingMode = 'remote' as const
 
-    // Read and immediately delete HAPI_MODEL_LAUNCH: the hub's plan (which carries no key) is not for children.
-    const initialLaunch = await readSessionLaunchFromEnv()
+    // Read the hub's plan (which carries no key). The runner put it on this process's standard input — never in
+    // its environment, which the OS keeps readable for as long as the process lives — ended it, and said so in
+    // the environment; started any other way, nothing is read.
+    const initialLaunch = await readSessionLaunch()
+    if (startedBy === 'runner') {
+        // Housekeeping: what wrappers that were killed left under the runner state dir (never throws, never waits).
+        void sweepStaleSessionFiles()
+    }
+    // The hub's entries the runner named for this session (hub addresses, no secret): a call the entry it was
+    // built for cannot take goes on to the next one.
+    const hubEntries = hubEntriesFromEnv()
     let sessionModelProxy: SessionModelProxy | null = null
     // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
     onTurnAborted(() => { sessionModelProxy?.abortInFlight() })
@@ -77,7 +88,10 @@ export async function runDsh(opts: {
         }
         if (dshLaunch.routes.length > 0 || dshLaunch.fixed) {
             if (!sessionModelProxy) {
-                sessionModelProxy = await SessionModelProxy.start(dshLaunch.routes.length > 0 ? { dshRoutes: dshLaunch.routes } : {})
+                sessionModelProxy = await SessionModelProxy.start({
+                    ...(dshLaunch.routes.length > 0 ? { dshRoutes: dshLaunch.routes } : {}),
+                    ...(hubEntries ? { hubEntries } : {}),
+                })
             } else {
                 sessionModelProxy.setDshRoutes(dshLaunch.routes)
             }
@@ -107,17 +121,23 @@ export async function runDsh(opts: {
         startingMode
     }
 
+    // Whether this wrapper can take the hub's plan is said by who started it, and said from the first
+    // metadata the session is reported with (see the capabilities write below for what it means).
+    const canTakeHubPlan = startedBy === 'runner'
+    const capabilitiesOfThisWrapper = { capabilities: { modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan } }
     const bootstrap = opts.existingSessionId
         ? await bootstrapExistingSession({
             sessionId: opts.existingSessionId,
             flavor: 'dsh',
             startedBy,
-            workingDirectory
+            workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper
         })
         : await bootstrapSession({
             flavor: 'dsh',
             startedBy,
             workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper,
             agentState: initialState,
             reservedSessionId: opts.reservedSessionId,
             model: opts.model,
@@ -141,14 +161,23 @@ export async function runDsh(opts: {
         }
     }
 
-    // This wrapper can start dsh from the hub's launch plan (extra routes and
+    // This wrapper starts dsh from the hub's launch plan (extra routes and
     // their keys, the machine's own routes carried whole, routes of every
-    // protocol), so the hub may attach one to a model change; a wrapper of an
-    // older CLI generation cannot and would switch the model on the machine's
-    // own gateway. No other write here rebuilds `capabilities`.
+    // protocol), so the hub may attach one to a model change too. It is said
+    // by who started the wrapper, not by whether a plan came at the start:
+    // the runner does not always have one to give, and such a session must
+    // keep the right to be switched later — its wrapper takes the plan the
+    // hub pushes then. A wrapper started from a terminal (`hapi resume`) has
+    // no plan and never will: the session runs on the machine's own route,
+    // and the hub must not switch it to a gateway of another machine. Said
+    // either way, so that what a wrapper of before claimed for this session
+    // is replaced rather than left standing. It was already said in the first
+    // metadata the session was reported with (the bootstrap above); this
+    // write says it again so that no other path can be the only one to have
+    // said it. No other write here rebuilds `capabilities`.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true, dshDurableDelivery: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan, dshDurableDelivery: true }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))
@@ -158,6 +187,11 @@ export async function runDsh(opts: {
     // turns carry no model field), null = the picker's explicit "Default"
     // reset, string = a concrete model. Only the config RPC ever sets null.
     let currentModel: string | null | undefined = opts.model
+    // Whether a model was picked for this session after the spawn (by the hub,
+    // through set-session-config — a concrete model, or the explicit "Default").
+    // Until one is, the model the backend reports when it comes up is the
+    // session's; once one is, what the backend reports is not adopted over it.
+    let modelPickedAfterSpawn = false
     // Reasoning-effort preference (undefined until the picker is used; null =
     // the "Default" reset, mapped to DSH's '' = Provider default). A spawn-time
     // --model-reasoning-effort seeds it so the first queued turn applies it
@@ -208,7 +242,10 @@ export async function runDsh(opts: {
                     fixedProxy: Boolean(config.launch.dsh.fixed),
                 })
             }
-            if (config.model !== undefined) currentModel = config.model
+            if (config.model !== undefined) {
+                currentModel = config.model
+                modelPickedAfterSpawn = true
+            }
             if (config.modelReasoningEffort !== undefined) currentReasoningEffort = config.modelReasoningEffort
             // Runtime permission-mode switching (mode picker in the web/mobile
             // UI); the applied mode is what the ACP permission bridge consults
@@ -288,6 +325,15 @@ export async function runDsh(opts: {
             syncSessionMode()
         },
         onConfigDiscovered: (model) => {
+            // The backend starts on the first turn and reports the model it came
+            // up on. That is the session's model only while nobody has picked
+            // one since the spawn: a model the hub picked before the backend
+            // was there is kept — the first turn was queued with it and runs on
+            // it, every turn after must too, and the keepalive must say so.
+            // (It used to be adopted whatever had been picked: the turn after
+            // the first quietly went back to the machine's own default, and the
+            // hub row followed.)
+            if (modelPickedAfterSpawn) return
             // Discovery reporting no model leaves the preference unset — an
             // ordinary turn must not turn into a "Default" reset request.
             currentModel = model ?? undefined

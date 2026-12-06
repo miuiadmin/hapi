@@ -1,12 +1,27 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { BranchConversationRequest } from '@hapi/protocol/apiTypes'
-import type { ApiClient } from '@/api/client'
+import { apiErrorMessage, type ApiClient } from '@/api/client'
+import { getClaudeLaunchModelOptions } from '@/components/AssistantChat/modelOptions'
+import type { ModelSelectorOption } from '@/components/NewSession/ModelSelector'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { SelectControl } from '@/components/ui/select-control'
+import { useClaudeModels } from '@/hooks/queries/useClaudeModels'
+import { formatModelUnavailableReason, modelSwitchRefusalMessage } from '@/lib/modelCatalogLabels'
 import { randomId } from '@/lib/randomId'
 import { useTranslation } from '@/lib/use-translation'
+
+/**
+ * The `model` a branch request carries for the row that is chosen. Nothing for
+ * "the default", whichever way it is said: the dialog's own first row (empty),
+ * the new-session form's word for it (`auto`), the hub's own row (`default`).
+ * The hub knows no model called `auto` and refuses a branch that asks for one.
+ */
+export function branchRequestModel(chosen: string): string | undefined {
+    const value = chosen.trim()
+    return value === '' || value === 'auto' || value === 'default' ? undefined : value
+}
 
 export function BranchConversationDialog(props: {
     api: ApiClient
@@ -28,31 +43,62 @@ export function BranchConversationDialog(props: {
     // Keep both payload and identity after an uncertain HTTP result. Edits mint a
     // new identity; submitting unchanged options recovers the same server child.
     const [attempt, setAttempt] = useState<{ fingerprint: string; requestId: string } | null>(null)
-    const models = useQuery({
-        queryKey: ['branch-models', props.machineId, agent],
+    // The same list the new-session form and the conversation's picker read: the
+    // hub's rows, grouped by gateway, with the ones out of reach marked so.
+    const claudeModels = useClaudeModels({ api: props.api, machineId: props.machineId, enabled: agent === 'claude' })
+    // The rows are built as the new-session form builds them, minus that form's own "Default" row (`auto`): the
+    // dialog has its own first row for the default, in the page's language.
+    const claudeOptions = useMemo(() => getClaudeLaunchModelOptions(
+        claudeModels.availableModels,
+        '',
+        t('newSession.claudeModel.notListed'),
+        t('misc.otherModels'),
+        {
+            catalogRevision: claudeModels.catalogRevision,
+            formatUnavailableReason: (reason) => formatModelUnavailableReason(t, reason),
+        }
+    ).filter((option) => branchRequestModel(option.value) !== undefined), [claudeModels.availableModels, claudeModels.catalogRevision, t])
+    const codexModels = useQuery({
+        queryKey: ['branch-models', props.machineId, 'codex'],
         queryFn: async ({ signal }) => {
-            if (agent === 'claude') {
-                const result = await props.api.getMachineClaudeModels(props.machineId, { signal })
-                if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
-                return (result.availableModels ?? []).map(item => ({ value: item.value, label: item.displayName ?? item.value }))
-            }
+            // The request is dropped with the query (a switch of harness, the dialog closing).
             const result = await props.api.getMachineCodexModels(props.machineId, { signal })
             if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
             return (result.models ?? []).map(item => ({ value: item.id, label: item.displayName }))
         },
+        enabled: agent === 'codex',
         retry: false,
         staleTime: 30_000
     })
+    const options: readonly ModelSelectorOption[] = agent === 'claude' ? claudeOptions : (codexModels.data ?? [])
+    const modelsError = agent === 'claude' ? claudeModels.error : codexModels.error
+    const modelsFetching = agent === 'claude' ? claudeModels.isFetching : codexModels.isFetching
+    // A row that went out of reach (or was removed) after it was picked is no
+    // longer a choice: the branch would be created on the harness default.
+    const chosenModel = model && options.some((option) => option.value === model && !option.disabled) ? model : ''
+    const requestedModel = branchRequestModel(chosenModel)
+    // Bucket by group without Object.groupBy (Safari < 17.4), as the new-session form does.
+    const groupedOptions = options.reduce<Record<string, ModelSelectorOption[]>>((groups, option) => {
+        const group = option.group ?? ''
+        ;(groups[group] ??= []).push(option)
+        return groups
+    }, {})
+    const renderOption = (option: ModelSelectorOption) => (
+        <option key={option.value} value={option.value} disabled={option.disabled}>
+            {option.disabled && option.disabledReason ? `${option.label} (${option.disabledReason})` : option.label}
+        </option>
+    )
     const submit = async () => {
-        const options = { agent, model: model || undefined, boundary, workspace,
+        const request = { agent, model: requestedModel, boundary, workspace,
             messageLocalId: props.messageLocalId, messageId: props.messageId, instruction: instruction.trim() }
-        const fingerprint = JSON.stringify(options)
+        const fingerprint = JSON.stringify(request)
         const requestId = attempt?.fingerprint === fingerprint ? attempt.requestId : randomId()
         setAttempt({ fingerprint, requestId })
         setPending(true)
         setError(null)
-        try { await props.onSubmit({ ...options, requestId }) }
-        catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+        try { await props.onSubmit({ ...request, requestId }) }
+        // A refusal of the model is said in the page's words; anything else is the hub's sentence, never the HTTP status line.
+        catch (err) { setError(modelSwitchRefusalMessage(t, err) ?? apiErrorMessage(err, t('branch.createFailed'))) }
         finally { setPending(false) }
     }
     const control = 'w-full rounded border border-[var(--app-divider)] bg-[var(--app-bg)] p-2 text-sm'
@@ -77,13 +123,17 @@ export function BranchConversationDialog(props: {
                     </SelectControl>
                 </label>
                 <label className="text-sm">{t('newSession.model')}
-                    <SelectControl aria-label={t('newSession.model')} className={control} value={model} disabled={pending || models.isFetching}
+                    <SelectControl aria-label={t('newSession.model')} className={control} value={chosenModel} disabled={pending || modelsFetching}
                         onChange={event => setModel(event.target.value)}>
                         <option value="">{t('branch.defaultModel')}</option>
-                        {models.data?.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+                        {Object.entries(groupedOptions).map(([group, grouped]) => group ? (
+                            <optgroup key={group} label={group}>
+                                {grouped.map(renderOption)}
+                            </optgroup>
+                        ) : grouped.map(renderOption))}
                     </SelectControl>
                 </label>
-                {models.error ? <p role="status" className="text-sm text-[var(--app-hint)]">{t('branch.modelsError')}</p> : null}
+                {modelsError ? <p role="status" className="text-sm text-[var(--app-hint)]">{apiErrorMessage(modelsError, t('branch.modelsError'))}</p> : null}
                 <label className="text-sm">{t('branch.workspace')}
                     <SelectControl aria-label={t('branch.workspace')} className={control} value={workspace} disabled={pending}
                         onChange={event => setWorkspace(event.target.value as 'current' | 'worktree')}>

@@ -244,6 +244,28 @@ export class HappyBot implements NotificationChannel {
     }
 
     /**
+     * Say something of the hub itself (not of a session) to every chat bound
+     * to this bot in the default namespace — the scope calls between runners
+     * know machines in — each chat once. A plain message: no session to open.
+     * A chat that cannot be reached is said on the console; the others are
+     * asked all the same.
+     */
+    async sendHubAlert(message: string): Promise<void> {
+        const chatIds = new Set<number>()
+        for (const user of this.store.users.getUsersByPlatformAndNamespace('telegram', 'default')) {
+            const chatId = Number(user.platformUserId)
+            if (Number.isFinite(chatId)) chatIds.add(chatId)
+        }
+        for (const chatId of chatIds) {
+            try {
+                await this.bot.api.sendMessage(chatId, message)
+            } catch (error) {
+                console.error(`[HAPIBot] Failed to send hub alert to chat ${chatId}:`, error)
+            }
+        }
+    }
+
+    /**
      * Send permission notification to all bound chats
      */
     async sendPermissionRequest(session: Session): Promise<void> {

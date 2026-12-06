@@ -240,6 +240,15 @@ public enum AgentCatalogLoadState: Equatable, Sendable {
     case failed
 }
 
+/// Load state of the machine's Claude models (`claude-models`), read by the
+/// session sheet. A failure is not shown: the built-in rows stand in.
+public enum ClaudeCatalogLoadState: Equatable, Sendable {
+    case idle
+    case loading
+    case loaded(ClaudeModelsResponse)
+    case failed
+}
+
 /// Session config sheet model.
 public struct SessionConfigState: Equatable, Sendable {
     public let flavor: String?
@@ -304,7 +313,8 @@ public func buildSessionConfigState(
     summary: SessionSummary?,
     codexModels: CodexModelsState,
     agentModels: AgentCatalogLoadState = .idle,
-    agentEfforts: ReasoningEffortOptionsResponse? = nil
+    agentEfforts: ReasoningEffortOptionsResponse? = nil,
+    claudeModels: ClaudeCatalogLoadState = .idle
 ) -> SessionConfigState {
     let flavor = detail?.metadata?.flavor ?? summary?.metadata?.flavor
     let active = detail?.active ?? summary?.active ?? false
@@ -319,7 +329,29 @@ public func buildSessionConfigState(
 
     switch flavor {
     case "claude":
-        modelOptions = ModelCatalog.claudeModelOptions(currentModel: model)
+        // The machine's catalog replaces the built-in rows once it answered
+        // (web `buildClaudeCatalogPickerOptions`). While it loads the
+        // built-in rows stand in, greyed; a failed fetch keeps them, usable.
+        let catalogAnswered: ClaudeModelsResponse?
+        if case .loaded(let response) = claudeModels, ClaudeModelCatalog.isAnswering(response) {
+            catalogAnswered = response
+        } else {
+            catalogAnswered = nil
+        }
+        if let catalogAnswered {
+            let rows = ClaudeModelCatalog.sessionOptions(
+                response: catalogAnswered,
+                currentModel: detail?.model,
+                currentSourceId: detail?.metadata?.modelSourceId
+            )
+            model = rows.currentValue
+            modelOptions = rows.options
+        } else {
+            modelOptions = ModelCatalog.claudeModelOptions(currentModel: detail?.model)
+        }
+        if case .loading = claudeModels {
+            modelOptionsLoading = true
+        }
         effort = detail?.effort
         effortOptions = ModelCatalog.claudeEffortOptions(currentEffort: effort)
     case "codex":

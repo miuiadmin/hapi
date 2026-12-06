@@ -6,7 +6,7 @@ import type {
     ModelCatalogSourceView,
 } from '@hapi/protocol/modelCatalog'
 import { useTranslation } from '@/lib/use-translation'
-import { formatChipUnavailableReason } from '@/lib/modelCatalogLabels'
+import { catalogChangeErrorMessage, formatChipUnavailableReason } from '@/lib/modelCatalogLabels'
 import { ChevronRightIcon } from './SettingsPrimitives'
 
 export type ModelCatalogListProps = {
@@ -22,6 +22,8 @@ export type ModelCatalogListProps = {
     onToggleMany?: (ids: string[], shownInPicker: boolean) => void
     /** Rename a model (display name); absent hides the rename action. */
     onRenameModel?: (modelId: string, name: string | null) => Promise<unknown> | void
+    /** Asks for a model to be deleted (the page confirms); absent hides the action. */
+    onDeleteModel?: (model: ModelCatalogModel) => void
     /** Shown between a group's heading and its rows (the gateway card). */
     renderSourceHeaderExtra?: (source: ModelCatalogSourceView) => ReactNode
     /** Shown under a group's rows (adding a model by hand). */
@@ -127,7 +129,8 @@ function ModelNameEditor(props: {
             await props.onSave(next)
             props.onDone()
         } catch (err) {
-            setError(err instanceof Error && err.message ? err.message : t('modelCatalog.saveError'))
+            // The hub's reason when it gave one, as the gateway card beside it says it; never the HTTP status line.
+            setError(catalogChangeErrorMessage(t, err, t('modelCatalog.saveError')))
         } finally {
             setSaving(false)
         }
@@ -177,6 +180,7 @@ function ModelRow(props: {
     compact: boolean
     onToggle: (shownInPicker: boolean) => void
     onRename?: (name: string | null) => Promise<unknown> | void
+    onDelete?: () => void
 }) {
     const { t } = useTranslation()
     const { model } = props
@@ -213,6 +217,12 @@ function ModelRow(props: {
                         {hasCustomName ? (
                             <span className="break-all font-mono text-xs text-[var(--app-hint)]">{model.model}</span>
                         ) : null}
+                        {/* Ticked by the owner, so it stays, though the gateway did not list it the last time it was read. */}
+                        {model.missing ? (
+                            <span className="rounded border border-[var(--app-border)] px-1.5 py-0.5 text-[11px] leading-tight text-[var(--app-hint)]">
+                                {t('modelCatalog.model.missing')}
+                            </span>
+                        ) : null}
                         {!props.agentFilter && model.agents.length === 1 ? (
                             <span className="rounded border border-[var(--app-border)] px-1.5 py-0.5 text-[11px] leading-tight text-[var(--app-hint)]">
                                 {t(`settings.models.flavor.${model.agents[0]}`)}
@@ -226,6 +236,16 @@ function ModelRow(props: {
                                 className="text-xs text-[var(--app-hint)] hover:text-[var(--app-link)] disabled:opacity-50"
                             >
                                 {t('modelCatalog.rename')}
+                            </button>
+                        ) : null}
+                        {props.onDelete ? (
+                            <button
+                                type="button"
+                                disabled={props.disabled}
+                                onClick={props.onDelete}
+                                className="text-xs text-red-700 hover:text-red-800 disabled:opacity-50 dark:text-red-400 dark:hover:text-red-300"
+                            >
+                                {t('modelCatalog.deleteModel')}
                             </button>
                         ) : null}
                     </div>
@@ -369,6 +389,7 @@ export function ModelCatalogList(props: ModelCatalogListProps) {
                                                     onRename={props.onRenameModel
                                                         ? (name) => props.onRenameModel!(model.id, name)
                                                         : undefined}
+                                                    onDelete={props.onDeleteModel ? () => props.onDeleteModel!(model) : undefined}
                                                 />
                                             ))
                                         )}

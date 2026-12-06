@@ -7,7 +7,7 @@ import type {
     ModelCatalogSourceView,
     ModelCatalogStatusResponse,
 } from '@hapi/protocol/modelCatalog'
-import type { ApiClient } from '@/api/client'
+import { ApiError, type ApiClient } from '@/api/client'
 import { I18nProvider } from '@/lib/i18n-context'
 import { queryKeys } from '@/lib/query-keys'
 import { ModelCatalogDialog } from './ModelCatalogDialog'
@@ -56,11 +56,15 @@ const HOME_MAC: ModelCatalogMachineStatus = {
         src_home001: { claude: { state: 'reachable', reasonCode: 'ok' }, dsh: { state: 'skipped', reasonCode: 'no-key' }, checkedAt: 1000 },
     },
     holds: { claude: 'src_home001', dsh: [] },
+    lastReadError: null,
+    relayConnected: true,
 }
 
 function status(shownInPicker: Record<string, boolean> = {}): ModelCatalogStatusResponse {
     return {
         disabled: false,
+        broken: null,
+        unreadable: false,
         catalog: {
             revision: 3,
             updatedAt: 1000,
@@ -196,5 +200,18 @@ describe('ModelCatalogDialog', () => {
         renderDialog()
 
         expect(await screen.findByRole('alert')).toHaveTextContent('Could not read the model list')
+    })
+
+    it('says the hub\'s sentence, and not that nothing was read, when the hub could not say what state the list is in', async () => {
+        // 503 catalog-status-unavailable: the hub's list is broken and its settings cannot be read.
+        const body = JSON.stringify({ error: 'The model list is broken and its settings cannot be read', code: 'catalog-status-unavailable' })
+        getModelCatalog.mockRejectedValue(new ApiError(`HTTP 503 Service Unavailable: ${body}`, 503, 'catalog-status-unavailable', body))
+        renderDialog()
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model list is broken and its settings cannot be read')
+        expect(alert).not.toHaveTextContent('Could not read the model list')
+        expect(alert).not.toHaveTextContent('HTTP 503')
+        expect(screen.queryByText('Nothing has been read from your machines yet.')).toBeNull()
     })
 })

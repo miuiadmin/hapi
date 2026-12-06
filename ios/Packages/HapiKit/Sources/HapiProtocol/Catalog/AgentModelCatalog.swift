@@ -67,6 +67,17 @@ public enum AgentModelCatalog {
         }
     }
 
+    /// `parseDshModelValue`: dsh names a model by the pair `[route, model]`,
+    /// encoded the way its config option is; anything else is nil.
+    public static func parseDshModelValue(_ value: String) -> (route: String, modelId: String)? {
+        guard let data = value.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode([String].self, from: data),
+              parsed.count == 2,
+              let route = parsed.first, let modelId = parsed.last,
+              !route.isEmpty, !modelId.isEmpty else { return nil }
+        return (route, modelId)
+    }
+
     /// The row a picker value refers to (`'auto'` → none).
     public static func selectedModel(
         _ response: AgentModelsResponse?,
@@ -77,26 +88,86 @@ public enum AgentModelCatalog {
         return listedModels(response, flavor: flavor).first { modelValue($0, flavor: flavor) == value }
     }
 
+    /// What a catalog row says about its gateway and its reachability once
+    /// the hub's model catalog answered (`catalogRevision`, web
+    /// `buildDshCatalogPickerOptions`): the gateway as the row's group, and
+    /// `available == false` as disabled with the reason in words. Before the
+    /// catalog answers the rows stay bare, whatever their fields say.
+    private static func catalogAccess(
+        _ model: AgentModelSummary,
+        response: AgentModelsResponse
+    ) -> (group: String?, disabled: Bool, disabledReason: String?) {
+        guard response.catalogRevision != nil else { return (nil, false, nil) }
+        let disabled = model.available == false
+        return (
+            model.sourceName,
+            disabled,
+            disabled ? ModelCatalogText.unavailableReason(model.unavailableReason) : nil
+        )
+    }
+
     // MARK: - New session
 
     /// Model rows for the create form: a Default (`auto`) row, labelled
-    /// "Auto" for copilot and cursor, then the catalog. OpenCode marks the
-    /// agent's own default.
+    /// "Auto" for copilot and cursor, then the catalog — grouped by gateway,
+    /// with the rows this machine cannot use disabled once the hub's model
+    /// catalog answered. OpenCode marks the agent's own default.
     public static func newSessionModelOptions(
         flavor: AgentFlavor,
         response: AgentModelsResponse
     ) -> [NewSessionOption] {
-        let auto = NewSessionOption(
-            value: "auto",
-            label: flavor == .copilot || flavor == .cursor ? "Auto" : "Default"
-        )
+        let auto = defaultRow(flavor: flavor)
         return [auto] + listedModels(response, flavor: flavor).map { model in
             var label = modelLabel(model, flavor: flavor)
             if flavor == .opencode, model.modelId == response.currentModelId {
                 label += " (default)"
             }
-            return NewSessionOption(value: modelValue(model, flavor: flavor), label: label)
+            let access = catalogAccess(model, response: response)
+            return NewSessionOption(
+                value: modelValue(model, flavor: flavor),
+                label: label,
+                group: access.group,
+                disabled: access.disabled,
+                disabledReason: access.disabledReason
+            )
         }
+    }
+
+    /// The create form's Default row (`auto`; "Auto" for the flavors that
+    /// call it so).
+    static func defaultRow(flavor: AgentFlavor) -> NewSessionOption {
+        NewSessionOption(
+            value: "auto",
+            label: flavor == .copilot || flavor == .cursor ? "Auto" : "Default"
+        )
+    }
+
+    /// Model rows for the create form with whatever is known of the
+    /// catalog. With it: the rows above. Without it — not read yet, or not
+    /// readable — Default stands in for the list, and a model the form
+    /// remembers (a draft, the launch default) stays visible as a row of
+    /// its own right after it, named as a model: the field must never read
+    /// Default while the form would create on another model (the Claude
+    /// side's `newSessionOptions` keeps a remembered model the same way).
+    public static func newSessionModelOptions(
+        flavor: AgentFlavor,
+        catalog: AgentModelsResponse?,
+        selectedModel: String
+    ) -> [NewSessionOption] {
+        guard let catalog else {
+            let auto = defaultRow(flavor: flavor)
+            guard let remembered = rememberedModelRow(selectedModel) else { return [auto] }
+            return [auto, remembered]
+        }
+        return newSessionModelOptions(flavor: flavor, response: catalog)
+    }
+
+    /// The form's remembered model as a row; nil for Default (`auto`) or
+    /// nothing. A dsh pair or a catalog value is named by its model.
+    static func rememberedModelRow(_ selectedModel: String) -> NewSessionOption? {
+        let trimmed = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "auto" else { return nil }
+        return NewSessionOption(value: trimmed, label: SessionModelNotices.modelName(trimmed))
     }
 
     /// Grok launch effort (`buildGrokEffortOptions`): the efforts of the
@@ -188,14 +259,24 @@ public enum AgentModelCatalog {
 
     /// In-session model rows (web `getModelOptionsForFlavor`). `nil` clears
     /// to the agent default where the flavor offers that; opencode, agy and
-    /// pi only switch between listed models. Empty hides the picker.
+    /// pi only switch between listed models. Empty hides the picker. Once
+    /// the hub's model catalog answered, each row carries its gateway as its
+    /// group and the rows this machine cannot use are disabled with the
+    /// reason (web `buildDshCatalogPickerOptions`).
     public static func sessionModelOptions(
         flavor: AgentFlavor,
         response: AgentModelsResponse,
         currentModel: String?
     ) -> [CatalogOption] {
         let rows = listedModels(response, flavor: flavor).map { model in
-            CatalogOption(value: modelValue(model, flavor: flavor), label: modelLabel(model, flavor: flavor))
+            let access = catalogAccess(model, response: response)
+            return CatalogOption(
+                value: modelValue(model, flavor: flavor),
+                label: modelLabel(model, flavor: flavor),
+                group: access.group,
+                disabled: access.disabled,
+                disabledReason: access.disabledReason
+            )
         }
         let options: [CatalogOption]
         switch flavor {

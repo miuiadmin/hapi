@@ -79,6 +79,16 @@ final class ChatModel {
 
     /// Transient toast text (interaction failures/notices); auto-dismissed.
     private(set) var notice: String?
+    /// What the hub recorded about the model the session runs on — a
+    /// fallback to another model, a stale plan — less the ones the user
+    /// closed on the record they carry (web `ModelFallbackNotice`).
+    var modelNotices: [SessionModelNotice] { interactor.modelNotices }
+
+    /// Closes a model notice for the record it carries; a later record is
+    /// said again.
+    func dismissModelNotice(_ notice: SessionModelNotice) {
+        interactor.dismissModelNotice(notice)
+    }
     /// Resume handed back a different session id — the view replaces its
     /// navigation entry with this one.
     private(set) var supersededSessionId: String?

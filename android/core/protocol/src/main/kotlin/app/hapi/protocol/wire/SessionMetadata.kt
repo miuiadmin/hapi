@@ -1,6 +1,7 @@
 package app.hapi.protocol.wire
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 /**
  * Typed subset of the session `metadata` blob (`MetadataSchema`,
@@ -74,6 +75,12 @@ data class SessionMetadata(
     /** `metadata.agyProtocol` (`'acp'` for an ACP session): only those can steer (`isAgyAcpSession`). */
     val agyProtocol: String? = null,
     /**
+     * `metadata.modelSourceId` (`MetadataSchema`): the hub's id of the gateway
+     * the session's model is on, when the hub's model catalog placed it —
+     * what tells two gateways' same-named models apart in the picker.
+     */
+    val modelSourceId: String? = null,
+    /**
      * Provider-qualified Pi selection the hub persists alongside the legacy
      * bare modelId — disambiguates when two providers share a modelId (the
      * session config sheet resolves the thinking-level map through it).
@@ -91,11 +98,23 @@ data class SessionMetadata(
      * unknown); history actions are refused while set.
      */
     val conversationHistoryDiverged: Boolean? = null,
-    /**
-     * Hub-owned "translate my messages to English" toggle; written only via
+    /** Hub-owned "translate my messages to English" toggle; written only via
      * `PATCH /api/sessions/:id {translateInput}`. Absent ⇒ off.
      */
     val translateInput: Boolean? = null,
+    /**
+     * `metadata.modelFallback` (`MetadataSchema`): the hub's record that the
+     * session could not be started on the model it was planned on and runs
+     * on another one; cleared when the planned model is back or the process
+     * took a new plan. Kept as read and gone through field by field by
+     * [modelFallbackNote] — it comes off the wire, and half a record says
+     * nothing (web `readModelFallback`); modelling it as a class would let a
+     * half one — or a value that is not an object at all — fail the whole
+     * metadata, so it is kept as any JSON value.
+     */
+    val modelFallback: JsonElement? = null,
+    /** `metadata.modelPlanStale`: the catalog changed under the running session and the change could not be given to its process; see [modelPlanStaleNote]. */
+    val modelPlanStale: JsonElement? = null,
 )
 
 /** `metadata.piSelectedModel` — `{provider, modelId}` (`MetadataSchema`). */

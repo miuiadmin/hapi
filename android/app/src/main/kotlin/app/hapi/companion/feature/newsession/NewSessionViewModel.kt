@@ -19,6 +19,8 @@ import app.hapi.companion.feature.newsession.NewSessionLogic.usesSharedPermissio
 import app.hapi.companion.feature.newsession.NewSessionLogic.worktreeNameError
 import app.hapi.data.api.ApiError
 import app.hapi.companion.feature.sessions.apiErrorMessage
+import app.hapi.companion.feature.sessions.modelUnavailableReasonEn
+import app.hapi.companion.feature.sessions.modelUnavailableRefusal
 import app.hapi.data.store.MachineListStore
 import app.hapi.protocol.catalog.AgentFlavor
 import app.hapi.protocol.catalog.CodexCollaborationMode
@@ -29,6 +31,8 @@ import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.protocol.wire.AgentAvailabilityEntry
 import app.hapi.protocol.wire.AgyModelSummary
 import app.hapi.protocol.wire.AgyModelsResponse
+import app.hapi.protocol.wire.ClaudeModelSummary
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.CodexModelSummary
 import app.hapi.protocol.wire.PeerSpawnDefaults
 import app.hapi.protocol.wire.CodexModelsResponse
@@ -133,6 +137,15 @@ class NewSessionStrings(
     val kimiLoadFailed: String = "Failed to load Kimi models",
     val piLoadFailed: String = "Failed to load Pi models",
     val dshLoadFailed: String = "Failed to load DSH models",
+    /** Not shown anywhere: a Claude list that could not be read leaves the built-in list standing. */
+    val claudeLoadFailed: String = "Failed to load Claude models",
+    /** A Claude selection the hub's list no longer has (web `newSession.claudeModel.notListed`). */
+    val claudeModelNotListed: String = "no longer listed",
+    /**
+     * Why the model picked cannot be used where the session would run, by the hub's reason code of a spawn it
+     * refused with `model_unavailable` (web `modelCatalog.reason.*`). The defaults are the English sentences.
+     */
+    val modelUnavailableReason: (reasonCode: String?) -> String = ::modelUnavailableReasonEn,
     /** Variant-picker placeholder + the create-time variant guard error. */
     val selectVariant: String = "Select variant",
     /** Grok `auto` permission row suffix when the account/CLI lacks Auto. */
@@ -254,6 +267,12 @@ data class NewSessionUiState(
     val modelOptions: List<OptionItem>?,
     val modelsLoading: Boolean,
     val modelsError: String?,
+    /**
+     * Web `chosenModelOutOfReach` (Claude and dsh): the hub's code of why the selected model cannot be used on
+     * this machine now. The pick stays, its row is greyed with the same code, Create waits, and the model's
+     * select says so in the page's words; null when the pick can be used (or the flavor has no such rows).
+     */
+    val modelOutOfReach: String? = null,
     /** Claude launch-effort options; null hides the field. */
     val effortOptions: List<OptionItem>?,
     /** Codex reasoning-effort options; null hides the field. */
@@ -414,7 +433,9 @@ class NewSessionViewModel(
     private data class CopilotCatalog(val models: List<CopilotModelSummary>)
     private data class KimiCatalog(val models: List<KimiModelSummary>)
     private data class PiCatalog(val models: List<PiModelSummary>)
-    private data class DshCatalog(val models: List<DshModelSummary>)
+    /** [catalogRevision] is present when the hub's model catalog answered; a runner answering for itself leaves it out. */
+    private data class DshCatalog(val models: List<DshModelSummary>, val catalogRevision: Long? = null)
+    private data class ClaudeCatalog(val models: List<ClaudeModelSummary>, val catalogRevision: Long?)
 
     /** All flavor catalog slots in one flow (one slice per fetch). */
     private data class FlavorCatalogs(
@@ -427,6 +448,7 @@ class NewSessionViewModel(
         val kimi: Load<KimiCatalog> = Load.Idle,
         val pi: Load<PiCatalog> = Load.Idle,
         val dsh: Load<DshCatalog> = Load.Idle,
+        val claude: Load<ClaudeCatalog> = Load.Idle,
         /** An agy Retry probe is in flight over an already-loaded catalog. */
         val agyFetching: Boolean = false,
     )
@@ -548,6 +570,8 @@ class NewSessionViewModel(
     private var piKey: String? = null
     private var dshJob: Job? = null
     private var dshKey: String? = null
+    private var claudeJob: Job? = null
+    private var claudeKey: String? = null
 
     /**
      * Selection keys the web reset effects watch: agy = agent+machine,
@@ -1081,6 +1105,10 @@ class NewSessionViewModel(
         val machineId = current.machineId ?: return
         if (current.trimmedDirectory.isEmpty() || spawnInFlight) return
         if (worktreeNameBlocks(current)) return
+        // The chosen model cannot be used on this machine now — its row is greyed with the reason, and the select
+        // says so: there is nothing Create can send for it (read from the live form and catalogs, as the UI state
+        // can lag a tap).
+        if (chosenModelOutOfReach(current.agent, current.model, launchModelOptionsFor(current)) != null) return
         when (val availability = agentAvailability.value) {
             AgentAvailabilityUi.Loading -> return
             is AgentAvailabilityUi.Failed -> {
@@ -1232,11 +1260,20 @@ class NewSessionViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                spawnError.value = when (error.code) {
-                    "runner_upgrade_required" -> strings.runnerUpgradeRequired
-                    "agent_unavailable" -> strings.selectedAgentUnavailable
-                    "outside_workspace_roots" -> strings.directoryOutsideWorkspaceRoots
-                    else -> error.message ?: strings.createFailed
+                val refused = modelUnavailableRefusal(error)
+                if (refused != null) {
+                    // The model picked cannot be used where the session would run — mostly its gateway's machine
+                    // went away after the list was drawn. Said in the page's words; the form stays as it is; the
+                    // list is read again so that the row shows why.
+                    spawnError.value = strings.modelUnavailableReason(refused.reasonCode)
+                    readModelCatalogAgain()
+                } else {
+                    spawnError.value = when (error.code) {
+                        "runner_upgrade_required" -> strings.runnerUpgradeRequired
+                        "agent_unavailable" -> strings.selectedAgentUnavailable
+                        "outside_workspace_roots" -> strings.directoryOutsideWorkspaceRoots
+                        else -> error.message ?: strings.createFailed
+                    }
                 }
             } catch (error: Exception) {
                 spawnError.value = error.message ?: strings.createFailed
@@ -1674,6 +1711,14 @@ class NewSessionViewModel(
             dshKey = null
             flavorCatalogs.update { it.copy(dsh = Load.Idle) }
         }
+
+        if (agent == "claude" && machineId != null) {
+            refreshClaudeModels(machineId)
+        } else {
+            claudeJob?.cancel()
+            claudeKey = null
+            flavorCatalogs.update { it.copy(claude = Load.Idle) }
+        }
     }
 
     /**
@@ -1950,7 +1995,7 @@ class NewSessionViewModel(
             val state = try {
                 val response = gateway.dshModels(machineId)
                 if (response.success) {
-                    Load.Ready(DshCatalog(response.availableModels.orEmpty()))
+                    Load.Ready(DshCatalog(response.availableModels.orEmpty(), response.catalogRevision))
                 } else {
                     Load.Failed(response.error ?: strings.dshLoadFailed)
                 }
@@ -1962,6 +2007,34 @@ class NewSessionViewModel(
             if (dshKey != machineId) return@launch
             flavorCatalogs.update { it.copy(dsh = state) }
             if (state is Load.Ready) reconcileDshSelection(state.value)
+        }
+    }
+
+    /**
+     * Web `useClaudeModels` for the create form: the machine's list, asked
+     * for once per machine (no cwd gate). Unlike the other pickers a failure
+     * is not spoken: the built-in list stands until the catalog answers.
+     */
+    private fun refreshClaudeModels(machineId: String) {
+        if (claudeKey == machineId && flavorCatalogs.value.claude !is Load.Idle) return
+        claudeKey = machineId
+        claudeJob?.cancel()
+        flavorCatalogs.update { it.copy(claude = Load.Loading) }
+        claudeJob = scope.launch {
+            val state = try {
+                val response = gateway.claudeModels(machineId)
+                if (response.success) {
+                    Load.Ready(ClaudeCatalog(response.availableModels.orEmpty(), response.catalogRevision))
+                } else {
+                    Load.Failed(response.error ?: strings.claudeLoadFailed)
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                Load.Failed(error.message ?: strings.claudeLoadFailed)
+            }
+            if (claudeKey != machineId) return@launch
+            flavorCatalogs.update { it.copy(claude = state) }
         }
     }
 
@@ -2157,6 +2230,45 @@ class NewSessionViewModel(
         runCatching { prefs.clearDraft() }
     }
 
+    /**
+     * The Claude and dsh model rows of the create form, from the catalogs in hand ([FlavorModelOptions]); null for
+     * every other flavor (their rows are built where they are drawn, or not from the catalog).
+     */
+    private fun launchModelOptionsFor(current: NewSessionForm): List<OptionItem>? = when (current.agent) {
+        "claude" -> {
+            val catalog = (flavorCatalogs.value.claude as? Load.Ready)?.value
+            FlavorModelOptions.claudeModelOptions(
+                catalog?.models.orEmpty(),
+                catalog?.catalogRevision,
+                current.model,
+                strings.claudeModelNotListed,
+            )
+        }
+        "dsh" -> {
+            val catalog = (flavorCatalogs.value.dsh as? Load.Ready)?.value
+            FlavorModelOptions.dshModelOptions(catalog?.models.orEmpty(), catalog?.catalogRevision, current.model)
+        }
+        else -> null
+    }
+
+    /**
+     * Web `chosenModelOutOfReach` (Claude and dsh): the selected model's row is one the machine cannot use now.
+     * The hub's code of why, for the page to put in words; null when the pick can be used, or is no row's.
+     */
+    private fun chosenModelOutOfReach(agent: String, model: String, options: List<OptionItem>?): String? {
+        if (agent != "claude" && agent != "dsh") return null
+        return options?.firstOrNull { it.value == model }?.takeIf { !it.enabled }?.unavailableReason
+    }
+
+    /** After the hub refused the model picked: the machine's model list is read again, the once-per-machine skip aside. */
+    private fun readModelCatalogAgain() {
+        when (form.value.agent) {
+            "claude" -> claudeKey = null
+            "dsh" -> dshKey = null
+        }
+        refreshFlavorCatalogs()
+    }
+
     // ------------------------------------------------------------ mapping --
 
     private fun buildUiState(
@@ -2228,12 +2340,13 @@ class NewSessionViewModel(
         val copilotCatalog = (flavors.copilot as? Load.Ready)?.value
         val kimiCatalog = (flavors.kimi as? Load.Ready)?.value
         val piCatalog = (flavors.pi as? Load.Ready)?.value
-        val dshCatalog = (flavors.dsh as? Load.Ready)?.value
         val piSelectedModel = piCatalog?.models
             ?.let { FlavorModelOptions.resolvePiSelectedModel(it, currentForm.model) }
 
         val modelOptions: List<OptionItem>? = when {
-            agent == "claude" -> NewSessionCatalogs.CLAUDE_MODELS
+            // The hub's catalog's rows once it answered (each under its gateway, the unreachable ones disabled, no
+            // aliases); until then, and when it could not be asked, the built-in list.
+            agent == "claude" -> launchModelOptionsFor(currentForm)
             agent == "codex" && codex is CodexModelsUi.Loaded -> {
                 listOf(OptionItem("auto", "Default")) + codex.models.map { OptionItem(it.id, it.displayName) }
             }
@@ -2247,12 +2360,15 @@ class NewSessionViewModel(
                 FlavorModelOptions.kimiModelOptions(kimiCatalog?.models.orEmpty())
             agent == "pi" ->
                 FlavorModelOptions.piModelOptions(piCatalog?.models.orEmpty())
-            agent == "dsh" ->
-                FlavorModelOptions.dshModelOptions(dshCatalog?.models.orEmpty())
+            agent == "dsh" -> launchModelOptionsFor(currentForm)
             // agy/opencode/cursor render dedicated sections; codex Unsupported
             // (old runner) and the remaining flavors hide the picker.
             else -> null
         }
+
+        // The pick is a row the machine cannot use now (its gateway's machine away, its hapi too old): it is
+        // not moved to Default behind the user's back, and Create does not send it for the hub to refuse.
+        val modelOutOfReach: String? = chosenModelOutOfReach(agent, currentForm.model, modelOptions)
 
         val reasoningEffortOptions: List<OptionItem>? = when {
             agent == "codex" && codex !is CodexModelsUi.Unsupported -> {
@@ -2578,8 +2694,10 @@ class NewSessionViewModel(
                 currentForm.agent in availableAgentIds &&
                 nameError == null &&
                 !codexValidationPending &&
-                !flavorValidationPending,
+                !flavorValidationPending &&
+                modelOutOfReach == null,
             confirmCreateDirectory = flags.confirmed && needsCreationWarning,
+            modelOutOfReach = modelOutOfReach,
             agy = agyUi,
             opencode = opencodeUi,
             cursor = cursorUi,

@@ -834,6 +834,27 @@ it.each([
         })
     })
 
+    it('keeps the gateway of the model catalog a session runs on when the agent sends a metadata snapshot that does not know of it', () => {
+        const store = new Store(':memory:')
+        const created = store.sessions.getOrCreateSession('keeps-model-source', { path: '/tmp/project', host: 'example' }, null, 'default')
+        // The hub wrote it when the session was started on another machine's gateway.
+        store.sessions.updateSessionMetadata(created.id, { ...(created.metadata as object), modelSourceId: 'src_aaaaaaaa' }, created.metadataVersion, 'default', { touchUpdatedAt: false })
+        const socket = new FakeSocket()
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {
+            store,
+            resolveSessionAccess: () => ({ ok: true, value: store.sessions.getSessionByNamespace(created.id, 'default')! }),
+            emitAccessError: () => { throw new Error('unexpected access error') }
+        })
+        const current = store.sessions.getSessionByNamespace(created.id, 'default')!
+        socket.trigger('update-metadata', {
+            sid: created.id,
+            expectedVersion: current.metadataVersion,
+            // The agent's snapshot: what it knows of the session, and nothing of the hub's catalog.
+            metadata: { path: '/tmp/project', host: 'example', summary: { text: 'wip' } }
+        }, () => {})
+        expect(store.sessions.getSessionByNamespace(created.id, 'default')?.metadata).toMatchObject({ modelSourceId: 'src_aaaaaaaa', summary: { text: 'wip' } })
+    })
+
     it('applies a refined TodoWrite snapshot merged into the same callId row', () => {
         const store = new Store(':memory:')
         const session = store.sessions.getOrCreateSession('acp-todowrite-merge', {}, null, 'default')

@@ -1,8 +1,9 @@
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { withSettingsFileLock } from '@hapi/protocol/settingsFileLock'
+import { settingsLockPathFor, settingsLockStaleMs, withSettingsFileLock } from '@hapi/protocol/settingsFileLock'
 
 export interface Settings {
     machineId?: string
@@ -118,6 +119,23 @@ export interface Settings {
      * it back by registering) until a machine is read again from the page.
      */
     modelCatalogDisabled?: boolean
+    /**
+     * A model catalog existed on this hub at some time. Written when one is
+     * first stored and never cleared by the hub: once the catalog was used,
+     * the older per-machine configuration (`agentModelConfig`) is not pushed to
+     * any machine again — switched off or not. It comes back only by hand (the
+     * manual says how).
+     */
+    modelCatalogUsed?: boolean
+    /**
+     * Catalogs the hub could not read (shape changed by a later build, or an
+     * entry that does not fit the contract), set aside whole with the time
+     * they were found: `{ at, catalog }`, oldest first. Never removed by the
+     * hub. While `modelCatalogUnreadableSeen` is not true, the hub writes no
+     * catalog; the owner acknowledges on the page.
+     */
+    modelCatalogUnreadable?: Array<{ at: number; catalog: unknown }>
+    modelCatalogUnreadableSeen?: boolean
 }
 
 export function getSettingsFile(dataDir: string): string {
@@ -319,12 +337,105 @@ async function withInProcessSettingsLock<T>(
 
 /**
  * Serialize against in-process writers and the CLI's cross-process `.lock` file.
+ * A failure to take the lock is said for what it is — the lock of which file,
+ * and that another process holds it — not as the lock library's bare error.
  */
 export async function withSettingsLock<T>(
     settingsFile: string,
     work: () => Promise<T>
 ): Promise<T> {
-    return withInProcessSettingsLock(settingsFile, () => withSettingsFileLock(settingsFile, work))
+    let entered = false
+    return withInProcessSettingsLock(settingsFile, () => withSettingsFileLock(settingsFile, async () => {
+        entered = true
+        return await work()
+    })).catch((error: unknown) => {
+        if (entered) throw error
+        throw describeLockFailure(settingsFile, error)
+    })
+}
+
+function describeLockFailure(settingsFile: string, error: unknown): unknown {
+    const code = (error as { code?: unknown } | null)?.code
+    if (typeof code !== 'string') return error
+    const said = code === 'ELOCKED'
+        ? `could not take the settings lock of ${settingsFile}: another process holds it (is another hub running on this data directory?)`
+        : `could not take the settings lock of ${settingsFile} (${code}): ${error instanceof Error ? error.message : String(error)}`
+    return new Error(said, { cause: error })
+}
+
+/** The hub's data directory as its start resolves it — the rule of `Configuration.create()`: `HAPI_HOME`, else `~/.hapi`. */
+export function hubDataDirAtStart(): string {
+    const home = process.env.HAPI_HOME
+    return home ? home.replace(/^~/, homedir()) : join(homedir(), '.hapi')
+}
+
+/**
+ * How much longer than the lock's stale threshold the hub's start waits for
+ * a leftover lock, so that the threshold has surely passed when the first
+ * thing to need the lock comes.
+ */
+export const LEFTOVER_SETTINGS_LOCK_MARGIN_MS = 1_000
+const LEFTOVER_SETTINGS_LOCK_POLL_MS = 100
+
+/** What the hub's start found on the lock of its settings file. */
+export type LeftoverSettingsLock = 'none' | 'already-stale' | 'went-stale' | 'released' | 'held'
+
+/**
+ * Wait out the lock a killed hub left on the settings file.
+ *
+ * A hub that dies while writing its settings (`kill -9`, OOM, a power cut)
+ * leaves the lock directory behind, and it only counts as stale — and may be
+ * taken over — once it is older than the lock's threshold (thirty seconds on
+ * a real hub). The first thing a start does with the settings is take that
+ * lock (`loadServerSettings`, from `createConfiguration()`), and it is tried
+ * for five seconds: a hub that is restarted within seconds of such a death,
+ * as systemd restarts it, dies at start, again and again, until the leftover
+ * is old enough. So the start waits, before anything needs the lock, for a
+ * leftover younger than the threshold to grow stale — at most until then,
+ * plus a margin — and says so.
+ *
+ * Nothing is removed here: a lock that is still fresh after the wait is kept
+ * fresh by a process that is alive (a hub already running on this data
+ * directory), and is left alone; what wanted the lock then fails as it would
+ * have, its error saying which file and who holds it.
+ */
+export async function waitForLeftoverSettingsLock(
+    dataDir: string,
+    log: (message: string) => void = (message) => console.warn(message)
+): Promise<{ waitedMs: number; found: LeftoverSettingsLock }> {
+    const settingsFile = getSettingsFile(dataDir)
+    const lockPath = settingsLockPathFor(settingsFile)
+    const stale = settingsLockStaleMs()
+    const mtimeOf = (): number | null => {
+        try {
+            return statSync(lockPath).mtimeMs
+        } catch {
+            return null
+        }
+    }
+    const mtime = mtimeOf()
+    if (mtime === null) return { waitedMs: 0, found: 'none' }
+    const startedAt = Date.now()
+    // The lock library rounds the lock's mtime up to the next second on some file systems, so the age can be negative
+    // here: the wait only gets longer by that second, and stays bounded.
+    const age = startedAt - mtime
+    if (age >= stale) return { waitedMs: 0, found: 'already-stale' }
+    const waitMs = stale - age + LEFTOVER_SETTINGS_LOCK_MARGIN_MS
+    log(`settings.json is locked by another process (a hub that was killed while writing it?); waiting up to ${Math.ceil(waitMs / 1000)}s`)
+    while (Date.now() - startedAt < waitMs) {
+        const left = waitMs - (Date.now() - startedAt)
+        await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(LEFTOVER_SETTINGS_LOCK_POLL_MS, left))))
+        // Its holder let go of it (it was alive after all).
+        if (mtimeOf() === null) return { waitedMs: Date.now() - startedAt, found: 'released' }
+    }
+    const again = mtimeOf()
+    const waitedMs = Date.now() - startedAt
+    if (again === null) return { waitedMs, found: 'released' }
+    if (Date.now() - again < stale) {
+        log(`settings.json is still locked after ${Math.round(waitedMs / 1000)}s: another process holds it (a hub already running on this data directory?); the lock is left alone`)
+        return { waitedMs, found: 'held' }
+    }
+    return { waitedMs, found: 'went-stale' }
 }
 
 /**

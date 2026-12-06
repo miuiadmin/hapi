@@ -4,10 +4,27 @@ import Foundation
 public struct NewSessionOption: Equatable, Hashable, Sendable {
     public let value: String
     public let label: String
+    /// The gateway (hub catalog `sourceName`) the row is listed under — the
+    /// picker draws it as a section title. Nil = ungrouped.
+    public let group: String?
+    /// Listed but not usable on this machine (`available == false`): the row
+    /// stays visible, greyed out, and must not be selectable.
+    public let disabled: Bool
+    /// Why, in words (``ModelCatalogText/unavailableReason(_:)``), when `disabled`.
+    public let disabledReason: String?
 
-    public init(value: String, label: String) {
+    public init(
+        value: String,
+        label: String,
+        group: String? = nil,
+        disabled: Bool = false,
+        disabledReason: String? = nil
+    ) {
         self.value = value
         self.label = label
+        self.group = group
+        self.disabled = disabled
+        self.disabledReason = disabledReason
     }
 }
 
@@ -46,6 +63,12 @@ public enum NewSessionCatalogs {
         NewSessionOption(value: "high", label: "High"),
         NewSessionOption(value: "xhigh", label: "XHigh"),
     ]
+
+    /// What the create form says under its model picker while the chosen
+    /// model cannot be used now; the place is the reason, in the pickers'
+    /// words. The package's English — the app localizes it (web
+    /// `newSession.model.outOfReach`).
+    public static let modelOutOfReach = "The chosen model cannot be used right now (%@). Pick another model."
 
     /// Capitalized label for a server-advertised effort id (`high` → `High`).
     public static func effortLabel(_ value: String) -> String {

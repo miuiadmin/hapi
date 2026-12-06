@@ -339,6 +339,12 @@ export function createMachinesRoutes(
             startingMode,
             namespace
         )
+        // A model of the hub's catalog that this machine cannot use just now: not started. Answered as a
+        // refused model switch is, so the page says why in its own words; every other spawn error is the
+        // spawn's own answer.
+        if (result.type === 'error' && result.code === 'model_unavailable') {
+            return c.json({ error: result.message, code: 'model_unavailable', reasonCode: result.reasonCode }, 409)
+        }
         return c.json(result)
     })
 

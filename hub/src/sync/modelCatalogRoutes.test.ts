@@ -235,10 +235,15 @@ describe('reading a machine with dsh routes of its own', () => {
         expect(ownRoute(third, 'gwAAnthropic')?.displayName).toBe('Renamed on the machine')
         expect(sourceOfRoute(third, 'gwAAnthropic')?.name).toBe('Gateway A, anthropic protocol')
         expect(sourceOfRoute(third, 'gwAGemini')?.dsh).toEqual({ protocol: 'google-generative-ai' })
-        // The gateways of a route that lost its key, and of one that is gone, stay in the list for the machines that can reach them.
+        // The gateways of a route that lost its key, and of one that is gone, stay in the list. Their models do too, but
+        // what was shown only because the machine used them is not shown any more: nobody holds the gateway's key.
         expect(third.sources).toHaveLength(first.sources.length)
         expect(third.sources.map((source) => source.id)).toEqual(first.sources.map((source) => source.id))
-        expect(third.models).toEqual(first.models)
+        const outOfReach = new Set([byName(third, 'Gateway B').id, byName(third, 'A proxy on this machine').id])
+        const shape = (row: ModelCatalog['models'][number]) => [row.id, row.model, row.agents, row.origin]
+        expect(third.models.map(shape)).toEqual(first.models.map(shape))
+        expect(third.models.filter((row) => outOfReach.has(row.sourceId)).map((row) => [row.model, row.shownInPicker])).toEqual([['sonnet-x', false], ['local-m-1', false]])
+        expect(third.models.filter((row) => !outOfReach.has(row.sourceId))).toEqual(first.models.filter((row) => !outOfReach.has(row.sourceId)))
         expect(keyHoldersOf(third, byName(third, 'Gateway B').id, 'dsh')).toEqual([])
         expect(keyHoldersOf(third, sourceOfRoute(third, 'gwA')!.id, 'dsh')).toEqual(['m-work'])
     })
@@ -516,11 +521,14 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
             h.reports['m-work'] = new Error('dsh did not answer')
 
             for (let attempt = 1; attempt <= 3; attempt += 1) {
+                // The read before is over (the probe it ends with was asked for): a heartbeat that comes while a read is
+                // still under way is not an attempt, and a fixed wait let that happen on a loaded machine.
+                await until(() => h.probeCalls.length >= attempt, 'the read before to be over')
                 h.clock.now += 60_000
                 h.service.handleMachineAlive('m-work', true, F2)
                 await until(() => h.collectCalls.length === 1 + attempt, `read attempt ${attempt}`)
-                await delay(20)
             }
+            await until(() => h.probeCalls.length >= 4, 'the third read to be over')
             // The machine's record is as it was: nothing half-read took its place.
             expect((await stored(h)).machines['m-work']?.dsh?.status).toBe('routes')
             expect((await stored(h)).machines['m-work']?.setupFingerprint).toBe(F1)
@@ -681,7 +689,8 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         expect(accessTo(catalog, 'm-home', gptId, 'dsh', (id) => id === 'm-work')).toEqual({ available: true })
         expect(accessTo(catalog, 'm-work', gptId, 'dsh', () => false)).toEqual({ available: true })
 
-        // A dsh session on the home machine: the five gateways are routes of the same process, each with its key said to be elsewhere, and a token for exactly them.
+        // A dsh session on the home machine: the five gateways are routes of the same process, each with its key said to be elsewhere, and a
+        // token for exactly them. (The one on the work machine's loopback address too: home reaches it through the work machine.)
         const plan = (await h.service.planFor({ machineId: 'm-home', agent: 'dsh', model: null, sessionId: 's-1' }))!
         const dsh = plan.launch!.dsh!
         expect(dsh.own).toMatchObject({ config: { baseURL: HOME_URL }, models: [{ id: 'glm-5.3', name: 'GLM 5.3' }] })
@@ -909,6 +918,48 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         // The runner of this build is back: so is the gateway.
         h.machines.set('m-work', machine('m-work'))
         expect((await h.service.listDshModels('m-home'))!.availableModels!.find((row) => row.sourceId === gptId && row.modelId.includes('"gpt-6.1-sol"'))).toMatchObject({ available: true })
+    }, SLOW)
+
+    it('a pick of another machine\'s gateway that comes right after the session opened waits for its process to say what it can do, instead of refusing it', async () => {
+        const { dir, engine, calls } = make()
+        await engine.getModelCatalog().collectMachine('m-work')
+        await engine.getModelCatalog().collectMachine('m-home')
+        const catalog = await read(dir)
+        const shadowId = catalog.sources.find((source) => source.name === 'Gateway B')!.id
+        const pick = dshModelValue(`hapi-${shadowId.slice(4)}`, 'sonnet-x')
+        // The session is active; its process has not said yet what it can do (it does so a moment after).
+        const created = engine.getOrCreateSession('routes-just-opened', { path: '/tmp/project', host: 'm-home.local', flavor: 'dsh', machineId: 'm-home' }, { requests: {}, completedRequests: {} }, 'default')
+        const stored = engine.getSession(created.id)!
+        stored.active = true
+        expect(stored.metadata?.capabilities).toBeUndefined()
+        setTimeout(() => {
+            const current = engine.getSession(created.id) as { metadata: { capabilities?: unknown } } | undefined
+            if (current) current.metadata = { ...current.metadata, capabilities: { modelCatalogLaunch: true, modelRelay: true } }
+        }, 300)
+
+        const startedAt = Date.now()
+        await engine.applySessionConfig(created.id, { model: pick })
+        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(250)
+        const configured = calls.configured.at(-1)!
+        expect(configured.config).toEqual({ model: pick })
+        const extra = configured.extra as { respawn: boolean; launch: { dsh: { routes: Array<{ route: string; sourceId: string }> }; relay: { token: string; sources: string[] } } }
+        expect(extra.respawn).toBe(true)
+        expect(extra.launch.dsh.routes.find((route) => route.sourceId === shadowId)?.route).toBe(`hapi-${shadowId.slice(4)}`)
+        expect(extra.launch.relay.sources).toContain(shadowId)
+        expect(engine.getSession(created.id)?.metadata?.modelSourceId).toBe(shadowId)
+    }, SLOW)
+
+    it('a pick that comes for a session whose process said it cannot is refused at once, not after the wait', async () => {
+        const { dir, engine, calls } = make()
+        await engine.getModelCatalog().collectMachine('m-work')
+        await engine.getModelCatalog().collectMachine('m-home')
+        const catalog = await read(dir)
+        const shadowId = catalog.sources.find((source) => source.name === 'Gateway B')!.id
+        const old = session(engine, 'routes-said-no', 'm-home', { modelCatalogLaunch: true })
+        const startedAt = Date.now()
+        await expect(engine.applySessionConfig(old.id, { model: dshModelValue(`hapi-${shadowId.slice(4)}`, 'sonnet-x') })).rejects.toThrow('session-started-before-catalog')
+        expect(Date.now() - startedAt).toBeLessThan(1000)
+        expect(calls.configured).toHaveLength(0)
     }, SLOW)
 
     it('withdraws the token of a session when the session is deleted', async () => {

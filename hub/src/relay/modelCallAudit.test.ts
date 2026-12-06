@@ -114,21 +114,35 @@ describe('the hub\'s record of the calls that went through its entry', () => {
         await audit.close()
     })
 
-    it('says once when it cannot write, and keeps the rows in memory all the same', async () => {
+    it('says it when it cannot write — again after ten minutes while it still cannot, not once and never more — counts the failures (each row of a failed append), and keeps the rows in memory all the same', async () => {
         const warnings: string[] = []
         const spy = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) })
         try {
+            let now = 1
             const dir = mkdtempSync(join(tmpdir(), 'hapi-model-call-audit-'))
             dirs.push(dir)
             const path = join(dir, 'no-such-dir', 'model-call-audit.jsonl')
-            const audit = new ModelCallAudit(path, () => 1)
+            const audit = new ModelCallAudit(path, () => now)
             audit.add(row(1))
             audit.add(row(2))
+            // The two rows go to the file in one append, which cannot be made.
             await audit.flush()
             await audit.prune()
             expect(warnings).toHaveLength(1)
             expect(warnings[0]).toContain('could not keep the record of calls')
-            expect(audit.recent().map((entry) => entry.at)).toEqual([2, 1])
+            // (The rewrite found nothing to read and said nothing of that: only the two rows failed — one append, two rows.)
+            expect(audit.failures).toBe(2)
+            // Said once in ten minutes, whatever happens meanwhile; counted every time.
+            now = 1 + 10 * 60_000 - 1
+            audit.add(row(now))
+            await audit.flush()
+            expect(warnings).toHaveLength(1)
+            expect(audit.failures).toBe(3)
+            now += 2
+            audit.add(row(now))
+            await audit.flush()
+            expect(warnings).toHaveLength(2)
+            expect(audit.recent().map((entry) => entry.at)).toEqual([now, 600_000, 2, 1])
             await audit.close()
         } finally {
             spy.mockRestore()

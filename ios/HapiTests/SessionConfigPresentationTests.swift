@@ -124,7 +124,8 @@ final class SessionConfigPresentationTests: XCTestCase {
         XCTAssertTrue(host.presentedViewController === sheet)
         try capture(window, name: "applying")
         await harness.http.releasePosts()
-        try await configEventually { presentation.notice == "HTTP 409 (Config rejected)" && !harness.model.isApplying }
+        // The notice is the hub's `error` sentence, not `HTTP 409 (Config rejected)`.
+        try await configEventually { presentation.notice == "Config rejected" && !harness.model.isApplying }
         try await settle()
         XCTAssertEqual(harness.model.modelLabel, "Sonnet")
         XCTAssertTrue(host.presentedViewController === sheet)

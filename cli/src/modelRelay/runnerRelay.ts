@@ -1,7 +1,6 @@
 import {
     MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     MODEL_RELAY_PING_MS,
-    MODEL_RELAY_PONG_TIMEOUT_MS,
     MODEL_RELAY_RUNNER_PATH,
     MODEL_RELAY_TTFB_TIMEOUT_MS,
     type DshProtocol,
@@ -36,15 +35,36 @@ export const RELAY_WS_HIGH_WATER_MARK_BYTES = 2 * 1024 * 1024
  *   · each call is made to the gateway from here, with the key put where the
  *     caller's protocol keeps it — the same placement the session proxy uses —
  *     so that nothing and nobody else stands between this runner and the
- *     gateway, and a cancel reaches the gateway at once;
+ *     gateway, and a cancel reaches the gateway at once; the hub is told at
+ *     once that the call was taken (`ack`), and a gateway that answers nothing
+ *     for three minutes, or stops answering for two, is given up on;
  *   · a call is aborted at once when the hub says so; one audit line per call
- *     in this runner's log — never a key or a token.
+ *     in this runner's log — never a key or a token;
+ *   · the socket does not take its being open for granted: it follows the
+ *     runner's own socket to the hub (opened again when that comes back or the
+ *     runner is on another hub entry), and is opened again when a hub that
+ *     sends its ping goes silent. A hub of an earlier build, which has no such
+ *     socket, is told from `/health` where that can be had, and is not tried
+ *     every few seconds; a hub restarting for a few seconds is not mistaken
+ *     for one;
+ *   · when the hub closes the socket because a newer connection of this same
+ *     runner took its place, that is not the hub being gone: this runner
+ *     stops for good if a newer runner process on this host is the one, and
+ *     otherwise waits ten seconds and more before trying again — never the
+ *     half second a hub that is merely restarting is tried again after.
  */
 
 type AuthStyle = IncomingAuthStyle
 /** A gateway as the hub names it in its frames. */
 interface RelayGateway { id: string; agent: HeldAgent; protocol: DshProtocol; gatewayBase: string }
+/** What the runner says of an error it reports, as the hub keeps it in its record of calls. */
+type ErrorCode = 'runner-not-admitted' | 'runner-no-key' | 'gateway-unreachable' | 'gateway-unreachable-timeout' | 'gateway-unreachable-tls'
 interface OpenFrame { t: 'open'; id: number; session: string; tokenHash: string; source: RelayGateway; method: string; path: string; headers: Record<string, string>; bodyBytes: number; authStyle: AuthStyle }
+/**
+ * What the hub says to this runner. What the runner says back, in this protocol's own frames: `ack` for a call it took,
+ * `pong` for the hub's ping, and `gone` — on a socket that has just opened — for the calls that were on a relay socket of
+ * this runner's that is no more (it was opened again, or it died); the hub ends those at once.
+ */
 type InFrame =
     | OpenFrame
     | { t: 'register'; session: string; tokenHash: string; sources: RelayGateway[] }
@@ -74,6 +94,29 @@ const withStreamId = (id: number, bytes: Uint8Array): Uint8Array => {
     out.set(bytes, 4)
     return out
 }
+/**
+ * How the gateway could not be reached, from what the fetch threw: it timed out, its certificate
+ * was not taken, or nothing answered. A key never reaches here: only the error.
+ */
+function reachFailure(error: unknown): Extract<ErrorCode, 'gateway-unreachable' | 'gateway-unreachable-timeout' | 'gateway-unreachable-tls'> {
+    const text = `${String((error as { name?: unknown })?.name ?? '')} ${String((error as { message?: unknown })?.message ?? '')} ${String((error as { code?: unknown })?.code ?? '')}`
+    if (/timeout|timed out|ETIMEDOUT|ECONNABORTED/i.test(text)) return 'gateway-unreachable-timeout'
+    if (/certificate|\bSSL\b|\bTLS\b|ERR_TLS|self[- ]signed|CERT_|UNABLE_TO_VERIFY|EPROTO/i.test(text)) return 'gateway-unreachable-tls'
+    return 'gateway-unreachable'
+}
+
+/** What the hub's `/health` says of the relay socket: `null` when it says nothing usable. */
+async function hubHasRelay(healthFetch: NonNullable<RunnerRelayDeps['healthFetch']>, hubEntry: string): Promise<boolean | null> {
+    try {
+        const response = await healthFetch(`${hubEntry.replace(/\/+$/, '')}/health`, AbortSignal.timeout(HEALTH_TIMEOUT_MS))
+        if (!response.ok) return null
+        const body = await response.json() as { capabilities?: { modelRelay?: unknown } } | null
+        return typeof body?.capabilities?.modelRelay === 'boolean' ? body.capabilities.modelRelay : null
+    } catch {
+        return null
+    }
+}
+
 const concat = (parts: Uint8Array[]): Uint8Array => {
     const total = parts.reduce((sum, part) => sum + part.byteLength, 0)
     const out = new Uint8Array(total)
@@ -84,6 +127,40 @@ const concat = (parts: Uint8Array[]): Uint8Array => {
     }
     return out
 }
+/** Two spellings of one hub entry: with or without the slash at its end. */
+const sameEntry = (a: string, b: string): boolean => a.replace(/\/+$/, '') === b.replace(/\/+$/, '')
+/** Three of the hub's ping intervals without any frame from it: the socket only looks open (the machine slept, the network changed). Twice the time the hub itself waits for a word from this runner. */
+const SILENCE_MS = 3 * MODEL_RELAY_PING_MS
+/** An upgrade the hub answered otherwise than with 101 comes to the runner as this close code. */
+const NOT_AN_UPGRADE = 1002
+/** Refused this many times in a row, and for this long: a hub that is restarting answers so for a few seconds — only when it goes on like this do the retries become minutes apart. */
+const REFUSED_BEFORE_SLOW = 3
+const REFUSED_SPAN_MS = 10_000
+const SLOW_RETRY_MS = 60_000
+const SLOW_RETRY_MAX_MS = 15 * 60_000
+/** `/health` said the hub has no relay socket: looked at again after this, and nothing tried until then. */
+const NO_RELAY_RELOOK_MS = 2 * 60_000
+const HEALTH_TIMEOUT_MS = 3_000
+/** The hub said something within the last two of its ping intervals: it is there, and only the runner's own socket was gone. */
+const LIVE_WITHIN_MS = 2 * MODEL_RELAY_PING_MS
+/** How long a reopen waits for the calls under way on a relay socket the hub still talks on, and how often it looks. */
+const REOPEN_WAIT_EVERY_MS = 1_000
+const REOPEN_WAIT_MAX_MS = 2 * 60_000
+/** What is said of a hub that will not take the relay socket: that it is most likely restarting, once for an entry; that it may be of a build from before calls between runners, once refused for a minute and a half, and then once an hour. */
+const REFUSALS_FULL_AFTER_MS = 60_000
+const REFUSALS_FULL_REPEAT_MS = 60 * 60_000
+/** The retries of an ordinary close: half a second, then twice that, up to five seconds. A hub that restarts is back within seconds, and is tried again within seconds. */
+const RETRY_BASE_MS = 500
+const RETRY_MAX_MS = 5_000
+/**
+ * The first waits after the hub closed the socket because a newer connection of this runner took its place. A runner that
+ * has just started is in a handover, most likely: the runner it replaces goes out within seconds, and when it does the
+ * machine must not be left without a relay socket for long — so the first few tries are seconds apart. Two runners that
+ * stay on one machine for good (a stray one beside the one the launcher owns) are past these in seven seconds, and
+ * then wait the long, jittered wait as before.
+ */
+const REPLACED_EARLY_WAITS_MS: readonly number[] = [1_000, 2_000, 4_000]
+
 /** Where a runner keeps its relay socket on a hub entry: after whatever path prefix the entry has, like the runner's own socket. */
 export const relaySocketUrlFor = (hubEntry: string, machineId: string): string => {
     const url = new URL(`${hubEntry.replace(/\/+$/, '')}${MODEL_RELAY_RUNNER_PATH}`)
@@ -95,21 +172,36 @@ export const relaySocketUrlFor = (hubEntry: string, machineId: string): string =
 export interface RunnerRelayDeps {
     machineId: string
     keys?: MachineKeyStore
-    /** The hub entry the runner's own socket is on just now. */
+    /**
+     * The hub entry the runner's own socket is on just now. Absent, the entry the process-wide
+     * `HubEntryManager` holds active — the manager is the one that knows which entry is in use.
+     */
     hubEntry?: () => string
     /** The fetch the gateway is asked with. */
     fetch?: typeof globalThis.fetch
     /** How the socket to the hub is opened (a WebSocket client by default). */
     socketFactory?: (url: string, headers: Record<string, string>) => WebSocket
+    /**
+     * Asks for the hub's `/health`. Given, the hub is looked at before the first try of the socket and
+     * after each refused one: one that says it has no relay socket is not tried. Absent, or of no use
+     * (nothing there, no answer), the socket is tried as always.
+     */
+    healthFetch?: (url: string, signal: AbortSignal) => Promise<Response>
+    /**
+     * How long a hub that sends its ping may go without any frame before the socket is opened again.
+     * (`pongTimeoutMs` says the same thing under the name it had where the runner's own word was waited
+     * for; `silenceMs` wins when both are given.)
+     */
+    silenceMs?: number
     /** Returns true when a newer runner process on this host has superseded this one (used on close code 4001). */
     isSuperseded?: () => boolean
-    /** How long a connection must remain open before resetting the reconnect attempt counter. Default 5s. */
+    /** How long a connection must remain open before the ladder of retries starts over. Default 5s: a socket that opens and drops at once proves nothing. */
     stableResetMs?: number
-    /** Random source in [0, 1) for reconnect jitter (injectable for deterministic tests). */
+    /** Random source in [0, 1) for the jitter of the wait after a 4001 (injectable for deterministic tests). */
     random?: () => number
-    /** App-level ping interval in ms (default 15s). */
+    /** How often the hub says its ping: the watch for the hub's silence looks at least twice in that time. */
     pingMs?: number
-    /** App-level pong timeout in ms before closing a half-open socket (default 30s). */
+    /** How long a hub that has said its ping may go without any frame before the socket is opened again — `silenceMs`, under its other name. */
     pongTimeoutMs?: number
     /** Upstream TTFB timeout in ms (default 180s). */
     ttfbTimeoutMs?: number
@@ -117,8 +209,24 @@ export interface RunnerRelayDeps {
     dataIdleTimeoutMs?: number
     /** Pause reading from upstream while ws.bufferedAmount exceeds this threshold (default 2 MiB). */
     wsHighWaterMarkBytes?: number
-    /** Clock for ping/pong watchdog tests (default Date.now). */
+    /** Clock in ms for what the relay times on the hub's side (injectable for watchdog tests; `Date.now` absent). */
     now?: () => number
+}
+
+export interface RunnerRelay {
+    stop: () => Promise<void>
+    connected: () => boolean
+    /**
+     * The runner's own socket to the hub did this just now, on `entry`. The relay socket follows it:
+     * it is opened again on an entry it was not opened for, and when the runner's own socket is back
+     * after having been gone while the relay socket had been open all along — that one only looks open.
+     */
+    hubSocket: (event: 'connected' | 'disconnected', entry: string) => void
+    /**
+     * The runner is on another hub entry (the hub entry manager switched): the relay socket is
+     * opened again there, at once — the calls under way on the old one end with it.
+     */
+    reconnect: () => void
 }
 
 export function computeRelayReconnectDelay(
@@ -137,33 +245,98 @@ export function computeRelayReconnectDelay(
     return Math.min(RECONNECT_CEILING_MS, Math.max(0, Math.round(raw * factor)))
 }
 
-export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<void>; connected: () => boolean; reconnect: () => void } {
+export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
     const MACHINE = deps.machineId
     const keys = deps.keys ?? new MachineKeyStore()
     const hubEntry = deps.hubEntry ?? ((): string => getActiveHubBaseUrl())
     const fetchImpl = deps.fetch ?? globalThis.fetch
     const stableResetMs = deps.stableResetMs ?? RELAY_STABLE_CONNECTION_MS
     const random = deps.random ?? Math.random
-    const now = deps.now ?? Date.now
+    /** The clock, looked up each time it is asked: a test may move it (`now`) or mock `Date.now`. */
+    const clock = (): number => deps.now?.() ?? Date.now()
     const pingMs = deps.pingMs ?? MODEL_RELAY_PING_MS
-    const pongTimeoutMs = deps.pongTimeoutMs ?? MODEL_RELAY_PONG_TIMEOUT_MS
-    const enforceAppPong = deps.pongTimeoutMs !== undefined
+    const silenceMs = deps.silenceMs ?? deps.pongTimeoutMs ?? SILENCE_MS
     const ttfbTimeoutMs = deps.ttfbTimeoutMs ?? MODEL_RELAY_TTFB_TIMEOUT_MS
     const dataIdleTimeoutMs = deps.dataIdleTimeoutMs ?? MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
     const wsHighWaterMarkBytes = deps.wsHighWaterMarkBytes ?? RELAY_WS_HIGH_WATER_MARK_BYTES
+    /** The watch for the hub's silence looks this often: no rarer than twice a ping interval or once in five seconds, no oftener than every fifty milliseconds. */
+    const watchEveryMs = Math.min(5_000, Math.max(50, Math.floor(silenceMs / 3)), Math.max(50, Math.floor(pingMs / 2)))
     const admitted = new Map<string, Admitted>()
     const bodies = new Map<number, { frame: OpenFrame; parts: Uint8Array[]; got: number }>()
     const inFlight = new Map<number, AbortController & { why?: string }>()
     /** Tokens whose registration is under way; a call that arrives meanwhile waits for it. */
     const admitting = new Map<string, Promise<void>>()
+    /** Stream ids the hub cancelled before the call was under way (while its token was still being registered, or its body was still coming). */
+    const cancelledEarly = new Set<number>()
+    /** Stream ids whose call waits for its token's registration: their `open` is handled, and nothing more is done with them until it is read. */
+    const waiting = new Set<number>()
+    /**
+     * Stream ids of the calls that were on a relay socket of this runner's that is no more — it was opened again, or it died — and so
+     * were cut here. The next socket that opens tells the hub they are gone (`gone`): the hub ends them at once instead of waiting for
+     * the old socket's closing, which may never come, or for its drain.
+     */
+    let gone: number[] = []
+    const cutOnSocket = (why: string): void => {
+        for (const id of inFlight.keys()) gone.push(id)
+        for (const id of bodies.keys()) gone.push(id)
+        for (const id of waiting) gone.push(id)
+        gone = [...new Set(gone)]
+        for (const ac of inFlight.values()) {
+            ac.why = why
+            ac.abort()
+        }
+    }
+    /** The record of a call the hub cancelled before it began: the gateway was not asked. */
+    const noteCancelledEarly = (frame: OpenFrame, gatewayId: string): void => {
+        audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'cancelled', reason: 'cancelled by the session', reasonCode: 'cancelled', bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
+    }
     let ws: WebSocket | null = null
     let stopped = false
+    /** Steps up the ladder of retries; starts over when a connection has proved itself (`stableResetMs`), when the hub's `/health` says it has the relay socket, and when the socket is opened again on purpose. */
     let attempt = 0
     let reconnect: ReturnType<typeof setTimeout> | null = null
+    /** Set when a connection opens, for `stableResetMs`: fires only while that connection is still the runner's. */
     let stableTimer: ReturnType<typeof setTimeout> | null = null
-    let pingTimer: ReturnType<typeof setInterval> | null = null
-    let lastPongAt = now()
-    let seenAppPong = false
+    /** The hub's /health is being asked before a try: a try is as good as under way, and no second one is started beside it. */
+    let looking = false
+    /** Which try is this one: a look at `/health` answers only the try that asked, not one set aside for another meanwhile. */
+    let tries = 0
+    /** How many times, since this process started, the hub closed its socket because a newer connection of this runner took its place. Never reset: the first few are a handover's, the rest are two runners that do not give way. */
+    let replacements = 0
+    /** Refused upgrades in a row, since when, and how many of the slow retries were made; a socket that opens, or a hub whose /health names the relay socket, ends the streak. */
+    let refused = 0
+    let refusedSince: number | null = null
+    let slowTries = 0
+    /** Per hub entry: when each of the two lines about a hub that will not take the relay socket was last said. */
+    const refusalsSaid = new Map<string, { restarting: number | null; before: number | null }>()
+    /** The hub took the socket, or the runner moved to another hub: what was refused is no longer being refused. The ladder of retries is not the streak's (see `stableResetMs`). */
+    const endRefusalStreak = (): void => {
+        refused = 0
+        refusedSince = null
+        slowTries = 0
+    }
+    const endRefusals = (): void => {
+        endRefusalStreak()
+        attempt = 0 // the ladder of retries starts over
+    }
+    /** A reopen the runner's own socket asked for, waited for while calls are under way on a socket the hub still talks on. */
+    let reopenWanted: ReturnType<typeof setTimeout> | null = null
+    let reopenWantedAt = 0
+    /** Whether the hub said anything on the relay socket in the last two of its ping intervals: then it is there, and only the runner's own socket was gone. */
+    const hubTalksLately = (): boolean => clock() - heardFromHubAt <= LIVE_WITHIN_MS
+    /** Whether anything of the hub's is under way on the relay socket: a call streaming, one whose body is still coming, or a registration being read. */
+    const busy = (): boolean => inFlight.size > 0 || bodies.size > 0 || admitting.size > 0
+    /** Whether `/health` is looked at before the next try. */
+    let lookAtHealth = deps.healthFetch !== undefined
+    /** The hub entry the current socket was opened for. */
+    let openedFor = ''
+    /** Counts the runner's own socket's disconnects; a relay socket opened before the last one may only look open. */
+    let hubDownCount = 0
+    let openedAfterDowns = 0
+    let heardFromHubAt = 0
+    /** This connection has heard the hub's ping: from then on it is held silent when nothing comes. A hub of an earlier build never sends it and is not held silent — on every connection anew, since the hub may have been rolled back in between. */
+    let pingsSeen = false
+    const heard = (): void => { heardFromHubAt = clock() }
     const send = (payload: string | Uint8Array): void => {
         if (ws && ws.readyState === 1) ws.send(payload)
     }
@@ -185,6 +358,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
         audit({ event: 'session-admitted', session: frame.session, gateways: [...gateways.keys()], refused })
     }
 
+    /** Pause reading the gateway's answer while too much of it is waiting to go to the hub: the socket would else be given more than it can take. */
     async function waitForWsDrain(socket: WebSocket | null, signal: AbortSignal): Promise<void> {
         while (
             socket
@@ -221,12 +395,12 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
             // The key goes where the caller's protocol keeps it, in place of the token the caller sent.
             const key = keyFor(await keys.held(), source.agent, source.protocol, source.gatewayBase)
             if (!key) throw new Error(`this machine holds no key for that gateway (${source.id})`)
-            // Tell the hub this runner accepted the call and assembled the full body.
+            // Tell the hub this runner took the call and has the whole body: from here the wait for the gateway is not the hub's to doubt.
             send(JSON.stringify({ t: 'ack', id: frame.id }))
             const auth = upstreamAuth(frame.authStyle, key.value)
             ttfbTimer = setTimeout(() => {
                 ac.why = `upstream ttfb timeout (${ttfbTimeoutMs} ms)`
-                send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway did not respond within ${Math.round(ttfbTimeoutMs / 1000)} s` }))
+                send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway did not respond within ${Math.round(ttfbTimeoutMs / 1000)} s`, code: 'gateway-first-byte-timeout' }))
                 ac.abort()
             }, ttfbTimeoutMs)
             ttfbTimer.unref?.()
@@ -252,7 +426,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
                 for (;;) {
                     idleTimer = setTimeout(() => {
                         ac.why = `upstream stream idle timeout (${dataIdleTimeoutMs} ms)`
-                        send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway stream stalled for ${Math.round(dataIdleTimeoutMs / 1000)} s` }))
+                        send(JSON.stringify({ t: 'error', id: frame.id, message: `the gateway stream stalled for ${Math.round(dataIdleTimeoutMs / 1000)} s`, code: 'gateway-stream-idle-timeout' }))
                         ac.abort()
                     }, dataIdleTimeoutMs)
                     idleTimer.unref?.()
@@ -273,7 +447,11 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
                     send(withStreamId(frame.id, value))
                 }
             }
-            if (!ac.signal.aborted) {
+            if (ac.signal.aborted) {
+                // Cut while the answer was coming — by the session, the hub, or one of the waits above: said as the catch below says it.
+                reason = ac.why ?? 'cancelled by the session'
+                end = reason === 'cancelled by the session' ? 'cancelled' : 'error'
+            } else {
                 end = 'ok'
                 send(JSON.stringify({ t: 'end', id: frame.id }))
             }
@@ -283,7 +461,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
                 end = reason === 'cancelled by the session' ? 'cancelled' : 'error'
             } else {
                 reason = String((error as Error)?.message ?? error)
-                send(JSON.stringify({ t: 'error', id: frame.id, message: `the machine holding this gateway's key could not reach it: ${reason}` }))
+                send(JSON.stringify({ t: 'error', id: frame.id, message: `the machine holding this gateway's key could not reach it: ${reason}`, code: reachFailure(error) }))
             }
         } finally {
             if (ttfbTimer) clearTimeout(ttfbTimer)
@@ -302,18 +480,24 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
             return Promise.resolve()
         }
         if (frame.t === 'ping') {
-            seenAppPong = true
-            lastPongAt = now()
-            send(JSON.stringify({ t: 'pong', ts: typeof frame.ts === 'number' ? frame.ts : now() }))
+            // The hub asks whether this runner is there, in a frame it wrote (a WebSocket ping no client shows): answered in kind with the hub's own stamp — and from this connection on, the hub is held to going on talking.
+            pingsSeen = true
+            send(JSON.stringify({ t: 'pong', ts: typeof frame.ts === 'number' ? frame.ts : clock() }))
             return Promise.resolve()
         }
         if (frame.t === 'pong') {
-            seenAppPong = true
-            lastPongAt = now()
+            // Only a runner that asked would be answered: the hub speaks this protocol's frames all the same.
+            pingsSeen = true
             return Promise.resolve()
         }
         if (frame.t === 'register') {
-            const pending = admit(frame).finally(() => { if (admitting.get(frame.tokenHash) === pending) admitting.delete(frame.tokenHash) })
+            // A registration that fails is written down — a code and the error's name, never what was being read —
+            // or every call of that token would be refused ("not admitted") with nothing that says why.
+            const pending = admit(frame)
+                .catch((error: unknown) => {
+                    audit({ event: 'register-failed', session: frame.session, sources: Array.isArray(frame.sources) ? frame.sources.length : 0, error: error instanceof Error ? error.name : typeof error })
+                })
+                .finally(() => { if (admitting.get(frame.tokenHash) === pending) admitting.delete(frame.tokenHash) })
             admitting.set(frame.tokenHash, pending)
             return pending
         }
@@ -328,11 +512,19 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
             return Promise.resolve()
         }
         if (frame.t === 'abort') {
-            bodies.delete(frame.id)
             const target = inFlight.get(frame.id)
             if (target) {
                 target.why = frame.reason ?? 'cut by the hub'
                 target.abort()
+            } else if (waiting.has(frame.id)) {
+                // Not under way yet — its registration is still being read: remembered, so that it is not started when the registration is done, and said then.
+                cancelledEarly.add(frame.id)
+                bodies.delete(frame.id)
+            } else {
+                // Nothing waits for the call any more, so its body is not kept for it either. If its body was still coming, the call had begun for the hub: said, as cancelled.
+                const pending = bodies.get(frame.id)
+                bodies.delete(frame.id)
+                if (pending) noteCancelledEarly(pending.frame, pending.frame.source.id)
             }
             return Promise.resolve()
         }
@@ -340,8 +532,9 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
         const gatewayId = frame.source?.id
         const refuse = (message: string, reasonCode: 'not-admitted' | 'no-key'): void => {
             if (typeof frame.id === 'number') {
+                cancelledEarly.delete(frame.id)
                 bodies.delete(frame.id)
-                send(JSON.stringify({ t: 'error', id: frame.id, message }))
+                send(JSON.stringify({ t: 'error', id: frame.id, message, code: reasonCode === 'not-admitted' ? 'runner-not-admitted' : 'runner-no-key' }))
             }
             if (typeof gatewayId === 'string') audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'error', reason: message, reasonCode, bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
         }
@@ -352,9 +545,11 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
         // The hub sends the body right behind this frame, before anything asynchronous has run: it is looked for from now.
         if (frame.bodyBytes > 0) bodies.set(frame.id, { frame, parts: [], got: 0 })
         // A registration for this token may still be under way: wait for it rather than refuse the call.
+        waiting.add(frame.id)
         return (admitting.get(frame.tokenHash) ?? Promise.resolve())
             .catch(() => undefined)
             .then(async () => {
+                waiting.delete(frame.id)
                 const entry = admitted.get(frame.tokenHash)
                 const source = entry?.gateways.get(gatewayId)
                 if (!entry || entry.sessionId !== frame.session) {
@@ -363,6 +558,12 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
                 }
                 if (!source) {
                     refuse(`this machine holds no key for that gateway (${gatewayId})`, 'no-key')
+                    return
+                }
+                // Cancelled while it waited: the gateway is not asked, and the record says so.
+                if (cancelledEarly.delete(frame.id)) {
+                    bodies.delete(frame.id)
+                    noteCancelledEarly(frame, gatewayId)
                     return
                 }
                 if (frame.bodyBytes === 0) {
@@ -392,6 +593,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
         pending.got += part.byteLength
         if (pending.got > pending.frame.bodyBytes) {
             bodies.delete(id)
+            cancelledEarly.delete(id)
             send(JSON.stringify({ t: 'error', id, message: 'request body exceeded declared length' }))
             return
         }
@@ -411,20 +613,17 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
         }
     }
 
-    const clearPingTimer = (): void => {
-        if (pingTimer) {
-            clearInterval(pingTimer)
-            pingTimer = null
-        }
-    }
-
     const stopInternal = (): void => {
         stopped = true
         clearStableTimer()
-        clearPingTimer()
+        clearInterval(silenceWatch)
         if (reconnect) {
             clearTimeout(reconnect)
             reconnect = null
+        }
+        if (reopenWanted) {
+            clearTimeout(reopenWanted)
+            reopenWanted = null
         }
         try { ws?.close() } catch { /* already closed */ }
         for (const ac of inFlight.values()) {
@@ -433,19 +632,73 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
         }
         bodies.clear()
         admitted.clear()
+        cancelledEarly.clear()
+        waiting.clear()
     }
 
     function connect(): void {
+        // Whether a timer that waited fired or somebody asks for the try now: from here no timer is waiting.
+        reconnect = null
         if (stopped) return
+        const tryNo = ++tries
+        looking = false
+        if (deps.healthFetch && lookAtHealth) {
+            lookAtHealth = false
+            looking = true
+            void hubHasRelay(deps.healthFetch, hubEntry()).then((hasRelay) => {
+                // The try was set aside while the hub was asked (the runner moved to another entry, or the socket was opened again another way): the answer is nobody's now.
+                if (tryNo !== tries) return
+                looking = false
+                if (stopped) return
+                if (hasRelay === true) endRefusals() // whatever refusals came before were a restart, not a hub without the relay socket
+                if (hasRelay === false) {
+                    const entry = hubEntry()
+                    logger.warn(`the hub at ${entry} does not know calls between runners (its /health names no relay socket): it is of a build from before them, or has gone back to one. No relay socket is opened until it says otherwise; looking again in ${Math.round(NO_RELAY_RELOOK_MS / 60_000)} minutes.`)
+                    audit({ event: 'hub-without-relay', retryInMs: NO_RELAY_RELOOK_MS })
+                    lookAtHealth = true
+                    reconnect = setTimeout(connect, NO_RELAY_RELOOK_MS)
+                    reconnect.unref?.()
+                } else {
+                    openSocket()
+                }
+            })
+            return
+        }
+        openSocket()
+    }
+
+    function openSocket(): void {
+        if (stopped) return
+        const entry = hubEntry()
         const headers = { authorization: `Bearer ${token}` }
-        const socket = deps.socketFactory ? deps.socketFactory(relaySocketUrlFor(hubEntry(), MACHINE), headers) : new WebSocket(relaySocketUrlFor(hubEntry(), MACHINE), { headers })
+        const socket = deps.socketFactory ? deps.socketFactory(relaySocketUrlFor(entry, MACHINE), headers) : new WebSocket(relaySocketUrlFor(entry, MACHINE), { headers })
         socket.binaryType = 'arraybuffer'
+        // Known from the moment the socket is made, not only once it opens: the runner's own socket
+        // connecting meanwhile (the usual order at a start — /health is the quicker answer) must not
+        // take a socket still connecting for one made for another entry.
+        openedFor = entry
+        openedAfterDowns = hubDownCount
+        pingsSeen = false
         socket.onopen = () => {
+            heard()
+            // The hub took the socket: nothing is being refused any more. After refusals that is the hub back from whatever
+            // kept it from taking the socket, and the ladder of retries starts over at once.
+            if (refused > 0) attempt = 0
+            endRefusalStreak()
+            // The hub registers every token it still knows on a socket that opens. What this runner
+            // remembered from before — of which a token withdrawn while the socket was gone, a word
+            // that never arrived — is dropped with the socket: what is live comes again, the rest is gone.
+            admitted.clear()
+            cancelledEarly.clear()
+            // What was cut on a socket that is no more is said gone on this one, first thing: before any call can be opened on it.
+            if (ws === socket && gone.length > 0) {
+                send(JSON.stringify({ t: 'gone', ids: gone }))
+                audit({ event: 'calls-gone', ids: gone.length })
+                gone = []
+            }
             audit({ event: 'connected' })
-            lastPongAt = now()
-            seenAppPong = false
-            // Reset backoff only after the socket stays healthy for `stableResetMs`
-            // so rapid 4001/drop flaps never reset into a tight reconnect loop.
+            // Otherwise the ladder starts over only once the socket has stayed open for `stableResetMs`:
+            // a socket that opens and drops at once, again and again, must never fall back into a tight loop.
             clearStableTimer()
             stableTimer = setTimeout(() => {
                 stableTimer = null
@@ -454,26 +707,10 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
                 }
             }, stableResetMs)
             stableTimer.unref?.()
-
-            clearPingTimer()
-            pingTimer = setInterval(() => {
-                if (ws !== socket || stopped) {
-                    clearPingTimer()
-                    return
-                }
-                if ((seenAppPong || enforceAppPong) && now() - lastPongAt >= pongTimeoutMs) {
-                    audit({ event: 'ping-timeout' })
-                    clearPingTimer()
-                    try { socket.close(4008, 'relay ping timeout') } catch { /* closing */ }
-                    return
-                }
-                send(JSON.stringify({ t: 'ping', ts: now() }))
-            }, pingMs)
-            pingTimer.unref?.()
         }
         socket.onmessage = (event) => {
-            lastPongAt = now()
             const data = event.data
+            heard()
             try {
                 if (typeof data === 'string') void onText(data).catch(() => undefined)
                 else if (data instanceof ArrayBuffer || data instanceof Uint8Array) onBinary(data)
@@ -482,56 +719,130 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
             }
         }
         socket.onclose = (event) => {
-            clearStableTimer()
-            clearPingTimer()
             audit({ event: 'disconnected', code: event.code, reason: String(event.reason).slice(0, 120) })
-            // Calls that were under way end here; the hub has already told their sessions.
-            // The hub can no longer be reached: these calls did not go on, and nobody cancelled them.
-            for (const ac of inFlight.values()) {
-                ac.why = 'the connection to the hub dropped'
-                ac.abort()
-            }
+            // A socket this runner let go of — another of its own is the runner's now — closing says nothing about the hub: nothing is cut, nothing is retried.
+            if (ws !== socket) return
+            clearStableTimer()
+            ws = null
+            // Calls that were under way end here; the hub has already told their sessions — or would have, had its side of the closing
+            // reached it. The hub can no longer be reached: these calls did not go on, and nobody cancelled them.
+            cutOnSocket('the connection to the hub dropped')
             bodies.clear()
-            if (ws === socket) ws = null
+            cancelledEarly.clear()
+            waiting.clear()
             if (stopped) return
+            // Closed because a newer connection of this same runner took its place — by another runner process on this host (one of this process's own never gets here): this runner stops for good when that process is the newer one.
             const replaced = event.code === RELAY_REPLACED_CLOSE_CODE
             if (replaced && deps.isSuperseded?.()) {
                 audit({ event: 'superseded', code: event.code })
                 stopInternal()
                 return
             }
-            const delay = computeRelayReconnectDelay(attempt++, { replaced, random })
+            let delay: number
+            if (replaced) {
+                replacements += 1
+                // A runner that has just started tries again in a second or two, three times: see `REPLACED_EARLY_WAITS_MS`.
+                // Then two runners on one machine id would else reopen each other's socket every second or two: ten seconds at the least, more each time until half a minute.
+                delay = replacements <= REPLACED_EARLY_WAITS_MS.length
+                    ? REPLACED_EARLY_WAITS_MS[replacements - 1]!
+                    : computeRelayReconnectDelay(attempt++, { replaced: true, random })
+            } else if (event.code === NOT_AN_UPGRADE) {
+                refused += 1
+                refusedSince ??= clock()
+                const goneOnFor = clock() - refusedSince
+                if (refused >= REFUSED_BEFORE_SLOW && goneOnFor >= REFUSED_SPAN_MS) {
+                    // Ten seconds of "not an upgrade" is no restart of a few seconds. Mostly it is one that takes longer,
+                    // or the hub cannot be reached for another reason; `/health` is looked at before each of these tries,
+                    // and a hub that has no relay socket at all is said so there.
+                    delay = Math.min(SLOW_RETRY_MAX_MS, SLOW_RETRY_MS * 2 ** slowTries)
+                    slowTries += 1
+                    lookAtHealth = deps.healthFetch !== undefined
+                    // Said of this socket's entry once for as long as this runner runs — not again every time /health ends the streak and it begins anew.
+                    const said = refusalsSaid.get(entry) ?? { restarting: null, before: null }
+                    refusalsSaid.set(entry, said)
+                    if (said.restarting === null) {
+                        said.restarting = clock()
+                        logger.warn(`the hub at ${entry} has not taken the relay socket for ${Math.round(goneOnFor / 1000)} s now (${refused} tries: it answers something else than an upgrade). Most likely it is still restarting, or cannot be reached; trying again in a minute, then less often.`)
+                    }
+                    // Refused for a minute and a half: named as what it may be — once an hour, while it goes on.
+                    if (goneOnFor >= REFUSALS_FULL_AFTER_MS && (said.before === null || clock() - said.before >= REFUSALS_FULL_REPEAT_MS)) {
+                        said.before = clock()
+                        logger.warn(`the hub at ${entry} has still not taken the relay socket after ${Math.round(goneOnFor / 1000)} s (${refused} tries). It is restarting for that long, or cannot be reached — or it is a hub from before calls between runners, which has no such socket (where /health can be had it says so). Trying again every few minutes.`)
+                    }
+                } else {
+                    delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** attempt++)
+                }
+            } else {
+                delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** attempt++)
+            }
             reconnect = setTimeout(connect, delay)
             reconnect.unref?.()
         }
         ws = socket
     }
 
-    const reconnectNow = (): void => {
+    /** The socket is of no use as it is: closed (nothing more is taken from it) and a new one opened now — to the entry the runner is on by now. */
+    function reopen(reason: string): void {
         if (stopped) return
-        clearStableTimer()
-        clearPingTimer()
         if (reconnect) {
             clearTimeout(reconnect)
             reconnect = null
         }
-        attempt = 0
-        const previous = ws
+        if (reopenWanted) {
+            clearTimeout(reopenWanted)
+            reopenWanted = null
+        }
+        clearStableTimer()
+        endRefusalStreak()
+        const old = ws
         ws = null
-        if (previous) {
-            previous.onopen = null
-            previous.onmessage = null
-            previous.onclose = null
-            previous.onerror = null
-            try { previous.close(1000, 'hub entry switched') } catch { /* closing */ }
+        attempt = 0
+        if (old) {
+            old.onopen = null
+            old.onmessage = null
+            old.onclose = null
+            old.onerror = null
+            try { old.close() } catch { /* already closed */ }
+            cutOnSocket('the relay socket was opened again')
+            bodies.clear()
+            cancelledEarly.clear()
+            waiting.clear()
+            audit({ event: 'reopened', reason })
         }
-        for (const ac of inFlight.values()) {
-            ac.why = 'hub entry switched'
-            ac.abort()
-        }
-        bodies.clear()
         connect()
     }
+
+    /**
+     * The runner's own socket is back and the relay socket should follow it, but calls are under way
+     * on it — streaming, or with their body still coming — and the hub is still talking on it. The hub
+     * ends every call on a runner's old socket when a new one opens for it, so the new one waits for the
+     * calls — no longer than `REOPEN_WAIT_MAX_MS`.
+     */
+    function followWhenQuiet(): void {
+        if (reopenWanted) return
+        reopenWantedAt = clock()
+        const look = (): void => {
+            reopenWanted = null
+            if (stopped || !ws) return
+            if (!busy() || clock() - reopenWantedAt >= REOPEN_WAIT_MAX_MS || !hubTalksLately()) {
+                reopen("the runner's own socket to the hub is back")
+                return
+            }
+            reopenWanted = setTimeout(look, REOPEN_WAIT_EVERY_MS)
+            reopenWanted.unref?.()
+        }
+        reopenWanted = setTimeout(look, 0)
+        reopenWanted.unref?.()
+    }
+
+    /** The hub has shown that it sends its ping, and then says nothing for `silenceMs`: the socket only looks open. Opened again. (A hub of an earlier build never sends the ping, and is never held silent.) */
+    const silenceWatch = setInterval(() => {
+        const current = ws
+        if (!current || current.readyState !== 1 || !pingsSeen) return
+        const since = clock() - heardFromHubAt
+        if (since > silenceMs) reopen(`no frame from the hub for ${since} ms`)
+    }, watchEveryMs)
+    silenceWatch.unref?.()
 
     void keys.held()
         .then((held) => audit({ event: 'keys-read', gateways: held.length }))
@@ -539,7 +850,44 @@ export function startRunnerRelay(deps: RunnerRelayDeps): { stop: () => Promise<v
     connect()
     return {
         connected: () => ws !== null && ws.readyState === 1,
-        reconnect: reconnectNow,
+        hubSocket: (event, entry) => {
+            if (event === 'disconnected') {
+                hubDownCount += 1
+                return
+            }
+            if (!ws) {
+                // A try is under way already (the hub's /health is being asked for it): it will open the socket; a second one beside it would only be replaced.
+                if (looking) return
+                // Not connected, with a try waiting: the runner's own socket has just reached the hub, so that try is made now.
+                if (reconnect) {
+                    clearTimeout(reconnect)
+                    reconnect = null
+                    connect()
+                }
+                return
+            }
+            // Which entry is in use is the hub entry manager's to say (`reconnect` is told when it changes); the runner's own socket, on connecting again, says it too.
+            if (!sameEntry(openedFor, hubEntry()) || !sameEntry(openedFor, entry)) {
+                reopen('the runner is on another hub entry')
+                return
+            }
+            if (openedAfterDowns === hubDownCount) return
+            // The runner's own socket was gone and is back while this one stayed open. A socket the hub has
+            // fallen silent on is opened again at once; one it still talks on, with calls under way, is opened
+            // again as soon as they end — the hub would end them with the old socket otherwise.
+            if (busy() && hubTalksLately()) {
+                followWhenQuiet()
+                return
+            }
+            reopen("the runner's own socket to the hub is back")
+        },
+        // The runner moved to another hub entry. Both hooks are told of it — this one by the hub entry manager, `hubSocket('connected')` by the
+        // runner's own socket when it connects there — in either order: whichever comes first moves the relay socket, and the other finds nothing to do.
+        reconnect: () => {
+            // A try always begins with no socket (see `connect`), so a socket there is the current try's.
+            if (ws && sameEntry(openedFor, hubEntry())) return
+            reopen('the runner is on another hub entry')
+        },
         stop: async () => {
             stopInternal()
         },

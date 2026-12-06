@@ -16,6 +16,7 @@ import app.hapi.protocol.wire.ZcodeModelsResponse
 import app.hapi.protocol.wire.ForkConversationResponse
 import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.PiModelsResponse
 import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.QueuedStateResponse
@@ -226,6 +227,15 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
 
     /** `GET /api/sessions/:id/pi-models` (RPC-wrapped) — the session's Pi catalog. */
     suspend fun getSessionPiModels(sessionId: String): PiModelsResponse
+
+    /**
+     * `GET /api/machines/:id/claude-models` (RPC-wrapped) — the machine's
+     * Claude model list, as the web's `useClaudeModels` asks it for a Claude
+     * session (there is no session-level one). A stand-in that does not know
+     * it answers that it is unsupported.
+     */
+    suspend fun getMachineClaudeModels(machineId: String): ClaudeModelsResponse =
+        ClaudeModelsResponse(success = false, error = "Unsupported")
 
     /**
      * `GET /api/sessions/:id/dsh-models` (RPC-wrapped) — the active DSH

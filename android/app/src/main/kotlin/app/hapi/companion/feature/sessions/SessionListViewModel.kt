@@ -159,8 +159,10 @@ data class SessionSectionUi(
     val kind: SessionSectionKind,
     /** The section's rows, in the order it draws them. */
     val rows: List<SessionRowUi>,
-    /** [SessionSectionKind.DIRECTORY] header — the group display name. */
+    /** [SessionSectionKind.DIRECTORY] header — the group display name (suffixed with machine label in multi-machine view). */
     val title: String? = null,
+    /** [SessionSectionKind.DIRECTORY] group's own name without the machine-label suffix, for pre-filling rename. */
+    val displayName: String? = null,
     /** [SessionSectionKind.DIRECTORY] group key (`machineId::directory`); drives toggling. */
     val key: String? = null,
     /** [SessionSectionKind.DIRECTORY] collapse state (web `isGroupCollapsed`). */
@@ -182,6 +184,8 @@ data class SessionListUiState(
     val hasLoaded: Boolean,
     /** Last refresh failed — show the offline banner over snapshot data. */
     val isOffline: Boolean,
+    /** Groups floated to the top by the user (web `groupSettings.pinned`), for the group menu's wording. */
+    val groupPinnedKeys: Set<String> = emptySet(),
     /** Live search-box text; blank = no filtering/ranking. */
     val searchQuery: String = "",
     /** Transient unread lens (web parity: not a persisted preference). */
@@ -243,6 +247,7 @@ private data class SelectionSnapshot(
     val searchQuery: String,
     val selectedSessionId: String?,
     val overrides: Map<String, Boolean>,
+    val groupDisplay: GroupDisplaySettings = GroupDisplaySettings(),
     val activeSessionsOnly: Boolean = false,
     val statusFilter: SessionListStatus = SessionListStatus.All,
     val unreadOnly: Boolean = false,
@@ -289,6 +294,8 @@ class SessionListViewModel(
     private val displayPrefs: SessionDisplayPrefs? = null,
     /** Group-collapse overrides; null keeps them in-memory (tests). */
     private val groupCollapsePrefs: SessionGroupCollapsePrefs? = null,
+    /** Per-group pin and renamed display name (web `groupSettings`); null keeps them in-memory (tests). */
+    private val groupDisplayPrefs: SessionGroupDisplayPrefs? = null,
     /** Current clock zone; resolved for every date derivation, including after resume. */
     private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
     /**
@@ -336,6 +343,7 @@ class SessionListViewModel(
     /** Counts the minutes while any job runs: a job turns stale with no event to tell, so what floats is worked out again on each tick. */
     private val clockTick = MutableStateFlow(0L)
     private val collapseOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    private val groupDisplay = MutableStateFlow(GroupDisplaySettings())
     private val isRefreshing = MutableStateFlow(false)
     private val isOffline = MutableStateFlow(false)
     private val hasRefreshedOnce = MutableStateFlow(false)
@@ -507,6 +515,11 @@ class SessionListViewModel(
         groupCollapsePrefs?.let { prefs ->
             scope.launch { prefs.overrides(hubKey).collect { collapseOverrides.value = it } }
         }
+        // The group's pin and renamed name (web `groupSettings`): local
+        // writes echo through the store with the same value.
+        groupDisplayPrefs?.let { prefs ->
+            scope.launch { prefs.settings(hubKey).collect { groupDisplay.value = it } }
+        }
         scope.launch {
             combine(sessionStore.sessions, machineFilter) { _, filter -> filter }.collect { selected ->
                 // Validate against the current snapshot, not an older combined
@@ -551,14 +564,17 @@ class SessionListViewModel(
             combine(machineFilter, searchQuery, selectedSessionId) { filter, query, selected ->
                 Triple(filter, query, selected)
             },
-            combine(collapseOverrides, showActiveSessionsOnly) { overrides, displayActiveOnly ->
-                overrides to displayActiveOnly
+            combine(
+                combine(collapseOverrides, groupDisplay) { overrides, display -> overrides to display },
+                showActiveSessionsOnly,
+            ) { (overrides, display), displayActiveOnly ->
+                Triple(overrides, display, displayActiveOnly)
             },
             combine(statusFilter, unreadOnly) { status, unread ->
                 status to unread
             },
-        ) { (filter, query, selected), (overrides, displayActiveOnly), (status, unread) ->
-            SelectionSnapshot(filter, query, selected, overrides, displayActiveOnly, status, unread)
+        ) { (filter, query, selected), (overrides, display, displayActiveOnly), (status, unread) ->
+            SelectionSnapshot(filter, query, selected, overrides, display, displayActiveOnly, status, unread)
         },
         // Chrome quad carries the transient date-range lens alongside the
         // refresh/offline flags (batch13 C: web reads the unpersisted
@@ -588,6 +604,7 @@ class SessionListViewModel(
             searchQuery = selection.searchQuery,
             selectedSessionId = selection.selectedSessionId,
             collapseOverrides = selection.overrides,
+            groupDisplay = selection.groupDisplay,
             showActiveSessionsOnly = selection.activeSessionsOnly,
             isRefreshing = chrome.refreshing,
             isOffline = chrome.offline,
@@ -741,6 +758,31 @@ class SessionListViewModel(
         collapseOverrides.value = collapseOverrides.value + (key to next)
         val prefs = groupCollapsePrefs ?: return
         scope.launch { runCatching { prefs.setOverride(hubKey, key, next) } }
+    }
+
+    /**
+     * A group's renamed display name (web `renameGroup`): its own name, or
+     * null to go back to the directory's. Written locally first so the header
+     * says it at once; the store's echo carries the same value.
+     */
+    fun renameDirectoryGroup(key: String, name: String?) {
+        val trimmed = name?.trim()?.takeIf { it.isNotEmpty() }
+        val current = groupDisplay.value
+        val names = current.names.toMutableMap()
+        if (trimmed == null) names.remove(key) else names[key] = trimmed
+        groupDisplay.value = current.copy(names = names)
+        val prefs = groupDisplayPrefs ?: return
+        scope.launch { runCatching { prefs.setName(hubKey, key, trimmed) } }
+    }
+
+    /** Float a directory group above the rest (web `sessions.group.pin`), or stop. */
+    fun setDirectoryGroupPinned(key: String, pinned: Boolean) {
+        val current = groupDisplay.value
+        val pinnedKeys = current.pinned.toMutableSet()
+        if (pinned) pinnedKeys += key else pinnedKeys -= key
+        groupDisplay.value = current.copy(pinned = pinnedKeys)
+        val prefs = groupDisplayPrefs ?: return
+        scope.launch { runCatching { prefs.setPinned(hubKey, key, pinned) } }
     }
 
     /** Row action: park the watermark behind the current activity and pin the mark. */
@@ -953,6 +995,7 @@ class SessionListViewModel(
         searchQuery: String,
         selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean> = emptyMap(),
+        groupDisplay: GroupDisplaySettings = GroupDisplaySettings(),
         showActiveSessionsOnly: Boolean = false,
         isRefreshing: Boolean,
         isOffline: Boolean,
@@ -1122,10 +1165,12 @@ class SessionListViewModel(
                 isSearching = searchQuery.isNotBlank(),
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
+                groupDisplay = groupDisplay,
                 machineLabels = machineLabels,
                 order = order,
                 nowMs = nowMs,
             ),
+            groupPinnedKeys = groupDisplay.pinned,
             machineFilters = filters,
             activeMachineFilter = activeFilter,
             searchQuery = searchQuery,
@@ -1161,6 +1206,7 @@ class SessionListViewModel(
         isSearching: Boolean,
         selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean> = emptyMap(),
+        groupDisplay: GroupDisplaySettings = GroupDisplaySettings(),
         machineLabels: Map<String, String> = emptyMap(),
         order: SessionListOrder = SessionListOrder.Default,
         nowMs: () -> Long,
@@ -1172,6 +1218,7 @@ class SessionListViewModel(
                 isSearching = isSearching,
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
+                groupDisplay = groupDisplay,
                 machineLabels = machineLabels,
                 order = order,
                 nowMs = nowMs,
@@ -1218,6 +1265,7 @@ class SessionListViewModel(
         isSearching: Boolean,
         selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean>,
+        groupDisplay: GroupDisplaySettings,
         machineLabels: Map<String, String>,
         order: SessionListOrder,
         nowMs: () -> Long,
@@ -1235,11 +1283,21 @@ class SessionListViewModel(
             // last-message order for ties, whatever the list view says.
             SessionDirectoryGroups.groupRows(remaining, if (isSearching) SessionListOrder.Base else order)
         }
+        // Web `applyGroupDisplayNames` + `sortPinnedGroupsFirst`: a renamed
+        // group says its name, a pinned one floats to the top, both keeping
+        // the order they already have (the sort is stable).
+        val titled = groups.map { group ->
+            val custom = groupDisplay.names[group.key]
+            if (custom.isNullOrBlank()) group else group.copy(title = custom)
+        }
+        val ordered = if (groupDisplay.pinned.isEmpty()) titled else {
+            titled.sortedBy { if (it.key in groupDisplay.pinned) 0 else 1 }
+        }
 
         return buildList {
             if (globalPinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, globalPinned))
             buckets?.let { inProgressSection(it)?.let { add(it) } }
-            groups.forEach { group ->
+            ordered.forEach { group ->
                 // Multi-machine unfiltered view: disambiguate same-named
                 // directories across machines by suffixing the machine label
                 // (web `groupTitle`); single-machine, unknown, or blank labels
@@ -1251,6 +1309,7 @@ class SessionListViewModel(
                         kind = SessionSectionKind.DIRECTORY,
                         rows = group.rows,
                         title = title,
+                        displayName = group.title,
                         key = group.key,
                         collapsed = isGroupCollapsed(
                             key = group.key,

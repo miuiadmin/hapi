@@ -404,6 +404,15 @@
     <string name="sessions_search_no_results_hint">换个关键词，或清除搜索。</string>
     <string name="sessions_group_expand">展开分组</string>
     <string name="sessions_group_collapse">折叠分组</string>
+    <string name="sessions_group_more">更多操作</string>
+    <string name="sessions_group_pin">置顶分组</string>
+    <string name="sessions_group_unpin">取消置顶</string>
+    <string name="sessions_group_rename">重命名分组</string>
+    <string name="sessions_group_copy_path">复制路径</string>
+    <string name="sessions_group_rename_title">重命名分组</string>
+    <string name="sessions_group_rename_placeholder">分组名称</string>
+    <string name="sessions_group_rename_save">保存</string>
+    <string name="sessions_group_rename_hint">仅修改显示名称，目录（%1$s）不变。清空后保存可恢复默认名称。</string>
     <string name="sessions_unread_empty_title">没有未读会话</string>
     <string name="sessions_unread_empty_hint">全部读完了，有新活动时会出现在这里。</string>
     <string name="sessions_active_empty_title">没有活跃会话</string>
@@ -1069,6 +1078,11 @@
     <string name="chat_goal_banner_entered">目标模式</string>
     <string name="chat_goal_banner_exited">目标模式已退出</string>
     <string name="chat_goal_banner_cleared">目标模式已结束</string>
+    <string name="chat_async_questions_title">待回复</string>
+    <string name="chat_async_questions_hint">这些是可选问题，Agent 可以继续工作。请在这里回复，或忽略不再需要的问题。</string>
+    <string name="chat_quota_used">已用 %1$d%%</string>
+    <string name="chat_quota_resets_in">还有 %1$s 重置</string>
+    <string name="chat_quota_resets_soon">即将重置</string>
     <string name="chat_concise_view_enable">简约模式：只显示你的消息和最终回复</string>
     <string name="chat_concise_view_disable">显示完整对话</string>
     <string name="chat_translate_input_off">停止翻译我的消息</string>
@@ -1675,6 +1689,28 @@
     <string name="settings_spawn_permission_mode">默认权限模式</string>
     <string name="settings_spawn_model">默认模型</string>
     <string name="settings_spawn_model_desc">所选智能体的默认模型 id（按风味；失焦后保存）。新建会话与对等 spawn 未指定 model 时使用。</string>
+    <!-- hub 清单里的模型在这台机器上用不了的原因(web `modelCatalog.reason.*`),和已不在列表里的那一行(web `newSession.claudeModel.notListed`)。 -->
+    <string name="model_catalog_reason_bad_key">钥匙不对</string>
+    <string name="model_catalog_reason_unreachable">这台机器连不上</string>
+    <string name="model_catalog_reason_unavailable">这台机器用不了</string>
+    <string name="model_catalog_reason_machine_offline">那台机器不在线</string>
+    <string name="model_catalog_reason_machine_old_runner">那台机器的 hapi 要升级</string>
+    <string name="model_catalog_reason_started_before_catalog">这个会话是升级前开的，重开一次之后才能切到其他网关的模型</string>
+    <string name="model_catalog_reason_started_locally">这个会话是在终端里续开的，重开一次之后才能切到其他网关的模型</string>
+    <string name="model_catalog_reason_model_missing">网关最近没有列出这个模型</string>
+    <string name="model_catalog_reason_catalog_unavailable">模型清单这会儿答不了。稍后再试，或者先选这台机器自己的模型。</string>
+    <string name="model_catalog_fallback_title">跑在别的模型上，不是原定的那个</string>
+    <string name="model_catalog_fallback_body">这次是在 %1$s 上跑的，原定是 %2$s（%3$s）。</string>
+    <string name="model_catalog_fallback_model_on_gateway">%2$s 的 %1$s</string>
+    <string name="model_catalog_fallback_machine_default">这台机器自己的默认模型</string>
+    <string name="model_catalog_plan_stale_title">模型清单变了，重开后生效</string>
+    <string name="model_catalog_plan_stale_body">这个会话还按清单变之前的样子在跑，因为改动没能交给它的进程（%1$s）。重开一次，就按现在的清单跑。</string>
+    <string name="model_catalog_plan_stale_reason_gateway_changed">它的网关换了地址或没了，或者清单被停用了</string>
+    <string name="model_catalog_plan_stale_reason_push_failed">它的进程没收下新的配置</string>
+    <string name="model_catalog_notice_dismiss">忽略</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">选中的模型现在用不了（%1$s）。换一个模型。</string>
+    <string name="new_session_model_not_listed">已不在列表中</string>
 
     <!-- Multi-URL failover & weak-network UX (OPT-20 + OPT-27). -->
     <string name="settings_save">保存</string>

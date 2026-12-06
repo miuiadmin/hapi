@@ -340,6 +340,23 @@ export class ApiTimeoutError extends Error {
 export const WRITE_REQUEST_TIMEOUT_MS = 30_000
 
 /**
+ * How long the page waits for the hub's answer to a model picked for a session
+ * (`setModel`). Longer than an ordinary write, by the hub's own longest ordinary
+ * path for it: first up to 4 s for the session's process to say what it can do
+ * with the hub's model catalog (`SyncEngine.CAPABILITY_WAIT_MS`, in
+ * `hub/src/sync/syncEngine.ts`; only a process that has not said yet is waited
+ * for), then the SetSessionConfig RPC the hub waits 30 s for
+ * (`DEFAULT_RPC_TIMEOUT_MS`, in `shared/src/rpcMethods.ts`). The session's process
+ * answers once it has taken the plan in — it does not wait for the Claude Code
+ * restart that the next prompt starts — so only a process that is slow to answer at
+ * all takes the hub past 30 s; when it does, a page that had given up at the
+ * ordinary 30 s said "no answer" of a switch that landed a moment later. The two numbers are mirrored here: change
+ * them together. (`setModelReasoningEffort` and `setEffort` are not picks and keep
+ * the ordinary timeout.)
+ */
+export const MODEL_SWITCH_TIMEOUT_MS = 40_000
+
+/**
  * Default timeout for read requests (GET / HEAD). Prevents half-open or stalled connections
  * from hanging indefinitely; callers streaming or downloading large exports may pass `timeoutMs: null`.
  */
@@ -638,6 +655,29 @@ export class ApiClient {
         pool.reportFailure(origin ?? undefined, error)
     }
 
+    /**
+     * Notes with the endpoint pool what a failed request's answer says of the
+     * origin it came through: the whole of what that request tells the pool,
+     * told once. A 5xx the hub answers with its error body (`{ error, code? }`,
+     * as when it cannot say what state the model list is in) is the hub up and
+     * answering: the origin carried the answer, and it is a success of the
+     * transport, not a failure. The settings page asks for that state every 5
+     * s, and three of those answers in a row must not move the page to another
+     * entry, and back, re-opening both event streams with each move. A 5xx with
+     * any other body (a proxy's page, or nothing) is the origin failing, as
+     * before. The answer is the error the caller gets either way. The two blob
+     * readers, which do not go through `request`, tell it the same way from the
+     * body of a 5xx: a session whose machine is offline is answered 503 for
+     * each of its generated images.
+     */
+    private noteFailedAnswer(origin: string | null, status: number, body: string): void {
+        if (isTransportFailureStatus(status) && parseErrorDisplay(body) !== undefined) {
+            this.resolvePool()?.reportSuccess(origin ?? undefined)
+            return
+        }
+        this.noteTransportResponse(origin, status)
+    }
+
     private buildUrl(path: string, transportOrigin?: string | null): string {
         const origin = transportOrigin !== undefined ? transportOrigin : this.getActiveTransportOrigin()
         if (!origin) {
@@ -682,15 +722,17 @@ export class ApiClient {
         const requestOrigin = this.getActiveTransportOrigin()
         // The wait covers the answer's body too: headers that arrive and a body that does not is no answer.
         const wait = beginWait(signal, waitMs, !changesSomething)
+        // Set once a failed answer was noted with its status. The pool hears of a failed request once, from the answer: the
+        // error thrown for that answer says nothing the status has not said, and told again it made one request two failures.
+        let failureNoted = false
         try {
             const res = await fetchThroughAuthProxy(this.buildUrl(path, requestOrigin), {
                 ...rest,
                 headers,
                 ...(wait.signal ? { signal: wait.signal } : {})
             })
-            this.noteTransportResponse(requestOrigin, res.status)
-
             if (res.status === 401) {
+                this.noteTransportResponse(requestOrigin, res.status)
                 wait.stopWaiting()
                 if (attempt === 0 && this.onUnauthorized) {
                     const refreshed = await this.onUnauthorized(rest.keepalive ? { keepalive: true } : undefined)
@@ -704,6 +746,8 @@ export class ApiClient {
 
             if (!res.ok) {
                 const body = await res.text().catch(() => '')
+                this.noteFailedAnswer(requestOrigin, res.status, body)
+                failureNoted = true
                 const code = parseErrorCode(body)
                 throw new ApiError(
                     `HTTP ${res.status} ${res.statusText}: ${body}`,
@@ -713,11 +757,14 @@ export class ApiClient {
                 )
             }
 
+            this.noteTransportResponse(requestOrigin, res.status)
             return await res.json() as T
         } catch (error) {
             // A browser rejects an aborted fetch with its own AbortError; the wait running out is told apart here.
             const thrown = wait.gaveUp() ? new ApiTimeoutError(method, waitMs as number) : error
-            this.noteTransportError(requestOrigin, thrown)
+            // The failed answer was noted with its status. An answer whose status came and whose body did not was not: that
+            // is the failure counted here, as a request the line did not carry is.
+            if (!failureNoted) this.noteTransportError(requestOrigin, thrown)
             throw thrown
         } finally {
             wait.stopWaiting()
@@ -1494,13 +1541,16 @@ export class ApiClient {
         const requestOrigin = this.getActiveTransportOrigin()
         const url = this.buildUrl(`/api/sessions/${encodeURIComponent(sessionId)}/generated-images/${encodeURIComponent(imageId)}`, requestOrigin)
         const wait = beginWait(signal, waitMs, true)
+        // Set once the answer was noted with its status: the pool hears of a failed request once, not again as the error thrown for it.
+        let failureNoted = false
         try {
             const fetchInit: RequestInit = {
                 headers,
                 ...(wait.signal ? { signal: wait.signal } : {})
             }
             let res = await fetchThroughAuthProxy(url, fetchInit)
-            this.noteTransportResponse(requestOrigin, res.status)
+            // A 5xx is told to the pool once its body is read (below): whether it is the hub's own answer is in the body.
+            if (!isTransportFailureStatus(res.status)) this.noteTransportResponse(requestOrigin, res.status)
             // Hub returns ETag + immutable Cache-Control (#927). Default fetch cache stores 200
             // responses so remounts avoid RPC; on 304 the body is empty — read from cache.
             if (res.status === 304) {
@@ -1516,13 +1566,17 @@ export class ApiClient {
             }
             if (!res.ok) {
                 const body = await res.text().catch(() => undefined)
+                // A 5xx with the hub's own error body (a session whose machine is offline: 503 `rpc_target_missing`) is the hub
+                // answering, and the entry carried it — told as `request` tells it, from the body.
+                if (isTransportFailureStatus(res.status)) this.noteFailedAnswer(requestOrigin, res.status, body ?? '')
+                failureNoted = true
                 const code = body ? parseErrorCode(body) : undefined
                 throw new ApiError(`HTTP ${res.status}`, res.status, code, body)
             }
             return await res.blob()
         } catch (error) {
             const thrown = wait.gaveUp() ? new ApiTimeoutError('GET', waitMs as number) : error
-            this.noteTransportError(requestOrigin, thrown)
+            if (!failureNoted) this.noteTransportError(requestOrigin, thrown)
             throw thrown
         } finally {
             wait.stopWaiting()
@@ -2158,12 +2212,16 @@ export class ApiClient {
         model: { provider: string; modelId: string } | string | null,
         options?: { effort: string | null }
     ): Promise<void> {
+        // Past the hub's longest ordinary path for a pick, which is past the ordinary write timeout (`MODEL_SWITCH_TIMEOUT_MS`).
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model`, {
             method: 'POST',
-            body: JSON.stringify(options ? { model, effort: options.effort } : { model })
+            body: JSON.stringify(options ? { model, effort: options.effort } : { model }),
+            timeoutMs: MODEL_SWITCH_TIMEOUT_MS
         })
     }
 
+    // Not a model pick: the hub sends this config to the session's process at once, waits for it as long as the page does
+    // (`DEFAULT_RPC_TIMEOUT_MS` = `WRITE_REQUEST_TIMEOUT_MS`), and nothing is restarted for it.
     async setModelReasoningEffort(sessionId: string, modelReasoningEffort: string | null): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model-reasoning-effort`, {
             method: 'POST',
@@ -2171,6 +2229,7 @@ export class ApiClient {
         })
     }
 
+    // Not a model pick either; see `setModelReasoningEffort`.
     async setEffort(sessionId: string, effort: string | null): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/effort`, {
             method: 'POST',
@@ -2368,6 +2427,52 @@ export class ApiClient {
                 body: '{}',
                 timeoutMs: 60_000,
             }
+        )
+    }
+
+    /**
+     * Changes a gateway's address. The hub refuses (409, `gateway-exists`) while another gateway
+     * already has that address.
+     */
+    async setModelCatalogSourceAddress(sourceId: string, baseUrl: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}`,
+            {
+                method: 'PATCH',
+                body: JSON.stringify({ baseUrl }),
+            }
+        )
+    }
+
+    /** Deletes a gateway and its models; the hub refuses (409, `gateway-in-use`) while a machine holds its key. */
+    async deleteModelCatalogSource(sourceId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/sources/${encodeURIComponent(sourceId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
+    /** Forgets a machine's record in the list (one the hub no longer knows). */
+    async deleteModelCatalogMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/machines/${encodeURIComponent(machineId)}`,
+            { method: 'DELETE' }
+        )
+    }
+
+    /** The owner confirmed that the list could not be read; only then does the hub write into a new list. */
+    async acknowledgeModelCatalogUnreadable(): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog/unreadable/acknowledge', {
+            method: 'POST',
+            body: '{}',
+        })
+    }
+
+    /** Deletes a model of the list. */
+    async deleteModelCatalogModel(modelId: string): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>(
+            `/api/model-catalog/models/${encodeURIComponent(modelId)}`,
+            { method: 'DELETE' }
         )
     }
 
@@ -2876,6 +2981,8 @@ export class ApiClient {
         }
         const requestOrigin = this.getActiveTransportOrigin()
         const wait = beginWait(signal, waitMs, true)
+        // Set once the answer was noted with its status: the pool hears of a failed request once, not again as the error thrown for it.
+        let failureNoted = false
         try {
             const response = await fetchThroughAuthProxy(
                 this.buildUrl(path, requestOrigin),
@@ -2884,7 +2991,8 @@ export class ApiClient {
                     ...(wait.signal ? { signal: wait.signal } : {})
                 }
             )
-            this.noteTransportResponse(requestOrigin, response.status)
+            // A 5xx is told to the pool once its body is read (below): whether it is the hub's own answer is in the body.
+            if (!isTransportFailureStatus(response.status)) this.noteTransportResponse(requestOrigin, response.status)
             if (response.status === 401 && attempt === 0 && this.onUnauthorized) {
                 wait.stopWaiting()
                 const refreshed = await this.onUnauthorized()
@@ -2894,12 +3002,19 @@ export class ApiClient {
                 }
             }
             if (!response.ok) {
+                if (isTransportFailureStatus(response.status)) {
+                    // Told as `request` tells it, from the body: a 5xx with the hub's own error body is the hub answering,
+                    // and the entry carried it.
+                    const body = await response.text().catch(() => '')
+                    this.noteFailedAnswer(requestOrigin, response.status, body)
+                }
+                failureNoted = true
                 throw new ApiError(`${errorLabel} (${response.status})`, response.status)
             }
             return await response.blob()
         } catch (error) {
             const thrown = wait.gaveUp() ? new ApiTimeoutError('GET', waitMs as number) : error
-            this.noteTransportError(requestOrigin, thrown)
+            if (!failureNoted) this.noteTransportError(requestOrigin, thrown)
             throw thrown
         } finally {
             wait.stopWaiting()

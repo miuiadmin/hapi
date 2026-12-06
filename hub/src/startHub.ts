@@ -6,7 +6,8 @@ import type { NotificationChannel } from './notifications/notificationTypes'
 import { HappyBot } from './telegram/bot'
 import { startWebServer } from './web/server'
 import { ModelRelayService } from './relay/modelRelay'
-import { takeStoredKeysOutOfCatalog } from './config/modelCatalog'
+import { takeStoredKeysOutOfCatalogOnStart } from './config/modelCatalog'
+import { getSettingsFile, hubDataDirAtStart, waitForLeftoverSettingsLock } from './config/settings'
 import { getOrCreateJwtSecret } from './config/jwtSecret'
 import { getOrCreateOwnerId } from './config/ownerId'
 import { createSocketServer } from './socket/server'
@@ -113,6 +114,11 @@ export interface StartHubOptions {
 export async function startHub(options: StartHubOptions = {}): Promise<HubInstance> {
     console.log('HAPI Hub starting...')
 
+    // A hub that was killed while writing its settings leaves the lock on settings.json behind, and it only counts as
+    // stale after the lock's threshold; the first thing a start does with the settings is take that lock. Wait such a
+    // leftover out before anything needs it, so a hub restarted within seconds (systemd) does not die at start.
+    await waitForLeftoverSettingsLock(hubDataDirAtStart(), (message) => console.log(`[Hub] ${message}`))
+
     let syncEngine: SyncEngine | null = null
     let happyBot: HappyBot | null = null
     let webServer: BunServer<WebSocketData> | null = null
@@ -125,7 +131,16 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     const relayApiDomain = process.env.HAPI_RELAY_API || 'relay.hapi.run'
     const relayFlag = resolveRelayFlag(options.args ?? process.argv)
     const officialWebUrl = process.env.HAPI_OFFICIAL_WEB_URL || 'https://app.hapi.run'
-    const config = await createConfiguration()
+    let config: Awaited<ReturnType<typeof createConfiguration>>
+    try {
+        config = await createConfiguration()
+    } catch (error) {
+        // The first thing a start does with the settings file is take its lock; said here as the step it is, with the file.
+        throw new Error(
+            `[Hub] The hub could not start: loading its configuration from ${getSettingsFile(hubDataDirAtStart())} failed (${error instanceof Error ? error.message : String(error)})`,
+            { cause: error }
+        )
+    }
     const baseCorsOrigins = normalizeOrigins(config.corsOrigins)
     const relayCorsOrigin = normalizeOrigin(officialWebUrl)
     const corsOrigins = relayFlag.enabled
@@ -220,14 +235,16 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     })
 
     // A catalog stored by an earlier version of the hub holds keys. They are taken out here, once,
-    // before anything reads the catalog: a key stays on the machine that holds it.
+    // before anything reads the catalog: a key stays on the machine that holds it. A failure is tried
+    // once more; when it stays it is said at error level and the catalog is not served (see below).
+    let catalogStart: 'served' | 'broken' = 'served'
     if (config.dataDir) {
-        try {
-            const taken = await takeStoredKeysOutOfCatalog(config.dataDir)
-            if (taken > 0) console.log(`[MODEL CATALOG] took ${taken} stored key(s) out of the catalog; keys stay on the machines that hold them`)
-        } catch (error) {
-            console.warn(`[MODEL CATALOG] could not take the stored keys out of the catalog: ${error instanceof Error ? error.message : String(error)}`)
-        }
+        const takenOut = await takeStoredKeysOutOfCatalogOnStart(config.dataDir, {
+            taken: (count) => console.log(`[MODEL CATALOG] took ${count} stored key(s) out of the catalog; keys stay on the machines that hold them`),
+            warn: (message) => console.warn(message),
+            error: (message) => console.error(message),
+        })
+        if (!takenOut) catalogStart = 'broken'
     }
 
     syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
@@ -304,9 +321,19 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     const modelRelay = new ModelRelayService({
         isKnownMachine: (machineId) => Boolean(syncEngine?.getMachine(machineId)),
         ...(config.dataDir ? { dataDir: config.dataDir } : {}),
+        // What the relay wants said out loud (calls failing in numbers, a machine online without
+        // its relay socket) goes out as the hub's other notifications do; `HAPI_MODEL_RELAY_ALERTS`
+        // turns it off, and a hub with no channel for it hears it on the console only.
+        ...(notificationHub ? { notify: (message: string) => notificationHub.sendHubAlert(message) } : {}),
     })
     syncEngine.setModelRelay(modelRelay)
     modelRelay.startTimers()
+    // The model catalog is read before anything can connect: the relay is handed the gateways with it, so a
+    // runner's relay socket that opens first finds them, and the first machine that registers is answered
+    // from the catalog (the older per-machine configuration steps aside from the first heartbeat on).
+    const modelCatalog = syncEngine.getModelCatalog()
+    if (catalogStart === 'broken') modelCatalog.markBroken('migration-failed')
+    await modelCatalog.ensureLoaded()
     webServer = await startWebServer({
         modelRelay,
         getSyncEngine: () => syncEngine,

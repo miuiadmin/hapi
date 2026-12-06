@@ -24,8 +24,10 @@ const mocks = vi.hoisted(() => ({
     codexModelsLoading: false,
     agyModelsLoading: false,
     agyModels: [{ modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' }],
-    dshModels: [] as Array<{ modelId: string; name?: string }>,
+    dshModels: [] as Array<{ modelId: string; name?: string; available?: boolean; unavailableReason?: string; sourceId?: string; sourceName?: string }>,
+    dshCatalogRevision: undefined as number | undefined,
     dshModelsLoading: false,
+    dshModelsError: null as string | null,
     directoryExists: undefined as boolean | undefined,
     copilotModels: [] as Array<{ modelId: string; name?: string }>,
     copilotModelsLoading: false,
@@ -45,6 +47,7 @@ const mocks = vi.hoisted(() => ({
     piModelsLoading: false,
     piModelsError: null as string | null,
     claudeModels: [] as ClaudeModelSummary[],
+    claudeCatalogRevision: undefined as number | undefined,
     nextModelValue: 'gpt-5.6-terra',
     refetchSessions: vi.fn(),
     addToast: vi.fn()
@@ -131,14 +134,15 @@ vi.mock('@/hooks/queries/useAgyModels', () => ({
     })
 }))
 vi.mock('@/hooks/queries/useClaudeModels', () => ({
-    useClaudeModels: () => ({ availableModels: mocks.claudeModels })
+    useClaudeModels: () => ({ availableModels: mocks.claudeModels, catalogRevision: mocks.claudeCatalogRevision })
 }))
 vi.mock('@/hooks/queries/useDshModels', () => ({
     useDshModelsForMachine: () => ({
         availableModels: mocks.dshModels,
+        catalogRevision: mocks.dshCatalogRevision,
         currentModelId: null,
         isLoading: mocks.dshModelsLoading,
-        error: null
+        error: mocks.dshModelsError
     }),
     useDshModelsForSession: () => ({
         availableModels: mocks.dshModels,
@@ -320,7 +324,8 @@ vi.mock('./EffortField', () => ({
 vi.mock('./ModelSelector', () => ({
     ModelSelector: (props: {
         model: string
-        options?: Array<{ value: string; label: string }>
+        options?: Array<{ value: string; label: string; disabled?: boolean }>
+        error?: string | null
         onModelChange: (model: string) => void
     }) => (
         <>
@@ -328,6 +333,9 @@ vi.mock('./ModelSelector', () => ({
                 {props.model}
             </button>
             <div data-testid="model-options">{props.options?.map((option) => option.label).join(',')}</div>
+            <div data-testid="model-options-disabled">{props.options?.filter((option) => option.disabled).map((option) => option.value).join(',')}</div>
+            {/* What the real selector says under its list when the list could not be read, or the chosen model cannot be used. */}
+            {props.error ? <div data-testid="model-error">{props.error}</div> : null}
         </>
     )
 }))
@@ -377,6 +385,7 @@ function renderWithQuery(ui: ReactElement) {
     const result = render(wrap(ui))
     return {
         ...result,
+        client,
         rerender: (node: ReactElement) => result.rerender(wrap(node))
     }
 }
@@ -419,6 +428,11 @@ describe('NewSession launch preferences', () => {
         mocks.piModelsLoading = false
         mocks.piModelsError = null
         mocks.claudeModels = []
+        mocks.claudeCatalogRevision = undefined
+        mocks.dshModelsError = null
+        mocks.dshModelsLoading = false
+        mocks.dshCatalogRevision = undefined
+        mocks.dshModels = []
         mocks.nextModelValue = 'gpt-5.6-terra'
         mocks.refetchSessions.mockReset()
         mocks.refetchSessions.mockResolvedValue(undefined)
@@ -785,6 +799,241 @@ describe('NewSession launch preferences', () => {
             'Opus 5.5',
             'Opus 4.7',
         ])
+    })
+
+    it('says in the page\'s words when the hub refuses a model it cannot use now, stays in the form and reads the model list again', async () => {
+        // The machine that holds the gateway's key went away after the form drew its list: the hub refuses the session (409, model_unavailable).
+        mocks.claudeModels = [
+            { value: 'default', displayName: 'Default (recommended)' },
+            { value: 'src_home001:glm-5.4', displayName: 'GLM-5.4', sourceId: 'src_home001', sourceName: 'Home gateway', available: true },
+        ]
+        savePreferredAgent('claude')
+        savePreferredLaunchSettings('machine-1', 'claude', {
+            model: 'src_home001:glm-5.4', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default'
+        })
+        const body = JSON.stringify({ error: 'This model cannot be used on this machine (machine-offline)', code: 'model_unavailable', reasonCode: 'machine-offline' })
+        mocks.spawnSession.mockRejectedValueOnce(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'model_unavailable', body))
+
+        const view = renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        // A picker's copy of the machine's list, as another page left it.
+        view.client.setQueryData(queryKeys.machineClaudeModels('machine-1'), { success: true, availableModels: [] })
+        // The form's model field is stubbed in this suite: it shows the value it holds, and the labels it offers.
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('src_home001:glm-5.4'))
+        expect(screen.getByTestId('model-options')).toHaveTextContent('GLM-5.4')
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledTimes(1))
+        expect(await screen.findByText('modelCatalog.reason.machineOffline')).toBeInTheDocument()
+        expect(screen.queryByText(/HTTP 409/)).toBeNull()
+        expect(screen.queryByText(/machine-offline\)/)).toBeNull()
+        // Still in the form, with nothing created.
+        expect(mocks.onSuccess).not.toHaveBeenCalled()
+        expect(screen.getByTestId('create')).toBeInTheDocument()
+        // The list is asked for again, so the row that went out of reach says so.
+        await waitFor(() => expect(view.client.getQueryState(queryKeys.machineClaudeModels('machine-1'))?.isInvalidated).toBe(true))
+    })
+
+    it('does not let a session be created on a model the machine cannot use now, and says why until another is picked', async () => {
+        // The list came back from the hub with a row that is out of reach: the machine holding its gateway's key is away.
+        mocks.claudeCatalogRevision = 7
+        mocks.claudeModels = [
+            { value: 'default', displayName: 'Default (recommended)' },
+            { value: 'src_home001:glm-5.4', displayName: 'GLM-5.4', sourceId: 'src_home001', sourceName: 'Home gateway', available: true },
+            { value: 'src_work0001:qwen4-max', displayName: 'Qwen4 Max', sourceId: 'src_work0001', sourceName: 'Work gateway', available: false, unavailableReason: 'machine-offline' },
+        ]
+        mocks.nextModelValue = 'src_home001:glm-5.4'
+        savePreferredAgent('claude')
+        savePreferredLaunchSettings('machine-1', 'claude', {
+            model: 'src_work0001:qwen4-max', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default'
+        })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('src_work0001:qwen4-max'))
+        // The form would only be refused (409); it says so instead, and Create waits.
+        // The row itself is greyed (the real selector shows its reason beside it); under the list the form says why Create waits.
+        await waitFor(() => expect(screen.getByTestId('model-options-disabled')).toHaveTextContent('src_work0001:qwen4-max'))
+        await waitFor(() => expect(screen.getByTestId('create')).toBeDisabled())
+        expect(screen.getByTestId('model-error')).toHaveTextContent('newSession.model.outOfReach')
+
+        // Another model picked: Create is back, and nothing more is said.
+        fireEvent.click(screen.getByTestId('model'))
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        await waitFor(() => expect(screen.queryByTestId('model-error')).toBeNull())
+        expect(mocks.spawnSession).not.toHaveBeenCalled()
+    })
+
+    it('says so in its own words when the hub could not start a new session on a catalog model because its list could not answer', async () => {
+        // 409 model_unavailable with `catalog-unavailable`: not a thing with the machine — the list could not be asked,
+        // or answered with nothing to start with. The sentence tells what to do instead.
+        const body = JSON.stringify({ error: 'This model cannot be used on this machine (catalog-unavailable)', code: 'model_unavailable', reasonCode: 'catalog-unavailable' })
+        mocks.spawnSession.mockRejectedValueOnce(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'model_unavailable', body))
+        savePreferredAgent('claude')
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        expect(await screen.findByText('modelCatalog.reason.catalogUnavailable')).toBeInTheDocument()
+        expect(screen.queryByText('modelCatalog.reason.unavailable')).toBeNull()
+        expect(screen.queryByText(/catalog-unavailable\)/)).toBeNull()
+    })
+
+    it('does not move a remembered dsh model the machine cannot use now to Default behind the user\'s back, and the form says why', async () => {
+        // The dsh half of the Claude case above: the same form, the same situation (a remembered model of the list
+        // whose gateway's key is on a machine that is away just now). The pick stays where the owner left it, the row
+        // is greyed, Create waits, and the form says why.
+        mocks.dshCatalogRevision = 7
+        mocks.dshModels = [
+            { modelId: '["hapi-aaaaaaaa","made-up-big"]', name: 'Made-up Big', sourceId: 'src_aaaaaaaa', sourceName: 'Home gateway', available: true },
+            { modelId: '["hapi-bbbbbbbb","made-up-small"]', name: 'Made-up Small', sourceId: 'src_bbbbbbbb', sourceName: 'Work gateway', available: false, unavailableReason: 'machine-offline' },
+        ]
+        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'dsh-session' })
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        // Let the list settle: the old form put the pick back to Default as soon as the list arrived.
+        await waitFor(() => expect(screen.getByTestId('model-options-disabled')).toHaveTextContent('["hapi-bbbbbbbb","made-up-small"]'))
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('["hapi-bbbbbbbb","made-up-small"]'))
+        await waitFor(() => expect(screen.getByTestId('create')).toBeDisabled())
+        expect(screen.getByTestId('model-error')).toHaveTextContent('newSession.model.outOfReach')
+        expect(screen.queryByTestId('model-error')).not.toHaveTextContent('loadFailed')
+        expect(mocks.spawnSession).not.toHaveBeenCalled()
+    })
+
+    it('puts a remembered dsh model the list no longer has back to Default', async () => {
+        // A pair the answering list does not offer at all (the gateway was removed): nothing to keep.
+        mocks.dshCatalogRevision = 7
+        mocks.dshModels = [
+            { modelId: '["hapi-aaaaaaaa","made-up-big"]', name: 'Made-up Big', sourceId: 'src_aaaaaaaa', sourceName: 'Home gateway', available: true },
+        ]
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('model-options')).toHaveTextContent('Made-up Big'))
+        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('auto'))
+        expect(screen.queryByTestId('model-error')).toBeNull()
+    })
+
+    it('shows a remembered dsh model of the list as a row of its own while the list cannot be read, so the field does not read Default for a create that goes out with it', async () => {
+        // The dsh half of the case above: the machine's dsh models could not be listed (its runner away), and the
+        // launch default remembers a model of the list. A select shows its first row's label for a selection no row
+        // has: the field read "Default" while Create sent the remembered pair.
+        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'dsh-session' })
+        mocks.dshModelsError = 'Not connected'
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        // The row says the model, taken out of the pair, right after Default.
+        await waitFor(() => expect(screen.getByTestId('model-options')).toHaveTextContent('Default,made-up-small'))
+        expect(screen.getByTestId('model-options')).not.toHaveTextContent('hapi-bbbbbbbb')
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        // The create goes out with what the field shows: the remembered pair.
+        await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('dsh-session'))
+        expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({ agent: 'dsh', model: '["hapi-bbbbbbbb","made-up-small"]' }))
+    })
+
+    it('shows a remembered dsh model of the list as a row of its own while the list is still loading, and Create waits for the list', async () => {
+        // The answer is on its way (nothing has answered, nothing failed): the row is there for those seconds too, so the
+        // field does not read Default meanwhile; the list's own rows take over once it answers, and Create waits for it.
+        mocks.dshModelsLoading = true
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('model-options')).toHaveTextContent('Default,made-up-small'))
+        expect(screen.getByTestId('model-options')).not.toHaveTextContent('hapi-bbbbbbbb')
+        await waitFor(() => expect(screen.getByTestId('create')).toBeDisabled())
+        expect(screen.getByTestId('model')).toHaveTextContent('made-up-small')
+        expect(mocks.spawnSession).not.toHaveBeenCalled()
+    })
+
+    it('keeps the hub\'s sentence for any other refusal of a new session', async () => {
+        mocks.spawnSession.mockRejectedValueOnce(new Error('Workspace root not allowed'))
+        savePreferredAgent('claude')
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.click(screen.getByTestId('create'))
+
+        expect(await screen.findByText('Workspace root not allowed')).toBeInTheDocument()
     })
 
     it('drops a launch effort the newly picked Claude model does not offer', async () => {

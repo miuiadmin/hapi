@@ -11,7 +11,8 @@ import { withBotCliAllowedTools } from '@/modules/bot/allowedTools';
 import { isBotSession } from '@/modules/bot/replyVia';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings';
-import { filterClaudeLaunchEnv, readSessionLaunchFromEnv } from '@/agentModelConfig/sessionLaunch';
+import { filterClaudeLaunchEnv, readSessionLaunch } from '@/agentModelConfig/sessionLaunch';
+import { sweepStaleSessionFiles } from '@/agentModelConfig/staleSessionFiles';
 import { onTurnAborted } from '@/agentModelConfig/turnAbort';
 import {
     SessionModelProxy,
@@ -19,7 +20,7 @@ import {
     extractClaudeProxyUpstream,
 } from '@/agentModelConfig/sessionProxy';
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog';
-import { resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution';
+import { hubEntriesFromEnv, resolveLaunchForThisWrapper } from '@/agentModelConfig/launchResolution';
 import { forwardClaudeAutoCompactionStart } from './utils/autoCompactionHook';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
 import type { Session } from './session';
@@ -67,10 +68,19 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     logger.debugLargeJson('[START] HAPI process started', getEnvironmentInfo());
     logger.debug(`[START] Options: startedBy=${startedBy}, startingMode=${options.startingMode}`);
 
-    // Read and immediately remove HAPI_MODEL_LAUNCH before any child is spawned. The hub's plan carries no key;
+    // Read the hub's plan before any child is spawned. The runner put it on this process's standard input
+    // (never in its environment, which the OS keeps readable for as long as the process lives), ended it,
+    // and said so in the environment; started any other way nothing is read. The hub's plan carries no key;
     // the one thing it may need of this machine (Claude Code's own key) is read into this process's memory here.
-    const initialLaunch = await readSessionLaunchFromEnv();
+    const initialLaunch = await readSessionLaunch();
+    if (startedBy === 'runner') {
+        // Housekeeping: what wrappers that were killed left under the runner state dir (never throws, never waits).
+        void sweepStaleSessionFiles();
+    }
     const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
+    // The hub's entries the runner named for this session (hub addresses, no secret): a call the entry it was
+    // built for cannot take goes on to the next one.
+    const hubEntries = hubEntriesFromEnv();
     let sessionModelProxy: SessionModelProxy | null = null;
     // A cancelled turn stops what the proxy is still fetching for it too (see turnAbort).
     onTurnAborted(() => { sessionModelProxy?.abortInFlight() });
@@ -80,7 +90,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             return rawEnv;
         }
         if (!sessionModelProxy) {
-            sessionModelProxy = await SessionModelProxy.start({ claude: upstream });
+            sessionModelProxy = await SessionModelProxy.start({ claude: upstream, ...(hubEntries ? { hubEntries } : {}) });
         } else {
             sessionModelProxy.setClaudeUpstream(upstream);
         }
@@ -103,17 +113,23 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     const initialState: AgentState = {};
     const initialModel = normalizeClaudeSessionModel(options.model);
     const initialEffort = normalizeClaudeSessionEffort(options.effort);
+    // Whether this wrapper can take the hub's plan is said by who started it, and said from the first
+    // metadata the session is reported with (see the capabilities write below for what it means).
+    const canTakeHubPlan = startedBy === 'runner';
+    const capabilitiesOfThisWrapper = { capabilities: { modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan } };
     const bootstrap = options.existingSessionId
         ? await bootstrapExistingSession({
             sessionId: options.existingSessionId,
             flavor: 'claude',
             startedBy,
-            workingDirectory
+            workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper
         })
         : await bootstrapSession({
             flavor: 'claude',
             startedBy,
             workingDirectory,
+            metadataOverrides: capabilitiesOfThisWrapper,
             agentState: initialState,
             model: initialModel ?? undefined,
             effort: initialEffort ?? undefined,
@@ -122,15 +138,25 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     const { api, session, sessionInfo } = bootstrap;
     logger.debug(`Session created: ${sessionInfo.id}`);
 
-    // This wrapper can start Claude Code from the hub's launch plan (gateway,
-    // key and models go into the hook settings file), so the hub may attach one
-    // to a model change; a wrapper of an older CLI generation cannot and would
-    // switch the model on the machine's own gateway. Written first, before any
-    // turn or config change can arrive; the later capabilities write below
-    // spreads what is there, so the flag stays.
+    // This wrapper starts Claude Code from the hub's launch plan (gateway, key
+    // and models go into the hook settings file), so the hub may attach one to
+    // a model change too. It is said by who started the wrapper, not by
+    // whether a plan came at the start: the runner does not always have one
+    // to give (the catalog is off for this machine, the plan could not be
+    // resolved, Claude's env is empty), and such a session must keep the
+    // right to be switched later — its wrapper takes the plan the hub pushes
+    // then. A wrapper started from a terminal (`hapi resume`) has no plan and
+    // never will: the session runs on what the machine has, and the hub must
+    // not switch it to a gateway of another machine. Said either way, so that
+    // what a wrapper of before claimed for this session is replaced rather
+    // than left standing. It was already said in the first metadata the
+    // session was reported with (the bootstrap above); this write, before any
+    // turn or config change can arrive, says it again so that no other path
+    // can be the only one to have said it, and the later capabilities write
+    // below spreads what is here, so the flags stay.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: true, modelRelay: true }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan }
     }));
 
     const currentSessionRef: { current: Session | null } = { current: null };

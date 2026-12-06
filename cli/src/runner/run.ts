@@ -60,7 +60,9 @@ import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewar
 import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
-import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch';
+import { HAPI_HUB_ENTRY_ENV } from '@/agentModelConfig/sessionLaunch';
+import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanMark, launchPlanStdio, waitForLaunchHandovers } from '@/agentModelConfig/launchHandover';
+import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution';
 
 /**
  * Build hub-entry environment overrides for a newly spawned session child so it
@@ -279,13 +281,29 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
   // In case the setup malfunctions - our signal handlers will not properly
   // shut down. We will force exit the process with code 1.
   let requestShutdown: (source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string) => void;
+  /**
+   * The fallback armed by the latest shutdown request: a forced exit with
+   * code 1 a second on, for a start that malfunctions before the cleanup can
+   * run at all. It is taken down once the cleanup has run to its end
+   * (`cleanupAndShutdown`): what is left to do there — waiting for plans
+   * still going into wrappers' pipes — may take a few seconds, and a clean
+   * stop must not be cut off by it, nor end as exit code 1.
+   */
+  let shutdownFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Whether the cleanup has begun: the fallback's line says which it found — a start that never got that far, or a cleanup still waiting. */
+  let cleanupStarted = false;
   let resolvesWhenShutdownRequested = new Promise<({ source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string })>((resolve) => {
     requestShutdown = (source, errorMessage) => {
       logger.debug(`[RUNNER RUN] Requesting shutdown (source: ${source}, errorMessage: ${errorMessage})`);
 
       // Fallback - in case startup malfunctions - we will force exit the process with code 1
-      setTimeout(async () => {
-        logger.debug('[RUNNER RUN] Startup malfunctioned, forcing exit with code 1');
+      // (one for the latest request: an earlier request's would fire the same way, only sooner).
+      if (shutdownFallbackTimer !== null) clearTimeout(shutdownFallbackTimer);
+      shutdownFallbackTimer = setTimeout(async () => {
+        shutdownFallbackTimer = null;
+        logger.debug(cleanupStarted
+          ? '[RUNNER RUN] The cleanup has not finished one second after the shutdown was asked for — a step is still waiting, as it does when the hub cannot be reached; forcing exit with code 1'
+          : '[RUNNER RUN] Startup malfunctioned, forcing exit with code 1');
 
         // Give time for logs to be flushed
         await new Promise(resolve => setTimeout(resolve, 100))
@@ -955,6 +973,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
 
+        // Where the session's calls to the hub go: the entry the runner is on just now — the one the hub's
+        // spawn named, or else the runner's own — and with it the runner's fallback ring (OPT-10), so that a
+        // session started while the runner is on a fallback starts on that working entry at once.
         const spawnHubEnv = buildSpawnHubEntryEnv(options.hubEntry, runnerHubEntryManager);
         if (Object.keys(spawnHubEnv).length > 0) {
           extraEnv = {
@@ -963,12 +984,29 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
 
-        if (options.launch) {
-          extraEnv = {
-            ...extraEnv,
-            [HAPI_MODEL_LAUNCH_ENV]: JSON.stringify(options.launch),
-          };
-        }
+        // The hub's entries the session may use, in the order its proxy tries them: the one it is on — the
+        // entry named just above, so that the table agrees with the entry the runner's manager is on — first,
+        // then the rest of the runner's ring, so that a call the entry cannot take goes on to the next one.
+        // Said for every session the runner has more than one entry for, plan or no plan: a session started
+        // without one may be switched to a gateway of another machine later, and the plan the hub then sends
+        // is built on this. The table is named only when there is more than one: with the primary alone,
+        // nothing changes.
+        const hubEntries = hubEntriesForSession({
+          hubEntry: spawnHubEnv[HAPI_HUB_ENTRY_ENV],
+          primaryUrl: configuration.apiUrl,
+          fallbackUrlsEnv: spawnHubEnv.HAPI_API_FALLBACK_URLS ?? process.env.HAPI_API_FALLBACK_URLS
+        });
+        extraEnv = {
+          ...extraEnv,
+          // Hub addresses, no secret: the session's proxy tries them in this order.
+          ...(hubEntries ? { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(hubEntries) } : {}),
+          // No secret either, and only with a plan: it says the plan is on the child's standard
+          // input, and only then does the child read it. The plan itself is never in here — it
+          // carries the session's token, and a process's initial environment stays readable (ps -E)
+          // for as long as the process lives; it goes in over the child's standard input instead
+          // (handLaunchPlanToWrapper below).
+          ...launchPlanMark(options.launch)
+        };
 
         const args = buildCliArgs(agent, options, yolo);
 
@@ -994,7 +1032,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         happyProcess = spawnHappyCLI(args, {
           cwd: spawnDirectory,
           detached: true,  // Sessions stay alive when runner stops
-          stdio: ['ignore', 'pipe', 'pipe'],  // Capture stdout/stderr for debugging
+          // Standard input is the pipe the launch plan is written into (with a plan), or nothing.
+          stdio: [launchPlanStdio(options.launch), 'pipe', 'pipe'],  // Capture stdout/stderr for debugging
           // Demote agent children below the runner: during a load storm the
           // runner's event loop must keep winning CPU contention or the whole
           // machine goes dark (2026-11-11 incident). The handoff self-restart
@@ -1046,6 +1085,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           };
         }
         happyProcess.removeListener('error', captureSpawnErrorBeforePidCheck);
+
+        if (options.launch !== undefined) {
+          // The wrapper reads its standard input to its end before it does anything else; a pipe
+          // that cannot take the plan is logged there and the session starts without one.
+          handLaunchPlanToWrapper(happyProcess, options.launch);
+        }
 
         // The OS process now exists, so this is the point where a new generation
         // invalidates exit evidence left by an older child with the same HAPI ID.
@@ -2410,6 +2455,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
               // same machine id.
               logger.debug('[RUNNER RUN] Could not re-acquire runner lock after failed handoff; another process holds it. Exiting cleanly.');
               clearInterval(restartOnStaleVersionAndHeartbeat);
+              await waitForLaunchHandovers();
               process.exit(0);
               return;
             }
@@ -2420,6 +2466,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
           logger.debug('[RUNNER RUN] Handoff confirmed; clearing heartbeat and exiting cleanly');
           clearInterval(restartOnStaleVersionAndHeartbeat);
+          // Plans still being written into a wrapper's pipe go with this runner if it exits first.
+          await waitForLaunchHandovers();
           process.exit(0);
         }
       }
@@ -2451,6 +2499,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
     // Setup signal handlers
     const cleanupAndShutdown = async (source: 'hapi-app' | 'hapi-cli' | 'os-signal' | 'exception', errorMessage?: string) => {
+      cleanupStarted = true;
       logger.debug(`[RUNNER RUN] Starting proper cleanup (source: ${source}, errorMessage: ${errorMessage})...`);
 
       // Clear health check interval
@@ -2485,6 +2534,15 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       // out-of-process watchdog against an unrelated process.
       clearRunnerHeartbeat();
       await releaseRunnerLock(runnerLockHandle);
+
+      // The cleanup has run to its end: the fallback's job — exit when a start malforms and this never runs — is done here.
+      if (shutdownFallbackTimer !== null) {
+        clearTimeout(shutdownFallbackTimer);
+        shutdownFallbackTimer = null;
+      }
+
+      // Plans still being written into a wrapper's pipe go with the runner if it exits first: waited for, a moment at most.
+      await waitForLaunchHandovers();
 
       logger.debug('[RUNNER RUN] Cleanup completed, exiting process');
       process.exit(0);

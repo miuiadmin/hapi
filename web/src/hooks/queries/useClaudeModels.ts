@@ -17,6 +17,9 @@ export function useClaudeModels(args: {
 }): {
     availableModels: ClaudeModelSummary[]
     catalogRevision?: number
+    /** Why the last read failed, as an error to hand to `apiErrorMessage`; null when it did not. */
+    error: unknown
+    isFetching: boolean
 } {
     const { api, machineId } = args
     const enabled = Boolean(args.enabled && api && machineId)
@@ -47,5 +50,7 @@ export function useClaudeModels(args: {
         // cached by a Claude session would otherwise reach other agents' sessions.
         availableModels: enabled ? (query.data?.availableModels ?? NO_MODELS) : NO_MODELS,
         catalogRevision: enabled ? query.data?.catalogRevision : undefined,
+        error: enabled ? query.error : null,
+        isFetching: enabled && query.isFetching,
     }
 }

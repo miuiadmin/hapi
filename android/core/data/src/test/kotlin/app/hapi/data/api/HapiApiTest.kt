@@ -30,6 +30,7 @@ import kotlinx.serialization.json.putJsonArray
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 
 /** Request/response shapes of [HapiApi] against MockWebServer. */
@@ -776,10 +777,41 @@ class HapiApiTest {
     fun `HapiApi assigns graded callTimeouts per endpoint tier`() {
         assertEquals(20_000, session.api.messagesClient.callTimeoutMillis)
         assertEquals(30_000, session.api.writeClient.callTimeoutMillis)
+        // Outlasts the hub's worst ordinary path for a model switch: 4 s capability wait + 30 s config RPC.
+        assertEquals(40_000, session.api.modelSwitchClient.callTimeoutMillis)
+        assertEquals(
+            HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS,
+            session.api.modelSwitchClient.callTimeoutMillis.toLong(),
+        )
+        assertTrue(HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS > HapiCallTimeouts.WRITE_CALL_TIMEOUT_MS)
+        // The budget is the tier's own: nothing shorter on the client it is built from may end the wait first.
+        assertTrue(session.api.modelSwitchClient.readTimeoutMillis >= HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS)
         assertEquals(120_000, session.api.archiveClient.callTimeoutMillis)
         assertTrue(session.api.archiveClient.readTimeoutMillis >= 120_000)
         assertEquals(5_000, session.api.visibilityClient.callTimeoutMillis)
         assertEquals(0, session.api.exemptClient.callTimeoutMillis)
+        // Like the other tiers, the model switch client shares the connection pool and dispatcher.
+        assertTrue(session.api.modelSwitchClient.connectionPool === session.apiClient.connectionPool)
+        assertTrue(session.api.modelSwitchClient.dispatcher === session.apiClient.dispatcher)
+    }
+
+    @Test
+    fun `a model switch outlasts a read timeout of the client it is built from that is under its budget`() {
+        // A hub that sits on a switch for its whole ordinary path (4 s + 30 s) sends nothing until it answers, so the
+        // wait for the first byte is what a read timeout bounds. Were this one inherited (30 s here), the switch would
+        // end at 30 s — with a SocketTimeoutException, which is not the "no answer within N s" of a call timeout.
+        val shortRead = OkHttpClient.Builder().readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
+        val api = HapiApi(baseUrl = server.url("/"), client = shortRead)
+        try {
+            assertEquals(HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS, api.modelSwitchClient.callTimeoutMillis.toLong())
+            assertTrue(
+                api.modelSwitchClient.readTimeoutMillis.toLong() >= HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS,
+                "read timeout ${api.modelSwitchClient.readTimeoutMillis} ms is under the model switch budget",
+            )
+        } finally {
+            api.modelSwitchClient.dispatcher.executorService.shutdown()
+            api.modelSwitchClient.connectionPool.evictAll()
+        }
     }
 
     @Test
@@ -834,6 +866,68 @@ class HapiApiTest {
         }
         assertTrue(uploaded.success)
         assertEquals("/tmp/a.png", uploaded.path)
+    }
+
+    @Test
+    fun `a model switch outlasts the write budget, while effort changes keep it`() {
+        // Only the write budget is shortened: a model switch keeps the production budget it is given.
+        val fastApi = HapiApi(
+            baseUrl = server.url("/"),
+            client = session.apiClient,
+            imageClient = session.imageClient,
+            authClient = session.apiClient,
+            callTimeouts = HapiCallTimeouts(writeMs = 300L),
+        )
+        // One MockResponse is consumed by one request, so each gets its own.
+        fun answerPastTheWriteBudget() = MockResponse()
+            .setHeadersDelay(1_000, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .setBody("""{"ok":true}""")
+
+        // MS-hubclients-1: the hub may sit on a model switch for its capability wait (4 s) plus the
+        // config RPC's own deadline (30 s) before it answers. An answer that is past the write
+        // budget is still an answer — the string id form and the {provider, modelId} form both.
+        server.enqueue(answerPastTheWriteBudget())
+        val byId = runCatching { runBlocking { fastApi.setModel("s1", "opus") } }
+        assertTrue(byId.isSuccess, "string id form gave up: ${byId.exceptionOrNull()}")
+        assertEquals("/api/sessions/s1/model", server.takeRequest().path)
+
+        server.enqueue(answerPastTheWriteBudget())
+        val byProvider = runCatching { runBlocking { fastApi.setModel("s1", provider = "anthropic", modelId = "claude-4") } }
+        assertTrue(byProvider.isSuccess, "{provider, modelId} form gave up: ${byProvider.exceptionOrNull()}")
+        assertEquals("/api/sessions/s1/model", server.takeRequest().path)
+
+        // An effort change is not a model pick: the hub sends it to the process without the capability
+        // wait, so it keeps the write budget.
+        server.enqueue(answerPastTheWriteBudget())
+        val effortTimeout = assertFailsWith<RequestTimedOutException> { runBlocking { fastApi.setEffort("s1", "high") } }
+        assertEquals(1L, effortTimeout.seconds)
+        assertEquals("/api/sessions/s1/effort", server.takeRequest().path)
+
+        server.enqueue(answerPastTheWriteBudget())
+        val reasoningTimeout = assertFailsWith<RequestTimedOutException> {
+            runBlocking { fastApi.setModelReasoningEffort("s1", "high") }
+        }
+        assertEquals(1L, reasoningTimeout.seconds)
+        assertEquals("/api/sessions/s1/model-reasoning-effort", server.takeRequest().path)
+    }
+
+    @Test
+    fun `a model switch the hub never answers is given up at its own budget, saying that many seconds`() {
+        // The two budgets are set apart so the seconds said tell which one timed the call out.
+        val fastApi = HapiApi(
+            baseUrl = server.url("/"),
+            client = session.apiClient,
+            imageClient = session.imageClient,
+            authClient = session.apiClient,
+            callTimeouts = HapiCallTimeouts(writeMs = 300L, modelSwitchMs = 2_000L),
+        )
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        // 2 s is the model switch budget rounded up; the write budget would have said 1 s.
+        val timeout = assertFailsWith<RequestTimedOutException> { runBlocking { fastApi.setModel("s1", "opus") } }
+        assertEquals(2L, timeout.seconds)
+        assertEquals("No answer from the hub within 2s", timeout.message)
+        assertEquals("/api/sessions/s1/model", server.takeRequest().path)
     }
 
     @Test

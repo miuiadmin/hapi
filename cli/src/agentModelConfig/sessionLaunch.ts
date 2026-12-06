@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { writeSync } from 'node:fs'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import type { Readable } from 'node:stream'
 import {
     CLAUDE_LAUNCH_ENV_KEY_SET,
     findInlineSecret,
@@ -12,15 +14,118 @@ import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
 import { DSH_PLUGIN_IDS, serializeDshOverlay } from './dshConfig'
 import { resolveLaunchForThisWrapper } from './launchResolution'
 
+/**
+ * Where a runner of the previous build put the hub's plan. The operating
+ * system keeps a process's initial environment for as long as the process
+ * lives, and any process of the same user can read it, so no runner writes it
+ * any more: the plan goes in over the wrapper's standard input
+ * (`launchHandover`). It is read back here, during the upgrade window only,
+ * for a wrapper that such a runner started. To be removed once no runner of
+ * that build is left.
+ */
 export const HAPI_MODEL_LAUNCH_ENV = 'HAPI_MODEL_LAUNCH'
+
+/**
+ * How the runner says that the plan is on the wrapper's standard input: it
+ * sets this when it starts the wrapper with a pipe there and writes the plan
+ * into it. The wrapper reads its standard input only when this is set:
+ * started any other way (from a terminal, by a test, by anything that does
+ * not end what it pipes there), standard input is nobody's to read, and
+ * reading it would wait for an end that never comes.
+ *
+ * No secret, but it must not outlive the reading: it is dropped from the
+ * wrapper's environment as soon as the plan is read, because everything the
+ * wrapper starts inherits that environment — the agent, its Bash tool, and
+ * any `hapi` the agent runs there, which would take the mark for its own and
+ * read its own standard input, a pipe nobody ends.
+ */
+export const HAPI_MODEL_LAUNCH_VIA_STDIN_ENV = 'HAPI_MODEL_LAUNCH_VIA_STDIN'
+
+/**
+ * What the wrapper writes on its standard error once it has read its plan
+ * from standard input, followed by how many bytes came (or "could not be
+ * read"). The runner collects that standard error and goes by it: on Bun
+ * (1.3.14, measured) a write into a pipe whose reader went away half-way is
+ * reported as finished, with no error, so the stream alone cannot tell the
+ * runner whether the plan arrived — only the wrapper can.
+ */
+export const LAUNCH_PLAN_READ_PREFIX = '[model-launch] launch plan read from standard input'
+
+/** Whether the standard error stream's errors are already swallowed in this process (done once). */
+let stderrErrorsSwallowed = false
+
+function tellTheRunnerThePlanIsRead(status: string): void {
+    // Written to the descriptor synchronously, inside the try: when the runner went before this was
+    // read — a small plan sits in the pipe's buffer at once, and the runner may stop, hand over or
+    // crash in the seconds the wrapper takes to load — the pipe is broken, and a synchronous write
+    // throws here, where it is caught. The stream's write would have come back as an uncaught EPIPE
+    // event, before any crash handler of the session's is registered, and taken the session down.
+    // The stream's own errors are swallowed for good too, once, in case anything else writes to it.
+    if (!stderrErrorsSwallowed) {
+        stderrErrorsSwallowed = true
+        process.stderr.on('error', () => undefined)
+    }
+    try {
+        writeSync(2, `${LAUNCH_PLAN_READ_PREFIX}: ${status}\n`)
+    } catch {
+        // Nobody is listening (started by hand, or the runner went): nothing depends on it here.
+    }
+}
+
+/** The most that is read from a wrapper's standard input as a plan. */
+export const SESSION_LAUNCH_MAX_BYTES = 64 * 1024 * 1024
 
 export type CatalogDshRoute = NonNullable<SessionLaunchPlan['dsh']>['routes'][number]
 
 export const HAPI_HUB_ENTRY_ENV = 'HAPI_HUB_ENTRY'
 
+/** Where a wrapper process is told to look for the hub's plan. */
+export interface SessionLaunchSource {
+    /** The runner's pipe: `process.stdin`, unless a test hands in another stream. */
+    input?: Readable
+    /**
+     * Told, once standard input has been read, how many bytes of the plan
+     * came (null: it could not be read). By default the runner is told, on
+     * this process's standard error (`LAUNCH_PLAN_READ_PREFIX`).
+     */
+    planRead?: (bytes: number | null) => void
+    env?: NodeJS.ProcessEnv
+}
+
 /**
- * Read the hub's session launch plan from the wrapper's environment and
- * immediately delete the variable so child processes never inherit it.
+ * Read a plan from the runner's pipe, to its end: what was read; `''` when
+ * the pipe closed empty; `null` when it could not be read (the pipe broke)
+ * or is more than `maxBytes`. A failure is said in one line that quotes
+ * nothing — whether nothing coming is a failure is for the caller to say.
+ */
+export async function readPlanFromInput(input: Readable, maxBytes: number = SESSION_LAUNCH_MAX_BYTES): Promise<string | null> {
+    const chunks: Buffer[] = []
+    let total = 0
+    try {
+        for await (const chunk of input) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+            total += buf.length
+            if (total > maxBytes) {
+                input.destroy?.()
+                logger.warn(`[model-launch] Starting without the hub's launch plan: it is larger than ${maxBytes} bytes`)
+                return null
+            }
+            chunks.push(buf)
+        }
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code
+        logger.warn(`[model-launch] Starting without the hub's launch plan: it could not be read${typeof code === 'string' ? ` (${code})` : ''}`)
+        return null
+    }
+    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : ''
+}
+
+/**
+ * Read the hub's session launch plan where the runner put it: on this
+ * process's standard input, to its end — and only when the runner said so
+ * (`HAPI_MODEL_LAUNCH_VIA_STDIN`); otherwise not one byte of standard input
+ * is read. What was read is in this process's memory only and is written
+ * nowhere.
  *
  * The hub's plan carries no key. What it needs of this machine — Claude Code's
  * key, when the session is to use a gateway this machine holds the key for —
@@ -28,8 +133,32 @@ export const HAPI_HUB_ENTRY_ENV = 'HAPI_HUB_ENTRY'
  * this machine as asked, or that is not a plan, means no plan: the session
  * then runs on what the machine has.
  */
-export async function readSessionLaunchFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<SessionLaunchPlan | null> {
-    const raw = env[HAPI_MODEL_LAUNCH_ENV]
+export async function readSessionLaunch(source: SessionLaunchSource = {}): Promise<SessionLaunchPlan | null> {
+    const env = source.env ?? process.env
+    let raw: unknown = null
+    if (env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] === '1') {
+        try {
+            const input = source.input ?? process.stdin
+            // A keyboard is never read, whatever the environment says.
+            if (!(input as { isTTY?: boolean }).isTTY) {
+                raw = await readPlanFromInput(input)
+                ;(source.planRead ?? ((bytes: number | null) => tellTheRunnerThePlanIsRead(bytes === null ? 'could not be read' : `${bytes} bytes`)))(
+                    typeof raw === 'string' ? Buffer.byteLength(raw) : null
+                )
+                if (raw === '') {
+                    // The runner said the plan would be here and nothing came (it went before the write, or the write broke): said, not passed over in silence.
+                    logger.warn('[model-launch] Starting without the hub\'s launch plan: the runner said it would be on standard input, but nothing came')
+                }
+            }
+        } finally {
+            // The mark is for this process alone: nothing it starts may take it for its own.
+            delete env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]
+        }
+    }
+    if (typeof raw !== 'string' || raw.length === 0) {
+        // The upgrade window: a runner of the previous build started this wrapper and put the plan in its environment.
+        raw = env[HAPI_MODEL_LAUNCH_ENV]
+    }
     delete env[HAPI_MODEL_LAUNCH_ENV]
     if (typeof raw !== 'string' || raw.trim().length === 0) {
         return null
@@ -84,9 +213,14 @@ export function catalogDshOverlayPath(baseDir: string = join(configuration.happy
     return join(baseDir, 'catalog-dsh-overlay.yml')
 }
 
+/** Where the per-session DSH route tables live (one per session wrapper, removed when it closes). */
+export function catalogDshOverlaysDir(homeDir: string = configuration.happyHomeDir): string {
+    return join(homeDir, 'tmp', 'dsh-overlays')
+}
+
 /** Per-session private 0600 DSH overlay path (deleted on wrapper exit so concurrent sessions never collide). */
 export function perSessionCatalogDshOverlayPath(
-    tmpBaseDir: string = join(configuration.happyHomeDir, 'tmp', 'dsh-overlays')
+    tmpBaseDir: string = catalogDshOverlaysDir()
 ): string {
     return join(tmpBaseDir, `dsh-catalog-${process.pid}-${randomUUID().slice(0, 8)}.yml`)
 }

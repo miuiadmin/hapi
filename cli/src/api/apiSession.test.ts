@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from './types'
 import type { SessionBootstrapInfo } from './api'
 import { resetPeerToolsForTests } from '@/modules/common/peerTools'
@@ -153,6 +153,8 @@ vi.mock('axios', () => ({
 }))
 
 import { ApiSessionClient, isExternalUserMessage, IncomingMessageFilter } from './apiSession'
+import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc'
 
 function createSession(overrides: Partial<Session> = {}): Session {
     return {
@@ -3384,5 +3386,128 @@ describe('ApiSessionClient messages-consumed ACK retry & pendingConsumedAcks flu
             const { rmSync } = await import('node:fs')
             rmSync(tmpDir, { recursive: true, force: true })
         }
+    })
+})
+
+describe('ApiSessionClient RPC handlers across a reconnect the hub forced', () => {
+    // After one RPC ran out its whole time, the hub's stall watchdog probes the CLI's socket with `:ping`
+    // and, when that too times out on a socket that still reads connected, closes the transport from its
+    // side. To the CLI that is its transport going away, and socket.io connects again by itself. What the
+    // hub can call after that depends on the CLI saying its RPC methods again on the new connection.
+    const SESSION = '11111111-1111-4111-8111-111111111111'
+    type SocketState = (typeof socketHarness.sockets)[number]
+    beforeEach(() => {
+        // A reconnect fetches what the hub holds for the session: an empty page ends that at once.
+        axiosHarness.get.mockResolvedValue({ data: { messages: [] } })
+        axiosHarness.post.mockResolvedValue({ data: {} })
+    })
+    afterEach(() => {
+        axiosHarness.get.mockReset()
+        axiosHarness.post.mockReset()
+    })
+    const registrations = (socket: SocketState): string[] => socket.emitted
+        .filter((entry) => entry.event === 'rpc-register')
+        .map((entry) => (entry.args[0] as { method: string }).method)
+    /** What the hub does when it calls a method; the answer is what the CLI's handler returned, as JSON. */
+    const call = (socket: SocketState, method: string, params: unknown): Promise<string> => new Promise((resolve) => {
+        socket.trigger('rpc-request', { method, params: JSON.stringify(params) }, resolve)
+    })
+
+    it('says every method again on each connect, so set-session-config is still answered after the hub forced the socket to reconnect', async () => {
+        socketHarness.sockets.length = 0
+        const applied: unknown[] = []
+        const client = new ApiSessionClient('token', createSession())
+        registerSessionConfigRpc({
+            rpcHandlerManager: client.rpcHandlerManager,
+            flavor: 'claude',
+            modelMode: 'nullable',
+            onApply: (config) => { applied.push(config) },
+        })
+        // The harness's socket connects at once, as the constructor asks it to: the methods are said on that first connection.
+        const socket = socketHarness.sockets[0]!
+        expect(socket.connectCalls).toBe(1)
+        expect([...registrations(socket)].sort()).toEqual([`${SESSION}:${RPC_METHODS.Ping}`, `${SESSION}:${RPC_METHODS.SetSessionConfig}`].sort())
+        expect(registrations(socket)).toContain(`${SESSION}:${RPC_METHODS.Ping}`)
+        expect(JSON.parse(await call(socket, `${SESSION}:${RPC_METHODS.SetSessionConfig}`, { model: 'before' }))).toEqual({ applied: { model: 'before' } })
+
+        // The hub closes the transport from its side: the CLI sees the socket go — not of its own will — and
+        // socket.io connects again on the same socket.
+        socket.connected = false
+        socket.trigger('disconnect', 'transport close')
+        socket.triggerConnect()
+        expect(registrations(socket).filter((method) => method === `${SESSION}:${RPC_METHODS.SetSessionConfig}`)).toHaveLength(2)
+        expect(registrations(socket).filter((method) => method === `${SESSION}:${RPC_METHODS.Ping}`)).toHaveLength(2)
+        expect(JSON.parse(await call(socket, `${SESSION}:${RPC_METHODS.SetSessionConfig}`, { model: 'after-the-reconnect' })))
+            .toEqual({ applied: { model: 'after-the-reconnect' } })
+        expect(applied).toEqual([{ model: 'before' }, { model: 'after-the-reconnect' }])
+        client.close()
+    })
+})
+
+describe('ApiSessionClient hub entry switch while a REST call is in flight on the entry being left', () => {
+    const SESSION = '11111111-1111-4111-8111-111111111111'
+    /** How many REST reads the hub has answered so far. */
+    let answered: number
+    beforeEach(() => {
+        axiosHarness.get.mockReset()
+        axiosHarness.post.mockReset()
+        answered = 0
+        // The hub answers on a later tick, the way an answer over the network arrives — never within the asker's own turn.
+        axiosHarness.get.mockImplementation(async (url: string) => {
+            await new Promise((resolve) => setTimeout(resolve, 1))
+            answered += 1
+            return url.endsWith(`/cli/sessions/${SESSION}`)
+                ? { data: { session: { metadataVersion: 0, metadata: null } } }
+                : { data: { messages: [] } }
+        })
+    })
+    afterEach(() => {
+        axiosHarness.get.mockReset()
+        axiosHarness.post.mockReset()
+    })
+
+    it('an entry switch made while a reconnect is still fetching the metadata on the old entry is final: the old entry\'s late answer does not pull the session back, and the socket is built once', async () => {
+        const { HubEntryManager } = await import('./hubEntryManager')
+        socketHarness.sockets.length = 0
+        const manager = new HubEntryManager({
+            primaryUrl: 'https://primary.example',
+            fallbackUrlsEnv: 'https://fallback-a.example',
+            enablePrimaryProbe: false,
+            stateFilePath: null,
+        })
+        const switches: string[] = []
+        manager.onChange((entry, reason) => switches.push(`${reason} -> ${entry}`))
+        const client = new ApiSessionClient('token', createSession(), { hubEntryManager: manager })
+        const primary = socketHarness.sockets[0]!
+        // The harness's socket connected in the constructor. A second connect on it is a reconnect, which fetches the
+        // session's metadata from the hub: a REST call to the primary is in flight.
+        primary.triggerConnect()
+        expect(axiosHarness.get).toHaveBeenCalledTimes(1)
+
+        // The entry moves to the fallback while that call is in flight — a connect-failure rotation here; the
+        // runner's record (SIGUSR2 → wake) arrives the same way. The socket is built once, for the fallback, and its
+        // connect asks for the metadata there too.
+        expect(manager.selectEntry('https://fallback-a.example', 'connect-failure')).toBe(true)
+        expect(socketHarness.sockets).toHaveLength(2)
+        const fallback = socketHarness.sockets[1]!
+        expect(fallback.url).toBe('https://fallback-a.example/cli')
+        expect(primary.closed).toBe(true)
+        expect(axiosHarness.get).toHaveBeenCalledTimes(2)
+
+        // Both answers arrive. Before, the primary's answer put the primary back, the socket was rebuilt for it and
+        // its connect asked on the primary; the fallback's answer then put the fallback back, and so on — the socket
+        // rebuilt on every switch, for as long as both entries kept answering (with a socket that connects at once
+        // and answers that arrive in the same turn, that was a loop that never let the event loop run).
+        await vi.waitFor(() => expect(answered).toBe(2))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(answered).toBe(2)
+        expect(switches).toEqual(['connect-failure -> https://fallback-a.example'])
+        expect(manager.getActiveBaseUrl()).toBe('https://fallback-a.example')
+        expect(client.currentHubEntry()).toBe('https://fallback-a.example')
+        expect(socketHarness.sockets).toHaveLength(2)
+        expect(fallback.connectCalls).toBe(1)
+
+        client.close()
+        manager.dispose()
     })
 })

@@ -314,6 +314,15 @@
     <string name="sessions_bucket_jobs">ジョブ</string>
     <string name="sessions_group_show_more">%1$d 件を展開</string>
     <string name="sessions_group_show_fewer">%1$d 件を折りたたむ</string>
+    <string name="sessions_group_more">その他の操作</string>
+    <string name="sessions_group_pin">グループを上部に固定</string>
+    <string name="sessions_group_unpin">上部固定を解除</string>
+    <string name="sessions_group_rename">グループ名を変更</string>
+    <string name="sessions_group_copy_path">パスをコピー</string>
+    <string name="sessions_group_rename_title">グループ名を変更</string>
+    <string name="sessions_group_rename_placeholder">グループ名</string>
+    <string name="sessions_group_rename_save">保存</string>
+    <string name="sessions_group_rename_hint">表示名のみ変更されます。ディレクトリ（%1$s）は変わりません。空にすると既定の名前に戻ります。</string>
     <string name="sessions_time_just_now">たった今</string>
     <string name="sessions_time_minutes_ago">%1$d分前</string>
     <string name="sessions_time_hours_ago">%1$d時間前</string>
@@ -905,6 +914,11 @@
     <string name="chat_goal_banner_entered">ゴールモード</string>
     <string name="chat_goal_banner_exited">ゴールモードを退出しました</string>
     <string name="chat_goal_banner_cleared">ゴールモードが終了しました</string>
+    <string name="chat_async_questions_title">返信待ち</string>
+    <string name="chat_async_questions_hint">任意の質問です。エージェントは作業を続けられます。ここで返信するか、不要な質問は閉じてください。</string>
+    <string name="chat_quota_used">%1$d%% 使用済み</string>
+    <string name="chat_quota_resets_in">%1$s 後にリセット</string>
+    <string name="chat_quota_resets_soon">まもなくリセット</string>
     <string name="chat_concise_view_enable">簡易表示：自分のメッセージと最終回答のみ表示</string>
     <string name="chat_concise_view_disable">会話をすべて表示</string>
     <string name="settings_chat_concise_view">簡易表示</string>
@@ -1326,6 +1340,28 @@
     <string name="settings_spawn_permission_mode">デフォルトの権限モード</string>
     <string name="settings_spawn_model">デフォルトのモデル</string>
     <string name="settings_spawn_model_desc">選択した Agent のデフォルトのモデル ID（フレーバーごと。フォーカスを外すと保存）。model が省略された場合に、新規セッションとピア起動で使用されます。</string>
+    <!-- hub の一覧のモデルをこのマシンで使えない理由(web `modelCatalog.reason.*`)と、一覧になくなった選択の行(web `newSession.claudeModel.notListed`)。 -->
+    <string name="model_catalog_reason_bad_key">キーが違います</string>
+    <string name="model_catalog_reason_unreachable">このマシンから接続できません</string>
+    <string name="model_catalog_reason_unavailable">このマシンでは使えません</string>
+    <string name="model_catalog_reason_machine_offline">そのマシンはオフラインです</string>
+    <string name="model_catalog_reason_machine_old_runner">そのマシンの hapi を更新してください</string>
+    <string name="model_catalog_reason_started_before_catalog">このセッションはモデル一覧ができる前に開始されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。</string>
+    <string name="model_catalog_reason_started_locally">このセッションはターミナルで再開されました。一度開き直すと、別のゲートウェイのモデルに切り替えられます。</string>
+    <string name="model_catalog_reason_model_missing">ゲートウェイは前回このモデルを一覧しませんでした</string>
+    <string name="model_catalog_reason_catalog_unavailable">モデル一覧は今応答できません。少ししてからもう一度試すか、このマシン独自のモデルを選んでください。</string>
+    <string name="model_catalog_fallback_title">予定とは別のモデルで動いています</string>
+    <string name="model_catalog_fallback_body">今回は %1$s で動いています。予定していたのは %2$s です（%3$s）。</string>
+    <string name="model_catalog_fallback_model_on_gateway">%2$s の %1$s</string>
+    <string name="model_catalog_fallback_machine_default">このマシン独自のデフォルトモデル</string>
+    <string name="model_catalog_plan_stale_title">モデル一覧が変わりました。開き直すと反映されます</string>
+    <string name="model_catalog_plan_stale_body">変更をプロセスに渡せなかったため、このセッションは変更前の一覧のままで動いています（%1$s）。一度開き直すと、現在の一覧で動きます。</string>
+    <string name="model_catalog_plan_stale_reason_gateway_changed">そのゲートウェイが移動・削除されたか、一覧がオフにされました</string>
+    <string name="model_catalog_plan_stale_reason_push_failed">プロセスが新しい設定を受け付けませんでした</string>
+    <string name="model_catalog_notice_dismiss">閉じる</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">選んだモデルは今使えません（%1$s）。別のモデルを選んでください。</string>
+    <string name="new_session_model_not_listed">一覧にありません</string>
 
     <!-- Multi-URL failover & weak-network UX (OPT-20 + OPT-27). -->
     <string name="settings_save">保存</string>

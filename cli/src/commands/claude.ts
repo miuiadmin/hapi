@@ -22,7 +22,7 @@ import { claudeCheckSession } from '@/claude/utils/claudeCheckSession'
  * conversation, reopen that HAPI session (same id) instead of creating a new
  * one. Must run before runClaude because HAPI_SESSION_ID is fixed at bootstrap.
  */
-async function applyClaudeResumeIdentity(options: StartOptions, machineId: string): Promise<void> {
+async function applyClaudeResumeIdentity(options: StartOptions, machineId: string, commandArgs: readonly string[]): Promise<void> {
     // Runner/web spawns already carry the HAPI id they reopen or reserved.
     if (options.existingSessionId || options.reservedSessionId || options.startedBy === 'runner') return
 
@@ -30,7 +30,7 @@ async function applyClaudeResumeIdentity(options: StartOptions, machineId: strin
     if (!parsed.request) return
 
     const { ApiClient } = await import('@/api/api')
-    const { prepareLocalResume, selectResumableSession } = await import('./resume')
+    const { prepareLocalResume, selectResumableSession, assertSessionResumableHere, checkCatalogModelBeforeLocalResume, dontAskFlagGiven } = await import('./resume')
     const api = await ApiClient.create()
     const workingDirectory = options.workingDirectory ?? getInvokedCwd()
     const resolution = await resolveClaudeResume(parsed.request, {
@@ -43,6 +43,8 @@ async function applyClaudeResumeIdentity(options: StartOptions, machineId: strin
     if (resolution.kind !== 'reopen') return
 
     const { target, notice } = resolution
+    // What keeps it from being resumed here at all is said first; the model it is on, next.
+    assertSessionResumableHere(target, machineId)
     if (target.flavor !== 'claude') {
         throw new Error(`HAPI session ${target.sessionId} is a ${target.flavor} session; use hapi resume ${target.sessionId}`)
     }
@@ -54,6 +56,19 @@ async function applyClaudeResumeIdentity(options: StartOptions, machineId: strin
             `Claude conversation ${target.agentSessionId} of HAPI session ${target.sessionId} `
             + `has no transcript in ${target.directory}; nothing to resume`
         )
+    }
+    // A session on a model of the hub's catalog cannot be started from a terminal the way the catalog
+    // means it: said before anything is handed over or prepared, and gone on with only once confirmed —
+    // the same notice and the same confirmation as `hapi resume`. The flags that say not to ask are
+    // this command's own (`--yolo` and its alias, consumed above), so they are looked for where they
+    // were given rather than in what is left for Claude Code.
+    const resumed = await checkCatalogModelBeforeLocalResume(target, parsed.remainingArgs, {
+        dontAsk: dontAskFlagGiven(commandArgs),
+        wayOn: `hapi claude --resume ${target.agentSessionId} --yolo`,
+    })
+    if (!resumed) {
+        // Not this session, and not a fresh conversation in its place either.
+        throw new Error('Not resumed.')
     }
     await prepareLocalResume(api, target, machineId)
 
@@ -221,7 +236,7 @@ export const claudeCommand: CommandDefinition = {
         }
 
         try {
-            await applyClaudeResumeIdentity(options, machineId)
+            await applyClaudeResumeIdentity(options, machineId, args)
             const { runClaude } = await import('@/claude/runClaude')
             await runClaude(options)
         } catch (error) {

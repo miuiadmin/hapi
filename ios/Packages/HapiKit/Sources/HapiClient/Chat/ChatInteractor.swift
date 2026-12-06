@@ -71,6 +71,8 @@ public final class ChatInteractor {
     public private(set) var codexModels: CodexModelsState = .idle
     /// Discovered-agent model catalog (feeds ``config``).
     public private(set) var agentModels: AgentCatalogLoadState = .idle
+    /// The machine's Claude model catalog (feeds ``config``).
+    public private(set) var claudeModels: ClaudeCatalogLoadState = .idle
     /// Grok/opencode in-session effort options (feeds ``config``).
     public private(set) var agentEfforts: ReasoningEffortOptionsResponse?
     /// `GET /slash-commands` result: nil until loaded; a failure retries on
@@ -923,7 +925,8 @@ public final class ChatInteractor {
             summary: sessionStore.sessions.first { $0.id == sessionId },
             codexModels: codexModels,
             agentModels: agentModels,
-            agentEfforts: agentEfforts
+            agentEfforts: agentEfforts,
+            claudeModels: claudeModels
         )
     }
 
@@ -1011,11 +1014,16 @@ public final class ChatInteractor {
         )
     }
 
-    /// Fetch the model catalog for the picker: codex per session, the
-    /// discovered agents per session (agy per machine), plus grok/opencode
-    /// effort options. Live sessions only for discovered agents; grok and
-    /// copilot also skip terminal-controlled ones (web query gates).
+    /// Fetch the model catalog for the picker: the machine's Claude models
+    /// and codex per session, the discovered agents per session (agy per
+    /// machine), plus grok/opencode effort options. Live sessions only for
+    /// discovered agents; grok and copilot also skip terminal-controlled
+    /// ones (web query gates).
     public func loadModelOptions() {
+        if currentFlavor() == "claude" {
+            loadClaudeModels()
+            return
+        }
         if let flavor = currentFlavor(), flavor != "codex" {
             loadAgentModels(AgentFlavor(rawValue: flavor))
             return
@@ -1054,8 +1062,7 @@ public final class ChatInteractor {
         case .idle, .failed:
             break
         }
-        let machineId = sessionStore.detail(for: sessionId)?.metadata?.machineId
-            ?? sessionStore.sessions.first { $0.id == sessionId }?.metadata?.machineId
+        let machineId = sessionMachineId()
         // agy has no session route; its catalog is the machine's.
         if agent == .agy, machineId == nil { return }
         agentModels = .loading
@@ -1076,6 +1083,36 @@ public final class ChatInteractor {
             } catch {
                 self.emit(.notice(Self.errorMessage(error, fallback: "Failed to load models")))
                 self.agentModels = .failed
+            }
+        }
+    }
+
+    /// The machine the session runs on (detail first, then the list row).
+    private func sessionMachineId() -> String? {
+        sessionStore.detail(for: sessionId)?.metadata?.machineId
+            ?? sessionStore.sessions.first { $0.id == sessionId }?.metadata?.machineId
+    }
+
+    /// The machine's Claude models (`GET /api/machines/:id/claude-models`;
+    /// the web reads the same route for the session menu and the create
+    /// form — there is no session-scoped one). Once per screen; a failure
+    /// stays quiet, the sheet keeps its built-in rows.
+    private func loadClaudeModels() {
+        switch claudeModels {
+        case .loading, .loaded:
+            return
+        case .idle, .failed:
+            break
+        }
+        guard catalogQueriesAllowed(.claude), let machineId = sessionMachineId() else { return }
+        claudeModels = .loading
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let response = try await self.api.machineClaudeModels(machineId: machineId)
+                self.claudeModels = response.success ? .loaded(response) : .failed
+            } catch {
+                self.claudeModels = .failed
             }
         }
     }
@@ -1406,6 +1443,85 @@ public final class ChatInteractor {
 
     private static func errorMessage(_ error: any Error, fallback: String) -> String {
         (error as? LocalizedError)?.errorDescription ?? fallback
+    }
+
+    // MARK: - Model notices (a fallback to another model, a stale plan)
+
+    /// The model notices the user closed, per session; injected by
+    /// `HubSession` after construction — a settable property rather than
+    /// an init parameter keeps this addition purely additive. Tests use
+    /// `InMemoryModelNoticeDismissals`.
+    @ObservationIgnored public var modelNoticeDismissals: (any ModelNoticeDismissals)? {
+        didSet {
+            dismissedModelNoticeIds = modelNoticeDismissals?.dismissedNoticeIds(sessionId: sessionId) ?? []
+        }
+    }
+
+    /// This session's closed notice identities — the store's, mirrored so
+    /// the screen tracks them.
+    public private(set) var dismissedModelNoticeIds: Set<String> = []
+
+    /// Gateway names for the notices, read off the rows of the machine's
+    /// Claude models or of the session's dsh models (each row carries its
+    /// gateway's name), the way the web names them.
+    public private(set) var modelGatewayNames: [String: String] = [:]
+    @ObservationIgnored private var modelGatewayNamesRead = false
+
+    /// What the hub recorded about the model the session runs on — a
+    /// fallback to another model, a stale plan — less the ones closed on
+    /// the record they carry. None once the hub clears the records.
+    public var modelNotices: [SessionModelNotice] {
+        SessionModelNotices.notices(
+            metadata: sessionStore.detail(for: sessionId)?.metadata,
+            gatewayName: { modelGatewayNames[$0] }
+        ).filter { !dismissedModelNoticeIds.contains($0.identity) }
+    }
+
+    /// The catalog source ids the fallback record names and no row read so
+    /// far says a name for; the screen reads the rows when this changes.
+    public var unnamedModelGatewayIds: [String] {
+        guard let fallback = sessionStore.detail(for: sessionId)?.metadata?.modelFallback else { return [] }
+        return [fallback.toSourceId, fallback.fromSourceId]
+            .compactMap { $0 }
+            .filter { modelGatewayNames[$0] == nil }
+            .sorted()
+    }
+
+    /// Closes a notice for the record it carries; a later record is said again.
+    public func dismissModelNotice(_ notice: SessionModelNotice) {
+        dismissedModelNoticeIds.insert(notice.identity)
+        modelNoticeDismissals?.dismissNotice(id: notice.identity, sessionId: sessionId)
+    }
+
+    /// Reads the rows that say the gateways' names — once per screen, and
+    /// quietly: a failed read leaves a gateway unnamed, and the notice
+    /// says the model without it.
+    public func loadModelGatewayNames() async {
+        guard !unnamedModelGatewayIds.isEmpty, !modelGatewayNamesRead else { return }
+        modelGatewayNamesRead = true
+        let api = api
+        let sessionId = sessionId
+        let rows: [(id: String?, name: String?)]
+        do {
+            switch currentFlavor() {
+            case "claude":
+                guard let machineId = sessionMachineId() else { return }
+                rows = try await api.machineClaudeModels(machineId: machineId).availableModels?
+                    .map { ($0.sourceId, $0.sourceName) } ?? []
+            case "dsh":
+                rows = try await api.sessionAgentModels(sessionId: sessionId, flavor: .dsh).availableModels?
+                    .map { ($0.sourceId, $0.sourceName) } ?? []
+            default:
+                return
+            }
+        } catch {
+            return
+        }
+        for (id, name) in rows {
+            if let id, let name, modelGatewayNames[id] == nil {
+                modelGatewayNames[id] = name
+            }
+        }
     }
 
     // MARK: - Scratchlist (A-M4b)

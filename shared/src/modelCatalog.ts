@@ -128,6 +128,41 @@ export const gatewayUrl = z.string().trim().min(1).max(2048).refine((raw) => {
     }
 }, 'Must be a valid http(s) URL without embedded credentials')
 
+/** `127.0.0.0/8`, `::1` and `localhost`: an address that is the machine's own. */
+export function isLoopbackGatewayUrl(baseUrl: string): boolean {
+    let hostname: string
+    try {
+        hostname = new URL(baseUrl.trim()).hostname.replace(/^\[|\]$/g, '')
+    } catch {
+        return false
+    }
+    return hostname === 'localhost' || hostname === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+}
+
+/**
+ * One address written the ways people and tools write it, as one string:
+ * trimmed, without a trailing slash, the host in lower case, without the
+ * default port of its scheme, `localhost` as `127.0.0.1`. The path stays as
+ * it is, and `http` stays apart from `https`. What is not an http(s) URL is
+ * only trimmed and stripped of its trailing slash. The hub merges gateways
+ * by this; a runner compares the addresses of the keys it holds by it too.
+ */
+export function normalizeGatewayUrl(baseUrl: string): string {
+    const trimmed = baseUrl.trim()
+    const bare = trimmed.replace(/\/+$/, '')
+    let parsed: URL
+    try {
+        parsed = new URL(trimmed)
+    } catch {
+        return bare
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return bare
+    const host = parsed.hostname.toLowerCase()
+    const hostname = host === 'localhost' ? '127.0.0.1' : host
+    const port = parsed.port && parsed.port !== (parsed.protocol === 'https:' ? '443' : '80') ? `:${parsed.port}` : ''
+    return `${parsed.protocol}//${hostname}${port}${parsed.pathname.replace(/\/+$/, '')}${parsed.search}${parsed.hash}`
+}
+
 // ---------------------------------------------------------------------------
 // Stored on the hub, under `modelCatalog` in its settings
 // ---------------------------------------------------------------------------
@@ -141,6 +176,23 @@ export const ModelCatalogSourceSchema = z.object({
     id: z.string().regex(MODEL_SOURCE_ID_PATTERN),
     name: z.string().trim().min(1).max(64),
     baseUrl: gatewayUrl,
+    /**
+     * A gateway on a loopback address (`127.0.0.1`, `localhost`, `::1`) is
+     * told apart by machine as well as by address: this is the id of the
+     * machine that reported it, and two machines with a gateway on the same
+     * loopback address have two gateways. Other machines use it through the
+     * hub like any gateway whose key is elsewhere — the machine named here
+     * makes the call — and only that machine tries it. Absent for every
+     * other gateway.
+     */
+    machineId: z.string().min(1).max(128).optional(),
+    /**
+     * Ids of gateways that were merged into this one when the catalog was
+     * read (the same address, spelled another way): their models, sessions
+     * and tokens are this gateway's. A session or a token that names one of
+     * these means this gateway.
+     */
+    formerIds: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).max(64).optional(),
     /** Set once a machine was read that holds a Claude Code key for this gateway. */
     claude: z.object({
         /** Which environment variable Claude Code reads the key from on the machines that use this gateway. */
@@ -185,6 +237,11 @@ export const ModelCatalogModelSchema = z.object({
      * theirs: reading a machine again leaves it as it is.
      */
     tickChosen: z.boolean().optional(),
+    /**
+     * The gateway no longer lists this model (the owner ticked it, so it was kept
+     * rather than dropped). Gone as soon as a gateway lists it again.
+     */
+    missing: z.boolean().optional(),
     origin: z.enum(['machine', 'discovered', 'manual']),
 })
 
@@ -211,6 +268,12 @@ export const ModelCatalogMachineSchema = z.object({
      * record read before there were routes.
      */
     readWith: z.number().int().optional(),
+    /**
+     * The last read of this machine that did not succeed: when, and a short
+     * code saying why (`timeout`, `runner-not-connected`, `bad-answer`,
+     * `runner-error`). Absent once a read succeeded again.
+     */
+    lastReadError: z.object({ at: z.number().int(), code: z.string().min(1).max(64) }).strict().optional(),
     /**
      * Of the files that hold the machine's setup, as last reported by the runner's
      * heartbeat. Learned from the heartbeat (the collect answer keeps the shape an older
@@ -452,6 +515,24 @@ export const CLAUDE_LAUNCH_BLANK_ENV_KEYS = [
 
 // ---------------------------------------------------------------------------
 
+/**
+ * What a launch plan may carry, and how it relates to what the catalog may
+ * hold (64 gateways, 4000 models, 4000 in one model list):
+ * - `relaySources` (64) is the catalog's number of gateways: every gateway fits.
+ * - `routes` (32) is half of that: a dsh session mounts at most 32 gateways as
+ *   routes. The planner puts the machine's own and held gateways first.
+ * - `routeModels` (2000) is half of the catalog's models: one route (and the
+ *   machine's own) carries at most 2000 models, while one gateway may list
+ *   4000. The planner cuts each list: the session's model, then the ticked ones.
+ * - `fixedModels` (500) is an eighth: the pointed fixed route carries at most
+ *   500 models, while the catalog may hold 4000 dsh models across its
+ *   gateways. The planner cuts the same way, then the rest.
+ * So what the catalog can hold, a plan either carries or cuts by a known
+ * rule — and the hub checks every plan against these before it asks for the
+ * session's token; one that does not fit is not handed out.
+ */
+export const MODEL_LAUNCH_LIMITS = { relaySources: 64, routes: 32, routeModels: 2000, fixedModels: 500 } as const
+
 export const ModelLaunchPlanSchema = z.object({
     catalogRevision: z.number().int().min(1),
     claude: z.object({
@@ -467,7 +548,7 @@ export const ModelLaunchPlanSchema = z.object({
         /** The machine's fixed route, spoken to as the machine itself does; its key stays where the machine keeps it. */
         own: z.object({
             config: z.record(z.string(), z.unknown()),
-            models: z.array(DshModelEntrySchema).max(2000),
+            models: z.array(DshModelEntrySchema).max(MODEL_LAUNCH_LIMITS.routeModels),
         }).strict().optional(),
         routes: z.array(z.object({
             route: z.string().regex(CATALOG_DSH_ROUTE_PATTERN),
@@ -479,12 +560,12 @@ export const ModelLaunchPlanSchema = z.object({
             api: DshProtocolSchema.optional(),
             /** What the route that filed the gateway said besides these fields (for example `reasoning`), written as it was. */
             provider: z.record(z.string(), z.unknown()).optional(),
-            models: z.array(DshModelEntrySchema).max(2000),
+            models: z.array(DshModelEntrySchema).max(MODEL_LAUNCH_LIMITS.routeModels),
             /** The definitions of the models as the machine's route has them, by id: written as they are in place of the typed entry. */
             rawModels: z.record(z.string(), z.unknown()).optional(),
             /** This machine holds a key for the gateway. */
             keyHere: z.boolean(),
-        }).strict()).max(32),
+        }).strict()).max(MODEL_LAUNCH_LIMITS.routes),
         /**
          * A machine whose own dsh routes another tool wrote: that row is left
          * alone, and the fixed route is pointed at the session's proxy with
@@ -493,7 +574,7 @@ export const ModelLaunchPlanSchema = z.object({
          * (nothing secret in it): what the route is back to once this is off.
          */
         fixed: z.object({
-            models: z.array(FixedRouteModelSchema).max(500),
+            models: z.array(FixedRouteModelSchema).max(MODEL_LAUNCH_LIMITS.fixedModels),
             original: z.record(z.string(), z.unknown()),
         }).strict().optional(),
     }).strict().optional(),
@@ -505,19 +586,28 @@ export const ModelLaunchPlanSchema = z.object({
     relay: z.object({
         token: z.string().min(16).max(256),
         /** The gateways the token is good for. */
-        sources: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).min(1).max(64),
+        sources: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).min(1).max(MODEL_LAUNCH_LIMITS.relaySources),
     }).strict().optional(),
 }).strict()
 
 export type ModelLaunchPlan = z.infer<typeof ModelLaunchPlanSchema>
 
 // ---------------------------------------------------------------------------
-// Runner -> wrapper process: what the session's proxy is given. The one place
-// outside the machine's own configuration files where a key value is: in the
-// wrapper's memory, handed over in its environment and dropped from there as
-// soon as it is read — never written anywhere. A gateway that is not on this
-// machine has the hub's entry for its address and the session's token where
-// its key would be, with `framed` set: the entry's answer comes in frames.
+// Runner -> wrapper process: what the session's proxy is given. The plan is
+// handed over on the wrapper's standard input, which the runner ends — not in
+// its environment, which stays readable for as long as the process lives and
+// so is no place for the session's token the plan carries. The environment
+// holds only what is no secret: the mark that says the plan is on standard
+// input (without it the wrapper reads none), the hub's entry, and, where the
+// runner has more than one, the table of its entries. The one place outside the
+// machine's own configuration files where a key value can be is the wrapper's
+// memory (this machine's own Claude Code key when the plan asks for it, or
+// the keys of a plan from a hub of the previous build), and it is written
+// nowhere. A gateway that is not on this machine has the hub's entry for its
+// address and the session's token where its key would be, with `framed` set:
+// the entry's answer comes in frames. During the upgrade window a wrapper
+// that a runner of the previous build started still takes the plan from its
+// environment once and drops it from there.
 // ---------------------------------------------------------------------------
 
 export const SessionLaunchPlanSchema = z.object({
@@ -598,6 +688,12 @@ export const ModelCatalogMachineStatusSchema = z.object({
     /** The runner can read its setup and start sessions from a launch plan. */
     capable: z.boolean(),
     collectedAt: z.number().int().nullable(),
+    /** The last read that did not succeed: when, and a code saying why. `null` when the last read succeeded (or none was tried). */
+    lastReadError: z.object({ at: z.number().int(), code: z.string().min(1).max(64) }).strict().nullable(),
+    /** The hub no longer lists this machine (it registered anew under another id, or was removed): it can be forgotten (`DELETE /api/model-catalog/machines/:id`). */
+    gone: z.literal(true).optional(),
+    /** The runner's relay socket to the hub is connected just now: it can make calls for the gateways it holds keys for. */
+    relayConnected: z.boolean(),
     claude: ModelCatalogMachineAgentViewSchema,
     dsh: ModelCatalogMachineAgentViewSchema,
     /** Per catalog source, as probed from this machine. Absent = never probed. */
@@ -617,7 +713,32 @@ export const ModelCatalogStatusResponseSchema = z.object({
      * restarts does not bring it back, and machines answer the model lists
      * themselves again. Only reading a machine from the page switches it on.
      */
-    disabled: z.boolean(),
+    /**
+     * The owner switched the catalog off. `null` when the hub cannot say —
+     * the catalog is broken and the settings file cannot be read.
+     */
+    disabled: z.boolean().nullable(),
+    /**
+     * Why the catalog is not served at all, or `null` when it is. In either
+     * case the catalog is neither read, changed, planned nor relayed until
+     * the hub is restarted with the cause fixed; every change answers 503
+     * `catalog-broken`.
+     * `migration-failed`: the hub's start could not take the keys an earlier
+     * version stored out of its settings file (tried twice).
+     * `unreadable-not-set-aside`: a stored catalog cannot be read and could
+     * not be set aside either (the settings file could not be written); the
+     * catalog is left whole where it is, and nothing is written over it.
+     */
+    broken: z.enum(['migration-failed', 'unreadable-not-set-aside']).nullable(),
+    /**
+     * A catalog stored in the settings file could not be read (a later build
+     * changed its shape, or one entry does not fit the contract). It was set
+     * aside under `modelCatalogUnreadable` — nothing is written over it — and
+     * nothing is written in its place until the owner acknowledges this on the
+     * page (`POST /api/model-catalog/unreadable/acknowledge`). While so, the
+     * catalog's changes answer 409 `catalog-unreadable`.
+     */
+    unreadable: z.boolean(),
     /** Absent until the first machine that can be read has been read. */
     catalog: z.object({
         revision: z.number().int(),
@@ -648,6 +769,19 @@ export const ModelCallAuditRowSchema = z.object({
     end: z.enum(['ok', 'cancelled', 'error', 'refused']),
     /** Why it did not end well, in a few words that name no secret. */
     reason: z.string().max(256).nullable(),
+    /**
+     * The same as a code, for the settings page to put in its own words: one of
+     * `MODEL_CALL_REASON_CODES`, or `gateway-<the status>` when the gateway answered 4xx or 5xx
+     * (the hub's sentence is `the gateway answered <the status>`). `null` when the call went well.
+     * Absent in rows the hub kept before it had codes.
+     */
+    reasonCode: z.string().max(64).regex(/^[a-z0-9-]+$/).nullable().optional(),
+    /**
+     * What the gateway answered, as the holder's head frame said; `null` when nothing was heard
+     * from it (the call was refused, or failed on the way). Absent in rows the hub kept before it
+     * kept this.
+     */
+    status: z.number().int().min(100).max(599).nullable().optional(),
     bytesIn: z.number().int(),
     bytesOut: z.number().int(),
     ms: z.number().int(),
@@ -655,16 +789,137 @@ export const ModelCallAuditRowSchema = z.object({
 
 export type ModelCallAuditRow = z.infer<typeof ModelCallAuditRowSchema>
 
+/**
+ * Why a call through the hub's entry ended as it did, for the settings page to put in its own
+ * words (`ModelCallAuditRow.reasonCode`; `reason` stays the hub's English sentence). A gateway
+ * that answered 4xx or 5xx has a code of its own, `gateway-<the status>`, which is not listed
+ * here: a page matches it by its prefix. A refused call was refused before anything was sent to
+ * a runner; the others are calls that began.
+ */
+export const MODEL_CALL_REASON_CODES = [
+    // Refused.
+    /** No session token came with the call. */
+    'no-token',
+    /** The token is none any live session was given. */
+    'token-unknown',
+    /** The session's token was idle for longer than it stays good. */
+    'token-expired',
+    /** The session was not given that gateway. */
+    'gateway-not-given',
+    /** The catalog has no such gateway. */
+    'gateway-unknown',
+    /** The request is larger than `MODEL_RELAY_MAX_BODY_BYTES`. */
+    'body-too-large',
+    /** No machine holding the gateway's key is online. */
+    'holder-offline',
+    /** A machine holding the key is online, but its runner's relay socket to the hub is not connected. */
+    'holder-relay-disconnected',
+    /** No holder is connected, and the hub cannot say whether the machine is online. */
+    'holder-not-connected',
+    /** More calls from one session than `MODEL_CALL_SESSION_RATE` allows. */
+    'rate-limited-session',
+    /** More calls from one address than `MODEL_CALL_ADDRESS_RATE` allows. */
+    'rate-limited-address',
+    // Begun, and ended as an error.
+    /** The runner does not know the session's token: its registration never reached it. */
+    'runner-not-admitted',
+    /** The runner holds no key for the gateway. */
+    'runner-no-key',
+    /** The runner was told of the call and did not own up to it (`ack`) within `MODEL_RELAY_ACK_TIMEOUT_MS`. */
+    'runner-ack-timeout',
+    /** The runner could not reach the gateway: nothing answered. */
+    'gateway-unreachable',
+    /** The runner could not reach the gateway: it timed out. */
+    'gateway-unreachable-timeout',
+    /** The runner could not reach the gateway: its certificate was not taken. */
+    'gateway-unreachable-tls',
+    /** The gateway did not begin its answer within `MODEL_RELAY_TTFB_TIMEOUT_MS`. */
+    'gateway-first-byte-timeout',
+    /** The gateway's answer began, then said nothing for `MODEL_RELAY_DATA_IDLE_TIMEOUT_MS`. */
+    'gateway-stream-idle-timeout',
+    /** The runner's relay socket closed while the call was under way. */
+    'holder-went-away',
+    /** A frame to the runner was dropped: too much was waiting on its socket. */
+    'holder-frame-dropped',
+    /** The call ran past `MODEL_RELAY_MAX_CALL_MS`. */
+    'hub-time-limit',
+    /** The catalog was switched off while the call was under way. */
+    'catalog-switched-off',
+    /** The runner reported an error of a kind the hub does not name. */
+    'runner-error',
+    // Cancelled.
+    /** The session gave the call up. */
+    'cancelled',
+] as const
+
+export type ModelCallReasonCode = (typeof MODEL_CALL_REASON_CODES)[number] | `gateway-${number}`
+
+/** Calls the entry did not keep one by one, only counted: in all since the hub started, and in the last hour. */
+export const ModelCallCountersSchema = z.object({
+    total: z.number().int(),
+    lastHour: z.number().int(),
+}).strict()
+
+/** Calls refused for want of a valid session token (no token, or none any live session was given), by reason. */
+export const ModelCallRefusedWithoutTokenSchema = ModelCallCountersSchema.extend({
+    byReason: z.record(z.string(), z.number().int()),
+}).strict()
+
+export type ModelCallRefusedWithoutToken = z.infer<typeof ModelCallRefusedWithoutTokenSchema>
+
+/** Calls answered 429: by whether it was the session's doing or its address's. */
+export const ModelCallRateLimitedSchema = ModelCallCountersSchema.extend({
+    byScope: z.object({ session: z.number().int(), address: z.number().int() }).strict(),
+}).strict()
+
+export type ModelCallRateLimited = z.infer<typeof ModelCallRateLimitedSchema>
+
+/**
+ * What the entry takes from one session: 30 calls a second, 60 at once. A session's agent makes a
+ * handful of calls a second at the very most; a loop that is stuck makes hundreds, and each one is
+ * a request body read in full and handed to a runner.
+ */
+export const MODEL_CALL_SESSION_RATE = { perSecond: 30, burst: 60 } as const
+/**
+ * What the entry takes from one address: 100 calls a second, 200 at once. Behind the hub's reverse
+ * proxy every caller has that one address (the hub does not read `X-Forwarded-For`), so there all
+ * the sessions share a single allowance — which is why it is charged for calls that carry a valid
+ * session token only: a flood that has no token must not take the entry away from them. The
+ * proxy's own limit, per source, stays the first line.
+ */
+export const MODEL_CALL_ADDRESS_RATE = { perSecond: 100, burst: 200 } as const
+/**
+ * What the entry takes from one address in calls that carry no valid session token: 50 a second,
+ * 100 at once. This is for the flood itself — no row, no work; over it the answer is 429 — and it
+ * is kept apart from `MODEL_CALL_ADDRESS_RATE`, so that it can never crowd out a session.
+ */
+export const MODEL_CALL_ANONYMOUS_RATE = { perSecond: 50, burst: 100 } as const
+
 export const ModelCallAuditResponseSchema = z.object({
     /** How long the hub keeps these records. */
     retainedDays: z.number().int(),
     calls: z.array(ModelCallAuditRowSchema).max(500),
+    /**
+     * Calls refused for want of a valid session token: counted since the hub started, not kept
+     * one by one (they name no session, and whoever sends them need not be one of the hub's own).
+     * Absent in answers of a hub that does not count them yet.
+     */
+    refusedWithoutToken: ModelCallRefusedWithoutTokenSchema.optional(),
+    /** Calls answered 429 by the entry's own rate limit: counted the same way. */
+    rateLimited: ModelCallRateLimitedSchema.optional(),
 }).strict()
 
 export type ModelCallAuditResponse = z.infer<typeof ModelCallAuditResponseSchema>
 
+
 export const UpdateModelCatalogSourceRequestSchema = z.object({
     name: optionalTrimmedString(64),
+    /**
+     * Move the gateway to another address: it keeps its id (sessions name it
+     * by that), its models and its ticks. Another gateway must not already
+     * have the address (409 `gateway-exists`).
+     */
+    baseUrl: gatewayUrl.optional(),
     fastModel: z.preprocess(
         (value) => (typeof value === 'string' && value.trim() === '' ? null : value),
         z.string().trim().min(1).max(256).nullable().optional()
@@ -785,23 +1040,43 @@ export function claudeModelString(source: ModelCatalogSource, model: ModelCatalo
 export const MODEL_RELAY_FRAME = { HEAD: 1, DATA: 2, KEEP_ALIVE: 3, END: 4, ERROR: 5 } as const
 /** How often the hub says "still here" on a stream that has nothing to deliver yet. */
 export const MODEL_RELAY_KEEP_ALIVE_MS = 10_000
-/** How often the hub pings each runner's relay socket. */
+/**
+ * How often the hub pings each runner's relay socket: a WebSocket ping, which no client shows to the
+ * runner, and a text frame `{"t":"ping","ts":<the hub's clock in ms>}` that the runner answers with
+ * `{"t":"pong","ts":<the same number>}`. A runner of a build from before this answered nothing; it is
+ * not held to it.
+ */
 export const MODEL_RELAY_PING_MS = 15_000
-/** Maximum time without an app-level pong before a v2 relay socket is closed as half-open. */
+/**
+ * How long the hub waits for a word of the runner's own (a pong, an ack, a frame of the answer) on a
+ * relay socket that has shown it speaks these frames, before closing it as half-open (4008). Two
+ * ping intervals: one missed ping is nothing. The runner, on its side, gives up on a hub that has
+ * sent its ping and then says nothing for three ping intervals.
+ */
 export const MODEL_RELAY_PONG_TIMEOUT_MS = 30_000
-/** Maximum time for a v2 runner to acknowledge receiving a call before judging the socket half-open. */
+/**
+ * How long the hub waits for the runner to own up to a call (`ack`) before ending it. A runner of a
+ * build from before this never says ack: for it the wait ends with a WebSocket ping — asking whether
+ * the socket is still there — and the call goes on.
+ */
 export const MODEL_RELAY_ACK_TIMEOUT_MS = 10_000
-/** Maximum time to wait for upstream response headers (covers long-thinking model prefill). */
+/**
+ * How long the hub and the runner each wait for the gateway's answer to begin (covers long-thinking
+ * model prefill); after it the call is an error, `gateway-first-byte-timeout`.
+ */
 export const MODEL_RELAY_TTFB_TIMEOUT_MS = 180_000
-/** Maximum silence between upstream DATA chunks before judging the stream stalled. */
+/**
+ * The longest silence allowed inside the gateway's answer once it began; after it the call is an
+ * error, `gateway-stream-idle-timeout`.
+ */
 export const MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = 120_000
-/** Request body binary chunk size (keeps single WS frames well below Cloudflare's 1 MiB limit). */
+/** The request body goes to the runner in binary frames of this many bytes, each in front of its stream id: no single WebSocket frame is anywhere near a CDN's one-megabyte limit, and a big body never holds up the small frames behind it. */
 export const MODEL_RELAY_BODY_CHUNK_BYTES = 64 * 1024
 /** Where a runner keeps its relay socket to the hub. */
 export const MODEL_RELAY_RUNNER_PATH = '/api/runner-relay'
 /** Where a session's calls go: the hub's entry, then the gateway's id, then the gateway's own path. */
 export const MODEL_CALL_PREFIX = '/cli/model-call/'
-/** How long a call may last in all; the wait for a first byte is not limited (keep-alives cover it). */
+/** How long a call may last in all, whatever went on inside it (the waits above end most calls sooner). */
 export const MODEL_RELAY_MAX_CALL_MS = 30 * 60_000
 /** A session token nobody has used for this long is dead. */
 export const MODEL_RELAY_TOKEN_IDLE_MS = 12 * 60 * 60_000

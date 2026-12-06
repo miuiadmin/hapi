@@ -37,6 +37,8 @@ import app.hapi.data.store.ScratchlistUploadResult
 import app.hapi.data.store.SessionDetailStore
 import app.hapi.data.store.SessionScratchlist
 import app.hapi.data.store.StoreSyncTargets
+import app.hapi.protocol.catalog.ClaudeModels
+import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.window.MessageStatus
 import app.hapi.protocol.window.buildOptimisticMessage
@@ -57,6 +59,8 @@ import app.hapi.protocol.wire.CursorModelsResponse
 import app.hapi.protocol.wire.DecryptedMessage
 import app.hapi.protocol.wire.DeleteUploadResponse
 import app.hapi.protocol.wire.DshModelsResponse
+import app.hapi.protocol.wire.ClaudeModelSummary
+import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.DshModelSummary
 import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.FeaturesResponse
@@ -102,6 +106,8 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -120,6 +126,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -470,7 +477,24 @@ private class RecordingChatApi : ChatSessionApi {
     override suspend fun getSessionPiModels(sessionId: String): PiModelsResponse = piModelsResult
 
     var dshModelsResult: DshModelsResponse = DshModelsResponse(success = false, error = "not scripted")
-    override suspend fun getSessionDshModels(sessionId: String): DshModelsResponse = dshModelsResult
+    /** The dispatcher each call of the DSH list ran on (the screen's or the wire's: AND-5). */
+    val dshModelsDispatchers = mutableListOf<ContinuationInterceptor?>()
+    override suspend fun getSessionDshModels(sessionId: String): DshModelsResponse {
+        dshModelsDispatchers += coroutineContext[ContinuationInterceptor]
+        return dshModelsResult
+    }
+
+    var claudeModelsResult: ClaudeModelsResponse = ClaudeModelsResponse(success = false, error = "not scripted")
+    var claudeModelsFailure: Exception? = null
+    val claudeModelCalls = MutableStateFlow(0)
+    /** The dispatcher each call of the Claude list ran on (AND-5). */
+    val claudeModelsDispatchers = mutableListOf<ContinuationInterceptor?>()
+    override suspend fun getMachineClaudeModels(machineId: String): ClaudeModelsResponse {
+        claudeModelCalls.value += 1
+        claudeModelsDispatchers += coroutineContext[ContinuationInterceptor]
+        claudeModelsFailure?.let { throw it }
+        return claudeModelsResult
+    }
 
     var hermesModelsResult: HermesModelsResponse = HermesModelsResponse(success = false, error = "not scripted")
     override suspend fun getSessionHermesModels(sessionId: String): HermesModelsResponse = hermesModelsResult
@@ -700,6 +724,9 @@ private class InteractionHarness(
     stoppedSends: AbortedSends? = null,
     /** The model's own scope; by default the test's background scope. A test that ends the screen for good cancels one of its own. */
     ownScope: CoroutineScope? = null,
+    /** The two dispatchers a test may tell apart: the one the screen's work runs on and the one the wire's requests are read on. */
+    screenDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
+    wireDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     sseTransport: SseTransport = okTransport(),
 ) {
     val api = RecordingChatApi()
@@ -737,8 +764,8 @@ private class InteractionHarness(
         scratchlistBlobFetcher = blobFetcher,
         scratchlistPickPreparer = pickPreparer,
         pipelineDispatcher = StandardTestDispatcher(testScope.testScheduler),
-        uiDispatcher = StandardTestDispatcher(testScope.testScheduler),
-        wireDispatcher = StandardTestDispatcher(testScope.testScheduler),
+        uiDispatcher = screenDispatcher,
+        wireDispatcher = wireDispatcher,
         draftSaveDebounceMs = 10,
         now = clock,
         localIdGenerator = { "local-${++localIdCounter}" },
@@ -2553,6 +2580,30 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
+    fun `a model switch the hub refused as unavailable is said with the hub's reason code, not its sentence`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = """["hapi-11111111","made-up-model"]"""))
+        harness.api.configFailure = ApiError(
+            status = 409,
+            code = "model_unavailable",
+            body = """{"error":"This model cannot be used on this machine (machine-offline)","code":"model_unavailable","reasonCode":"machine-offline"}""",
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        var notice: ChatNotice? = null
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        }
+        harness.viewModel.setModel("""["hapi-22222222","made-up-model"]""")
+        collector.join()
+
+        val said = assertIs<ChatNotice.ChangeNotConfirmed>(notice)
+        assertEquals(DialogRefusal.ModelUnavailable("machine-offline"), said.refusal)
+        // The session did not move.
+        assertEquals("""["hapi-11111111","made-up-model"]""", harness.sessionStore.currentDetail(IX_SESSION)?.model)
+    }
+
+    @Test
     fun `a setting the hub refused without a sentence of its own says the page's operation failed`() = runTest {
         val harness = InteractionHarness(this, detail(permissionMode = "default"))
         harness.api.configFailure = ApiError(500, body = "not json")
@@ -2983,6 +3034,87 @@ class ChatViewModelInteractionTest {
         assertNull(harness.sessionStore.currentDetail(IX_SESSION)?.effort)
     }
 
+    /**
+     * The two list requests read their answer on the wire dispatcher, not on
+     * the dispatcher the screen's own work runs on: a body that outlasts its
+     * headers cannot be read on the main thread (the owner's rule of
+     * 2026-12-05; found uncovered by the independent review, AND-5). With
+     * both dispatchers on the test's scheduler only their identity tells
+     * them apart.
+     */
+    @Test
+    fun `the dsh and claude lists are asked for on the wire dispatcher, not on the screen's`() = runTest {
+        val screen = StandardTestDispatcher(testScheduler, name = "screen")
+        val wire = StandardTestDispatcher(testScheduler, name = "wire")
+        val session = detail(flavor = "dsh", model = """["hapi-11111111","made-up-model"]""", machineId = "m1")
+        val harness = InteractionHarness(this, session, screenDispatcher = screen, wireDispatcher = wire)
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(DshModelSummary(modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up")),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        // The load runs on the test's scheduler: once it has run, the list was asked for.
+        harness.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(listOf<ContinuationInterceptor?>(wire), harness.api.dshModelsDispatchers)
+
+        // The same for the Claude list, on another screen.
+        val claude = InteractionHarness(
+            this, detail(flavor = "claude", model = "opus", machineId = "m1"), screenDispatcher = screen, wireDispatcher = wire,
+        )
+        claude.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true, catalogRevision = 3, availableModels = listOf(ClaudeModelSummary(value = "default")),
+        )
+        claude.viewModel.start()
+        claude.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        claude.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(listOf<ContinuationInterceptor?>(wire), claude.api.claudeModelsDispatchers)
+    }
+
+    /**
+     * The hub's notes on the session's model reach the chat: read off the
+     * detail's metadata, with the gateways' names the lists in hand carry;
+     * a close holds for that record.
+     */
+    @Test
+    fun `the notes the hub keeps on the session's model are shown, with the gateways' names, and can be closed`() = runTest {
+        val session = detail(flavor = "dsh", model = """["hapi-11111111","made-up-model"]""").copy(
+            metadata = HapiJson.decodeFromString(
+                """{"path":"/repo/app","host":"devbox","flavor":"dsh",
+                    "modelFallback":{"from":"src_bbbbbbbb:made-up-big","fromSourceId":"src_bbbbbbbb","to":"","toSourceId":null,"at":1000,"reasonCode":"machine-offline"},
+                    "modelPlanStale":{"reasonCode":"gateway-changed","at":2000}}""",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+                DshModelSummary(modelId = """["hapi-22222222","made-up-big"]""", name = "Made-up Big", sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+
+        val notes = harness.viewModel.modelNotes.notes.value
+        assertEquals(2000, notes.planStale?.at)
+        assertEquals(1000, notes.fallback?.at)
+        assertEquals("src_bbbbbbbb", notes.fallback?.fromSourceId)
+        assertEquals(mapOf("src_aaaaaaaa" to "gw-home", "src_bbbbbbbb" to "gw-away"), notes.gateways)
+
+        harness.viewModel.modelNotes.closeFallback()
+        harness.viewModel.modelNotes.closePlanStale()
+        val closed = harness.viewModel.modelNotes.notes.first { !it.shown }
+        assertEquals(null, closed.fallback)
+        assertEquals(null, closed.planStale)
+    }
+
     @Test
     fun `dsh model rows are opaque catalog values switching through the generic model rail`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "dsh"))
@@ -3026,6 +3158,316 @@ class ChatViewModelInteractionTest {
         emptyCatalog.viewModel.loadModelOptions()
         testScheduler.runCurrent()
         assertNull(emptyCatalog.viewModel.config.value.modelOptions)
+    }
+
+    @Test
+    fun `dsh rows from the hub's catalog sit under their gateway, the unreachable ones are disabled and the session's row is marked`() = runTest {
+        val session = detail(flavor = "dsh", model = """["deepseek-official","made-up-small"]""").copy(
+            // The hub's id of the gateway the session's model is on.
+            metadata = SessionMetadata(
+                path = "/repo/app", host = "devbox", flavor = "dsh", machineId = "m1", modelSourceId = "src_bbbbbbbb",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                ),
+                DshModelSummary(
+                    modelId = """["hapi-22222222","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false,
+                    unavailableReason = "machine-old-runner",
+                ),
+                // The session's model, under the route the hub points now; the hub did not mark it.
+                DshModelSummary(
+                    modelId = """["hapi-33333333","made-up-small"]""", name = "Made-up Small",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+
+        harness.viewModel.loadModelOptions()
+        val config = harness.viewModel.config.first { it.modelOptions != null }
+        val options = config.modelOptions.orEmpty()
+        assertEquals(listOf(null, """["hapi-11111111","made-up-model"]""", """["hapi-22222222","made-up-model"]""", """["hapi-33333333","made-up-small"]"""), options.map { it.value })
+        // Gateway names head their rows; the unreachable row is greyed out with the hub's code.
+        assertEquals(listOf(null, "gw-home", "gw-away", "gw-away"), options.map { it.group })
+        assertEquals(listOf(true, true, false, true), options.map { it.enabled })
+        assertEquals("machine-old-runner", options[2].unavailableReason)
+        // The stored value is no row's value: found through the session's gateway and the model of its tuple.
+        assertEquals(listOf(false, false, false, true), options.map { it.isCurrent })
+    }
+
+    @Test
+    fun `dsh rows the hub marked are taken as they stand`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = """["hapi-22222222","made-up-model"]"""))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = """["hapi-22222222","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true, isCurrent = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        val config = harness.viewModel.config.first { it.modelOptions != null }
+        assertEquals(listOf(false, true), config.modelOptions?.map { it.isCurrent })
+    }
+
+    /**
+     * The case only the hub's mark can decide: the session's stored value is
+     * no row's value (a route name the list no longer uses) and the metadata
+     * names no gateway — the row the hub marked when it read the session's
+     * list is the session's, and no row of its own is added.
+     */
+    @Test
+    fun `a dsh row the hub marked for a value no row has stays the session's`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = """["deepseek-official","made-up-model"]"""))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                ),
+                DshModelSummary(
+                    modelId = """["hapi-22222222","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true, isCurrent = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+
+        val options = harness.viewModel.config.value.modelOptions.orEmpty()
+        assertEquals(listOf(null, """["hapi-11111111","made-up-model"]""", """["hapi-22222222","made-up-model"]"""), options.map { it.value })
+        assertEquals(listOf(false, false, true), options.map { it.isCurrent })
+    }
+
+    /**
+     * The list was read once, with the hub's mark on the row the session was
+     * on then. A switch to another row succeeds: the sheet stays open, and
+     * its radio must move to the row switched to (the web reads the list
+     * again after a successful switch, so the hub's mark moves; the app keeps
+     * the list for the screen, so a mark taken as it stands is the mark of
+     * the model before). Found by the independent review (AND-4).
+     */
+    @Test
+    fun `after a dsh model switch succeeds the session's row is the one switched to, and stays so when the sheet opens again`() = runTest {
+        val from = """["hapi-11111111","made-up-model"]"""
+        val to = """["hapi-22222222","made-up-small"]"""
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = from))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = from, name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true, isCurrent = true,
+                ),
+                DshModelSummary(
+                    modelId = to, name = "Made-up Small",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+        assertEquals(listOf(false, true, false), harness.viewModel.config.value.modelOptions?.map { it.isCurrent })
+
+        harness.viewModel.setModel(to)
+        harness.api.configCalls.first { "model:$to" in it }
+        testScheduler.runCurrent()
+        // The switch went through: the session is on the new value.
+        assertEquals(to, harness.sessionStore.currentDetail(IX_SESSION)?.model)
+
+        val marks = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, marks[to], "the row switched to is not marked as the session's: $marks")
+        assertEquals(false, marks[from], "the row the hub marked when the list was read is still marked: $marks")
+
+        // Closing and opening the sheet again does not read the list again either (one read per screen).
+        harness.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        val again = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, again[to], "after the sheet is opened again: $again")
+    }
+
+    /**
+     * The other way round: a session switched back to Default has the Default
+     * row as its own, whatever the hub marked when the list was read (AND-4).
+     */
+    @Test
+    fun `after a dsh session is switched back to Default the Default row is the one marked`() = runTest {
+        val from = """["hapi-11111111","made-up-model"]"""
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = from))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = from, name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true, isCurrent = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions != null }
+
+        harness.viewModel.setModel(null)
+        harness.api.configCalls.first { "model:null" in it }
+        testScheduler.runCurrent()
+        assertEquals(null, harness.sessionStore.currentDetail(IX_SESSION)?.model)
+
+        val marks = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, marks[null], "the session is on Default but the Default row is not the one marked: $marks")
+    }
+
+    /**
+     * The control: the Claude sheet finds the session's row by the session's
+     * own value and does not lean on a mark read with the list, so after a
+     * switch to another catalog row the radio is on the row switched to.
+     */
+    @Test
+    fun `after a claude model switch succeeds the session's row is the one switched to`() = runTest {
+        val from = "src_aaaaaaaa:made-up-big"
+        val to = "src_aaaaaaaa:made-up-mid"
+        val session = detail(flavor = "claude", model = from, machineId = "m1").copy(
+            metadata = SessionMetadata(
+                path = "/repo/app", host = "devbox", flavor = "claude", machineId = "m1", modelSourceId = "src_aaaaaaaa",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true,
+            catalogRevision = 3,
+            availableModels = listOf(
+                ClaudeModelSummary(value = "default", displayName = "Made-up Default"),
+                ClaudeModelSummary(value = from, displayName = "Made-up Big", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+                ClaudeModelSummary(value = to, displayName = "Made-up Mid", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        harness.viewModel.config.first { it.modelOptions?.any { o -> o.group != null } == true }
+
+        harness.viewModel.setModel(to)
+        harness.api.configCalls.first { "model:$to" in it }
+        testScheduler.runCurrent()
+        assertEquals(to, harness.sessionStore.currentDetail(IX_SESSION)?.model)
+
+        val marks = harness.viewModel.config.value.modelOptions.orEmpty().associate { it.value to it.isCurrent }
+        assertEquals(true, marks[to], "the row switched to is not marked as the session's: $marks")
+        assertEquals(false, marks[from], "the row the session has left is still marked: $marks")
+    }
+
+    @Test
+    fun `claude rows from the hub's catalog replace the aliases in the sheet, each under its gateway and the unreachable ones disabled`() = runTest {
+        val session = detail(flavor = "claude", model = "made-up-big", machineId = "m1").copy(
+            metadata = SessionMetadata(
+                path = "/repo/app", host = "devbox", flavor = "claude", machineId = "m1", modelSourceId = "src_aaaaaaaa",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true,
+            catalogRevision = 3,
+            availableModels = listOf(
+                ClaudeModelSummary(value = "default", displayName = "Made-up Default"),
+                ClaudeModelSummary(
+                    value = "src_aaaaaaaa:made-up-big", displayName = "Made-up Big",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                ),
+                ClaudeModelSummary(
+                    value = "src_bbbbbbbb:made-up-small[1m]", displayName = "Made-up Small",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false, unavailableReason = "machine-offline",
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+
+        // Until the catalog is asked for, the built-in list — and never a spinner.
+        assertEquals(ModelCatalog.claudeModelOptions("made-up-big"), harness.viewModel.config.value.modelOptions)
+        assertFalse(harness.viewModel.config.value.modelOptionsLoading)
+
+        harness.viewModel.loadModelOptions()
+        // The load runs on the test's scheduler: once it has run, the list is the catalog's.
+        testScheduler.runCurrent()
+        val config = harness.viewModel.config.value
+        val options = config.modelOptions.orEmpty()
+        assertEquals(listOf(null, "src_aaaaaaaa:made-up-big", "src_bbbbbbbb:made-up-small[1m]"), options.map { it.value })
+        assertEquals(listOf("Made-up Default", "Made-up Big", "Made-up Small"), options.map { it.label })
+        assertEquals(listOf(null, "gw-home", "gw-away"), options.map { it.group })
+        assertEquals(listOf(true, true, false), options.map { it.enabled })
+        assertEquals("machine-offline", options[2].unavailableReason)
+        assertTrue(options.none { it.value in ClaudeModels.PRESETS }, "the aliases are listed")
+        // Found through the session's gateway and the model of its bare id.
+        assertEquals(listOf(false, true, false), options.map { it.isCurrent })
+        assertFalse(config.modelOptionsLoading)
+        assertEquals(1, harness.api.claudeModelCalls.value)
+
+        // The next open of the sheet asks again (the list may have changed on the hub meanwhile), and the rows in
+        // hand stand until it answers — the built-in list does not flash back.
+        harness.api.claudeModelsResult = harness.api.claudeModelsResult.copy(
+            availableModels = harness.api.claudeModelsResult.availableModels?.take(2),
+        )
+        harness.viewModel.loadModelOptions()
+        // Still the rows in hand: the load has not run yet.
+        assertEquals(options, harness.viewModel.config.value.modelOptions)
+        testScheduler.runCurrent()
+        assertEquals(2, harness.api.claudeModelCalls.value)
+        assertEquals(2, harness.viewModel.config.value.modelOptions?.size)
+    }
+
+    @Test
+    fun `claude keeps its built-in list when the hub's catalog is not answering, cannot be read, or there is no machine`() = runTest {
+        // A hub without the catalog: the runner's own list, no revision.
+        val plain = InteractionHarness(this, detail(flavor = "claude", model = "opus", machineId = "m1"))
+        plain.api.claudeModelsResult = ClaudeModelsResponse(
+            success = true, availableModels = listOf(ClaudeModelSummary(value = "sonnet", displayName = "Sonnet")),
+        )
+        plain.viewModel.start()
+        plain.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        plain.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(ModelCatalog.claudeModelOptions("opus"), plain.viewModel.config.value.modelOptions)
+        assertEquals(1, plain.api.claudeModelCalls.value)
+
+        // The request fails.
+        val failed = InteractionHarness(this, detail(flavor = "claude", model = "made-up-big", machineId = "m1"))
+        failed.api.claudeModelsFailure = ApiError(500, body = "boom")
+        failed.viewModel.start()
+        failed.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        failed.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(ModelCatalog.claudeModelOptions("made-up-big"), failed.viewModel.config.value.modelOptions)
+
+        // Nothing to ask.
+        val noMachine = InteractionHarness(this, detail(flavor = "claude", model = "opus"))
+        noMachine.viewModel.start()
+        noMachine.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        noMachine.viewModel.loadModelOptions()
+        testScheduler.runCurrent()
+        assertEquals(0, noMachine.api.claudeModelCalls.value)
+        assertEquals(ModelCatalog.claudeModelOptions("opus"), noMachine.viewModel.config.value.modelOptions)
     }
 
     @Test

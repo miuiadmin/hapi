@@ -10,6 +10,7 @@ import {
 import { ModelCatalogList } from '@/components/settings/ModelCatalogList'
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
 import { apiErrorMessage } from '@/api/client'
+import { catalogLoadErrorMessage } from '@/lib/modelCatalogLabels'
 import { useTranslation } from '@/lib/use-translation'
 
 export type ModelCatalogDialogProps = {
@@ -58,7 +59,7 @@ export function ModelCatalogDialog(props: ModelCatalogDialogProps) {
                         </div>
                     ) : query.error ? (
                         <div role="alert" className="py-4 text-center text-sm text-red-600 dark:text-red-400">
-                            {t('modelCatalog.loadError')}
+                            {catalogLoadErrorMessage(t, query.error)}
                         </div>
                     ) : !catalog ? (
                         <div className="py-6 text-center text-sm text-[var(--app-hint)]">

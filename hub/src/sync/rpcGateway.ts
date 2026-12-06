@@ -99,11 +99,15 @@ import {
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
     type ModelLaunchPlan,
+    parseClaudeCatalogValue,
+    parseDshModelValue,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
+import { namesACatalogModel, type CatalogPlan } from './modelCatalogPlans'
+import { ModelUnavailableError } from './modelCatalogService'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
 // Codex can spend 30s awaiting startup after preflight and process creation.
@@ -137,7 +141,36 @@ export type SpawnLaunchPlanner = (context: {
     agent: AgentFlavor
     model?: string | null
     sessionId?: string
-}) => Promise<{ launch?: ModelLaunchPlan; model?: string | null } | null>
+}) => Promise<CatalogPlan | null>
+
+/**
+ * What the model catalog said about a session that was started. Carried back
+ * to the caller so the session's row can say what its process was started on:
+ * the catalog's answer is otherwise lost between the plan and the runner.
+ */
+export interface SpawnPlanOutcome {
+    /** The gateway the session's agent process runs on; null when it is not one of the catalog's. */
+    sourceId: string | null
+    /** The model string the runner was given for this start (the agent's own, or a dsh route value). */
+    model?: string
+    /** The model the session had could not be used on its machine, and another was started instead. */
+    fallback?: { from: string; to: string; reasonCode?: string }
+    /** The model asked for cannot be used on its machine. */
+    unavailable?: { model: string; reasonCode: string }
+}
+
+/** The model string the agent itself is given for a catalog value (what follows the gateway in it); null for anything else. */
+function bareNameOf(model: string | undefined): string | null {
+    if (model === undefined) return null
+    return parseClaudeCatalogValue(model)?.model ?? parseDshModelValue(model)?.modelId ?? null
+}
+
+const outcomeOf = (model: string | undefined, plan: CatalogPlan): SpawnPlanOutcome => ({
+    sourceId: plan.sourceId,
+    ...(model !== undefined ? { model } : {}),
+    ...(plan.fallback ? { fallback: plan.fallback } : {}),
+    ...(plan.unavailable ? { unavailable: plan.unavailable } : {}),
+})
 
 export class RpcTargetMissingError extends Error {
     readonly code: 'handler-not-registered' | 'socket-disconnected' | 'foreign-namespace'
@@ -478,34 +511,74 @@ export class RpcGateway {
         /** Claude: resume the spawned child truncated to this entry uuid. */
         resumeSessionAt?: string
     ): Promise<
-        | { type: 'success'; sessionId: string }
+        | {
+            type: 'success'
+            sessionId: string
+            /** What the model catalog said about this start; absent when it said nothing. */
+            plan?: SpawnPlanOutcome
+        }
         | {
             type: 'error'
             message: string
-            code?: 'agent_unavailable' | 'outside_workspace_roots' | 'rpc_target_missing' | 'engine_unresponsive'
+            code?: 'agent_unavailable' | 'outside_workspace_roots' | 'rpc_target_missing' | 'engine_unresponsive' | 'model_unavailable'
             agent?: AgentFlavor
             /** Explicit false = no OS child; stub safe to delete (#1911 B3). */
             childStarted?: boolean
+            /** With `model_unavailable`: the catalog's code of why (the page puts it into words). */
+            reasonCode?: string
         }
     > {
         try {
             let launch: ModelLaunchPlan | undefined
+            let planned: CatalogPlan | null = null
             if (this.spawnLaunchPlanner && (agent === 'claude' || agent === 'dsh')) {
                 // The catalog only ever narrows what a session runs on. When it cannot
                 // answer, the session starts as it would have without it.
                 try {
-                    const planned = await this.spawnLaunchPlanner({
-                        machineId,
-                        agent,
-                        model,
-                        sessionId: reservedSessionId ?? existingSessionId,
-                    })
+                    const sessionId = reservedSessionId ?? existingSessionId
+                    planned = await this.spawnLaunchPlanner({ machineId, agent, model, sessionId })
+                    if (planned?.unavailable) {
+                        if (!existingSessionId) {
+                            // A new session asked for a model this machine cannot use just now: it is not started
+                            // at all. The catalog's value would otherwise reach the agent as a model name.
+                            return { type: 'error', code: 'model_unavailable', reasonCode: planned.unavailable.reasonCode, message: new ModelUnavailableError(planned.unavailable).message, childStarted: false }
+                        }
+                        // A session that already is on that model is started on what can be used instead: the
+                        // same model name on this machine's own gateway, else what that gateway starts on.
+                        const asked = model
+                        const again = await this.spawnLaunchPlanner({ machineId, agent, model: bareNameOf(model), sessionId })
+                        planned = again
+                            ? { ...again, fallback: { from: asked ?? '', to: again.model ?? again.launch?.claude?.env.ANTHROPIC_MODEL ?? '', reasonCode: planned.unavailable.reasonCode } }
+                            : null
+                    }
+                    // The same for a model of the catalog the plan did not start on: one it replaced (a dsh
+                    // route not mounted just now), or one it kept on a gateway out of reach (a model of the
+                    // fixed route). The reason is the catalog's; a bare name the agent knows is not a pick.
+                    if (planned && !existingSessionId && namesACatalogModel(model, planned)) {
+                        const replaced = planned.fallback?.from === model ? planned.fallback : undefined
+                        const notStartedOn = replaced
+                            ? { model: bareNameOf(model) ?? '', reasonCode: replaced.reasonCode ?? 'unavailable' }
+                            : planned.targetUnavailable
+                        if (notStartedOn) {
+                            return { type: 'error', code: 'model_unavailable', reasonCode: notStartedOn.reasonCode, message: new ModelUnavailableError(notStartedOn).message, childStarted: false }
+                        }
+                    }
                     if (planned) {
                         launch = planned.launch
                         if (planned.model !== undefined) model = planned.model ?? undefined
                     }
                 } catch {
                     launch = undefined
+                    planned = null
+                }
+                // A new session that names a model of the catalog is not started without the plan that puts it on its
+                // gateway — not when the catalog could not answer, nor when it answered with nothing to start with
+                // (a plan the contract refuses). The catalog's value would otherwise reach the agent as a model
+                // name it does not know. A name the agent knows on the machine starts as it would have without
+                // the catalog; a session that already exists falls back as above.
+                if (!existingSessionId && !launch && namesACatalogModel(model, planned)) {
+                    const refused = { model: bareNameOf(model) ?? '', reasonCode: 'catalog-unavailable' }
+                    return { type: 'error', code: 'model_unavailable', reasonCode: refused.reasonCode, message: new ModelUnavailableError(refused).message, childStarted: false }
                 }
             }
             const result = await this.machineRpc(
@@ -541,7 +614,7 @@ export class RpcGateway {
             if (result && typeof result === 'object') {
                 const obj = result as Record<string, unknown>
                 if (obj.type === 'success' && typeof obj.sessionId === 'string') {
-                    return { type: 'success', sessionId: obj.sessionId }
+                    return { type: 'success', sessionId: obj.sessionId, ...(planned ? { plan: outcomeOf(model, planned) } : {}) }
                 }
                 if (obj.type === 'error' && typeof obj.errorMessage === 'string') {
                     const code = obj.code === 'agent_unavailable' || obj.code === 'outside_workspace_roots'

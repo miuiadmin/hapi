@@ -33,9 +33,15 @@ export const SESSION_RECONNECT_BASE_MAX_MS = 2_000
 
 /**
  * The first wait of the machine socket. One per runner, so there is nothing on the host to stagger
- * it against, and its failures are counted: after `DEFAULT_FAILOVER_AFTER` (5) in a row it moves
- * on to the next hub entry. The fifth failure comes after four waits of about 1, 2, 4 and 8 s —
- * about 15 s all told (7.5 s to 22.5 s with the jitter), where the ceiling of 5 s made it about 12 s.
+ * it against, and its failures are counted: after `DEFAULT_FAILOVER_AFTER` (3) in a row the runner
+ * moves on to the next hub entry. On an entry that refuses at once, as one does while the hub is
+ * restarting, the third failure comes after two waits of about 1 and 2 s — measured with this
+ * library's own backoff, between 4 and 9 s after the hub stopped answering; on an entry that gives
+ * no answer each attempt runs out its own handshake timeout (`DEFAULT_SOCKET_CONNECT_TIMEOUT_MS`)
+ * first. A hub that is down for longer than those few seconds — its nightly maintenance is — thus
+ * moves every runner on to its next entry; the runners come back to the primary once its `/health`
+ * has answered twice (`HubEntryManager`'s probe), and `HAPI_API_FAILOVER_AFTER` says how many
+ * failures it takes. (With the ceiling at 5 s and five failures it was about 12 s.)
  */
 export const MACHINE_RECONNECT_BASE_MS = 1_000
 

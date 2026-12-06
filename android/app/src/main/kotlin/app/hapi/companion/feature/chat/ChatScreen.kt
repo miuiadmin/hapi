@@ -233,6 +233,7 @@ internal fun ChatScreen(
     val scratchlistCount by viewModel.scratchlistCount.collectAsState()
     val cursorReopenGate by viewModel.cursorReopenGate.collectAsState()
     val cursorMigrationBanner by viewModel.cursorMigrationBanner.collectAsState()
+    val modelNotes by viewModel.modelNotes.notes.collectAsState()
     val goalBanner by viewModel.goalBanner.collectAsState()
     // Web `resolveCursorReopenGate` text mapping: the definitive-missing and
     // checking reasons disable the affordances; a probe error keeps them
@@ -615,6 +616,14 @@ internal fun ChatScreen(
                             .navigationBarsPadding()
                             .imePadding(),
                     ) {
+                        // The questions the agent asked without waiting for them (web `AsyncQuestionsPanel`): a fold over
+                        // the composer's line that opens on request; nothing at all while there are none.
+                        AsyncQuestionsPanel(
+                            questions = state.header.asyncQuestions,
+                            enabled = state.header.active,
+                            overrides = state.permissionOverrides,
+                            onAction = viewModel::resolvePermission,
+                        )
                         // A send that failed because the session was stopped and
                         // would not resume (the notice for a stopped session
                         // itself sits under the header, as on the web).
@@ -659,6 +668,7 @@ internal fun ChatScreen(
                                 backgroundTasks = state.header.backgroundTaskCount,
                                 restoring = reopenPending,
                                 contextUsage = state.contextUsage,
+                                quotaBuckets = viewModel.agentQuotaBuckets.collectAsState().value,
                                 effortLabel = effortStatusLabel(configState.flavor, configState.effort),
                                 fastMode = configState.flavor == "codex" &&
                                     SessionConfigSections.isFastServiceTier(configState.serviceTier),
@@ -745,6 +755,15 @@ internal fun ChatScreen(
                     // Metadata-driven via SSE, visible even while the transcript is
                     // still loading (#873).
                     cursorMigrationBanner?.let { CursorMigrationBanner(state = it) }
+                    // What the hub recorded about the model the session runs on (web `ModelFallbackNotice`):
+                    // a stale plan or a fallback, each with a way to close it for that record.
+                    if (modelNotes.shown) {
+                        ModelNotesBanner(
+                            notes = modelNotes,
+                            onClosePlanStale = viewModel.modelNotes::closePlanStale,
+                            onCloseFallback = viewModel.modelNotes::closeFallback,
+                        )
+                    }
                     // Collapsed-by-default live summary; null when the session has
                     // no goal, todos, subagents or background terminals.
                     state.sessionStatus?.let { status ->

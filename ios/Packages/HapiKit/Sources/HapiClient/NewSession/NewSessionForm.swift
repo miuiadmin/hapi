@@ -213,6 +213,18 @@ public enum NewSessionLogic {
     /// Restored selections the live catalog no longer offers fall back to
     /// their Default sentinels (web validation effects): an unlisted model,
     /// a grok/pi effort or an opencode variant the selected model lacks.
+    /// Why the create form's chosen model cannot be used where the session
+    /// would start — its row is greyed out (`available == false`), and the
+    /// hub would refuse the spawn — in the pickers' words; nil when the
+    /// choice can be created on (web `chosenModelOutOfReach`). The form
+    /// says it and holds Create until another model is picked.
+    public static func chosenModelOutOfReach(
+        options: [NewSessionOption]?,
+        selectedModel: String
+    ) -> String? {
+        options?.first { $0.value == selectedModel }?.disabledReason
+    }
+
     public static func reconcileAgentModelSelections(
         _ form: NewSessionForm,
         response: AgentModelsResponse,

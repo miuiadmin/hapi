@@ -398,6 +398,17 @@
     <string name="sessions_search_no_results_hint">Try another term, or clear the search.</string>
     <string name="sessions_group_expand">Expand group</string>
     <string name="sessions_group_collapse">Collapse group</string>
+    <!-- web `sessions.group.more` / `pin` / `unpin` / `rename` / `copyPath` -->
+    <string name="sessions_group_more">More actions</string>
+    <string name="sessions_group_pin">Pin group to top</string>
+    <string name="sessions_group_unpin">Unpin group</string>
+    <string name="sessions_group_rename">Rename group</string>
+    <string name="sessions_group_copy_path">Copy path</string>
+    <!-- web `dialog.renameGroup.title` / `placeholder` / `save` / `hint` -->
+    <string name="sessions_group_rename_title">Rename Group</string>
+    <string name="sessions_group_rename_placeholder">Group name</string>
+    <string name="sessions_group_rename_save">Save</string>
+    <string name="sessions_group_rename_hint">Only changes the display name; the directory (%1$s) is unchanged. Clear the field to reset.</string>
     <string name="sessions_unread_empty_title">No unread sessions</string>
     <string name="sessions_unread_empty_hint">You\'re all caught up. Sessions light up here when new activity arrives.</string>
     <string name="sessions_active_empty_title">No active sessions</string>
@@ -1074,6 +1085,11 @@
     <string name="chat_goal_banner_entered">Goal mode</string>
     <string name="chat_goal_banner_exited">Goal mode exited</string>
     <string name="chat_goal_banner_cleared">Goal mode ended</string>
+    <string name="chat_async_questions_title">Awaiting your reply</string>
+    <string name="chat_async_questions_hint">Optional questions. The agent can keep working. Reply here, or dismiss questions you no longer need.</string>
+    <string name="chat_quota_used">%1$d%% used</string>
+    <string name="chat_quota_resets_in">Resets in %1$s</string>
+    <string name="chat_quota_resets_soon">Resetting now</string>
     <string name="chat_concise_view_enable">Concise view: show only your messages and final replies</string>
     <string name="chat_concise_view_disable">Show full conversation</string>
     <string name="chat_translate_input_off">Stop translating my messages</string>
@@ -1680,6 +1696,28 @@
     <string name="settings_spawn_permission_mode">Default permission mode</string>
     <string name="settings_spawn_model">Default model</string>
     <string name="settings_spawn_model_desc">Default model id for the selected agent (per-flavor; blur to save). Used by New Session and peer spawn when model is omitted.</string>
+    <!-- Why a model of the hub's catalog cannot be used where the session runs (web `modelCatalog.reason.*`), and the row of a selection the list no longer has (web `newSession.claudeModel.notListed`). -->
+    <string name="model_catalog_reason_bad_key">Wrong key</string>
+    <string name="model_catalog_reason_unreachable">This machine can\'t connect</string>
+    <string name="model_catalog_reason_unavailable">This machine can\'t use it</string>
+    <string name="model_catalog_reason_machine_offline">That machine is offline</string>
+    <string name="model_catalog_reason_machine_old_runner">That machine\'s hapi needs an update</string>
+    <string name="model_catalog_reason_started_before_catalog">This session was started before the model list existed. Reopen it once to switch to a model of another gateway.</string>
+    <string name="model_catalog_reason_started_locally">This session was resumed from a terminal. Reopen it once to switch to a model of another gateway.</string>
+    <string name="model_catalog_reason_model_missing">The gateway did not list this model last time</string>
+    <string name="model_catalog_reason_catalog_unavailable">The model list could not answer right now. Try again in a moment, or pick a model of this machine\'s own.</string>
+    <string name="model_catalog_fallback_title">Running on another model than planned</string>
+    <string name="model_catalog_fallback_body">This is running on %1$s; planned was %2$s (%3$s).</string>
+    <string name="model_catalog_fallback_model_on_gateway">%1$s on %2$s</string>
+    <string name="model_catalog_fallback_machine_default">the machine\'s own default model</string>
+    <string name="model_catalog_plan_stale_title">The model list changed; reopen to pick it up</string>
+    <string name="model_catalog_plan_stale_body">This session still runs on what the list said before the change, because the change could not be handed to its process (%1$s). Reopen it once and it runs on the list as it is now.</string>
+    <string name="model_catalog_plan_stale_reason_gateway_changed">its gateway moved or was removed, or the list was switched off</string>
+    <string name="model_catalog_plan_stale_reason_push_failed">its process refused the new setup</string>
+    <string name="model_catalog_notice_dismiss">Dismiss</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">The chosen model cannot be used right now (%1$s). Pick another model.</string>
+    <string name="new_session_model_not_listed">no longer listed</string>
 
     <!-- Multi-URL failover & weak-network UX (OPT-20 + OPT-27). -->
     <string name="settings_save">Save</string>

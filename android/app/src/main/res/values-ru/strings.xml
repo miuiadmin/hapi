@@ -398,6 +398,15 @@
     <string name="sessions_search_no_results_hint">Попробуйте другой запрос или очистите поиск.</string>
     <string name="sessions_group_expand">Развернуть группу</string>
     <string name="sessions_group_collapse">Свернуть группу</string>
+    <string name="sessions_group_more">Ещё действия</string>
+    <string name="sessions_group_pin">Закрепить группу сверху</string>
+    <string name="sessions_group_unpin">Открепить группу</string>
+    <string name="sessions_group_rename">Переименовать группу</string>
+    <string name="sessions_group_copy_path">Копировать путь</string>
+    <string name="sessions_group_rename_title">Переименовать группу</string>
+    <string name="sessions_group_rename_placeholder">Название группы</string>
+    <string name="sessions_group_rename_save">Сохранить</string>
+    <string name="sessions_group_rename_hint">Меняется только отображаемое имя; каталог (%1$s) остаётся прежним. Очистите поле, чтобы вернуть имя по умолчанию.</string>
     <string name="sessions_unread_empty_title">Непрочитанных сессий нет</string>
     <string name="sessions_unread_empty_hint">Вы всё прочитали. Сессии появляются здесь, когда приходит новая активность.</string>
     <string name="sessions_active_empty_title">Активных сессий нет</string>
@@ -1087,6 +1096,11 @@
     <string name="chat_goal_banner_entered">Режим цели</string>
     <string name="chat_goal_banner_exited">Режим цели выключен</string>
     <string name="chat_goal_banner_cleared">Режим цели завершён</string>
+    <string name="chat_async_questions_title">Ожидают вашего ответа</string>
+    <string name="chat_async_questions_hint">Необязательные вопросы. Агент может продолжать работу. Ответьте здесь или отклоните ненужные вопросы.</string>
+    <string name="chat_quota_used">Использовано %1$d%%</string>
+    <string name="chat_quota_resets_in">Сброс через %1$s</string>
+    <string name="chat_quota_resets_soon">Сбрасывается</string>
     <string name="chat_concise_view_enable">Краткий вид: только ваши сообщения и итоговые ответы</string>
     <string name="chat_concise_view_disable">Показать весь диалог</string>
     <string name="chat_translate_input_off">Не переводить мои сообщения</string>
@@ -1666,6 +1680,28 @@
     <string name="settings_spawn_permission_mode">Default permission mode</string>
     <string name="settings_spawn_model">Default model</string>
     <string name="settings_spawn_model_desc">Default model id for the selected agent (per-flavor; blur to save). Used by New Session and peer spawn when model is omitted.</string>
+    <!-- Почему модель из списка hub'а нельзя использовать там, где идёт сеанс (web `modelCatalog.reason.*`), и строка выбора, которого в списке больше нет (web `newSession.claudeModel.notListed`). -->
+    <string name="model_catalog_reason_bad_key">Неверный ключ</string>
+    <string name="model_catalog_reason_unreachable">Эта машина не может подключиться</string>
+    <string name="model_catalog_reason_unavailable">Эта машина не может это использовать</string>
+    <string name="model_catalog_reason_machine_offline">Та машина не в сети</string>
+    <string name="model_catalog_reason_machine_old_runner">На той машине нужно обновить hapi</string>
+    <string name="model_catalog_reason_started_before_catalog">Этот сеанс был начат до того, как появился список моделей. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
+    <string name="model_catalog_reason_started_locally">Этот сеанс был возобновлён из терминала. Переоткройте его один раз, чтобы переключиться на модель другого шлюза.</string>
+    <string name="model_catalog_reason_model_missing">В прошлый раз шлюз не указал эту модель</string>
+    <string name="model_catalog_reason_catalog_unavailable">Список моделей сейчас не может ответить. Попробуйте чуть позже или выберите собственную модель этой машины.</string>
+    <string name="model_catalog_fallback_title">Работает на другой модели, не на запланированной</string>
+    <string name="model_catalog_fallback_body">Сейчас работает на %1$s; планировалась %2$s (%3$s).</string>
+    <string name="model_catalog_fallback_model_on_gateway">%1$s на %2$s</string>
+    <string name="model_catalog_fallback_machine_default">стандартная модель этой машины</string>
+    <string name="model_catalog_plan_stale_title">Список моделей изменился; переоткройте, чтобы применить</string>
+    <string name="model_catalog_plan_stale_body">Этот сеанс всё ещё работает по списку до изменения, потому что изменение не удалось передать его процессу (%1$s). Переоткройте его один раз, и он будет работать по текущему списку.</string>
+    <string name="model_catalog_plan_stale_reason_gateway_changed">его шлюз сменил адрес или был удалён, либо список выключили</string>
+    <string name="model_catalog_plan_stale_reason_push_failed">его процесс не принял новые настройки</string>
+    <string name="model_catalog_notice_dismiss">Скрыть</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">Выбранную модель сейчас нельзя использовать (%1$s). Выберите другую модель.</string>
+    <string name="new_session_model_not_listed">больше не в списке</string>
 
     <!-- Multi-URL failover & weak-network UX (OPT-20 + OPT-27). -->
     <string name="settings_save">Сохранить</string>

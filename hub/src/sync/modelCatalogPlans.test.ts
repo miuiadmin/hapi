@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { claudeCatalogValue, dshModelValue, type ModelCatalog, type ModelCatalogModel, type ModelCatalogSource } from '@hapi/protocol/modelCatalog'
+import { ModelLaunchPlanSchema, catalogRouteName, claudeCatalogValue, dshModelValue, type ModelCatalog, type ModelCatalogModel, type ModelCatalogSource } from '@hapi/protocol/modelCatalog'
 import {
     accessTo,
     buildModelLaunchPlan,
@@ -239,6 +239,72 @@ describe('model catalog plans', () => {
         expect(plan('m-new', 'claude', 'glm-5.4', WORK, online('m-home'))).toMatchObject({ sourceId: HOME, model: 'glm-5.4[1m]' })
         // A name Claude Code knows on the machine but the catalog does not is handed over as it is.
         expect(plan('m-home', 'claude', 'glm-9.9[1m]')).toMatchObject({ sourceId: HOME, model: 'glm-9.9[1m]', launch: { claude: { env: { ANTHROPIC_MODEL: 'glm-9.9[1m]' } } } })
+    })
+
+    it('lists a model the gateway no longer lists as not usable, saying so; and offers a gateway on another machine\'s loopback address through that machine', () => {
+        const c = catalog()
+        // The owner ticked it once; the gateway did not list it this time.
+        Object.assign(c.models.find((model) => model.id === 'm_00000001')!, { missing: true })
+        const claude = claudePickerRows(c, 'm-home', allOnline, { model: 'glm-5.4', modelSourceId: HOME })
+        expect(claude.find((row) => row.value === claudeCatalogValue(HOME, 'glm-5.4[1m]'))).toMatchObject({ available: false, unavailableReason: 'model-missing' })
+        // The session is on it: the row is still there to say so, and still greyed.
+        const dsh = dshPickerRows(c, 'm-home', allOnline)
+        expect(dsh.find((row) => row.modelId === dshModelValue('deepseek-official', 'glm-5.4'))).toMatchObject({ available: false, unavailableReason: 'model-missing' })
+        // A gateway on the loopback address of the company machine is reached from home through the company machine, like any other gateway
+        // whose key is there: it is this machine's own only on the machine it is on.
+        const local = { ...source('src_10000000', 'Local proxy', 'http://127.0.0.1:8080', { claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false } }), machineId: 'm-work' }
+        c.sources.push(local)
+        c.machines['m-work'] = { name: 'Work', collectedAt: 9, claude: { status: 'managed', ownSourceId: 'src_10000000', seats: { ANTHROPIC_MODEL: 'local-model' } }, dsh: { status: 'unconfigured', defaultModelId: null } }
+        c.models.push(row('m_00000030', 'src_10000000', 'local-model', ['claude'], true))
+        const planOn = (machineId: string, model: string | null, who: OnlineLookup = allOnline) => buildModelLaunchPlan({ catalog: c, machineId, agent: 'claude', model, modelSourceId: null, online: who, purpose: 'switch' })
+        // (The plan names the gateways a token is to be asked for; the service puts the token under `launch.relay`.)
+        expect(planOn('m-home', claudeCatalogValue('src_10000000', 'local-model'))).toMatchObject({ sourceId: 'src_10000000', ownGateway: false, relay: { sources: ['src_10000000'] }, launch: { claude: { keyHere: false } } })
+        expect(claudePickerRows(c, 'm-home', allOnline).find((row) => row.sourceId === 'src_10000000')).toMatchObject({ available: true })
+        // The company machine away: out of reach from home, like any other gateway whose key holder is away.
+        expect(planOn('m-home', claudeCatalogValue('src_10000000', 'local-model'), online('m-home'))).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'local-model', reasonCode: 'machine-offline' } })
+        expect(claudePickerRows(c, 'm-home', online('m-home')).find((row) => row.sourceId === 'src_10000000')).toMatchObject({ available: false, unavailableReason: 'machine-offline' })
+        // On the machine it is local to, it is its own gateway.
+        expect(planOn('m-work', claudeCatalogValue('src_10000000', 'local-model'))).toMatchObject({ sourceId: 'src_10000000', ownGateway: true, launch: { claude: { keyHere: true } } })
+    })
+
+    it('a gateway that was merged away is the gateway that stayed: an id or a route name of the old one is answered with it, for a reopen, a pick and the picker', () => {
+        const c = catalog()
+        // The catalog now keeps one gateway where there were two with the same address: the one that stayed says which it swallowed.
+        Object.assign(c.sources.find((source) => source.id === WORK)!, { formerIds: ['src_0ddba110'] })
+        const OLD = 'src_0ddba110'
+        const onC = (machineId: string, agent: 'claude' | 'dsh', model?: string | null, modelSourceId?: string | null, purpose: 'spawn' | 'switch' = 'spawn') =>
+            buildModelLaunchPlan({ catalog: c, machineId, agent, model: model ?? null, modelSourceId: modelSourceId ?? null, online: allOnline, purpose })
+        // Usable from the home machine, as the gateway that stayed is.
+        expect(accessTo(c, 'm-home', OLD, 'claude', allOnline)).toEqual({ available: true })
+        // A session that recorded the old gateway: reopened on the model it is on, on the gateway that stayed — not moved, not refused.
+        expect(onC('m-home', 'claude', 'qwen4-max', OLD)).toMatchObject({ sourceId: WORK, model: 'qwen4-max' })
+        expect(onC('m-home', 'claude', 'qwen4-max', OLD)?.fallback).toBeUndefined()
+        expect(onC('m-home', 'claude', claudeCatalogValue(OLD, 'qwen4-max'), undefined, 'switch')).toMatchObject({ sourceId: WORK, model: 'qwen4-max' })
+        // And in the picker, the row of the gateway that stayed is the session's.
+        const rows = claudePickerRows(c, 'm-home', allOnline, { model: 'qwen4-max', modelSourceId: OLD })
+        expect(rows.filter((row) => row.isCurrent).map((row) => row.value)).toEqual([claudeCatalogValue(WORK, 'qwen4-max')])
+        // dsh: a route of the catalog is named after its gateway's id; a value with the old one is the route that stayed.
+        Object.assign(c.sources.find((source) => source.id === DS)!, { formerIds: ['src_0ddba111'] })
+        const oldRoute = dshModelValue('hapi-0ddba111', 'deepseek-v4-flash')
+        expect(onC('m-home', 'dsh', oldRoute, 'src_0ddba111')).toMatchObject({ sourceId: DS })
+        expect(onC('m-home', 'dsh', oldRoute, 'src_0ddba111')?.fallback).toBeUndefined()
+        const dsh = dshPickerRows(c, 'm-home', allOnline, { model: oldRoute, modelSourceId: 'src_0ddba111' })
+        expect(dsh.filter((row) => row.isCurrent).map((row) => row.sourceId)).toEqual([DS])
+        // An id that names nothing is itself.
+        expect(accessTo(c, 'm-home', 'src_zzzzzzzz', 'claude', allOnline)).toEqual({ available: false, reasonCode: 'no-key' })
+    })
+
+    it('lists for Claude Code with no session: no row marked as current, the page marks the one it is opened for', () => {
+        const c = catalog()
+        const rows = claudePickerRows(c, 'm-home', allOnline)
+        expect(rows.map((row) => row.value)).toEqual(['default', claudeCatalogValue(HOME, 'glm-5.4[1m]'), claudeCatalogValue(HOME, 'glm-5.3-flash[1m]'), claudeCatalogValue(WORK, 'qwen4-max'), claudeCatalogValue(WORK, 'glm-5.4')])
+        expect(rows.filter((row) => row.isCurrent)).toEqual([])
+        // With a session: the row of the model it is on, on the gateway it is on — and Default only for a session on Default.
+        const onWork = claudePickerRows(c, 'm-home', allOnline, { model: 'glm-5.4', modelSourceId: WORK })
+        expect(onWork.filter((row) => row.isCurrent).map((row) => row.value)).toEqual([claudeCatalogValue(WORK, 'glm-5.4')])
+        expect(onWork[0]).toMatchObject({ value: 'default', displayName: 'glm-5.4' })
+        expect(onWork[0]?.isCurrent).toBe(false)
+        expect(claudePickerRows(c, 'm-home', allOnline, { model: null }).filter((row) => row.isCurrent).map((row) => row.value)).toEqual(['default'])
     })
 
     it('resolves Claude aliases through the machine\'s own seats', () => {
@@ -485,6 +551,65 @@ describe('model catalog plans', () => {
         expect(companyPlan(c, null, 'spawn', nobodyOnline)).toMatchObject({ model: dshModelValue('deepseek-official', 'glm-5.4'), sourceId: HOME })
     })
 
+    it('keeps what goes under the fixed route within what a plan may carry: the session\'s model first, then the ticked ones, then the rest as far as the plan has room', () => {
+        const c = withCompany(catalog())
+        // A gateway that lists hundreds of models once "discover" is pressed: 600 more, discovered and unticked but for two.
+        for (let i = 0; i < 600; i++) c.models.push(row(`m_0001${String(i).padStart(4, '0')}`, HOME, `found-${String(i).padStart(3, '0')}`, ['dsh'], i === 7 || i === 599))
+        // The session sits on one that was never ticked, far down the list.
+        const on = dshModelValue('deepseek-official', 'found-400')
+        const result = companyPlan(c, on, 'spawn', allOnline, {})
+        const fixed = result.launch?.dsh?.fixed
+        expect(fixed).toBeDefined()
+        // Within the contract's limit, so the runner takes the plan whole instead of refusing it.
+        expect(fixed!.models.length).toBeLessThanOrEqual(500)
+        expect(ModelLaunchPlanSchema.safeParse(result.launch).success).toBe(true)
+        // The session's own model is there, and first; the ticked ones are all there; the rest is what fitted.
+        expect(fixed!.models[0]).toEqual({ sourceId: HOME, model: { id: 'found-400' } })
+        for (const id of ['glm-5.4', 'glm-5.3-flash', 'glm-5.3', 'deepseek-v4-pro', 'found-007', 'found-599']) {
+            expect(fixed!.models.some((entry) => entry.model.id === id)).toBe(true)
+        }
+        expect(result.sourceId).toBe(HOME)
+        // A model the session already has is kept as it is: the plan names no other.
+        expect(result.model).toBeUndefined()
+        // With no model of the session's to put first, the ticked ones lead (each group still in the gateways' order), then the rest.
+        const noCurrent = companyPlan(c, null, 'spawn', allOnline, {}).launch?.dsh?.fixed?.models ?? []
+        expect(noCurrent.slice(0, 5)).toEqual([...HOME_FIXED.slice(0, 3), { sourceId: HOME, model: { id: 'found-007' } }, { sourceId: HOME, model: { id: 'found-599' } }])
+        expect(noCurrent[5]).toEqual(HOME_FIXED[3])
+        expect(noCurrent).toHaveLength(500)
+    })
+
+    it('what a model of the fixed route or of the machine\'s own route says of itself is kept within what a plan may say: a bound past the contract\'s is left out', () => {
+        const c = withCompany(catalog())
+        // A gateway listed a model with a context window no plan may carry (the catalog takes the definition as the route has it).
+        const big = c.models.find((model) => model.id === 'm_00000001')!
+        big.dshModel = { id: 'glm-5.4', name: 'GLM 5.4', contextWindow: 1_000_000_000, maxTokens: 20_000_000 }
+        // And a machine told dsh as much of one of its own.
+        c.machines['m-home']!.dsh!.ownModels = [{ id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 5_000_000_000 }]
+        const fixed = companyPlan(c, dshModelValue('deepseek-official', 'glm-5.4'), 'spawn', online('m-company'))
+        // The hub hands out no plan the contract refuses — so the plan itself must fit.
+        expect(ModelLaunchPlanSchema.safeParse(fixed.launch).success).toBe(true)
+        expect(fixed.launch?.dsh?.fixed?.models.find((entry) => entry.model.id === 'glm-5.4')?.model).toEqual({ id: 'glm-5.4', name: 'GLM 5.4' })
+        const own = buildModelLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: dshModelValue('deepseek-official', 'glm-5.3'), modelSourceId: null, online: allOnline, purpose: 'spawn' })!
+        expect(ModelLaunchPlanSchema.safeParse(own.launch).success).toBe(true)
+        expect(own.launch?.dsh?.own?.models.find((entry) => entry.id === 'glm-5.3')).toEqual({ id: 'glm-5.3', name: 'GLM-5.3' })
+        // A bound within the contract's is kept.
+        big.dshModel = { id: 'glm-5.4', contextWindow: 100_000_000, maxTokens: 10_000_000 }
+        expect(companyPlan(c, dshModelValue('deepseek-official', 'glm-5.4'))?.launch?.dsh?.fixed?.models.find((entry) => entry.model.id === 'glm-5.4')?.model).toEqual({ id: 'glm-5.4', contextWindow: 100_000_000, maxTokens: 10_000_000 })
+    })
+
+    it('on a machine whose dsh routes another tool wrote: a model of the fixed route whose gateway is out of reach is said to be, so that a new session is not started on it', () => {
+        const c = withCompany(catalog())
+        const on = dshModelValue('deepseek-official', 'glm-5.4')
+        // The home machine is away: nobody holds the key of the gateway behind that model.
+        const away = companyPlan(c, on, 'spawn', online('m-company'))
+        // A session that already has the model keeps it (the route lists it still, and the machine may come back)...
+        expect(away).toMatchObject({ sourceId: HOME, targetUnavailable: { model: 'glm-5.4', reasonCode: 'machine-offline' } })
+        expect(away.fallback).toBeUndefined()
+        expect(away.launch?.dsh?.fixed?.models.some((entry) => entry.model.id === 'glm-5.4')).toBe(true)
+        // ...and with the machine back nothing is said.
+        expect(companyPlan(c, on)).not.toHaveProperty('targetUnavailable')
+    })
+
     it('on a machine whose dsh routes another tool wrote: runs a model of its own routes as it is, and answers for a model of the pointed fixed route by the gateway behind it', () => {
         const c = withCompany(catalog())
         // A model of one of the machine's own routes, picked for a session there.
@@ -502,8 +627,8 @@ describe('model catalog plans', () => {
             ownGateway: false,
             unavailable: { model: 'glm-5.3', reasonCode: 'machine-offline' },
         })
-        // A session that already has that model keeps it when it is started: the route lists it still.
-        expect(companyPlan(c, dshModelValue('deepseek-official', 'glm-5.3'), 'spawn', online('m-company'))).toEqual({ sourceId: HOME, ownGateway: false, launch, relay })
+        // A session that already has that model keeps it when it is started: the route lists it still — and the plan says the gateway is away, so that a new session is not started on it.
+        expect(companyPlan(c, dshModelValue('deepseek-official', 'glm-5.3'), 'spawn', online('m-company'))).toEqual({ sourceId: HOME, ownGateway: false, launch, relay, targetUnavailable: { model: 'glm-5.3', reasonCode: 'machine-offline' } })
 
         // A model of the route as the machine itself has it: in a session of the hub's that route leads elsewhere, so a pick of it now is refused…
         expect(companyPlan(c, OWN_FIXED, 'switch')).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'deepseek-v4-flash', reasonCode: 'not-mounted' } })
@@ -531,6 +656,89 @@ describe('model catalog plans', () => {
         expect(companyPlan(c)).toEqual({ sourceId: null, ownGateway: false })
     })
 
+    it('keeps a dsh plan within what one plan may carry: the routes mounted, the models of each route and of the machine\'s own, the session\'s own first and then the ticked ones', () => {
+        const c = catalog()
+        // Forty more gateways for dsh, each with a model of its own; the last one ticked.
+        for (let i = 0; i < 40; i++) {
+            c.sources.push(source(`src_f${String(i).padStart(7, '0')}`, `Gateway ${i}`, `https://gw-${i}.example.com`, { dsh: {} }))
+            c.models.push(row(`m_0002${String(i).padStart(4, '0')}`, `src_f${String(i).padStart(7, '0')}`, `m-${i}`, ['dsh'], i === 39))
+        }
+        // One gateway lists 2500 models: two ticked, one of them far down the list.
+        const big = source('src_e0000000', 'Big gateway', 'https://big.example.com', { dsh: {} })
+        c.sources.push(big)
+        for (let i = 0; i < 2500; i++) c.models.push(row(`m_0003${String(i).padStart(4, '0')}`, big.id, `big-${String(i).padStart(4, '0')}`, ['dsh'], i === 0 || i === 2499))
+        // One machine holds a key for each of them.
+        c.machines['m-many'] = { name: 'Many', collectedAt: 8, dsh: { status: 'routes', defaultModelId: null, ownRoutes: c.sources.filter((candidate) => candidate.dsh && candidate.id !== HOME && candidate.id !== DS).map((candidate, index) => ({ routeId: `own-${index}`, displayName: candidate.name, sourceId: candidate.id, models: [{ id: index === 40 ? 'big-0000' : `m-${index}` }] })) } }
+        const planOn = (machineId: string, model: string | null) => buildModelLaunchPlan({ catalog: c, machineId, agent: 'dsh', model, modelSourceId: null, online: allOnline, purpose: 'spawn' })
+        const on = dshModelValue(catalogRouteName('src_f0000007'), 'm-7')
+        const result = planOn('m-home', on)!
+        const dsh = result.launch!.dsh!
+        // The machine's own gateway is not a route; of the others only as many as a plan may mount, the session's first, then ones with ticked models.
+        expect(dsh.routes).toHaveLength(32)
+        expect(dsh.routes[0]!.route).toBe(catalogRouteName('src_f0000007'))
+        expect(dsh.routes.map((route) => route.sourceId)).toContain('src_f0000039')
+        expect(dsh.routes.map((route) => route.sourceId)).toContain(big.id)
+        // Each route's models within the plan's limit, the session's model and the ticked ones kept.
+        const bigRoute = dsh.routes.find((route) => route.sourceId === big.id)!
+        expect(bigRoute.models).toHaveLength(2000)
+        expect(bigRoute.models.map((model) => model.id)).toEqual(expect.arrayContaining(['big-0000', 'big-2499']))
+        // The token is asked for as many gateways as a plan may name.
+        expect(result.relay!.sources.length).toBeLessThanOrEqual(64)
+        // The machine's own models, within the limit too.
+        for (let i = 0; i < 2500; i++) c.models.push(row(`m_0004${String(i).padStart(4, '0')}`, HOME, `own-${String(i).padStart(4, '0')}`, ['dsh'], i === 2499))
+        const own = planOn('m-home', dshModelValue('deepseek-official', 'own-2000'))!
+        expect(own.launch!.dsh!.own!.models).toHaveLength(2000)
+        expect(own.launch!.dsh!.own!.models[0]!.id).toBe('own-2000')
+        expect(own.launch!.dsh!.own!.models.map((model) => model.id)).toContain('own-2499')
+    })
+
+    it('lists for dsh on a machine whose routes another tool wrote: the session\'s row is the one its value names, by route and model — two of its routes can lead to one gateway and list a model of one name', () => {
+        const c = withCompany(catalog())
+        c.machines['m-company']!.dsh!.ownRoutes = [
+            { routeId: 'gateway', displayName: 'Company gateway, gpt models', sourceId: COMPANY, models: [{ id: 'gpt-6.1-sol' }] },
+            { routeId: 'gateway-again', displayName: 'Company gateway, once more', sourceId: COMPANY, models: [{ id: 'gpt-6.1-sol' }] },
+        ]
+        const marked = (model: string) => dshPickerRows(c, 'm-company', allOnline, { model }).filter((row) => row.isCurrent).map((row) => row.modelId)
+        // One row carries the mark: the route the value names, not the other that leads to the same model.
+        expect(marked(dshModelValue('gateway', 'gpt-6.1-sol'))).toEqual([dshModelValue('gateway', 'gpt-6.1-sol')])
+        expect(marked(dshModelValue('gateway-again', 'gpt-6.1-sol'))).toEqual([dshModelValue('gateway-again', 'gpt-6.1-sol')])
+        // The same model name on a gateway under the pointed fixed route: neither stands in for the other.
+        c.sources.push(source('src_10000001', 'Another gateway', 'https://another.example.com', { dsh: {} }))
+        c.models.push(row('m_00000030', 'src_10000001', 'gpt-6.1-sol', ['dsh'], true))
+        c.machines['m-another'] = { name: 'Another', collectedAt: 9, dsh: { status: 'routes', defaultModelId: null, ownRoutes: [{ routeId: 'r', displayName: 'Another gateway', sourceId: 'src_10000001', models: [{ id: 'gpt-6.1-sol' }] }] } }
+        expect(marked(dshModelValue('gateway', 'gpt-6.1-sol'))).toEqual([dshModelValue('gateway', 'gpt-6.1-sol')])
+        expect(marked(dshModelValue('deepseek-official', 'gpt-6.1-sol'))).toEqual([dshModelValue('deepseek-official', 'gpt-6.1-sol')])
+        // No model named: nothing marked, as before.
+        expect(marked('')).toEqual([])
+    })
+
+    it('a dsh route value whose gateway is not in the catalog any more is planned on the one route that has its model — on one other mounted route and no other', () => {
+        const c = catalog()
+        // A value naming a route the catalog no longer has (its gateway was read again at another address, or the catalog was switched off and read again).
+        const gone = dshModelValue('hapi-eeeeeeee', 'deepseek-v4-flash')
+        // One other mounted route lists that model: the session starts on its own model, under the route as it is now.
+        const again = plan('m-home', 'dsh', gone)!
+        expect(again).toMatchObject({ sourceId: DS, model: dshModelValue('hapi-cccccccc', 'deepseek-v4-flash') })
+        expect(again.fallback).toBeUndefined()
+        expect(ModelLaunchPlanSchema.safeParse(again.launch).success).toBe(true)
+        // Still in the catalog, but with no machine holding its key any more (the row a gateway read again at another address leaves behind): gone the same.
+        // Another mounted route lists a model of that id — the one the gateway became: found there.
+        c.sources.push(source(GPT, 'Gateway A', 'https://gw-a.example.com', { dsh: {} }))
+        c.models.push(row('m_00000011', GPT, 'deepseek-v4-flash', ['dsh'], true))
+        c.machines['m-gpt'] = { name: 'GPT box', collectedAt: 6, dsh: { status: 'routes', defaultModelId: null, ownRoutes: [{ routeId: 'gateway', displayName: 'Gateway A', sourceId: GPT, models: [{ id: 'deepseek-v4-flash' }] }] } }
+        c.machines['m-ds']!.dsh!.ownRoutes = []
+        expect(buildModelLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: dshModelValue('hapi-cccccccc', 'deepseek-v4-flash'), modelSourceId: DS, online: allOnline, purpose: 'spawn' })).toMatchObject({
+            sourceId: GPT, model: dshModelValue('hapi-dddddddd', 'deepseek-v4-flash'),
+        })
+        // Two other mounted routes list a model of that id: not to be told apart — back to a default, and it says so.
+        c.machines['m-ds']!.dsh!.ownRoutes = [{ routeId: 'deepseek', displayName: 'DeepSeek', sourceId: DS, models: [{ id: 'deepseek-v4-flash' }] }]
+        expect(buildModelLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: gone, modelSourceId: 'src_eeeeeeee', online: allOnline, purpose: 'spawn' })).toMatchObject({
+            sourceId: HOME, model: null, fallback: { from: gone, reasonCode: 'no-key' },
+        })
+        // The named gateway is still in the catalog and only away: as before, back to the machine's own default.
+        expect(plan('m-home', 'dsh', dshModelValue('hapi-cccccccc', 'deepseek-v4-flash'), undefined, online('m-home'))).toMatchObject({ sourceId: HOME, model: null, fallback: { from: dshModelValue('hapi-cccccccc', 'deepseek-v4-flash'), reasonCode: 'machine-offline' } })
+    })
+
     it("keeps the model a dsh session is on under the gateway it is on — greyed, with the reason, while that gateway's key holder is away — instead of listing it under the machine's own gateway as usable", () => {
         const pick = dshModelValue('hapi-cccccccc', 'deepseek-reasoner')
         const away = dshPickerRows(catalog(), 'm-home', online('m-home'), { model: pick, modelSourceId: DS })
@@ -545,6 +753,16 @@ describe('model catalog plans', () => {
         // With the holder back, it is the current row and it can be used.
         const back = dshPickerRows(catalog(), 'm-home', allOnline, { model: pick, modelSourceId: DS })
         expect(back.filter((row) => row.isCurrent)).toEqual([{ modelId: pick, name: 'deepseek-reasoner', sourceId: DS, sourceName: 'DeepSeek', available: true, isCurrent: true }])
+    })
+
+    it('lists for dsh on a machine whose routes another tool wrote, past the fixed route\'s limit: the session\'s model is under the route and in the list, though unticked', () => {
+        const c = withCompany(catalog())
+        for (let i = 0; i < 600; i++) c.models.push(row(`m_0005${String(i).padStart(4, '0')}`, HOME, `found-${String(i).padStart(3, '0')}`, ['dsh'], false))
+        const on = dshModelValue('deepseek-official', 'found-599')
+        const rows = dshPickerRows(c, 'm-company', allOnline, { model: on, modelSourceId: HOME })
+        // The fixed route the list is built from keeps the session's model, so its row is there and says it is the current one.
+        expect(rows.filter((row) => row.isCurrent)).toHaveLength(1)
+        expect(rows.find((row) => row.isCurrent)).toMatchObject({ modelId: on, sourceId: HOME, available: true })
     })
 
     it("lists for dsh on a machine whose routes another tool wrote: each of its own routes whole and usable, then the ticked models under the pointed fixed route, greyed when their gateway cannot be used", () => {

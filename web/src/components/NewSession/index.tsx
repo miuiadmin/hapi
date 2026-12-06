@@ -1,9 +1,9 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import { apiErrorMessage } from '@/api/client'
 import type { CodexDuplicateSessionGroup, CodexLocalSessionSummary, Machine, OpencodeLocalSessionSummary, PiLocalSessionSummary } from '@/types/api'
-import { CREATABLE_AGENT_FLAVORS, getYoloToggleMigrationMode, usesNativePermissionSelect, usesSharedPermissionModeState, usesSessionModelReasoningEffort, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
+import { CREATABLE_AGENT_FLAVORS, getYoloToggleMigrationMode, usesNativePermissionSelect, usesSharedPermissionModeState, usesSessionModelReasoningEffort, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel, parseDshModelValue } from '@hapi/protocol'
 import type { AgentAvailabilityEntry, CodexCollaborationMode, PermissionModeOf, Flavors, PermissionMode, CopilotAgentMode } from '@hapi/protocol'
 import { codexModelAdvertisesFastTier } from '@/components/AssistantChat/codexFastMode'
 import { usePlatform } from '@/hooks/usePlatform'
@@ -14,7 +14,7 @@ import { useCursorModelsForMachine } from '@/hooks/queries/useCursorModelsForMac
 import { useAgyModels } from '@/hooks/queries/useAgyModels'
 import { useClaudeModels } from '@/hooks/queries/useClaudeModels'
 import { getClaudeLaunchModelOptions } from '@/components/AssistantChat/modelOptions'
-import { formatModelUnavailableReason } from '@/lib/modelCatalogLabels'
+import { formatModelUnavailableReason, modelSwitchRefusalMessage } from '@/lib/modelCatalogLabels'
 import { getClaudeComposerEffortOptions } from '@/components/AssistantChat/claudeEffortOptions'
 import { useDshModelsForMachine } from '@/hooks/queries/useDshModels'
 import { useOpencodeModelsForCwd } from '@/hooks/queries/useOpencodeModelsForCwd'
@@ -118,6 +118,7 @@ export function NewSession(props: {
     const { haptic } = usePlatform()
     const { t } = useTranslation()
     const { addToast } = useToast()
+    const queryClient = useQueryClient()
     const { spawnSession, isPending, error: spawnError } = useSpawnSession(props.api)
     const { sessions, refetch: refetchSessions } = useSessions(props.api)
     const { getRecentPaths, addRecentPath, getLastUsedMachineId, setLastUsedMachineId } = useRecentPaths()
@@ -957,19 +958,35 @@ export function NewSession(props: {
     ), [agent, claudeModelsState.availableModels, claudeModelsState.catalogRevision, model, t])
     const dshModelOptions = useMemo(() => {
         const fromCatalog = dshModelsState.catalogRevision !== undefined
-        return [
-            { value: 'auto', label: 'Default' },
-            ...dshModelsState.availableModels.map((entry) => ({
-                value: entry.modelId,
-                label: entry.name ?? entry.modelId,
-                ...(fromCatalog && entry.sourceName ? { group: entry.sourceName } : {}),
-                ...(fromCatalog && entry.available === false ? {
-                    disabled: true,
-                    disabledReason: formatModelUnavailableReason(t, entry.unavailableReason),
-                } : {}),
-            }))
-        ]
-    }, [dshModelsState.availableModels, dshModelsState.catalogRevision, t])
+        const rows = dshModelsState.availableModels.map((entry) => ({
+            value: entry.modelId,
+            label: entry.name ?? entry.modelId,
+            ...(fromCatalog && entry.sourceName ? { group: entry.sourceName } : {}),
+            ...(fromCatalog && entry.available === false ? {
+                disabled: true,
+                disabledReason: formatModelUnavailableReason(t, entry.unavailableReason),
+            } : {}),
+        }))
+        // A remembered model of the list while the list cannot answer (its runner is away, or the answer is on its
+        // way): a row of its own after Default, named by the pair's model, so the field shows what Create will send.
+        // A select reads its first row for a selection no row has; without this one it read "Default" for a create
+        // that went out with the pair. Once the list answers, its own row takes over, or the choice is put back to
+        // Default (the effect below).
+        const chosen = dshSelectedModel ?? 'auto'
+        const listNotAnswering = dshModelsState.isLoading || Boolean(dshModelsState.error)
+        const ownRow = chosen !== 'auto' && listNotAnswering && !rows.some((row) => row.value === chosen)
+            ? [{ value: chosen, label: parseDshModelValue(chosen)?.modelId ?? chosen }]
+            : []
+        return [{ value: 'auto', label: 'Default' }, ...ownRow, ...rows]
+    }, [dshModelsState.availableModels, dshModelsState.catalogRevision, dshModelsState.isLoading, dshModelsState.error, dshSelectedModel, t])
+    // Why the row of the chosen model (Claude or dsh) says it cannot be used where the session would start: the
+    // machine holding its gateway's key is away, its hapi is too old. Creating would only be refused (409), so the
+    // form says it and Create waits for another model.
+    const chosenModelOutOfReach = agent === 'claude'
+        ? claudeModelOptions?.find((option) => option.value === model)?.disabledReason
+        : agent === 'dsh'
+            ? dshModelOptions.find((option) => option.value === (dshSelectedModel ?? 'auto'))?.disabledReason
+            : undefined
     const claudeEffortOptions = useMemo(() => {
         const levels = getClaudeEffortLevelsForModel(model === 'auto' ? null : model, claudeModelsState.availableModels)
         return levels
@@ -1089,9 +1106,10 @@ export function NewSession(props: {
         ) {
             return
         }
-        // Catalog changed under the open form; drop selections it no longer
-        // advertises (a stale tuple or unreachable model would be rejected).
-        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel && candidate.available !== false)) {
+        // The list changed under the open form: drop a pick it no longer has (a stale pair would be refused).
+        // A pick whose row is there but cannot be used just now stays where the owner left it: its row is greyed,
+        // Create waits, and the selector says why (as for Claude).
+        if (!dshModelsState.availableModels.some((candidate) => candidate.modelId === dshSelectedModel)) {
             setDshSelectedModel(null)
         }
     }, [
@@ -2536,7 +2554,13 @@ export function NewSession(props: {
             setIsImportingDshSession(false)
             setIsImportingCursorSession(false)
             haptic.notification('error')
-            setError(apiErrorMessage(e, 'Failed to create session'))
+            // A model the machine cannot use now: the hub names why (the machine holding the gateway's key is away, its hapi is too old, …).
+            // The form drew its list before that was so; read the list again, so the row says it.
+            const refusal = modelSwitchRefusalMessage(t, e)
+            if (refusal !== null) {
+                void queryClient.invalidateQueries({ queryKey: agent === 'dsh' ? queryKeys.machineDshModels(machineId) : queryKeys.machineClaudeModels(machineId) })
+            }
+            setError(refusal ?? apiErrorMessage(e, 'Failed to create session'))
         } finally {
             createInFlightRef.current = false
             setIsCreating(false)
@@ -2602,6 +2626,7 @@ export function NewSession(props: {
         && !isLaunchPreferenceValidationPending
         && !fastModeSelectionPending
         && !hubDefaultsPending
+        && chosenModelOutOfReach === undefined
     )
 
     return (
@@ -2753,9 +2778,11 @@ export function NewSession(props: {
                     options={dshModelOptions}
                     isDisabled={isFormDisabled}
                     isLoading={dshModelsState.isLoading}
-                    error={dshModelsState.error
-                        ? `${t('newSession.model.loadFailed')}: ${dshModelsState.error}`
-                        : null}
+                    error={chosenModelOutOfReach
+                        ? t('newSession.model.outOfReach', { reason: chosenModelOutOfReach })
+                        : dshModelsState.error
+                            ? `${t('newSession.model.loadFailed')}: ${dshModelsState.error}`
+                            : null}
                     onModelChange={(value) => {
                         editedModelRef.current = true
                         setDshSelectedModel(value === 'auto' ? null : value)
@@ -2865,7 +2892,9 @@ export function NewSession(props: {
                             || (agent === 'copilot' && copilotModelsState.isLoading)
                             || (agent === 'kimi' && kimiModelsState.isLoading)
                             || (agent === 'pi' && piModelsState.isLoading)}
-                        error={agent === 'codex' && codexModelsState.error
+                        error={chosenModelOutOfReach
+                            ? t('newSession.model.outOfReach', { reason: chosenModelOutOfReach })
+                            : agent === 'codex' && codexModelsState.error
                             ? `${t('newSession.model.loadFailed')}: ${codexModelsState.error}`
                             : agent === 'grok' && grokModelsState.error
                                 ? `${t('newSession.model.loadFailed')}: ${grokModelsState.error}`

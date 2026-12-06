@@ -119,7 +119,9 @@ final class AttachmentUploadPresentationTests: XCTestCase {
         let interactor = try interactor(suffix: "retry")
         interactor.attachments.add(PreparedAttachment(filename: "retry-probe.txt", mimeType: "text/plain", bytes: Data("probe".utf8)))
         try await wait { interactor.attachments.items.first?.status == .failed }
-        XCTAssertEqual(interactor.attachments.items.first?.errorMessage, "HTTP 500 (Fixture upload failure — retry should succeed)")
+        // The tray shows the hub's `error` sentence (APIError.errorDescription);
+        // the `HTTP <status> (<code>)` line is only for bodies without one.
+        XCTAssertEqual(interactor.attachments.items.first?.errorMessage, "Fixture upload failure — retry should succeed")
         let id = try XCTUnwrap(interactor.attachments.items.first?.id)
         interactor.attachments.retry(id)
         XCTAssertNil(interactor.attachments.items.first?.errorMessage)
@@ -195,7 +197,8 @@ final class AttachmentUploadPresentationTests: XCTestCase {
         await performer.openResumeGate()
         try await wait { original.attachments.items.first?.status == .failed }
         XCTAssertEqual(hub.sessionRemoval?.sessionId, original.sessionId)
-        XCTAssertEqual(original.attachments.items.first?.errorMessage, "HTTP 503 (Machine offline)")
+        // The hub's sentence from the 503 body, not `HTTP 503 (Machine offline)`.
+        XCTAssertEqual(original.attachments.items.first?.errorMessage, "Machine offline")
     }
 
     @Observable fileprivate final class Driver {

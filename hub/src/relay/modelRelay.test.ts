@@ -1,12 +1,18 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+    MODEL_CALL_ADDRESS_RATE,
+    MODEL_CALL_REASON_CODES,
+    MODEL_RELAY_ACK_TIMEOUT_MS,
+    MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
     MODEL_RELAY_MAX_BODY_BYTES,
+    MODEL_RELAY_MAX_CALL_MS,
+    MODEL_RELAY_TTFB_TIMEOUT_MS,
     type ModelCallAuditRow,
     type ModelCatalog,
 } from '@hapi/protocol/modelCatalog'
@@ -51,7 +57,9 @@ interface FakeSocket {
     readyState: number
     sent: Array<string | Uint8Array>
     closed: { code: number; reason: string } | null
-    send(frame: string | Uint8Array): void
+    /** What Bun does with a message it cannot queue (too much waiting on the socket already): `send` answers 0 and the message is gone. */
+    drop: 'all' | 'binary' | 'text' | null
+    send(frame: string | Uint8Array): number
     close(code?: number, reason?: string): void
     ping(): void
 }
@@ -62,7 +70,13 @@ function fakeSocket(machineId: string): FakeSocket {
         readyState: 1,
         sent: [],
         closed: null,
-        send(frame) { socket.sent.push(frame) },
+        drop: null,
+        send(frame) {
+            const kind = typeof frame === 'string' ? 'text' : 'binary'
+            if (socket.readyState !== 1 || socket.drop === 'all' || socket.drop === kind) return 0
+            socket.sent.push(frame)
+            return -1
+        },
         close(code = 1000, reason = '') { socket.closed = { code, reason }; socket.readyState = 3 },
         ping() { /* the hub pings each runner socket; nothing to answer here */ },
     }
@@ -157,6 +171,9 @@ function make(options: {
     streamHighWaterMarkBytes?: number
     maxWsBufferedBytes?: number
     isKnownMachine?: (machineId: string) => boolean
+    isMachineOnline?: (machineId: string) => boolean
+    machineName?: (machineId: string) => string | null
+    notify?: (message: string) => void | Promise<void>
 } = {}): Harness {
     const clock = { now: 1_000_000 }
     const relay = new ModelRelayService({
@@ -173,6 +190,9 @@ function make(options: {
         ...(options.streamHighWaterMarkBytes === undefined ? {} : { streamHighWaterMarkBytes: options.streamHighWaterMarkBytes }),
         ...(options.maxWsBufferedBytes === undefined ? {} : { maxWsBufferedBytes: options.maxWsBufferedBytes }),
         ...(options.isKnownMachine === undefined ? {} : { isKnownMachine: options.isKnownMachine }),
+        ...(options.isMachineOnline === undefined ? {} : { isMachineOnline: options.isMachineOnline }),
+        ...(options.machineName === undefined ? {} : { machineName: options.machineName }),
+        ...(options.notify === undefined ? {} : { notify: options.notify }),
     })
     relay.setCatalog(catalog())
     relays.push(relay)
@@ -200,7 +220,7 @@ const dataDir = (): string => {
 }
 
 /** A call to the entry, as a session's proxy makes it: the session token where the gateway's key would be. */
-function request(token: string | undefined, agent: RelayAgent, sourceId: string, rest: string, options: { body?: string | Uint8Array; place?: 'bearer' | 'x-api-key' | 'x-goog-api-key'; headers?: Record<string, string>; signal?: AbortSignal } = {}): Request {
+function request(token: string | undefined, agent: RelayAgent, sourceId: string, rest: string, options: { body?: string | Uint8Array | ReadableStream<Uint8Array>; place?: 'bearer' | 'x-api-key' | 'x-goog-api-key'; headers?: Record<string, string>; signal?: AbortSignal } = {}): Request {
     const place = options.place ?? 'bearer'
     const headers: Record<string, string> = { ...(options.headers ?? {}) }
     if (token !== undefined) {
@@ -215,18 +235,76 @@ function request(token: string | undefined, agent: RelayAgent, sourceId: string,
     })
 }
 
-const call = (h: Harness, req: Request, agent: RelayAgent, sourceId: string, rest: string): Promise<Response> => h.relay.call(req, agent, sourceId, rest)
+const call = (h: Harness, req: Request, agent: RelayAgent, sourceId: string, rest: string, client: { address: string | null } = { address: null }): Promise<Response> => h.relay.call(req, agent, sourceId, rest, client)
 /** The status of an answer, which is then dropped (an open stream is not left lying around). */
 const statusOf = async (response: Response): Promise<number> => {
     const status = response.status
     if (response.body) await response.body.cancel()
     return status
 }
-const refusal = async (response: Response): Promise<{ status: number; body: { type: string; error: { type: string; message: string } } }> => ({ status: response.status, body: await response.json() as { type: string; error: { type: string; message: string } } })
+const refusal = async (response: Response): Promise<{ status: number; body: { type: string; error: { type: string; message: string; reasonCode?: string } } }> => ({ status: response.status, body: await response.json() as { type: string; error: { type: string; message: string; reasonCode?: string } } })
 const rows = (h: Harness): ModelCallAuditRow[] => h.relay.recentCalls()
-const brief = (row: ModelCallAuditRow) => ({ sessionId: row.sessionId, caller: row.caller, provider: row.provider, gateway: row.gateway, model: row.model, end: row.end, reason: row.reason, bytesIn: row.bytesIn, bytesOut: row.bytesOut })
+const brief = (row: ModelCallAuditRow) => ({ sessionId: row.sessionId, caller: row.caller, provider: row.provider, gateway: row.gateway, model: row.model, end: row.end, reason: row.reason, reasonCode: row.reasonCode ?? null, bytesIn: row.bytesIn, bytesOut: row.bytesOut })
+/** What a row says of why: the hub's sentence and, for the settings page to put in its own words, a code; and what the gateway answered. */
+const why = (row: ModelCallAuditRow) => ({ end: row.end, reason: row.reason, reasonCode: row.reasonCode ?? null, status: row.status ?? null })
 const MESSAGES = '/v1/messages'
 const BODY = '{"model":"qwen4-max"}'
+
+// ---------------------------------------------------------------------------
+// What the hub arms while a call is made
+// ---------------------------------------------------------------------------
+
+type Timer = ReturnType<typeof setInterval>
+/** An interval or a timeout the hub set: which, with what delay, and whether it cleared it since. */
+interface Armed { kind: 'interval' | 'timeout'; ms: number; cleared: boolean }
+interface Watch {
+    /** Every interval and timeout set since the watch began, in order. */
+    made: () => Armed[]
+    /** The timers are the hub's own again: nothing more is recorded, what was recorded stays. */
+    restore: () => void
+    /** Clears what was made and still stands, so that a test leaves no timer of its own behind. */
+    dispose: () => void
+}
+
+/**
+ * What the hub arms with `setInterval` and `setTimeout` until `restore`: every timer it sets, with its
+ * delay. Begun around a call alone, it counts the call's timers and not what a runner's socket has of its own (its ping).
+ */
+function watchTimers(): Watch {
+    const made = new Map<Timer, { kind: 'interval' | 'timeout'; ms: number }>()
+    const cleared = new Set<Timer>()
+    const real = { setInterval, setTimeout, clearInterval, clearTimeout }
+    const intervalSpy = spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void, ms?: number) => {
+        const timer = real.setInterval(fn, ms)
+        made.set(timer, { kind: 'interval', ms: ms ?? 0 })
+        return timer
+    }) as typeof setInterval)
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        const timer = real.setTimeout(fn, ms)
+        made.set(timer, { kind: 'timeout', ms: ms ?? 0 })
+        return timer
+    }) as typeof setTimeout)
+    const unIntervalSpy = spyOn(globalThis, 'clearInterval').mockImplementation(((timer: Timer) => { cleared.add(timer); real.clearInterval(timer) }) as typeof clearInterval)
+    const unTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(((timer: Timer) => { cleared.add(timer); real.clearTimeout(timer) }) as typeof clearTimeout)
+    return {
+        made: () => [...made].map(([timer, what]) => ({ ...what, cleared: cleared.has(timer) })),
+        restore: () => { intervalSpy.mockRestore(); timeoutSpy.mockRestore(); unIntervalSpy.mockRestore(); unTimeoutSpy.mockRestore() },
+        dispose: () => { for (const timer of made.keys()) { real.clearInterval(timer); real.clearTimeout(timer) } },
+    }
+}
+
+/**
+ * What the hub goes on listening for on the session's request signal from here on: one entry per listener
+ * it adds to that signal.
+ */
+function earsOn(signal: AbortSignal): string[] {
+    const heard: string[] = []
+    const add = signal.addEventListener.bind(signal) as (type: string, listener: unknown, options?: unknown) => void
+    Object.defineProperty(signal, 'addEventListener', {
+        value: (type: string, listener: unknown, options?: unknown) => { heard.push(type); add(type, listener, options) },
+    })
+    return heard
+}
 
 afterEach(async () => {
     for (const socket of live) {
@@ -326,6 +404,28 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         expect(h.relay.revokeSession('s1')).toBe(true)
     })
 
+    it('a session that asks for another set of gateways is given a new token at once, registered with the holders; the one put out for it (the oldest past eight) is refused at once, the runners told before it is asked', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const home = h.connect('m-home')
+        const work = h.connect('m-work')
+        // Each ask is for a set the latest token does not cover, so each mints one.
+        const ask = (index: number): string => h.token('s1', 'm-home', [[index % 2 === 0 ? HOME : WORK, 'claude']])
+        const tokens = Array.from({ length: 8 }, (_, index) => ask(index))
+        expect(new Set(tokens).size).toBe(8)
+        // The ninth ask puts the first token out; the ninth works the moment it is given, for its own gateway.
+        const ninth = ask(8)
+        expect(ninth).not.toBe(tokens[7])
+        for (const socket of [home, work]) expect(said(socket).filter((frame) => frame.t === 'revoke')).toEqual([{ t: 'revoke', session: 's1', tokenHash: sha(tokens[0]!) }])
+        expect(said(home).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ session: 's1', tokenHash: sha(ninth) })
+        const callWith = (token: string, index: number) => call(h, request(token, 'claude', index % 2 === 0 ? HOME : WORK, MESSAGES, { body: BODY }), 'claude', index % 2 === 0 ? HOME : WORK, MESSAGES)
+        expect((await callWith(ninth, 8)).status).toBe(200)
+        expect((await refusal(await callWith(tokens[0]!, 0))).status).toBe(401)
+        // The seven between are still the session's, each for what it was given.
+        for (const [index, token] of tokens.slice(1).entries()) expect((await callWith(token, index + 1)).status).toBe(200)
+        // Asked again for what the newest covers: no new token.
+        expect(ask(8)).toBe(ninth)
+    })
+
     it('ends a session\'s tokens with the session: refused from then on, here and on the runners', async () => {
         const h = make()
         const home = h.connect('m-home')
@@ -335,8 +435,9 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         expect(h.relay.revokeSession('s1')).toBe(true)
         expect(said(home).filter((frame) => frame.t === 'revoke')).toEqual([{ t: 'revoke', session: 's1' }])
         expect(await refusal(await call(h, request(token, 'claude', HOME, MESSAGES), 'claude', HOME, MESSAGES))).toEqual({ status: 401, body: { type: 'error', error: { type: 'authentication_error', message: 'not a token of any live session' } } })
-        // The refusal is written down without a session: the token named none any more.
-        expect(brief(rows(h)[0]!)).toEqual({ sessionId: null, caller: null, provider: null, gateway: HOME, model: null, end: 'refused', reason: 'not a token of any live session', bytesIn: 0, bytesOut: 0 })
+        // The refusal names no session: it is counted, not kept.
+        expect(rows(h).map((row) => row.reason)).not.toContain('not a token of any live session')
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 1, lastHour: 1, byReason: { 'token-unknown': 1 } })
         // The other session's token is untouched; an unknown session is no session.
         expect(h.relay.revokeSession('s-unknown')).toBe(false)
         expect(h.relay.revokeSession('s2')).toBe(true)
@@ -376,6 +477,25 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         // The replaced connection closing is not the runner going away: the new one is the runner's.
         h.disconnect(home, 4001, 'replaced by a newer connection of the same runner')
         expect(said(again).filter((frame) => frame.t === 'revoke')).toEqual([])
+    })
+
+    it('a runner whose relay socket is open before the hub has its catalog is told every token the moment the catalog is there', async () => {
+        // The hub comes up with the relay first; the catalog is read a moment later, and a runner's relay socket often gets back before that.
+        const h = make()
+        h.relay.setCatalog(null)
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // Nothing to tell it: no gateway is known yet, so no holder of any key is either.
+        expect(said(work)).toEqual([])
+        // The catalog arrives: every token of every session is registered again, wherever its keys are held.
+        h.relay.setCatalog(catalog())
+        expect(said(work)).toEqual([{ t: 'register', session: 's1', tokenHash: sha(token), sources: [expect.objectContaining({ id: WORK, agent: 'claude' })] }])
+        expect(said(h.connect('m-none'))).toEqual([])
+        // So a call of a session that was opened before the hub restarted goes through at once.
+        expect(await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).toBe(200)
+        // And told again (a catalog change), the runner is not told twice of what it holds: one registration per token and holder.
+        h.relay.setCatalog(catalog())
+        expect(said(work).filter((frame) => frame.t === 'register')).toHaveLength(2)
     })
 
     it('keeps the hashes of session tokens in a file the hub restarts on, and never a token', async () => {
@@ -463,7 +583,7 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
 })
 
 describe('the entry a session calls', () => {
-    it('refuses, and writes each refusal down: no token, an unknown one, an idle one, a gateway not given, a gateway unknown, no holder online, a body too large', async () => {
+    it('refuses — no token, an unknown one, an idle one, a gateway not given, a gateway unknown, no holder online, a body too large — and writes each refusal down that names a session; the others are counted', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')
         const token = h.token('s1', 'm-home', [[WORK, 'claude']])
@@ -490,7 +610,7 @@ describe('the entry a session calls', () => {
         h.relay.setCatalog(whole)
         // A gateway whose holder is not connected (the session's token now covers the home gateway too).
         const wider = h.token('s1', 'm-home', [[WORK, 'claude'], [HOME, 'claude']])
-        expect(await refusal(await call(h, request(wider, 'claude', HOME, MESSAGES), 'claude', HOME, MESSAGES))).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is not online" } } })
+        expect(await refusal(await call(h, request(wider, 'claude', HOME, MESSAGES), 'claude', HOME, MESSAGES))).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "no machine holding this gateway's key is connected to the hub right now" } } })
         // A body too large: said from its real size (and from the declared length before it is read).
         const tooBig = new Uint8Array(MODEL_RELAY_MAX_BODY_BYTES + 1)
         expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: tooBig }), 'claude', WORK, MESSAGES))).status).toBe(413)
@@ -501,18 +621,17 @@ describe('the entry a session calls', () => {
 
         // Each refusal is one row: the session and its machine when the token said which, never a provider, nothing moved, no time taken.
         expect(rows(h).map(brief)).toEqual([
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: HOME, model: null, end: 'refused', reason: "the machine holding this gateway's key is not online", bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no such gateway', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's2', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the session token expired', bytesIn: 0, bytesOut: 0 },
-            { sessionId: null, caller: null, provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'no session token', bytesIn: 0, bytesOut: 0 },
-            { sessionId: null, caller: null, provider: null, gateway: WORK, model: null, end: 'refused', reason: 'not a token of any live session', bytesIn: 0, bytesOut: 0 },
-            { sessionId: null, caller: null, provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no session token', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', reasonCode: 'body-too-large', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', reasonCode: 'body-too-large', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: 'm-home', gateway: HOME, model: null, end: 'refused', reason: "no machine holding this gateway's key is connected to the hub right now", reasonCode: 'holder-not-connected', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no such gateway', reasonCode: 'gateway-unknown', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'this session was not given this gateway', reasonCode: 'gateway-not-given', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'this session was not given this gateway', reasonCode: 'gateway-not-given', bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's2', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the session token expired', reasonCode: 'token-expired', bytesIn: 0, bytesOut: 0 },
         ])
         expect(rows(h).every((row) => row.end === 'refused' && row.ms === 0 && row.at === h.clock.now)).toBe(true)
+        // The three that named no session (no token twice, an unknown one once) are counted instead.
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 3, lastHour: 3, byReason: { 'no-token': 2, 'token-unknown': 1 } })
         expect(JSON.stringify(rows(h))).not.toContain(token)
         expect(JSON.stringify(rows(h))).not.toContain(unknown)
     }, 30_000)
@@ -560,13 +679,45 @@ describe('the entry a session calls', () => {
             ended: true,
         })
         // One row for the call: who asked, who answered, what for, how much, how long; never the token.
-        expect(rows(h).map(brief)).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'ok', reason: null, bytesIn: body.length, bytesOut: 41 }])
+        expect(rows(h).map(brief)).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'ok', reason: null, reasonCode: null, bytesIn: body.length, bytesOut: 41 }])
         expect(rows(h)[0]).toMatchObject({ ms: 7, at: h.clock.now })
         expect(JSON.stringify(rows(h))).not.toContain(token)
         // Over is over: nothing more is taken for that stream.
         h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 500 }))
         h.relay.onMessage(asSocket(work), binaryFrame(1, 'late'))
         expect(rows(h)).toHaveLength(1)
+    })
+
+    it('a token that names a gateway by an id the catalog has since merged into another still calls it: the catalog\'s id now is looked up, sent to the runner, and written down', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        // The catalog as it was when the session was given its token: the company gateway under its first id.
+        const FIRST = 'src_oldoldoo'
+        const before = catalog()
+        h.relay.setCatalog({
+            ...before,
+            sources: before.sources.map((source) => (source.id === WORK ? { ...source, id: FIRST } : source)),
+            machines: { ...before.machines, 'm-work': { ...before.machines['m-work']!, claude: { ...before.machines['m-work']!.claude!, ownSourceId: FIRST } } },
+        })
+        const token = h.token('s1', 'm-home', [[FIRST, 'claude']])
+        expect(said(work).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ sources: [expect.objectContaining({ id: FIRST })] })
+        // The hub is upgraded: two gateways of one address are merged into one, and the first id is kept as a former one of the survivor.
+        const after = catalog()
+        h.relay.setCatalog({ ...after, sources: after.sources.map((source) => (source.id === WORK ? { ...source, formerIds: [FIRST] } : source)) } as ModelCatalog)
+        // The session goes on naming the old id: the call goes through, and the runner is asked with the catalog's id.
+        const response = await call(h, request(token, 'claude', FIRST, MESSAGES, { body: BODY }), 'claude', FIRST, MESSAGES)
+        expect(response.status).toBe(200)
+        const open = said(work).filter((frame) => frame.t === 'open').at(-1)
+        expect(open).toMatchObject({ source: { id: WORK, agent: 'claude', gatewayBase: 'https://work.example.com/api' } })
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: open!.id }))
+        await readAnswer(response.body!)
+        expect(rows(h)[0]).toMatchObject({ gateway: WORK, end: 'ok' })
+        // The runner was told of the token for the catalog's gateway, under that id.
+        expect(said(work).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ tokenHash: sha(token), sources: [expect.objectContaining({ id: WORK })] })
+        // And a session that names the new id with a token that was given the old one is let through: it is the same gateway.
+        expect((await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)))).toBe(200)
+        // A former id is not a gateway of its own any more: nothing merges into it.
+        expect(h.relay.recentCalls(1)[0]).toMatchObject({ gateway: WORK })
     })
 
     it('finds the token wherever the caller\'s protocol keeps its key, and names the model from the body or, for the google protocol, from the path', async () => {
@@ -612,9 +763,8 @@ describe('the entry a session calls', () => {
         expect(h.relay.revokeAll()).toBe(0)
         // Newest first.
         expect(rows(h).map((row) => [row.end, row.reason, row.provider])).toEqual([
-            ['refused', 'not a token of any live session', null],
             ['error', 'the catalog was switched off', 'm-work'],
-            ['refused', "the machine holding this gateway's key is not online", null],
+            ['refused', "no machine holding this gateway's key is connected to the hub right now", 'm-work'],
             ['error', 'runner went away', 'm-work'],
             ['error', 'upstream refused (401)', 'm-work'],
         ])
@@ -635,8 +785,8 @@ describe('the entry a session calls', () => {
         expect(said(work).filter((frame) => frame.t === 'abort').at(-1)).toEqual({ t: 'abort', id: 2, reason: 'cancelled by the session' })
         // Newest first; the one cancelled by the request's abort came last.
         expect(rows(h).map((row) => brief(row))).toEqual([
-            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, bytesIn: BODY.length, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, bytesIn: BODY.length, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, reasonCode: 'cancelled', bytesIn: BODY.length, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'cancelled', reason: null, reasonCode: 'cancelled', bytesIn: BODY.length, bytesOut: 0 },
         ])
         expect(rows(h).every((row) => row.ms === 0)).toBe(true)
     })
@@ -746,6 +896,38 @@ describe('the entry a session calls', () => {
         await res1.body!.cancel()
     })
 
+    it('a runner that let go of a socket of its own while a call was under way on it says so on its new socket: the call ends at once, as the holder going away, and the old socket — with nothing left on it — is let go of', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 5_000 })
+        const first = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        // The runner opens its socket again: the first one has the call under way, so the hub keeps it for the drain.
+        const second = h.connect('m-work')
+        expect(first.closed).toBeNull()
+        expect(rows(h)).toEqual([])
+        // On the new socket the runner says the call of the old one is gone (an id nobody knows, and one that is not a number, are nothing).
+        h.relay.onMessage(asSocket(second), JSON.stringify({ t: 'gone', ids: [1, 999, 'x'] }))
+        expect(await readAnswer(res.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key went away" } }], ended: true })
+        expect(rows(h).map((row) => [row.end, row.reason, row.reasonCode, row.provider])).toEqual([['error', 'runner went away', 'holder-went-away', 'm-work']])
+        expect(first.closed).toEqual({ code: 4001, reason: 'replaced by a newer connection of the same runner' })
+        expect(second.closed).toBeNull()
+    })
+
+    it('what a runner says is gone ends only the calls that were on a socket of its own that is no more — not those on its current socket, nor on another machine\'s', async () => {
+        const h = make({ tokenIdleMs: 60_000, drainTimeoutMs: 5_000 })
+        const work = h.connect('m-work')
+        const home = h.connect('m-home')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude'], [HOME, 'claude']])
+        const onHome = await call(h, request(token, 'claude', HOME, MESSAGES, { body: BODY }), 'claude', HOME, MESSAGES)
+        const onWork = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'gone', ids: [1, 2] }))
+        expect(rows(h)).toEqual([])
+        // Both calls are still their sessions' to end.
+        await onHome.body!.cancel()
+        await onWork.body!.cancel()
+        expect(rows(h).map((row) => [row.provider, row.end])).toEqual([['m-work', 'cancelled'], ['m-home', 'cancelled']])
+    })
+
     it('chunks request bodies larger than 64 KiB into 64 KiB binary frames (OPT-14)', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')
@@ -761,27 +943,36 @@ describe('the entry a session calls', () => {
         await res.body!.cancel()
     })
 
-    it('returns 503 immediately when ws.send returns <= 0 or throws or bufferedAmount exceeds cap (OPT-14)', async () => {
+    it('a holder whose socket has too much waiting on it already is not handed a call — 503 before anything is sent; a frame Bun could not queue, or a socket that is gone, ends the call with an error frame and a row and closes the socket (OPT-14)', async () => {
         const h = make({ tokenIdleMs: 60_000, maxWsBufferedBytes: 1024 })
         const work = h.connect('m-work')
         const token = h.token('s1', 'm-home', [[WORK, 'claude']])
 
-        // ws.send returns 0 -> 503
-        const origSend = work.send
-        work.send = (() => 0) as unknown as FakeSocket['send']
-        const resZero = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
-        expect(resZero.status).toBe(503)
-
-        // ws.send throws -> 503
-        work.send = (() => { throw new Error('broken pipe') }) as unknown as FakeSocket['send']
-        const resThrow = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
-        expect(resThrow.status).toBe(503)
-
-        // getBufferedAmount > cap -> 503
-        work.send = origSend
+        // getBufferedAmount > cap -> 503: refused as what would otherwise be dropped is, and nothing reaches the runner.
         ;(work as unknown as { getBufferedAmount?: () => number }).getBufferedAmount = () => 2048
-        const resBackpressure = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
-        expect(resBackpressure.status).toBe(503)
+        const crowded = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(await refusal(crowded)).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is overloaded" } } })
+        expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
+        expect(sent(work)).toEqual([])
+        expect(rows(h).map((row) => [row.end, row.reasonCode, row.provider])).toEqual([['refused', 'holder-frame-dropped', 'm-work']])
+        ;(work as unknown as { getBufferedAmount?: () => number }).getBufferedAmount = () => 0
+
+        // ws.send returns 0 (Bun dropped the frame): the session's answer has begun, so the call ends with an error frame, is written down, and the socket is closed for the runner to come back.
+        work.drop = 'all'
+        const resZero = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(resZero.status).toBe(200)
+        expect((await readAnswer(resZero.body!)).frames.map((frame) => frame.type)).toEqual([MODEL_RELAY_FRAME.ERROR])
+        expect(sent(work)).toEqual([])
+        expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+        expect(rows(h)[0]).toMatchObject({ end: 'error', reason: 'a frame to the holder was dropped', reasonCode: 'holder-frame-dropped', provider: 'm-work' })
+
+        // ws.send throws (the socket is gone): the same.
+        const again = h.connect('m-work')
+        again.send = (() => { throw new Error('broken pipe') }) as unknown as FakeSocket['send']
+        const resThrow = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(resThrow.status).toBe(200)
+        expect((await readAnswer(resThrow.body!)).frames.map((frame) => frame.type)).toEqual([MODEL_RELAY_FRAME.ERROR])
+        expect(again.closed?.code).toBe(4002)
     })
 
     it('enforces app-level ping/pong watchdog and replies pong to runner ping (OPT-14)', async () => {
@@ -806,6 +997,7 @@ describe('the entry a session calls', () => {
         expect(ans1.ended).toBe(true)
         expect(ans1.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w1).some((f) => f.t === 'abort' && f.reason === 'runner ack timeout')).toBe(true)
+        expect(rows(h1).map((row) => why(row))).toEqual([{ end: 'error', reason: 'runner ack timeout', reasonCode: 'runner-ack-timeout', status: null }])
 
         // 2) ACK received cancels ackTimer; TTFB timeout still catches missing HEAD
         const h2 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 500 })
@@ -817,6 +1009,7 @@ describe('the entry a session calls', () => {
         expect(ans2.ended).toBe(true)
         expect(ans2.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w2).some((f) => f.t === 'abort' && String(f.reason).startsWith('ttfb timeout'))).toBe(true)
+        expect(rows(h2).map((row) => why(row))).toEqual([{ end: 'error', reason: 'ttfb timeout (80 ms)', reasonCode: 'gateway-first-byte-timeout', status: null }])
 
         // 3) HEAD received cancels ttfbTimer; DATA idle timeout catches stalled stream
         const h3 = make({ tokenIdleMs: 60_000, ackTimeoutMs: 30, ttfbTimeoutMs: 80, dataIdleTimeoutMs: 60 })
@@ -828,6 +1021,8 @@ describe('the entry a session calls', () => {
         expect(ans3.ended).toBe(true)
         expect(ans3.frames.at(-1)?.type).toBe(MODEL_RELAY_FRAME.ERROR)
         expect(said(w3).some((f) => f.t === 'abort' && String(f.reason).startsWith('stream idle timeout'))).toBe(true)
+        // The gateway's head came, so the row says what it answered.
+        expect(rows(h3).map((row) => why(row))).toEqual([{ end: 'error', reason: 'stream idle timeout (60 ms)', reasonCode: 'gateway-stream-idle-timeout', status: 200 }])
     })
 
     it('aborts slow downstream stream when queued bytes breach streamHighWaterMarkBytes (OPT-14)', async () => {
@@ -839,7 +1034,713 @@ describe('the entry a session calls', () => {
         // Push chunks without reading response.body so desiredSize goes below -128.
         h.relay.onMessage(asSocket(work), binaryFrame(1, 'a'.repeat(300)))
         h.relay.onMessage(asSocket(work), binaryFrame(1, 'b'.repeat(300)))
-        expect(said(work).some((f) => f.t === 'abort' && String(f.reason).includes('backpressure'))).toBe(true)
+        // The runner is told the session's call is off; the row says it was the hub's doing on the session's account — a cancel, not a failure of the runner's or the gateway's.
+        expect(said(work).some((f) => f.t === 'abort' && f.id === 1 && f.reason === 'cancelled by the session')).toBe(true)
+        expect(rows(h).map((row) => [row.end, row.reasonCode, row.reason])).toEqual([['cancelled', 'cancelled', 'caller too slow (backpressure limit exceeded)']])
         await res.body!.cancel().catch(() => {})
     })
 })
+
+describe('what the hub sends a runner', () => {
+    const MESSAGES_GONE = "no machine holding this gateway's key is connected to the hub right now"
+
+    it('a frame Bun could not queue is not lost in silence: the call ends with an error frame and a row, and the socket is closed so that the runner comes back', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // Too much is waiting on that socket already: Bun takes the `open` frame, but not the body behind it.
+        work.drop = 'binary'
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(await readAnswer(response.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key could not be reached just now" } }], ended: true })
+        // The runner is let go of the half call it was handed the only way there is: the connection is closed.
+        expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: 'qwen4-max', end: 'error', reason: 'a frame to the holder was dropped', reasonCode: 'holder-frame-dropped', bytesIn: BODY.length, bytesOut: 0 }])
+        // The runner's closing arrives afterwards: nothing more is written of that call.
+        h.disconnect(work, 4002, 'the hub could not get a frame through')
+        expect(rows(h)).toHaveLength(1)
+        // With the runner gone for the moment, the next call is refused as when no holder is there.
+        expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).status).toBe(503)
+    })
+
+    it('the `open` frame itself dropped: the call ends the same way, and nothing else reaches the runner', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        work.drop = 'all'
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        const { frames, ended } = await readAnswer(response.body!)
+        expect(frames.map((frame) => frame.type)).toEqual([MODEL_RELAY_FRAME.ERROR])
+        expect(ended).toBe(true)
+        expect(sent(work)).toEqual([])
+        expect(rows(h).map((row) => [row.end, row.reason])).toEqual([['error', 'a frame to the holder was dropped']])
+        expect(work.closed?.code).toBe(4002)
+    })
+
+    it('a frame Bun could not queue: the call that ends for it is not armed — no keep-alive, no wait and no ear on the session\'s signal is left to outlive it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const req = request(token, 'claude', WORK, MESSAGES, { body: BODY })
+        const heard = earsOn(req.signal)
+        const watch = watchTimers()
+        try {
+            work.drop = 'binary'
+            const response = await call(h, req, 'claude', WORK, MESSAGES)
+            expect(await readAnswer(response.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: "the machine holding this gateway's key could not be reached just now" } }], ended: true })
+            expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+            expect(rows(h).map((row) => [row.end, row.reasonCode])).toEqual([['error', 'holder-frame-dropped']])
+            // The call ended as it was made. The keep-alive and the waits are for a call that goes on, and `finish` has
+            // already run: armed after it, the keep-alive would never be cleared, and would hold the whole call for good.
+            expect(watch.made()).toEqual([])
+            expect(heard).toEqual([])
+        } finally {
+            watch.restore()
+            watch.dispose()
+        }
+    })
+
+    it('for contrast, a call handed in full is armed as it should be — the keep-alive, the waits, an ear on the session\'s signal — and every bit of it is down once the call ends', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const req = request(token, 'claude', WORK, MESSAGES, { body: BODY })
+        const heard = earsOn(req.signal)
+        const watch = watchTimers()
+        try {
+            const response = await call(h, req, 'claude', WORK, MESSAGES)
+            // Armed while the call was made, in this order, none of it down yet; and the session's signal is listened to.
+            expect(watch.made()).toEqual([
+                { kind: 'interval', ms: MODEL_RELAY_KEEP_ALIVE_MS, cleared: false },
+                { kind: 'timeout', ms: MODEL_RELAY_ACK_TIMEOUT_MS, cleared: false },
+                { kind: 'timeout', ms: MODEL_RELAY_TTFB_TIMEOUT_MS, cleared: false },
+                { kind: 'timeout', ms: MODEL_RELAY_MAX_CALL_MS, cleared: false },
+            ])
+            expect(heard).toEqual(['abort'])
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200, headers: {} }))
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+            expect(await readAnswer(response.body!)).toEqual({ frames: [{ type: MODEL_RELAY_FRAME.HEAD, payload: { status: 200, headers: {} } }, { type: MODEL_RELAY_FRAME.END, payload: {} }], ended: true })
+            // The head ended the waits for the runner's word and the gateway's first byte, and began the one for the stream falling silent; the end took down the rest.
+            expect(watch.made()).toEqual([
+                { kind: 'interval', ms: MODEL_RELAY_KEEP_ALIVE_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_ACK_TIMEOUT_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_TTFB_TIMEOUT_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_MAX_CALL_MS, cleared: true },
+                { kind: 'timeout', ms: MODEL_RELAY_DATA_IDLE_TIMEOUT_MS, cleared: true },
+            ])
+        } finally {
+            watch.restore()
+            watch.dispose()
+        }
+    })
+
+    it('a register or a revoke that cannot be queued closes the socket: the runner comes back, and is told every token again', () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const first = h.token('s1', 'm-home', [[WORK, 'claude']])
+        work.drop = 'text'
+        const second = h.token('s2', 'm-home', [[WORK, 'claude']])
+        expect(work.closed).toEqual({ code: 4002, reason: 'the hub could not get a frame through' })
+        // What went out while the socket could still take it: the first registration only.
+        expect(said(work).map((frame) => [frame.t, frame.session])).toEqual([['register', 's1']])
+        expect([first, second]).toHaveLength(2)
+        // The runner comes back: the new connection is told both tokens, whether or not this machine holds a key.
+        const again = h.connect('m-work')
+        expect(said(again).map((frame) => [frame.t, frame.session])).toEqual([['register', 's1'], ['register', 's2']])
+        // A revoke that cannot be queued closes it too.
+        again.drop = 'text'
+        h.relay.revokeSession('s1')
+        expect(again.closed?.code).toBe(4002)
+    })
+
+    it('a holder that goes away while the hub reads the request body: the call is refused as when no holder was there, not left hanging on keep-alives', async () => {
+        const h = make({ tokenIdleMs: 60_000, maxCallMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // A request whose body arrives in two parts, the second only once the holder is gone.
+        let push!: (chunk: Uint8Array) => void
+        let closeBody!: () => void
+        const body = new ReadableStream<Uint8Array>({ start(controller) { push = (chunk) => controller.enqueue(chunk); closeBody = () => controller.close() } })
+        push(utf8.encode('{"model":"qwen4-max",'))
+        const pending = call(h, request(token, 'claude', WORK, MESSAGES, { body }), 'claude', WORK, MESSAGES)
+        h.disconnect(work, 1006, '')
+        push(utf8.encode('"messages":[]}'))
+        closeBody()
+        const response = await pending
+        expect(await refusal(response)).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: MESSAGES_GONE } } })
+        // Nothing was opened for the runner that is gone, and nothing waits anywhere.
+        expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
+        expect(sent(work)).toEqual([])
+        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: null, end: 'refused', reason: MESSAGES_GONE, reasonCode: 'holder-not-connected', bytesIn: 0, bytesOut: 0 }])
+
+        // A holder that came back meanwhile is the one asked.
+        const back = h.connect('m-work')
+        const answer = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(answer.status).toBe(200)
+        // The refused call took no stream id: this is the first.
+        expect(said(back).filter((frame) => frame.t === 'open').map((frame) => frame.id)).toEqual([1])
+        await answer.body!.cancel()
+    })
+
+    it('a token withdrawn while the hub reads the request body is refused, not handed to a runner that no longer knows it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        let closeBody!: () => void
+        const body = new ReadableStream<Uint8Array>({ start(controller) { closeBody = () => { controller.enqueue(utf8.encode(BODY)); controller.close() } } })
+        const pending = call(h, request(token, 'claude', WORK, MESSAGES, { body }), 'claude', WORK, MESSAGES)
+        h.relay.revokeSession('s1')
+        closeBody()
+        expect((await refusal(await pending)).status).toBe(401)
+        expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
+    })
+})
+
+describe('a relay socket that only looks open', () => {
+    it('says which machines have one, and closes one over which nothing has come for a minute — a pong, or any frame, is life', () => {
+        const h = make()
+        expect(h.relay.isConnected('m-work')).toBe(false)
+        const work = h.connect('m-work')
+        expect(h.relay.isConnected('m-work')).toBe(true)
+        expect(h.relay.isConnected('m-none')).toBe(false)
+        // Beside its WebSocket ping — which no client shows to the runner — the hub says "still there?" as a frame the runner can see, stamped with the hub's clock for the runner to send back.
+        h.relay.pingSockets()
+        expect(said(work).at(-1)).toEqual({ t: 'ping', ts: h.clock.now })
+        // Half a minute of silence is nothing.
+        h.clock.now += 30_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // A pong came: life.
+        h.clock.now += 20_000
+        h.relay.onPong(asSocket(work))
+        h.clock.now += 30_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // So is a frame, whatever it says.
+        h.clock.now += 30_000
+        h.relay.onMessage(asSocket(work), '{"t":"nothing-the-hub-knows"}')
+        h.clock.now += 50_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // Past a minute with nothing at all: closed, so that the runner opens a new one rather than believing in this one.
+        h.clock.now += 11_000
+        h.relay.pingSockets()
+        expect(work.closed).toEqual({ code: 4003, reason: 'nothing came over this relay socket for a minute' })
+        expect(h.relay.isConnected('m-work')).toBe(false)
+        // Another machine's socket is not touched.
+        const dsBox = h.connect('m-ds')
+        h.relay.pingSockets()
+        expect(dsBox.closed).toBeNull()
+    })
+
+    it('a text frame that is not JSON is dropped — not left to Bun to catch — the socket stays, it still counts as life, and the call on it goes on', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(() => h.relay.onMessage(asSocket(work), 'not json')).not.toThrow()
+        expect(() => h.relay.onMessage(asSocket(work), '')).not.toThrow()
+        // It was the runner saying something: life, as far as the hub's watch goes.
+        h.clock.now += 50_000
+        h.relay.onMessage(asSocket(work), 'garbage')
+        h.clock.now += 50_000
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        // The call is the runner's to answer still.
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200 }))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect((await readAnswer(response.body!)).ended).toBe(true)
+        expect(rows(h).map((row) => [row.end, row.status])).toEqual([['ok', 200]])
+    })
+
+    it('a ping the socket could not take is not held against it: the socket stays, the call on it goes on', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        work.drop = 'text'
+        h.relay.pingSockets()
+        expect(work.closed).toBeNull()
+        work.drop = null
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200 }))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect((await readAnswer(response.body!)).ended).toBe(true)
+        expect(rows(h).map((row) => row.end)).toEqual(['ok'])
+    })
+
+    it('when no holder is connected, the refusal says which it is: the machine is not online, or it is and only its relay socket is missing', async () => {
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => machineId === 'm-work' })
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // The machine is online by its heartbeat, but has no relay socket: the hub has just restarted, or the runner's only looks open.
+        const ask = () => call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(await refusal(await ask())).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is online, but its relay connection to the hub is not up" } } })
+        // Not online at all.
+        h.relay.setMachineOnlineLookup(() => false)
+        expect(await refusal(await ask())).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "the machine holding this gateway's key is not online" } } })
+        // A hub that cannot say which (no lookup given) says only what it knows.
+        h.relay.setMachineOnlineLookup(undefined)
+        expect(await refusal(await ask())).toEqual({ status: 503, body: { type: 'error', error: { type: 'api_error', message: "no machine holding this gateway's key is connected to the hub right now" } } })
+        expect(rows(h).map((row) => row.reason)).toEqual([
+            "no machine holding this gateway's key is connected to the hub right now",
+            "the machine holding this gateway's key is not online",
+            "the machine holding this gateway's key is online, but its relay connection to the hub is not up",
+        ])
+        // The same is said when the holder goes while the body is read.
+        h.relay.setMachineOnlineLookup((machineId) => machineId === 'm-work')
+        const work = h.connect('m-work')
+        let closeBody!: () => void
+        const body = new ReadableStream<Uint8Array>({ start(controller) { closeBody = () => { controller.enqueue(utf8.encode(BODY)); controller.close() } } })
+        const pending = call(h, request(token, 'claude', WORK, MESSAGES, { body }), 'claude', WORK, MESSAGES)
+        h.disconnect(work, 1006, '')
+        closeBody()
+        expect((await refusal(await pending)).body.error.message).toBe("the machine holding this gateway's key is online, but its relay connection to the hub is not up")
+    })
+})
+
+describe('the record of calls says why, in a code, and what the gateway answered', () => {
+    const head = (h: Harness, socket: FakeSocket, id: number, status: number) => h.relay.onMessage(asSocket(socket), JSON.stringify({ t: 'head', id, status, headers: { 'content-type': 'application/json' } }))
+
+    it('a gateway that answered 4xx or 5xx is an error that names the status — the session still gets the status and the body as they came — and a 2xx is a success that names it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const answered = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        head(h, work, 1, 401)
+        h.relay.onMessage(asSocket(work), binaryFrame(1, '{"type":"error"}'))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect(await readAnswer(answered.body!)).toEqual({ frames: [
+            { type: MODEL_RELAY_FRAME.HEAD, payload: { status: 401, headers: { 'content-type': 'application/json' } } },
+            { type: MODEL_RELAY_FRAME.DATA, payload: '{"type":"error"}' },
+            { type: MODEL_RELAY_FRAME.END, payload: {} },
+        ], ended: true })
+        const fine = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        head(h, work, 2, 200)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 2 }))
+        // A redirect is the agent's to follow or not: not an error.
+        const moved = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        head(h, work, 3, 307)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 3 }))
+        await Promise.all([readAnswer(fine.body!), readAnswer(moved.body!)])
+        expect(rows(h).map(why)).toEqual([
+            { end: 'ok', reason: null, reasonCode: null, status: 307 },
+            { end: 'ok', reason: null, reasonCode: null, status: 200 },
+            { end: 'error', reason: 'the gateway answered 401', reasonCode: 'gateway-401', status: 401 },
+        ])
+        expect(rows(h).map((row) => [row.bytesIn, row.bytesOut])).toEqual([[BODY.length, 0], [BODY.length, 0], [BODY.length, 16]])
+        for (const code of ['gateway-401', 'gateway-429', 'gateway-500']) expect(MODEL_CALL_REASON_CODES).not.toContain(code)
+        expect(JSON.stringify(rows(h))).not.toContain('type')
+    })
+
+    it('every refusal has its code, and one for want of a holder names the machine that was missing', async () => {
+        const online: Record<string, boolean> = { 'm-work': false }
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => online[machineId] === true })
+        const token = h.token('s1', 'm-home', [[WORK, 'claude'], [HOME, 'claude']])
+        const ask = async (t: string | undefined, agent: RelayAgent, sourceId: string, place: 'bearer' | 'x-api-key' = 'bearer', headers: Record<string, string> = {}): Promise<number> =>
+            statusOf(await call(h, request(t, agent, sourceId, MESSAGES, { place, headers, body: '{}' }), agent, sourceId, MESSAGES))
+        expect(await ask(undefined, 'claude', WORK)).toBe(401)
+        expect(await ask('not-a-token-anyone-was-given', 'claude', WORK, 'x-api-key')).toBe(401)
+        expect(await ask(token, 'dsh', WORK)).toBe(403)
+        expect(await ask(token, 'claude', 'src_zzzzzzzz')).toBe(403)
+        // Too large: said from the declared length, with a holder connected (the size is looked at after the holder).
+        const work = h.connect('m-work')
+        expect(await ask(token, 'claude', WORK, 'bearer', { 'content-length': String(MODEL_RELAY_MAX_BODY_BYTES + 1) })).toBe(413)
+        h.disconnect(work, 1000, '')
+        // Nobody holds the key who is online.
+        expect(await ask(token, 'claude', WORK)).toBe(503)
+        // Online by its heartbeat, but its relay socket is not connected.
+        online['m-work'] = true
+        expect(await ask(token, 'claude', WORK)).toBe(503)
+        // The hub cannot say whether it is online.
+        h.relay.setMachineOnlineLookup(undefined)
+        expect(await ask(token, 'claude', WORK)).toBe(503)
+        // A refusal that names no session is counted, not kept: the two tokenless ones are here.
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 2, lastHour: 2, byReason: { 'no-token': 1, 'token-unknown': 1 } })
+        expect(rows(h).map((row) => [row.reasonCode, row.provider])).toEqual([
+            ['holder-not-connected', 'm-work'],
+            ['holder-relay-disconnected', 'm-work'],
+            ['holder-offline', 'm-work'],
+            ['body-too-large', null],
+            ['gateway-not-given', null],
+            ['gateway-not-given', null],
+        ])
+        expect(rows(h).every((row) => row.end === 'refused' && row.status === null)).toBe(true)
+        // The idle one.
+        h.clock.now += 60_000
+        expect(await ask(token, 'claude', WORK)).toBe(401)
+        expect(rows(h)[0]).toMatchObject({ end: 'refused', reasonCode: 'token-expired', reason: 'the session token expired' })
+        for (const row of rows(h)) if (typeof row.reasonCode === 'string' && !row.reasonCode.startsWith('gateway-')) expect(MODEL_CALL_REASON_CODES).toContain(row.reasonCode as (typeof MODEL_CALL_REASON_CODES)[number])
+    })
+
+    it('a gateway the catalog no longer has is refused with gateway-unknown — the token was given it, the catalog dropped it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const whole = catalog()
+        h.relay.setCatalog({ ...whole, sources: [] })
+        expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))).status).toBe(404)
+        expect(why(rows(h)[0]!)).toEqual({ end: 'refused', reason: 'no such gateway', reasonCode: 'gateway-unknown', status: null })
+        // And each code a runner may report is kept as it came — the ones of a runner that does not know the token, holds no key, cannot reach the gateway three ways, or gave up on the gateway's answer itself.
+        h.relay.setCatalog(whole)
+        const work = h.connect('m-work')
+        const reported = ['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-tls', 'gateway-unreachable-timeout', 'gateway-first-byte-timeout', 'gateway-stream-idle-timeout']
+        for (const [index, code] of reported.entries()) {
+            const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: index + 1, message: 'no', code }))
+            await readAnswer(response.body!)
+        }
+        expect(rows(h).slice(0, reported.length).map((row) => row.reasonCode).sort()).toEqual([...reported].sort())
+        expect(rows(h).slice(0, reported.length).every((row) => row.end === 'error' && row.status === null)).toBe(true)
+    })
+
+    it('every failure has its code: what the runner said, the runner going away, a dropped frame, the hub\'s limit, the catalog switched off, and a cancel', async () => {
+        const h = make({ tokenIdleMs: 60_000, maxCallMs: 300 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const open = () => call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        // The runner could not reach the gateway, and says how.
+        const unreachable = await open()
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 1, message: "the machine holding this gateway's key could not reach it: timed out", code: 'gateway-unreachable-timeout' }))
+        // The runner reports an error of a kind it does not name (a runner of an earlier build sends no code); and one with a code the hub does not know is not taken for a code.
+        const unnamed = await open()
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 2, message: 'something went wrong' }))
+        const odd = await open()
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 3, message: 'odd', code: 'not-a-code-the-hub-knows' }))
+        // The session gives the call up.
+        const givenUp = await open()
+        await givenUp.body!.cancel()
+        // Past the hub's limit.
+        await readAnswer((await open()).body!, { timeoutMs: 5_000 })
+        // The runner goes away under way.
+        const cut = await open()
+        h.disconnect(work, 1006, '')
+        await readAnswer(cut.body!)
+        for (const response of [unreachable, unnamed, odd]) await readAnswer(response.body!)
+        expect(rows(h).map((row) => [row.end, row.reasonCode])).toEqual([
+            ['error', 'holder-went-away'],
+            ['error', 'hub-time-limit'],
+            ['cancelled', 'cancelled'],
+            ['error', 'runner-error'],
+            ['error', 'runner-error'],
+            ['error', 'gateway-unreachable-timeout'],
+        ])
+        expect(rows(h).map((row) => row.status)).toEqual([null, null, null, null, null, null])
+        // The runner's sentence is kept as the hub heard it; a code the hub does not know is not kept for one.
+        expect(rows(h)[3]).toMatchObject({ reason: 'odd', reasonCode: 'runner-error' })
+        // A frame the hub could not get through; the catalog switched off under way.
+        const back = h.connect('m-work')
+        back.drop = 'binary'
+        await readAnswer((await open()).body!)
+        h.connect('m-work')
+        const switchedOff = await open()
+        h.relay.revokeAll()
+        await readAnswer(switchedOff.body!)
+        expect(rows(h).slice(0, 2).map((row) => [row.end, row.reasonCode])).toEqual([
+            ['error', 'catalog-switched-off'],
+            ['error', 'holder-frame-dropped'],
+        ])
+    })
+})
+
+describe('calls the entry does not keep one by one', () => {
+    const file = (dir: string): string => join(dir, 'model-call-audit.jsonl')
+    const lines = (path: string): number => existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean).length : 0
+
+    it('a call without a valid session token is counted — in all, in the last hour, by reason — and fills neither the page\'s rows nor the file', async () => {
+        const dir = dataDir()
+        const h = make({ dataDir: dir, tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES))
+        const before = lines(file(dir))
+        // As many as an honest minute holds (and fewer than the allowance tokenless calls have of their own, so that the limit stays out of this), and none of them names a session.
+        for (let index = 0; index < 40; index += 1) expect((await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
+        for (let index = 0; index < 40; index += 1) expect((await statusOf(await call(h, request('not-a-token-anyone-was-given', 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(401)
+        expect(lines(file(dir))).toBe(before)
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 80, lastHour: 80, byReason: { 'no-token': 40, 'token-unknown': 40 } })
+        expect(h.relay.rateLimited()).toEqual({ total: 0, lastHour: 0, byScope: { session: 0, address: 0 } })
+        // An hour later they are last hour's.
+        h.clock.now += 61 * 60_000
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 80, lastHour: 0, byReason: { 'no-token': 40, 'token-unknown': 40 } })
+        // A token that was one once is kept as a row: it says which session.
+        h.relay.revokeSession('s1')
+        expect((await refusal(await call(h, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES))).status).toBe(401)
+        expect(h.relay.refusedWithoutToken().total).toBe(81)
+    })
+
+    it('a flood without any token, from the address every session has behind the hub\'s reverse proxy, going faster than the refill for longer than the burst lasts, does not take the entry away from a session', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const proxy = { address: '127.0.0.1' }
+        const legit = async (): Promise<number> => {
+            h.relay.touch('s1')
+            return statusOf(await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES, proxy))
+        }
+        // Before the flood: the session's call goes through.
+        expect(await legit()).toBe(200)
+        // The flood: no token at all, a fifth over the refill rate (what six sources at the hub's own per-source limit of 20 a second make), long enough to drain any burst.
+        const perSecond = Math.round(MODEL_CALL_ADDRESS_RATE.perSecond * 1.2)
+        const seconds = Math.ceil(MODEL_CALL_ADDRESS_RATE.burst / (perSecond - MODEL_CALL_ADDRESS_RATE.perSecond)) + 3
+        const seen: number[] = []
+        for (let second = 0; second < seconds; second += 1) {
+            h.clock.now += 1_000
+            for (let index = 0; index < perSecond; index += 1) expect([401, 429]).toContain(await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES, proxy)))
+            // The session's one honest call in that second.
+            seen.push(await legit())
+        }
+        expect(perSecond).toBeGreaterThan(MODEL_CALL_ADDRESS_RATE.perSecond)
+        // Every one of them went through: the flood spent nothing the session needed.
+        expect(seen).toEqual(Array.from({ length: seconds }, () => 200))
+        // The flood was answered — refused, and past its own allowance rate-limited — and none of it is a row.
+        expect(h.relay.refusedWithoutToken().total).toBeGreaterThan(0)
+        expect(h.relay.rateLimited().byScope.address).toBeGreaterThan(0)
+        expect(rows(h).filter((row) => row.sessionId === null)).toEqual([])
+    }, 30_000)
+
+    it('more calls than the entry takes from one session, or from one address, are answered 429 with a code — counted, not kept — and an honest pace never meets it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const other = h.token('s2', 'm-home', [[WORK, 'claude']])
+        const ask = (t: string | undefined, address: string, rest: string = MESSAGES) => call(h, request(t, 'claude', WORK, rest, { body: BODY }), 'claude', WORK, rest, { address })
+        // A session: its whole burst at once goes through.
+        for (let index = 0; index < 60; index += 1) expect((await ask(token, '203.0.113.7')).status).toBe(200)
+        expect(await refusal(await ask(token, '203.0.113.7'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this session', reasonCode: 'rate-limited-session' } } })
+        // Not held against another session.
+        expect((await ask(other, '203.0.113.7')).status).toBe(200)
+        // A second later it may go on: thirty to the second.
+        h.clock.now += 1_000
+        for (let index = 0; index < 30; index += 1) expect((await ask(token, '203.0.113.7')).status).toBe(200)
+        expect((await refusal(await ask(token, '203.0.113.7'))).status).toBe(429)
+        // An address: only what its callers that carry a valid token do counts against it. Four fresh sessions, fifty each at once, take its two hundred; a fifth, with its own allowance intact, is told the address is over.
+        const fresh = ['s3', 's4', 's5', 's6'].map((id) => h.token(id, 'm-home', [[WORK, 'claude']]))
+        for (const t of fresh) for (let index = 0; index < 50; index += 1) expect((await ask(t, '198.51.100.5')).status).toBe(200)
+        const fifth = h.token('s7', 'm-home', [[WORK, 'claude']])
+        expect(await refusal(await ask(fifth, '198.51.100.5'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this address', reasonCode: 'rate-limited-address' } } })
+        // A second later that address has a hundred more, for whoever asks with a valid token.
+        h.clock.now += 1_000
+        for (let index = 0; index < 60; index += 1) expect((await ask(fifth, '198.51.100.5')).status).toBe(200)
+        // Without a valid token a call does not touch that allowance — behind the hub's reverse proxy every caller has one address, and a flood with no token must not take the entry away from the sessions. Such calls have an allowance of their own, half the size, for the flood itself: within it 401 and counted, over it 429 and counted, never a row.
+        for (let index = 0; index < 100; index += 1) expect((await statusOf(await ask(undefined, '198.51.100.5')))).toBe(401)
+        expect(await refusal(await ask('not-a-token-anyone-was-given', '198.51.100.5'))).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'too many calls from this address', reasonCode: 'rate-limited-address' } } })
+        expect(h.relay.refusedWithoutToken()).toEqual({ total: 100, lastHour: 100, byReason: { 'no-token': 100 } })
+        // The sessions behind that address go on as if nothing had happened.
+        expect((await ask(fresh[0]!, '198.51.100.5')).status).toBe(200)
+        // Counted, not kept: no row for any of it, and nothing in the body a page needs a sentence for.
+        expect(h.relay.rateLimited()).toEqual({ total: 4, lastHour: 4, byScope: { session: 2, address: 2 } })
+        expect(rows(h).filter((row) => row.end === 'refused' && (row.reasonCode === 'rate-limited-session' || row.reasonCode === 'rate-limited-address'))).toEqual([])
+        // A caller whose address the hub does not know is a bucket of its own, and no stricter.
+        expect((await statusOf(await call(h, request(undefined, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES, { address: null })))).toBe(401)
+    }, 30_000)
+})
+
+describe('what the hub says of the relay when nobody asks', () => {
+    const MINUTE = 60_000
+    /** The look, and a moment for a word it sends to reach the channel (the sending is not waited for by the hub). */
+    const look = async (): Promise<void> => {
+        for (const relay of relays) relay.checkAlerts()
+        await Promise.resolve()
+        await Promise.resolve()
+    }
+
+    it('every fifteen minutes one line says what went through the entry and what became of it — and says it when nothing did', () => {
+        const lines: string[] = []
+        const spy = spyOn(console, 'info').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
+        try {
+            const h = make({ tokenIdleMs: 60_000 })
+            h.relay.logSummary()
+            const quiet = lines.filter((line) => line.startsWith('[MODEL RELAY] last 15 min:'))
+            expect(quiet).toHaveLength(1)
+            expect(quiet[0]).toContain('0 call(s) through the entry (ok 0, error 0, refused 0)')
+            expect(quiet[0]).toContain('relay sockets: 0 opened, 0 closed, 0 connected now')
+            expect(quiet[0]).toContain('audit write failures 0; token file write failures 0')
+            const work = h.connect('m-work')
+            const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+            const refused = async () => statusOf(await call(h, request(token, 'claude', HOME, MESSAGES, { body: BODY }), 'claude', HOME, MESSAGES))
+            const failed = async () => {
+                const response = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+                h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 1, message: 'no', code: 'gateway-unreachable-timeout' }))
+                await readAnswer(response.body!)
+            }
+            void refused
+            void failed
+            lines.length = 0
+            h.relay.logSummary()
+            // The line counts since the line before, not since the hub started.
+            expect(lines.filter((line) => line.startsWith('[MODEL RELAY] last 15 min:'))).toHaveLength(1)
+            expect(lines.at(-1)).toContain('0 call(s) through the entry (ok 0, error 0, refused 0)')
+            expect(lines.at(-1)).toContain('relay sockets: 1 opened, 0 closed, 1 connected now')
+        } finally {
+            spy.mockRestore()
+        }
+    })
+
+    it('when much goes wrong at once the hub says so once, through the channel it was given — not again within half an hour, and not at all when told not to', async () => {
+        let online = true
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: () => online, notify: (message) => { notes.push(message) } })
+        // The other two holders of keys have their relay sockets connected throughout (see the next test for one that has not).
+        h.connect('m-home')
+        h.connect('m-ds')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        // Twenty-five calls, each refused: the machine is online, its relay socket is not there.
+        const flood = async (): Promise<void> => {
+            // The session is in use (a prompt reached it): its token is not idle.
+            h.relay.touch('s1')
+            for (let index = 0; index < 25; index += 1) expect((await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES)))).toBe(503)
+        }
+        await flood()
+        // Nothing is said before the look.
+        expect(notes).toEqual([])
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/25 call\(s\) through the entry failed or were refused in the last 10 minutes/)
+        expect(notes[0]).toMatch(/holder-relay-disconnected 25/)
+        expect(notes[0]).not.toContain(token)
+        // The same again five minutes later: said once in half an hour. (The machine has now been online five
+        // minutes without its relay socket, from the hub's start: that is its own word, said once here.)
+        h.clock.now += 5 * MINUTE
+        await flood()
+        await look()
+        expect(notes).toHaveLength(2)
+        expect(notes[1]).toMatch(/machine m-work has been online for 5 minutes without its relay socket connected/)
+        // Half an hour after that, still going wrong: said again — both things, each on its own count of half an hour.
+        h.clock.now += 31 * MINUTE
+        await flood()
+        await look()
+        expect(notes).toHaveLength(4)
+        expect(notes[2]).toMatch(/failed or were refused in the last 10 minutes/)
+        expect(notes[3]).toMatch(/machine m-work has been online for 36 minutes without its relay socket connected/)
+        // A holder machine that is online for five minutes with no relay socket is its own word.
+        notes.length = 0
+        const work = h.connect('m-work')
+        await look()
+        expect(notes).toEqual([])
+        h.disconnect(work, 1006, '')
+        h.clock.now += 4 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        h.clock.now += 2 * MINUTE
+        // Six minutes after this close, but said six minutes ago for the same machine: not again within half an hour.
+        await look()
+        expect(notes).toHaveLength(0)
+        h.clock.now += 10 * MINUTE
+        await look()
+        expect(notes).toHaveLength(0)
+        // Back: forgotten, and not said again unless it goes the same way anew.
+        const back = h.connect('m-work')
+        h.clock.now += 25 * MINUTE
+        await look()
+        expect(notes).toHaveLength(0)
+        h.disconnect(back, 1006, '')
+        h.clock.now += 6 * MINUTE
+        // Half an hour past its last saying, and gone the same way anew: said again.
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/machine m-work has been online for 6 minutes without its relay socket connected/)
+        // A machine that is simply offline is not news.
+        notes.length = 0
+        h.connect('m-work')
+        h.disconnect(h.connect('m-work'), 1006, '')
+        online = false
+        h.clock.now += 40 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        // Told not to, the hub says nothing.
+        online = true
+        h.clock.now += 40 * MINUTE
+        await flood()
+        process.env.HAPI_MODEL_RELAY_ALERTS = 'off'
+        try {
+            await look()
+            expect(notes).toEqual([])
+        } finally {
+            delete process.env.HAPI_MODEL_RELAY_ALERTS
+        }
+        // (The machine's relay socket came back meanwhile: only the failed calls are news.)
+        h.connect('m-work')
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/failed or were refused in the last 10 minutes/)
+    }, 30_000)
+
+    it('a holder machine that is online from the hub\'s start on and never connects its relay socket is said after five minutes, as one whose socket closed is — the hub\'s own restart is when that begins', async () => {
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => machineId === 'm-work', notify: (message) => { notes.push(message) } })
+        // The hub has just (re)started: the catalog told it which machines hold keys, and this one has no relay socket.
+        h.clock.now += 4 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        h.clock.now += 2 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/machine m-work has been online for 6 minutes without its relay socket connected/)
+        // Its socket comes: forgotten. Gone again later: counted from that close.
+        h.connect('m-work')
+        h.clock.now += 40 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        h.disconnect(h.connect('m-work'), 1006, '')
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes).toHaveLength(2)
+        expect(notes[1]).toMatch(/for 6 minutes without its relay socket connected/)
+    })
+
+    it('is not said on and on once the catalog is switched off — nothing is relayed then — nor for a machine the catalog no longer has holding a key', async () => {
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: () => true, notify: (message) => { notes.push(message) } })
+        // Three holders of keys, none with a relay socket, all online: said once each.
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes.filter((message) => /relay socket/.test(message)).map((message) => message.match(/machine (\S+)/)![1]).sort()).toEqual(['m-ds', 'm-home', 'm-work'])
+        // The owner switches the catalog off: what the catalog service does.
+        h.relay.setCatalog(null)
+        h.relay.revokeAll()
+        notes.length = 0
+        h.clock.now += 31 * MINUTE
+        await look()
+        expect(notes).toEqual([])
+        // The catalog back, without the company machine holding anything: it is not news any more; the other two still are, once.
+        const whole = catalog()
+        h.relay.setCatalog({ ...whole, machines: { ...whole.machines, 'm-work': { name: 'Work', collectedAt: 1 } }, sources: whole.sources.map((source) => (source.id === WORK ? { ...source, claude: undefined } : source)) } as unknown as ModelCatalog)
+        notes.length = 0
+        h.clock.now += 31 * MINUTE
+        await look()
+        expect(notes.filter((message) => /relay socket/.test(message)).map((message) => message.match(/machine (\S+)/)![1]).sort()).toEqual(['m-ds', 'm-home'])
+    })
+
+    it('a machine is named as the hub names it, with its id, in what is sent: nothing else of it', async () => {
+        const notes: string[] = []
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => machineId === 'm-work' || machineId === 'm-ds', machineName: (machineId) => (machineId === 'm-work' ? 'Work laptop' : null), notify: (message) => { notes.push(message) } })
+        h.connect('m-ds')
+        const work = h.connect('m-work')
+        h.disconnect(work, 1006, '')
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/^machine Work laptop \(m-work\) has been online for 6 minutes without its relay socket connected/)
+        // A machine the hub has no name for is its id.
+        notes.length = 0
+        const dsBox = h.connect('m-ds')
+        h.disconnect(dsBox, 1006, '')
+        h.clock.now += 6 * MINUTE
+        await look()
+        expect(notes).toHaveLength(1)
+        expect(notes[0]).toMatch(/^machine m-ds has been online for 6 minutes without its relay socket connected/)
+    })
+
+    it('a hub that was given no channel, or one that fails, goes on: the word is in the log either way', async () => {
+        const lines: string[] = []
+        const warn = spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
+        const failing = make({ tokenIdleMs: 60_000, notify: () => { throw new Error('no signal') } })
+        const token = failing.token('s1', 'm-home', [[WORK, 'claude']])
+        for (let index = 0; index < 25; index += 1) await statusOf(await call(failing, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES))
+        failing.relay.checkAlerts()
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(lines.filter((line) => line.includes('could not send') && line.includes('failed or were refused in the last 10 minutes'))).toHaveLength(1)
+        warn.mockRestore()
+    })
+})
+

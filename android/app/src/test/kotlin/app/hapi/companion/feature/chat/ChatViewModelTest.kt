@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat
 
+import app.hapi.companion.feature.chat.composer.AGENT_QUOTA_REFRESH_MS
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.ChatSettings
@@ -22,6 +23,11 @@ import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.wire.ApprovePermissionRequest
+import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.AgentQuotaAccount
+import app.hapi.protocol.wire.AgentQuotaBucket
+import app.hapi.protocol.wire.AgentStateRequest
+import app.hapi.protocol.wire.MachineAgentQuotasResponse
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.DecryptedMessage
@@ -394,6 +400,7 @@ internal class Harness(
     pipelineDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     headerMetadata: Flow<SessionHeaderMetadata> = flowOf(SessionHeaderMetadata()),
     chatPrefs: ChatPrefs? = null,
+    agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
     val lifecycleForeground: MutableStateFlow<Boolean> = MutableStateFlow(true),
 ) {
     val sessionStore = FakeSessionStore().apply { detailToLoad = detailSession() }
@@ -421,6 +428,7 @@ internal class Harness(
         headerMetadata = headerMetadata,
         lifecycleForeground = lifecycleForeground,
         chatPrefs = chatPrefs,
+        agentQuotas = agentQuotas,
     )
 }
 
@@ -1011,6 +1019,113 @@ class ChatViewModelTest {
         runCurrent()
         assertNull(harness.viewModel.goalBanner.value, "the banner goes by itself")
         harness.viewModel.stop()
+    }
+
+    /**
+     * The questions the agent asked without waiting for them (web the `AsyncQuestionsPanel`'s list) come to the page from the
+     * detail's live requests — those and only those, oldest first — and go as they are answered. A session whose detail
+     * is not in yet lists none, whatever its list summary counts.
+     */
+    @Test
+    fun `the header carries the agent's non-blocking questions from the live requests, and only those`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.api.tailResponses += MessagesResponse(
+            listOf(agentMessage("latest", 10, 10_000, "latest")),
+            page("latest", true, nextBeforeAt = 10_000, nextBeforeSeq = 10),
+        )
+        fun request(arguments: String, createdAt: Long) =
+            AgentStateRequest(tool = "request_user_input", arguments = HapiJson.parseToJsonElement(arguments), createdAt = createdAt)
+        val async = """{"isBlocking":false,"questions":[{"id":"q","question":"Which?"}]}"""
+        val blocking = """{"questions":[{"id":"q","question":"Which?"}]}"""
+
+        harness.viewModel.start()
+        val before = harness.viewModel.uiState.first { it.blocks.isNotEmpty() && !it.isInitialLoading }
+        assertTrue(before.header.asyncQuestions.isEmpty(), "no request, no question listed")
+
+        harness.sessionStore.setDetail(
+            detailSession().copy(
+                agentState = AgentState(
+                    requests = linkedMapOf(
+                        "req-name" to request(async, 20),
+                        "req-blocking" to request(blocking, 5),
+                        "req-theme" to request(async, 10),
+                    ),
+                ),
+            ),
+        )
+        val listed = harness.viewModel.uiState.first { it.header.asyncQuestions.size == 2 }
+        assertEquals(listOf("req-theme", "req-name"), listed.header.asyncQuestions.map { it.id })
+        assertEquals(3, listed.header.pendingRequestsCount, "the line over the composer counts all three, as before")
+        assertEquals("Which?", asyncQuestions(linkedMapOf("x" to request(async, 1))).single().let { question ->
+            app.hapi.companion.feature.chat.permissions.parseRequestUserInputQuestions(question.request.arguments).single().question
+        })
+
+        // Answered on another screen: the agent state no longer carries it.
+        harness.sessionStore.setDetail(
+            detailSession().copy(agentState = AgentState(requests = linkedMapOf("req-blocking" to request(blocking, 5)))),
+        )
+        val after = harness.viewModel.uiState.first { it.header.asyncQuestions.isEmpty() }
+        assertEquals(1, after.header.pendingRequestsCount)
+        harness.viewModel.stop()
+    }
+
+    /**
+     * The quota chip's numbers (web `AgentQuotaStatus`): asked of the session's machine every two minutes while the conversation is
+     * open, and of no machine once it is closed; a first answer that fails shows nothing, one that fails later keeps the numbers.
+     */
+    @Test
+    fun `the quota chip's numbers are asked of the session's machine every two minutes, and stay when a later answer fails`() = runTest {
+        var fail = true
+        var asked = 0
+        val response = MachineAgentQuotasResponse(
+            accounts = listOf(
+                AgentQuotaAccount(
+                    agent = "codex", available = true, status = "ok",
+                    buckets = listOf(
+                        AgentQuotaBucket("5h window", 58.0, 42.0, 10_000, id = "a", window = "5h"),
+                        AgentQuotaBucket("Weekly (7d)", 36.6, 63.4, 90_000, id = "b", window = "weekly"),
+                    ),
+                ),
+            ),
+            fetchedAt = 1,
+        )
+        val harness = Harness(
+            this, ScriptedTransport(listOf("ok")),
+            agentQuotas = { machineId ->
+                asked += 1
+                check(machineId == "machine-1") { "asked of $machineId" }
+                if (fail) throw RuntimeException("offline") else response
+            },
+        )
+        harness.sessionStore.detailToLoad = detailSession().copy(
+            metadata = SessionMetadata(path = "/repo/app", host = "ref-local", flavor = "codex", machineId = "machine-1"),
+        )
+        harness.api.tailResponses += MessagesResponse(
+            listOf(agentMessage("latest", 10, 10_000, "latest")),
+            page("latest", true, nextBeforeAt = 10_000, nextBeforeSeq = 10),
+        )
+        harness.viewModel.start()
+        harness.viewModel.uiState.first { it.blocks.isNotEmpty() }
+        runCurrent()
+        assertEquals(1, asked)
+        assertNull(harness.viewModel.agentQuotaBuckets.value, "a first answer that fails shows nothing")
+
+        fail = false
+        advanceTimeBy(AGENT_QUOTA_REFRESH_MS)
+        runCurrent()
+        assertEquals(2, asked)
+        assertEquals(listOf("a", "b"), harness.viewModel.agentQuotaBuckets.value?.map { it.id })
+
+        fail = true
+        advanceTimeBy(AGENT_QUOTA_REFRESH_MS)
+        runCurrent()
+        assertEquals(3, asked)
+        assertEquals(listOf("a", "b"), harness.viewModel.agentQuotaBuckets.value?.map { it.id }, "a later answer that fails keeps the numbers")
+
+        harness.viewModel.stop()
+        advanceTimeBy(AGENT_QUOTA_REFRESH_MS * 2)
+        runCurrent()
+        assertEquals(3, asked, "nothing is asked once the conversation is closed")
     }
 
     @Test

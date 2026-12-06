@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import type { Session } from '@/types/api'
@@ -54,7 +54,7 @@ const api = {
 
 const tokenOf = (namespace: 'default' | 'tenant') => `x.${btoa(JSON.stringify({ ns: namespace }))}.x`
 
-function renderChat(token: string, model = 'src_home001:glm-5.4') {
+function renderChat(token: string, model = 'src_home001:glm-5.4', metadata: Record<string, unknown> = {}) {
     const session = {
         id: 'ses-model-catalog',
         active: true,
@@ -62,7 +62,7 @@ function renderChat(token: string, model = 'src_home001:glm-5.4') {
         activeTurnStartedAt: null,
         machineId: 'home-mac',
         model,
-        metadata: { flavor: 'claude', modelSourceId: 'src_home001' },
+        metadata: { flavor: 'claude', modelSourceId: 'src_home001', ...metadata },
         agentState: { controlledByUser: false, requests: {}, completedRequests: {} },
     } as unknown as Session
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
@@ -151,6 +151,110 @@ describe('SessionChat model picker fed by the hub model catalog', () => {
         expect(state.captured?.onShowMoreModels).toBeUndefined()
         // The rows themselves are the same list.
         expect(options.map((option) => option.value)).toEqual([null, 'src_home001:glm-5.4', 'src_work001:qwen4-max', 'src_work001:qwen4-ultra'])
+    })
+
+    it('says under the header when the session runs on another model than planned, with the reason, until it is dismissed', async () => {
+        // The machine holding the planned model's gateway was away when the session was reopened: the hub started it on another model and recorded it.
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            // A catalog value as the picker hands it back: the source id (`src_` and eight characters), a colon, the model.
+            modelFallback: { from: 'src_work0001:qwen4-max', fromSourceId: 'src_work0001', to: 'glm-5.4', toSourceId: 'src_home0001', at: 1000, reasonCode: 'machine-offline' },
+        })
+
+        const notice = await screen.findByTestId('model-fallback-notice')
+        expect(notice).toHaveTextContent(en['modelCatalog.fallback.title'])
+        expect(notice).toHaveTextContent('glm-5.4')
+        expect(notice).toHaveTextContent('qwen4-max')
+        expect(notice).toHaveTextContent(en['modelCatalog.reason.machineOffline'])
+        // The planned model's catalog value is shown as its model, not as the source id and the colon.
+        expect(notice).not.toHaveTextContent('src_work001:')
+
+        fireEvent.click(within(notice).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-fallback-notice')).toBeNull())
+    })
+
+    it('names the gateway of each model in the fallback notice when the picker\'s rows know it, and the model alone otherwise', async () => {
+        // The machine's model rows, which the picker is drawn from, say which gateway each model is on.
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            modelFallback: { from: 'qwen4-max', fromSourceId: 'src_work001', to: 'glm-5.4', toSourceId: 'src_home001', at: 1000, reasonCode: 'machine-offline' },
+        })
+        const notice = await screen.findByTestId('model-fallback-notice')
+        expect(notice).toHaveTextContent('This is running on glm-5.4 on Home; planned was qwen4-max on Company (That machine is offline).')
+        cleanup()
+
+        // A gateway whose rows are not in the picker (nothing of it is ticked): the model alone, as before.
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            modelFallback: { from: 'qwen4-max', fromSourceId: 'src_else001', to: 'glm-5.4', toSourceId: null, at: 1000, reasonCode: 'machine-offline' },
+        })
+        expect(await screen.findByTestId('model-fallback-notice')).toHaveTextContent('This is running on glm-5.4; planned was qwen4-max (That machine is offline).')
+    })
+
+    it('shows dsh models in the fallback notice as their model ids, not as the stored pair', async () => {
+        renderChat(tokenOf('default'), '["hapi-0a1b2c3d","made-up-model"]', {
+            flavor: 'dsh',
+            modelFallback: { from: '["hapi-0a1b2c3d","made-up-model"]', fromSourceId: 'src_work001', to: '', toSourceId: null, at: 1000, reasonCode: 'machine-offline' },
+        })
+
+        const notice = await screen.findByTestId('model-fallback-notice')
+        expect(notice).toHaveTextContent('made-up-model')
+        expect(notice).not.toHaveTextContent('hapi-0a1b2c3d')
+    })
+
+    it('says nothing when the session is on the model it was planned on', async () => {
+        renderChat(tokenOf('default'))
+
+        await waitFor(() => expect(state.captured?.onShowMoreModels).toBeTypeOf('function'))
+        expect(screen.queryByTestId('model-fallback-notice')).toBeNull()
+    })
+
+    it('says when the list changed under the session and its process could not be given the change, and that a reopen picks it up', async () => {
+        // Its gateway moved after the session started; the new setup could not be handed to the session's process.
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'gateway-changed', at: 1000 } })
+
+        const notice = await screen.findByTestId('model-plan-stale-notice')
+        expect(notice).toHaveTextContent(en['modelCatalog.planStale.title'])
+        expect(notice).toHaveTextContent(en['modelCatalog.planStale.reason.gateway-changed'])
+        expect(notice).toHaveTextContent('Reopen it once')
+        expect(screen.queryByTestId('model-fallback-notice')).toBeNull()
+
+        fireEvent.click(within(notice).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-plan-stale-notice')).toBeNull())
+    })
+
+    it('says the other reason a plan went stale in the page\'s words, and one it has no words for as the code', async () => {
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'push-failed', at: 1000 } })
+        const refused = await screen.findByTestId('model-plan-stale-notice')
+        expect(refused).toHaveTextContent(en['modelCatalog.planStale.reason.push-failed'])
+        expect(refused).not.toHaveTextContent('push-failed')
+        cleanup()
+
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'something-new', at: 1000 } })
+        expect(await screen.findByTestId('model-plan-stale-notice')).toHaveTextContent('something-new')
+    })
+
+    it('says a stale plan and a fallback each on its own, and closes them separately', async () => {
+        renderChat(tokenOf('default'), 'glm-5.4', {
+            modelFallback: { from: 'src_work0001:qwen4-max', fromSourceId: 'src_work0001', to: 'glm-5.4', toSourceId: 'src_home0001', at: 1000, reasonCode: 'machine-offline' },
+            modelPlanStale: { reasonCode: 'gateway-changed', at: 2000 },
+        })
+
+        const fallback = await screen.findByTestId('model-fallback-notice')
+        const stale = screen.getByTestId('model-plan-stale-notice')
+        expect(fallback).toHaveTextContent(en['modelCatalog.fallback.title'])
+        expect(stale).toHaveTextContent(en['modelCatalog.planStale.title'])
+
+        fireEvent.click(within(fallback).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-fallback-notice')).toBeNull())
+        expect(screen.getByTestId('model-plan-stale-notice')).toBeInTheDocument()
+
+        fireEvent.click(within(stale).getByRole('button', { name: en['session.modelError.banner.dismiss'] }))
+        await waitFor(() => expect(screen.queryByTestId('model-plan-stale-notice')).toBeNull())
+    })
+
+    it('ignores a stale-plan record that is not whole', async () => {
+        renderChat(tokenOf('default'), 'glm-5.4', { modelPlanStale: { reasonCode: 'gateway-changed' } })
+
+        await waitFor(() => expect(state.captured?.onShowMoreModels).toBeTypeOf('function'))
+        expect(screen.queryByTestId('model-plan-stale-notice')).toBeNull()
     })
 
     it('opens the catalog dialog from the picker\'s show-more row', async () => {

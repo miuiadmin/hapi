@@ -50,6 +50,13 @@ export type NotificationChannel = {
         notification: ModelErrorNotification,
         ctx?: NotificationSendContext
     ) => Promise<ModelErrorSendOutcome>
+    /**
+     * Optional. Says something of the hub itself, which is of no session: an
+     * alert from the relay of calls between runners — counts, machine ids
+     * and reason codes, never a key, a token or what was said. A channel
+     * that does not implement it is skipped, as with the others.
+     */
+    sendHubAlert?: (message: string) => Promise<void>
 }
 
 export type NotificationHubOptions = {

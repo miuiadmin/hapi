@@ -8,6 +8,7 @@ import { createConfiguration } from '../configuration'
 import { Store } from '../store'
 import type { EmbeddedWebAsset } from './embeddedAssets'
 import { createWebApp } from './server'
+import { ModelRelayService } from '../relay/modelRelay'
 import { StaticCompressionCache, negotiateStaticEncodings } from './staticCompression'
 
 const JWT_SECRET = new Uint8Array(randomBytes(32))
@@ -297,6 +298,33 @@ describe.each(['embeddedAssetMap', 'distDir'] as const)('web static asset servin
             expect(spaRoute.status).toBe(200)
             expect(spaRoute.headers.get('Content-Type')).toContain('text/html')
             expect(spaRoute.headers.get('Cache-Control')).toBe('no-cache')
+        }
+    })
+})
+
+describe('/health names what this hub can do', () => {
+    const build = (modelRelay: ModelRelayService | null) => createWebApp({
+        getSyncEngine: () => null,
+        getSseManager: () => null,
+        getVisibilityTracker: () => null,
+        jwtSecret: JWT_SECRET,
+        store: newStore(),
+        vapidPublicKey: 'test-vapid-public-key',
+        embeddedAssetMap: null,
+        modelRelay
+    })
+
+    it('a hub with the relay says so; without, it says nothing of it — a runner of a newer build looks here before it opens a relay socket', async () => {
+        const relay = new ModelRelayService()
+        try {
+            const withRelay = await (await build(relay).request('/health')).json() as { status: string; capabilities: Record<string, unknown> }
+            expect(withRelay.status).toBe('ok')
+            expect(withRelay.capabilities.modelRelay).toBe(true)
+            expect(Object.keys(withRelay.capabilities)).toContain('workGraph')
+            const without = await (await build(null).request('/health')).json() as { capabilities: Record<string, unknown> }
+            expect(without.capabilities.modelRelay).toBe(false)
+        } finally {
+            relay.stopTimers()
         }
     })
 })

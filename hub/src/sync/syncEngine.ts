@@ -26,7 +26,9 @@ import { readAutoTitlePerTurnEnabled } from '../config/autoTitlePerTurn'
 import { readAgentModelConfig, writeAgentModelConfig } from '../config/agentModelConfig'
 import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
 import { ModelCatalogService, ModelUnavailableError } from './modelCatalogService'
-import type { ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { parseDshModelValue, sourceIdOfCatalogRoute, stripClaude1mSuffix, type ModelCatalog, type ModelCatalogSource, type ModelCatalogStatusResponse, type ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { canonicalGatewayId, keyHoldersOf } from '../config/modelCatalog'
+import { namesACatalogModel, namesTheSameModel } from './modelCatalogPlans'
 import type { ModelRelayService } from '../relay/modelRelay'
 import type {
     AgentModelConfigMachineStatus,
@@ -194,6 +196,7 @@ export type {
     RpcReadFileResponse,
     RpcUploadFileResponse
 } from './rpcGateway'
+import type { SpawnPlanOutcome } from './rpcGateway'
 
 export type ResumeSessionResult =
     | { type: 'success'; sessionId: string }
@@ -551,19 +554,139 @@ export class SyncEngine {
                     this.modelListCache.release(machineId)
                 }
             },
-            catalogActive: () => this.modelCatalog.present,
+            // The hub's start waits for the catalog; this is the belt to that braces: never answered before it is read.
+            catalogActive: () => this.modelCatalog.ensureLoaded().then(() => this.modelCatalog.present),
         })
         return this.agentModelConfigCoordinator
     }
     private modelCatalogService: ModelCatalogService | null = null
     private modelRelay: ModelRelayService | null = null
+    /**
+     * The catalog's gateways as they last were — id → where each lives and
+     * which machines hold its key — so that a change to the catalog can be
+     * told apart from a read that changed nothing. Null until the first answer.
+     */
+    private catalogGateways: Map<string, string> | null = null
+    /** Looks at running sessions after a change to the catalog, one change at a time. */
+    private catalogChangeTail: Promise<void> = Promise.resolve()
     /** Calls between runners: the hub's entry and the runners' relay sockets. The catalog tells it its gateways; sessions' tokens are its to give and withdraw. */
     setModelRelay(relay: ModelRelayService): void {
         this.modelRelay = relay
         this.modelCatalogService?.setRelay(relay)
+        // Rows from before the hub wrote gateways on them: the relay's tokens say which gateway each session was calling. Once the catalog is read.
+        void this.backfillGatewaysFromRelay().catch(() => undefined)
     }
     getModelRelay(): ModelRelayService | null {
         return this.modelRelay
+    }
+
+    /** A gateway of the catalog as it stands: where it lives and who holds its key, for both agents. */
+    private static gatewayKey(catalog: ModelCatalog, source: ModelCatalogSource): string {
+        const holders = [...new Set([...keyHoldersOf(catalog, source.id, 'claude'), ...keyHoldersOf(catalog, source.id, 'dsh')])].sort()
+        return `${source.baseUrl}|${holders.join(',')}`
+    }
+
+    /**
+     * The sessions whose running process the hub started from a plan of the
+     * catalog. Such a process says of itself — in a second write, a moment
+     * after its first metadata — whether it can use a plan (`modelCatalogLaunch`,
+     * `modelRelay`); a pick that comes before that is waited for. A process the
+     * hub gave no plan (a terminal's, one from before a restart of the hub, one
+     * of an old build) is taken at its word whenever it spoke. Forgotten when
+     * the process ends; not kept across a restart of the hub.
+     */
+    private readonly plannedProcesses = new Set<string>()
+    /** The token of the last plan a session's process took, per session: a token minted for a push nothing took is withdrawn, unless a plan carrying it was taken in the same moment. */
+    private readonly tokensDelivered = new Map<string, string>()
+    /** Where every gateway the catalog has had lives, and which machines held its key — by id, kept across the catalog being switched off, so that a gateway read again under a new id is known for the old one. */
+    private readonly gatewayAddresses = new Map<string, string>()
+    private readonly gatewayHolders = new Map<string, string>()
+
+    /** Resolves once every look at running sessions owed to a change of the catalog has been done (the hub's tests wait on it). */
+    whenCatalogChangesSettled(): Promise<void> {
+        return this.catalogChangeTail
+    }
+
+    /** The catalog changed on disk: the pickers are answered from it from now on, and running sessions are looked at. */
+    private noteCatalogChanged(catalog: ModelCatalog | null): void {
+        // The lists are answered from the catalog for a machine whoever's session asks: dropped for every machine.
+        for (const machine of this.machineCache.getMachines()) {
+            this.modelListCache.release(machine.id)
+        }
+        this.catalogChangeTail = this.catalogChangeTail.then(() => this.refreshRunningPlans(catalog)).catch(() => undefined)
+    }
+
+    /**
+     * The catalog changed under the hub's running sessions. A session whose
+     * process was started from an earlier answer of the catalog goes on using
+     * that: through the hub's entry, a call to a gateway that moved (a new id
+     * for its address) or went is refused until the session is reopened, and
+     * a session on a gateway whose key its machine holds goes on calling the
+     * old address. So a session the change reaches is given the plan for the
+     * model it is on once more — the way a model switch gives it one — and
+     * when that cannot be (the plan would move it elsewhere, or its process
+     * cannot be given a plan) its row says the plan it runs on is from before
+     * the change, until it is reopened. A read that changed nothing, a
+     * machine coming or going, touch nothing: only a gateway that moved, lost
+     * every key holder or was removed does.
+     */
+    private async refreshRunningPlans(catalog: ModelCatalog | null): Promise<void> {
+        const before = this.catalogGateways
+        const sources = new Map((catalog?.sources ?? []).map((source) => [source.id, source] as const))
+        const keys = new Map([...sources].map(([id, source]) => [id, SyncEngine.gatewayKey(catalog!, source)] as const))
+        for (const source of sources.values()) this.gatewayAddresses.set(source.id, source.baseUrl)
+        for (const [id, key] of keys) {
+            const holders = key.split('|')[1]
+            if (holders) this.gatewayHolders.set(id, holders)
+        }
+        // Switched off: the table of before is kept. The catalog read again has every gateway under a new id, and the
+        // table is what tells which new one each old one is — for the rows that still record the old one.
+        if (catalog) this.catalogGateways = keys
+        if (!before) return
+        const changed = new Set([...before].filter(([id, key]) => keys.get(id) !== key).map(([id]) => id))
+        if (changed.size === 0) return
+        // A session of any namespace can run on one of the catalog's machines (the runners are the default namespace's; the sessions are not all its).
+        for (const session of this.sessionCache.getSessions()) {
+            const flavor = session.metadata?.flavor
+            if (flavor !== 'claude' && flavor !== 'dsh') continue
+            // The gateway the session records, as the catalog names it now: one merged away is the one that stayed.
+            const recorded = session.metadata?.modelSourceId ?? null
+            const sourceId = recorded && catalog ? canonicalGatewayId(catalog, recorded) : recorded
+            // Every remote gateway is a route of a dsh session's process, so any change reaches it; a Claude session's is the one it is on.
+            if (sourceId ? !changed.has(sourceId) : flavor !== 'dsh') continue
+            // A gateway that moved is a new id. A session that records it — running or not — is pointed at the one its
+            // machine holds now; the row says so, and a restart of the hub does not undo it.
+            const movedTo = sourceId && catalog ? this.gatewayMovedTo(before, catalog, sources, sourceId) : null
+            if (movedTo) this.sessionCache.setModelSourceId(session.id, movedTo)
+            if (!session.active || session.metadata?.capabilities?.modelRelay !== true || !session.metadata.machineId) continue
+            const outcome = await this.pushCurrentPlan(session.id, false)
+            // A session that runs on another model than its own (a replacement on the machine's own gateway) is not reached by the change,
+            // and with the catalog gone there is nothing it runs on that is from before: no note for it either way.
+            const onAnotherModel = session.metadata?.modelFallback !== undefined
+            if (outcome === 'pushed') {
+                this.sessionCache.setModelPlanStale(session.id, null)
+            } else if (outcome !== 'no-process' && outcome !== 'not-its-model' && outcome !== 'own-gateway' && !(onAnotherModel && outcome === 'no-plan')) {
+                const reasonCode = outcome === 'refused' ? 'push-failed' : 'gateway-changed'
+                // Said once, when the note is new: not silence, and not a line per change either.
+                if (session.metadata?.modelPlanStale === undefined) {
+                    console.warn(`[MODEL CATALOG] session ${session.id} runs on a plan from before a change of the catalog and could not be given the one of now (${reasonCode}); it takes a reopen`)
+                }
+                this.sessionCache.setModelPlanStale(session.id, { reasonCode, at: Date.now() })
+            }
+        }
+    }
+
+    /**
+     * The gateway a moved one is now: the old one lost every machine that
+     * held its key, and exactly one gateway that is new to the catalog is
+     * held by one of those machines. Null when it is not one gateway's move.
+     */
+    private gatewayMovedTo(before: Map<string, string>, catalog: ModelCatalog | null, sources: Map<string, ModelCatalogSource>, oldId: string): string | null {
+        const former = (before.get(oldId) ?? '').split('|')[1]?.split(',').filter(Boolean) ?? []
+        if (!catalog || former.length === 0) return null
+        const moved = [...sources.values()].filter((source) => !before.has(source.id)
+            && [...keyHoldersOf(catalog, source.id, 'claude'), ...keyHoldersOf(catalog, source.id, 'dsh')].some((holder) => former.includes(holder)))
+        return moved.length === 1 ? moved[0]!.id : null
     }
     /** One model list for every machine: reads each runner's gateways, keys and models, answers its pickers and says what its sessions start with. */
     private get modelCatalog(): ModelCatalogService {
@@ -577,11 +700,7 @@ export class SyncEngine {
                 getMachine: (machineId) => this.machineCache.getMachine(machineId),
                 getSession: (sessionId) => this.sessionCache.getSession(sessionId),
                 // The pickers are answered from the catalog from now on; a list cached from a runner is from before.
-                onCatalogChanged: () => {
-                    for (const machine of this.machineCache.getMachinesByNamespace('default')) {
-                        this.modelListCache.release(machine.id)
-                    }
-                },
+                onCatalogChanged: (change) => this.noteCatalogChanged(change.catalog),
             })
             this.rpcGateway.setSpawnLaunchPlanner((context) => this.modelCatalog.planFor(context))
         }
@@ -1571,6 +1690,12 @@ export class SyncEngine {
 
         this.sessionCache.handleSessionEnd(payload)
         this.markSteerDispatchesUncertain(this.sessionCache.getSession(payload.sid))
+        // The process that reached other machines' gateways with the session's token is gone: the token goes
+        // with it (a later start gets a new one). Not on a handoff to a local terminal: the process taking
+        // over may be on the same token.
+        if (payload.reason !== 'handoff') this.modelRelay?.revokeSession(payload.sid)
+        this.plannedProcesses.delete(payload.sid)
+        this.tokensDelivered.delete(payload.sid)
         // ACP flavors (dsh, kimi, cursor, copilot, agy) emit no claude-style
         // ready event, so a turn whose thinking transition was never observed
         // stays open forever — production traces show a quarter of short-lived
@@ -3671,8 +3796,10 @@ export class SyncEngine {
             deliveryMode?: MessageDeliveryMode
         }
     ): Promise<{ cancelledBeforeArrival: true } | void> {
-        // The session is in use: the token it reaches other machines' gateways with is not idle.
-        this.modelRelay?.touch(sessionId)
+        // The session is in use: the token it reaches other machines' gateways with is not idle. When the hub
+        // has none for it any more (it lay unused past the relay's limit), the session's process is given a new
+        // plan first, or every call it makes to the hub's entry would be refused.
+        if (!this.modelRelay?.touch(sessionId)) await this.renewRelayPlan(sessionId)
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
@@ -4639,6 +4766,8 @@ export class SyncEngine {
                     throw new Error(spawn.message)
                 }
                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
+                // Like any other start: the child says which gateway of the catalog it runs on, and what runs instead of its model when it had to be another.
+                this.noteSpawnPlan(childId, spawn.plan)
                 await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' })
             } catch (error) {
                 warning = `Launch outcome is uncertain. Inspect this child before retrying: ${error instanceof Error ? error.message : String(error)}`
@@ -5104,6 +5233,8 @@ export class SyncEngine {
             forkedFrom: sessionId,
             startedBy: 'runner',
             capabilities: source.metadata?.capabilities,
+            // The child starts on the parent's model: on the same gateway of the catalog, when that names one.
+            ...(source.metadata?.modelSourceId ? { modelSourceId: source.metadata.modelSourceId } : {}),
             conversationHistoryPoints: Object.fromEntries(
                 Object.entries(source.metadata?.conversationHistoryPoints ?? {})
                     .filter(([localId]) => copiedLocalIds.has(localId))
@@ -5196,6 +5327,8 @@ export class SyncEngine {
             if (spawn.type !== 'success') {
                 throw new Error(spawn.message)
             }
+            // Like any other start: the child says which gateway of the catalog it runs on, and what runs instead of its model when it had to be another.
+            this.noteSpawnPlan(childId, spawn.plan)
             // CLI bootstrap can replace the provisional fork metadata before
             // the child becomes ready. Restore the generated fork title only
             // when startup left the child without an explicit title or summary.
@@ -6295,7 +6428,7 @@ export class SyncEngine {
             // an RPC call — the CLI is not running yet. The updated value will be
             // passed to the spawned process when the session is resumed.
             this.sessionCache.applySessionConfig(sessionId, config)
-            if (planned) this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
+            if (planned) this.noteModelSwitch(sessionId, planned)
             this.releaseSessionModelCatalog(sessionId, config)
             return
         }
@@ -6336,8 +6469,329 @@ export class SyncEngine {
         }
 
         this.sessionCache.applySessionConfig(sessionId, applied)
-        if (planned) this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
+        if (planned) this.noteModelSwitch(sessionId, planned)
         this.releaseSessionModelCatalog(sessionId, config)
+    }
+
+    /**
+     * A running session that reaches other machines' gateways through the
+     * hub's entry, and whose token the hub no longer has: its process is given
+     * the plan for the model it is on once more — the token in it is new, and
+     * the process takes it as it takes a model switch, without changing the
+     * model. Nothing is done for a session whose plan needs no token (its
+     * gateway is on its own machine), and when the plan cannot be given, the
+     * prompt goes out as it would have: a token that is not there fails no
+     * worse for one line in the log.
+     */
+    private async renewRelayPlan(sessionId: string): Promise<void> {
+        const outcome = await this.pushCurrentPlan(sessionId, true)
+        if (outcome === 'refused') {
+            console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more and its process could not be given a new plan; the prompt goes out as it is, and the new plan is tried again on the next`)
+            return
+        }
+        // Neither of these is silence: the session's calls go on refused until it is reopened.
+        const session = this.sessionCache.getSession(sessionId)
+        if (outcome === 'moved') {
+            console.warn(`[MODEL CATALOG] session ${sessionId} has no token any more, and the plan of now is for another model or another gateway; the session keeps what it has until it is reopened`)
+        } else if (outcome === 'no-plan' && session?.metadata?.modelPlanStale === undefined && this.calledThroughTheEntry(sessionId)) {
+            this.sessionCache.setModelPlanStale(sessionId, { reasonCode: 'gateway-changed', at: Date.now() })
+            console.warn(`[MODEL CATALOG] session ${sessionId} called through the hub's entry and has no token any more; no plan through the entry can be given to it now — what it runs on is from before, and it takes a reopen`)
+        }
+    }
+
+    /** Whether the session's process made calls through the hub's entry (the relay's record of calls has them). */
+    private calledThroughTheEntry(sessionId: string): boolean {
+        return Boolean(this.modelRelay?.recentCalls(500).some((row) => row.sessionId === sessionId && row.gateway))
+    }
+
+    /**
+     * The gateway a session's row does not say: from what the hub's relay
+     * keeps of the session — its tokens are each for a list of gateways, and
+     * the record of its calls says the gateway of each. A row from before the
+     * hub wrote gateways on rows (or one whose gateway was never put down) is
+     * otherwise planned by its model's name alone, which takes a same-name
+     * model to the machine's own gateway.
+     *
+     * The record cannot tell a session still on the other machine's model
+     * from one that was on it and was switched back. For Claude, when the
+     * machine's own gateway lists a model of that name, nothing is put down
+     * (`withheld`: the row is left as it is, and the plan of now is the own
+     * gateway's — nothing through the entry, no call refused). A dsh row
+     * names its route already: the gateway is put down only when that route
+     * is the catalog's route of the gateway the record names — not when the
+     * row is on one of the machine's own routes, or on another gateway's.
+     * One gateway, when the catalog knows exactly one of them for the agent;
+     * otherwise nothing.
+     */
+    private gatewayFromRelay(session: Session, status: ModelCatalogStatusResponse | null): { gateway: string } | { withheld: string; quiet: boolean } | null {
+        const relay = this.modelRelay
+        const agent = session.metadata?.flavor
+        const sessionId = session.id
+        if (!relay || !status?.catalog || (agent !== 'claude' && agent !== 'dsh')) return null
+        const sources = status.catalog.sources
+        if (sources.length === 0) return null
+        const prefix = `${agent}:`
+        const fromTokens = relay.gatewaysOf(sessionId).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length))
+        const fromCalls = relay.recentCalls(500).filter((row) => row.sessionId === sessionId && row.gateway).map((row) => row.gateway)
+        const catalog = { sources } as ModelCatalog
+        const known = [...new Set([...fromTokens, ...fromCalls].map((id) => canonicalGatewayId(catalog, id)))]
+            .filter((id) => sources.some((source) => source.id === id && source[agent]))
+        if (known.length !== 1) return null
+        const gateway = known[0]!
+        if (agent === 'dsh') {
+            // The row's value names a route. Only the catalog's route of the gateway the record names says the session is on that gateway.
+            const parsed = typeof session.model === 'string' ? parseDshModelValue(session.model) : null
+            const routeGateway = parsed ? sourceIdOfCatalogRoute(parsed.route) : null
+            const namesIt = routeGateway !== null && canonicalGatewayId(catalog, routeGateway) === gateway
+            // Quiet: a dsh row on the machine's own route with a token for a mounted route is the ordinary state, not something to say.
+            return namesIt ? { gateway } : { withheld: gateway, quiet: true }
+        }
+        const model = typeof session.model === 'string' && session.model.trim() ? stripClaude1mSuffix(session.model) : undefined
+        const ownId = status.machines.find((machine) => machine.machineId === session.metadata?.machineId)?.holds?.claude
+        const ownListsIt = ownId !== undefined && ownId !== null && model !== undefined
+            && status.catalog.models.some((row) => row.sourceId === ownId && row.agents.includes('claude') && (row.model === model || row.claudeModel === model))
+        return ownListsIt ? { withheld: gateway, quiet: false } : { gateway }
+    }
+
+    /**
+     * Put the gateway on the rows that have none and whose tokens say one
+     * (a Claude token is for the one gateway the session was calling). Done
+     * as the hub starts, before the sweep drops tokens nobody used; a token
+     * swept before that leaves the record of calls, which the renewal of a
+     * swept token reads instead. How many rows were filled.
+     */
+    async backfillGatewaysFromRelay(): Promise<number> {
+        const relay = this.modelRelay
+        if (!relay) return 0
+        await this.modelCatalog.ensureLoaded().catch(() => undefined)
+        const status = await this.modelCatalog.status().catch(() => null)
+        let filled = 0
+        for (const sessionId of relay.sessionsWithTokens()) {
+            const session = this.sessionCache.getSession(sessionId)
+            if (!session || session.metadata?.modelSourceId) continue
+            const flavor = session.metadata?.flavor
+            if (flavor !== 'claude' && flavor !== 'dsh') continue
+            // A dsh token is for every route the session may switch to: one gateway only when the catalog has exactly one other.
+            const found = this.gatewayFromRelay(session, status)
+            if (!found) continue
+            if ('withheld' in found) {
+                if (!found.quiet) this.noteGatewayWithheld(sessionId, found.withheld)
+                continue
+            }
+            this.sessionCache.setModelSourceId(sessionId, found.gateway)
+            this.noteGatewayFromRelay(sessionId, found.gateway)
+            filled += 1
+        }
+        return filled
+    }
+
+    /** The gateway put on a row that has none, from the relay's record; nothing when the row has one or the record does not say. */
+    private async noteGatewayFromRelayIfNone(sessionId: string): Promise<void> {
+        const session = this.sessionCache.getSession(sessionId)
+        if (!session || session.metadata?.modelSourceId) return
+        const agent = session.metadata?.flavor
+        if (agent !== 'claude' && agent !== 'dsh') return
+        const found = this.gatewayFromRelay(session, await this.modelCatalog.status().catch(() => null))
+        if (!found) return
+        if ('withheld' in found) {
+            if (!found.quiet) this.noteGatewayWithheld(sessionId, found.withheld)
+            return
+        }
+        this.sessionCache.setModelSourceId(sessionId, found.gateway)
+        this.noteGatewayFromRelay(sessionId, found.gateway)
+    }
+
+    private noteGatewayFromRelay(sessionId: string, gateway: string): void {
+        console.warn(`[MODEL CATALOG] session ${sessionId} had no gateway on its row; it is put down as gateway ${gateway}, the one the hub's relay knows the session was calling`)
+    }
+
+    private noteGatewayWithheld(sessionId: string, gateway: string): void {
+        console.warn(`[MODEL CATALOG] session ${sessionId} has no gateway on its row, and the hub's relay would say gateway ${gateway}; the machine's own gateway lists a model of that name too, and the record cannot tell a session still there from one switched back — the row is left as it is`)
+    }
+
+    /**
+     * Give a running session's process the catalog's plan for the model the
+     * session is on, once more — as a model switch gives it one, without
+     * changing the model: the wrapper takes the plan in place (the Claude
+     * proxy's upstream, each dsh route's address and key). What came of it:
+     * `pushed`; `no-process` (no running process that can take a plan);
+     * `no-plan` (nothing to give: the catalog does not answer, the plan needs
+     * no gateway, or — with `forToken` — none through the hub's entry);
+     * `not-its-model` (the session runs on a replacement for its own model,
+     * and the plan is for that replacement: left alone, nothing said);
+     * `own-gateway` (asked for a token, and the session's model is on the
+     * machine's own gateway: nothing to renew, nothing said);
+     * `moved` (the plan would start the session on another model, keep it on
+     * a gateway out of reach, or put it on another gateway than the one it is
+     * on: a running session is not moved by this); `refused` (the process did
+     * not take it).
+     *
+     * A plan that goes through the hub's entry carries a token the catalog's
+     * service asks the relay for before the plan is answered. When the hub
+     * held none before and nothing took the plan, that token is withdrawn:
+     * the hub must not be left holding one the process does not have, or the
+     * next prompt would find it and renew nothing (every call refused). Only
+     * a plan the process took counts as renewed.
+     */
+    private async pushCurrentPlan(sessionId: string, forToken: boolean): Promise<'pushed' | 'no-process' | 'no-plan' | 'not-its-model' | 'own-gateway' | 'moved' | 'refused'> {
+        let session = this.sessionCache.getSession(sessionId)
+        const machineId = session?.metadata?.machineId
+        const agent = session?.metadata?.flavor ?? 'claude'
+        if (!session?.active || !machineId || (agent !== 'claude' && agent !== 'dsh')) return 'no-process'
+        if (session.metadata?.capabilities?.modelRelay !== true) return 'no-process'
+        const hadToken = this.modelRelay?.touch(sessionId) ?? false
+        const status = await this.modelCatalog.status().catch(() => null)
+        const sources = status?.catalog?.sources ?? []
+        // A row that says no gateway (from before the hub wrote them): the relay's record of the session's tokens and
+        // calls says which one it was calling — put down before the plan is asked for, so that the plan is for that gateway.
+        if (!session.metadata?.modelSourceId) {
+            const found = this.gatewayFromRelay(session, status)
+            if (found && 'gateway' in found) {
+                this.sessionCache.setModelSourceId(sessionId, found.gateway)
+                this.noteGatewayFromRelay(sessionId, found.gateway)
+                session = this.sessionCache.getSession(sessionId) ?? session
+            } else if (found && forToken && !found.quiet && session.metadata?.modelPlanStale === undefined) {
+                // Said once, with the note the renewal writes when no plan through the entry comes of it.
+                this.noteGatewayWithheld(sessionId, found.withheld)
+            }
+        }
+        // The gateway the session recorded was read again under another id (or the catalog was switched off and read
+        // again): the session is pointed at the one its machine holds now, as the catalog change does, so that the
+        // plan is for the gateway the session is on.
+        const recordedBefore = session.metadata?.modelSourceId ?? null
+        const movedNow = recordedBefore ? await this.gatewayMovedToNow(recordedBefore, agent) : null
+        if (recordedBefore && movedNow) {
+            this.sessionCache.setModelSourceId(sessionId, movedNow)
+            session = this.sessionCache.getSession(sessionId) ?? session
+        }
+        const plan = await this.modelCatalog.planFor({ machineId, agent, model: session.model ?? null, sessionId, purpose: 'spawn' })
+        const notPushed = (outcome: 'no-plan' | 'not-its-model' | 'own-gateway' | 'moved' | 'refused'): 'no-plan' | 'not-its-model' | 'own-gateway' | 'moved' | 'refused' => {
+            const token = plan?.launch?.relay?.token
+            if (!hadToken && token !== undefined && this.tokensDelivered.get(sessionId) !== token) this.modelRelay?.revokeSession(sessionId)
+            return outcome
+        }
+        if (!plan?.launch) return notPushed('no-plan')
+        if (plan.fallback || plan.unavailable || plan.targetUnavailable) return notPushed('moved')
+        if (forToken && !plan.launch.relay) return notPushed('no-plan')
+        // A dsh session on one of its machine's own routes runs on that route, not through the entry: its token (for the
+        // routes mounted alongside) is not worth renewing — nothing is pushed, and nothing is said.
+        if (forToken && plan.ownGateway) return notPushed('own-gateway')
+        const note = session.metadata?.modelFallback
+        const plannedModel = plan.model ?? plan.launch.claude?.env.ANTHROPIC_MODEL ?? undefined
+        // The session runs on a replacement for its own model (a model of the machine's own gateway), and this plan is
+        // for that replacement: the change does not reach what the process runs on. Pushing would move the row to the
+        // replacement's gateway and erase the note that keeps the session's own model for the next reopen.
+        if (!forToken && note && plannedModel !== undefined && !namesTheSameModel(plannedModel, note.from)) return notPushed('not-its-model')
+        // The plan is for the gateway the session is on, as the catalog names it now — not for another one that has a
+        // model of that name. Unless the catalog knows nothing of the recorded one: it is gone (read again under an id
+        // the hub no longer remembers, in a hub that has since restarted), and what the plan names is what there is.
+        const recorded = session.metadata?.modelSourceId ?? null
+        const recordedGone = recorded !== null && canonicalGatewayId({ sources } as ModelCatalog, recorded) === recorded && !sources.some((source) => source.id === recorded)
+        if (recorded && plan.sourceId && plan.sourceId !== recorded && !recordedGone && !(await this.sameGateway(recorded, plan.sourceId, sources))) return notPushed('moved')
+        try {
+            await this.rpcGateway.requestSessionConfig(sessionId, {}, { launch: plan.launch })
+        } catch (error) {
+            if (forToken) console.warn(`[MODEL CATALOG] session ${sessionId}: its process could not be given the new plan (${error instanceof Error ? error.message : String(error)})`)
+            return notPushed('refused')
+        }
+        if (plan.launch.relay?.token !== undefined) this.tokensDelivered.set(sessionId, plan.launch.relay.token)
+        if (plan.sourceId) this.sessionCache.setModelSourceId(sessionId, plan.sourceId)
+        if (note) {
+            if (agent === 'claude' && plannedModel !== undefined && namesTheSameModel(plannedModel, note.from)) {
+                // The Claude wrapper restarts Claude Code on this plan: the process runs the session's own model again.
+                this.sessionCache.setModelFallback(sessionId, null)
+            } else if (typeof plan.model === 'string' && plan.model !== note.from && namesTheSameModel(plan.model, note.from)) {
+                // dsh: the launch mounts the routes and the process goes on running the replacement; the note stays, naming the model's route as it is now.
+                this.sessionCache.setModelFallback(sessionId, { ...note, from: plan.model })
+            }
+        }
+        // The process took the plan of now: nothing about what it runs on is from before a change any more.
+        this.sessionCache.setModelPlanStale(sessionId, null)
+        return 'pushed'
+    }
+
+    /**
+     * The gateway a session's recorded one is now, when that one is gone
+     * from the catalog or left with no machine holding its key, and exactly
+     * one other gateway is held by a machine that held the recorded one's —
+     * the gateway read again at another address, or under a new id after the
+     * catalog was switched off and read again. Null when the recorded one is
+     * current, or when it is not one gateway's move.
+     */
+    private async gatewayMovedToNow(recorded: string, agent: 'claude' | 'dsh'): Promise<string | null> {
+        const former = (this.gatewayHolders.get(recorded) ?? '').split(',').filter(Boolean)
+        if (former.length === 0) return null
+        const status = await this.modelCatalog.status().catch(() => null)
+        const sources = status?.catalog?.sources ?? []
+        const current = sources.find((source) => source.id === recorded)
+        if (current) {
+            const holds = (machineId: string): boolean => {
+                const held = status?.machines.find((machine) => machine.machineId === machineId)?.holds
+                return agent === 'claude' ? held?.claude === recorded : Boolean(held?.dsh.includes(recorded))
+            }
+            if (status?.machines.some((machine) => holds(machine.machineId))) return null
+        }
+        const heldBy = (sourceId: string, machineId: string): boolean => {
+            const held = status?.machines.find((machine) => machine.machineId === machineId)?.holds
+            return agent === 'claude' ? held?.claude === sourceId : Boolean(held?.dsh.includes(sourceId))
+        }
+        const moved = sources.filter((source) => source.id !== recorded && source[agent] && former.some((holder) => heldBy(source.id, holder)))
+        return moved.length === 1 ? moved[0]!.id : null
+    }
+
+    /**
+     * Whether two gateway ids name one gateway: the same id; one the catalog
+     * merged away (`formerIds`); or the gateway the catalog read again under a
+     * new id after it was switched off — the same address, where it is not one
+     * two machines can share (a loopback address is each machine's own).
+     */
+    private async sameGateway(one: string, other: string, sources: ModelCatalogSource[] = []): Promise<boolean> {
+        if (one === other) return true
+        if (sources.length === 0) sources = (await this.modelCatalog.status().catch(() => null))?.catalog?.sources ?? []
+        const catalog = { sources } as ModelCatalog
+        if (canonicalGatewayId(catalog, one) === canonicalGatewayId(catalog, other)) return true
+        const addressOf = (id: string): string | undefined => this.gatewayAddresses.get(id) ?? sources.find((source) => source.id === id)?.baseUrl
+        const a = addressOf(one)
+        const b = addressOf(other)
+        return a !== undefined && a === b && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(a)
+    }
+
+    /**
+     * A model was picked for the session and its process took the plan: it
+     * says which gateway that model is on; nothing stands in for the model,
+     * and what the process runs on is the catalog's answer of now.
+     */
+    private noteModelSwitch(sessionId: string, planned: { sourceId: string | null }): void {
+        this.sessionCache.setModelSourceId(sessionId, planned.sourceId)
+        this.sessionCache.setModelFallback(sessionId, null)
+        this.sessionCache.setModelPlanStale(sessionId, null)
+    }
+
+    /** How long a model pick waits for a session's process to say what it can do, when the session is active and it has not said yet. */
+    private static readonly CAPABILITY_WAIT_MS = 4000
+
+    /**
+     * The metadata of the session by the time its process has said what it
+     * can do. A session that is not active, or whose process has said it
+     * already (also when what it said is that it cannot), is answered at
+     * once; otherwise the record is read again for a few seconds, and what
+     * there is at the end is returned.
+     */
+    private async sessionCapabilities(session: Session | undefined): Promise<Session['metadata'] | undefined> {
+        if (!session?.active) return session?.metadata
+        const settled = (metadata: Session['metadata'] | undefined): boolean => this.plannedProcesses.has(session.id)
+            // Started from a plan: what is waited for is the two flags of the catalog, which come in a second write — not "some capabilities".
+            ? metadata?.capabilities?.modelCatalogLaunch !== undefined
+            // Started without one: its process speaks once; whatever it said is the answer.
+            : metadata?.capabilities !== undefined
+        if (settled(session.metadata)) return session.metadata
+        const startedAt = Date.now()
+        while (Date.now() - startedAt < SyncEngine.CAPABILITY_WAIT_MS) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 100))
+            const current = this.sessionCache.getSession(session.id)
+            if (!current?.active || settled(current.metadata)) return current?.metadata
+        }
+        return this.sessionCache.getSession(session.id)?.metadata
     }
 
     /**
@@ -6356,20 +6810,32 @@ export class SyncEngine {
         const agent = session.metadata?.flavor ?? 'claude'
         if (agent !== 'claude' && agent !== 'dsh') return null
         const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, sessionId, purpose: 'switch' })
+        if (plan?.unavailable) throw new ModelUnavailableError(plan.unavailable)
+        // The catalog cannot answer (it is switched off, its service threw, or the plan did not fit the contract) and the pick names a
+        // model of the catalog: refused, as a start is — the catalog's value is not handed to the process as a model name it does not know.
+        if (namesACatalogModel(config.model as string, plan ?? null) && (!plan || (!plan.launch && plan.model === undefined))) {
+            throw new ModelUnavailableError({ model: String(config.model ?? ''), reasonCode: 'catalog-unavailable' }, 'in this session')
+        }
         if (!plan) return null
-        if (plan.unavailable) throw new ModelUnavailableError(plan.unavailable)
-        // The session's agent process was started by a CLI from before the
-        // catalog could hand it gateways whose key is on another machine: it
-        // cannot be given such a plan. A model of the machine's own gateway
-        // still works; one of another gateway is refused.
-        if (session.metadata?.capabilities?.modelRelay !== true) {
-            if (!plan.ownGateway) {
-                throw new ModelUnavailableError(
-                    { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: 'session-started-before-catalog' },
-                    'in this session'
-                )
-            }
-            return { model: plan.model, launch: undefined, sourceId: plan.sourceId }
+        // A session that is not running has no process whose build could matter — nothing is sent to one, and the
+        // next process is started from the plan. Only a running one is asked what it can do.
+        const running = session?.active === true
+        // A model of the machine's own gateway needs no plan and no relay: never waited for, never refused —
+        // switched as before the catalog when the process has not said it takes a plan, or said it does not.
+        if (!running || plan.ownGateway) {
+            return { model: plan.model, launch: session.metadata?.capabilities?.modelRelay === true ? plan.launch : undefined, sourceId: plan.sourceId }
+        }
+        const capabilities = (await this.sessionCapabilities(session))?.capabilities
+        if (capabilities?.modelRelay !== true) {
+            // Why the process cannot. One the hub started from a plan and that did not say, within the wait, that
+            // it can use one: the runner that started it is of a build that hands no plan over (the machine's hapi
+            // needs an update) — the hub gave it one, so it is not "from before the catalog". One the hub gave no
+            // plan: a runner's from before the catalog could give it such a plan, or a terminal's, started without one.
+            const planned = this.plannedProcesses.has(sessionId)
+            const reasonCode = planned
+                ? 'machine-old-runner'
+                : session?.metadata?.startedBy === 'terminal' ? 'session-started-locally' : 'session-started-before-catalog'
+            throw new ModelUnavailableError({ model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode }, 'in this session')
         }
         return { model: plan.model, launch: plan.launch, sourceId: plan.sourceId }
     }
@@ -6483,6 +6949,7 @@ export class SyncEngine {
         } catch (error) {
             // Ambiguous post-dispatch failure — keep the stub (child may exist).
             if (preallocated && allocatedSessionId) {
+                this.withdrawTokenOfAStartThatDidNotHappen(allocatedSessionId)
                 return {
                     type: 'error',
                     message: error instanceof Error ? error.message : String(error),
@@ -6492,6 +6959,7 @@ export class SyncEngine {
         }
 
         if (result.type !== 'success' && preallocated && allocatedSessionId) {
+            this.withdrawTokenOfAStartThatDidNotHappen(allocatedSessionId)
             const deleteStubIfStillPrealloc = async (): Promise<void> => {
                 try {
                     // Session wire type has no tag — read the store row for stub check.
@@ -6539,8 +7007,91 @@ export class SyncEngine {
                 message: `Runner reported unexpected session id ${result.sessionId} (expected ${allocatedSessionId})`,
             }
         }
+        if (result.type === 'success') this.noteSpawnPlan(result.sessionId, result.plan)
 
         return result
+    }
+
+    /**
+     * A start that did not happen — the runner refused it, or did not answer
+     * — leaves the token the catalog's plan was given: the catalog asks the
+     * relay for it before the runner is asked at all. With no process of the
+     * session running there is nobody it is for, so it is withdrawn here and
+     * on the runners; a process that does come up after all is given a new
+     * one before its next prompt. Not when the session is running: another
+     * process of it may hold the token.
+     */
+    private withdrawTokenOfAStartThatDidNotHappen(sessionId: string): void {
+        if (this.sessionCache.getSession(sessionId)?.active) return
+        this.modelRelay?.revokeSession(sessionId)
+    }
+
+    /**
+     * The model a session is reopened on. One that was last started on another
+     * model than its own, because the gateway of its own was away, is opened
+     * on its own model again: the gateway may be back by now, and the catalog
+     * says which it is — when it is still away, the session starts on the
+     * replacement once more and the note stays. `session.model` holds what the
+     * process last reported, which is the replacement's name by then; the note
+     * is the one place the session's own model is left.
+     */
+    private async modelToReopenWith(sessionId: string): Promise<string | undefined> {
+        const session = this.sessionCache.getSession(sessionId)
+        const from = session?.metadata?.modelFallback?.from
+        const machineId = session?.metadata?.machineId
+        const agent = session?.metadata?.flavor
+        if (!from || !machineId || (agent !== 'claude' && agent !== 'dsh')) return undefined
+        // Only when the catalog has a plan for that model now. With the catalog switched off, or silent, the session is
+        // opened on what it ran on (the replacement), and the note stays: the catalog's own value is never handed to
+        // the runner as a model name without the plan that puts it on its gateway.
+        const plan = await this.modelCatalog.planFor({ machineId, agent, model: from, sessionId, purpose: 'spawn' })
+        return plan?.launch ? from : undefined
+    }
+
+    /**
+     * A session that was just started says which gateway of the catalog its
+     * process runs on — the same field a model switch writes. Without it the
+     * row keeps only the agent's own model string once the first keepalive
+     * came in, and a reopen would look for that name on the machine's own
+     * gateway first.
+     */
+    private noteSpawnPlan(sessionId: string, plan: SpawnPlanOutcome | undefined): void {
+        const session = this.sessionCache.getSession(sessionId)
+        if (!session) return
+        // However this start went, the process runs on the catalog's answer of now.
+        this.sessionCache.setModelPlanStale(sessionId, null)
+        // A process started from a plan of the catalog says so itself a moment later; one started without is taken at its word.
+        if (plan && plan.sourceId !== null) this.plannedProcesses.add(sessionId)
+        else this.plannedProcesses.delete(sessionId)
+        if (plan?.fallback) {
+            // The session could not be started on the model it is on. The row keeps saying which model that is
+            // and which gateway it belongs to; this says what runs instead, so that nobody takes a task that
+            // ran on another model for one that ran on the asked-for one.
+            const fallback = {
+                from: plan.fallback.from,
+                fromSourceId: session.metadata?.modelSourceId ?? null,
+                to: plan.fallback.to,
+                toSourceId: plan.sourceId,
+                at: Date.now(),
+                reasonCode: plan.fallback.reasonCode ?? 'unreachable',
+            }
+            this.sessionCache.setModelFallback(sessionId, fallback)
+            console.warn(`[MODEL CATALOG] session ${sessionId} is on ${fallback.from || 'no model'} (gateway ${fallback.fromSourceId ?? 'none'}), which cannot be used where it runs (${fallback.reasonCode}); started on ${fallback.to || 'the machine\'s default'} (gateway ${fallback.toSourceId ?? 'none'})`)
+            return
+        }
+        const note = session.metadata?.modelFallback
+        if (note && plan?.sourceId && (plan.model === undefined || namesTheSameModel(plan.model, note.from))) {
+            // Started on its own model again, by the catalog's word (a plan that says so): the row says that model again — in the plan's
+            // wording of it, the route as it is now — and not the replacement the last process reported; nothing stands in for it.
+            const own = plan.model ?? note.from
+            if (own !== session.model) {
+                this.sessionCache.applySessionConfig(sessionId, { model: own })
+                session.model = own
+            }
+            this.sessionCache.setModelFallback(sessionId, null)
+        }
+        // With no plan from the catalog (it is switched off, or silent) the row is left as it is, the note included.
+        if (plan?.sourceId) this.sessionCache.setModelSourceId(sessionId, plan.sourceId)
     }
 
     /**
@@ -7707,11 +8258,14 @@ export class SyncEngine {
                 this.sessionReadyIds.delete(access.sessionId)
                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
             }
+            // A row that says no gateway (from before the hub wrote them): the relay's record of the session says which one it
+            // was calling, so that the session is opened on that gateway and not on the machine's own model of that name.
+            await this.noteGatewayFromRelayIfNone(access.sessionId)
             const spawnResult = await this.rpcGateway.spawnSession(
                 targetMachine.id,
                 directory,
                 flavor,
-                session.model ?? undefined,
+                await this.modelToReopenWith(access.sessionId) ?? session.model ?? undefined,
                 session.modelReasoningEffort ?? undefined,
                 undefined,
                 undefined,
@@ -7727,6 +8281,7 @@ export class SyncEngine {
             )
 
             if (spawnResult.type !== 'success') {
+                this.withdrawTokenOfAStartThatDidNotHappen(access.sessionId)
                 if (flavor === 'codex' && resumeToken) {
                     if (spawnResult.childStarted === false) this.writeCodexResumePending(access.sessionId, namespace, undefined)
                     else return { type: 'error', message: spawnResult.message, code: 'resume_failed', rollbackSafe: false }
@@ -7772,6 +8327,7 @@ export class SyncEngine {
                 }
             }
 
+            this.noteSpawnPlan(spawnResult.sessionId, spawnResult.plan)
             const becameActive = await this.waitForSessionActive(spawnResult.sessionId)
             if (!becameActive) {
                 if (resumedStartingMode === 'pty') {
