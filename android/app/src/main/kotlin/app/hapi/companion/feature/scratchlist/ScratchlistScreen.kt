@@ -110,6 +110,9 @@ private fun isImageMime(mimeType: String): Boolean = mimeType.startsWith("image/
 /** Web `COPIED_FEEDBACK_MS`: how long the copied checkmark stays up. */
 private const val COPIED_FEEDBACK_MS: Long = 1_500
 
+/** A fresh token for each successful copy, even when the same entry is copied twice. */
+private class CopyFeedback(val entryId: String)
+
 /**
  * Per-session scratchlist workbench (B-M4d): notes/drafts parked until the
  * operator promotes them. Entry cards (text preview, age, attachment thumbs)
@@ -144,18 +147,20 @@ fun ScratchlistScreen(
 
     // Web `useCopiedFeedback`: single per-list copied entry, latest wins,
     // auto-cleared after 1500 ms.
-    var copiedEntryId by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(copiedEntryId) {
-        if (copiedEntryId != null) {
+    var copyFeedback by remember { mutableStateOf<CopyFeedback?>(null) }
+    val feedback = copyFeedback
+    LaunchedEffect(feedback) {
+        if (feedback != null) {
             delay(COPIED_FEEDBACK_MS)
-            copiedEntryId = null
+            if (copyFeedback === feedback) copyFeedback = null
         }
     }
 
-    // Web `shouldConfirmDelete`: long texts confirm before delete, short ones go.
+    // Shortening an unsaved draft must not bypass confirmation for a long saved note.
     var confirmDeleteEntryId by remember { mutableStateOf<String?>(null) }
-    val requestDelete: (String, String?) -> Unit = { entryId, text ->
-        if (ScratchlistEntryOps.shouldConfirmDelete(text)) {
+    val requestDelete: (String, String?) -> Unit = { entryId, draftText ->
+        val savedText = state.entries.firstOrNull { it.entryId == entryId }?.text
+        if (ScratchlistEntryOps.shouldConfirmDelete(savedText) || ScratchlistEntryOps.shouldConfirmDelete(draftText)) {
             confirmDeleteEntryId = entryId
         } else {
             viewModel.deleteEntry(entryId)
@@ -232,7 +237,7 @@ fun ScratchlistScreen(
                             media = media,
                             canMoveUp = index > 0,
                             canMoveDown = index < state.entries.lastIndex,
-                            copied = copiedEntryId == entry.entryId,
+                            copied = feedback?.entryId == entry.entryId,
                             busy = busyPromoteEntryId == entry.entryId,
                             onOpen = { viewModel.openEditor(entry) },
                             onSendToComposer = onSendToComposer?.let { send -> { send(entry) } },
@@ -249,9 +254,9 @@ fun ScratchlistScreen(
                                     context.getSystemService(ClipboardManager::class.java)
                                         .setPrimaryClip(ClipData.newPlainText("HAPI", entry.text))
                                 }.isSuccess
-                                if (copied) copiedEntryId = entry.entryId
+                                if (copied) copyFeedback = CopyFeedback(entry.entryId)
                             },
-                            onDelete = { requestDelete(entry.entryId, entry.text) },
+                            onDelete = { requestDelete(entry.entryId, null) },
                         )
                     }
                 }
@@ -293,11 +298,16 @@ fun ScratchlistScreen(
                         confirmDeleteEntryId = null
                         viewModel.deleteEntry(entryId)
                     },
+                    modifier = Modifier.testTag("scratchlist-confirm-delete"),
                     variant = HapiButtonVariant.Destructive,
                 )
             },
             dismissButton = {
-                HapiDialogDismissButton(stringResource(R.string.scratchlist_cancel), onClick = { confirmDeleteEntryId = null })
+                HapiDialogDismissButton(
+                    stringResource(R.string.scratchlist_cancel),
+                    onClick = { confirmDeleteEntryId = null },
+                    modifier = Modifier.testTag("scratchlist-cancel-delete"),
+                )
             },
         )
     }
