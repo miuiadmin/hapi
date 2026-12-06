@@ -340,6 +340,22 @@ export class ApiTimeoutError extends Error {
 export const WRITE_REQUEST_TIMEOUT_MS = 30_000
 
 /**
+ * How long the page waits for the hub's answer to a model picked for a session
+ * (`setModel`). Longer than an ordinary write, by the hub's own longest ordinary
+ * path for it: first up to 4 s for the session's process to say what it can do
+ * with the hub's model catalog (`SyncEngine.CAPABILITY_WAIT_MS`, in
+ * `hub/src/sync/syncEngine.ts`; only a process that has not said yet is waited
+ * for), then the SetSessionConfig RPC the hub waits 30 s for
+ * (`DEFAULT_RPC_TIMEOUT_MS`, in `shared/src/rpcMethods.ts`). A Claude session that
+ * has to be restarted on the plan answers once it is back, so a slow machine takes
+ * the hub past 30 s. A page that gave up at the ordinary 30 s said "no answer" of a
+ * switch that landed a second later. The two numbers are mirrored here: change
+ * them together. (`setModelReasoningEffort` and `setEffort` are not picks and keep
+ * the ordinary timeout.)
+ */
+export const MODEL_SWITCH_TIMEOUT_MS = 40_000
+
+/**
  * Default timeout for read requests (GET / HEAD). Prevents half-open or stalled connections
  * from hanging indefinitely; callers streaming or downloading large exports may pass `timeoutMs: null`.
  */
@@ -648,7 +664,10 @@ export class ApiClient {
      * s, and three of those answers in a row must not move the page to another
      * entry, and back, re-opening both event streams with each move. A 5xx with
      * any other body (a proxy's page, or nothing) is the origin failing, as
-     * before. The answer is the error the caller gets either way.
+     * before. The answer is the error the caller gets either way. The two blob
+     * readers, which do not go through `request`, tell it the same way from the
+     * body of a 5xx: a session whose machine is offline is answered 503 for
+     * each of its generated images.
      */
     private noteFailedAnswer(origin: string | null, status: number, body: string): void {
         if (isTransportFailureStatus(status) && parseErrorDisplay(body) !== undefined) {
@@ -1529,7 +1548,8 @@ export class ApiClient {
                 ...(wait.signal ? { signal: wait.signal } : {})
             }
             let res = await fetchThroughAuthProxy(url, fetchInit)
-            this.noteTransportResponse(requestOrigin, res.status)
+            // A 5xx is told to the pool once its body is read (below): whether it is the hub's own answer is in the body.
+            if (!isTransportFailureStatus(res.status)) this.noteTransportResponse(requestOrigin, res.status)
             // Hub returns ETag + immutable Cache-Control (#927). Default fetch cache stores 200
             // responses so remounts avoid RPC; on 304 the body is empty — read from cache.
             if (res.status === 304) {
@@ -1544,8 +1564,11 @@ export class ApiClient {
                 }
             }
             if (!res.ok) {
-                failureNoted = true
                 const body = await res.text().catch(() => undefined)
+                // A 5xx with the hub's own error body (a session whose machine is offline: 503 `rpc_target_missing`) is the hub
+                // answering, and the entry carried it — told as `request` tells it, from the body.
+                if (isTransportFailureStatus(res.status)) this.noteFailedAnswer(requestOrigin, res.status, body ?? '')
+                failureNoted = true
                 const code = body ? parseErrorCode(body) : undefined
                 throw new ApiError(`HTTP ${res.status}`, res.status, code, body)
             }
@@ -2188,12 +2211,16 @@ export class ApiClient {
         model: { provider: string; modelId: string } | string | null,
         options?: { effort: string | null }
     ): Promise<void> {
+        // Past the hub's longest ordinary path for a pick, which is past the ordinary write timeout (`MODEL_SWITCH_TIMEOUT_MS`).
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model`, {
             method: 'POST',
-            body: JSON.stringify(options ? { model, effort: options.effort } : { model })
+            body: JSON.stringify(options ? { model, effort: options.effort } : { model }),
+            timeoutMs: MODEL_SWITCH_TIMEOUT_MS
         })
     }
 
+    // Not a model pick: the hub sends this config to the session's process at once, waits for it as long as the page does
+    // (`DEFAULT_RPC_TIMEOUT_MS` = `WRITE_REQUEST_TIMEOUT_MS`), and nothing is restarted for it.
     async setModelReasoningEffort(sessionId: string, modelReasoningEffort: string | null): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model-reasoning-effort`, {
             method: 'POST',
@@ -2201,6 +2228,7 @@ export class ApiClient {
         })
     }
 
+    // Not a model pick either; see `setModelReasoningEffort`.
     async setEffort(sessionId: string, effort: string | null): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/effort`, {
             method: 'POST',
@@ -2962,7 +2990,8 @@ export class ApiClient {
                     ...(wait.signal ? { signal: wait.signal } : {})
                 }
             )
-            this.noteTransportResponse(requestOrigin, response.status)
+            // A 5xx is told to the pool once its body is read (below): whether it is the hub's own answer is in the body.
+            if (!isTransportFailureStatus(response.status)) this.noteTransportResponse(requestOrigin, response.status)
             if (response.status === 401 && attempt === 0 && this.onUnauthorized) {
                 wait.stopWaiting()
                 const refreshed = await this.onUnauthorized()
@@ -2972,6 +3001,12 @@ export class ApiClient {
                 }
             }
             if (!response.ok) {
+                if (isTransportFailureStatus(response.status)) {
+                    // Told as `request` tells it, from the body: a 5xx with the hub's own error body is the hub answering,
+                    // and the entry carried it.
+                    const body = await response.text().catch(() => '')
+                    this.noteFailedAnswer(requestOrigin, response.status, body)
+                }
                 failureNoted = true
                 throw new ApiError(`${errorLabel} (${response.status})`, response.status)
             }

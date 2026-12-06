@@ -349,6 +349,20 @@ export function useSessionActions(
             await invalidateCursorModels()
             await invalidateDshModels()
         },
+        // A switch that failed may have landed on the hub all the same: the hub
+        // may apply it and its answer never arrive (the line dropped, or the
+        // page's wait ran out on a line that stalled), and what the hub then says
+        // of it comes by event, not as this request's answer. Without asking
+        // again, dsh's session list — keyed by the session alone, fresh for 30 s,
+        // and carrying the current model's effort options — would go on showing
+        // the previous model's. So what the hub has is asked for again as it is
+        // on a success. The caller keeps its error; nothing more is said of it
+        // here.
+        onError: () => {
+            void invalidateSession()
+            void invalidateCursorModels()
+            void invalidateDshModels()
+        },
     })
 
     const setModel = useCallback(
