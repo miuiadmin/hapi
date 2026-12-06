@@ -4723,6 +4723,8 @@ export class SyncEngine {
                     throw new Error(spawn.message)
                 }
                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
+                // Like any other start: the child says which gateway of the catalog it runs on, and what runs instead of its model when it had to be another.
+                this.noteSpawnPlan(childId, spawn.plan)
                 await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' })
             } catch (error) {
                 warning = `Launch outcome is uncertain. Inspect this child before retrying: ${error instanceof Error ? error.message : String(error)}`
@@ -5282,6 +5284,8 @@ export class SyncEngine {
             if (spawn.type !== 'success') {
                 throw new Error(spawn.message)
             }
+            // Like any other start: the child says which gateway of the catalog it runs on, and what runs instead of its model when it had to be another.
+            this.noteSpawnPlan(childId, spawn.plan)
             // CLI bootstrap can replace the provisional fork metadata before
             // the child becomes ready. Restore the generated fork title only
             // when startup left the child without an explicit title or summary.

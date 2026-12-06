@@ -170,6 +170,50 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
     }
     const fallbackNote = (engine: SyncEngine, sessionId: string) => engine.getSession(sessionId)?.metadata?.modelFallback
 
+    it('a forked child that could not be started on the parent\'s model says what runs instead', async () => {
+        const { engine, gateway, sourceAt, session, spawns, workOffline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        gateway.forkConversation = (async () => ({ nativeSessionId: 'forked-native-session' })) as never
+
+        const parent = session('fork-parent-away', 'claude', { startedBy: 'runner' }, { conversationHistory: { forkCurrent: true } })
+        ;(engine.getSession(parent.id) as { active: boolean }).active = true
+        await engine.applySessionConfig(parent.id, { model: `${workId}:work-only` })
+        // The company machine is asleep when the owner forks.
+        const warn = spyOn(console, 'warn').mockImplementation(() => {})
+        workOffline()
+        let forked: Awaited<ReturnType<SyncEngine['forkConversation']>>
+        try {
+            forked = await engine.forkConversation(parent.id, 'default')
+        } finally {
+            warn.mockRestore()
+        }
+        expect(forked.type).toBe('success')
+        if (forked.type !== 'success') return
+        // The child could not be started on `work-only`: it runs on the home gateway's default instead, and its row says so.
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'home-only' } })
+        expect(fallbackNote(engine, forked.sessionId)).toEqual({ from: 'work-only', fromSourceId: workId, to: 'home-only', toSourceId: homeId, at: expect.any(Number), reasonCode: 'machine-offline' })
+    })
+
+    it('a branched child started on another machine\'s gateway remembers that gateway, as a session started any other way does', async () => {
+        const { engine, sourceAt, session, spawns } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const parent = session('branch-parent', 'claude')
+        const result = await engine.branchConversation(parent.id, 'default', {
+            requestId: 'b0000000-0000-4000-8000-000000000001', agent: 'claude', model: `${workId}:shared-model`,
+            workspace: 'current', boundary: 'before', instruction: 'go on from here',
+        })
+        expect(result.type).toBe('success')
+        if (result.type !== 'success') return
+        // Started on the other gateway's model: the row says which gateway, so that a reopen does not take it to the home one.
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: workId, env: { ANTHROPIC_MODEL: 'shared-model' } })
+        expect(engine.getSession(result.sessionId)?.metadata?.modelSourceId).toBe(workId)
+    })
+
     it('a new session that names a gateway out of reach just now is not started at all, and says why', async () => {
         const { engine, sourceAt, spawns, workOffline } = make()
         await engine.getModelCatalog().collectMachine('m-home')
