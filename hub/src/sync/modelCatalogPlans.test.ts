@@ -241,6 +241,19 @@ describe('model catalog plans', () => {
         expect(plan('m-home', 'claude', 'glm-9.9[1m]')).toMatchObject({ sourceId: HOME, model: 'glm-9.9[1m]', launch: { claude: { env: { ANTHROPIC_MODEL: 'glm-9.9[1m]' } } } })
     })
 
+    it('lists for Claude Code with no session: no row marked as current, the page marks the one it is opened for', () => {
+        const c = catalog()
+        const rows = claudePickerRows(c, 'm-home', allOnline)
+        expect(rows.map((row) => row.value)).toEqual(['default', claudeCatalogValue(HOME, 'glm-5.4[1m]'), claudeCatalogValue(HOME, 'glm-5.3-flash[1m]'), claudeCatalogValue(WORK, 'qwen4-max'), claudeCatalogValue(WORK, 'glm-5.4')])
+        expect(rows.filter((row) => row.isCurrent)).toEqual([])
+        // With a session: the row of the model it is on, on the gateway it is on — and Default only for a session on Default.
+        const onWork = claudePickerRows(c, 'm-home', allOnline, { model: 'glm-5.4', modelSourceId: WORK })
+        expect(onWork.filter((row) => row.isCurrent).map((row) => row.value)).toEqual([claudeCatalogValue(WORK, 'glm-5.4')])
+        expect(onWork[0]).toMatchObject({ value: 'default', displayName: 'glm-5.4' })
+        expect(onWork[0]?.isCurrent).toBe(false)
+        expect(claudePickerRows(c, 'm-home', allOnline, { model: null }).filter((row) => row.isCurrent).map((row) => row.value)).toEqual(['default'])
+    })
+
     it('resolves Claude aliases through the machine\'s own seats', () => {
         expect(plan('m-home', 'claude', 'haiku')).toMatchObject({ sourceId: HOME, model: 'glm-5.3-flash[1m]' })
         expect(plan('m-home', 'claude', null)?.ownGateway).toBe(true)

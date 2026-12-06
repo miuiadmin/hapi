@@ -311,6 +311,20 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect((await callWith(second)).status).toBe(503)
     })
 
+    it('the Claude list a machine is given marks no row as current: there is no session to be current for', async () => {
+        const { engine, sourceAt, session } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        // A session of this machine sits on the other gateway's model of a name both offer.
+        await engine.applySessionConfig(session('on-work', 'claude').id, { model: `${workId}:shared-model` })
+
+        const list = await engine.listClaudeModelsForMachine('m-home')
+        expect(list.availableModels?.length).toBeGreaterThan(1)
+        // The page marks the row itself, from the session it is opened for; a row the hub marked would stop it from looking.
+        expect(list.availableModels?.filter((row) => row.isCurrent)).toEqual([])
+    })
+
     describe('a live session whose token lay unused too long', () => {
         /** The prompts the hub stored for the session, as the agent will get them. */
         const promptsOf = (h: ReturnType<typeof make>, sessionId: string): Array<{ type: string; text: string }> =>

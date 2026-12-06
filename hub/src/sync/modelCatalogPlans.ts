@@ -724,7 +724,10 @@ export function claudePickerRows(
     online: OnlineLookup,
     current?: CurrentModel
 ): ClaudeModelSummary[] {
-    const currentTarget = resolveClaudeTarget(catalog, machineId, current?.model, current?.modelSourceId, online).target
+    // No session to be current for (the list of a machine, not of a session): no row is marked, and the page
+    // marks the row of the session it is opened for itself. A row marked here would stop it from looking.
+    const hasCurrent = current !== undefined
+    const currentTarget = hasCurrent ? resolveClaudeTarget(catalog, machineId, current?.model, current?.modelSourceId, online).target : undefined
     // A session is on a named model only when one was picked by name; "Default" and the aliases are the machine's own choice.
     const explicit = typeof current?.model === 'string' && current.model.trim() !== '' && !CLAUDE_ALIASES.has(current.model)
     const isCurrent = (sourceId: string, claudeModel: string): boolean =>
@@ -738,7 +741,7 @@ export function claudePickerRows(
     const defaultRow: ClaudeModelSummary = { value: 'default' }
     if (machineDefault?.claudeModel) {
         defaultRow.displayName = shownName(machineDefault.claudeModel)
-        defaultRow.isCurrent = !explicit && currentTarget !== null && currentTarget !== undefined
+        defaultRow.isCurrent = hasCurrent && !explicit && currentTarget !== null && currentTarget !== undefined
             && currentTarget.source.id === machineDefault.source.id && currentTarget.claudeModel === machineDefault.claudeModel
     }
     const rows: ClaudeModelSummary[] = [defaultRow]
