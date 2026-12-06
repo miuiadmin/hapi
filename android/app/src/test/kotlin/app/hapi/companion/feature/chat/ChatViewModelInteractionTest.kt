@@ -3027,6 +3027,70 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
+    fun `dsh rows from the hub's catalog sit under their gateway, the unreachable ones are disabled and the session's row is marked`() = runTest {
+        val session = detail(flavor = "dsh", model = """["deepseek-official","made-up-small"]""").copy(
+            // The hub's id of the gateway the session's model is on.
+            metadata = SessionMetadata(
+                path = "/repo/app", host = "devbox", flavor = "dsh", machineId = "m1", modelSourceId = "src_bbbbbbbb",
+            ),
+        )
+        val harness = InteractionHarness(this, session)
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                ),
+                DshModelSummary(
+                    modelId = """["hapi-22222222","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false,
+                    unavailableReason = "machine-old-runner",
+                ),
+                // The session's model, under the route the hub points now; the hub did not mark it.
+                DshModelSummary(
+                    modelId = """["hapi-33333333","made-up-small"]""", name = "Made-up Small",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+
+        harness.viewModel.loadModelOptions()
+        val config = harness.viewModel.config.first { it.modelOptions != null }
+        val options = config.modelOptions.orEmpty()
+        assertEquals(listOf(null, """["hapi-11111111","made-up-model"]""", """["hapi-22222222","made-up-model"]""", """["hapi-33333333","made-up-small"]"""), options.map { it.value })
+        // Gateway names head their rows; the unreachable row is greyed out with the hub's code.
+        assertEquals(listOf(null, "gw-home", "gw-away", "gw-away"), options.map { it.group })
+        assertEquals(listOf(true, true, false, true), options.map { it.enabled })
+        assertEquals("machine-old-runner", options[2].unavailableReason)
+        // The stored value is no row's value: found through the session's gateway and the model of its tuple.
+        assertEquals(listOf(false, false, false, true), options.map { it.isCurrent })
+    }
+
+    @Test
+    fun `dsh rows the hub marked are taken as they stand`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = """["hapi-22222222","made-up-model"]"""))
+        harness.api.dshModelsResult = DshModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                DshModelSummary(
+                    modelId = """["hapi-22222222","made-up-model"]""", name = "Made-up",
+                    sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = true, isCurrent = true,
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+        harness.viewModel.loadModelOptions()
+        val config = harness.viewModel.config.first { it.modelOptions != null }
+        assertEquals(listOf(false, true), config.modelOptions?.map { it.isCurrent })
+    }
+
+    @Test
     fun `hermes model rows are opaque catalog values switching through the generic model rail`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "hermes"))
         harness.api.hermesModelsResult = HermesModelsResponse(

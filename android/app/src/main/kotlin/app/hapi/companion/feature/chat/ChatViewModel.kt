@@ -1212,6 +1212,8 @@ class ChatViewModel(
         val piModels: List<PiModelSummary>? = null,
         /** DSH session catalog (`GET /api/sessions/:id/dsh-models`); ids are opaque config-option values. */
         val dshModels: List<DshModelSummary>? = null,
+        /** Present when the hub's model catalog answered the DSH list (its rows then name their gateway and reachability). */
+        val dshCatalogRevision: Long? = null,
         /** Hermes session catalog (`GET /api/sessions/:id/hermes-models`); ids are opaque `provider:model` picker values. */
         val hermesModels: List<AcpCatalogModelSummary>? = null,
         /** ZCode session catalog (`GET /api/sessions/:id/zcode-models`); ids are opaque `providerId\modelId` config-option values. */
@@ -4687,8 +4689,10 @@ class ChatViewModel(
      * rail with the value verbatim (web `useDshModelsForSession`).
      */
     private suspend fun loadDshCatalogs(): ConfigCatalogs {
+        // The catalog's list is a bigger answer than the runner's own (every gateway's models): read off the main
+        // thread, as a body that outlasts its headers cannot be read there.
         val response = try {
-            api.getSessionDshModels(sessionId)
+            withContext(wireDispatcher) { api.getSessionDshModels(sessionId) }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
@@ -4696,7 +4700,7 @@ class ChatViewModel(
         }
         val models = response.availableModels
         return if (response.success && models != null) {
-            ConfigCatalogs(loadedFlavor = "dsh", dshModels = models)
+            ConfigCatalogs(loadedFlavor = "dsh", dshModels = models, dshCatalogRevision = response.catalogRevision)
         } else {
             ConfigCatalogs()
         }
@@ -4872,13 +4876,19 @@ class ChatViewModel(
             "dsh" -> {
                 // Opaque config-option values; labels come from the catalog's
                 // `name` (else the raw tuple). Hidden while loading/empty/failed
-                // — web builds `dshModelOptions` only for a non-empty list.
+                // — web builds `dshModelOptions` only for a non-empty list. A
+                // list the hub's model catalog answered also groups the rows by
+                // gateway and greys out the ones this machine cannot use.
                 val dshModels = catalogs.dshModels
                 modelOptions = if (dshModels.isNullOrEmpty()) {
                     null
                 } else {
-                    listOf(CatalogOption(null, "Default")) +
-                        dshModels.map { CatalogOption(it.modelId, it.name ?: it.modelId) }
+                    ModelCatalog.dshModelOptions(
+                        dshModels,
+                        catalogRevision = catalogs.dshCatalogRevision,
+                        currentModel = model,
+                        currentSourceId = detail?.metadata?.modelSourceId,
+                    )
                 }
                 // Fixed off/low/high/max presets ('' = Provider default maps
                 // onto the null Default row); no catalog dependency, so the

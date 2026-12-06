@@ -51,6 +51,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -75,11 +76,13 @@ import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.PageSpinner
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPage
 import app.hapi.companion.feature.sessions.SessionDirectoryGroups
+import app.hapi.companion.feature.sessions.modelUnavailableReason
 import app.hapi.companion.ui.components.AgentFlavorIcon
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.components.HapiMenuHeading
 import app.hapi.companion.ui.components.HapiMenuItem
 import app.hapi.companion.ui.components.HapiPageHeader
 import app.hapi.companion.ui.components.HapiPageTitleSize
@@ -603,6 +606,7 @@ private fun FormSelect(
     paddingStart: Dp = 12.dp,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val text = (options.firstOrNull { it.value == selected } ?: options.firstOrNull())?.label ?: fallback
     Box(modifier) {
         SelectField(
@@ -614,9 +618,16 @@ private fun FormSelect(
             modifier = Modifier.testTag("new-session-select"),
         )
         HapiDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-            options.forEach { option ->
+            options.forEachIndexed { index, option ->
+                // A list the hub's catalog answered names each model's gateway (web `<optgroup>`): the name heads its rows.
+                val group = option.group
+                if (group != null && group != options.getOrNull(index - 1)?.group) {
+                    HapiMenuHeading(group)
+                }
+                // A row that cannot be picked says why in its label, as the web's `label (reason)`.
+                val reason = if (option.enabled) null else modelUnavailableReason(context, option.unavailableReason)
                 HapiMenuItem(
-                    text = { Text(option.label) },
+                    text = { Text(if (reason != null) "${option.label} ($reason)" else option.label) },
                     onClick = {
                         expanded = false
                         onSelect(option.value)

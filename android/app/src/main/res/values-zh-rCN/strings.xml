@@ -1665,4 +1665,13 @@
     <string name="settings_spawn_permission_mode">默认权限模式</string>
     <string name="settings_spawn_model">默认模型</string>
     <string name="settings_spawn_model_desc">所选智能体的默认模型 id（按风味；失焦后保存）。新建会话与对等 spawn 未指定 model 时使用。</string>
+    <!-- hub 清单里的模型在这台机器上用不了的原因(web `modelCatalog.reason.*`),和已不在列表里的那一行(web `newSession.claudeModel.notListed`)。 -->
+    <string name="model_catalog_reason_bad_key">钥匙不对</string>
+    <string name="model_catalog_reason_unreachable">这台机器连不上</string>
+    <string name="model_catalog_reason_unavailable">这台机器用不了</string>
+    <string name="model_catalog_reason_machine_offline">那台机器不在线</string>
+    <string name="model_catalog_reason_machine_old_runner">那台机器的 hapi 要升级</string>
+    <string name="model_catalog_reason_started_before_catalog">这个会话是升级前开的，重开一次之后才能切到其他网关的模型</string>
+    <string name="model_catalog_reason_started_locally">这个会话是在终端里续开的，重开一次之后才能切到其他网关的模型</string>
+    <string name="new_session_model_not_listed">已不在列表中</string>
 </resources>

@@ -414,7 +414,8 @@ class NewSessionViewModel(
     private data class CopilotCatalog(val models: List<CopilotModelSummary>)
     private data class KimiCatalog(val models: List<KimiModelSummary>)
     private data class PiCatalog(val models: List<PiModelSummary>)
-    private data class DshCatalog(val models: List<DshModelSummary>)
+    /** [catalogRevision] is present when the hub's model catalog answered; a runner answering for itself leaves it out. */
+    private data class DshCatalog(val models: List<DshModelSummary>, val catalogRevision: Long? = null)
 
     /** All flavor catalog slots in one flow (one slice per fetch). */
     private data class FlavorCatalogs(
@@ -1950,7 +1951,7 @@ class NewSessionViewModel(
             val state = try {
                 val response = gateway.dshModels(machineId)
                 if (response.success) {
-                    Load.Ready(DshCatalog(response.availableModels.orEmpty()))
+                    Load.Ready(DshCatalog(response.availableModels.orEmpty(), response.catalogRevision))
                 } else {
                     Load.Failed(response.error ?: strings.dshLoadFailed)
                 }
@@ -2248,7 +2249,7 @@ class NewSessionViewModel(
             agent == "pi" ->
                 FlavorModelOptions.piModelOptions(piCatalog?.models.orEmpty())
             agent == "dsh" ->
-                FlavorModelOptions.dshModelOptions(dshCatalog?.models.orEmpty())
+                FlavorModelOptions.dshModelOptions(dshCatalog?.models.orEmpty(), dshCatalog?.catalogRevision)
             // agy/opencode/cursor render dedicated sections; codex Unsupported
             // (old runner) and the remaining flavors hide the picker.
             else -> null

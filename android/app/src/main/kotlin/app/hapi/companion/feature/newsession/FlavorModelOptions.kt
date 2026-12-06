@@ -108,10 +108,24 @@ object FlavorModelOptions {
      * row plus one row per discovered model — ids are opaque ACP
      * config-option values (`["provider","model"]` tuples flattened
      * server-side) sent back verbatim; labels from `name`, else the raw id.
+     * A list the hub's catalog answered ([catalogRevision] present) also
+     * says which gateway each model lives on and which this machine cannot
+     * use: those rows sit under their gateway's name and are disabled, with
+     * the hub's code of why.
      */
-    fun dshModelOptions(models: List<DshModelSummary>): List<OptionItem> =
+    fun dshModelOptions(models: List<DshModelSummary>, catalogRevision: Long? = null): List<OptionItem> =
         listOf(OptionItem("auto", "Default")) +
-            models.map { OptionItem(it.modelId, it.name ?: it.modelId) }
+            models.map { row ->
+                val fromCatalog = catalogRevision != null
+                val disabled = fromCatalog && row.available == false
+                OptionItem(
+                    row.modelId,
+                    row.name ?: row.modelId,
+                    enabled = !disabled,
+                    group = if (fromCatalog) row.sourceName else null,
+                    unavailableReason = if (disabled) row.unavailableReason else null,
+                )
+            }
 
     // ------------------------------------------------------------------- pi --
 

@@ -74,6 +74,12 @@ data class SessionMetadata(
     /** `metadata.agyProtocol` (`'acp'` for an ACP session): only those can steer (`isAgyAcpSession`). */
     val agyProtocol: String? = null,
     /**
+     * `metadata.modelSourceId` (`MetadataSchema`): the hub's id of the gateway
+     * the session's model is on, when the hub's model catalog placed it —
+     * what tells two gateways' same-named models apart in the picker.
+     */
+    val modelSourceId: String? = null,
+    /**
      * Provider-qualified Pi selection the hub persists alongside the legacy
      * bare modelId — disambiguates when two providers share a modelId (the
      * session config sheet resolves the thinking-level map through it).

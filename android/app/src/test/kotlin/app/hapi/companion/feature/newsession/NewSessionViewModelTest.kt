@@ -2382,6 +2382,46 @@ class NewSessionViewModelTest {
     }
 
     @Test
+    fun `dsh rows from the hub's catalog sit under their gateway and an unreachable one cannot be picked`() = runTest {
+        val gateway = FakeGateway().apply {
+            dshResults = mutableListOf(
+                DshModelsResponse(
+                    success = true,
+                    catalogRevision = 7,
+                    availableModels = listOf(
+                        DshModelSummary(
+                            modelId = """["hapi-11111111","made-up-model"]""", name = "Made-up",
+                            sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true,
+                        ),
+                        // Same name, another gateway: the gateway's name is what tells the two rows apart.
+                        DshModelSummary(
+                            modelId = """["hapi-22222222","made-up-model"]""", name = "Made-up",
+                            sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false,
+                            unavailableReason = "machine-offline",
+                        ),
+                    ),
+                ),
+            )
+        }
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
+        advanceUntilIdle()
+
+        vm.setAgent("dsh")
+        advanceUntilIdle()
+        val options = vm.uiState.value.modelOptions.orEmpty()
+        assertEquals(listOf("auto", """["hapi-11111111","made-up-model"]""", """["hapi-22222222","made-up-model"]"""), options.map { it.value })
+        assertEquals(listOf(null, "gw-home", "gw-away"), options.map { it.group })
+        assertEquals(listOf(true, true, false), options.map { it.enabled })
+        assertEquals(listOf(null, null, "machine-offline"), options.map { it.unavailableReason })
+        // No error is shown: the list arrived; one of its rows just cannot be used.
+        assertNull(vm.uiState.value.modelsError)
+
+        // A row the machine cannot use is not a pick; the gateway's reason stays on the row.
+        assertEquals("machine-offline", options[2].unavailableReason)
+        assertFalse(options[2].enabled)
+    }
+
+    @Test
     fun `pi resolves provider-qualified picks and drops unsupported effort or unlisted models`() = runTest {
         val gateway = FakeGateway().apply {
             piResults = mutableListOf(

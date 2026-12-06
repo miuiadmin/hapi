@@ -14,16 +14,19 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.ui.graphics.graphicsLayer
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.feature.sessions.modelUnavailableReason
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.catalog.CatalogOption
@@ -78,6 +81,7 @@ internal fun SessionConfigSheetContent(
     onSetServiceTier: (String) -> Unit = {},
     contextUsage: ContextUsageIndicator? = null,
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -143,10 +147,20 @@ internal fun SessionConfigSheetContent(
                 )
             } else {
                 val currentModel = normalizedCurrentModel(config)
-                modelOptions.forEach { option ->
+                // A list the hub's catalog answered marks the session's row itself; any other list is compared by value.
+                val listMarksCurrent = modelOptions.any { it.isCurrent }
+                modelOptions.forEachIndexed { index, option ->
+                    // Each gateway's rows sit under its name.
+                    val group = option.group
+                    if (group != null && group != modelOptions.getOrNull(index - 1)?.group) {
+                        GroupTitle(group)
+                    }
                     OptionRow(
                         label = option.label,
-                        selected = option.value == currentModel,
+                        selected = if (listMarksCurrent) option.isCurrent else option.value == currentModel,
+                        enabled = option.enabled,
+                        // Why a row the machine cannot use is greyed out, in the page's words.
+                        reason = if (option.enabled) null else modelUnavailableReason(context, option.unavailableReason),
                         onClick = { onSetModel(option.value) },
                     )
                 }
@@ -229,17 +243,39 @@ private fun SectionTitle(text: String) {
     )
 }
 
+/** A gateway's name over its rows (web `px-3 pt-2 pb-0.5 text-xs font-medium text-[var(--app-hint)]`). */
+@Composable
+private fun GroupTitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Medium,
+        color = MaterialTheme.hapi.hint,
+        maxLines = 1,
+        modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 2.dp),
+    )
+}
+
+/**
+ * One choosing row. One that is not [enabled] — a model the hub's catalog
+ * says this machine cannot use — cannot be picked, is drawn at half strength
+ * (the web's `opacity-50`) and has [reason] beside its label.
+ */
 @Composable
 private fun OptionRow(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
     tone: PermissionModeTone? = null,
+    enabled: Boolean = true,
+    reason: String? = null,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .selectable(selected = selected, onClick = onClick)
+            // Half strength while disabled: one layer that is always there and only changes its alpha.
+            .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
+            .selectable(selected = selected, enabled = enabled, onClick = onClick)
             .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -252,8 +288,18 @@ private fun OptionRow(
                 PermissionModeTone.Warning -> MaterialTheme.colorScheme.tertiary
                 else -> MaterialTheme.colorScheme.onSurface
             },
-            modifier = Modifier.padding(start = 8.dp),
+            modifier = Modifier
+                .padding(start = 8.dp)
+                .weight(1f, fill = false),
         )
+        if (reason != null) {
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.padding(start = 12.dp),
+            )
+        }
     }
 }
 
