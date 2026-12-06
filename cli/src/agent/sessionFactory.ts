@@ -119,6 +119,11 @@ export function buildSessionMetadata(options: {
     const happyLibDir = runtimePath()
     const worktreeInfo = readWorktreeEnv()
     const now = options.now ?? Date.now()
+    // Capabilities a caller hands in go next to the terminal flag rather than in its place: the first
+    // metadata a session is reported with is this one, and the hub reads it at once — a wrapper of this
+    // build says in it whether it can take the hub's plan, and must not look, for a moment, like a
+    // wrapper from before the catalog.
+    const { capabilities: capabilityOverrides, ...otherOverrides } = options.metadataOverrides ?? {}
 
     return {
         path: options.workingDirectory,
@@ -144,10 +149,11 @@ export function buildSessionMetadata(options: {
         lifecycleStateSince: now,
         flavor: options.flavor,
         capabilities: {
-            terminal: true
+            terminal: true,
+            ...capabilityOverrides
         },
         worktree: worktreeInfo ?? undefined,
-        ...options.metadataOverrides
+        ...otherOverrides
     }
 }
 

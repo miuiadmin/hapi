@@ -129,9 +129,11 @@ export function isLaunchPlan(raw: unknown): raw is ModelLaunchPlan | SessionLaun
 /**
  * The hub's entries a session may use, in the order the session's proxy tries
  * them: the one its plan's addresses are built on first, then the runner's
- * fallbacks (`HAPI_API_FALLBACK_URLS`). No secret: the runner leaves it in the
- * wrapper's environment, and the proxy goes on to the next entry when one
- * cannot be connected to.
+ * fallbacks (`HAPI_API_FALLBACK_URLS`). No secret: the runner puts it in the
+ * wrapper's environment, the wrapper reads it once when it starts and gives
+ * it to its proxy, which goes on to the next entry when one cannot be
+ * connected to. (The hub's entry itself, `HAPI_HUB_ENTRY`, stays in the
+ * environment: every plan a model switch brings is resolved against it.)
  */
 export const HAPI_HUB_ENTRIES_ENV = 'HAPI_HUB_ENTRIES'
 
@@ -146,6 +148,8 @@ export const HUB_ENTRIES_MAX = 16
  */
 export function hubEntriesFromEnv(env: NodeJS.ProcessEnv = process.env): string[] | undefined {
     const raw = env[HAPI_HUB_ENTRIES_ENV]
+    // Read once; not left behind for the wrapper's children.
+    delete env[HAPI_HUB_ENTRIES_ENV]
     if (typeof raw !== 'string' || raw.trim().length === 0) return undefined
     let parsed: unknown
     try {

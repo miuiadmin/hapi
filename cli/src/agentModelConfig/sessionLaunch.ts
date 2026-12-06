@@ -27,11 +27,16 @@ export const HAPI_MODEL_LAUNCH_ENV = 'HAPI_MODEL_LAUNCH'
 /**
  * How the runner says that the plan is on the wrapper's standard input: it
  * sets this when it starts the wrapper with a pipe there and writes the plan
- * into it. No secret — the wrapper's environment may keep it. The wrapper
- * reads its standard input only when this is set: started any other way
- * (from a terminal, by a test, by anything that does not end what it pipes
- * there), standard input is nobody's to read, and reading it would wait for
- * an end that never comes.
+ * into it. The wrapper reads its standard input only when this is set:
+ * started any other way (from a terminal, by a test, by anything that does
+ * not end what it pipes there), standard input is nobody's to read, and
+ * reading it would wait for an end that never comes.
+ *
+ * No secret, but it must not outlive the reading: it is dropped from the
+ * wrapper's environment as soon as the plan is read, because everything the
+ * wrapper starts inherits that environment — the agent, its Bash tool, and
+ * any `hapi` the agent runs there, which would take the mark for its own and
+ * read its own standard input, a pipe nobody ends.
  */
 export const HAPI_MODEL_LAUNCH_VIA_STDIN_ENV = 'HAPI_MODEL_LAUNCH_VIA_STDIN'
 
@@ -50,9 +55,10 @@ export interface SessionLaunchSource {
 }
 
 /**
- * Read a plan from the runner's pipe, to its end: what was read, or `null`
- * when nothing was (the pipe closed empty), could not be (the pipe broke), or
- * is more than `maxBytes`. A failure is said in one line that quotes nothing.
+ * Read a plan from the runner's pipe, to its end: what was read; `''` when
+ * the pipe closed empty; `null` when it could not be read (the pipe broke)
+ * or is more than `maxBytes`. A failure is said in one line that quotes
+ * nothing — whether nothing coming is a failure is for the caller to say.
  */
 export async function readPlanFromInput(input: Readable, maxBytes: number = SESSION_LAUNCH_MAX_BYTES): Promise<string | null> {
     const chunks: Buffer[] = []
@@ -73,7 +79,7 @@ export async function readPlanFromInput(input: Readable, maxBytes: number = SESS
         logger.warn(`[model-launch] Starting without the hub's launch plan: it could not be read${typeof code === 'string' ? ` (${code})` : ''}`)
         return null
     }
-    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : null
+    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : ''
 }
 
 /**
@@ -93,10 +99,19 @@ export async function readSessionLaunch(source: SessionLaunchSource = {}): Promi
     const env = source.env ?? process.env
     let raw: unknown = null
     if (env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV] === '1') {
-        const input = source.input ?? process.stdin
-        // A keyboard is never read, whatever the environment says.
-        if (!(input as { isTTY?: boolean }).isTTY) {
-            raw = await readPlanFromInput(input)
+        try {
+            const input = source.input ?? process.stdin
+            // A keyboard is never read, whatever the environment says.
+            if (!(input as { isTTY?: boolean }).isTTY) {
+                raw = await readPlanFromInput(input)
+                if (raw === '') {
+                    // The runner said the plan would be here and nothing came (it went before the write, or the write broke): said, not passed over in silence.
+                    logger.warn('[model-launch] Starting without the hub\'s launch plan: the runner said it would be on standard input, but nothing came')
+                }
+            }
+        } finally {
+            // The mark is for this process alone: nothing it starts may take it for its own.
+            delete env[HAPI_MODEL_LAUNCH_VIA_STDIN_ENV]
         }
     }
     if (typeof raw !== 'string' || raw.length === 0) {

@@ -16,12 +16,16 @@ import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelCo
 import { generateHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings'
 import { runClaude } from './runClaude'
 import { Session } from './session'
+import { buildSessionMetadata } from '@/agent/sessionFactory'
+import type { Metadata } from '@/api/types'
 import type { EnhancedMode } from './loop'
 
 const harness = vi.hoisted(() => {
     const rpcHandlers = new Map<string, (payload: unknown) => Promise<unknown>>()
     let userMessageHandler: ((message: unknown, localId?: string) => void) | null = null
     const generatedCalls: Array<{ options: Record<string, unknown>; path: string }> = []
+    /** What each start handed the bootstrap: the first metadata a session is reported with is built from it. */
+    const bootstrapOptions: Array<Record<string, unknown>> = []
     const metadataWrites: unknown[] = []
     // Mirrors ApiSessionClient.updateMetadata: mutators run in order against the local metadata.
     const state = { metadata: {} as Record<string, unknown> }
@@ -62,6 +66,7 @@ const harness = vi.hoisted(() => {
         sessionStub,
         state,
         metadataWrites,
+        bootstrapOptions,
         getUserMessageHandler: () => userMessageHandler,
         resetUserMessageHandler: () => { userMessageHandler = null },
         generatedCalls,
@@ -74,16 +79,14 @@ vi.mock('@/agent/sessionFactory', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/agent/sessionFactory')>()
     return {
         ...actual,
-        bootstrapSession: async () => ({
-            api: {},
-            session: harness.sessionStub,
-            sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} },
-        }),
-        bootstrapExistingSession: async () => ({
-            api: {},
-            session: harness.sessionStub,
-            sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} },
-        }),
+        bootstrapSession: async (options: Record<string, unknown>) => {
+            harness.bootstrapOptions.push(options)
+            return { api: {}, session: harness.sessionStub, sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} } }
+        },
+        bootstrapExistingSession: async (options: Record<string, unknown>) => {
+            harness.bootstrapOptions.push(options)
+            return { api: {}, session: harness.sessionStub, sessionInfo: { id: 'hapi-claude-launch-test', metadata: {} } }
+        },
     }
 })
 
@@ -256,8 +259,9 @@ describe('runClaude model catalog launch plan', () => {
             model: 'glm-5.4[1m]',
         })
 
-        // Nothing of the plan is in the environment any child would inherit.
+        // Nothing of the plan is in the environment any child would inherit — nor the mark that told this wrapper to read it.
         expect(HAPI_MODEL_LAUNCH_ENV in process.env).toBe(false)
+        expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in process.env).toBe(false)
         expect(JSON.stringify(process.env)).not.toContain('sk-gw-a-secret')
 
         // Both remote and local hook settings files point at the per-session loopback proxy
@@ -358,7 +362,7 @@ describe('runClaude model catalog launch plan', () => {
         expect(loopOpts.messageQueue.queue[1].mode).not.toHaveProperty('launchRevision')
     })
 
-    it('advertises modelCatalogLaunch and modelRelay in the session capabilities before any turn when the runner brought a plan, keeping the other flags', async () => {
+    it('advertises modelCatalogLaunch and modelRelay in the session capabilities before any turn when the runner started it, keeping the other flags', async () => {
         const workDir = mkdtempSync(join(tmpdir(), 'hapi-claude-cap-'))
         dirs.push(workDir)
         stubStdin([JSON.stringify({
@@ -386,6 +390,38 @@ describe('runClaude model catalog launch plan', () => {
         expect(last.capabilities.modelRelay).toBe(true)
         expect(last.capabilities.terminal).toBe(true)
         expect(last.capabilities.conversationHistory).toBeDefined()
+    })
+
+    it('the very first metadata it reports a session with already says whether it can take the hub\'s plan — by who started it — so that the hub never takes a wrapper of this build for one from before the catalog', async () => {
+        // The hub reads the first report at once: a wrapper that said "here I am" and nothing about the two
+        // flags yet looked like a wrapper from before the catalog, and a switch to another machine's gateway
+        // was refused for good (session-started-before-catalog) a few milliseconds after the session opened.
+        const fromRunner = mkdtempSync(join(tmpdir(), 'hapi-claude-first-report-'))
+        dirs.push(fromRunner)
+        harness.bootstrapOptions.length = 0
+        await startWrapper({ workingDirectory: fromRunner, startedBy: 'runner', startingMode: 'remote' })
+        expect(harness.bootstrapOptions).toHaveLength(1)
+        const firstReport = buildSessionMetadata({
+            flavor: 'claude',
+            startedBy: 'runner',
+            workingDirectory: fromRunner,
+            machineId: 'machine-1',
+            now: 1,
+            metadataOverrides: harness.bootstrapOptions[0]!.metadataOverrides as Partial<Metadata> | undefined,
+        })
+        expect(firstReport.capabilities).toEqual({ terminal: true, modelCatalogLaunch: true, modelRelay: true })
+
+        // Reopened by the runner: the same, on the first write too.
+        harness.bootstrapOptions.length = 0
+        await startWrapper({ workingDirectory: fromRunner, startedBy: 'runner', startingMode: 'remote', existingSessionId: 'hapi-claude-launch-test' })
+        expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: true, modelRelay: true } })
+
+        // Started from a terminal (`hapi resume`): it cannot, from the first report.
+        harness.bootstrapOptions.length = 0
+        const fromTerminal = mkdtempSync(join(tmpdir(), 'hapi-claude-first-report-terminal-'))
+        dirs.push(fromTerminal)
+        await startWrapper({ workingDirectory: fromTerminal, startedBy: 'terminal', startingMode: 'remote' })
+        expect(harness.bootstrapOptions[0]!.metadataOverrides).toEqual({ capabilities: { modelCatalogLaunch: false, modelRelay: false } })
     })
 
     it('without the runner\'s mark on its environment, a wrapper does not read its standard input: one started by the runner with a pipe that never ends there starts as before', async () => {
@@ -448,26 +484,26 @@ describe('runClaude model catalog launch plan', () => {
         }
     })
 
-    it('says it cannot start from the hub\'s plan, nor relay, when the runner brought none (a terminal\'s wrapper says the same), however the hub row remembers it', async () => {
-        // The hub row still says what a wrapper of before claimed for this session.
-        harness.state.metadata = { capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'claude' }
-        const withoutPlan = mkdtempSync(join(tmpdir(), 'hapi-claude-noplan-'))
-        dirs.push(withoutPlan)
-        await startWrapper({ workingDirectory: withoutPlan, startedBy: 'runner', startingMode: 'remote' })
+    it('a wrapper the runner started says it can take the hub\'s plan even when none came at the start (the hub may send one later); one started from a terminal says it cannot — and what the hub row remembers is replaced', async () => {
+        // A runner-started session does not always get a plan at the start (the catalog is off for this machine, the plan could not be resolved, Claude's env is empty).
+        // Its wrapper still takes one the hub pushes later, and must keep the right to be switched.
+        harness.state.metadata = { capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false }, flavor: 'claude' }
+        const fromRunner = mkdtempSync(join(tmpdir(), 'hapi-claude-noplan-'))
+        dirs.push(fromRunner)
+        await startWrapper({ workingDirectory: fromRunner, startedBy: 'runner', startingMode: 'remote' })
+        // A terminal's wrapper (`hapi resume`) has no plan and never will: it runs on what the machine has.
         harness.state.metadata = { capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'claude' }
         const fromTerminal = mkdtempSync(join(tmpdir(), 'hapi-claude-terminal-'))
         dirs.push(fromTerminal)
         await startWrapper({ workingDirectory: fromTerminal, startedBy: 'terminal', startingMode: 'remote' })
 
-        // Both wrappers said it in their first metadata write: what was remembered is replaced, not left standing.
-        const writes = harness.metadataWrites
+        // Each wrapper said it in its first metadata write; what was remembered is replaced, not left standing.
+        const said = harness.metadataWrites
             .map((entry) => (entry as { capabilities?: Record<string, unknown> }).capabilities)
             .filter((capabilities) => capabilities?.modelRelay !== undefined)
-        expect(writes.length).toBeGreaterThanOrEqual(2)
-        const lastTwo = writes.slice(-2)
-        for (const capabilities of lastTwo) {
-            expect(capabilities).toMatchObject({ modelCatalogLaunch: false, modelRelay: false, terminal: true })
-        }
+        const [runnerSaid, terminalSaid] = [said[0]!, said.at(-1)!]
+        expect(runnerSaid).toMatchObject({ modelCatalogLaunch: true, modelRelay: true, terminal: true })
+        expect(terminalSaid).toMatchObject({ modelCatalogLaunch: false, modelRelay: false, terminal: true })
     })
 
     describe('a plan of this build (no key in it)', () => {
@@ -557,8 +593,9 @@ describe('runClaude model catalog launch plan', () => {
                 expect(file).not.toContain('hub.example.com')
             }
             expect(JSON.stringify(process.env)).not.toContain(TOKEN)
-            // The entry is no secret and stays for the plans a model switch brings.
+            // The entry is no secret and stays for the plans a model switch brings; the table was read once and is gone.
             expect(process.env[HAPI_HUB_ENTRY_ENV]).toBe('https://hub.example.com/')
+            expect(HAPI_HUB_ENTRIES_ENV in process.env).toBe(false)
         })
 
         it('a second plan with another session token for the same gateway, sent by set-session-config: what the proxy sends on carries the new token, and the old one is used no more', async () => {

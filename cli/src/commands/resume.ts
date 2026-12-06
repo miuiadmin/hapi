@@ -304,7 +304,14 @@ async function resolveSessionId(api: ApiClient, machineId: string, args: string[
  * cannot be reopened here; hands an active remote session over to this
  * terminal so only one process ever drives the conversation.
  */
-export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarget, machineId: string): Promise<void> {
+/**
+ * Why a session cannot be resumed on this machine at all, whoever answers
+ * whatever: said before anything else is said or asked about it (such as
+ * whether to resume a session that is on a model of the hub's catalog).
+ * Asks for nothing and changes nothing — the handoff and the unarchiving
+ * stay with `prepareLocalResume`.
+ */
+export function assertSessionResumableHere(target: LocalResumeTarget, machineId: string): void {
     assertTargetMachine(target, machineId)
     assertDirectoryExists(target)
 
@@ -334,6 +341,15 @@ export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarg
     if (target.flavor === 'agy' && target.active) {
         throw new Error('Antigravity is active. Stop it before resuming.')
     }
+}
+
+export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarget, machineId: string): Promise<void> {
+    assertSessionResumableHere(target, machineId)
+
+    // Shared Codex sessions support concurrent clients; no ownership handoff.
+    if (target.flavor === 'codex') {
+        return
+    }
 
     if (target.active) {
         await api.handoffSessionToLocal(target.sessionId)
@@ -355,17 +371,28 @@ export function catalogModelNotice(sessionId: string, value: CatalogModelValue):
         + 'Open the session from hapi\'s web or mobile app instead, or switch its model to one of this machine\'s own first.'
 }
 
-/** Ask on the terminal whether to go on anyway; anything but a yes is a no. */
+/**
+ * Ask on the terminal whether to go on anyway; anything but a yes is a no.
+ * That includes the question ending without an answer — Ctrl+D at the
+ * prompt (the input ends), the input closing, Ctrl+C — which must not leave
+ * the command waiting for an answer that cannot come.
+ */
 export function askToResumeAnyway(
     input: NodeJS.ReadableStream = process.stdin,
     output: NodeJS.WritableStream = process.stdout
 ): Promise<boolean> {
     return new Promise((resolve) => {
         const rl = createInterface({ input, output })
-        rl.question('Resume it here anyway? [y/N] ', (answer) => {
+        let settled = false
+        const answerWith = (answer: boolean): void => {
+            if (settled) return
+            settled = true
             rl.close()
-            resolve(/^y(es)?$/i.test(answer.trim()))
-        })
+            resolve(answer)
+        }
+        rl.question('Resume it here anyway? [y/N] ', (answer) => answerWith(/^y(es)?$/i.test(answer.trim())))
+        rl.on('close', () => answerWith(false))
+        rl.on('SIGINT', () => answerWith(false))
     })
 }
 
@@ -430,6 +457,8 @@ export const resumeCommand: CommandDefinition = {
             const api = await ApiClient.create()
             const sessionId = await resolveSessionId(api, machineId, commandArgs)
             const target = await api.getLocalResumeTarget(sessionId)
+            // What keeps it from being resumed here at all is said first; the model it is on, next.
+            assertSessionResumableHere(target, machineId)
 
             if (!(await checkCatalogModelBeforeLocalResume(target, commandArgs))) return
             await prepareLocalResume(api, target, machineId)

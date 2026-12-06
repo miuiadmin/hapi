@@ -775,6 +775,11 @@ describe('the hub has more than one entry', () => {
         expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(['  https://a.example.com/ ', 'https://b.example.com//', 'https://a.example.com']) }))
             .toEqual(['https://a.example.com', 'https://b.example.com'])
         expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(['https://a.example.com']) })).toEqual(['https://a.example.com'])
+        // Read once: the table is not left in the environment for grandchildren (the hub's entry itself stays: later plans are resolved against it).
+        const env: NodeJS.ProcessEnv = { [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(['https://a.example.com', 'https://b.example.com']), HAPI_HUB_ENTRY: 'https://a.example.com' }
+        expect(hubEntriesFromEnv(env)).toEqual(['https://a.example.com', 'https://b.example.com'])
+        expect(HAPI_HUB_ENTRIES_ENV in env).toBe(false)
+        expect(env.HAPI_HUB_ENTRY).toBe('https://a.example.com')
         expect(hubEntriesFromEnv({ [HAPI_HUB_ENTRIES_ENV]: JSON.stringify(Array.from({ length: 40 }, (_, i) => `https://h${i}.example.com`)) })).toBeUndefined()
     })
 })

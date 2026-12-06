@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
     isProcessAlive: vi.fn<(pid: number) => boolean>(() => true),
     spawnHappyCLI: vi.fn(),
     warn: vi.fn(),
+    debugs: [] as string[],
 }))
 
 vi.mock('./controlServer', () => ({ startRunnerControlServer: mocks.controlServer }))
@@ -41,7 +42,7 @@ vi.mock('@/persistence', async importOriginal => ({
 vi.mock('@/ui/auth', () => ({ authAndSetupMachineIfNeeded: async () => ({ machineId: 'machine' }) }))
 vi.mock('@/ui/logger', () => ({
     logger: {
-        debug: () => {},
+        debug: (...args: unknown[]) => { mocks.debugs.push(args.map(String).join(' ')) },
         debugLargeJson: () => {},
         warn: mocks.warn,
     },
@@ -106,15 +107,44 @@ const PLAN = {
 }
 
 /** The pipe the runner writes the plan into, as a child's `stdin`: what was written, whether it was ended; an error can be made to come out of it. */
-type FakeStdin = EventEmitter & { written: string[]; ended: boolean; failWith: NodeJS.ErrnoException | null; end: (...args: unknown[]) => void }
+type FakeStdin = EventEmitter & {
+    written: string[]
+    ended: boolean
+    failWith: NodeJS.ErrnoException | null
+    writableFinished: boolean
+    /** The wrapper has not read its pipe yet: the write stays unfinished until `take()`. */
+    held: boolean
+    end: (...args: unknown[]) => void
+    /** The wrapper reads its pipe dry: the unfinished write finishes. */
+    take: () => void
+}
 function makeFakeStdin(): FakeStdin {
     const stdin = new EventEmitter() as FakeStdin
     stdin.written = []
     stdin.ended = false
     stdin.failWith = null
+    stdin.writableFinished = false
+    stdin.held = false
+    const heldCallbacks: Array<(error?: NodeJS.ErrnoException | null) => void> = []
+    stdin.take = () => {
+        stdin.writableFinished = true
+        for (const callback of heldCallbacks.splice(0)) callback()
+    }
     stdin.end = (...args: unknown[]) => {
         stdin.written.push(...args.filter((arg): arg is string => typeof arg === 'string'))
         stdin.ended = true
+        // As Node does: the callback once the write is finished, with the error when it has broken.
+        const callback = args.find((arg): arg is (error?: NodeJS.ErrnoException | null) => void => typeof arg === 'function')
+        if (callback) {
+            if (stdin.held) heldCallbacks.push(callback)
+            else process.nextTick(() => {
+                if (stdin.failWith) callback(stdin.failWith)
+                else {
+                    stdin.writableFinished = true
+                    callback()
+                }
+            })
+        }
         if (stdin.failWith) {
             const error = stdin.failWith
             process.nextTick(() => stdin.emit('error', error))
@@ -172,6 +202,7 @@ describe('the runner hands a session its launch plan on standard input', () => {
 
     beforeEach(() => {
         vi.clearAllMocks()
+        mocks.debugs.length = 0
         mocks.readRuntimes.mockResolvedValue([])
         mocks.findRuntime.mockResolvedValue(undefined)
         mocks.reapOrphans.mockResolvedValue(null)
@@ -272,6 +303,29 @@ describe('the runner hands a session its launch plan on standard input', () => {
         expect(warning).not.toContain(TOKEN)
         // The plan is in no environment either way.
         expect(HAPI_MODEL_LAUNCH_ENV in (mocks.spawnHappyCLI.mock.calls.at(-1)![1] as SpawnOptions).env).toBe(false)
+    })
+
+    it('a runner that stops while a plan is still being written waits for the write before it exits', async () => {
+        // Last test of this runner: it asks it to stop.
+        const child = makeFakeChild(7120)
+        child.stdin.held = true
+        mocks.spawnHappyCLI.mockImplementation(() => child)
+        const spawnPromise = handlers.spawnSession({ directory: home, agent: 'claude', existingSessionId: 'sess-slow-pipe', launch: PLAN, hubEntry: HUB_ENTRY })
+        await confirmSpawn(spawnPromise, 'sess-slow-pipe', 7120)
+        await spawnPromise
+        let exited = false
+        void runnerPromise.then(() => { exited = true }, () => { exited = true })
+
+        handlers.requestShutdown()
+        await vi.waitFor(() => { expect(mocks.debugs.some((line) => line.includes('Starting proper cleanup'))).toBe(true) })
+        // The cleanup is over and the runner has not exited: the plan is still in its pipe, and would be lost with it.
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        expect(mocks.debugs.some((line) => line.includes('Cleanup completed'))).toBe(false)
+        expect(exited).toBe(false)
+
+        // The wrapper reads its pipe dry: the write finishes, and the runner goes.
+        child.stdin.take()
+        await vi.waitFor(() => { expect(exited).toBe(true) }, { timeout: 5_000 })
     })
 
     describe('and the hub has fallback entries', () => {
