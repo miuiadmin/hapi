@@ -430,6 +430,7 @@ describe('NewSession launch preferences', () => {
         mocks.claudeModels = []
         mocks.claudeCatalogRevision = undefined
         mocks.dshModelsError = null
+        mocks.dshModelsLoading = false
         mocks.dshCatalogRevision = undefined
         mocks.dshModels = []
         mocks.nextModelValue = 'gpt-5.6-terra'
@@ -989,6 +990,30 @@ describe('NewSession launch preferences', () => {
         // The create goes out with what the field shows: the remembered pair.
         await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('dsh-session'))
         expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({ agent: 'dsh', model: '["hapi-bbbbbbbb","made-up-small"]' }))
+    })
+
+    it('shows a remembered dsh model of the list as a row of its own while the list is still loading, and Create waits for the list', async () => {
+        // The answer is on its way (nothing has answered, nothing failed): the row is there for those seconds too, so the
+        // field does not read Default meanwhile; the list's own rows take over once it answers, and Create waits for it.
+        mocks.dshModelsLoading = true
+        savePreferredAgent('dsh')
+        savePreferredLaunchSettings('machine-1', 'dsh', { model: '["hapi-bbbbbbbb","made-up-small"]', cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default' })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+        await waitFor(() => expect(screen.getByTestId('model-options')).toHaveTextContent('Default,made-up-small'))
+        expect(screen.getByTestId('model-options')).not.toHaveTextContent('hapi-bbbbbbbb')
+        await waitFor(() => expect(screen.getByTestId('create')).toBeDisabled())
+        expect(screen.getByTestId('model')).toHaveTextContent('made-up-small')
+        expect(mocks.spawnSession).not.toHaveBeenCalled()
     })
 
     it('keeps the hub\'s sentence for any other refusal of a new session', async () => {
