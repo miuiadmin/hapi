@@ -4035,4 +4035,101 @@ class NewSessionViewModelTest {
             "the field reads ${options.firstOrNull()?.label} while the form would create on ${form.model}; rows: ${options.map { it.value }}",
         )
     }
+
+    // --------------------------------- review 2: a model the machine cannot use now --
+
+    /**
+     * Review 2, R2-clients-2 (the three clients' choice, as the Claude side
+     * was meant to behave): a remembered dsh model of the catalog that the
+     * machine cannot use now (its row greyed, `available === false`) is not
+     * moved to Default behind the user's back, and is not left for Create to
+     * send and the hub to refuse: the pick stays, its row is greyed with the
+     * reason, Create waits, and picking a model the machine can use lets it
+     * go again.
+     */
+    @Test
+    fun `a dsh model the machine cannot use now keeps the pick, greys the row, and keeps Create from sending it`() = runTest {
+        val picked = """["hapi-bbbbbbbb","made-up-small"]"""
+        val other = """["hapi-aaaaaaaa","made-up-big"]"""
+        val gateway = FakeGateway().apply {
+            dshResults = mutableListOf(
+                DshModelsResponse(
+                    success = true,
+                    catalogRevision = 5,
+                    availableModels = listOf(
+                        DshModelSummary(modelId = other, name = "Made-up Big", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+                        DshModelSummary(modelId = picked, name = "Made-up Small", sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false, unavailableReason = "machine-offline"),
+                    ),
+                ),
+            )
+        }
+        val prefs = FakePrefs(
+            stored = NewSessionPrefsData(
+                launchSettings = mapOf("m1" to mapOf("dsh" to PreferredLaunchSettings(model = picked))),
+            ),
+        )
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        vm.setAgent("dsh")
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+
+        assertEquals(picked, vm.uiState.value.form.model, "the pick was moved behind the user's back")
+        val row = vm.uiState.value.modelOptions.orEmpty().first { it.value == picked }
+        assertFalse(row.enabled)
+        assertEquals("machine-offline", row.unavailableReason)
+        assertEquals("machine-offline", vm.uiState.value.modelOutOfReach)
+        assertFalse(vm.uiState.value.canCreate, "Create is offered for a model the machine cannot use")
+        vm.create()
+        advanceUntilIdle()
+        assertTrue(gateway.spawnCalls.isEmpty(), "a create went out for a model the machine cannot use")
+
+        vm.setModel(other)
+        advanceUntilIdle()
+        assertEquals(null, vm.uiState.value.modelOutOfReach)
+        assertTrue(vm.uiState.value.canCreate)
+    }
+
+    @Test
+    fun `a Claude model the machine cannot use now keeps the pick, greys the row, and keeps Create from sending it`() = runTest {
+        val picked = "src_bbbbbbbb:made-up-small"
+        val other = "src_aaaaaaaa:made-up-big"
+        val gateway = FakeGateway().apply {
+            claudeResults = mutableListOf(
+                ClaudeModelsResponse(
+                    success = true,
+                    catalogRevision = 3,
+                    availableModels = listOf(
+                        ClaudeModelSummary(value = "default"),
+                        ClaudeModelSummary(value = other, displayName = "Made-up Big", sourceId = "src_aaaaaaaa", sourceName = "gw-home", available = true),
+                        ClaudeModelSummary(value = picked, displayName = "Made-up Small", sourceId = "src_bbbbbbbb", sourceName = "gw-away", available = false, unavailableReason = "machine-offline"),
+                    ),
+                ),
+            )
+        }
+        val prefs = FakePrefs(
+            stored = NewSessionPrefsData(
+                launchSettings = mapOf("m1" to mapOf("claude" to PreferredLaunchSettings(model = picked))),
+            ),
+        )
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        vm.setDirectory("/repo")
+        advanceUntilIdle()
+
+        assertEquals(picked, vm.uiState.value.form.model, "the pick was moved behind the user's back")
+        val row = vm.uiState.value.modelOptions.orEmpty().first { it.value == picked }
+        assertFalse(row.enabled)
+        assertEquals("machine-offline", row.unavailableReason)
+        assertEquals("machine-offline", vm.uiState.value.modelOutOfReach)
+        assertFalse(vm.uiState.value.canCreate, "Create is offered for a model the machine cannot use")
+        vm.create()
+        advanceUntilIdle()
+        assertTrue(gateway.spawnCalls.isEmpty(), "a create went out for a model the machine cannot use")
+
+        vm.setModel(other)
+        advanceUntilIdle()
+        assertEquals(null, vm.uiState.value.modelOutOfReach)
+        assertTrue(vm.uiState.value.canCreate)
+    }
 }

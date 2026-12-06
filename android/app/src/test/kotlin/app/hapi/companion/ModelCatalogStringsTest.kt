@@ -50,6 +50,8 @@ class ModelCatalogStringsTest {
         "model_catalog_plan_stale_reason_gateway_changed" to "modelCatalog.planStale.reason.gateway-changed",
         "model_catalog_plan_stale_reason_push_failed" to "modelCatalog.planStale.reason.push-failed",
         "model_catalog_notice_dismiss" to "session.modelError.banner.dismiss",
+        // The create form's sentence for a chosen model the machine cannot use now.
+        "new_session_model_out_of_reach" to "newSession.model.outOfReach",
     )
 
     private val resDir: File by lazy {

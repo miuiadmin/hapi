@@ -1684,5 +1684,7 @@
     <string name="model_catalog_plan_stale_reason_gateway_changed">它的网关换了地址或没了，或者清单被停用了</string>
     <string name="model_catalog_plan_stale_reason_push_failed">它的进程没收下新的配置</string>
     <string name="model_catalog_notice_dismiss">忽略</string>
+    <!-- The create form, when the chosen model cannot be used now (web `newSession.model.outOfReach`). -->
+    <string name="new_session_model_out_of_reach">选中的模型现在用不了（%1$s）。换一个模型。</string>
     <string name="new_session_model_not_listed">已不在列表中</string>
 </resources>
