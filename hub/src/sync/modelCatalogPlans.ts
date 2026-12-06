@@ -122,7 +122,8 @@ function heldHere(catalog: ModelCatalog, machineId: string, agent: CatalogAgent)
  * Whether a machine can use a gateway for an agent. A gateway it holds a key
  * for itself always works (it is what the machine already runs on). Any other
  * gateway is reached through the hub, from a machine that holds its key: one
- * of those has to be connected.
+ * of those has to be connected. A gateway on another machine's loopback
+ * address is one of those: the machine that reported it makes the call.
  */
 export function accessTo(
     catalog: ModelCatalog,
@@ -134,9 +135,6 @@ export function accessTo(
     const source = catalog.sources.find((candidate) => candidate.id === sourceId)
     if (!source || !source[agent]) return { available: false, reasonCode: 'no-key' }
     if (heldHere(catalog, machineId, agent).has(sourceId)) return { available: true }
-    // A gateway on a loopback address is the machine's that reported it (`machineId`, when the catalog says which): no other machine reaches it.
-    const localTo = (source as { machineId?: unknown }).machineId
-    if (typeof localTo === 'string' && localTo !== machineId) return { available: false, reasonCode: 'not-mounted' }
     const holders = keyHoldersOf(catalog, sourceId, agent)
     if (holders.length === 0) return { available: false, reasonCode: 'no-key' }
     if (!holders.some((holder) => online(holder))) {

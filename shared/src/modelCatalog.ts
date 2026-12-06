@@ -178,9 +178,12 @@ export const ModelCatalogSourceSchema = z.object({
     baseUrl: gatewayUrl,
     /**
      * A gateway on a loopback address (`127.0.0.1`, `localhost`, `::1`) is
-     * the machine's that reported it: its id is here. It is offered to no
-     * other machine, and two machines with a gateway on the same loopback
-     * address have two gateways. Absent for every other gateway.
+     * told apart by machine as well as by address: this is the id of the
+     * machine that reported it, and two machines with a gateway on the same
+     * loopback address have two gateways. Other machines use it through the
+     * hub like any gateway whose key is elsewhere — the machine named here
+     * makes the call — and only that machine tries it. Absent for every
+     * other gateway.
      */
     machineId: z.string().min(1).max(128).optional(),
     /** Set once a machine was read that holds a Claude Code key for this gateway. */

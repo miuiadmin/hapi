@@ -241,7 +241,7 @@ describe('model catalog plans', () => {
         expect(plan('m-home', 'claude', 'glm-9.9[1m]')).toMatchObject({ sourceId: HOME, model: 'glm-9.9[1m]', launch: { claude: { env: { ANTHROPIC_MODEL: 'glm-9.9[1m]' } } } })
     })
 
-    it('lists a model the gateway no longer lists as not usable, saying so, and a gateway that is another machine\'s own local one as not usable from here', () => {
+    it('lists a model the gateway no longer lists as not usable, saying so; and offers a gateway on another machine\'s loopback address through that machine', () => {
         const c = catalog()
         // The owner ticked it once; the gateway did not list it this time.
         Object.assign(c.models.find((model) => model.id === 'm_00000001')!, { missing: true })
@@ -250,15 +250,21 @@ describe('model catalog plans', () => {
         // The session is on it: the row is still there to say so, and still greyed.
         const dsh = dshPickerRows(c, 'm-home', allOnline)
         expect(dsh.find((row) => row.modelId === dshModelValue('deepseek-official', 'glm-5.4'))).toMatchObject({ available: false, unavailableReason: 'model-missing' })
-        // A gateway on the loopback address of the company machine is the company machine's: not this machine's to use.
+        // A gateway on the loopback address of the company machine is reached from home through the company machine, like any other gateway
+        // whose key is there: it is this machine's own only on the machine it is on.
         const local = { ...source('src_10000000', 'Local proxy', 'http://127.0.0.1:8080', { claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false } }), machineId: 'm-work' }
         c.sources.push(local)
         c.machines['m-work'] = { name: 'Work', collectedAt: 9, claude: { status: 'managed', ownSourceId: 'src_10000000', seats: { ANTHROPIC_MODEL: 'local-model' } }, dsh: { status: 'unconfigured', defaultModelId: null } }
         c.models.push(row('m_00000030', 'src_10000000', 'local-model', ['claude'], true))
-        const planOn = (machineId: string, model: string | null) => buildModelLaunchPlan({ catalog: c, machineId, agent: 'claude', model, modelSourceId: null, online: allOnline, purpose: 'spawn' })
-        expect(planOn('m-home', claudeCatalogValue('src_10000000', 'local-model'))).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'local-model', reasonCode: 'not-mounted' } })
+        const planOn = (machineId: string, model: string | null, who: OnlineLookup = allOnline) => buildModelLaunchPlan({ catalog: c, machineId, agent: 'claude', model, modelSourceId: null, online: who, purpose: 'switch' })
+        // (The plan names the gateways a token is to be asked for; the service puts the token under `launch.relay`.)
+        expect(planOn('m-home', claudeCatalogValue('src_10000000', 'local-model'))).toMatchObject({ sourceId: 'src_10000000', ownGateway: false, relay: { sources: ['src_10000000'] }, launch: { claude: { keyHere: false } } })
+        expect(claudePickerRows(c, 'm-home', allOnline).find((row) => row.sourceId === 'src_10000000')).toMatchObject({ available: true })
+        // The company machine away: out of reach from home, like any other gateway whose key holder is away.
+        expect(planOn('m-home', claudeCatalogValue('src_10000000', 'local-model'), online('m-home'))).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'local-model', reasonCode: 'machine-offline' } })
+        expect(claudePickerRows(c, 'm-home', online('m-home')).find((row) => row.sourceId === 'src_10000000')).toMatchObject({ available: false, unavailableReason: 'machine-offline' })
         // On the machine it is local to, it is its own gateway.
-        expect(planOn('m-work', claudeCatalogValue('src_10000000', 'local-model'))).toMatchObject({ sourceId: 'src_10000000', ownGateway: true })
+        expect(planOn('m-work', claudeCatalogValue('src_10000000', 'local-model'))).toMatchObject({ sourceId: 'src_10000000', ownGateway: true, launch: { claude: { keyHere: true } } })
     })
 
     it('lists for Claude Code with no session: no row marked as current, the page marks the one it is opened for', () => {

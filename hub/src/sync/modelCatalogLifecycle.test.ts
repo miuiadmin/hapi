@@ -365,7 +365,7 @@ describe('what the hub hands out', () => {
         expect(pickPlanModels(['a', 'b', 'c'], () => false, () => true, 500)).toEqual(['a', 'b', 'c'])
     })
 
-    it('offers another machine\'s loopback gateway to nobody else: not in the pickers, not in a plan, not probed from elsewhere', async () => {
+    it('offers another machine\'s loopback gateway through the hub while the machine holding its key is connected, and probes it only from that machine', async () => {
         const h = await setup()
         h.reports['m-home'] = claudeOn('http://127.0.0.1:4000', ['home-local-1'])
         h.reports['m-work'] = claudeOn('https://work.example.com', ['work-1'])
@@ -373,15 +373,46 @@ describe('what the hub hands out', () => {
         await h.service.collectMachine('m-work')
         const local = await sourceAt(h, 'http://127.0.0.1:4000')
         expect(local.machineId).toBe('m-home')
-        // Work's picker does not list it, and a session there is not started on it.
+
+        // Work's picker lists it, usable while home is connected.
         const workRows = (await h.service.listClaudeModels('m-work'))!.availableModels!
-        expect(workRows.some((row) => row.sourceId === local.id)).toBe(false)
-        const plan = await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue(local.id, 'home-local-1'), sessionId: 's', purpose: 'switch' })
-        expect(plan?.launch).toBeUndefined()
-        // Home itself has it, as its own.
-        expect((await h.service.listClaudeModels('m-home'))!.availableModels!.some((row) => row.sourceId === local.id && row.available !== false)).toBe(true)
+        expect(workRows.find((row) => row.sourceId === local.id)).toMatchObject({ available: true })
+        // A session on work is switched to it: the gateway is named, its key said to be elsewhere, and a token is asked for.
+        const plan = (await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue(local.id, 'home-local-1'), sessionId: 's', purpose: 'switch' }))!
+        expect(plan).toMatchObject({
+            sourceId: local.id,
+            ownGateway: false,
+            model: 'home-local-1',
+            launch: { claude: { sourceId: local.id, baseUrl: 'http://127.0.0.1:4000', keyHere: false }, relay: { sources: [local.id] } },
+        })
+        expect(h.tokens).toHaveLength(1)
+
+        // Home goes offline: the gateway is out of reach from work, and said to be so.
+        h.machines.set('m-home', machine('m-home', { active: false }))
+        expect((await h.service.listClaudeModels('m-work'))!.availableModels!.find((row) => row.sourceId === local.id)).toMatchObject({ available: false, unavailableReason: 'machine-offline' })
+        expect(await h.service.planFor({ machineId: 'm-work', agent: 'claude', model: claudeCatalogValue(local.id, 'home-local-1'), sessionId: 's', purpose: 'switch' })).toMatchObject({ sourceId: null, unavailable: { model: 'home-local-1', reasonCode: 'machine-offline' } })
+        expect(h.tokens).toHaveLength(1)
+
+        // On home itself it is its own gateway: the key is here, and no token is asked for.
+        h.machines.set('m-home', machine('m-home'))
+        const own = (await h.service.planFor({ machineId: 'm-home', agent: 'claude', model: claudeCatalogValue(local.id, 'home-local-1'), sessionId: 's-own' }))!
+        expect(own).toMatchObject({ sourceId: local.id, ownGateway: true, launch: { claude: { keyHere: true } } })
+        expect(own.launch?.relay).toBeUndefined()
+        expect(h.tokens).toHaveLength(1)
+
+        // It is on home's loopback address: only home can reach it, so only home tries it.
         expect([...new Set(h.probes.filter((call) => call.request.sources.some((source) => source.id === local.id)).map((call) => call.machineId))]).toEqual(['m-home'])
-        expect((await h.service.status()).catalog?.sources.find((source) => source.id === local.id)?.machineId).toBe('m-home')
+
+        // A gateway on the same loopback address of another machine is that machine's own: two gateways, two key holders.
+        h.reports['m-work'] = claudeOn('http://localhost:4000', ['work-local-1'])
+        await h.service.collectMachine('m-work')
+        const status = await h.service.status()
+        const pair = status.catalog!.sources.filter((source) => source.machineId !== undefined)
+        expect(pair.map((source) => [source.machineId, source.baseUrl]).sort()).toEqual([['m-home', 'http://127.0.0.1:4000'], ['m-work', 'http://localhost:4000']])
+        expect(pair.map((source) => source.id)).not.toContain(undefined)
+        expect(pair[0]!.id).not.toBe(pair[1]!.id)
+        expect(status.machines.find((row) => row.machineId === 'm-home')?.holds.claude).toBe(local.id)
+        expect(status.machines.find((row) => row.machineId === 'm-work')?.holds.claude).toBe(pair.find((source) => source.machineId === 'm-work')!.id)
     })
 
 describe('what the page can see', () => {
