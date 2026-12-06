@@ -312,7 +312,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "больше нет в списке"
+            "value" : "больше не в списке"
           }
         },
         "zh-Hans" : {
@@ -760,25 +760,25 @@
         }
       }
     },
-    "The model list cannot answer right now. Try again later, or pick one of this machine's own models for now." : {
+    "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own." : {
       "extractionState" : "manual",
       "localizations" : {
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "モデル一覧は今すぐ答えられません。少ししてからもう一度試すか、まずこのマシン独自のモデルを選んでください。"
+            "value" : "モデル一覧は今応答できません。少ししてからもう一度試すか、このマシン独自のモデルを選んでください。"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Список моделей сейчас недоступен. Попробуйте позже или пока выберите модель этого компьютера."
+            "value" : "Список моделей сейчас не может ответить. Попробуйте чуть позже или выберите собственную модель этой машины."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型清单这会儿答不了，稍后再试，或者先选这台机器自己的模型"
+            "value" : "模型清单这会儿答不了。稍后再试，或者先选这台机器自己的模型。"
           }
         }
       }
