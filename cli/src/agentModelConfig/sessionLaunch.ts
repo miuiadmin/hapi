@@ -55,9 +55,10 @@ export interface SessionLaunchSource {
 }
 
 /**
- * Read a plan from the runner's pipe, to its end: what was read, or `null`
- * when nothing was (the pipe closed empty), could not be (the pipe broke), or
- * is more than `maxBytes`. A failure is said in one line that quotes nothing.
+ * Read a plan from the runner's pipe, to its end: what was read; `''` when
+ * the pipe closed empty; `null` when it could not be read (the pipe broke)
+ * or is more than `maxBytes`. A failure is said in one line that quotes
+ * nothing — whether nothing coming is a failure is for the caller to say.
  */
 export async function readPlanFromInput(input: Readable, maxBytes: number = SESSION_LAUNCH_MAX_BYTES): Promise<string | null> {
     const chunks: Buffer[] = []
@@ -78,7 +79,7 @@ export async function readPlanFromInput(input: Readable, maxBytes: number = SESS
         logger.warn(`[model-launch] Starting without the hub's launch plan: it could not be read${typeof code === 'string' ? ` (${code})` : ''}`)
         return null
     }
-    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : null
+    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : ''
 }
 
 /**
@@ -103,6 +104,10 @@ export async function readSessionLaunch(source: SessionLaunchSource = {}): Promi
             // A keyboard is never read, whatever the environment says.
             if (!(input as { isTTY?: boolean }).isTTY) {
                 raw = await readPlanFromInput(input)
+                if (raw === '') {
+                    // The runner said the plan would be here and nothing came (it went before the write, or the write broke): said, not passed over in silence.
+                    logger.warn('[model-launch] Starting without the hub\'s launch plan: the runner said it would be on standard input, but nothing came')
+                }
             }
         } finally {
             // The mark is for this process alone: nothing it starts may take it for its own.

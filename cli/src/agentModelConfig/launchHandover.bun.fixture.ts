@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { applySpawnHardening } from '@/utils/spawnHappyCLI'
 import { handLaunchPlanToWrapper, launchPlanMark, launchPlanStdio } from './launchHandover'
 
@@ -93,6 +95,23 @@ const out: { [key: string]: unknown } = { runtime: `Bun ${Bun.version}` }
     await new Promise((resolve) => setTimeout(resolve, 1000))
     out.C = { pid: failed.pid ?? null, spawnError: String((error as { code?: unknown }).code) }
 }
+
+// E. and F. A runner of its own hands a 3 MB plan to a wrapper that starts reading 1.5 s later, then exits:
+// at once (E), or after waiting for the write to be flushed (F). What did the wrapper get?
+for (const [key, mode] of [['E', 'at-once'], ['F', 'wait']] as const) {
+    const outFile = join(import.meta.dir, `.handover-exit-${mode}.txt`)
+    rmSync(outFile, { force: true })
+    const runner = spawn(process.execPath, ['run', join(import.meta.dir, 'launchHandover.exit.fixture.ts'), mode, outFile], {
+        cwd: join(import.meta.dir, '..', '..'),
+        stdio: 'ignore',
+    })
+    const code = await new Promise<number | null>((resolve) => runner.once('exit', resolve))
+    // The wrapper reads after 1.5 s; give it time to finish and write what it got.
+    await new Promise((resolve) => setTimeout(resolve, existsSync(outFile) ? 0 : 5000))
+    out[key] = { runnerExit: code, wrapperGot: existsSync(outFile) ? Number(readFileSync(outFile, 'utf8')) : null }
+    rmSync(outFile, { force: true })
+}
+out.EExpected = Buffer.byteLength(JSON.stringify({ relay: { token: 'x'.repeat(3_000_000) } }))
 
 out.uncaught = uncaught
 console.log(JSON.stringify(out))

@@ -37,6 +37,13 @@ describe('the runner\'s side of the handover, on Bun (where the runners run)', (
         // C. A spawn that fails leaves nothing to answer for on the pipe.
         expect(report.C.pid).toBeNull()
         expect(report.C.spawnError).toBe('ENOENT')
+        // E. A runner that exits before the plan is flushed into a wrapper that reads later: the wrapper gets an empty or cut plan.
+        expect(report.E.runnerExit).toBe(0)
+        expect(report.E.wrapperGot).not.toBeNull()
+        expect(report.E.wrapperGot).toBeLessThan(report.EExpected)
+        // F. The same runner, waiting for the write to be flushed (capped): the wrapper gets the whole plan.
+        expect(report.F.runnerExit).toBe(0)
+        expect(report.F.wrapperGot).toBe(report.EExpected)
     }, 60_000)
 
     it('a write that breaks (3 MB into a pipe whose reader died a second ago) is said in one line that quotes no token', async () => {

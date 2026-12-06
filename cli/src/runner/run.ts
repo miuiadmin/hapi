@@ -54,7 +54,7 @@ import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
 import { HAPI_HUB_ENTRY_ENV } from '@/agentModelConfig/sessionLaunch';
-import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanMark, launchPlanStdio } from '@/agentModelConfig/launchHandover';
+import { handLaunchPlanToWrapper, hubEntriesForSession, launchPlanMark, launchPlanStdio, waitForLaunchHandovers } from '@/agentModelConfig/launchHandover';
 import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution';
 
 /**
@@ -2338,6 +2338,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
               // same machine id.
               logger.debug('[RUNNER RUN] Could not re-acquire runner lock after failed handoff; another process holds it. Exiting cleanly.');
               clearInterval(restartOnStaleVersionAndHeartbeat);
+              await waitForLaunchHandovers();
               process.exit(0);
               return;
             }
@@ -2348,6 +2349,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
           logger.debug('[RUNNER RUN] Handoff confirmed; clearing heartbeat and exiting cleanly');
           clearInterval(restartOnStaleVersionAndHeartbeat);
+          // Plans still being written into a wrapper's pipe go with this runner if it exits first.
+          await waitForLaunchHandovers();
           process.exit(0);
         }
       }
@@ -2406,6 +2409,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       // out-of-process watchdog against an unrelated process.
       clearRunnerHeartbeat();
       await releaseRunnerLock(runnerLockHandle);
+
+      // Plans still being written into a wrapper's pipe go with the runner if it exits first: waited for, a moment at most.
+      await waitForLaunchHandovers();
 
       logger.debug('[RUNNER RUN] Cleanup completed, exiting process');
       process.exit(0);

@@ -155,10 +155,15 @@ describe('sessionLaunch', () => {
         }
     })
 
-    it('no plan: an empty pipe (a runner with none to give, or one of the previous build) means no plan, and nothing is said', async () => {
-        expect(await fromRunner(undefined, {}, [])).toBeNull()
+    it('no plan: without the mark an empty pipe (a runner of the previous build) is no plan and nothing is said; with the mark and nothing coming, one line says so', async () => {
         expect(await fromOldRunner({})).toBeNull()
         expect(log.warn).not.toHaveBeenCalled()
+        // The runner said the plan would be on standard input — and nothing came (it went before the write, or the write broke): not silently "no plan".
+        const env: NodeJS.ProcessEnv = { OTHER: 'keep' }
+        expect(await fromRunner(undefined, env, [])).toBeNull()
+        expect(log.warn).toHaveBeenCalledOnce()
+        expect(String(log.warn.mock.calls[0]![0])).toMatch(/^\[model-launch\] Starting without the hub's launch plan: the runner said it would be on standard input, but nothing came$/)
+        expect(HAPI_MODEL_LAUNCH_VIA_STDIN_ENV in env).toBe(false)
     })
 
     it('without the runner\'s mark, standard input is not read: a pipe that never ends does not hold the wrapper up', async () => {

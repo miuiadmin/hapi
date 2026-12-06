@@ -54,8 +54,14 @@ export function handLaunchPlanToWrapper(
 ): void {
     const stdin = child.stdin
     if (!stdin) return
+    // Nothing of the plan is left in the pipe once this resolves; a runner that stops before waits for it (waitForLaunchHandovers).
+    let written = (): void => undefined
+    const flush = new Promise<void>((resolve) => { written = resolve })
+    unflushedHandovers.add(flush)
+    void flush.then(() => unflushedHandovers.delete(flush))
     let givenUp = false
     const giveUp = (why: string): void => {
+        written()
         if (givenUp) return
         givenUp = true
         log.warn(`[RUNNER RUN] The session's launch plan could not be handed over on the session's standard input (${why}); the session starts without a plan`)
@@ -80,13 +86,41 @@ export function handLaunchPlanToWrapper(
         return
     }
     try {
-        stdin.end(text, () => {
-            if (!stdin.writableFinished) giveUp('the pipe closed before the plan was written')
+        stdin.end(text, (error?: Error | null) => {
+            // Node: the callback gets the error. Bun (1.3.14, measured): no error, and the write is simply not finished.
+            if (error) giveUp(describe(error as NodeJS.ErrnoException))
+            else if (!stdin.writableFinished) giveUp('the pipe closed before the plan was written')
+            written()
         })
     } catch (error) {
         endThePipeAnyway()
         giveUp(describe(error as NodeJS.ErrnoException))
     }
+}
+
+/**
+ * How long a runner that is stopping waits, at most, for the plans it is
+ * still writing into wrappers' pipes. A runner that exits first leaves the
+ * wrapper an empty or cut plan (measured on Bun 1.3.14: nothing at all when
+ * it exits at once, the first 512 KB when it exits a moment later), and the
+ * session starts without one.
+ */
+export const DEFAULT_HANDOVER_FLUSH_WAIT_MS = 3_000
+
+/** The handovers whose write into a wrapper's pipe has not finished. */
+const unflushedHandovers = new Set<Promise<void>>()
+
+/**
+ * Wait, at most `maxWaitMs`, until every plan the runner is still writing
+ * into a wrapper's pipe is written. Says which it was.
+ */
+export async function waitForLaunchHandovers(maxWaitMs: number = DEFAULT_HANDOVER_FLUSH_WAIT_MS): Promise<'flushed' | 'timed out'> {
+    if (unflushedHandovers.size === 0) return 'flushed'
+    const timeout = new Promise<'timed out'>((resolve) => {
+        const timer = setTimeout(() => resolve('timed out'), maxWaitMs)
+        timer.unref?.()
+    })
+    return Promise.race([Promise.all([...unflushedHandovers]).then(() => 'flushed' as const), timeout])
 }
 
 /** An error's code, or its name: never its message, which may quote what was being written. */
