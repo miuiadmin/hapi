@@ -46,6 +46,8 @@ struct WebModelCatalogStringsTests {
         (ModelNoticeText.planStaleBody, "modelCatalog.planStale.body"),
         (ModelNoticeText.planStaleGatewayChanged, "modelCatalog.planStale.reason.gateway-changed"),
         (ModelNoticeText.planStalePushFailed, "modelCatalog.planStale.reason.push-failed"),
+        // … and what the create form says while the chosen model cannot be used.
+        (NewSessionCatalogs.modelOutOfReach, "newSession.model.outOfReach"),
     ]
 
     /// A sentence the web may not have written in every language yet:

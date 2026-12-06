@@ -425,6 +425,24 @@ final class NewSessionModel {
         )
     }
 
+    /// Why the chosen model cannot be created on now — its row is greyed
+    /// out, the hub would refuse the spawn — in the pickers' words; nil
+    /// when it can. Create waits while it is said (web
+    /// `chosenModelOutOfReach`).
+    var chosenModelOutOfReach: String? {
+        NewSessionLogic.chosenModelOutOfReach(options: modelOptions, selectedModel: form.model)
+    }
+
+    /// The same for under the picker, in the user's language.
+    var modelOutOfReachError: String? {
+        chosenModelOutOfReach.map {
+            String(
+                format: String(localized: String.LocalizationValue(NewSessionCatalogs.modelOutOfReach)),
+                LocalizedNoticeMapper.map($0)
+            )
+        }
+    }
+
     var modelsLoading: Bool {
         (form.agent == .claude && claudeModels == .loading)
             || (form.agent == .codex && codexModels == .loading)
@@ -549,6 +567,7 @@ final class NewSessionModel {
             && worktreeNameError == nil
             && !codexValidationPending
             && !agentModelsValidationPending
+            && chosenModelOutOfReach == nil
     }
 
     private var selectedMachine: Machine? {

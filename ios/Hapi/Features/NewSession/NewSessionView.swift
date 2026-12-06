@@ -355,6 +355,14 @@ struct NewSessionView: View {
                         .font(.footnote)
                     }
                 }
+                // The chosen model's row is greyed out: why, and Create
+                // waits for another pick.
+                if let error = model.modelOutOfReachError {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("new-session-model-out-of-reach")
+                }
             }
 
             if let options = model.effortOptions {
