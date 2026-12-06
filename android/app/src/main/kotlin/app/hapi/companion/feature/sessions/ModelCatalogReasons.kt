@@ -61,6 +61,6 @@ fun modelUnavailableReasonEn(reasonCode: String?): String = when (reasonCode) {
         "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway."
     "model-missing" -> "The gateway did not list this model last time"
     "catalog-unavailable" ->
-        "The model list can't be read right now. Try again later, or pick one of this machine's own models for now."
+        "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own."
     else -> "This machine can't use it"
 }
