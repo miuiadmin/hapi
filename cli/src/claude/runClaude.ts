@@ -12,6 +12,7 @@ import { isBotSession } from '@/modules/bot/replyVia';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile, rewriteHookSettingsEnv } from '@/modules/common/hooks/generateHookSettings';
 import { filterClaudeLaunchEnv, readSessionLaunch } from '@/agentModelConfig/sessionLaunch';
+import { sweepStaleSessionFiles } from '@/agentModelConfig/staleSessionFiles';
 import { onTurnAborted } from '@/agentModelConfig/turnAbort';
 import {
     SessionModelProxy,
@@ -72,6 +73,10 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     // started any other way, nothing is read. The hub's plan carries no key; the one thing it may need of
     // this machine (Claude Code's own key) is read into this process's memory here.
     const initialLaunch = await readSessionLaunch({ startedBy });
+    if (startedBy === 'runner') {
+        // Housekeeping: what wrappers that were killed left under the runner state dir (never throws, never waits).
+        void sweepStaleSessionFiles();
+    }
     const initialClaudeLaunchRawEnv = initialLaunch?.claude ? filterClaudeLaunchEnv(initialLaunch.claude.env) : undefined;
     // The hub's entries the runner named for this session (hub addresses, no secret): a call the entry it was
     // built for cannot take goes on to the next one.

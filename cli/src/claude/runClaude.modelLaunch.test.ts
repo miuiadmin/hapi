@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -7,6 +8,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { MessageQueue2 } from '@/utils/MessageQueue2'
+import { configuration } from '@/configuration'
 import { HAPI_HUB_ENTRY_ENV, HAPI_MODEL_LAUNCH_ENV } from '@/agentModelConfig/sessionLaunch'
 import { HAPI_HUB_ENTRIES_ENV } from '@/agentModelConfig/launchResolution'
 import { SessionModelProxy, type SessionModelProxyOptions } from '@/agentModelConfig/sessionProxy'
@@ -382,6 +384,37 @@ describe('runClaude model catalog launch plan', () => {
         expect(last.capabilities.modelRelay).toBe(true)
         expect(last.capabilities.terminal).toBe(true)
         expect(last.capabilities.conversationHistory).toBeDefined()
+    })
+
+    it('a wrapper the runner started sweeps what killed wrappers left behind; one started from a terminal leaves them', async () => {
+        // What a wrapper that was killed leaves: its hook settings files, named with its pid.
+        const gone = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid!
+        const hooksDir = join(configuration.happyHomeDir, 'tmp', 'hooks')
+        mkdirSync(hooksDir, { recursive: true })
+        const hookFile = join(hooksDir, `session-hook-${gone}.json`)
+        const localHookFile = join(hooksDir, `session-hook-local-${gone}.json`)
+        writeFileSync(hookFile, '{}')
+        writeFileSync(localHookFile, '{}')
+        try {
+            const fromTerminal = mkdtempSync(join(tmpdir(), 'hapi-claude-sweep-terminal-'))
+            dirs.push(fromTerminal)
+            await startWrapper({ workingDirectory: fromTerminal, startedBy: 'terminal', startingMode: 'remote' })
+            // Long enough for a sweep that should not have been asked for to have finished.
+            await new Promise((resolve) => setTimeout(resolve, 500))
+            expect(existsSync(hookFile)).toBe(true)
+            expect(existsSync(localHookFile)).toBe(true)
+
+            const fromRunner = mkdtempSync(join(tmpdir(), 'hapi-claude-sweep-runner-'))
+            dirs.push(fromRunner)
+            await startWrapper({ workingDirectory: fromRunner, startedBy: 'runner', startingMode: 'remote' })
+            await vi.waitFor(() => {
+                expect(existsSync(hookFile)).toBe(false)
+                expect(existsSync(localHookFile)).toBe(false)
+            }, { timeout: 5_000 })
+        } finally {
+            rmSync(hookFile, { force: true })
+            rmSync(localHookFile, { force: true })
+        }
     })
 
     it('says it cannot start from the hub\'s plan, nor relay, when the runner brought none (a terminal\'s wrapper says the same), however the hub row remembers it', async () => {

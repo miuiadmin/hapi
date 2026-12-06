@@ -18,6 +18,7 @@ import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig
 import { onTurnAborted } from '@/agentModelConfig/turnAbort'
 import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { hubEntriesFromEnv } from '@/agentModelConfig/launchResolution'
+import { sweepStaleSessionFiles } from '@/agentModelConfig/staleSessionFiles'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { logger } from '@/ui/logger'
 import type { AgentState, SessionPermissionMode } from '@/api/types'
@@ -58,6 +59,10 @@ export async function runDsh(opts: {
     // its environment, which the OS keeps readable for as long as the process lives — and ended it; started any
     // other way, nothing is read.
     const initialLaunch = await readSessionLaunch({ startedBy })
+    if (startedBy === 'runner') {
+        // Housekeeping: what wrappers that were killed left under the runner state dir (never throws, never waits).
+        void sweepStaleSessionFiles()
+    }
     // The hub's entries the runner named for this session (hub addresses, no secret): a call the entry it was
     // built for cannot take goes on to the next one.
     const hubEntries = hubEntriesFromEnv()

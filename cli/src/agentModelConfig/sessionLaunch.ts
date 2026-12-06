@@ -151,9 +151,14 @@ export function catalogDshOverlayPath(baseDir: string = join(configuration.happy
     return join(baseDir, 'catalog-dsh-overlay.yml')
 }
 
+/** Where the per-session DSH route tables live (one per session wrapper, removed when it closes). */
+export function catalogDshOverlaysDir(homeDir: string = configuration.happyHomeDir): string {
+    return join(homeDir, 'tmp', 'dsh-overlays')
+}
+
 /** Per-session private 0600 DSH overlay path (deleted on wrapper exit so concurrent sessions never collide). */
 export function perSessionCatalogDshOverlayPath(
-    tmpBaseDir: string = join(configuration.happyHomeDir, 'tmp', 'dsh-overlays')
+    tmpBaseDir: string = catalogDshOverlaysDir()
 ): string {
     return join(tmpBaseDir, `dsh-catalog-${process.pid}-${randomUUID().slice(0, 8)}.yml`)
 }
