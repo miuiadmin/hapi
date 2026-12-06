@@ -6531,8 +6531,10 @@ export class SyncEngine {
         const capabilities = running ? (await this.sessionCapabilities(session))?.capabilities : undefined
         if (running && capabilities?.modelRelay !== true) {
             if (!plan.ownGateway) {
+                // Why the process cannot: one the runner started is from before the catalog could give it such a
+                // plan; one opened from a local terminal was started without a plan at all.
                 throw new ModelUnavailableError(
-                    { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: 'session-started-before-catalog' },
+                    { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: session?.metadata?.startedBy === 'terminal' ? 'session-started-locally' : 'session-started-before-catalog' },
                     'in this session'
                 )
             }

@@ -589,4 +589,20 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(relayKnows(h, row.id)).toBe(true)
         })
     })
+
+    it('a session opened from a local terminal, whose process cannot be given another gateway, is refused for that reason', async () => {
+        const { engine, sourceAt, session } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        // `hapi resume` in a terminal starts a process without a plan; it says it cannot relay, and how it was started.
+        const local = session('resumed-in-a-terminal', 'claude', { startedBy: 'terminal' }, { modelRelay: false })
+        ;(engine.getSession(local.id) as { active: boolean }).active = true
+
+        await expect(engine.applySessionConfig(local.id, { model: `${workId}:shared-model` })).rejects.toMatchObject({ reasonCode: 'session-started-locally' })
+        // A process started by the runner from before the relay keeps the reason it had.
+        const old = session('started-by-an-old-runner', 'claude', { startedBy: 'runner' }, { modelRelay: false })
+        ;(engine.getSession(old.id) as { active: boolean }).active = true
+        await expect(engine.applySessionConfig(old.id, { model: `${workId}:shared-model` })).rejects.toMatchObject({ reasonCode: 'session-started-before-catalog' })
+    })
 })
