@@ -32,6 +32,7 @@ import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.apiErrorMessage
+import app.hapi.companion.feature.sessions.configChangeRefusal
 import app.hapi.companion.feature.sessions.CursorReopenGate
 import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.companion.feature.sessions.dialogRefusal
@@ -4837,7 +4838,7 @@ class ChatViewModel(
                 // web asks for the session again too — and say it was not
                 // confirmed, with a way to ask again (web `reportChangeNotConfirmed`).
                 runCatching { sessionStore.loadSessionDetail(sessionId) }
-                notice(ChatNotice.ChangeNotConfirmed(dialogRefusal(error)) { runConfigChange(optimistic, call) })
+                notice(ChatNotice.ChangeNotConfirmed(configChangeRefusal(error)) { runConfigChange(optimistic, call) })
             } finally {
                 configOpPending.value = false
             }

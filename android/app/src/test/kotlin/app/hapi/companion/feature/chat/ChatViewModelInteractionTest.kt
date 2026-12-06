@@ -2564,6 +2564,30 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
+    fun `a model switch the hub refused as unavailable is said with the hub's reason code, not its sentence`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "dsh", model = """["hapi-11111111","made-up-model"]"""))
+        harness.api.configFailure = ApiError(
+            status = 409,
+            code = "model_unavailable",
+            body = """{"error":"This model cannot be used on this machine (machine-offline)","code":"model_unavailable","reasonCode":"machine-offline"}""",
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        var notice: ChatNotice? = null
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        }
+        harness.viewModel.setModel("""["hapi-22222222","made-up-model"]""")
+        collector.join()
+
+        val said = assertIs<ChatNotice.ChangeNotConfirmed>(notice)
+        assertEquals(DialogRefusal.ModelUnavailable("machine-offline"), said.refusal)
+        // The session did not move.
+        assertEquals("""["hapi-11111111","made-up-model"]""", harness.sessionStore.currentDetail(IX_SESSION)?.model)
+    }
+
+    @Test
     fun `a setting the hub refused without a sentence of its own says the page's operation failed`() = runTest {
         val harness = InteractionHarness(this, detail(permissionMode = "default"))
         harness.api.configFailure = ApiError(500, body = "not json")
