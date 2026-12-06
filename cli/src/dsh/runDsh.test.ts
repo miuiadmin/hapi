@@ -373,7 +373,7 @@ describe('runDsh', () => {
         }
     })
 
-    it('advertises modelCatalogLaunch and modelRelay in the session capabilities when the runner brought a plan, keeping the other flags', async () => {
+    it('advertises modelCatalogLaunch and modelRelay in the session capabilities when the runner started it, keeping the other flags', async () => {
         harness.session.updateMetadata.mockClear()
         stubStdin([JSON.stringify({
             catalogRevision: 1,
@@ -390,13 +390,29 @@ describe('runDsh', () => {
         })
     })
 
-    it('says it cannot start from the hub\'s plan, nor relay, when the runner brought no plan (a wrapper started from a terminal says the same), replacing what the hub row remembers', async () => {
+    it('a wrapper the runner started says it can take the hub\'s plan even when none came at the start; one started from a terminal says it cannot — and what the hub row remembers is replaced', async () => {
         harness.session.updateMetadata.mockClear()
         await launchFresh()
 
         const mutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
         expect(mutators.length).toBeGreaterThan(0)
-        expect(mutators[0]({ capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'dsh' })).toEqual({
+        expect(mutators[0]({ capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false }, flavor: 'dsh' })).toEqual({
+            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
+            flavor: 'dsh',
+        })
+
+        // A terminal's wrapper (`hapi resume`) has no plan and never will: it runs on the machine's own route.
+        harness.session.updateMetadata.mockClear()
+        await runDsh({
+            existingSessionId: 'hapi-session-dsh',
+            resumeSessionId: 'dsh-session-1',
+            startedBy: 'terminal',
+            startingMode: 'remote',
+            workingDirectory: '/tmp/project'
+        })
+        const terminalMutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
+        expect(terminalMutators.length).toBeGreaterThan(0)
+        expect(terminalMutators[0]({ capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'dsh' })).toEqual({
             capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false },
             flavor: 'dsh',
         })

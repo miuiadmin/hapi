@@ -134,14 +134,19 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
     // This wrapper starts Claude Code from the hub's launch plan (gateway, key
     // and models go into the hook settings file), so the hub may attach one to
-    // a model change too — but only when the runner brought it a plan. A
-    // wrapper started from a terminal (`hapi resume`) has none: the session
-    // then runs on what the machine has, and the hub must not switch it to a
-    // gateway of another machine. Said either way, so that what a wrapper of
-    // before claimed for this session is replaced rather than left standing.
-    // Written first, before any turn or config change can arrive; the later
-    // capabilities write below spreads what is there, so the flags stay.
-    const startedFromHubPlan = initialLaunch !== null;
+    // a model change too. It is said by who started the wrapper, not by
+    // whether a plan came at the start: the runner does not always have one
+    // to give (the catalog is off for this machine, the plan could not be
+    // resolved, Claude's env is empty), and such a session must keep the
+    // right to be switched later — its wrapper takes the plan the hub pushes
+    // then. A wrapper started from a terminal (`hapi resume`) has no plan and
+    // never will: the session runs on what the machine has, and the hub must
+    // not switch it to a gateway of another machine. Said either way, so that
+    // what a wrapper of before claimed for this session is replaced rather
+    // than left standing. Written first, before any turn or config change can
+    // arrive; the later capabilities write below spreads what is there, so
+    // the flags stay.
+    const startedFromHubPlan = startedBy === 'runner';
     session.updateMetadata((metadata) => ({
         ...metadata,
         capabilities: { ...metadata.capabilities, modelCatalogLaunch: startedFromHubPlan, modelRelay: startedFromHubPlan }
