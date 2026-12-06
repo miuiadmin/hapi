@@ -1569,6 +1569,10 @@ export class SyncEngine {
 
         this.sessionCache.handleSessionEnd(payload)
         this.markSteerDispatchesUncertain(this.sessionCache.getSession(payload.sid))
+        // The process that reached other machines' gateways with the session's token is gone: the token goes
+        // with it (a later start gets a new one). Not on a handoff to a local terminal: the process taking
+        // over may be on the same token.
+        if (payload.reason !== 'handoff') this.modelRelay?.revokeSession(payload.sid)
         // ACP flavors (dsh, kimi, cursor, copilot, agy) emit no claude-style
         // ready event, so a turn whose thinking transition was never observed
         // stays open forever — production traces show a quarter of short-lived

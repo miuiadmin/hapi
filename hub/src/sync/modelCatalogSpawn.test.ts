@@ -280,4 +280,30 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect(engine.getSession(archived.id)).toMatchObject({ model: 'shared-model', metadata: { modelSourceId: workId } })
     })
 
+    it('a session whose process ended loses the token it reached other machines with; one handed to a local terminal keeps it', async () => {
+        const { engine, sourceAt, session, configured } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const relay = engine.getModelRelay()!
+        const live = session('relayed-live', 'claude')
+        ;(engine.getSession(live.id) as { active: boolean }).active = true
+        const callWith = (token: string) => relay.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}' }), 'claude', workId, '/v1/messages')
+        const token = async (): Promise<string> => {
+            ;(engine.getSession(live.id) as { active: boolean }).active = true
+            await engine.applySessionConfig(live.id, { model: `${workId}:shared-model` })
+            return ((configured.at(-1)!.extra as { launch: ModelLaunchPlan }).launch.relay!.token)
+        }
+
+        const first = await token()
+        expect((await callWith(first)).status).toBe(503)
+        engine.handleSessionEnd({ sid: live.id, time: Date.now(), reason: 'completed' })
+        expect((await callWith(first)).status).toBe(401)
+
+        // Handed off to a local terminal: the process that takes over may be using the same token.
+        const second = await token()
+        expect(second).not.toBe(first)
+        engine.handleSessionEnd({ sid: live.id, time: Date.now(), reason: 'handoff' })
+        expect((await callWith(second)).status).toBe(503)
+    })
 })
