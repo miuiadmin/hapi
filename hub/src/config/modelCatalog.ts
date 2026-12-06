@@ -140,33 +140,17 @@ function stripStoredKeys(value: unknown): number {
 }
 
 /**
- * Whether a model catalog was used on this hub: one is stored, or one was
- * stored and the owner switched it off (the marker, or the switch a version
- * before this one left without it). Once true it stays true: the hub never
- * clears it.
+ * Whether a model catalog was used on this hub: one is in the settings file
+ * (readable by this version or not), or one was and the owner switched it
+ * off (the marker, or the switch a version before this one left without
+ * it), or one was set aside as unreadable. Once true it stays true: the hub
+ * never clears it.
  */
 export function catalogWasUsed(settings: Settings): boolean {
-    return settings.modelCatalogUsed === true || settings.modelCatalogDisabled === true
-        || (settings.modelCatalogUnreadable?.length ?? 0) > 0 || catalogStoredInSettings(settings)
-}
-
-/** Whether a catalog is in the settings file the hub just read, as the service holds it once it loaded (`present`). */
-const catalogStoredIn = new WeakMap<Settings, boolean>()
-
-/**
- * Whether the model catalog is in charge on this hub, by what the settings
- * file says: a catalog is stored there. Asked of the very snapshot a reader
- * already holds, so two readers of one file cannot disagree about it — the
- * older per-machine configuration decides by this, not by which of them is
- * told first that the file was read.
- */
-export function catalogStoredInSettings(settings: Settings): boolean {
-    let stored = catalogStoredIn.get(settings)
-    if (stored === undefined) {
-        stored = settings.modelCatalog !== undefined && readModelCatalogFromSettings(settings) !== null
-        catalogStoredIn.set(settings, stored)
-    }
-    return stored
+    // A catalog is in the settings file whether this version can read it or not: one it cannot read, and could not
+    // even set aside, is a hub that had a catalog all the same — the older configuration stays off.
+    return settings.modelCatalogUsed === true || settings.modelCatalogDisabled === true || settings.modelCatalog !== undefined
+        || (settings.modelCatalogUnreadable?.length ?? 0) > 0
 }
 
 /** Cached read for hot paths (every spawn and every model list). The cache is refreshed on write. */

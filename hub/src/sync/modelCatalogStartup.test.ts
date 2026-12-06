@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
+import { setSettingsLockMaxAttemptsForTests } from '@hapi/protocol/settingsFileLock'
 import type { CollectModelSetupV2Response, ModelCatalog } from '@hapi/protocol/modelCatalog'
 import { readAgentModelConfig } from '../config/agentModelConfig'
 import { mergeCollectedSetup, takeStoredKeysOutOfCatalogOnStart, updateModelCatalog } from '../config/modelCatalog'
@@ -366,6 +367,38 @@ describe('the model catalog and the hub starting', () => {
                 await expect(engine.reapplyAgentModelConfig('m-first')).rejects.toBeInstanceOf(AgentModelConfigRetiredError)
             } finally {
                 engine.stop()
+            }
+        })
+
+        it('is not pushed, nor saved nor reapplied, while a catalog that cannot be read could not be set aside either: the hub had a catalog all the same', async () => {
+            if (process.getuid?.() === 0) return // root writes into a read-only directory anyway
+            const dir = tmpDir()
+            // A catalog this version cannot read (one field of the wrong type), and the older configuration beside it.
+            writeFileSync(getSettingsFile(dir), JSON.stringify({
+                agentModelConfig: OLDER_CONFIG,
+                modelCatalog: { revision: 1, updatedAt: 1, sources: [{ id: 'src_aaaaaaaa', name: 'Mine', baseUrl: 'https://gw.example.com', discoveredAt: 'not-a-number' }], models: [], machines: {} },
+            }))
+            __resetSettingsReadCacheForTests()
+            // The hub starts while its settings cannot be written: the catalog cannot be set aside.
+            chmodSync(dir, 0o500)
+            setSettingsLockMaxAttemptsForTests(2)
+            const spy = spyOn(console, 'error').mockImplementation(() => undefined)
+            const { engine, pushes, connect } = startHub(dir)
+            try {
+                await engine.getModelCatalog().ensureLoaded()
+                expect((await engine.getModelCatalog().status()).broken).toBe('unreadable-not-set-aside')
+                connect('m-first')
+                register(engine, 'm-first')
+                await delay(60)
+                expect(pushes).toEqual([])
+                await expect(engine.saveAgentModelConfig(dir, { defaults: { claude: { baseUrl: 'https://other.example.com', model: 'another-made-up-model' } } })).rejects.toBeInstanceOf(AgentModelConfigRetiredError)
+                await expect(engine.reapplyAgentModelConfig('m-first')).rejects.toBeInstanceOf(AgentModelConfigRetiredError)
+                expect(pushes).toEqual([])
+            } finally {
+                engine.stop()
+                spy.mockRestore()
+                chmodSync(dir, 0o700)
+                setSettingsLockMaxAttemptsForTests(undefined)
             }
         })
 
