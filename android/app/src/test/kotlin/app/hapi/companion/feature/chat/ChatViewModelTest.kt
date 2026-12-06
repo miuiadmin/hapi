@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat
 
+import app.hapi.companion.feature.chat.composer.AGENT_QUOTA_REFRESH_MS
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.ChatSettings
@@ -23,7 +24,10 @@ import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.AgentQuotaAccount
+import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.AgentStateRequest
+import app.hapi.protocol.wire.MachineAgentQuotasResponse
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.DecryptedMessage
@@ -396,6 +400,7 @@ internal class Harness(
     pipelineDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     headerMetadata: Flow<SessionHeaderMetadata> = flowOf(SessionHeaderMetadata()),
     chatPrefs: ChatPrefs? = null,
+    agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
     val lifecycleForeground: MutableStateFlow<Boolean> = MutableStateFlow(true),
 ) {
     val sessionStore = FakeSessionStore().apply { detailToLoad = detailSession() }
@@ -423,6 +428,7 @@ internal class Harness(
         headerMetadata = headerMetadata,
         lifecycleForeground = lifecycleForeground,
         chatPrefs = chatPrefs,
+        agentQuotas = agentQuotas,
     )
 }
 
@@ -1061,6 +1067,65 @@ class ChatViewModelTest {
         val after = harness.viewModel.uiState.first { it.header.asyncQuestions.isEmpty() }
         assertEquals(1, after.header.pendingRequestsCount)
         harness.viewModel.stop()
+    }
+
+    /**
+     * The quota chip's numbers (web `AgentQuotaStatus`): asked of the session's machine every two minutes while the conversation is
+     * open, and of no machine once it is closed; a first answer that fails shows nothing, one that fails later keeps the numbers.
+     */
+    @Test
+    fun `the quota chip's numbers are asked of the session's machine every two minutes, and stay when a later answer fails`() = runTest {
+        var fail = true
+        var asked = 0
+        val response = MachineAgentQuotasResponse(
+            accounts = listOf(
+                AgentQuotaAccount(
+                    agent = "codex", available = true, status = "ok",
+                    buckets = listOf(
+                        AgentQuotaBucket("5h window", 58.0, 42.0, 10_000, id = "a", window = "5h"),
+                        AgentQuotaBucket("Weekly (7d)", 36.6, 63.4, 90_000, id = "b", window = "weekly"),
+                    ),
+                ),
+            ),
+            fetchedAt = 1,
+        )
+        val harness = Harness(
+            this, ScriptedTransport(listOf("ok")),
+            agentQuotas = { machineId ->
+                asked += 1
+                check(machineId == "machine-1") { "asked of $machineId" }
+                if (fail) throw RuntimeException("offline") else response
+            },
+        )
+        harness.sessionStore.detailToLoad = detailSession().copy(
+            metadata = SessionMetadata(path = "/repo/app", host = "ref-local", flavor = "codex", machineId = "machine-1"),
+        )
+        harness.api.tailResponses += MessagesResponse(
+            listOf(agentMessage("latest", 10, 10_000, "latest")),
+            page("latest", true, nextBeforeAt = 10_000, nextBeforeSeq = 10),
+        )
+        harness.viewModel.start()
+        harness.viewModel.uiState.first { it.blocks.isNotEmpty() }
+        runCurrent()
+        assertEquals(1, asked)
+        assertNull(harness.viewModel.agentQuotaBuckets.value, "a first answer that fails shows nothing")
+
+        fail = false
+        advanceTimeBy(AGENT_QUOTA_REFRESH_MS)
+        runCurrent()
+        assertEquals(2, asked)
+        assertEquals(listOf("a", "b"), harness.viewModel.agentQuotaBuckets.value?.map { it.id })
+
+        fail = true
+        advanceTimeBy(AGENT_QUOTA_REFRESH_MS)
+        runCurrent()
+        assertEquals(3, asked)
+        assertEquals(listOf("a", "b"), harness.viewModel.agentQuotaBuckets.value?.map { it.id }, "a later answer that fails keeps the numbers")
+
+        harness.viewModel.stop()
+        advanceTimeBy(AGENT_QUOTA_REFRESH_MS * 2)
+        runCurrent()
+        assertEquals(3, asked, "nothing is asked once the conversation is closed")
     }
 
     @Test

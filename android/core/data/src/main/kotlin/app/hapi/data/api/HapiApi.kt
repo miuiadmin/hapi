@@ -38,6 +38,7 @@ import app.hapi.protocol.wire.HapiJson
 import app.hapi.protocol.wire.HubHealthResponse
 import app.hapi.protocol.wire.KimiModelsResponse
 import app.hapi.protocol.wire.ListDirectoryResponse
+import app.hapi.protocol.wire.MachineAgentQuotasResponse
 import app.hapi.protocol.wire.MachineListDirectoryRequest
 import app.hapi.protocol.wire.MachineListDirectoryResponse
 import app.hapi.protocol.wire.MachinePathsExistsRequest
@@ -1409,6 +1410,18 @@ class HapiApi internal constructor(
 
     suspend fun getUsageQuotas(refresh: Boolean = false): UsageQuotasResponse {
         val target = url("api", "usage", "quotas")
+        if (refresh) target.addQueryParameter("refresh", "1")
+        return request("GET", target.build())
+    }
+
+    /**
+     * `GET /api/machines/{id}/agent-quotas` — one machine's accounts (web
+     * `getMachineAgentQuotas`). The hub asks that machine's runner for it,
+     * which takes seconds: callers poll it rarely and keep what they had
+     * when it fails. 409 `runner_upgrade_required` for a runner that cannot.
+     */
+    suspend fun getMachineAgentQuotas(machineId: String, refresh: Boolean = false): MachineAgentQuotasResponse {
+        val target = url("api", "machines", machineId, "agent-quotas")
         if (refresh) target.addQueryParameter("refresh", "1")
         return request("GET", target.build())
     }

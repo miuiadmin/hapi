@@ -907,6 +907,9 @@
     <string name="chat_goal_banner_cleared">ゴールモードが終了しました</string>
     <string name="chat_async_questions_title">返信待ち</string>
     <string name="chat_async_questions_hint">任意の質問です。エージェントは作業を続けられます。ここで返信するか、不要な質問は閉じてください。</string>
+    <string name="chat_quota_used">%1$d%% 使用済み</string>
+    <string name="chat_quota_resets_in">%1$s 後にリセット</string>
+    <string name="chat_quota_resets_soon">まもなくリセット</string>
     <string name="chat_concise_view_enable">簡易表示：自分のメッセージと最終回答のみ表示</string>
     <string name="chat_concise_view_disable">会話をすべて表示</string>
     <string name="settings_chat_concise_view">簡易表示</string>

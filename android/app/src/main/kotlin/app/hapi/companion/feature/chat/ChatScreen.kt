@@ -668,6 +668,7 @@ internal fun ChatScreen(
                                 backgroundTasks = state.header.backgroundTaskCount,
                                 restoring = reopenPending,
                                 contextUsage = state.contextUsage,
+                                quotaBuckets = viewModel.agentQuotaBuckets.collectAsState().value,
                                 effortLabel = effortStatusLabel(configState.flavor, configState.effort),
                                 fastMode = configState.flavor == "codex" &&
                                     SessionConfigSections.isFastServiceTier(configState.serviceTier),
