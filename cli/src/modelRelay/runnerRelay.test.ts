@@ -451,6 +451,24 @@ describe('startRunnerRelay', () => {
             }
         })
 
+        it('the runner starting while its own socket comes up on the entry the relay socket is still connecting to: the relay socket is not started over, and nothing says the entry changed', async () => {
+            const keys = keyStore([])
+            // /health answers at once: the hub has the relay socket.
+            health.reply = () => Promise.resolve(Response.json({ status: 'ok', capabilities: { modelRelay: true } }))
+            const { relay } = startRelay(keys, 'machine-1', { healthFetch: health.fetch })
+            await vi.waitFor(() => expect(sockets).toHaveLength(1))
+            expect(sockets[0]!.url).toBe('wss://hub.example.com/api/runner-relay?machineId=machine-1')
+            // The runner's own socket connects a moment later, on that same entry (the usual order at a start: /health is the quicker answer).
+            relay.hubSocket('connected', 'https://hub.example.com')
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            expect(sockets).toHaveLength(1)
+            expect(sockets[0]!.closeCalls).toBe(0)
+            expect(audits().filter((audit) => audit.event === 'reopened')).toEqual([])
+            // And it opens as it was going to.
+            sockets[0]!.open()
+            expect(relay.connected()).toBe(true)
+        })
+
         it('looks at the hub\'s /health before it tries: a hub that says it has no relay socket is not tried until a later look; one that answers nothing usable is tried as always', async () => {
             vi.useFakeTimers()
             try {

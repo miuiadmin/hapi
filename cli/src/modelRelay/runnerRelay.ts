@@ -405,11 +405,14 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         const headers = { authorization: `Bearer ${token}` }
         const socket = deps.socketFactory ? deps.socketFactory(relaySocketUrlFor(entry, MACHINE), headers) : new WebSocket(relaySocketUrlFor(entry, MACHINE), { headers })
         socket.binaryType = 'arraybuffer'
+        // Known from the moment the socket is made, not only once it opens: the runner's own socket
+        // connecting meanwhile (the usual order at a start — /health is the quicker answer) must not
+        // take a socket still connecting for one made for another entry.
+        openedFor = entry
+        openedAfterDowns = hubDownCount
         socket.onopen = () => {
             attempt = 0
             refused = 0
-            openedFor = entry
-            openedAfterDowns = hubDownCount
             heard()
             // The hub registers every token it still knows on a socket that opens. What this runner
             // remembered from before — of which a token withdrawn while the socket was gone, a word
