@@ -263,4 +263,21 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect(fallbackNote(engine, row.id)).toBeUndefined()
         expect(engine.getSession(row.id)?.metadata?.modelSourceId).toBe(homeId)
     })
+
+    it('a session that is not running can be set to another machine\'s model before it is ever opened', async () => {
+        const { engine, sourceAt, session, configured } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        // Archived before the catalog existed, or just imported: no process of this build has run for it yet.
+        const archived = session('archived-long-ago', 'claude', {}, { modelCatalogLaunch: undefined, modelRelay: undefined })
+        delete (engine.getSession(archived.id)!.metadata as Record<string, unknown>).capabilities
+        expect(engine.getSession(archived.id)?.active).toBe(false)
+
+        await engine.applySessionConfig(archived.id, { model: `${workId}:shared-model` })
+        // Only stored: nothing is sent to a process, and the next start plans the gateway afresh.
+        expect(configured).toHaveLength(0)
+        expect(engine.getSession(archived.id)).toMatchObject({ model: 'shared-model', metadata: { modelSourceId: workId } })
+    })
+
 })

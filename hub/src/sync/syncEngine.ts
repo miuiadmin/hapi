@@ -6391,8 +6391,11 @@ export class SyncEngine {
         // still works; one of another gateway is refused.
         // A process that has not said yet what it can do (it does so a moment after the session is active) is
         // waited for briefly: a pick that comes right after the session opened is not to be refused for that.
-        const capabilities = (await this.sessionCapabilities(session))?.capabilities
-        if (capabilities?.modelRelay !== true) {
+        // A session that is not running has no process whose build could matter — nothing is sent to one, and the
+        // next process is started from the plan. Only a running one is asked what it can do.
+        const running = session?.active === true
+        const capabilities = running ? (await this.sessionCapabilities(session))?.capabilities : undefined
+        if (running && capabilities?.modelRelay !== true) {
             if (!plan.ownGateway) {
                 throw new ModelUnavailableError(
                     { model: plan.fallback?.from ?? String(config.model ?? ''), reasonCode: 'session-started-before-catalog' },
