@@ -156,6 +156,11 @@ android {
         // Robolectric specimens resolve fonts, drawables and strings.
         unitTests.isIncludeAndroidResources = true
         unitTests.all { test ->
+            // Gradle gives a test JVM 512 MB unless told otherwise. By the end of
+            // this suite about as much is still alive (507 MB after a full
+            // collection on 2026-12-06, 2,357 tests), and on the fork's CI the
+            // last tests began to die of it. A gigabyte leaves room to grow.
+            test.maxHeapSize = "1g"
             // Chat pipeline smoke tests replay golden fixtures from the repo
             // root (same wiring as :core:protocol / :core:data).
             test.systemProperty(
