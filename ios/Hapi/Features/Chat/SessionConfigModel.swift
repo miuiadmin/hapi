@@ -69,9 +69,20 @@ final class SessionConfigModel {
         if mode != permission { interactor.setPermissionMode(mode) }
     }
 
+    /// A row this machine cannot use stays listed but must not be picked
+    /// (the hub would refuse it; the web disables the row too).
     func selectModel(_ value: String?) {
-        guard !isApplying, config.modelOptions?.contains(where: { $0.value == value }) == true else { return }
+        guard !isApplying,
+              let option = config.modelOptions?.first(where: { $0.value == value }),
+              !option.disabled
+        else { return }
         if value != currentModel { interactor.setModel(value) }
+    }
+
+    /// The model rows bucketed by gateway for the menu's section titles
+    /// (web `ModelSelector`); the rows without a gateway come first.
+    var modelGroups: [OptionGroup<CatalogOption>] {
+        ModelCatalog.grouped(config.modelOptions ?? [])
     }
 
     func selectCollaborationMode(_ mode: CodexCollaborationMode) {

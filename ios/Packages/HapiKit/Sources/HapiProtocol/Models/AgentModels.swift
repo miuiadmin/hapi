@@ -17,6 +17,17 @@ public struct AgentModelSummary: Codable, Equatable, Sendable {
     public var reasoning: Bool?
     /// Pi: thinking level → provider value; `null` marks an unsupported level.
     public var thinkingLevelMap: [String: String?]?
+    /// Set once the hub's model catalog answered (`catalogRevision`): the
+    /// gateway the model lives on, and whether this machine can use it —
+    /// `false` = listed but greyed out, `unavailableReason` (a code, see
+    /// ``ModelCatalogText/unavailableReason(_:)``) saying why. Absent on
+    /// rows from an older hub or the runner's own list.
+    public var sourceId: String?
+    public var sourceName: String?
+    public var available: Bool?
+    public var unavailableReason: String?
+    /// The model the session is on right now.
+    public var isCurrent: Bool?
 
     public init(
         modelId: String,
@@ -24,7 +35,12 @@ public struct AgentModelSummary: Codable, Equatable, Sendable {
         provider: String? = nil,
         reasoningEfforts: [AgentReasoningEffortOption]? = nil,
         reasoning: Bool? = nil,
-        thinkingLevelMap: [String: String?]? = nil
+        thinkingLevelMap: [String: String?]? = nil,
+        sourceId: String? = nil,
+        sourceName: String? = nil,
+        available: Bool? = nil,
+        unavailableReason: String? = nil,
+        isCurrent: Bool? = nil
     ) {
         self.modelId = modelId
         self.name = name
@@ -32,6 +48,11 @@ public struct AgentModelSummary: Codable, Equatable, Sendable {
         self.reasoningEfforts = reasoningEfforts
         self.reasoning = reasoning
         self.thinkingLevelMap = thinkingLevelMap
+        self.sourceId = sourceId
+        self.sourceName = sourceName
+        self.available = available
+        self.unavailableReason = unavailableReason
+        self.isCurrent = isCurrent
     }
 }
 
@@ -60,6 +81,9 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
     public var currentModelId: String?
     /// Grok: `false` disables the `auto` permission mode.
     public var autoPermissionModeSupported: Bool?
+    /// Present when the list came from the hub's model catalog: the rows
+    /// then carry their gateway and reachability (`sourceName`, `available`).
+    public var catalogRevision: Int?
     public var error: String?
 
     public init(
@@ -68,7 +92,8 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
         cliModelSkus: [AgentModelSummary]? = nil,
         currentModelId: String? = nil,
         autoPermissionModeSupported: Bool? = nil,
-        error: String? = nil
+        error: String? = nil,
+        catalogRevision: Int? = nil
     ) {
         self.success = success
         self.availableModels = availableModels
@@ -76,6 +101,7 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
         self.currentModelId = currentModelId
         self.autoPermissionModeSupported = autoPermissionModeSupported
         self.error = error
+        self.catalogRevision = catalogRevision
     }
 }
 

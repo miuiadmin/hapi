@@ -616,6 +616,11 @@ final class NewSessionModel {
     }
 
     func setModel(_ model: String) {
+        // A row this machine cannot use stays listed but must not be picked:
+        // the hub would open the session elsewhere or refuse every call.
+        if let options = modelOptions, options.contains(where: { $0.value == model && $0.disabled }) {
+            return
+        }
         form.model = model
         if form.agent == .codex {
             form = reconcileCodexSelections(form)

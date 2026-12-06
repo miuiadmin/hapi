@@ -4,10 +4,27 @@ import Foundation
 public struct NewSessionOption: Equatable, Hashable, Sendable {
     public let value: String
     public let label: String
+    /// The gateway (hub catalog `sourceName`) the row is listed under — the
+    /// picker draws it as a section title. Nil = ungrouped.
+    public let group: String?
+    /// Listed but not usable on this machine (`available == false`): the row
+    /// stays visible, greyed out, and must not be selectable.
+    public let disabled: Bool
+    /// Why, in words (``ModelCatalogText/unavailableReason(_:)``), when `disabled`.
+    public let disabledReason: String?
 
-    public init(value: String, label: String) {
+    public init(
+        value: String,
+        label: String,
+        group: String? = nil,
+        disabled: Bool = false,
+        disabledReason: String? = nil
+    ) {
         self.value = value
         self.label = label
+        self.group = group
+        self.disabled = disabled
+        self.disabledReason = disabledReason
     }
 }
 

@@ -77,11 +77,30 @@ public enum AgentModelCatalog {
         return listedModels(response, flavor: flavor).first { modelValue($0, flavor: flavor) == value }
     }
 
+    /// What a catalog row says about its gateway and its reachability once
+    /// the hub's model catalog answered (`catalogRevision`, web
+    /// `buildDshCatalogPickerOptions`): the gateway as the row's group, and
+    /// `available == false` as disabled with the reason in words. Before the
+    /// catalog answers the rows stay bare, whatever their fields say.
+    private static func catalogAccess(
+        _ model: AgentModelSummary,
+        response: AgentModelsResponse
+    ) -> (group: String?, disabled: Bool, disabledReason: String?) {
+        guard response.catalogRevision != nil else { return (nil, false, nil) }
+        let disabled = model.available == false
+        return (
+            model.sourceName,
+            disabled,
+            disabled ? ModelCatalogText.unavailableReason(model.unavailableReason) : nil
+        )
+    }
+
     // MARK: - New session
 
     /// Model rows for the create form: a Default (`auto`) row, labelled
-    /// "Auto" for copilot and cursor, then the catalog. OpenCode marks the
-    /// agent's own default.
+    /// "Auto" for copilot and cursor, then the catalog — grouped by gateway,
+    /// with the rows this machine cannot use disabled once the hub's model
+    /// catalog answered. OpenCode marks the agent's own default.
     public static func newSessionModelOptions(
         flavor: AgentFlavor,
         response: AgentModelsResponse
@@ -95,7 +114,14 @@ public enum AgentModelCatalog {
             if flavor == .opencode, model.modelId == response.currentModelId {
                 label += " (default)"
             }
-            return NewSessionOption(value: modelValue(model, flavor: flavor), label: label)
+            let access = catalogAccess(model, response: response)
+            return NewSessionOption(
+                value: modelValue(model, flavor: flavor),
+                label: label,
+                group: access.group,
+                disabled: access.disabled,
+                disabledReason: access.disabledReason
+            )
         }
     }
 
@@ -188,14 +214,24 @@ public enum AgentModelCatalog {
 
     /// In-session model rows (web `getModelOptionsForFlavor`). `nil` clears
     /// to the agent default where the flavor offers that; opencode, agy and
-    /// pi only switch between listed models. Empty hides the picker.
+    /// pi only switch between listed models. Empty hides the picker. Once
+    /// the hub's model catalog answered, each row carries its gateway as its
+    /// group and the rows this machine cannot use are disabled with the
+    /// reason (web `buildDshCatalogPickerOptions`).
     public static func sessionModelOptions(
         flavor: AgentFlavor,
         response: AgentModelsResponse,
         currentModel: String?
     ) -> [CatalogOption] {
         let rows = listedModels(response, flavor: flavor).map { model in
-            CatalogOption(value: modelValue(model, flavor: flavor), label: modelLabel(model, flavor: flavor))
+            let access = catalogAccess(model, response: response)
+            return CatalogOption(
+                value: modelValue(model, flavor: flavor),
+                label: modelLabel(model, flavor: flavor),
+                group: access.group,
+                disabled: access.disabled,
+                disabledReason: access.disabledReason
+            )
         }
         let options: [CatalogOption]
         switch flavor {

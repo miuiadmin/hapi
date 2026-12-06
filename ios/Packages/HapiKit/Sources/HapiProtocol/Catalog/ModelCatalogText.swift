@@ -1,0 +1,33 @@
+import Foundation
+
+/// Why a model of the hub's catalog cannot be used where the session runs,
+/// in plain words — the package layer's English (it stays language-free;
+/// the app maps these exact strings to `Localizable.xcstrings`). A port of
+/// the web's `formatModelUnavailableReason` and `modelSwitchRefusalMessage`
+/// (`web/src/lib/modelCatalogLabels.ts`).
+public enum ModelCatalogText {
+    /// `http-401` / `http-403`: the gateway refused the machine's key.
+    public static let badKey = "Wrong key"
+    /// `network` / `timeout`: the machine could not reach the gateway.
+    public static let unreachable = "This machine can't connect"
+    /// Everything else, including `no-key` and `not-mounted`.
+    public static let unavailable = "This machine can't use it"
+    /// `machine-offline`: the gateway's key is on another machine, and no
+    /// machine holding one is connected.
+    public static let machineOffline = "That machine is offline"
+    /// `machine-old-runner`: a machine holding the key is connected, but its
+    /// hapi is of a build that cannot make the call.
+    public static let machineOldRunner = "That machine's hapi needs an update"
+
+    /// The words for a catalog row's `unavailableReason` code. A code this
+    /// build does not know falls back to the plain "cannot use it".
+    public static func unavailableReason(_ reasonCode: String?) -> String {
+        switch reasonCode {
+        case "http-401", "http-403": return badKey
+        case "network", "timeout": return unreachable
+        case "machine-offline": return machineOffline
+        case "machine-old-runner": return machineOldRunner
+        default: return unavailable
+        }
+    }
+}

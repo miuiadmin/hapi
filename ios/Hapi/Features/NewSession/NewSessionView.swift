@@ -470,10 +470,34 @@ struct NewSessionView: View {
         selection: Binding<String>
     ) -> some View {
         Picker(title, selection: selection) {
-            ForEach(options, id: \.value) { option in
-                Text(option.label).tag(option.value)
+            // Catalog rows sit under their gateway's name (a section title,
+            // web `ModelSelector`); a row this machine cannot use stays
+            // listed, greyed out, with the reason beside it.
+            ForEach(ModelCatalog.grouped(options), id: \.name) { group in
+                if let name = group.name {
+                    Section {
+                        ForEach(group.options, id: \.value) { option in
+                            optionRow(option)
+                        }
+                    } header: {
+                        Text(verbatim: name)
+                    }
+                } else {
+                    ForEach(group.options, id: \.value) { option in
+                        optionRow(option)
+                    }
+                }
             }
         }
+    }
+
+    private func optionRow(_ option: NewSessionOption) -> some View {
+        // The package hands the reason over in English; the catalog has it
+        // in the user's language.
+        let reason = option.disabledReason.map { " — \(LocalizedNoticeMapper.map($0))" } ?? ""
+        return Text(option.label + reason)
+            .tag(option.value)
+            .disabled(option.disabled)
     }
 
     // MARK: - Create

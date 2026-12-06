@@ -189,10 +189,23 @@ struct SessionConfigView: View {
                     if let current = model.unlistedModelOption {
                         Text(verbatim: current.label).tag(current.value).disabled(true)
                     }
-                    ForEach(model.config.modelOptions ?? [], id: \.value) { option in
-                        Text(verbatim: option.label)
-                            .tag(option.value)
-                            .accessibilityIdentifier("session-config-model-\(option.value ?? "default")")
+                    // Catalog rows sit under their gateway's name (a
+                    // section title); a row this machine cannot use stays
+                    // listed, greyed out, with the reason beside it.
+                    ForEach(model.modelGroups, id: \.name) { group in
+                        if let name = group.name {
+                            Section {
+                                ForEach(group.options, id: \.value) { option in
+                                    modelOption(option)
+                                }
+                            } header: {
+                                Text(verbatim: name)
+                            }
+                        } else {
+                            ForEach(group.options, id: \.value) { option in
+                                modelOption(option)
+                            }
+                        }
                     }
                 }
                 .pickerStyle(.inline)
@@ -216,6 +229,16 @@ struct SessionConfigView: View {
                     .accessibilityIdentifier("session-config-model-unavailable")
             }
         }
+    }
+
+    private func modelOption(_ option: CatalogOption) -> some View {
+        // The package hands the reason over in English; the catalog has it
+        // in the user's language.
+        let reason = option.disabledReason.map { " — \(LocalizedNoticeMapper.map($0))" } ?? ""
+        return Text(verbatim: option.label + reason)
+            .tag(option.value)
+            .disabled(option.disabled)
+            .accessibilityIdentifier("session-config-model-\(option.value ?? "default")")
     }
 
     @ToolbarContentBuilder
