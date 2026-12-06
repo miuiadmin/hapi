@@ -259,6 +259,40 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
         expect(fallbackNote(engine, id)).toMatchObject({ from: `${workId}:shared-model`, fromSourceId: workId, to: 'shared-model', toSourceId: homeId, reasonCode: 'machine-offline' })
     })
 
+    it('a session reopened onto another model while the gateway was away starts on its own model again once the gateway is back', async () => {
+        const { engine, sourceAt, session, spawns, workOffline, workOnline } = make()
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-work')
+        const workId = await sourceAt(WORK)
+        const homeId = await sourceAt(HOME)
+        const row = session('unique-then-back', 'claude')
+        await engine.applySessionConfig(row.id, { model: `${workId}:work-only` })
+        const reopen = async () => {
+            ;(engine.getSession(row.id) as { active: boolean }).active = false
+            return await engine.resumeSession(row.id, 'default')
+        }
+
+        // Reopened while the other machine is away: it runs on the home gateway's default, and the row says so.
+        workOffline()
+        expect((await reopen()).type).toBe('success')
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'home-only' } })
+        expect(fallbackNote(engine, row.id)).toMatchObject({ from: 'work-only', fromSourceId: workId, to: 'home-only', toSourceId: homeId })
+        // The wrapper's first keepalive reports the model it was in fact started on, in the agent's own words.
+        engine.handleSessionAlive({ sid: row.id, time: Date.now(), model: 'home-only' })
+
+        // Still away, opened again: the same replacement, and the note stays.
+        expect((await reopen()).type).toBe('success')
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: homeId, env: { ANTHROPIC_MODEL: 'home-only' } })
+        expect(fallbackNote(engine, row.id)).toMatchObject({ from: 'work-only', fromSourceId: workId })
+
+        // The other machine is back and the session is opened again: it is the session on `work-only` again.
+        workOnline()
+        expect((await reopen()).type).toBe('success')
+        expect(lastSpawn(spawns()).launch?.claude).toMatchObject({ sourceId: workId, env: { ANTHROPIC_MODEL: 'work-only' } })
+        expect(fallbackNote(engine, row.id)).toBeUndefined()
+        expect(engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workId)
+    })
+
     it('picking a model for the session clears the note', async () => {
         const { engine, sourceAt, session, workOffline } = make()
         await engine.getModelCatalog().collectMachine('m-home')

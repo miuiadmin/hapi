@@ -6731,6 +6731,19 @@ export class SyncEngine {
     }
 
     /**
+     * The model a session is reopened on. One that was last started on another
+     * model than its own, because the gateway of its own was away, is opened
+     * on its own model again: the gateway may be back by now, and the catalog
+     * says which it is — when it is still away, the session starts on the
+     * replacement once more and the note stays. `session.model` holds what the
+     * process last reported, which is the replacement's name by then; the note
+     * is the one place the session's own model is left.
+     */
+    private modelToReopenWith(sessionId: string): string | undefined {
+        return this.sessionCache.getSession(sessionId)?.metadata?.modelFallback?.from || undefined
+    }
+
+    /**
      * A session that was just started says which gateway of the catalog its
      * process runs on — the same field a model switch writes. Without it the
      * row keeps only the agent's own model string once the first keepalive
@@ -6742,6 +6755,12 @@ export class SyncEngine {
         if (!session) return
         // However this start went, the process runs on the catalog's answer of now.
         this.sessionCache.setModelPlanStale(sessionId, null)
+        if (!plan?.fallback && session.metadata?.modelFallback?.from && session.metadata.modelFallback.from !== session.model) {
+            // Started on its own model again: the row says that model again, and not the replacement the last process
+            // reported — also before this process has said a word.
+            this.sessionCache.applySessionConfig(sessionId, { model: session.metadata.modelFallback.from })
+            session.model = session.metadata.modelFallback.from
+        }
         if (plan?.fallback) {
             // The session could not be started on the model it is on. The row keeps saying which model that is
             // and which gateway it belongs to; this says what runs instead, so that nobody takes a task that
@@ -7931,7 +7950,7 @@ export class SyncEngine {
                 targetMachine.id,
                 directory,
                 flavor,
-                session.model ?? undefined,
+                this.modelToReopenWith(access.sessionId) ?? session.model ?? undefined,
                 session.modelReasoningEffort ?? undefined,
                 undefined,
                 undefined,
