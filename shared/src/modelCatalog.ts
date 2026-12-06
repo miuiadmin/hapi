@@ -648,12 +648,80 @@ export const ModelCallAuditRowSchema = z.object({
     end: z.enum(['ok', 'cancelled', 'error', 'refused']),
     /** Why it did not end well, in a few words that name no secret. */
     reason: z.string().max(256).nullable(),
+    /**
+     * The same as a code, for the settings page to put in its own words: one of
+     * `MODEL_CALL_REASON_CODES`, or `gateway-<the status>` when the gateway answered 4xx or 5xx
+     * (the hub's sentence is `the gateway answered <the status>`). `null` when the call went well.
+     * Absent in rows the hub kept before it had codes.
+     */
+    reasonCode: z.string().max(64).regex(/^[a-z0-9-]+$/).nullable().optional(),
+    /**
+     * What the gateway answered, as the holder's head frame said; `null` when nothing was heard
+     * from it (the call was refused, or failed on the way). Absent in rows the hub kept before it
+     * kept this.
+     */
+    status: z.number().int().min(100).max(599).nullable().optional(),
     bytesIn: z.number().int(),
     bytesOut: z.number().int(),
     ms: z.number().int(),
 }).strict()
 
 export type ModelCallAuditRow = z.infer<typeof ModelCallAuditRowSchema>
+
+/**
+ * Why a call through the hub's entry ended as it did, for the settings page to put in its own
+ * words (`ModelCallAuditRow.reasonCode`; `reason` stays the hub's English sentence). A gateway
+ * that answered 4xx or 5xx has a code of its own, `gateway-<the status>`, which is not listed
+ * here: a page matches it by its prefix. A refused call was refused before anything was sent to
+ * a runner; the others are calls that began.
+ */
+export const MODEL_CALL_REASON_CODES = [
+    // Refused.
+    /** No session token came with the call. */
+    'no-token',
+    /** The token is none any live session was given. */
+    'token-unknown',
+    /** The session's token was idle for longer than it stays good. */
+    'token-expired',
+    /** The session was not given that gateway. */
+    'gateway-not-given',
+    /** The catalog has no such gateway. */
+    'gateway-unknown',
+    /** The request is larger than `MODEL_RELAY_MAX_BODY_BYTES`. */
+    'body-too-large',
+    /** No machine holding the gateway's key is online. */
+    'holder-offline',
+    /** A machine holding the key is online, but its runner's relay socket to the hub is not connected. */
+    'holder-relay-disconnected',
+    /** No holder is connected, and the hub cannot say whether the machine is online. */
+    'holder-not-connected',
+    // Begun, and ended as an error.
+    /** The runner does not know the session's token: its registration never reached it. */
+    'runner-not-admitted',
+    /** The runner holds no key for the gateway. */
+    'runner-no-key',
+    /** The runner could not reach the gateway: nothing answered. */
+    'gateway-unreachable',
+    /** The runner could not reach the gateway: it timed out. */
+    'gateway-unreachable-timeout',
+    /** The runner could not reach the gateway: its certificate was not taken. */
+    'gateway-unreachable-tls',
+    /** The runner's relay socket closed while the call was under way. */
+    'holder-went-away',
+    /** A frame to the runner was dropped: too much was waiting on its socket. */
+    'holder-frame-dropped',
+    /** The call ran past `MODEL_RELAY_MAX_CALL_MS`. */
+    'hub-time-limit',
+    /** The catalog was switched off while the call was under way. */
+    'catalog-switched-off',
+    /** The runner reported an error of a kind the hub does not name. */
+    'runner-error',
+    // Cancelled.
+    /** The session gave the call up. */
+    'cancelled',
+] as const
+
+export type ModelCallReasonCode = (typeof MODEL_CALL_REASON_CODES)[number] | `gateway-${number}`
 
 export const ModelCallAuditResponseSchema = z.object({
     /** How long the hub keeps these records. */

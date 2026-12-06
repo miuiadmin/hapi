@@ -564,7 +564,7 @@ describe('startRunnerRelay', () => {
             expect(await waitForAudit('session-admitted')).toEqual({ event: 'session-admitted', session: 'sess-1', gateways: [], refused: ['src_aaaaaaaa'] })
 
             socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
-            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'error', id: 1, message: 'this machine holds no key for that gateway (src_aaaaaaaa)' })
+            expect(await waitForEndOf(socket, 1)).toEqual({ t: 'error', id: 1, message: 'this machine holds no key for that gateway (src_aaaaaaaa)', code: 'runner-no-key' })
             expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_aaaaaaaa', end: 'error', reasonCode: 'no-key', status: 0 })
         })
 
@@ -748,11 +748,12 @@ describe('startRunnerRelay', () => {
             socket.receiveBinary(bodyFrame(4, '0123456789'))
 
             await vi.waitFor(() => expect(audits().filter((audit) => audit.event === 'call')).toHaveLength(4))
+            // Each says, in a code the hub keeps in its record, which of the two it was.
             expect(socket.textFrames()).toEqual([
-                { t: 'error', id: 1, message: 'not a token this machine admitted for that session' },
-                { t: 'error', id: 2, message: 'not a token this machine admitted for that session' },
-                { t: 'error', id: 3, message: 'this machine holds no key for that gateway (src_cccccccc)' },
-                { t: 'error', id: 4, message: 'this machine holds no key for that gateway (src_cccccccc)' },
+                { t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' },
+                { t: 'error', id: 2, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' },
+                { t: 'error', id: 3, message: 'this machine holds no key for that gateway (src_cccccccc)', code: 'runner-no-key' },
+                { t: 'error', id: 4, message: 'this machine holds no key for that gateway (src_cccccccc)', code: 'runner-no-key' },
             ])
             expect(gw.seen).toEqual([])
             expect(socket.sent.filter((frame) => typeof frame !== 'string')).toEqual([])
@@ -781,9 +782,37 @@ describe('startRunnerRelay', () => {
             const last = await waitForEndOf(socket, 9)
             expect(last.t).toBe('error')
             expect(String(last.message)).toMatch(/^the machine holding this gateway's key could not reach it: /)
+            expect(last.code).toBe('gateway-unreachable')
             expect(String(last.message)).not.toContain('sk-dsh-real')
             expect(await waitForAudit('call')).toMatchObject({ session: 'sess-1', gateway: 'src_bbbbbbbb', status: 0, end: 'error' })
             expect(log.info.mock.calls.map(String).join('\n')).not.toContain('sk-dsh-real')
+        })
+
+        it('says how the gateway could not be reached — it timed out, its certificate was not taken, or nothing answered — in a code, never in what was sent', async () => {
+            const failures: Array<unknown> = []
+            const keys = keyStore([dshKey('https://gw.example.com', 'sk-dsh-real')])
+            const { socket } = startRelay(keys, 'machine-1', { fetch: (async (_url: string, init?: RequestInit) => { failures.push(init?.headers); throw failuresToThrow.shift() }) as unknown as typeof fetch })
+            const failuresToThrow: unknown[] = []
+            socket.open()
+            const source = gateway('src_bbbbbbbb', 'dsh', 'anthropic-messages', 'https://gw.example.com')
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await waitForAudit('session-admitted')
+            const open = (id: number) => socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
+            failuresToThrow.push(Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' }))
+            open(1)
+            failuresToThrow.push(Object.assign(new Error('self signed certificate in certificate chain'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }))
+            open(2)
+            failuresToThrow.push(Object.assign(new Error('write EPROTO ... SSL routines'), { code: 'EPROTO' }))
+            open(3)
+            failuresToThrow.push(new TypeError('Unable to connect. Is the computer able to access the net?'))
+            open(4)
+            const codes = await Promise.all([1, 2, 3, 4].map(async (id) => (await waitForEndOf(socket, id)).code))
+            expect(codes).toEqual(['gateway-unreachable-timeout', 'gateway-unreachable-tls', 'gateway-unreachable-tls', 'gateway-unreachable'])
+            // What went to the hub names no key: only the code, and the failure as the fetch put it.
+            const said = JSON.stringify(socket.textFrames())
+            expect(said).not.toContain('sk-dsh-real')
+            expect(said).not.toContain('x-api-key')
+            expect(failures.length).toBe(4)
         })
 
         it('a gateway\'s failure status is the caller\'s to see: the head says what the gateway said', async () => {
@@ -862,7 +891,7 @@ describe('startRunnerRelay', () => {
             expect(await waitForAudit('session-revoked')).toEqual({ event: 'session-revoked', session: 'sess-1', withdrawn: 1 })
             open(1, 'hash-1', 'sess-1')
             await waitForEndOf(socket, 1)
-            expect(socket.textFrames().find((frame) => frame.id === 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session' })
+            expect(socket.textFrames().find((frame) => frame.id === 1)).toEqual({ t: 'error', id: 1, message: 'not a token this machine admitted for that session', code: 'runner-not-admitted' })
             // The session's other token still works.
             open(2, 'hash-2', 'sess-1')
             expect(await waitForEndOf(socket, 2)).toEqual({ t: 'end', id: 2 })

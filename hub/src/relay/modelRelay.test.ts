@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+    MODEL_CALL_REASON_CODES,
     MODEL_RELAY_FRAME,
     MODEL_RELAY_KEEP_ALIVE_MS,
     MODEL_RELAY_MAX_BODY_BYTES,
@@ -213,6 +214,8 @@ const statusOf = async (response: Response): Promise<number> => {
 const refusal = async (response: Response): Promise<{ status: number; body: { type: string; error: { type: string; message: string } } }> => ({ status: response.status, body: await response.json() as { type: string; error: { type: string; message: string } } })
 const rows = (h: Harness): ModelCallAuditRow[] => h.relay.recentCalls()
 const brief = (row: ModelCallAuditRow) => ({ sessionId: row.sessionId, caller: row.caller, provider: row.provider, gateway: row.gateway, model: row.model, end: row.end, reason: row.reason, bytesIn: row.bytesIn, bytesOut: row.bytesOut })
+/** What a row says of why: the hub's sentence and, for the settings page to put in its own words, a code; and what the gateway answered. */
+const why = (row: ModelCallAuditRow) => ({ end: row.end, reason: row.reason, reasonCode: row.reasonCode ?? null, status: row.status ?? null })
 const MESSAGES = '/v1/messages'
 const BODY = '{"model":"qwen4-max"}'
 
@@ -464,7 +467,7 @@ describe('the entry a session calls', () => {
         expect(rows(h).map(brief)).toEqual([
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'the request is larger than the hub takes', bytesIn: 0, bytesOut: 0 },
-            { sessionId: 's1', caller: 'm-home', provider: null, gateway: HOME, model: null, end: 'refused', reason: "no machine holding this gateway's key is connected to the hub right now", bytesIn: 0, bytesOut: 0 },
+            { sessionId: 's1', caller: 'm-home', provider: 'm-home', gateway: HOME, model: null, end: 'refused', reason: "no machine holding this gateway's key is connected to the hub right now", bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'no such gateway', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: 'src_zzzzzzzz', model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
             { sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: 'this session was not given this gateway', bytesIn: 0, bytesOut: 0 },
@@ -575,7 +578,7 @@ describe('the entry a session calls', () => {
         expect(rows(h).map((row) => [row.end, row.reason, row.provider])).toEqual([
             ['refused', 'not a token of any live session', null],
             ['error', 'the catalog was switched off', 'm-work'],
-            ['refused', "no machine holding this gateway's key is connected to the hub right now", null],
+            ['refused', "no machine holding this gateway's key is connected to the hub right now", 'm-work'],
             ['error', 'runner went away', 'm-work'],
             ['error', 'upstream refused (401)', 'm-work'],
         ])
@@ -724,7 +727,7 @@ describe('what the hub sends a runner', () => {
         // Nothing was opened for the runner that is gone, and nothing waits anywhere.
         expect(said(work).filter((frame) => frame.t === 'open')).toEqual([])
         expect(sent(work)).toEqual([])
-        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: null, gateway: WORK, model: null, end: 'refused', reason: MESSAGES_GONE, bytesIn: 0, bytesOut: 0 }])
+        expect(rows(h).map((row) => brief(row))).toEqual([{ sessionId: 's1', caller: 'm-home', provider: 'm-work', gateway: WORK, model: null, end: 'refused', reason: MESSAGES_GONE, bytesIn: 0, bytesOut: 0 }])
 
         // A holder that came back meanwhile is the one asked.
         const back = h.connect('m-work')
@@ -829,3 +832,127 @@ describe('a relay socket that only looks open', () => {
         expect((await refusal(await pending)).body.error.message).toBe("the machine holding this gateway's key is online, but its relay connection to the hub is not up")
     })
 })
+
+describe('the record of calls says why, in a code, and what the gateway answered', () => {
+    const head = (h: Harness, socket: FakeSocket, id: number, status: number) => h.relay.onMessage(asSocket(socket), JSON.stringify({ t: 'head', id, status, headers: { 'content-type': 'application/json' } }))
+
+    it('a gateway that answered 4xx or 5xx is an error that names the status — the session still gets the status and the body as they came — and a 2xx is a success that names it', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const answered = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        head(h, work, 1, 401)
+        h.relay.onMessage(asSocket(work), binaryFrame(1, '{"type":"error"}'))
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+        expect(await readAnswer(answered.body!)).toEqual({ frames: [
+            { type: MODEL_RELAY_FRAME.HEAD, payload: { status: 401, headers: { 'content-type': 'application/json' } } },
+            { type: MODEL_RELAY_FRAME.DATA, payload: '{"type":"error"}' },
+            { type: MODEL_RELAY_FRAME.END, payload: {} },
+        ], ended: true })
+        const fine = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        head(h, work, 2, 200)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 2 }))
+        // A redirect is the agent's to follow or not: not an error.
+        const moved = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        head(h, work, 3, 307)
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 3 }))
+        await Promise.all([readAnswer(fine.body!), readAnswer(moved.body!)])
+        expect(rows(h).map(why)).toEqual([
+            { end: 'ok', reason: null, reasonCode: null, status: 307 },
+            { end: 'ok', reason: null, reasonCode: null, status: 200 },
+            { end: 'error', reason: 'the gateway answered 401', reasonCode: 'gateway-401', status: 401 },
+        ])
+        expect(rows(h).map((row) => [row.bytesIn, row.bytesOut])).toEqual([[BODY.length, 0], [BODY.length, 0], [BODY.length, 16]])
+        for (const code of ['gateway-401', 'gateway-429', 'gateway-500']) expect(MODEL_CALL_REASON_CODES).not.toContain(code)
+        expect(JSON.stringify(rows(h))).not.toContain('type')
+    })
+
+    it('every refusal has its code, and one for want of a holder names the machine that was missing', async () => {
+        const online: Record<string, boolean> = { 'm-work': false }
+        const h = make({ tokenIdleMs: 60_000, isMachineOnline: (machineId) => online[machineId] === true })
+        const token = h.token('s1', 'm-home', [[WORK, 'claude'], [HOME, 'claude']])
+        const ask = async (t: string | undefined, agent: RelayAgent, sourceId: string, place: 'bearer' | 'x-api-key' = 'bearer', headers: Record<string, string> = {}): Promise<number> =>
+            statusOf(await call(h, request(t, agent, sourceId, MESSAGES, { place, headers, body: '{}' }), agent, sourceId, MESSAGES))
+        expect(await ask(undefined, 'claude', WORK)).toBe(401)
+        expect(await ask('not-a-token-anyone-was-given', 'claude', WORK, 'x-api-key')).toBe(401)
+        expect(await ask(token, 'dsh', WORK)).toBe(403)
+        expect(await ask(token, 'claude', 'src_zzzzzzzz')).toBe(403)
+        // Too large: said from the declared length, with a holder connected (the size is looked at after the holder).
+        const work = h.connect('m-work')
+        expect(await ask(token, 'claude', WORK, 'bearer', { 'content-length': String(MODEL_RELAY_MAX_BODY_BYTES + 1) })).toBe(413)
+        h.disconnect(work, 1000, '')
+        // Nobody holds the key who is online.
+        expect(await ask(token, 'claude', WORK)).toBe(503)
+        // Online by its heartbeat, but its relay socket is not connected.
+        online['m-work'] = true
+        expect(await ask(token, 'claude', WORK)).toBe(503)
+        // The hub cannot say whether it is online.
+        h.relay.setMachineOnlineLookup(undefined)
+        expect(await ask(token, 'claude', WORK)).toBe(503)
+        expect(rows(h).map((row) => [row.reasonCode, row.provider])).toEqual([
+            ['holder-not-connected', 'm-work'],
+            ['holder-relay-disconnected', 'm-work'],
+            ['holder-offline', 'm-work'],
+            ['body-too-large', null],
+            ['gateway-not-given', null],
+            ['gateway-not-given', null],
+            ['token-unknown', null],
+            ['no-token', null],
+        ])
+        expect(rows(h).every((row) => row.end === 'refused' && row.status === null)).toBe(true)
+        // The idle one.
+        h.clock.now += 60_000
+        expect(await ask(token, 'claude', WORK)).toBe(401)
+        expect(rows(h)[0]).toMatchObject({ end: 'refused', reasonCode: 'token-expired', reason: 'the session token expired' })
+        for (const row of rows(h)) if (typeof row.reasonCode === 'string' && !row.reasonCode.startsWith('gateway-')) expect(MODEL_CALL_REASON_CODES).toContain(row.reasonCode as (typeof MODEL_CALL_REASON_CODES)[number])
+    })
+
+    it('every failure has its code: what the runner said, the runner going away, a dropped frame, the hub\'s limit, the catalog switched off, and a cancel', async () => {
+        const h = make({ tokenIdleMs: 60_000, maxCallMs: 300 })
+        const work = h.connect('m-work')
+        const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+        const open = () => call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        // The runner could not reach the gateway, and says how.
+        const unreachable = await open()
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 1, message: "the machine holding this gateway's key could not reach it: timed out", code: 'gateway-unreachable-timeout' }))
+        // The runner reports an error of a kind it does not name (a runner of an earlier build sends no code); and one with a code the hub does not know is not taken for a code.
+        const unnamed = await open()
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 2, message: 'something went wrong' }))
+        const odd = await open()
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'error', id: 3, message: 'odd', code: 'not-a-code-the-hub-knows' }))
+        // The session gives the call up.
+        const givenUp = await open()
+        await givenUp.body!.cancel()
+        // Past the hub's limit.
+        await readAnswer((await open()).body!, { timeoutMs: 5_000 })
+        // The runner goes away under way.
+        const cut = await open()
+        h.disconnect(work, 1006, '')
+        await readAnswer(cut.body!)
+        for (const response of [unreachable, unnamed, odd]) await readAnswer(response.body!)
+        expect(rows(h).map((row) => [row.end, row.reasonCode])).toEqual([
+            ['error', 'holder-went-away'],
+            ['error', 'hub-time-limit'],
+            ['cancelled', 'cancelled'],
+            ['error', 'runner-error'],
+            ['error', 'runner-error'],
+            ['error', 'gateway-unreachable-timeout'],
+        ])
+        expect(rows(h).map((row) => row.status)).toEqual([null, null, null, null, null, null])
+        // The runner's sentence is kept as the hub heard it; a code the hub does not know is not kept for one.
+        expect(rows(h)[3]).toMatchObject({ reason: 'odd', reasonCode: 'runner-error' })
+        // A frame the hub could not get through; the catalog switched off under way.
+        const back = h.connect('m-work')
+        back.drop = 'binary'
+        await readAnswer((await open()).body!)
+        h.connect('m-work')
+        const switchedOff = await open()
+        h.relay.revokeAll()
+        await readAnswer(switchedOff.body!)
+        expect(rows(h).slice(0, 2).map((row) => [row.end, row.reasonCode])).toEqual([
+            ['error', 'catalog-switched-off'],
+            ['error', 'holder-frame-dropped'],
+        ])
+    })
+})
+

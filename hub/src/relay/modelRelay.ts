@@ -11,6 +11,7 @@ import {
     MODEL_RELAY_TOKEN_IDLE_MS,
     type DshProtocol,
     type ModelCallAuditRow,
+    type ModelCallReasonCode,
     type ModelCatalog,
 } from '@hapi/protocol/modelCatalog'
 import { dshProtocolOf, keyHoldersOf } from '../config/modelCatalog'
@@ -83,11 +84,16 @@ interface Stream {
     bytesOut: number
     startedAt: number
     done: boolean
+    /** What the gateway answered, from the holder's head frame; null until it did. */
+    status: number | null
     keepAlive?: ReturnType<typeof setInterval>
     cap?: ReturnType<typeof setTimeout>
 }
 type RelaySocket = import('bun').ServerWebSocket<{ machineId: string; relayPing?: ReturnType<typeof setInterval>; heardFrom?: number }>
 type End = 'ok' | 'cancelled' | 'error'
+/** What a runner may say of an error it reports, as the hub keeps it in its record (`MODEL_CALL_REASON_CODES`); anything else is `runner-error`. */
+const RUNNER_ERROR_CODES = new Set<string>(['runner-not-admitted', 'runner-no-key', 'gateway-unreachable', 'gateway-unreachable-timeout', 'gateway-unreachable-tls'])
+const runnerCode = (code: unknown): ModelCallReasonCode => (typeof code === 'string' && RUNNER_ERROR_CODES.has(code) ? code as ModelCallReasonCode : 'runner-error')
 
 /** A session keeps at most this many tokens; an older one beyond that is withdrawn (a dsh process keeps the one it was started with, so it is the oldest that go last). */
 const TOKENS_PER_SESSION = 8
@@ -258,7 +264,7 @@ export class ModelRelayService {
         for (const sessionId of [...this.sessions.keys()]) this.revokeSession(sessionId)
         for (const stream of this.streams.values()) {
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: 'the model catalog was switched off' }))
-            this.abortAt(stream, 'error', 'the catalog was switched off')
+            this.abortAt(stream, 'error', 'the catalog was switched off', 'catalog-switched-off')
             this.closeController(stream)
         }
         return count
@@ -333,14 +339,17 @@ export class ModelRelayService {
     onMessage(ws: RelaySocket, message: string | ArrayBuffer | Uint8Array): void {
         ws.data.heardFrom = this.now()
         if (typeof message === 'string') {
-            const frame = JSON.parse(message) as { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string }
+            const frame = JSON.parse(message) as { t: string; id?: number; status?: number; headers?: Record<string, string>; message?: string; code?: unknown }
             const stream = frame.id === undefined ? undefined : this.streams.get(frame.id)
             if (!stream || stream.ws !== ws || stream.done) return
-            if (frame.t === 'head') this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.HEAD, { status: frame.status, headers: frame.headers }))
+            if (frame.t === 'head') {
+                stream.status = typeof frame.status === 'number' ? frame.status : null
+                this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.HEAD, { status: frame.status, headers: frame.headers }))
+            }
             if (frame.t === 'end') this.closeWell(stream)
             if (frame.t === 'error') {
                 this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: frame.message }))
-                this.finish(stream, 'error', frame.message)
+                this.finish(stream, 'error', frame.message, runnerCode(frame.code))
                 this.closeController(stream)
             }
             return
@@ -360,7 +369,7 @@ export class ModelRelayService {
         for (const stream of [...this.streams.values()]) {
             if (stream.ws !== ws) continue
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key went away" }))
-            this.finish(stream, 'error', 'runner went away')
+            this.finish(stream, 'error', 'runner went away', 'holder-went-away')
             this.closeController(stream)
         }
         this.log(`runner of machine ${ws.data.machineId} closed its relay socket (${code}${reason ? ` ${String(reason).slice(0, 120)}` : ''})`)
@@ -379,30 +388,35 @@ export class ModelRelayService {
         const authStyle: AuthStyle = bearer ? 'bearer' : req.headers.get('x-goog-api-key') !== null ? 'x-goog-api-key' : 'x-api-key'
         const found = token === undefined ? undefined : this.byHash.get(sha(token))
         const record = found ? this.sessions.get(found.sessionId) : undefined
-        const refuse = (status: number, reason: string): Response => {
-            this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider: null, gateway: sourceId, model: null, end: 'refused', reason, bytesIn: 0, bytesOut: 0, ms: 0 })
+        /** The refusal is written down with its code; one for want of a holder names the machine that was missing. */
+        const refuse = (status: number, reason: string, reasonCode: ModelCallReasonCode, provider: string | null = null): Response => {
+            this.audit.add({ at: this.now(), sessionId: found?.sessionId ?? null, caller: record?.machine ?? null, provider, gateway: sourceId, model: null, end: 'refused', reason, reasonCode, status: null, bytesIn: 0, bytesOut: 0, ms: 0 })
             return Response.json({ type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: reason } }, { status })
         }
-        if (token === undefined) return refuse(401, 'no session token')
-        if (!found || !record) return refuse(401, 'not a token of any live session')
+        if (token === undefined) return refuse(401, 'no session token', 'no-token')
+        if (!found || !record) return refuse(401, 'not a token of any live session', 'token-unknown')
         if (this.now() - record.lastUsedAt >= this.tokenIdleMs) {
             this.revokeSession(found.sessionId)
-            return refuse(401, 'the session token expired')
+            return refuse(401, 'the session token expired', 'token-expired')
         }
-        if (!found.token.gateways.includes(key)) return refuse(403, 'this session was not given this gateway')
+        if (!found.token.gateways.includes(key)) return refuse(403, 'this session was not given this gateway', 'gateway-not-given')
         const gateway = this.gateways.get(key)
-        if (!gateway) return refuse(404, 'no such gateway')
+        if (!gateway) return refuse(404, 'no such gateway', 'gateway-unknown')
+        const noHolder = (): Response => {
+            const [reason, reasonCode, provider] = this.noHolderConnected(key)
+            return refuse(503, reason, reasonCode, provider)
+        }
         const ws = this.holderOf(key)
-        if (!ws) return refuse(503, this.noHolderConnected(key))
+        if (!ws) return noHolder()
         const declared = Number(req.headers.get('content-length') ?? '0')
-        if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes')
+        if (declared > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes', 'body-too-large')
         const body = new Uint8Array(await req.arrayBuffer())
-        if (body.byteLength > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes')
+        if (body.byteLength > MODEL_RELAY_MAX_BODY_BYTES) return refuse(413, 'the request is larger than the hub takes', 'body-too-large')
         // What was so before the body was read may not be any more: the session may have ended, the runner
         // closed its socket (a restart, the hub's own restart a moment ago). Look again.
-        if (this.byHash.get(found.token.hash)?.token !== found.token) return refuse(401, 'not a token of any live session')
+        if (this.byHash.get(found.token.hash)?.token !== found.token) return refuse(401, 'not a token of any live session', 'token-unknown')
         const holder = this.holderOf(key)
-        if (!holder) return refuse(503, this.noHolderConnected(key))
+        if (!holder) return noHolder()
         record.lastUsedAt = this.now()
 
         let model: string | null = null
@@ -417,7 +431,7 @@ export class ModelRelayService {
         let stream!: Stream
         const answer = new ReadableStream<Uint8Array>({
             start: (controller) => {
-                stream = { id, ws: holder, sessionId: found.sessionId, gateway, caller, model, controller, bytesIn: body.byteLength, bytesOut: 0, startedAt: this.now(), done: false }
+                stream = { id, ws: holder, sessionId: found.sessionId, gateway, caller, model, controller, bytesIn: body.byteLength, bytesOut: 0, startedAt: this.now(), done: false, status: null }
             },
             // The session went away: tell the runner at once.
             cancel: () => this.abortAt(stream, 'cancelled'),
@@ -427,7 +441,7 @@ export class ModelRelayService {
         stream.cap = setTimeout(() => {
             if (stream.done) return
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: `the call ran past the hub's limit of ${Math.round(this.maxCallMs / 1000)} s` }))
-            this.abortAt(stream, 'error', `over the hub's limit of ${this.maxCallMs} ms`)
+            this.abortAt(stream, 'error', `over the hub's limit of ${this.maxCallMs} ms`, 'hub-time-limit')
             this.closeController(stream)
         }, this.maxCallMs)
         req.signal.addEventListener('abort', () => this.abortAt(stream, 'cancelled'))
@@ -444,7 +458,7 @@ export class ModelRelayService {
             // then the socket is closed — the only way to take the half call back on the runner — which
             // ends whatever else was on its way to it as a runner going away.
             this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.ERROR, { message: "the machine holding this gateway's key could not be reached just now" }))
-            this.finish(stream, 'error', 'a frame to the holder was dropped')
+            this.finish(stream, 'error', 'a frame to the holder was dropped', 'holder-frame-dropped')
             this.closeController(stream)
             this.dropConnection(holder)
         }
@@ -457,13 +471,14 @@ export class ModelRelayService {
      * wrong, in so far as the hub can tell — the machine is not online, or it is and its runner's relay
      * socket is not connected (the hub has just restarted; or the runner's socket only looks open).
      */
-    private noHolderConnected(key: string): string {
+    private noHolderConnected(key: string): [reason: string, reasonCode: ModelCallReasonCode, provider: string | null] {
         const holders = this.holders.get(key) ?? []
         const online = this.machineOnline ? holders.filter((machineId) => this.machineOnline!(machineId)) : undefined
-        if (online === undefined) return "no machine holding this gateway's key is connected to the hub right now"
+        if (online === undefined) return ["no machine holding this gateway's key is connected to the hub right now", 'holder-not-connected', holders[0] ?? null]
+        // The first holder in the catalog's order is the one that would have been asked.
         return online.length > 0
-            ? "the machine holding this gateway's key is online, but its relay connection to the hub is not up"
-            : "the machine holding this gateway's key is not online"
+            ? ["the machine holding this gateway's key is online, but its relay connection to the hub is not up", 'holder-relay-disconnected', online[0]!]
+            : ["the machine holding this gateway's key is not online", 'holder-offline', holders[0] ?? null]
     }
 
     /** A connected machine that holds a key for the gateway: the first one in the catalog's order. */
@@ -559,7 +574,8 @@ export class ModelRelayService {
         try { stream.controller.enqueue(bytes) } catch { /* the session is gone; its cancel() sent the abort */ }
     }
 
-    private finish(stream: Stream, end: End, reason?: string): void {
+    /** The row of a call that is over: how it ended, why (the hub's sentence and, for the settings page, a code), what the gateway answered, how much, how long. */
+    private finish(stream: Stream, end: End, reason?: string, reasonCode: ModelCallReasonCode | null = null): void {
         if (stream.done) return
         stream.done = true
         this.streams.delete(stream.id)
@@ -574,6 +590,8 @@ export class ModelRelayService {
             model: stream.model,
             end,
             reason: reason ?? null,
+            reasonCode: end === 'cancelled' && reasonCode === null ? 'cancelled' : reasonCode,
+            status: stream.status,
             bytesIn: stream.bytesIn,
             bytesOut: stream.bytesOut,
             ms: this.now() - stream.startedAt,
@@ -584,17 +602,20 @@ export class ModelRelayService {
         try { stream.controller.close() } catch { /* the session is gone */ }
     }
 
+    /** The holder says the gateway is done. A gateway that answered 4xx or 5xx did answer: the session got it as it came, and the record says it was no success. */
     private closeWell(stream: Stream): void {
+        const status = stream.status
         this.emit(stream, this.jsonFrame(MODEL_RELAY_FRAME.END, {}))
-        this.finish(stream, 'ok')
+        if (status !== null && status >= 400) this.finish(stream, 'error', `the gateway answered ${status}`, `gateway-${status}`)
+        else this.finish(stream, 'ok')
         this.closeController(stream)
     }
 
     /** Stop the call, and tell the runner why so that its own record tells the same story. The reason is said to the caller before this. */
-    private abortAt(stream: Stream, end: End, reason?: string): void {
+    private abortAt(stream: Stream, end: End, reason?: string, reasonCode: ModelCallReasonCode | null = null): void {
         if (stream.done) return
         if (!this.send(stream.ws, { t: 'abort', id: stream.id, reason: end === 'cancelled' ? 'cancelled by the session' : (reason ?? 'cut by the hub') })) this.dropConnection(stream.ws)
-        this.finish(stream, end, reason)
+        this.finish(stream, end, reason, reasonCode)
     }
 
     private withStreamId(id: number, bytes: Uint8Array): Uint8Array {

@@ -32,6 +32,8 @@ import { MachineKeyStore, keyFor, type HeldAgent } from './machineKeys'
 type AuthStyle = IncomingAuthStyle
 /** A gateway as the hub names it in its frames. */
 interface RelayGateway { id: string; agent: HeldAgent; protocol: DshProtocol; gatewayBase: string }
+/** What the runner says of an error it reports, as the hub keeps it in its record of calls. */
+type ErrorCode = 'runner-not-admitted' | 'runner-no-key' | 'gateway-unreachable' | 'gateway-unreachable-timeout' | 'gateway-unreachable-tls'
 interface OpenFrame { t: 'open'; id: number; session: string; tokenHash: string; source: RelayGateway; method: string; path: string; headers: Record<string, string>; bodyBytes: number; authStyle: AuthStyle }
 type InFrame =
     | OpenFrame
@@ -60,6 +62,17 @@ const withStreamId = (id: number, bytes: Uint8Array): Uint8Array => {
     out.set(bytes, 4)
     return out
 }
+/**
+ * How the gateway could not be reached, from what the fetch threw: it timed out, its certificate
+ * was not taken, or nothing answered. A key never reaches here: only the error.
+ */
+function reachFailure(error: unknown): Extract<ErrorCode, 'gateway-unreachable' | 'gateway-unreachable-timeout' | 'gateway-unreachable-tls'> {
+    const text = `${String((error as { name?: unknown })?.name ?? '')} ${String((error as { message?: unknown })?.message ?? '')} ${String((error as { code?: unknown })?.code ?? '')}`
+    if (/timeout|timed out|ETIMEDOUT|ECONNABORTED/i.test(text)) return 'gateway-unreachable-timeout'
+    if (/certificate|\bSSL\b|\bTLS\b|ERR_TLS|self[- ]signed|CERT_|UNABLE_TO_VERIFY|EPROTO/i.test(text)) return 'gateway-unreachable-tls'
+    return 'gateway-unreachable'
+}
+
 /** What the hub's `/health` says of the relay socket: `null` when it says nothing usable. */
 async function hubHasRelay(healthFetch: NonNullable<RunnerRelayDeps['healthFetch']>, hubEntry: string): Promise<boolean | null> {
     try {
@@ -234,7 +247,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 end = reason === 'cancelled by the session' ? 'cancelled' : 'error'
             } else {
                 reason = String((error as Error)?.message ?? error)
-                send(JSON.stringify({ t: 'error', id: frame.id, message: `the machine holding this gateway's key could not reach it: ${reason}` }))
+                send(JSON.stringify({ t: 'error', id: frame.id, message: `the machine holding this gateway's key could not reach it: ${reason}`, code: reachFailure(error) }))
             }
         } finally {
             inFlight.delete(frame.id)
@@ -276,7 +289,7 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
         if (frame.t !== 'open') return Promise.resolve()
         const gatewayId = frame.source?.id
         const refuse = (message: string, reasonCode: 'not-admitted' | 'no-key'): void => {
-            if (typeof frame.id === 'number') send(JSON.stringify({ t: 'error', id: frame.id, message }))
+            if (typeof frame.id === 'number') send(JSON.stringify({ t: 'error', id: frame.id, message, code: reasonCode === 'not-admitted' ? 'runner-not-admitted' : 'runner-no-key' }))
             if (typeof gatewayId === 'string') audit({ event: 'call', session: frame.session, gateway: gatewayId, model: null, status: 0, end: 'error', reason: message, reasonCode, bytesIn: frame.bodyBytes ?? 0, bytesOut: 0, ms: 0 })
         }
         if (typeof frame.id !== 'number' || typeof gatewayId !== 'string' || typeof frame.session !== 'string') {
