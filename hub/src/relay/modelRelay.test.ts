@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterEach, describe, expect, it, jest, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -153,6 +153,118 @@ async function readAnswer(stream: ReadableStream<Uint8Array>, options: { until?:
     }
     return { frames, ended }
 }
+
+/** The whole frames at the front of `buffer`, and what is left of it behind them — the last may still be on its way. */
+function takeFrames(buffer: Uint8Array): { frames: AnswerFrame[]; rest: Uint8Array<ArrayBuffer> } {
+    const frames: AnswerFrame[] = []
+    let offset = 0
+    while (buffer.byteLength - offset >= 5) {
+        const length = new DataView(buffer.buffer, buffer.byteOffset + offset + 1, 4).getUint32(0)
+        if (buffer.byteLength - offset - 5 < length) break
+        // HEAD, KEEP_ALIVE, END and ERROR frames carry a JSON object; DATA carries UTF-8 bytes; DATA_ZSTD carries raw compressed Uint8Array.
+        const frameType = buffer[offset]!
+        const rawPayload = buffer.slice(offset + 5, offset + 5 + length)
+        if (frameType === MODEL_RELAY_FRAME.DATA_ZSTD) {
+            frames.push({ type: frameType, payload: rawPayload })
+        } else {
+            const payload = new TextDecoder().decode(rawPayload)
+            frames.push({ type: frameType, payload: frameType === MODEL_RELAY_FRAME.DATA ? payload : JSON.parse(payload) })
+        }
+        offset += 5 + length
+    }
+    return { frames, rest: buffer.slice(offset) }
+}
+
+/** Let what was started in the meantime get on: turns of the microtask queue only, no timer. */
+const settle = async (): Promise<void> => { for (let hop = 0; hop < 50; hop += 1) await Promise.resolve() }
+
+/**
+ * An answer read while it is still open: `drain()` gives every frame that has arrived and returns at
+ * once when there is none, so that the answer may stay open for as long as the test likes. The reader
+ * is kept: a read left pending, because nothing had come, is the next `drain()`'s to wait for.
+ */
+function openAnswer(stream: ReadableStream<Uint8Array>): { drain: () => Promise<AnswerFrame[]>; ended: () => boolean } {
+    const reader = stream.getReader()
+    type Read = { done: boolean; value?: Uint8Array }
+    type Outcome = { kind: 'read'; read: Read } | { kind: 'failed'; error: unknown }
+    let pending: Promise<Outcome> | null = null
+    let buffer = new Uint8Array(0)
+    let isEnded = false
+    return {
+        ended: () => isEnded,
+        drain: async () => {
+            const frames: AnswerFrame[] = []
+            while (!isEnded) {
+                pending ??= reader.read().then(
+                    (read) => ({ kind: 'read' as const, read }),
+                    (error) => ({ kind: 'failed' as const, error }),
+                )
+                const outcome = await Promise.race([pending, settle().then(() => null)])
+                if (outcome === null) break
+                pending = null
+                if (outcome.kind === 'failed') { isEnded = true; break }
+                if (outcome.read.done) { isEnded = true; break }
+                const taken = takeFrames(Uint8Array.from([...buffer, ...outcome.read.value!]))
+                frames.push(...taken.frames)
+                buffer = taken.rest
+            }
+            return frames
+        },
+    }
+}
+
+/** Bun's clock in a test's hands. */
+interface ClockInHand {
+    /** Moves time forward by `ms`: every timer due by then has gone off. */
+    advance: (ms: number) => Promise<void>
+    /** The delays of every timeout (no interval) armed since the clock was put in the test's hands, in order. */
+    waits: () => number[]
+    /** How many timers stand — the hub's own, a call's among them. */
+    standing: () => number
+}
+
+/**
+ * Bun's clock in the test's hands while `run` lasts: the timers the hub arms go off as `advance` moves
+ * time, and minutes of a call pass in a moment.
+ */
+async function withTheClockInHand(run: (clock: ClockInHand) => Promise<void>): Promise<void> {
+    jest.useFakeTimers()
+    const waits: number[] = []
+    const fakeTimeout = globalThis.setTimeout
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+        waits.push(ms ?? 0)
+        return (fakeTimeout as (...args: unknown[]) => unknown)(fn, ms, ...rest)
+    }) as typeof setTimeout
+    try {
+        await run({
+            advance: async (ms) => { jest.advanceTimersByTime(ms); await settle() },
+            waits: () => waits,
+            standing: () => jest.getTimerCount(),
+        })
+    } finally {
+        globalThis.setTimeout = fakeTimeout
+        jest.useRealTimers()
+    }
+}
+
+/**
+ * Whether this Bun's test runner can put its clock in a test's hands. Where it cannot, the tests that
+ * need it are skipped — rather than left waiting out the real minutes of a call's limit.
+ */
+const hasTheClockInHand = (() => {
+    try {
+        jest.useFakeTimers()
+        let fired = false
+        setTimeout(() => { fired = true }, 1_000)
+        jest.advanceTimersByTime(1_000)
+        return fired
+    } catch {
+        return false
+    } finally {
+        jest.useRealTimers()
+    }
+})()
+const itWithTheClock = hasTheClockInHand ? it : it.skip
 
 // ---------------------------------------------------------------------------
 // The harness
@@ -1170,6 +1282,102 @@ describe('the entry a session calls', () => {
             if (prevIdle === undefined) delete process.env.HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
             else process.env.HAPI_MODEL_RELAY_DATA_IDLE_TIMEOUT_MS = prevIdle
         }
+    })
+
+    describe('the watch on a stream that says nothing, at the limit the hub ships with', () => {
+        // Nothing of the limit is given to the hub here: the wait is the one a session meets from the hub as it is shipped, and the clock is the test's.
+        async function begin(h: Harness): Promise<{ work: FakeSocket; answer: ReturnType<typeof openAnswer>; standing: number }> {
+            const work = h.connect('m-work')
+            const token = h.token('s1', 'm-home', [[WORK, 'claude']])
+            await settle()
+            const standing = jest.getTimerCount()
+            const res = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+            const answer = openAnswer(res.body!)
+            // The gateway has begun to answer.
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'head', id: 1, status: 200, headers: {} }))
+            h.relay.onMessage(asSocket(work), binaryFrame(1, 'event: message_start\n'))
+            expect((await answer.drain()).map((frame) => frame.type)).toEqual([MODEL_RELAY_FRAME.HEAD, MODEL_RELAY_FRAME.DATA])
+            return { work, answer, standing }
+        }
+        const notKeepAlive = (frames: AnswerFrame[]): AnswerFrame[] => frames.filter((frame) => frame.type !== MODEL_RELAY_FRAME.KEEP_ALIVE)
+        /** The session got nothing but keep-alives, and the call is still on: its answer open, the runner not told to let go, no row. */
+        async function stillOn(h: Harness, work: FakeSocket, answer: ReturnType<typeof openAnswer>): Promise<void> {
+            expect(notKeepAlive(await answer.drain())).toEqual([])
+            expect(answer.ended()).toBe(false)
+            expect(said(work).some((frame) => frame.t === 'abort')).toBe(false)
+            expect(rows(h)).toEqual([])
+        }
+        /** The call was cut for its silence, and each side hears the same of it: the session, the runner, the row. */
+        function wasCutForSilence(h: Harness, work: FakeSocket, frames: AnswerFrame[], answer: ReturnType<typeof openAnswer>, bytesOut: number): void {
+            expect(answer.ended()).toBe(true)
+            expect(notKeepAlive(frames)).toEqual([{ type: MODEL_RELAY_FRAME.ERROR, payload: { message: `the gateway stream stalled for ${MODEL_RELAY_DATA_IDLE_TIMEOUT_MS / 1000} s` } }])
+            expect(said(work).filter((frame) => frame.t === 'abort')).toEqual([{ t: 'abort', id: 1, reason: `stream idle timeout (${MODEL_RELAY_DATA_IDLE_TIMEOUT_MS} ms)` }])
+            expect(rows(h).map((row) => ({ ...why(row), bytesOut: row.bytesOut }))).toEqual([{ end: 'error', reason: `stream idle timeout (${MODEL_RELAY_DATA_IDLE_TIMEOUT_MS} ms)`, reasonCode: 'gateway-stream-idle-timeout', status: 200, bytesOut }])
+        }
+
+        itWithTheClock('a stream that began and then said nothing is left alone up to the limit — the keep-alives that cross meanwhile are not an answer — and cut one millisecond later', async () => withTheClockInHand(async (clock) => {
+            const LIMIT = MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+            const h = make({ tokenIdleMs: 60_000 })
+            const { work, answer, standing } = await begin(h)
+            // The watch is armed for the limit itself.
+            expect(clock.waits()).toContain(LIMIT)
+            // One millisecond short of the limit: the keep-alives have been coming all along, and nothing else has.
+            await clock.advance(LIMIT - 1)
+            const quiet = await answer.drain()
+            expect(quiet.filter((frame) => frame.type === MODEL_RELAY_FRAME.KEEP_ALIVE).length).toBeGreaterThanOrEqual(Math.floor((LIMIT - 1) / MODEL_RELAY_KEEP_ALIVE_MS) - 1)
+            expect(notKeepAlive(quiet)).toEqual([])
+            expect(answer.ended()).toBe(false)
+            expect(said(work).some((frame) => frame.t === 'abort')).toBe(false)
+            expect(rows(h)).toEqual([])
+            // On the limit: the session is told, the runner is told to let the gateway go, the row says it — and nothing of the call is left armed.
+            await clock.advance(1)
+            await answer.drain().then((frames) => wasCutForSilence(h, work, frames, answer, utf8.encode('event: message_start\n').byteLength))
+            expect(clock.standing()).toBe(standing)
+        }))
+
+        itWithTheClock('the limit is counted from the gateway\'s last byte: an answer that goes on — slowly, for longer than the limit in all, and past the two minutes that were the limit once — is never cut, and one that stops is cut one limit after its last byte', async () => withTheClockInHand(async (clock) => {
+            const LIMIT = MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+            const h = make({ tokenIdleMs: 60_000 })
+            const { work, answer, standing } = await begin(h)
+            let bytesOut = utf8.encode('event: message_start\n').byteLength
+            for (const quiet of [2 * 60_000, LIMIT - 1, LIMIT - 1]) {
+                await clock.advance(quiet)
+                await stillOn(h, work, answer)
+                const saidNow = `event: after ${quiet} ms of silence\n`
+                h.relay.onMessage(asSocket(work), binaryFrame(1, saidNow))
+                expect(notKeepAlive(await answer.drain())).toEqual([{ type: MODEL_RELAY_FRAME.DATA, payload: saidNow }])
+                bytesOut += utf8.encode(saidNow).byteLength
+            }
+            // One limit after the last byte, to the millisecond — not after the first.
+            await clock.advance(LIMIT - 1)
+            await stillOn(h, work, answer)
+            await clock.advance(1)
+            await answer.drain().then((frames) => wasCutForSilence(h, work, frames, answer, bytesOut))
+            expect(clock.standing()).toBe(standing)
+        }))
+
+        itWithTheClock('an answer slow like that, which then ends, is a call that went well: the session gets its end, the row says so, nothing is left armed — and nothing goes off later', async () => withTheClockInHand(async (clock) => {
+            const LIMIT = MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+            const h = make({ tokenIdleMs: 60_000 })
+            const { work, answer, standing } = await begin(h)
+            await clock.advance(LIMIT - 1)
+            await stillOn(h, work, answer)
+            h.relay.onMessage(asSocket(work), binaryFrame(1, 'event: message_stop\n'))
+            expect(notKeepAlive(await answer.drain())).toEqual([{ type: MODEL_RELAY_FRAME.DATA, payload: 'event: message_stop\n' }])
+            await clock.advance(LIMIT - 1)
+            await stillOn(h, work, answer)
+            h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: 1 }))
+            const frames = await answer.drain()
+            expect(answer.ended()).toBe(true)
+            expect(notKeepAlive(frames)).toEqual([{ type: MODEL_RELAY_FRAME.END, payload: {} }])
+            expect(said(work).some((frame) => frame.t === 'abort')).toBe(false)
+            expect(rows(h).map((row) => why(row))).toEqual([{ end: 'ok', reason: null, reasonCode: null, status: 200 }])
+            expect(clock.standing()).toBe(standing)
+            // The watch does not go off under an answer that is over.
+            await clock.advance(2 * LIMIT)
+            expect(rows(h)).toHaveLength(1)
+            expect(clock.standing()).toBe(standing)
+        }))
     })
 })
 

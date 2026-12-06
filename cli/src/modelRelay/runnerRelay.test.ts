@@ -9,6 +9,7 @@ import {
     MODEL_RELAY_RAW_BYTES_HEADER,
     MODEL_RELAY_WS_STREAM_ID_MASK,
     MODEL_RELAY_WS_ZSTD_BIT,
+    MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
     type DshProtocol,
 } from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
@@ -2372,6 +2373,144 @@ describe('startRunnerRelay', () => {
             const f2 = socket.binaryFrames().find((f) => (f.id & MODEL_RELAY_WS_STREAM_ID_MASK) === 92)!
             expect(f2.id).toBe(92)
             expect(Buffer.compare(Buffer.from(f2.bytes), incompressible)).toBe(0)
+        })
+    })
+
+    describe('the watch on a gateway that says nothing, at the limit the runner ships with', () => {
+        const utf8 = new TextEncoder()
+        /**
+         * A gateway that has begun to answer and then waits for the test: the test gives it each byte of its answer,
+         * and it tells when the runner let go of its request.
+         */
+        function slowGateway() {
+            const state = { say: (_text: string) => {}, finish: () => {}, letGo: false }
+            const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+                const signal = init?.signal ?? null
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        state.say = (text) => controller.enqueue(utf8.encode(text))
+                        state.finish = () => controller.close()
+                        signal?.addEventListener('abort', () => {
+                            state.letGo = true
+                            try { controller.error(new DOMException('aborted', 'AbortError')) } catch { /* closed already */ }
+                        })
+                    },
+                })
+                return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+            }) as unknown as typeof globalThis.fetch
+            return { fetchImpl, state }
+        }
+
+        /** Lets the runner get on with what it was told without moving the clock. */
+        async function flush(): Promise<void> { await vi.advanceTimersByTimeAsync(0) }
+        async function until(what: () => boolean): Promise<void> {
+            for (let tries = 0; tries < 200 && !what(); tries += 1) await flush()
+            expect(what()).toBe(true)
+        }
+
+        /** The runner on a slow gateway, a session admitted; and how many timers stood before any call, with the relay's own among them. */
+        async function runnerOn(slow: ReturnType<typeof slowGateway>): Promise<{ socket: FakeSocket; source: ReturnType<typeof gateway>; standing: number }> {
+            const source = gateway('src_slow', 'dsh', 'anthropic-messages', 'https://slow.example.com')
+            // Downstream bytes go out as they come: the coalescing window of twenty milliseconds is not this watch's, and
+            // here nothing is given to the runner but the limit itself.
+            const { socket } = startRelay(keyStore([dshKey(source.gatewayBase, 'sk-dsh-real')]), 'machine-1', { fetch: slow.fetchImpl, downCoalesceMs: 0 })
+            socket.open()
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+            await until(() => audits().some((audit) => audit.event === 'session-admitted'))
+            const standing = vi.getTimerCount()
+            return { socket, source, standing }
+        }
+
+        /**
+         * A call the gateway has begun to answer and whose first byte came. Nothing of the limit is given to the
+         * runner: the watch is the one it ships with, and it is the call's one timer while it waits for more bytes.
+         */
+        async function begunCall(socket: FakeSocket, source: ReturnType<typeof gateway>, slow: ReturnType<typeof slowGateway>, standing: number, id: number): Promise<void> {
+            socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'bearer' }))
+            await until(() => socket.textFrames().some((frame) => frame.t === 'head' && frame.id === id))
+            slow.state.say('event: message_start\n')
+            await flush()
+            expect(new TextDecoder().decode(socket.payloadOf(id))).toBe('event: message_start\n')
+            expect(vi.getTimerCount()).toBe(standing + 1)
+        }
+
+        /** The call is still on: the hub has been told nothing that ends it, the gateway's request was not let go of, and there is no row. */
+        function stillOn(socket: FakeSocket, slow: ReturnType<typeof slowGateway>, id: number): void {
+            expect(socket.textFrames().filter((frame) => frame.id === id && (frame.t === 'end' || frame.t === 'error'))).toEqual([])
+            expect(slow.state.letGo).toBe(false)
+            expect(audits().filter((audit) => audit.event === 'call')).toEqual([])
+        }
+
+        /** A byte of the answer, waited for until it is the hub's. */
+        async function says(socket: FakeSocket, slow: ReturnType<typeof slowGateway>, id: number, text: string): Promise<void> {
+            slow.state.say(text)
+            await flush()
+            expect(new TextDecoder().decode(socket.payloadOf(id)).endsWith(text)).toBe(true)
+        }
+
+        const callRows = () => audits().filter((audit) => audit.event === 'call')
+
+        it('a gateway that began to answer and then said nothing is left alone up to the limit — every byte starts the wait again, and the two minutes that were the limit once cut nothing — then let go of one limit after its last byte', async () => {
+            vi.useFakeTimers()
+            try {
+                const LIMIT = MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+                const slow = slowGateway()
+                const { socket, source, standing } = await runnerOn(slow)
+                await begunCall(socket, source, slow, standing, 60)
+                for (const quiet of [2 * 60_000, LIMIT - 1]) {
+                    await vi.advanceTimersByTimeAsync(quiet)
+                    stillOn(socket, slow, 60)
+                    await says(socket, slow, 60, `event: after ${quiet} ms of silence\n`)
+                }
+                // One millisecond short of the limit after the last byte: still on, and the watch still the call's one timer.
+                await vi.advanceTimersByTimeAsync(LIMIT - 1)
+                stillOn(socket, slow, 60)
+                const beforeTheCut = vi.getTimerCount()
+                // On the limit: the gateway's request is let go of, the hub is told with the wait's own code, the row says the same — and the call has no timer left.
+                await vi.advanceTimersByTimeAsync(1)
+                expect(slow.state.letGo).toBe(true)
+                expect(await waitForEndOf(socket, 60)).toEqual({ t: 'error', id: 60, message: `the gateway stream stalled for ${LIMIT / 1000} s`, code: 'gateway-stream-idle-timeout' })
+                expect(callRows()).toMatchObject([{ gateway: 'src_slow', status: 200, end: 'error', reason: `upstream stream idle timeout (${LIMIT} ms)`, bytesIn: 0 }])
+                expect(vi.getTimerCount()).toBe(beforeTheCut - 1)
+                expect(vi.getTimerCount()).toBeLessThanOrEqual(standing)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('an answer slow like that, which then ends, is a call that went well: the hub gets its end, the row says ok, the call has no timer left — and nothing goes off later', async () => {
+            vi.useFakeTimers()
+            try {
+                const LIMIT = MODEL_RELAY_DATA_IDLE_TIMEOUT_MS
+                const slow = slowGateway()
+                const { socket, source, standing } = await runnerOn(slow)
+                await begunCall(socket, source, slow, standing, 61)
+                for (let part = 0; part < 2; part += 1) {
+                    await vi.advanceTimersByTimeAsync(LIMIT - 1)
+                    stillOn(socket, slow, 61)
+                    await says(socket, slow, 61, `event: part ${part}\n`)
+                }
+                await vi.advanceTimersByTimeAsync(LIMIT - 1)
+                stillOn(socket, slow, 61)
+                const beforeTheEnd = vi.getTimerCount()
+                slow.state.finish()
+                // The end is let through before the clock moves: the watch still stands, a millisecond from going off, until the runner has read that the answer is over.
+                await flush()
+                const saidOf61 = socket.textFrames().filter((frame) => frame.id === 61)
+                expect(saidOf61).toContainEqual({ t: 'end', id: 61 })
+                expect(saidOf61.some((frame) => frame.t === 'error')).toBe(false)
+                expect(slow.state.letGo).toBe(false)
+                expect(new TextDecoder().decode(socket.payloadOf(61))).toBe('event: message_start\nevent: part 0\nevent: part 1\n')
+                expect(callRows()).toMatchObject([{ gateway: 'src_slow', status: 200, end: 'ok', reason: null }])
+                expect(vi.getTimerCount()).toBe(beforeTheEnd - 1)
+                expect(vi.getTimerCount()).toBeLessThanOrEqual(standing)
+                // The watch does not go off under an answer that is over.
+                await vi.advanceTimersByTimeAsync(2 * LIMIT)
+                expect(callRows()).toHaveLength(1)
+                expect(vi.getTimerCount()).toBe(beforeTheEnd - 1)
+            } finally {
+                vi.useRealTimers()
+            }
         })
     })
 })
