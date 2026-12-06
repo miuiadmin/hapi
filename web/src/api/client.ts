@@ -640,23 +640,22 @@ export class ApiClient {
 
     /**
      * Notes with the endpoint pool what a failed request's answer says of the
-     * origin it came through, and says whether the answer was the hub's own. A
-     * 5xx the hub answers with its error body (`{ error, code? }`, as when it
-     * cannot say what state the model list is in) is the hub up and answering:
-     * the origin carried the answer, and it is a success of the transport, not
-     * a failure. The settings page asks for that state every 5 s, and three of
-     * those answers in a row must not move the page to another entry, and back,
-     * re-opening both event streams with each move. A 5xx with any other body
-     * (a proxy's page, or nothing) is the origin failing, as before. The answer
-     * is the error the caller gets either way.
+     * origin it came through: the whole of what that request tells the pool,
+     * told once. A 5xx the hub answers with its error body (`{ error, code? }`,
+     * as when it cannot say what state the model list is in) is the hub up and
+     * answering: the origin carried the answer, and it is a success of the
+     * transport, not a failure. The settings page asks for that state every 5
+     * s, and three of those answers in a row must not move the page to another
+     * entry, and back, re-opening both event streams with each move. A 5xx with
+     * any other body (a proxy's page, or nothing) is the origin failing, as
+     * before. The answer is the error the caller gets either way.
      */
-    private noteFailedAnswer(origin: string | null, status: number, body: string): boolean {
+    private noteFailedAnswer(origin: string | null, status: number, body: string): void {
         if (isTransportFailureStatus(status) && parseErrorDisplay(body) !== undefined) {
             this.resolvePool()?.reportSuccess(origin ?? undefined)
-            return true
+            return
         }
         this.noteTransportResponse(origin, status)
-        return false
     }
 
     private buildUrl(path: string, transportOrigin?: string | null): string {
@@ -703,8 +702,9 @@ export class ApiClient {
         const requestOrigin = this.getActiveTransportOrigin()
         // The wait covers the answer's body too: headers that arrive and a body that does not is no answer.
         const wait = beginWait(signal, waitMs, !changesSomething)
-        // Set when the hub answered with a failure of its own: its transport is noted once, with the answer.
-        let hubAnswered = false
+        // Set once a failed answer was noted with its status. The pool hears of a failed request once, from the answer: the
+        // error thrown for that answer says nothing the status has not said, and told again it made one request two failures.
+        let failureNoted = false
         try {
             const res = await fetchThroughAuthProxy(this.buildUrl(path, requestOrigin), {
                 ...rest,
@@ -726,7 +726,8 @@ export class ApiClient {
 
             if (!res.ok) {
                 const body = await res.text().catch(() => '')
-                hubAnswered = this.noteFailedAnswer(requestOrigin, res.status, body)
+                this.noteFailedAnswer(requestOrigin, res.status, body)
+                failureNoted = true
                 const code = parseErrorCode(body)
                 throw new ApiError(
                     `HTTP ${res.status} ${res.statusText}: ${body}`,
@@ -741,8 +742,9 @@ export class ApiClient {
         } catch (error) {
             // A browser rejects an aborted fetch with its own AbortError; the wait running out is told apart here.
             const thrown = wait.gaveUp() ? new ApiTimeoutError(method, waitMs as number) : error
-            // The hub's own failure answer was noted with its status; it is not the origin failing a second time.
-            if (!hubAnswered) this.noteTransportError(requestOrigin, thrown)
+            // The failed answer was noted with its status. An answer whose status came and whose body did not was not: that
+            // is the failure counted here, as a request the line did not carry is.
+            if (!failureNoted) this.noteTransportError(requestOrigin, thrown)
             throw thrown
         } finally {
             wait.stopWaiting()
@@ -1519,6 +1521,8 @@ export class ApiClient {
         const requestOrigin = this.getActiveTransportOrigin()
         const url = this.buildUrl(`/api/sessions/${encodeURIComponent(sessionId)}/generated-images/${encodeURIComponent(imageId)}`, requestOrigin)
         const wait = beginWait(signal, waitMs, true)
+        // Set once the answer was noted with its status: the pool hears of a failed request once, not again as the error thrown for it.
+        let failureNoted = false
         try {
             const fetchInit: RequestInit = {
                 headers,
@@ -1540,6 +1544,7 @@ export class ApiClient {
                 }
             }
             if (!res.ok) {
+                failureNoted = true
                 const body = await res.text().catch(() => undefined)
                 const code = body ? parseErrorCode(body) : undefined
                 throw new ApiError(`HTTP ${res.status}`, res.status, code, body)
@@ -1547,7 +1552,7 @@ export class ApiClient {
             return await res.blob()
         } catch (error) {
             const thrown = wait.gaveUp() ? new ApiTimeoutError('GET', waitMs as number) : error
-            this.noteTransportError(requestOrigin, thrown)
+            if (!failureNoted) this.noteTransportError(requestOrigin, thrown)
             throw thrown
         } finally {
             wait.stopWaiting()
@@ -2947,6 +2952,8 @@ export class ApiClient {
         }
         const requestOrigin = this.getActiveTransportOrigin()
         const wait = beginWait(signal, waitMs, true)
+        // Set once the answer was noted with its status: the pool hears of a failed request once, not again as the error thrown for it.
+        let failureNoted = false
         try {
             const response = await fetchThroughAuthProxy(
                 this.buildUrl(path, requestOrigin),
@@ -2965,12 +2972,13 @@ export class ApiClient {
                 }
             }
             if (!response.ok) {
+                failureNoted = true
                 throw new ApiError(`${errorLabel} (${response.status})`, response.status)
             }
             return await response.blob()
         } catch (error) {
             const thrown = wait.gaveUp() ? new ApiTimeoutError('GET', waitMs as number) : error
-            this.noteTransportError(requestOrigin, thrown)
+            if (!failureNoted) this.noteTransportError(requestOrigin, thrown)
             throw thrown
         } finally {
             wait.stopWaiting()

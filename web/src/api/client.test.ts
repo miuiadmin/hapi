@@ -1393,3 +1393,85 @@ describe('ApiClient multi-origin transport failover with the hub\'s own 5xx', ()
         }
     })
 })
+
+describe('ApiClient counts each failed request to the endpoint pool once', () => {
+    // The pool moves the page to another entry after `failoverThreshold` (3) failures in a row. A failed answer used to be
+    // told to it twice — once with its status, and once more as the error thrown for it — so two requests read as three: the
+    // entry changed on the second, and both event streams were re-opened before a third request could have shown otherwise.
+    const pageBodied = () => new Response(
+        '<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>',
+        { status: 503, statusText: 'Service Temporarily Unavailable' }
+    )
+    // Every reader that notes an answer with its status inside its own try: a JSON request, a generated image, an attachment blob.
+    const readers: Array<[string, (api: ApiClient) => Promise<unknown>]> = [
+        ['a JSON request', (api) => api.getModelCatalog()],
+        ['a generated image', (api) => api.getGeneratedImageBlob('session-1', 'img-1')],
+        ['an attachment blob', (api) => api.fetchMessageAttachmentPreviewBlob('session-1', 'msg-1', 'att-1')],
+    ]
+
+    async function poolOver(fetchSpy: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) {
+        const { EndpointPool } = await import('@/lib/endpointPool')
+        return new EndpointPool({
+            logicalHubOrigin: 'https://primary.hub.test',
+            fallbackOrigins: ['https://backup.hub.test'],
+            failoverThreshold: 3,
+            fetchImpl: fetchSpy as unknown as typeof fetch
+        })
+    }
+
+    it.each(readers)('counts two failed answers in a row as two for %s and leaves the page where it is, and moves it on the third', async (_reader, read) => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => (
+            String(input) === 'https://backup.hub.test/health'
+                ? new Response(JSON.stringify({ ok: true }), { status: 200 })
+                : pageBodied()
+        ))
+        const pool = await poolOver(fetchSpy)
+        try {
+            const api = new ApiClient('test-token', { baseUrl: 'https://primary.hub.test', endpointPool: pool })
+            for (let i = 1; i <= 2; i++) {
+                await expect(read(api)).rejects.toThrow(/503/)
+            }
+            for (let i = 0; i < 6; i++) await Promise.resolve()
+            expect(pool.getActiveOrigin()).toBe('https://primary.hub.test')
+            expect(pool.getConsecutiveFailures()).toBe(2)
+            expect(fetchSpy.mock.calls.some(([input]) => String(input).startsWith('https://backup.hub.test'))).toBe(false)
+
+            await expect(read(api)).rejects.toThrow(/503/)
+            for (let i = 0; i < 6; i++) await Promise.resolve()
+            expect(pool.getActiveOrigin()).toBe('https://backup.hub.test')
+        } finally {
+            pool.dispose()
+            fetchSpy.mockRestore()
+        }
+    })
+
+    it('still counts, once, an answer whose status came and whose body did not', async () => {
+        vi.useFakeTimers()
+        try {
+            const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+                const signal = init?.signal
+                // The status came; the body is held on the line until the page gives the request up.
+                return new Response(new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true })
+                    },
+                }), { status: 200 })
+            })
+            const pool = await poolOver(fetchSpy)
+            try {
+                const api = new ApiClient('test-token', { baseUrl: 'https://primary.hub.test', endpointPool: pool })
+                const outcome = settled(api.getModelCatalog())
+                await vi.advanceTimersByTimeAsync(READ_REQUEST_TIMEOUT_MS)
+                expect(await outcome).toMatchObject({ status: 'rejected', reason: { name: 'ApiTimeoutError', timedOut: true } })
+                for (let i = 0; i < 6; i++) await Promise.resolve()
+                expect(pool.getConsecutiveFailures()).toBe(1)
+                expect(pool.getActiveOrigin()).toBe('https://primary.hub.test')
+            } finally {
+                pool.dispose()
+                fetchSpy.mockRestore()
+            }
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+})
