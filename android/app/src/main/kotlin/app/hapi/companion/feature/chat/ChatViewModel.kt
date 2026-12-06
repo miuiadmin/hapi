@@ -1237,6 +1237,35 @@ class ChatViewModel(
 
     private val catalogs = MutableStateFlow(ConfigCatalogs())
 
+    /**
+     * The notes the hub keeps on the session's model — a fallback (it runs on
+     * another model than the one planned) and a stale plan (the catalog changed
+     * under it, undelivered) — each closed for the record it was closed on
+     * (`ModelNotes.kt`, web `ModelFallbackNotice`). The gateways' names are the
+     * lists in hand's.
+     */
+    val modelNotes = ModelNotesTracker(
+        scope = scope,
+        detail = sessionStore.sessionDetail(sessionId),
+        gateways = catalogs.map(::gatewayNamesOf).distinctUntilChanged(),
+    )
+
+    /** The gateways the lists in hand name: the dsh and Claude rows carry their gateway's id and name. */
+    private fun gatewayNamesOf(catalogs: ConfigCatalogs): Map<String, String> {
+        val names = mutableMapOf<String, String>()
+        catalogs.dshModels.orEmpty().forEach { row ->
+            val id = row.sourceId
+            val name = row.sourceName
+            if (id != null && name != null) names[id] = name
+        }
+        catalogs.claudeModels.orEmpty().forEach { row ->
+            val id = row.sourceId
+            val name = row.sourceName
+            if (id != null && name != null) names[id] = name
+        }
+        return names
+    }
+
     private sealed interface SlashFetch {
         data object Idle : SlashFetch
         data object Loading : SlashFetch

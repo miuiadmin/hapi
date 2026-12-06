@@ -25,6 +25,8 @@ class ModelCatalogReasonsTest {
             modelUnavailableReasonRes("session-started-before-catalog"),
         )
         assertEquals(R.string.model_catalog_reason_started_locally, modelUnavailableReasonRes("session-started-locally"))
+        assertEquals(R.string.model_catalog_reason_model_missing, modelUnavailableReasonRes("model-missing"))
+        assertEquals(R.string.model_catalog_reason_catalog_unavailable, modelUnavailableReasonRes("catalog-unavailable"))
     }
 
     @Test

@@ -119,10 +119,18 @@ object ModelCatalog {
      * itself is Default and the flat rows. One the hub's catalog answered
      * keeps the hub's gateway order with each row under its gateway, greys
      * out a row the machine cannot reach with the hub's code, and marks the
-     * session's row: the hub's own mark when it gave one (a session-scoped
-     * list knows the session), else found by the session's stored value —
-     * the value itself, or its gateway ([currentSourceId]) and the model of
-     * its tuple — else a row of its own under Default.
+     * session's row — one row, never more:
+     *
+     * - the row whose value is the session's model comes first: a switch made
+     *   since the list was read (the app reads it once per screen) lands
+     *   there, as does a switch back to Default, and so do two rows the hub
+     *   marked alike (same-named models on two routes of the machine's own);
+     * - else the hub's own mark, when it gave one (a session-scoped list knows
+     *   the session: the stored value may be under a route the list no longer
+     *   uses);
+     * - else found by the session's gateway ([currentSourceId]) and the model
+     *   of its stored tuple;
+     * - else a row of its own under Default.
      */
     fun dshModelOptions(
         models: List<DshModelSummary>,
@@ -148,27 +156,29 @@ object ModelCatalog {
                 sourceId = row.sourceId,
             )
         }
+        // The session's own value names a row — Default when it is on no model: that row is the session's, whatever
+        // the hub marked when it answered.
+        val normalized = normalizeClaudeModel(currentModel)
+        val named = if (normalized == null) 0 else options.indexOfFirst { it.value == normalized }
+        if (named >= 0) {
+            return options.mapIndexed { index, option -> option.copy(isCurrent = index == named) }
+        }
         if (!options.any { it.isCurrent }) {
-            val normalized = normalizeClaudeModel(currentModel)
-            if (normalized == null) {
-                options[0] = options[0].copy(isCurrent = true)
+            val parsed = parseDshModelValue(normalized!!)
+            var index = -1
+            if (currentSourceId != null) {
+                index = options.indexOfFirst { option ->
+                    parsed != null && option.sourceId == currentSourceId && option.value != null &&
+                        parseDshModelValue(option.value!!)?.second == parsed.second
+                }
+            }
+            if (index >= 0) {
+                options[index] = options[index].copy(isCurrent = true)
             } else {
-                val parsed = parseDshModelValue(normalized)
-                var index = options.indexOfFirst { it.value == normalized }
-                if (index < 0 && currentSourceId != null) {
-                    index = options.indexOfFirst { option ->
-                        parsed != null && option.sourceId == currentSourceId && option.value != null &&
-                            parseDshModelValue(option.value!!)?.second == parsed.second
-                    }
-                }
-                if (index >= 0) {
-                    options[index] = options[index].copy(isCurrent = true)
-                } else {
-                    options.add(
-                        1,
-                        CatalogOption(normalized, parsed?.second ?: normalized, sourceId = currentSourceId, isCurrent = true),
-                    )
-                }
+                options.add(
+                    1,
+                    CatalogOption(normalized, parsed?.second ?: normalized, sourceId = currentSourceId, isCurrent = true),
+                )
             }
         }
         return options
@@ -281,6 +291,15 @@ object ModelCatalog {
         val strippedCurrent = stripClaude1mSuffix(normalizedCurrent)
         return options.indexOfFirst { modelOf(it)?.let(::stripClaude1mSuffix) == strippedCurrent }
     }
+
+    /**
+     * Web `sessionModelName`: the model a stored session value names, without
+     * what only says where it runs — dsh stores its model as its own (route,
+     * model) pair, and a Claude session sits on a catalog value (`src_…:model`)
+     * until its process claims it.
+     */
+    fun sessionModelName(model: String): String =
+        parseDshModelValue(model)?.second ?: parseClaudeCatalogValue(model)?.second ?: model
 
     /** `normalizeClaudeComposerEffort`: lowercased; `auto`/`default`/blank → null. */
     fun normalizeClaudeEffort(effort: String?): String? {

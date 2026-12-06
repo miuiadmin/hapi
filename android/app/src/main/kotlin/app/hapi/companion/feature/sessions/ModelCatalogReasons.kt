@@ -20,6 +20,12 @@ import app.hapi.companion.R
  *   before the catalog existed and cannot be moved (a refusal only);
  * - `session-started-locally`: the session was resumed from a terminal, so it
  *   has no way to call another machine's gateway (a refusal only);
+ * - `model-missing`: ticked by the owner, so listed, but the gateway did not
+ *   offer it the last time the catalog was read — the thing to do is read
+ *   the machine again, not bring a machine online;
+ * - `catalog-unavailable`: a create named a model of the catalog and the hub
+ *   could not get the plan that puts it on its gateway (a refused create
+ *   only);
  * - anything else, `no-key` and `not-mounted` included: this machine cannot
  *   use it.
  */
@@ -30,6 +36,8 @@ fun modelUnavailableReasonRes(reasonCode: String?): Int = when (reasonCode) {
     "machine-old-runner" -> R.string.model_catalog_reason_machine_old_runner
     "session-started-before-catalog" -> R.string.model_catalog_reason_started_before_catalog
     "session-started-locally" -> R.string.model_catalog_reason_started_locally
+    "model-missing" -> R.string.model_catalog_reason_model_missing
+    "catalog-unavailable" -> R.string.model_catalog_reason_catalog_unavailable
     else -> R.string.model_catalog_reason_unavailable
 }
 
@@ -51,5 +59,8 @@ fun modelUnavailableReasonEn(reasonCode: String?): String = when (reasonCode) {
         "This session was started before the model list existed. Reopen it once to switch to a model of another gateway."
     "session-started-locally" ->
         "This session was resumed from a terminal. Reopen it once to switch to a model of another gateway."
+    "model-missing" -> "The gateway did not list this model last time"
+    "catalog-unavailable" ->
+        "The model list could not answer right now. Try again in a moment, or pick a model of this machine's own."
     else -> "This machine can't use it"
 }
