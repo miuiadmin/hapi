@@ -411,6 +411,11 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
             openedFor = entry
             openedAfterDowns = hubDownCount
             heard()
+            // The hub registers every token it still knows on a socket that opens. What this runner
+            // remembered from before — of which a token withdrawn while the socket was gone, a word
+            // that never arrived — is dropped with the socket: what is live comes again, the rest is gone.
+            admitted.clear()
+            cancelledEarly.clear()
             audit({ event: 'connected' })
         }
         socket.onmessage = (event) => {
