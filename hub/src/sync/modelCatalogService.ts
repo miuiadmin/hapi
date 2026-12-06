@@ -116,6 +116,25 @@ export class ModelUnavailableError extends Error {
     }
 }
 
+/**
+ * A change the page asked for that the catalog refuses, with a short code the
+ * page can know it by (`gateway-in-use`, `gateway-exists`, `name-taken`,
+ * `model-in-use`, `catalog-broken`, `catalog-unreadable`, …) and the status
+ * it is answered with. `extra` is put into the answer next to `error` and
+ * `code` (for example the machines that hold a gateway's key).
+ */
+export class ModelCatalogError extends Error {
+    constructor(
+        readonly code: string,
+        message: string,
+        readonly status: number = 409,
+        readonly extra?: Record<string, unknown>
+    ) {
+        super(message)
+        this.name = 'ModelCatalogError'
+    }
+}
+
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200)
 
 function machineName(machine: Machine): string {
@@ -154,6 +173,8 @@ export class ModelCatalogService {
     private catalog: ModelCatalog | null | undefined
     /** The first read, while it is under way. */
     private loading: Promise<ModelCatalog | null> | null = null
+    /** Why the catalog is not served at all (`null` while it is). */
+    private broken: NonNullable<ModelCatalogStatusResponse['broken']> | null = null
     private readonly reachability = new ModelReachabilityCache()
     private readonly inFlight = new Set<string>()
     private readonly probedAt = new Map<string, number>()
@@ -183,7 +204,23 @@ export class ModelCatalogService {
      * Asked again, it answers with what was read.
      */
     ensureLoaded(): Promise<ModelCatalog | null> {
-        return this.loading ?? Promise.resolve(this.catalog ?? null)
+        return this.broken ? Promise.resolve(null) : (this.loading ?? Promise.resolve(this.catalog ?? null))
+    }
+
+    /**
+     * The hub's start could not take the keys an earlier version stored out
+     * of the settings file: nothing of the catalog is read, changed, planned or
+     * relayed until that is fixed and the hub restarted. The settings page is
+     * told why (`broken` in the status); the catalog's changes answer 503.
+     */
+    markBroken(reason: NonNullable<ModelCatalogStatusResponse['broken']>): void {
+        this.broken = reason
+        this.catalog = null
+        this.deps.relay?.setCatalog(null)
+    }
+
+    private assertServable(): void {
+        if (this.broken) throw new ModelCatalogError('catalog-broken', `The model catalog is not served on this hub: ${this.broken}`, 503)
     }
 
     private warn(message: string): void {
@@ -191,11 +228,14 @@ export class ModelCatalogService {
     }
 
     private async load(): Promise<ModelCatalog | null> {
+        if (this.broken) return null
         if (this.catalog !== undefined) return this.catalog
         if (!this.loading) {
             this.loading = (async () => {
                 const dataDir = this.deps.dataDir()
-                this.catalog = dataDir ? await readModelCatalog(dataDir) : null
+                const read = dataDir ? await readModelCatalog(dataDir) : null
+                // Marked broken while this read was under way: what was read is not served.
+                this.catalog = this.broken ? null : read
                 this.deps.relay?.setCatalog(this.catalog)
                 return this.catalog
             })().finally(() => { this.loading = null })
@@ -268,7 +308,7 @@ export class ModelCatalogService {
     // -----------------------------------------------------------------------
 
     handleRpcRegister(event: RpcRegisterEvent): void {
-        if (event.namespace !== 'default' || event.method !== 'collect-model-setup') return
+        if (this.broken || event.namespace !== 'default' || event.method !== 'collect-model-setup') return
         void this.ensureCollected(event.machineId).catch(() => undefined)
     }
 
@@ -279,6 +319,7 @@ export class ModelCatalogService {
      * setup files changed since it was read.
      */
     handleMachineAlive(machineId: string, online: boolean, setupFingerprint?: string): void {
+        if (this.broken) return
         this.reachability.notePresence(machineId, online, this.now())
         if (online && setupFingerprint && FINGERPRINT_PATTERN.test(setupFingerprint)) {
             this.latestFingerprint.set(machineId, setupFingerprint)
@@ -362,6 +403,11 @@ export class ModelCatalogService {
      * again"), this is also what switches a switched-off catalog back on.
      */
     async collectMachine(machineId: string, options: { byOwner?: boolean } = {}): Promise<boolean> {
+        if (this.broken) {
+            // Asked for from the page: said. Otherwise simply nothing.
+            if (options.byOwner) this.assertServable()
+            return false
+        }
         const key = `collect:${machineId}`
         const machine = this.deps.getMachine(machineId)
         if (this.inFlight.has(key) || !this.capable(machine)) return false
@@ -403,6 +449,7 @@ export class ModelCatalogService {
      * their keys.
      */
     async probeMachine(machineId: string, force = false): Promise<void> {
+        if (this.broken) return
         const key = `probe:${machineId}`
         if (this.inFlight.has(key)) return
         const machine = this.deps.getMachine(machineId)
@@ -450,6 +497,7 @@ export class ModelCatalogService {
 
     /** Read one gateway's model list again: from the machine named, else from the first one that is up and holds a key for it. */
     async discover(sourceId: string, machineId?: string): Promise<void> {
+        this.assertServable()
         const catalog = await this.load()
         if (!catalog || !catalog.sources.some((source) => source.id === sourceId)) return
         const holdsKey = (id: string): boolean => {
@@ -595,10 +643,12 @@ export class ModelCatalogService {
                 : null,
             machines: rows,
             disabled: await this.isSwitchedOff(),
+            broken: this.broken,
         }
     }
 
     async updateSource(sourceId: string, patch: UpdateModelCatalogSourceRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         const touchesClaude = patch.fastModel !== undefined || patch.context1m !== undefined
         await this.commit((current) => {
             if (!current) return null
@@ -619,6 +669,7 @@ export class ModelCatalogService {
     }
 
     async addModel(input: AddModelCatalogModelRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         let known = false
         await this.commit((current) => {
             if (!current) return null
@@ -643,6 +694,7 @@ export class ModelCatalogService {
     }
 
     async updateModel(id: string, patch: UpdateModelCatalogModelRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         let known = false
         await this.commit((current) => {
             if (!current) return null
@@ -666,6 +718,7 @@ export class ModelCatalogService {
     }
 
     async setShown(input: SetModelCatalogModelsShownRequest): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         const ids = new Set(input.ids)
         let known = false
         await this.commit((current) => {
@@ -686,6 +739,7 @@ export class ModelCatalogService {
      * again from the page.
      */
     async disable(): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
         const dataDir = this.deps.dataDir()
         const had = await this.load()
         if (!dataDir) return await this.status()

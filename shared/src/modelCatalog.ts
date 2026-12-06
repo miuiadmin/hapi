@@ -618,6 +618,14 @@ export const ModelCatalogStatusResponseSchema = z.object({
      * themselves again. Only reading a machine from the page switches it on.
      */
     disabled: z.boolean(),
+    /**
+     * Why the catalog is not served at all, or `null` when it is.
+     * `migration-failed`: the hub's start could not take the keys an earlier
+     * version stored out of its settings file (tried twice) — the catalog is
+     * then neither read, changed, planned nor relayed until that is fixed and
+     * the hub restarted; every other change answers 503 `catalog-broken`.
+     */
+    broken: z.enum(['migration-failed']).nullable(),
     /** Absent until the first machine that can be read has been read. */
     catalog: z.object({
         revision: z.number().int(),

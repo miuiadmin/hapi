@@ -6,7 +6,7 @@ import type { NotificationChannel } from './notifications/notificationTypes'
 import { HappyBot } from './telegram/bot'
 import { startWebServer } from './web/server'
 import { ModelRelayService } from './relay/modelRelay'
-import { takeStoredKeysOutOfCatalog } from './config/modelCatalog'
+import { takeStoredKeysOutOfCatalogOnStart } from './config/modelCatalog'
 import { getOrCreateJwtSecret } from './config/jwtSecret'
 import { getOrCreateOwnerId } from './config/ownerId'
 import { createSocketServer } from './socket/server'
@@ -220,14 +220,16 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     })
 
     // A catalog stored by an earlier version of the hub holds keys. They are taken out here, once,
-    // before anything reads the catalog: a key stays on the machine that holds it.
+    // before anything reads the catalog: a key stays on the machine that holds it. A failure is tried
+    // once more; when it stays it is said at error level and the catalog is not served (see below).
+    let catalogStart: 'served' | 'broken' = 'served'
     if (config.dataDir) {
-        try {
-            const taken = await takeStoredKeysOutOfCatalog(config.dataDir)
-            if (taken > 0) console.log(`[MODEL CATALOG] took ${taken} stored key(s) out of the catalog; keys stay on the machines that hold them`)
-        } catch (error) {
-            console.warn(`[MODEL CATALOG] could not take the stored keys out of the catalog: ${error instanceof Error ? error.message : String(error)}`)
-        }
+        const takenOut = await takeStoredKeysOutOfCatalogOnStart(config.dataDir, {
+            taken: (count) => console.log(`[MODEL CATALOG] took ${count} stored key(s) out of the catalog; keys stay on the machines that hold them`),
+            warn: (message) => console.warn(message),
+            error: (message) => console.error(message),
+        })
+        if (!takenOut) catalogStart = 'broken'
     }
 
     syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
@@ -310,7 +312,9 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     // The model catalog is read before anything can connect: the relay is handed the gateways with it, so a
     // runner's relay socket that opens first finds them, and the first machine that registers is answered
     // from the catalog (the older per-machine configuration steps aside from the first heartbeat on).
-    await syncEngine.getModelCatalog().ensureLoaded()
+    const modelCatalog = syncEngine.getModelCatalog()
+    if (catalogStart === 'broken') modelCatalog.markBroken('migration-failed')
+    await modelCatalog.ensureLoaded()
     webServer = await startWebServer({
         modelRelay,
         getSyncEngine: () => syncEngine,

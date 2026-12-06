@@ -6,6 +6,7 @@ import {
     UpdateModelCatalogModelRequestSchema,
     UpdateModelCatalogSourceRequestSchema,
 } from '@hapi/protocol/modelCatalog'
+import { ModelCatalogError } from '../../sync/modelCatalogService'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSyncEngine } from './guards'
@@ -39,6 +40,8 @@ async function run(c: Context<WebAppEnv>, engine: SyncEngine, work: () => Promis
         await work()
         return c.json(await engine.getModelCatalog().status())
     } catch (error) {
+        // What the catalog refuses on purpose: said with its code (and what came with it), with the status it asks for.
+        if (error instanceof ModelCatalogError) return c.json({ error: error.message, code: error.code, ...(error.extra ?? {}) }, error.status as 409)
         return c.json({ error: error instanceof Error ? error.message : 'The model catalog could not be changed' }, 409)
     }
 }

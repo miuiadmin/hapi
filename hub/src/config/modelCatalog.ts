@@ -18,7 +18,7 @@ import {
     type ModelCatalogModel,
     type ModelCatalogSource,
 } from '@hapi/protocol/modelCatalog'
-import { getSettingsFile, readSettingsOrThrowCached, updateSettings, type Settings } from './settings'
+import { getSettingsFile, readSettingsOrThrow, readSettingsOrThrowCached, updateSettings, type Settings } from './settings'
 
 /**
  * The model catalog on disk: `modelCatalog` in the hub's settings file — the
@@ -88,6 +88,16 @@ function stripStoredKeys(value: unknown): number {
     return taken
 }
 
+/**
+ * Whether a model catalog was used on this hub: one is stored, or one was
+ * stored and the owner switched it off (the marker, or the switch a version
+ * before this one left without it). Once true it stays true: the hub never
+ * clears it.
+ */
+export function catalogWasUsed(settings: Settings): boolean {
+    return settings.modelCatalogUsed === true || settings.modelCatalogDisabled === true || catalogStoredInSettings(settings)
+}
+
 /** Whether a catalog is in the settings file the hub just read, as the service holds it once it loaded (`present`). */
 const catalogStoredIn = new WeakMap<Settings, boolean>()
 
@@ -128,10 +138,45 @@ export async function disableModelCatalog(dataDir: string): Promise<void> {
         if (current.modelCatalog === undefined && current.modelCatalogDisabled === true) {
             return { settings: current, result: null, write: false }
         }
-        const settings: Settings = { ...current, modelCatalogDisabled: true }
+        const settings: Settings = { ...current, modelCatalogDisabled: true, modelCatalogUsed: true }
         delete settings.modelCatalog
         return { settings, result: null, write: true }
     })
+}
+
+/** What the hub's start says of taking the stored keys out. */
+export interface CatalogMigrationLog {
+    taken(count: number): void
+    warn(message: string): void
+    error(message: string): void
+}
+
+const MIGRATION_ATTEMPTS = 2
+
+/**
+ * What the hub's start does with a catalog an earlier version stored: the keys
+ * are taken out before anything reads the catalog. A failure is tried once
+ * more; when it stays, it is said at error level — by the step that failed
+ * (`read`: the settings file could not be read; `rewrite`: it could not be
+ * written back), by the attempt, with the error's own message and nothing of
+ * the file — and `false` is answered, so the caller does not serve the catalog.
+ */
+export async function takeStoredKeysOutOfCatalogOnStart(dataDir: string, log: CatalogMigrationLog): Promise<boolean> {
+    for (let attempt = 1; attempt <= MIGRATION_ATTEMPTS; attempt += 1) {
+        let step: 'read' | 'rewrite' = 'read'
+        try {
+            await readSettingsOrThrow(getSettingsFile(dataDir))
+            step = 'rewrite'
+            const taken = await takeStoredKeysOutOfCatalog(dataDir)
+            if (taken > 0) log.taken(taken)
+            return true
+        } catch (error) {
+            const line = `[MODEL CATALOG] could not take the stored keys out of the catalog (step: ${step}, attempt ${attempt} of ${MIGRATION_ATTEMPTS}): ${error instanceof Error ? error.message : String(error)}`
+            if (attempt < MIGRATION_ATTEMPTS) log.warn(line)
+            else log.error(`${line}; the model catalog is not served until this is fixed and the hub is restarted`)
+        }
+    }
+    return false
 }
 
 function stableStringify(value: unknown): string {
@@ -197,6 +242,8 @@ export async function updateModelCatalog<T>(
             settings.modelCatalog = same
                 ? { ...mutation.catalog, revision: current!.revision, updatedAt: current!.updatedAt }
                 : { ...mutation.catalog, revision: (current?.revision ?? 0) + 1, updatedAt: now() }
+            // A catalog exists from now on: the older per-machine configuration stepped aside for good.
+            settings.modelCatalogUsed = true
         } else {
             delete settings.modelCatalog
         }

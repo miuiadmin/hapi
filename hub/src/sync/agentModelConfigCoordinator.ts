@@ -29,6 +29,19 @@ export class AgentModelConfigNotConfiguredError extends Error {
     }
 }
 
+/**
+ * A model catalog was used on this hub: the per-machine configuration is kept
+ * for the record and is neither saved to machines nor applied on one. Only
+ * the hub owner can bring it back, by hand.
+ */
+export class AgentModelConfigRetiredError extends Error {
+    readonly code = 'model-catalog-in-use'
+    constructor() {
+        super('A model catalog is in charge on this hub: the per-machine configuration is kept but not saved to, nor applied on, any machine')
+        this.name = 'AgentModelConfigRetiredError'
+    }
+}
+
 type MachineSyncRecord = {
     lastReport: MachineAgentModelConfigReport | null
     lastSyncAt: number | null
@@ -336,14 +349,22 @@ export class AgentModelConfigCoordinator {
         }
     }
 
+    /** Saving and applying by hand are refused while the catalog is in charge, and once one was used. */
+    private async refuseWhileCatalogInCharge(): Promise<void> {
+        const config = await this.deps.readConfig()
+        if (config?.steppedAside || await this.deps.catalogActive?.()) throw new AgentModelConfigRetiredError()
+    }
+
     /**
      * Save a new configuration under the coordinator lock and fan out to all
-     * online capable machines in parallel.
+     * online capable machines in parallel. Nothing is saved while a model
+     * catalog is in charge, or was used: the two ways of one hub.
      */
     async saveAndFanOut(
         saveFn: () => Promise<HubAgentModelConfig>
     ): Promise<{ config: HubAgentModelConfig; machines: AgentModelConfigMachineStatus[] }> {
         return await this.withSaveLock(async () => {
+            await this.refuseWhileCatalogInCharge()
             const config = await saveFn()
 
             // Fresh revision resets backoff state across all machines.
@@ -379,6 +400,7 @@ export class AgentModelConfigCoordinator {
         machine: AgentModelConfigMachineStatus
         applyResult: ApplyAgentModelConfigResponse
     }> {
+        await this.refuseWhileCatalogInCharge()
         const config = await this.deps.readConfig()
         if (!config) {
             throw new AgentModelConfigNotConfiguredError()

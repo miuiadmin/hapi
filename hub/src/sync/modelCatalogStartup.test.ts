@@ -3,14 +3,15 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
+import type { ModelCatalog } from '@hapi/protocol/modelCatalog'
 import { readAgentModelConfig } from '../config/agentModelConfig'
-import { mergeCollectedSetup, updateModelCatalog } from '../config/modelCatalog'
+import { mergeCollectedSetup, takeStoredKeysOutOfCatalogOnStart, updateModelCatalog } from '../config/modelCatalog'
 import { __resetSettingsReadCacheForTests, getSettingsFile } from '../config/settings'
 import { ModelRelayService } from '../relay/modelRelay'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { Store } from '../store'
 import type { Machine } from './machineCache'
-import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
+import { AgentModelConfigCoordinator, AgentModelConfigRetiredError } from './agentModelConfigCoordinator'
 import { ModelCatalogService, type ModelCatalogServiceDeps } from './modelCatalogService'
 import type { RpcGateway } from './rpcGateway'
 import { SyncEngine } from './syncEngine'
@@ -245,5 +246,175 @@ describe('the model catalog and the hub starting', () => {
                 engine.stop()
             }
         })
+
+    describe('the older per-machine configuration, once the catalog was used', () => {
+        function startHub(dir: string): { engine: SyncEngine; pushes: string[]; connect: (machineId: string) => void } {
+            const store = new Store(':memory:')
+            const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+            engine.setSettingsDataDirForTests(dir)
+            const pushes: string[] = []
+            const gateway = (engine as unknown as { rpcGateway: RpcGateway }).rpcGateway as RpcGateway & {
+                applyAgentModelConfig: (machineId: string, request: { revision: number }) => Promise<unknown>
+                collectModelSetup: () => Promise<unknown>
+                probeModelSources: () => Promise<unknown>
+            }
+            gateway.applyAgentModelConfig = async (machineId, request) => {
+                pushes.push(machineId)
+                return { ok: true, revision: request.revision, appliedAt: 1, flavors: {} }
+            }
+            gateway.collectModelSetup = async () => unconfigured
+            gateway.probeModelSources = async () => ({ results: [] })
+            const connect = (machineId: string): void => {
+                const cache = (engine as unknown as { machineCache: { getOrCreateMachine: (id: string, metadata: unknown, runnerState: unknown, namespace: string) => unknown } }).machineCache
+                cache.getOrCreateMachine(machineId, { host: `${machineId}.local`, platform: 'darwin', happyCliVersion: '0.36.7', displayName: machineId, workspaceRoots: ['/tmp'], capabilities: [...CATALOG_CAPS, APPLY] }, { status: 'running' }, 'default')
+                engine.handleMachineAlive({ machineId, time: Date.now(), health: undefined })
+            }
+            return { engine, pushes, connect }
+        }
+        const register = (engine: SyncEngine, machineId: string): void => {
+            engine.handleRpcRegister({ machineId, method: APPLY, namespace: 'default' })
+        }
+
+        it('is not pushed when the hub restarts with the catalog switched off', async () => {
+            const dir = tmpDir()
+            await seedCatalog(dir, { agentModelConfig: OLDER_CONFIG })
+            const first = startHub(dir)
+            try {
+                await first.engine.getModelCatalog().ensureLoaded()
+                await first.engine.getModelCatalog().disable()
+            } finally {
+                first.engine.stop()
+            }
+            // The hub restarts: whatever it remembered about what the runners applied is gone.
+            const second = startHub(dir)
+            try {
+                await second.engine.getModelCatalog().ensureLoaded()
+                expect(second.engine.getModelCatalog().present).toBe(false)
+                for (const machineId of ['m-first', 'm-second']) {
+                    second.connect(machineId)
+                    register(second.engine, machineId)
+                    await delay(40)
+                }
+                await delay(60)
+                expect(second.pushes).toEqual([])
+                // The stored configuration is still there, for the record, and says it stepped aside.
+                expect(await readAgentModelConfig(dir)).toMatchObject({ revision: 3, steppedAside: true })
+            } finally {
+                second.engine.stop()
+            }
+        })
+
+        it('is neither saved to the machines nor reapplied to one of them, while the catalog is in charge or was used', async () => {
+            const dir = tmpDir()
+            await seedCatalog(dir, { agentModelConfig: OLDER_CONFIG })
+            const { engine, pushes, connect } = startHub(dir)
+            try {
+                await engine.getModelCatalog().ensureLoaded()
+                connect('m-first')
+                const saved = { defaults: { claude: { baseUrl: 'https://other.example.com', model: 'another-made-up-model' } } }
+                await expect(engine.saveAgentModelConfig(dir, saved)).rejects.toBeInstanceOf(AgentModelConfigRetiredError)
+                await expect(engine.reapplyAgentModelConfig('m-first')).rejects.toBeInstanceOf(AgentModelConfigRetiredError)
+                expect(pushes).toEqual([])
+                // Nothing was saved either: the stored configuration is the one from before.
+                expect(await readAgentModelConfig(dir)).toMatchObject({ revision: 3 })
+                // The same after the catalog is switched off: it was used.
+                await engine.getModelCatalog().disable()
+                await expect(engine.saveAgentModelConfig(dir, saved)).rejects.toBeInstanceOf(AgentModelConfigRetiredError)
+                await expect(engine.reapplyAgentModelConfig('m-first')).rejects.toBeInstanceOf(AgentModelConfigRetiredError)
+            } finally {
+                engine.stop()
+            }
+        })
+
+        it('is saved and pushed as before on a hub that never had a catalog', async () => {
+            const dir = tmpDir()
+            writeFileSync(getSettingsFile(dir), JSON.stringify({ agentModelConfig: OLDER_CONFIG }))
+            __resetSettingsReadCacheForTests()
+            const { engine, pushes, connect } = startHub(dir)
+            try {
+                await engine.getModelCatalog().ensureLoaded()
+                connect('m-first')
+                const outcome = await engine.saveAgentModelConfig(dir, { defaults: { claude: { baseUrl: 'https://other.example.com', model: 'another-made-up-model' } } })
+                expect(outcome.config.revision).toBe(4)
+                // (The heartbeat that made it active pushed to it too: it is behind the stored configuration.)
+                expect(pushes.length).toBeGreaterThan(0)
+                expect(pushes.every((machineId) => machineId === 'm-first')).toBe(true)
+                const reapplied = await engine.reapplyAgentModelConfig('m-first')
+                expect(reapplied.applyResult.revision).toBe(4)
+            } finally {
+                engine.stop()
+            }
+        })
+    })
+
+    describe('taking the keys out of a catalog an earlier version stored', () => {
+        it('is tried once more when it fails, and the failure is said loudly, by its step, without any content', async () => {
+            const dir = tmpDir()
+            // A settings file that cannot be read at all.
+            writeFileSync(getSettingsFile(dir), '{ "modelCatalog": { "apiKey": "a-made-up-key-0001" ')
+            __resetSettingsReadCacheForTests()
+            const lines: string[] = []
+            const ok = await takeStoredKeysOutOfCatalogOnStart(dir, {
+                taken: (count) => lines.push(`took ${count}`),
+                warn: (message) => lines.push(`warn ${message}`),
+                error: (message) => lines.push(`error ${message}`),
+            })
+            expect(ok).toBe(false)
+            // Said as a warning while a try is left, as an error when the last one failed too.
+            expect(lines).toHaveLength(2)
+            expect(lines[0]).toMatch(/^warn .*(step: read).*(attempt 1 of 2)/)
+            expect(lines[1]).toMatch(/^error .*(step: read).*(attempt 2 of 2).*not served/)
+            for (const line of lines) expect(line).not.toContain('a-made-up-key-0001')
+
+            // A file that can be read is rewritten without the keys, and the count is said once.
+            const good = tmpDir()
+            await updateModelCatalog(good, (current) => ({
+                catalog: mergeCollectedSetup(current, 'm-first', 'First', unconfigured, 1, { readWith: 3 }),
+                result: null,
+            }), () => 1)
+            // What an earlier version left: a key on the gateway.
+            const before = JSON.parse(await Bun.file(getSettingsFile(good)).text())
+            before.modelCatalog.sources = [{
+                id: 'src_aaaaaaaa', name: 'Mine', baseUrl: 'https://gw.example.com', discoveredAt: null,
+                claude: { apiKey: 'a-made-up-key-0001', authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false },
+            }]
+            writeFileSync(getSettingsFile(good), JSON.stringify(before))
+            __resetSettingsReadCacheForTests()
+            const said: string[] = []
+            expect(await takeStoredKeysOutOfCatalogOnStart(good, {
+                taken: (count) => said.push(`took ${count}`),
+                warn: (message) => said.push(`warn ${message}`),
+                error: (message) => said.push(`error ${message}`),
+            })).toBe(true)
+            expect(said).toEqual(['took 1'])
+            expect(await Bun.file(getSettingsFile(good)).text()).not.toContain('a-made-up-key-0001')
+        })
+    })
+
+    describe('a hub whose start could not take the stored keys out', () => {
+        it('does not serve the catalog: nothing is read, changed, planned or relayed, and the page is told why', async () => {
+            const dir = tmpDir()
+            await seedCatalog(dir)
+            const told: Array<ModelCatalog | null> = []
+            const service = new ModelCatalogService({
+                ...serviceDeps(dir),
+                relay: { setCatalog: (catalog: ModelCatalog | null) => { told.push(catalog) } } as unknown as ModelCatalogServiceDeps['relay'],
+            })
+            await service.ensureLoaded()
+            service.markBroken('migration-failed')
+
+            const status = await service.status()
+            expect(status).toMatchObject({ broken: 'migration-failed', catalog: null, machines: [], disabled: false })
+            expect(service.present).toBe(false)
+            expect(told.at(-1)).toBeNull()
+            expect(await service.planFor({ machineId: 'm-first', agent: 'claude', model: null, sessionId: 's' })).toBeNull()
+            expect(await service.listClaudeModels('m-first')).toBeNull()
+            await expect(service.collectMachine('m-first', { byOwner: true })).rejects.toMatchObject({ code: 'catalog-broken' })
+            await expect(service.updateSource('src_aaaaaaaa', { name: 'x' })).rejects.toMatchObject({ code: 'catalog-broken' })
+            await expect(service.setShown({ ids: ['m_00000001'], shown: true })).rejects.toMatchObject({ code: 'catalog-broken' })
+            // Nothing was written: the catalog is still on disk as it was.
+            expect(JSON.parse(await Bun.file(getSettingsFile(dir)).text()).modelCatalog.revision).toBe(1)
+        })
+    })
     })
 })
