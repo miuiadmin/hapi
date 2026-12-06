@@ -104,6 +104,16 @@ describe('resolveSessionHeaderMachineLabel', () => {
 })
 
 describe('SessionHeader', () => {
+    it('shows the model of a dsh session, not the (route, model) pair it is stored as', () => {
+        renderHeader(baseSession({
+            model: '["hapi-0a1b2c3d","made-up-model"]',
+            metadata: { flavor: 'dsh', path: '/repo', host: 'machine' },
+        }))
+
+        expect(screen.getByText(/^model: made-up-model$/)).toBeInTheDocument()
+        expect(screen.queryByText(/hapi-0a1b2c3d/)).toBeNull()
+    })
+
     it('does not offer manual Codex sync while the HAPI session is active', () => {
         const api = {
             getMachines: vi.fn().mockResolvedValue({ machines: [] }),
