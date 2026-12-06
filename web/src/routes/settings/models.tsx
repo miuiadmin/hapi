@@ -10,7 +10,7 @@ import { ModelCatalogAddModelRow, ModelCatalogGatewayCard } from '@/components/s
 import { MachineAction, machinesNotReady, ModelCatalogMachines } from '@/components/settings/ModelCatalogMachines'
 import { SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
 import { useModelCatalog, useModelCatalogMutations } from '@/hooks/queries/useModelCatalog'
-import { catalogLoadErrorMessage, machineActionOutcome } from '@/lib/modelCatalogLabels'
+import { catalogLoadErrorMessage, machineActionOutcome, machineLastTriedAt } from '@/lib/modelCatalogLabels'
 import type { en } from '@/lib/locales'
 
 const HINT_CLASS = 'text-[var(--app-hint)]'
@@ -58,14 +58,6 @@ export function catalogState(status: ModelCatalogStatusResponse | null | undefin
     if (status.disabled === true) return { kind: 'off' }
     if (status.disabled === false) return { kind: 'empty' }
     return { kind: 'unknown' }
-}
-
-/**
- * When any of a machine's gateways was last tried from it, as the hub's status
- * has it (-1 when none was): what a note under the machine is true against.
- */
-function lastTriedAt(machine: ModelCatalogMachineStatus): number {
-    return Object.values(machine.reachability).reduce((latest, entry) => Math.max(latest, entry.checkedAt ?? -1), -1)
 }
 
 /** What the page is about to delete, once the owner says so. */
@@ -135,7 +127,7 @@ export default function SettingsModelsPage() {
     useEffect(() => {
         if (!machineNote) return
         const machine = machines.find((candidate) => candidate.machineId === machineNote.machineId)
-        if (machine && lastTriedAt(machine) !== machineNote.lastTriedAt) setMachineNote(null)
+        if (machine && machineLastTriedAt(machine) !== machineNote.lastTriedAt) setMachineNote(null)
     }, [machines, machineNote])
     const line = status ? statusLine(t, listNames, status) : null
 
@@ -149,7 +141,7 @@ export default function SettingsModelsPage() {
             const outcome = machineActionOutcome(t, error, t('modelCatalog.machine.actionFailed'))
             if (outcome.kind === 'note') {
                 const machine = machines.find((candidate) => candidate.machineId === action.machineId)
-                setMachineNote({ machineId: action.machineId, message: outcome.message, lastTriedAt: machine ? lastTriedAt(machine) : -1 })
+                setMachineNote({ machineId: action.machineId, message: outcome.message, lastTriedAt: machine ? machineLastTriedAt(machine) : -1 })
             }
             else setMachineError({ machineId: action.machineId, message: outcome.message })
         }).finally(() => {

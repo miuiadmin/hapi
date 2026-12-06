@@ -1,4 +1,5 @@
 import { ApiError, apiErrorMessage } from '@/api/client'
+import type { ModelCatalogMachineStatus } from '@hapi/protocol/modelCatalog'
 import type { en } from '@/lib/locales'
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
@@ -165,6 +166,16 @@ export const MACHINE_ACTION_WORDS: {
 }
 
 export type MachineActionOutcome = { kind: 'error'; message: string } | { kind: 'note'; message: string }
+
+/**
+ * When any of a machine's gateways was last tried from it, as the hub's status
+ * has it (-1 when none was). A note that a machine's runner is "not back yet"
+ * is true against this: once the status shows a later one, the hub has tried
+ * the machine again since and the note is no longer true.
+ */
+export function machineLastTriedAt(machine: ModelCatalogMachineStatus): number {
+    return Object.values(machine.reachability).reduce((latest, entry) => Math.max(latest, entry.checkedAt ?? -1), -1)
+}
 
 /** Where the action was asked for, and so where its note is said: under a machine's row, or under a gateway's card. */
 export type MachineActionPlace = 'machine' | 'gateway'

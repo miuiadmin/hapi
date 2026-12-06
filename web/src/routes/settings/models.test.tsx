@@ -1208,6 +1208,60 @@ describe('SettingsModelsPage (the tick list)', () => {
         await waitFor(() => expect(within(work).getByRole('button', { name: 'Read the gateway model list' })).toBeEnabled())
     })
 
+    it('says the note under a gateway card no more once the hub\'s status shows its key-holding machine was tried since', async () => {
+        // The card's note says the key-holding machine "has no runner connected yet": it goes once the status shows that
+        // machine was tried again since (the runner is back and the hub read its gateways), as the one under a machine's row does.
+        const body = JSON.stringify({ error: 'The models of this gateway could not be discovered from machine work-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        discoverModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        const { queryClient } = renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+        fireEvent.click(within(work).getByRole('button', { name: 'Read the gateway model list' }))
+        expect(await within(work).findByRole('status')).toHaveTextContent("holds this gateway's key has no runner connected yet")
+
+        // The page polls the status; the next answer has the holder's gateways checked later than before.
+        getModelCatalog.mockResolvedValue(status({
+            machines: [HOME_MAC, { ...WORK_MAC, reachability: { ...WORK_MAC.reachability, src_work001: { claude: ok, dsh: noKey, checkedAt: 9000 } } }],
+        }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.dataUpdateCount).toBe(2))
+        await act(async () => {})
+
+        await waitFor(() => expect(within(work).queryByText(/has no runner connected yet/)).toBeNull())
+    })
+
+    it('keeps the note under a gateway card while only a machine that holds no key of it was tried since', async () => {
+        const body = JSON.stringify({ error: 'The models of this gateway could not be discovered from machine work-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        discoverModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        const { queryClient } = renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+        fireEvent.click(within(work).getByRole('button', { name: 'Read the gateway model list' }))
+        expect(await within(work).findByRole('status')).toHaveTextContent("holds this gateway's key has no runner connected yet")
+
+        // The next answer: the home machine's gateways were tried later; the company machine's, which holds this gateway's key, were not.
+        getModelCatalog.mockResolvedValue(status({
+            machines: [{ ...HOME_MAC, reachability: { src_home001: { claude: ok, dsh: ok, checkedAt: 9000 }, src_work001: { claude: unreachable, dsh: noKey, checkedAt: 9000 } } }, WORK_MAC],
+        }))
+        await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog }) })
+        await waitFor(() => expect(queryClient.getQueryState(queryKeys.modelCatalog)?.dataUpdateCount).toBe(2))
+        await act(async () => {})
+
+        expect(within(work).getByText(/has no runner connected yet/)).toBeInTheDocument()
+    })
+
+    it('takes the note under a gateway card away when the gateway\'s 1M switch is changed', async () => {
+        const body = JSON.stringify({ error: 'The models of this gateway could not be discovered from machine work-mac (handlers-not-registered)', code: 'handlers-not-registered' })
+        discoverModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'handlers-not-registered', body))
+        renderPage()
+        const work = await screen.findByRole('region', { name: 'Work gateway' })
+        fireEvent.click(within(work).getByRole('button', { name: 'Read the gateway model list' }))
+        expect(await within(work).findByRole('status')).toHaveTextContent("holds this gateway's key has no runner connected yet")
+
+        // Another action of the same card starts: what was said of the one before is not left under it.
+        fireEvent.click(within(work).getByRole('checkbox', { name: 'Use 1M context in Claude Code' }))
+
+        await waitFor(() => expect(within(work).queryByText(/has no runner connected yet/)).toBeNull())
+    })
+
     it('still says a gateway list that could not be read for any other reason as a failure', async () => {
         const body = JSON.stringify({ error: 'The models of this gateway could not be discovered from machine home-mac (probe-failed)', code: 'probe-failed' })
         discoverModelCatalogSource.mockRejectedValue(new ApiError(`HTTP 409 Conflict: ${body}`, 409, 'probe-failed', body))
