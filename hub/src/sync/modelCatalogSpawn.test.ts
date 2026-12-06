@@ -779,17 +779,17 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(said).toContain('another')
         })
 
-        it('a session from before the hub wrote gateways on rows, on another machine\'s model of a name the home gateway shares: the hub\'s start puts its gateway on the row', async () => {
+        it('a session from before the hub wrote gateways on rows, on a model only another machine\'s gateway has: the hub\'s start puts its gateway on the row', async () => {
             const h = make()
             await h.engine.getModelCatalog().collectMachine('m-home')
             await h.engine.getModelCatalog().collectMachine('m-work')
             const workId = await h.sourceAt(WORK)
             // The row of before: the model's bare name, no gateway.
             const rowId = 'a0000000-0000-4000-8000-000000000011'
-            h.engine.getOrCreateSession('row-without-a-gateway', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'shared-model', undefined, undefined, rowId)
+            h.engine.getOrCreateSession('row-without-a-gateway', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'work-only', undefined, undefined, rowId)
             const row = h.engine.getSession(rowId)!
             ;(h.engine.getSession(row.id) as { active: boolean }).active = true
-            expect(h.engine.getSession(row.id)?.model).toBe('shared-model')
+            expect(h.engine.getSession(row.id)?.model).toBe('work-only')
             expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBeUndefined()
             // It was calling through the entry: the relay holds a token for the other machine's gateway.
             h.engine.getModelRelay()!.tokenFor({ sessionId: row.id, machine: 'm-home', gateways: [{ sourceId: workId, agent: 'claude' }] })
@@ -814,7 +814,7 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             await h.engine.getModelCatalog().collectMachine('m-work')
             const workId = await h.sourceAt(WORK)
             const rowId = 'a0000000-0000-4000-8000-000000000012'
-            h.engine.getOrCreateSession('row-without-a-gateway-swept', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'shared-model', undefined, undefined, rowId)
+            h.engine.getOrCreateSession('row-without-a-gateway-swept', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'work-only', undefined, undefined, rowId)
             const row = h.engine.getSession(rowId)!
             ;(h.engine.getSession(row.id) as { active: boolean }).active = true
             const relay = h.engine.getModelRelay()!
@@ -854,7 +854,7 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             await h.engine.getModelCatalog().collectMachine('m-work')
             const workId = await h.sourceAt(WORK)
             const rowId = 'a0000000-0000-4000-8000-000000000013'
-            h.engine.getOrCreateSession('row-without-a-gateway-reopened', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'shared-model', undefined, undefined, rowId)
+            h.engine.getOrCreateSession('row-without-a-gateway-reopened', { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'work-only', undefined, undefined, rowId)
             const relay = h.engine.getModelRelay()!
             const old = relay.tokenFor({ sessionId: rowId, machine: 'm-home', gateways: [{ sourceId: workId, agent: 'claude' }] })
             await relay.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${old}` }, body: '{}' }), 'claude', workId, '/v1/messages')
@@ -864,8 +864,81 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
 
             expect((await reopen(h.engine, rowId)).type).toBe('success')
             const spawn = lastSpawn(h.spawns())
-            expect(spawn.launch?.claude).toMatchObject({ sourceId: workId, keyHere: false, env: { ANTHROPIC_MODEL: 'shared-model' } })
+            expect(spawn.launch?.claude).toMatchObject({ sourceId: workId, keyHere: false, env: { ANTHROPIC_MODEL: 'work-only' } })
             expect(h.engine.getSession(rowId)?.metadata?.modelSourceId).toBe(workId)
+        })
+
+        describe('a row of before that was switched back to the machine\'s own model of that name', () => {
+            /** The row as the version online leaves it — the bare name of a model both gateways have, no gateway — with a token for the other machine's gateway left in the relay (that plan needed none). */
+            const rowOfBefore = async (h: ReturnType<typeof make>, key: string, rowId: string) => {
+                await h.engine.getModelCatalog().collectMachine('m-home')
+                await h.engine.getModelCatalog().collectMachine('m-work')
+                h.engine.getOrCreateSession(key, { path: '/tmp/project', host: 'm-home.local', machineId: 'm-home', flavor: 'claude', capabilities: WRAPPER_OF_THIS_BUILD }, { requests: {}, completedRequests: {} }, 'default', 'shared-model', undefined, undefined, rowId)
+                const row = h.engine.getSession(rowId)!
+                ;(h.engine.getSession(row.id) as { active: boolean }).active = true
+                const workId = await h.sourceAt(WORK)
+                const token = h.engine.getModelRelay()!.tokenFor({ sessionId: row.id, machine: 'm-home', gateways: [{ sourceId: workId, agent: 'claude' }] })
+                return { row, workId, token }
+            }
+
+            it('the hub\'s start leaves the row as it is, and says why', async () => {
+                const h = make()
+                const { row, workId } = await rowOfBefore(h, 'switched-back-start', 'a0000000-0000-4000-8000-000000000021')
+                const warn = spyOn(console, 'warn').mockImplementation(() => {})
+                let restarted: ReturnType<typeof h.restart> | undefined
+                let said = ''
+                try {
+                    restarted = h.restart()
+                    await restarted.engine.backfillGatewaysFromRelay()
+                    said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+                } finally {
+                    warn.mockRestore()
+                }
+                // The record cannot tell a session still on the other machine's model from one switched back: the machine's own gateway lists a model of that name too.
+                expect(restarted!.engine.getSession(row.id)?.metadata?.modelSourceId).toBeUndefined()
+                expect(said).toContain(`session ${row.id}`)
+                expect(said).toContain(workId)
+            })
+
+            it('its token swept, the first prompt: nothing through the entry is pushed; the note and its one line are all', async () => {
+                const h = make()
+                const { row, workId, token } = await rowOfBefore(h, 'switched-back-swept', 'a0000000-0000-4000-8000-000000000022')
+                const relay = h.engine.getModelRelay()!
+                // Its calls of before went through the entry.
+                await relay.call(new Request(`https://hub.example.com/cli/model-call/claude/${workId}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{}' }), 'claude', workId, '/v1/messages')
+                const restarted = h.restart()
+                await restarted.engine.backfillGatewaysFromRelay()
+                ;(restarted.engine.getSession(row.id) as { active: boolean }).active = true
+                h.clock.now += 13 * 60 * 60_000
+                relay.sweep()
+                expect(relay.touch(row.id)).toBe(false)
+                const pushes = h.configured.length
+                const warn = spyOn(console, 'warn').mockImplementation(() => {})
+                let said = ''
+                try {
+                    await restarted.engine.sendMessage(row.id, { text: 'good morning' })
+                    said = warn.mock.calls.map((call) => call.join(' ')).join('\n')
+                } finally {
+                    warn.mockRestore()
+                }
+                expect(h.configured.slice(pushes)).toHaveLength(0)
+                expect(restarted.engine.getSession(row.id)?.metadata?.modelSourceId).toBeUndefined()
+                expect(restarted.engine.getSession(row.id)?.metadata?.modelPlanStale).toMatchObject({ reasonCode: 'gateway-changed' })
+                expect(said).toContain(`session ${row.id}`)
+                expect(said).toContain('own gateway')
+            })
+
+            it('reopened: opened on the machine\'s own model of that name, as before the upgrade', async () => {
+                const h = make()
+                const { row } = await rowOfBefore(h, 'switched-back-reopened', 'a0000000-0000-4000-8000-000000000023')
+                const restarted = h.restart()
+                await restarted.engine.backfillGatewaysFromRelay()
+                const homeId = await h.sourceAt(HOME)
+                ;(restarted.engine.getSession(row.id) as { active: boolean }).active = false
+                expect((await restarted.engine.resumeSession(row.id, 'default')).type).toBe('success')
+                expect(lastSpawn(h.spawns()).launch?.claude).toMatchObject({ sourceId: homeId, keyHere: true, env: { ANTHROPIC_MODEL: 'shared-model' } })
+                expect(restarted.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(homeId)
+            })
         })
 
         it('no plan through the entry can be given to a session that called through it: the row says so and a line is written, not silence', async () => {

@@ -26,7 +26,7 @@ import { readAutoTitlePerTurnEnabled } from '../config/autoTitlePerTurn'
 import { readAgentModelConfig, writeAgentModelConfig } from '../config/agentModelConfig'
 import { AgentModelConfigCoordinator } from './agentModelConfigCoordinator'
 import { ModelCatalogService, ModelUnavailableError } from './modelCatalogService'
-import type { ModelCatalog, ModelCatalogSource, ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { stripClaude1mSuffix, type ModelCatalog, type ModelCatalogSource, type ModelCatalogStatusResponse, type ModelLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { canonicalGatewayId, keyHoldersOf } from '../config/modelCatalog'
 import { namesACatalogModel, namesTheSameModel } from './modelCatalogPlans'
 import type { ModelRelayService } from '../relay/modelRelay'
@@ -6507,19 +6507,37 @@ export class SyncEngine {
      * the record of its calls says the gateway of each. A row from before the
      * hub wrote gateways on rows (or one whose gateway was never put down) is
      * otherwise planned by its model's name alone, which takes a same-name
-     * model to the machine's own gateway. One gateway, when the catalog knows
-     * exactly one of them for the agent; otherwise nothing.
+     * model to the machine's own gateway.
+     *
+     * The record cannot tell a session still on the other machine's model
+     * from one that was on it and was switched back to a model of the same
+     * name on the machine's own gateway: that plan needs no token, so the old
+     * one stayed. When the own gateway lists a model of that name, nothing is
+     * put down (`withheld`: the row is left as it is, and the plan of now is
+     * the own gateway's — nothing through the entry, no call refused). One
+     * gateway, when the catalog knows exactly one of them for the agent;
+     * otherwise nothing.
      */
-    private gatewayFromRelay(sessionId: string, agent: 'claude' | 'dsh', sources: ModelCatalogSource[]): string | null {
+    private gatewayFromRelay(session: Session, status: ModelCatalogStatusResponse | null): { gateway: string } | { withheld: string } | null {
         const relay = this.modelRelay
-        if (!relay || sources.length === 0) return null
+        const agent = session.metadata?.flavor
+        const sessionId = session.id
+        if (!relay || !status?.catalog || (agent !== 'claude' && agent !== 'dsh')) return null
+        const sources = status.catalog.sources
+        if (sources.length === 0) return null
         const prefix = `${agent}:`
         const fromTokens = relay.gatewaysOf(sessionId).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length))
         const fromCalls = relay.recentCalls(500).filter((row) => row.sessionId === sessionId && row.gateway).map((row) => row.gateway)
         const catalog = { sources } as ModelCatalog
         const known = [...new Set([...fromTokens, ...fromCalls].map((id) => canonicalGatewayId(catalog, id)))]
             .filter((id) => sources.some((source) => source.id === id && source[agent]))
-        return known.length === 1 ? known[0]! : null
+        if (known.length !== 1) return null
+        const gateway = known[0]!
+        const model = typeof session.model === 'string' && session.model.trim() ? stripClaude1mSuffix(session.model) : undefined
+        const ownId = status.machines.find((machine) => machine.machineId === session.metadata?.machineId)?.holds?.[agent]
+        const ownListsIt = ownId !== undefined && ownId !== null && model !== undefined
+            && status.catalog.models.some((row) => row.sourceId === ownId && row.agents.includes(agent) && (row.model === model || row.claudeModel === model))
+        return ownListsIt ? { withheld: gateway } : { gateway }
     }
 
     /**
@@ -6533,16 +6551,20 @@ export class SyncEngine {
         const relay = this.modelRelay
         if (!relay) return 0
         await this.modelCatalog.ensureLoaded().catch(() => undefined)
-        const sources = (await this.modelCatalog.status().catch(() => null))?.catalog?.sources ?? []
+        const status = await this.modelCatalog.status().catch(() => null)
         let filled = 0
         for (const sessionId of relay.sessionsWithTokens()) {
             const session = this.sessionCache.getSession(sessionId)
             // A dsh token is for every route the session may switch to: not one gateway.
             if (!session || session.metadata?.modelSourceId || session.metadata?.flavor !== 'claude') continue
-            const gateway = this.gatewayFromRelay(sessionId, 'claude', sources)
-            if (!gateway) continue
-            this.sessionCache.setModelSourceId(sessionId, gateway)
-            this.noteGatewayFromRelay(sessionId, gateway)
+            const found = this.gatewayFromRelay(session, status)
+            if (!found) continue
+            if ('withheld' in found) {
+                this.noteGatewayWithheld(sessionId, found.withheld)
+                continue
+            }
+            this.sessionCache.setModelSourceId(sessionId, found.gateway)
+            this.noteGatewayFromRelay(sessionId, found.gateway)
             filled += 1
         }
         return filled
@@ -6554,15 +6576,22 @@ export class SyncEngine {
         if (!session || session.metadata?.modelSourceId) return
         const agent = session.metadata?.flavor
         if (agent !== 'claude' && agent !== 'dsh') return
-        const sources = (await this.modelCatalog.status().catch(() => null))?.catalog?.sources ?? []
-        const gateway = this.gatewayFromRelay(sessionId, agent, sources)
-        if (!gateway) return
-        this.sessionCache.setModelSourceId(sessionId, gateway)
-        this.noteGatewayFromRelay(sessionId, gateway)
+        const found = this.gatewayFromRelay(session, await this.modelCatalog.status().catch(() => null))
+        if (!found) return
+        if ('withheld' in found) {
+            this.noteGatewayWithheld(sessionId, found.withheld)
+            return
+        }
+        this.sessionCache.setModelSourceId(sessionId, found.gateway)
+        this.noteGatewayFromRelay(sessionId, found.gateway)
     }
 
     private noteGatewayFromRelay(sessionId: string, gateway: string): void {
         console.warn(`[MODEL CATALOG] session ${sessionId} had no gateway on its row; it is put down as gateway ${gateway}, the one the hub's relay knows the session was calling`)
+    }
+
+    private noteGatewayWithheld(sessionId: string, gateway: string): void {
+        console.warn(`[MODEL CATALOG] session ${sessionId} has no gateway on its row, and the hub's relay would say gateway ${gateway}; the machine's own gateway lists a model of that name too, and the record cannot tell a session still there from one switched back — the row is left as it is`)
     }
 
     /**
@@ -6594,15 +6623,19 @@ export class SyncEngine {
         if (!session?.active || !machineId || (agent !== 'claude' && agent !== 'dsh')) return 'no-process'
         if (session.metadata?.capabilities?.modelRelay !== true) return 'no-process'
         const hadToken = this.modelRelay?.touch(sessionId) ?? false
-        const sources = (await this.modelCatalog.status().catch(() => null))?.catalog?.sources ?? []
+        const status = await this.modelCatalog.status().catch(() => null)
+        const sources = status?.catalog?.sources ?? []
         // A row that says no gateway (from before the hub wrote them): the relay's record of the session's tokens and
         // calls says which one it was calling — put down before the plan is asked for, so that the plan is for that gateway.
         if (!session.metadata?.modelSourceId) {
-            const fromRelay = this.gatewayFromRelay(sessionId, agent, sources)
-            if (fromRelay) {
-                this.sessionCache.setModelSourceId(sessionId, fromRelay)
-                this.noteGatewayFromRelay(sessionId, fromRelay)
+            const found = this.gatewayFromRelay(session, status)
+            if (found && 'gateway' in found) {
+                this.sessionCache.setModelSourceId(sessionId, found.gateway)
+                this.noteGatewayFromRelay(sessionId, found.gateway)
                 session = this.sessionCache.getSession(sessionId) ?? session
+            } else if (found && forToken && session.metadata?.modelPlanStale === undefined) {
+                // Said once, with the note the renewal writes when no plan through the entry comes of it.
+                this.noteGatewayWithheld(sessionId, found.withheld)
             }
         }
         // The gateway the session recorded was read again under another id (or the catalog was switched off and read
